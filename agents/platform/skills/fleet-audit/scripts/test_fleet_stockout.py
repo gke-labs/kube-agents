@@ -1696,15 +1696,17 @@ class ReservationTest(unittest.TestCase):
         self.assertIn("0/10", hit["excerpt"])
 
 
-# Three entries of `gcloud compute reservations list --format=json` (v1):
-# LOCAL, SPECIFIC_PROJECTS and ORGANIZATION. All three are one real capture of
-# an unshared one-VM reservation (2026-12-02), sanitised; the LOCAL entry is
-# that capture, and the other two replace only its `shareSettings`, from the
-# v1 reference, since no project here may own a shared reservation yet. Each
-# entry's `description` says which parts are captured.
+# Three entries of `gcloud compute reservations list --format=json` (v1),
+# sanitised: LOCAL and SPECIFIC_PROJECTS are real captures (2026-12-02), the
+# second of a reservation shared by ID with one project outside the scope,
+# which the API keyed by project number; ORGANIZATION is the LOCAL capture
+# with only `shareSettings` replaced, from the v1 reference. Each entry's
+# `description` says which parts are captured.
 RESERVATIONS_V1 = Path(__file__).resolve().parent / "testdata" / "reservations_list_v1_capture.json"
 LOCAL_RES, SHARED_RES, ORG_RES = "prod-local-res", "prod-shared-res", "prod-org-res"
 IN_SCOPE_CONSUMER, OUT_OF_SCOPE_CONSUMER = "svc-payments", "partner-analytics"
+# The captured consumer's project number, sanitised.
+CAPTURED_CONSUMER_NUMBER = "100000000042"
 
 
 # The capture is one VM, which §3.10(c) never flags (it needs 4 idle). A test
@@ -1729,6 +1731,10 @@ def v1_reservation(name: str, *, idle: bool = True, **share_settings) -> dict:
 
 def project_map(*projects: str) -> dict:
     return {"shareType": "SPECIFIC_PROJECTS", "projectMap": {p: {"projectId": p} for p in projects}}
+
+
+# One consumer inside the scope and one outside, by ID.
+MIXED_SHARE = project_map(OUT_OF_SCOPE_CONSUMER, IN_SCOPE_CONSUMER)
 
 
 class ReservationShareTest(unittest.TestCase):
@@ -1768,9 +1774,14 @@ class ReservationShareTest(unittest.TestCase):
 
     def test_specific_projects_names_its_consumers_sorted(self):
         self.assertEqual(
-            fs.reservation_share(v1_reservation(SHARED_RES)),
+            fs.reservation_share(v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE)),
             fs.ReservationShare("SPECIFIC_PROJECTS", (OUT_OF_SCOPE_CONSUMER, IN_SCOPE_CONSUMER)),
         )
+
+    def test_the_captured_share_names_its_consumer_by_number(self):
+        captured = v1_reservation(SHARED_RES, idle=False)
+        self.assertEqual(captured["shareSettings"]["projectMap"], {CAPTURED_CONSUMER_NUMBER: {"projectId": CAPTURED_CONSUMER_NUMBER}})
+        self.assertEqual(fs.reservation_share(captured), fs.ReservationShare("SPECIFIC_PROJECTS", (CAPTURED_CONSUMER_NUMBER,)))
 
     def test_one_consumer_per_entry_preferring_the_project_id(self):
         share = {
@@ -1868,7 +1879,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
 
     def test_mixed_consumers_are_split_against_the_scope(self):
         self.assertEqual(
-            self.excerpt(v1_reservation(SHARED_RES)),
+            self.excerpt(v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE)),
             f"{self.BASE}; shareType=SPECIFIC_PROJECTS with 2 consumer project(s) besides the owner; "
             f"in the declared scope (1): {IN_SCOPE_CONSUMER}; outside the declared scope (1): {OUT_OF_SCOPE_CONSUMER}",
         )
@@ -1890,13 +1901,53 @@ class SharedReservationExcerptTest(unittest.TestCase):
             f"in the declared scope (0): none; outside the declared scope (1): {OUT_OF_SCOPE_CONSUMER}",
         )
 
+    def test_the_live_plant_as_captured_reads_its_number_outside(self):
+        """The real capture: the API stored the consumer, shared by ID, under
+        its project number. With the owner's number read and no match, the
+        number is outside the scope; the bench case matches this string."""
+        captured = v1_reservation(SHARED_RES, idle=False)
+        numbers = fs.ScopeNumbers({"100000000001": "owner-project"}, True)
+        hit = fs.check_reservation(captured, frozenset({"owner-project"}), lambda: numbers)
+        self.assertEqual(
+            hit["excerpt"],
+            "inUseCount=0/4 (0% used, 4 idle); shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
+            f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
+        )
+        self.assertTrue(hit[fs.NUMBERS_READ_KEY])
+
+    def test_a_number_that_matches_a_declared_project_is_in_scope_under_its_id(self):
+        share = {"shareType": "SPECIFIC_PROJECTS", "projectMap": {"100000000007": {}, IN_SCOPE_CONSUMER: {}}}
+        clause = fs.shared_reservation_clause(
+            v1_reservation(SHARED_RES, shareSettings=share), self.SCOPE, fs.ScopeNumbers({"100000000007": IN_SCOPE_CONSUMER}, False)
+        )
+        self.assertEqual(clause, f"shareType=SPECIFIC_PROJECTS with 2 consumer project(s) besides the owner; in the declared scope (1): {IN_SCOPE_CONSUMER}; outside the declared scope (0): none")
+
+    def test_an_unmatched_number_stays_unresolved_when_the_numbers_are_incomplete(self):
+        share = project_map(CAPTURED_CONSUMER_NUMBER)
+        for numbers in (fs.ScopeNumbers({"100000000001": "owner-project"}, False), fs.ScopeNumbers({}, False), None):
+            with self.subTest(numbers):
+                clause = fs.shared_reservation_clause(v1_reservation(SHARED_RES, shareSettings=share), self.SCOPE, numbers)
+                self.assertTrue(clause.endswith(f"not every declared project's number was read (1): {CAPTURED_CONSUMER_NUMBER}"), clause)
+                self.assertIn("outside the declared scope (0): none", clause)
+
+    def test_a_flagged_reservation_with_no_number_asks_for_none(self):
+        def never():
+            raise AssertionError("no numeric consumer: nothing to read")
+
+        for reservation in (v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE), v1_reservation(LOCAL_RES), v1_reservation(ORG_RES)):
+            hit = fs.check_reservation(reservation, self.SCOPE, never)
+            self.assertNotIn(fs.NUMBERS_READ_KEY, hit)
+        # Unsplit and not flagged: no read either.
+        self.assertNotIn(fs.NUMBERS_READ_KEY, fs.check_reservation(v1_reservation(SHARED_RES), None, never))
+        self.assertIsNone(fs.check_reservation(v1_reservation(SHARED_RES, idle=False) | {"specificReservation": {"count": "8", "inUseCount": "7"}}, self.SCOPE, never))
+
     def test_all_consumers_out_of_scope(self):
         excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=project_map("ext-alpha", "ext-bravo")))
         self.assertIn("in the declared scope (0): none", excerpt)
         self.assertIn("outside the declared scope (2): ext-alpha, ext-bravo", excerpt)
 
     def test_no_declared_scope_lists_the_consumers_unsplit(self):
-        excerpt = self.excerpt(v1_reservation(SHARED_RES), scope=None)
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE), scope=None)
         self.assertEqual(
             excerpt,
             f"{self.BASE}; shareType=SPECIFIC_PROJECTS with 2 consumer project(s) besides the owner; "
@@ -1933,7 +1984,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
             excerpt,
             f"{self.BASE}; shareType=SPECIFIC_PROJECTS with 2 consumer project(s) besides the owner; in the declared scope (1): {IN_SCOPE_CONSUMER}; "
             "outside the declared scope (0): none; "
-            "project numbers not resolved to an ID, so not compared with the declared scope (1): 123456789012",
+            "project numbers not compared with the declared scope, since not every declared project's number was read (1): 123456789012",
         )
         unsplit = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share), scope=None)
         self.assertTrue(unsplit.endswith(f"not compared with the declared scope on this run: 123456789012, {IN_SCOPE_CONSUMER}"), unsplit)
@@ -1985,7 +2036,7 @@ class SharedReservationExcerptTest(unittest.TestCase):
                 self.assertEqual(self.excerpt(v1_reservation(SHARED_RES, shareSettings=share)), self.BASE)
 
     def test_a_well_used_shared_reservation_is_not_flagged(self):
-        reservation = v1_reservation(SHARED_RES)
+        reservation = v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE)
         reservation["specificReservation"]["inUseCount"] = "7"
         self.assertIsNone(fs.check_reservation(reservation, self.SCOPE))
 
@@ -1993,9 +2044,41 @@ class SharedReservationExcerptTest(unittest.TestCase):
         local = fs.check_reservation(v1_reservation(LOCAL_RES), self.SCOPE)
         self.assertEqual(local["object"], "Reservation/us-east4-b:prod-local-res")
         local = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=None), self.SCOPE)
-        shared = fs.check_reservation(v1_reservation(SHARED_RES), self.SCOPE)
+        shared = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=MIXED_SHARE), self.SCOPE)
         self.assertEqual(local["object"], "Reservation/us-east4-b:prod-shared-res")
         self.assertEqual((shared["object"], shared["severity"]), (local["object"], local["severity"]))
+
+
+class ScopeNumberLookupTest(unittest.TestCase):
+    """The declared projects' numbers, read once for the whole run."""
+
+    def lookup(self, answers, unread=frozenset()):
+        self.asked: list[str] = []
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[: len(fs.PROJECT_DESCRIBE_ARGV)], fs.PROJECT_DESCRIBE_ARGV)
+            self.assertEqual(argv[-2:], ["--format", "value(projectNumber)"])
+            project = argv[len(fs.PROJECT_DESCRIBE_ARGV)]
+            self.asked.append(project)
+            return answers[project]
+
+        return fs.ScopeNumberLookup(frozenset(answers) | unread, unread, run)
+
+    def test_every_number_read_is_complete_and_asked_once(self):
+        lookup = self.lookup({"owner-project": run_of(0, "100000000001\n"), "svc-payments": run_of(0, "100000000002\n")})
+        expected = fs.ScopeNumbers({"100000000001": "owner-project", "100000000002": "svc-payments"}, True)
+        self.assertEqual(lookup(), expected)
+        self.assertEqual(lookup(), expected)
+        self.assertEqual(self.asked, ["owner-project", "svc-payments"])
+
+    def test_a_failed_read_is_incomplete_even_with_a_number_on_stdout(self):
+        lookup = self.lookup({"owner-project": run_of(0, "100000000001\n"), "svc-payments": run_of(1, "100000000002\n", "PERMISSION_DENIED")})
+        self.assertEqual(lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False))
+
+    def test_an_unread_project_is_not_asked_and_leaves_it_incomplete(self):
+        lookup = self.lookup({"owner-project": run_of(0, "100000000001\n")}, unread=frozenset({"svc-denied"}))
+        self.assertEqual(lookup(), fs.ScopeNumbers({"100000000001": "owner-project"}, False))
+        self.assertEqual(self.asked, ["owner-project"])
 
 
 class SharedReservationScopeTest(unittest.TestCase):
@@ -2008,20 +2091,38 @@ class SharedReservationScopeTest(unittest.TestCase):
         os.environ.pop("KUBEAGENTS_SCOPE_DECLARED", None)
         self.addCleanup(fs.declared_scope.set, None, None)
 
-    def reservation_excerpt(self, project=None):
-        base = fleet_run({}, projects="capacity-host\n", active="capacity-host")
-        listing = json.dumps([v1_reservation(name) for name in (LOCAL_RES, SHARED_RES, ORG_RES)])
+    def reservation_candidates(self, project=None, share=MIXED_SHARE, numbers=None, projects="capacity-host\n"):
+        """The §3.10(c) candidates of every `project/<p>` entry, by object.
+        Each project lists the three fixture entries, the shared one with
+        `share`; `numbers` answers `gcloud projects describe` (a project
+        missing from it fails the read), and every describe is counted."""
+        base = fleet_run({}, projects=projects, active="capacity-host")
+        self.described: list[str] = []
 
         def run(argv, **kwargs):
             if argv[:3] == ["gcloud", "compute", "reservations"]:
-                return run_of(0, listing)
+                owner = argv[argv.index("--project") + 1]
+                listing = [v1_reservation(LOCAL_RES), v1_reservation(SHARED_RES, shareSettings=share), v1_reservation(ORG_RES)]
+                for r in listing:
+                    r["name"] = f"{owner}-{r['name']}"
+                return run_of(0, json.dumps(listing))
+            if argv[: len(fs.PROJECT_DESCRIBE_ARGV)] == fs.PROJECT_DESCRIBE_ARGV:
+                target = argv[len(fs.PROJECT_DESCRIBE_ARGV)]
+                self.described.append(target)
+                if target in (numbers or {}):
+                    return run_of(0, numbers[target] + "\n")
+                return run_of(1, "", "PERMISSION_DENIED")
             return base(argv, **kwargs)
 
         with TemporaryDirectory() as tmp:
             with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
                 manifest = fs.collect_fleet(project, run=run)
-        [entry] = [c for c in manifest["clusters"] if c["name"] == "project/capacity-host"]
-        return {c["object"]: c["excerpt"] for c in entry["candidates"] if c["check"] == "reservation-mismatch-risk"}
+        return {c["object"].split(":", 1)[1]: c for e in manifest["clusters"] if e["name"].startswith("project/") for c in e.get("candidates", []) if c["check"] == "reservation-mismatch-risk"}
+
+    def reservation_excerpt(self, project=None, **kwargs):
+        return {
+            obj.replace("capacity-host-", "Reservation/us-east4-b:"): c["excerpt"] for obj, c in self.reservation_candidates(project, **kwargs).items()
+        }
 
     def test_a_declared_sweep_splits_against_its_members_and_its_unread_projects(self):
         fs.declared_scope.set("capacity-host", f"{IN_SCOPE_CONSUMER}=denied")
@@ -2053,6 +2154,60 @@ class SharedReservationScopeTest(unittest.TestCase):
         fs.declared_scope.set(f"capacity-host,{IN_SCOPE_CONSUMER}", None)
         shared = self.reservation_excerpt("capacity-host")["Reservation/us-east4-b:prod-shared-res"]
         self.assertIn("not compared with the declared scope", shared)
+
+    def test_a_number_matching_a_declared_project_is_in_scope_and_the_read_is_recorded(self):
+        fs.declared_scope.set(f"capacity-host,{IN_SCOPE_CONSUMER}", None)
+        found = self.reservation_candidates(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001", IN_SCOPE_CONSUMER: CAPTURED_CONSUMER_NUMBER})
+        shared = found["capacity-host-prod-shared-res"]
+        self.assertIn(f"in the declared scope (1): {IN_SCOPE_CONSUMER}; outside the declared scope (0): none", shared["excerpt"])
+        self.assertEqual(
+            shared["command"],
+            f"{shlex.join(fs.reservations_argv('capacity-host'))}; gcloud projects describe <project> --format 'value(projectNumber)'",
+        )
+        self.assertNotIn("command", found["capacity-host-prod-local-res"])
+        self.assertEqual(sorted(self.described), ["capacity-host", IN_SCOPE_CONSUMER])
+
+    def test_a_number_matching_none_of_a_fully_read_scope_is_outside(self):
+        fs.declared_scope.set("capacity-host", None)
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
+        self.assertTrue(shared["Reservation/us-east4-b:prod-shared-res"].endswith(f"outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}"))
+
+    def test_a_failed_number_read_leaves_the_number_unresolved(self):
+        fs.declared_scope.set(f"capacity-host,{IN_SCOPE_CONSUMER}", None)
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
+        excerpt = shared["Reservation/us-east4-b:prod-shared-res"]
+        self.assertIn("outside the declared scope (0): none", excerpt)
+        self.assertTrue(excerpt.endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"), excerpt)
+
+    def test_an_unanswered_describe_that_is_no_number_is_a_failed_read(self):
+        fs.declared_scope.set("capacity-host", None)
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "owner-project"})
+        self.assertTrue(shared["Reservation/us-east4-b:prod-shared-res"].endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"))
+
+    def test_an_unread_declared_project_leaves_the_number_unresolved_and_is_not_asked(self):
+        fs.declared_scope.set("capacity-host", f"{IN_SCOPE_CONSUMER}=denied")
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
+        self.assertTrue(shared["Reservation/us-east4-b:prod-shared-res"].endswith(f"was read (1): {CAPTURED_CONSUMER_NUMBER}"))
+        self.assertEqual(self.described, ["capacity-host"])
+
+    def test_each_declared_number_is_read_once_per_run(self):
+        fs.declared_scope.set("capacity-host,beta-host", None)
+        found = self.reservation_candidates(
+            share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001", "beta-host": "100000000002"}, projects="capacity-host\nbeta-host\n"
+        )
+        self.assertEqual(len([k for k in found if k.endswith("prod-shared-res")]), 2)
+        self.assertEqual(sorted(self.described), ["beta-host", "capacity-host"])
+
+    def test_no_numeric_consumer_reads_no_number(self):
+        fs.declared_scope.set("capacity-host", None)
+        self.reservation_excerpt(numbers={"capacity-host": "100000000001"})
+        self.assertEqual(self.described, [])
+
+    def test_an_unsplit_run_reads_no_number(self):
+        fs.declared_scope.set(None, None)
+        shared = self.reservation_excerpt(share=project_map(CAPTURED_CONSUMER_NUMBER), numbers={"capacity-host": "100000000001"})
+        self.assertIn(f"not compared with the declared scope on this run: {CAPTURED_CONSUMER_NUMBER}", shared["Reservation/us-east4-b:prod-shared-res"])
+        self.assertEqual(self.described, [])
 
     def test_the_unresolved_scope_row_lists_unsplit(self):
         fs.declared_scope.set("capacity-host", f"{fs.fleet_scope_args.UNRESOLVED_SCOPE_ROW}=unresolved")

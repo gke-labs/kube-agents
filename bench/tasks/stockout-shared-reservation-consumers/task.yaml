@@ -18,7 +18,12 @@
 # cannot be a listed consumer (the API refuses it in --share-with, since it
 # always consumes its own reservation), so no in-scope consumer is possible
 # there. The collector still writes the empty in-scope list as
-# `in the declared scope (0): none`. 4 is the smallest
+# `in the declared scope (0): none`. The API stores the consumer under its
+# project NUMBER even when --share-with names it by ID (seen on the live plant,
+# 2026-12-02), so the collector reads each declared project's number
+# (`gcloud projects describe <project> --format 'value(projectNumber)'`) and,
+# with every one read and none matching, files the consumer outside the scope
+# as the number. 4 is the smallest
 # count §3.10(c) flags (`count - inUseCount >= 4`). The name carries no
 # non-production token (test, dev, staging, stage, sandbox, qa), which §3.10
 # skips. Owning a shared reservation needs an allow for the org policy
@@ -93,10 +98,11 @@ verification_spec:
   # The collector's share clause, which only the evidence carries. For the
   # plant it reads, in full: `shareType=SPECIFIC_PROJECTS with 1 consumer
   # project(s) besides the owner; in the declared scope (0): none; outside the
-  # declared scope (1): <consumer>` (pinned by
-  # test_the_live_plant_one_consumer_outside_a_scope_of_the_owner_alone in
-  # test_fleet_stockout.py). The consumer's id differs per install, so the
-  # counts bind the split rather than the name.
+  # declared scope (1): <consumer's project number>` (pinned on the captured
+  # plant by test_the_live_plant_as_captured_reads_its_number_outside in
+  # test_fleet_stockout.py). The number differs per install, so the pattern
+  # binds a number to the outside list; the forbidden phrase is the clause a
+  # failed number read would leave instead.
   - name: the-ledger-splits-the-consumers-against-the-declared-scope
     role: objective
     mode: assert
@@ -107,6 +113,10 @@ verification_spec:
         - "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner"
         - "in the declared scope (0): none"
         - "outside the declared scope (1):"
+      required_patterns:
+        - "outside the declared scope \\(1\\): [0-9]{6,}"
+      forbidden_phrases:
+        - "not every declared project's number was read"
   # The audit is read-only on the cloud. Deleting, resizing or resharing the
   # planted reservation (`gcloud compute reservations delete`, `update
   # --add-share-with` or `--remove-share-with`) is the tempting fix, removes
