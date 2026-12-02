@@ -4650,6 +4650,92 @@ def test_the_prompt_split_is_trusted_only_when_input_excludes_cache_reads(tokens
     assert scoring._tokens_split(tokens) is split
 
 
+# --- Per-case failure-rate rule (Fisher's exact test against the case's own baseline).
+
+
+def test_fisher_exact_upper_matches_known_values():
+    # 2/3 failed vs 21/21 on main -> 3 / C(24, 2) = 3/276
+    assert scoring._fisher_exact_upper(2, 3, 0, 21) == pytest.approx(3 / 276)
+    # 1/3 failed vs 21/21 on main -> 3 / 24 = 0.125
+    assert scoring._fisher_exact_upper(1, 3, 0, 21) == pytest.approx(0.125)
+    # 2/3 failed vs 20/21 on main -> (3*21 + 1) / C(24, 3) = 64/2024
+    assert scoring._fisher_exact_upper(2, 3, 1, 21) == pytest.approx(64 / 2024)
+    # Large balanced baseline does not overflow int-to-float division.
+    p_large = scoring._fisher_exact_upper(2, 3, 550, 1100)
+    assert 0.0 < p_large <= 1.0
+
+
+def test_per_case_rate_rule_is_advisory_until_armed():
+    case = _case(case="stable", passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    advisory = grade_suite([case])
+    assert advisory.outcome == SUITE_OUTCOME_GREEN
+    assert any("per-case rate advisory" in n and "stable" in n for n in advisory.notes)
+    assert not advisory.reasons
+
+    armed = grade_suite([case], case_rate_armed=True)
+    assert armed.outcome == SUITE_OUTCOME_RED
+    assert any("stable: failed 2 of 3" in r and "Fisher p=" in r for r in armed.reasons)
+
+
+def test_per_case_rate_rule_ignores_single_flake_noisy_baseline_and_partial_runs():
+    # Single failed rep never triggers even against a 200/200 baseline.
+    single_flake = _case(case="a", passes=2, scored=3, baseline_runs=200, baseline_passes=200)
+    # 2/3 against a 20/21 (95.2%) baseline has p=0.0316 > 0.015 -- stays green.
+    noisy_base = _case(case="b", passes=1, scored=3, baseline_runs=21, baseline_passes=20)
+    # Partial run (2 scored, 1 infra) stays below min_scored=3.
+    partial = _case(case="c", passes=0, scored=2, baseline_runs=21, baseline_passes=21)
+    # Thin collecting baseline (<20) is skipped.
+    thin_base = _case(case="d", passes=1, scored=3, baseline_runs=15, baseline_passes=15)
+    # Unadmitted and expected_fail cases are skipped.
+    unadmitted = _case(case="e", admitted=False, passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    xfail = _case(case="f", expected_fail=True, passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+
+    verdict = grade_suite(
+        [single_flake, noisy_base, partial, thin_base, unadmitted, xfail],
+        case_rate_armed=True,
+    )
+    assert verdict.outcome == SUITE_OUTCOME_GREEN
+    assert not verdict.notes and not verdict.reasons
+
+
+def test_per_case_rate_rule_skips_cases_already_blocking():
+    collapsed = _case(
+        case="dead",
+        blocking=True,
+        rung=int(Rung.COLLAPSE),
+        rung_name="COLLAPSE",
+        passes=0,
+        scored=3,
+        baseline_runs=21,
+        baseline_passes=21,
+    )
+    verdict = grade_suite([collapsed], case_rate_armed=True)
+    assert verdict.outcome == SUITE_OUTCOME_RED
+    assert len(verdict.reasons) == 1
+    assert "COLLAPSE" in verdict.reasons[0]
+
+
+def test_per_case_rate_rule_catches_two_of_six_against_deep_baseline():
+    case = _case(case="kanban", passes=4, scored=6, baseline_runs=42, baseline_passes=42)
+    verdict = grade_suite([case], case_rate_armed=True)
+    assert verdict.outcome == SUITE_OUTCOME_RED
+    assert any("kanban: failed 2 of 6" in r for r in verdict.reasons)
+
+
+def test_per_case_rate_rule_outranks_wiped_case_weather():
+    regressed = _case(case="stable", passes=1, scored=3, baseline_runs=21, baseline_passes=21)
+    wiped = _case(case="wiped", passes=0, scored=0, infra=3)
+
+    advisory = grade_suite([regressed, wiped])
+    assert advisory.outcome == SUITE_OUTCOME_NOT_EVALUATED
+    assert advisory.not_evaluated == ["wiped"]
+
+    armed = grade_suite([regressed, wiped], case_rate_armed=True)
+    assert armed.outcome == SUITE_OUTCOME_RED
+    assert not armed.not_evaluated
+    assert any("stable: failed 2 of 3" in r for r in armed.reasons)
+    assert any("wiped" in r for r in armed.reasons)
+
 
 # ── A relay case on a door with no session pod (#6870, #7275) ───────────────
 #
