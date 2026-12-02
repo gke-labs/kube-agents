@@ -872,6 +872,9 @@ type Config struct {
 	// default, neither carries any, as before the claims. Nothing renders it
 	// yet: it is flipped only once every dispatcher and verifier an install
 	// can roll back to reads the claims, so an older reader never meets them.
+	// Should one meet them anyway, the task runs without them: a dispatcher
+	// that forwards none is allowed unchecked by the verifier's downgrade
+	// (capability.PermitsProfile), so it mints none, and is not refused.
 	MintRunClaims bool
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide

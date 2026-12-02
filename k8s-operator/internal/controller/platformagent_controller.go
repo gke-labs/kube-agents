@@ -562,6 +562,15 @@ type PlatformAgentReconciler struct {
 	// while it is held (holdUnknownBusMigrationLeg). A restart sends it once
 	// more. Keyed by ObjectKey, value "<run>/<phase>".
 	heldBusMigrationWarned sync.Map
+	// a2aKVCompactFailureLogged holds the UIDs of failed session-state
+	// compact Jobs already logged, each against its agent's key, so a failed
+	// run is logged once rather than on every pass until its TTL
+	// (reconcileA2ASessionStateCompact).
+	a2aKVCompactFailureLogged sync.Map
+	// a2aKVCompactForeignLogged holds, per agent key, the UID of the latest
+	// Job under a compact name the agent does not control, so it is said
+	// once rather than every pass. One entry per agent, replaced each time.
+	a2aKVCompactForeignLogged sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -1806,6 +1815,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.builtinSchedulesRequeue > 0 {
 			requeue = min(requeue, a2aState.builtinSchedulesRequeue)
 		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
+		}
 		// So can the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
 	}
@@ -1843,6 +1856,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// And a tier drain's end (#5850), which nothing watched marks.
 		if a2aState.drainEndRequeue > 0 {
 			requeue = min(requeue, a2aState.drainEndRequeue)
+		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
 		// And the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
@@ -1924,6 +1941,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
+	}
+	// The next session-state compact Job: nothing watched marks the hour.
+	if a2aState.kvCompactRequeue > 0 {
+		requeueAfter = min(requeueAfter, a2aState.kvCompactRequeue)
 	}
 	// An exec tier short of its count: the scheduler's verdict lands on a pod,
 	// which is not watched, so the pass that reads it has to be asked for.
@@ -6039,6 +6060,13 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
+		if owner == client.ObjectKeyFromObject(agent) {
+			r.a2aKVCompactFailureLogged.Delete(uid)
+		}
+		return true
+	})
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()

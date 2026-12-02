@@ -259,7 +259,11 @@ read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
-verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
+verifier's permit runs the task without them (#5624, Track 7). So does a block with no
+`runClaims` against a grant binding some, as an older dispatcher's request carries none: the
+verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
+every claimed run on an install that skipped or rolled back past the release that forwards them.
+A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
 only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
@@ -1043,11 +1047,12 @@ report up by the conversation alone.
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
 carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
-with `reply_to` on a console post; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
+with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
+channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
 report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
-root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack or
-Google Chat thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
+root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
+Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
 report kept for the thread's key, after which the gateway forgets the reports that turn read
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
