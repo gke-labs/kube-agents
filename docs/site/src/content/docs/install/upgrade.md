@@ -513,31 +513,36 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 
 An upgrade that changes the A2A bus's pod template, such as its image or its rendered `nats.conf`,
 restarts a three-server bus one server at a time. Each server rejoins the JetStream meta group as
-it comes back, usually within a minute. Rarely, a server stays outside the group after its restart,
-and `Ready` can still read `True`. On a bus that already holds streams, the operator doesn't restart
-a server for this
-([`A2ABusMetaGroup`](/kube-agents/operator/platformagent-crd/#status)), so check it yourself after
-an upgrade whose row says it rolls the bus:
+it comes back. Rarely, a server stays outside the group after its restart. A server's pod reports
+`Ready` before it rejoins, and on a bus that has been provisioned the operator never restarts a
+server for this, so check each server's own view after an upgrade whose row says it rolls the bus:
 
 ```bash
-kubectl get platformagent platform-agent -n kubeagents-system \
-  -o jsonpath='{.status.conditions[?(@.type=="A2ABusMetaGroup")].message}{"\n"}'
+for i in 0 1 2; do
+  kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
+    wget -qO- http://127.0.0.1:8222/jsz |
+    jq -c '{leader: .meta_cluster.leader, current: [.meta_cluster.replicas[]? | {(.name): .current}]}'
+done
 ```
 
-No output means every server is in the group. Otherwise the message names the server outside, for
-example
-`platform-agent-a2a-nats-2 is outside the JetStream meta group led by platform-agent-a2a-nats-1`.
-A message that names a leader means the other servers agree on it, so the rest of the bus keeps
-serving. If the same server is still named 10 minutes after its pod went `Ready`, delete that
-server's pod:
+All three servers name the same leader, and the leader's line lists the other two as `true`:
+the bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only
+on a pass that creates the bus's provisioning Job, so its absence doesn't show that every server
+rejoined ([`status`](/kube-agents/operator/platformagent-crd/#status)).
+
+Act only when exactly one server is out: it names no leader or another leader, or the leader lists
+it as `false`, and the other two agree on the leader. If that same server is still out 10 minutes
+after its pod went `Ready`, delete its pod:
 
 ```bash
 kubectl delete pod platform-agent-a2a-nats-2 -n kubeagents-system
 ```
 
-The StatefulSet recreates it on the same volume, and it rejoins once it is `Ready`. Run the first
-command again: it prints nothing once the server is back in the group. A one-server bus has no meta
-group to rejoin and needs no check.
+The StatefulSet recreates it on the same volume. Run the check again once the pod is `Ready`: its
+`Ready` alone doesn't mean it rejoined. Delete it once only. If it is still out, or more than one
+server is out, or the servers don't agree on a leader, leave the pods as they are: deleting more
+servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
+one-server bus has no meta group and needs no check.
 
 ### Slack
 
