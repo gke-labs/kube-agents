@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -91,8 +92,40 @@ func TestEachPlantHasItsOwnRoot(t *testing.T) {
 	if first.Root == "" || first.Root == second.Root {
 		t.Fatalf("roots %q and %q, want two distinct", first.Root, second.Root)
 	}
-	if got, ok := r.g.reports.byRoot(injectKeyPrefix+"eval-plant-2", first.Root); !ok || got != "first report" {
-		t.Fatalf("kept under the first root = %q (%v)", got, ok)
+	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-plant-2", Author: injectTestAuthor,
+		Text: "what did the first say?", ReplyTo: first.Root})
+	if got, found, _ := lib.PushedReportOf(parts); !found || got.Text != "first report" {
+		t.Fatalf("a turn under the first root carried %+v (found=%v), want the first report", got, found)
+	}
+}
+
+// Planted reports have their own cache: a plant never touches the reports
+// the notify route keeps, so plants on many conversations cannot evict a
+// real chat thread's kept report, and a report the notify route keeps
+// under a planted-shaped root is never attached as a planted one.
+func TestPlantedReportsAreKeptApartFromRelayedOnes(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	armPlant(t, r)
+	const thread = "slack:C0123/1700000000.000100"
+	r.g.reports.put(thread, "", "a real thread's report")
+	for i := range pushedReportsConversationsMax + 1 {
+		if status, _ := plant(t, r, fmt.Sprintf("eval-flood-%d", i), plantBody(t, "r"), injectTestToken); status != http.StatusOK {
+			t.Fatalf("plant %d: status %d", i, status)
+		}
+	}
+	if got, _, ok := r.g.reports.latest(thread); !ok || got != "a real thread's report" {
+		t.Fatalf("the thread's kept report = %q (%v) after the plants, want it kept", got, ok)
+	}
+	if _, _, ok := r.g.reports.latest(injectKeyPrefix + "eval-flood-1"); ok {
+		t.Fatal("a plant was kept with the notify route's reports")
+	}
+
+	r.g.reports.put(injectKeyPrefix+"eval-plant-5", plantRootPrefix+"0123abcd", "kept by the notify route")
+	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-plant-5", Author: injectTestAuthor,
+		Text: "and?", ReplyTo: plantRootPrefix + "0123abcd"})
+	if got, found, _ := lib.PushedReportOf(parts); found {
+		t.Fatalf("a notify-kept report under a planted root was attached: %+v", got)
 	}
 }
 
@@ -106,7 +139,7 @@ func TestADoorWithoutTheKeeperRefusesThePlant(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("status %d, want 404", status)
 	}
-	if _, _, ok := r.g.reports.latest(injectKeyPrefix + "eval-plant-3"); ok {
+	if _, _, ok := r.g.planted.latest(injectKeyPrefix + "eval-plant-3"); ok {
 		t.Fatal("a refused plant kept a report")
 	}
 	if entries, _, _ := r.adapter.snapshot(injectKeyPrefix+"eval-plant-3", 0, ""); len(entries) != 0 {
@@ -132,6 +165,7 @@ func TestThePlantRefusesWhatItCannotKeep(t *testing.T) {
 		{"the wrong token", http.MethodPost, plantBody(t, "report"), "hunter2", http.StatusUnauthorized},
 		{"a GET", http.MethodGet, nil, injectTestToken, http.StatusMethodNotAllowed},
 		{"no text", http.MethodPost, plantBody(t, "  \n"), injectTestToken, http.StatusBadRequest},
+		{"at the cap", http.MethodPost, plantBody(t, strings.Repeat("x", lib.PushedReportTextCap)), injectTestToken, http.StatusOK},
 		{"past the cap", http.MethodPost, plantBody(t, strings.Repeat("x", lib.PushedReportTextCap+1)), injectTestToken, http.StatusBadRequest},
 		{"a malformed body", http.MethodPost, []byte("{"), injectTestToken, http.StatusBadRequest},
 	} {
@@ -146,8 +180,8 @@ func TestThePlantRefusesWhatItCannotKeep(t *testing.T) {
 			}
 		})
 	}
-	if _, _, ok := r.g.reports.latest(injectKeyPrefix + "eval-plant-4"); ok {
-		t.Fatal("a refused plant kept a report")
+	if _, _, ok := r.g.planted.latest(injectKeyPrefix + "eval-plant-4"); !ok {
+		t.Fatal("the plant at the cap was not kept")
 	}
 }
 
@@ -163,7 +197,7 @@ func TestThePlantCannotReachAnotherBackendsConversation(t *testing.T) {
 		if status != http.StatusBadRequest {
 			t.Errorf("plant on %q: status %d, want 400", key, status)
 		}
-		if _, _, ok := r.g.reports.latest(key); ok {
+		if _, _, ok := r.g.planted.latest(key); ok {
 			t.Errorf("a report was kept under %q", key)
 		}
 	}

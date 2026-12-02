@@ -23,7 +23,10 @@ import (
 // install arms (A2A_INJECT_LISTEN and its token, rendered by the operator
 // under its eval flag alone), and it answers 404 unless realMain handed the
 // door the gateway's report keeper (SetReportKeeper), which it does for an
-// armed door only. No other door or route can produce a planted report.
+// armed door only. No other door or route can produce a planted report: a
+// planted root is read from the plant route's own cache alone
+// (Gateway.planted), so even a report the notify route kept under a
+// planted-shaped root is not attached as one.
 
 const plantReportSuffix = "/plant-report"
 
@@ -32,10 +35,12 @@ const plantReportSuffix = "/plant-report"
 // the gateway gives a task, so a planted root names no task's chain.
 const plantRootPrefix = "planted-"
 
-// ReportKeeper keeps a report posted into a conversation under a root, for
-// the next human turn naming that root (gatewayConversations.KeepReport).
+// ReportKeeper keeps a planted report under its root, for the next human
+// turn naming that root, in a cache of its own apart from the reports the
+// notify route keeps (gatewayConversations.KeepPlantedReport), so plants
+// can never evict a real conversation's kept report.
 type ReportKeeper interface {
-	KeepReport(conversation, root, text string)
+	KeepPlantedReport(conversation, root, text string)
 }
 
 // plantReportRequest is the POST /conversations/<key>/plant-report body.
@@ -101,7 +106,7 @@ func (a *InjectAdapter) handlePlantReport(w http.ResponseWriter, r *http.Request
 	root := plantRootPrefix + randHex(messageIDHexWidth)
 	// Kept first, then the entry: a reader that sees the entry can send the
 	// turn under it at once.
-	keeper.KeepReport(key, root, req.Text)
+	keeper.KeepPlantedReport(key, root, req.Text)
 	messageID, err := a.PostNotifyFrame(key, "", req.Text, root, true, false)
 	if err != nil {
 		injectError(w, http.StatusInternalServerError, "transcript entry: "+err.Error())

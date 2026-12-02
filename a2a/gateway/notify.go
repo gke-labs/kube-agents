@@ -1673,6 +1673,12 @@ func (c gatewayConversations) KeepReport(conversation, root, text string) {
 	c.g.reports.put(conversation, root, text)
 }
 
+// KeepPlantedReport keeps a report the inject door's plant route planted,
+// under the root it minted, in the plant route's own cache (ReportKeeper).
+func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
+	c.g.planted.put(conversation, root, text)
+}
+
 func (c gatewayConversations) Post(conversation, text string) (string, error) {
 	return c.poster.Post(conversation, text)
 }

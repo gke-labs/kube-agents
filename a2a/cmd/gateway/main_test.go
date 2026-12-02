@@ -339,11 +339,11 @@ func TestTheInjectRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
 	}
 }
 
-// keepingConversations is stubConversations that also keeps reports, as the
-// gateway's own conversations do.
+// keepingConversations is stubConversations that also keeps planted
+// reports, as the gateway's own conversations do.
 type keepingConversations struct{ stubConversations }
 
-func (keepingConversations) KeepReport(string, string, string) {}
+func (keepingConversations) KeepPlantedReport(string, string, string) {}
 
 // TestThePlantRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
 // plant route's gate: the door's plant route stays refused (404) until

@@ -244,6 +244,11 @@ type Gateway struct {
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
+	// planted holds the reports the inject door's eval-only plant route
+	// kept (inject_plant.go), apart from reports so a plant can never evict
+	// a report the notify route kept for a real conversation; a turn naming
+	// a planted root reads it here alone (relayedReport).
+	planted pushedReports
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
