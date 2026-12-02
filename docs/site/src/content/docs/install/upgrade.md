@@ -514,7 +514,7 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
 one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
 server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
-and on a bus that has been provisioned the operator never restarts a server for this, so check the
+and on a bus that has been provisioned the operator never restarts a server for this. So check the
 bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or restarts, or the
 pods' age shows it. Wait for the roll to finish first, then read each server's own view:
 
