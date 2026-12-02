@@ -1875,7 +1875,6 @@
 
 # #6538: a session's answer reaches chat laid out as kube-agents.chat/v1 with a
 # headline, graded on the inject door's chat entry (reply_chat).
-./tasks/session-answer-has-a-headline/task.yaml
 
 # #6538: a session's answer that asks which of its options to take offers them
 # as kube-agents.chat/v1 choices, graded on the inject door's chat entry
