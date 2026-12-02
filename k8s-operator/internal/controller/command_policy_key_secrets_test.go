@@ -20,47 +20,37 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"strings"
 	"testing"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// commandPolicySource is the broker's command policy, whose
-// OPERATOR_KEY_SECRET_SUFFIXES names the Secrets A2ACredentialSecretNames
-// lists, by suffix.
-const commandPolicySource = "../../../agents/platform/scripts/command_policy.py"
+// commandPolicyTests is the broker command policy's tests, whose
+// OPERATOR_KEY_SECRET_NAMES are the Secrets A2ACredentialSecretNames renders
+// for a PlatformAgent named "agent", each of whose reads they check is refused.
+const commandPolicyTests = "../../../agents/platform/scripts/test_command_policy.py"
 
-// TestCommandPolicyNamesEveryOperatorKeySecret keeps the command policy's
-// suffix list equal to A2ACredentialSecretNames, so a Secret added there is
-// named in the policy too.
+// TestCommandPolicyNamesEveryOperatorKeySecret keeps the command policy
+// tests' key Secret list equal to A2ACredentialSecretNames, so a Secret added
+// there has its reads checked as refused too.
 func TestCommandPolicyNamesEveryOperatorKeySecret(t *testing.T) {
-	raw, err := os.ReadFile(commandPolicySource)
+	raw, err := os.ReadFile(commandPolicyTests)
 	if err != nil {
-		t.Fatalf("reading %s: %v", commandPolicySource, err)
+		t.Fatalf("reading %s: %v", commandPolicyTests, err)
 	}
-	block := regexp.MustCompile(`(?s)OPERATOR_KEY_SECRET_SUFFIXES: tuple\[str, \.\.\.\] = \((.*?)\n\)`).FindSubmatch(raw)
+	block := regexp.MustCompile(`(?s)\nOPERATOR_KEY_SECRET_NAMES = \((.*?)\n\)`).FindSubmatch(raw)
 	if block == nil {
-		t.Fatalf("%s: OPERATOR_KEY_SECRET_SUFFIXES not found", commandPolicySource)
+		t.Fatalf("%s: OPERATOR_KEY_SECRET_NAMES not found", commandPolicyTests)
 	}
-	var policy []string
+	var tested []string
 	for _, m := range regexp.MustCompile(`"([^"]+)"`).FindAllSubmatch(block[1], -1) {
-		policy = append(policy, string(m[1]))
+		tested = append(tested, string(m[1]))
 	}
+	operator := slices.Clone(agentv1alpha1.A2ACredentialSecretNames("agent"))
 
-	const agent = "agent"
-	var operator []string
-	for _, name := range agentv1alpha1.A2ACredentialSecretNames(agent) {
-		suffix, ok := strings.CutPrefix(name, agent)
-		if !ok {
-			t.Fatalf("Secret %q does not start with the agent name", name)
-		}
-		operator = append(operator, suffix)
-	}
-
-	slices.Sort(policy)
+	slices.Sort(tested)
 	slices.Sort(operator)
-	if !slices.Equal(policy, operator) {
-		t.Errorf("command policy suffixes %v, want A2ACredentialSecretNames' %v", policy, operator)
+	if !slices.Equal(tested, operator) {
+		t.Errorf("command policy tests name %v, want A2ACredentialSecretNames' %v", tested, operator)
 	}
 }

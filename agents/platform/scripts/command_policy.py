@@ -877,51 +877,6 @@ _KUBECTL_SECRET_READ_MESSAGE = (
     + _ACTION_BOUNDARY_NOTICE
 )
 
-# The Secrets the operator generates for a PlatformAgent's bus and signing
-# keys, named `<agent><suffix>` (k8s-operator/api/v1alpha1
-# A2ACredentialSecretNames). A brokered kubectl read that names one of them as
-# a Secret is refused with its own rule id, ahead of the Secret-read and
-# raw-path rules that refuse the same commands; writes are refused earlier, by
-# kubernetes.read-only. `auth can-i` and events reads stay with the existing
-# rules: both return metadata only. The agent name is the install's, so a name
-# is matched by its suffix. TestCommandPolicyNamesEveryOperatorKeySecret
-# (k8s-operator) keeps this list equal to A2ACredentialSecretNames.
-KUBERNETES_OPERATOR_KEY_SECRET_RULE = "kubernetes.operator-key-secret-forbidden"
-OPERATOR_KEY_SECRET_SUFFIXES: tuple[str, ...] = (
-    "-a2a-task-signing-key",
-    "-a2a-session-signing-key",
-    "-a2a-callout-keys",
-    "-a2a-nats-creds",
-    "-a2a-nats-config",
-    "-a2a-nats-tls",
-    "-a2a-nats-ca",
-)
-_OPERATOR_KEY_SECRET_MESSAGE = (
-    "Commands that name one of the operator's own key Secrets are refused through the credential broker. "
-    + _ACTION_BOUNDARY_NOTICE
-)
-# Flags whose value is a namespace or a label selector, never a resource kind:
-# their values are not read for the Secret kind or a key Secret's name.
-_KEY_SECRET_IGNORED_VALUE_FLAGS = frozenset({"-n", "--namespace", "-l", "--selector"})
-# Flags whose value names the resource a command reads: an events `--for`
-# target and a `--raw` path. The Secret kind is read from these values and from
-# bare arguments, never from another flag's value, so a field selector's
-# `involvedObject.kind=Secret` or an output template does not name it.
-_KEY_SECRET_KIND_VALUE_FLAGS = frozenset({"--for", "--raw"})
-# Command flags that take a separate value, beyond kubectl's global ones in
-# _KUBECTL_FLAGS_WITH_VALUE, so that value is not read as a bare argument.
-_KEY_SECRET_COMMAND_FLAGS_WITH_VALUE = frozenset(
-    {"-o", "--output", "--field-selector", "--sort-by", "--template", "-L", "--label-columns", "--chunk-size"}
-)
-# What separates the parts of one kubectl argument that may each name a
-# resource: a comma-joined target list, a flag's or a selector's `=`/`==`,
-# and quotes or whitespace carried inside one argument.
-_RESOURCE_PART_SEPARATORS_RE = re.compile(r"[=,\s\"'`]+")
-# What separates the object names inside one argument: anything a Kubernetes
-# object name cannot hold, so `secret/<name>/`, `"<name>"` and a jsonpath
-# filter's `=="<name>"` each leave the name as one word.
-_OBJECT_NAME_SEPARATORS_RE = re.compile(r"[^a-z0-9.-]+")
-
 # `kubectl get --raw <path>` sends the path to the API server as it stands,
 # which is how the fleet collectors page a large kind 500 objects at a time
 # (collector_run.paged_list) instead of one `-A -o json` dump the broker's
@@ -1669,95 +1624,6 @@ def _names_secret_resource(target: str) -> bool:
     return False
 
 
-def _is_secret_kind(word: str) -> bool:
-    """Whether word, lowercased, is a spelling kubectl resolves to the Secret resource."""
-    return word in ("secret", "secrets") or word.startswith(("secret.", "secrets."))
-
-
-def _argument_names_secret_kind(text: str) -> bool:
-    """Whether one lowercased, percent-decoded argument names the Secret kind.
-
-    A part names it when it is a Secret spelling on its own (`secret`,
-    `involvedObject.kind=Secret`) or when a `/`-separated path in it has a
-    Secret spelling before its last segment (`secret/<name>`,
-    `secrets.v1./<name>`, `--from=secret/<name>`, `/api/v1/namespaces/<ns>/secrets/<name>`).
-    """
-    for part in _RESOURCE_PART_SEPARATORS_RE.split(text):
-        segments = part.split("/")
-        if _is_secret_kind(segments[0]) or any(_is_secret_kind(s) for s in segments[1:-1]):
-            return True
-    return False
-
-
-def _operator_key_secret_word(text: str) -> bool:
-    """Whether one lowercased, percent-decoded argument holds a word ending in an
-    operator key Secret suffix, after an agent name."""
-    for word in _OBJECT_NAME_SEPARATORS_RE.split(text):
-        word = word.rstrip(".")
-        for suffix in OPERATOR_KEY_SECRET_SUFFIXES:
-            if word.endswith(suffix) and len(word) > len(suffix):
-                return True
-    return False
-
-
-def _kubectl_operator_key_secret_refusal(argv: list[str], verb: tuple[str, ...]) -> Decision | None:
-    """Refuse a kubectl argv that names one of the operator's key Secrets.
-
-    The argv names one when some argument names the Secret kind and some
-    argument holds an object name ending in one of OPERATOR_KEY_SECRET_SUFFIXES.
-    Arguments are read lowercased and percent-decoded, so `Secret/<name>` and a
-    `--raw` path with `%2F` read as kubectl and the API server would. A name
-    ending in a suffix under another kind (`pod/<name>`, `configmap <name>`)
-    is not refused here, nor is a name that only holds a suffix in its middle.
-    """
-    if verb[:1] in (("auth",), ("events",)):
-        return None
-    # Every argument but a namespace or selector value is read for a key
-    # Secret's name; only bare arguments and the --for and --raw values are
-    # read for the Secret kind.
-    name_texts: list[str] = []
-    kind_texts: list[str] = []
-    value_of: str | None = None
-    for token in argv[1:]:
-        text = _percent_decode(token).lower()
-        if value_of is not None:
-            flag, value_of = value_of, None
-            if flag in _KEY_SECRET_IGNORED_VALUE_FLAGS:
-                continue
-            name_texts.append(text)
-            if flag in _KEY_SECRET_KIND_VALUE_FLAGS:
-                kind_texts.append(text)
-            continue
-        if token.startswith("-"):
-            flag, separator, value = token.partition("=")
-            if flag in _KEY_SECRET_IGNORED_VALUE_FLAGS:
-                value_of = None if separator else flag
-                continue
-            if not separator and (
-                flag in _KEY_SECRET_KIND_VALUE_FLAGS
-                or flag in _KUBECTL_FLAGS_WITH_VALUE
-                or flag in _KEY_SECRET_COMMAND_FLAGS_WITH_VALUE
-            ):
-                value_of = flag
-                continue
-            name_texts.append(text)
-            if separator and flag in _KEY_SECRET_KIND_VALUE_FLAGS:
-                kind_texts.append(_percent_decode(value).lower())
-            continue
-        name_texts.append(text)
-        kind_texts.append(text)
-    if not any(_operator_key_secret_word(text) for text in name_texts):
-        return None
-    if not any(_argument_names_secret_kind(text) for text in kind_texts):
-        return None
-    return Decision(
-        allowed=False,
-        rule_id=KUBERNETES_OPERATOR_KEY_SECRET_RULE,
-        message=_OPERATOR_KEY_SECRET_MESSAGE,
-        verb_tuple=verb,
-    )
-
-
 def _kubectl_secret_read_refusal(argv: list[str], verb: tuple[str, ...]) -> Decision | None:
     """Refuse Secret reads and file-sourced resource targets on brokered kubectl reads.
 
@@ -2230,9 +2096,6 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 verb_tuple=verb,
             )
         if verb in KUBECTL_READ_VERBS or verb[:1] in KUBECTL_READ_VERBS:
-            key_secret_refusal = _kubectl_operator_key_secret_refusal(argv, verb)
-            if key_secret_refusal is not None:
-                return key_secret_refusal
             # A read verb's `--raw` is the one target the verb table cannot
             # see; a write's is refused with the write, below.
             raw_refusal = _kubectl_raw_refusal(argv, verb)
