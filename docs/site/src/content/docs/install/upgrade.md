@@ -259,6 +259,7 @@ Before a move across several releases:
 The release notes list pull request titles only. A `!` before the colon marks a breaking change.
 0.10.0 and 0.11.0 have no `!` changes. The table also lists changes with no `!` that turn on something new for an existing install.
 A row labelled `pending` is for a change that had not shipped in a release when the row was written; the row is relabelled with the release number after the release ships. Rows run newest first, with `pending` rows on top, so the top of the table is what the newest release changed.
+After an upgrade whose row says it rolls the A2A bus, check that every server rejoined it ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
 
 <!-- For contributors: put a new `pending` row where its Change text sorts among the other `pending` rows,
 ignoring case, backticks and a `#<number>: ` prefix, not at the very top. Changes open at the same time then
@@ -507,6 +508,36 @@ namespace; an install that set `NAMESPACE` in `install.env` uses that one. `plat
 chart's default `platformAgent.name` value.
 
 The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-report.json`.
+
+### After an upgrade that rolls the bus
+
+An upgrade that changes the A2A bus's pod template, such as its image or its rendered `nats.conf`,
+restarts a three-server bus one server at a time. Each server rejoins the JetStream meta group as
+it comes back, usually within a minute. Rarely, a server stays outside the group after its restart,
+and `Ready` can still read `True`. On a bus that already holds streams, the operator doesn't restart
+a server for this
+([`A2ABusMetaGroup`](/kube-agents/operator/platformagent-crd/#status)), so check it yourself after
+an upgrade whose row says it rolls the bus:
+
+```bash
+kubectl get platformagent platform-agent -n kubeagents-system \
+  -o jsonpath='{.status.conditions[?(@.type=="A2ABusMetaGroup")].message}{"\n"}'
+```
+
+No output means every server is in the group. Otherwise the message names the server outside, for
+example
+`platform-agent-a2a-nats-2 is outside the JetStream meta group led by platform-agent-a2a-nats-1`.
+A message that names a leader means the other servers agree on it, so the rest of the bus keeps
+serving. If the same server is still named 10 minutes after its pod went `Ready`, delete that
+server's pod:
+
+```bash
+kubectl delete pod platform-agent-a2a-nats-2 -n kubeagents-system
+```
+
+The StatefulSet recreates it on the same volume, and it rejoins once it is `Ready`. Run the first
+command again: it prints nothing once the server is back in the group. A one-server bus has no meta
+group to rejoin and needs no check.
 
 ### Slack
 
