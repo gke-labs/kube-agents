@@ -867,6 +867,9 @@ func TestAPI_AServerThatStartsLateStillAnswers(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	late, err := held.listen()
 	if err != nil {
+		if !heldAddrIsExclusive {
+			t.Skipf("the port was taken in between: %v", err)
+		}
 		t.Fatalf("listen on the held address: %v", err)
 	}
 	stub.srv.Listener = late
