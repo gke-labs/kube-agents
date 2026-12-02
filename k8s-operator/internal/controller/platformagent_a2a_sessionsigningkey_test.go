@@ -238,9 +238,15 @@ func TestTheSessionSigningPublicKeyReachesTheBrokerWithTheSessionRole(t *testing
 			}
 			value, count := envValueCount(env, credentialProxySessionSigningKeysEnvVar)
 			_, audiences := envValueCount(env, "CREDENTIAL_PROXY_SESSION_AUDIENCE")
+			lifetime, lifetimes := envValueCount(env, credentialProxyTaskCredentialMaxLifetimeEnvVar)
 			if view == "true" {
 				if count != 1 || value != key.Public || audiences != 1 {
 					t.Errorf("%s = %q (x%d) beside %d session audiences, want the plain public key %q once", credentialProxySessionSigningKeysEnvVar, value, count, audiences, key.Public)
+				}
+				// The session gate's lifetime ceiling is rendered even with no
+				// profile caller, and once.
+				if want := a2aTaskCredentialMaxLifetimeEnv(agent).Value; lifetimes != 1 || lifetime != want {
+					t.Errorf("%s = %q (x%d), want the task-credential ceiling %q once", credentialProxyTaskCredentialMaxLifetimeEnvVar, lifetime, lifetimes, want)
 				}
 			} else if count != 0 || audiences != 0 {
 				t.Errorf("with no session view the broker has %s x%d and the session audience x%d", credentialProxySessionSigningKeysEnvVar, count, audiences)

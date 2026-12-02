@@ -5085,6 +5085,12 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// And the session-signing public key the session role's credential
 		// is verified against (platformagent_a2a_sessionsigningkey.go).
 		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// The session gate holds a session credential to the same lifetime
+		// ceiling as a task credential. The profile env carries it when there
+		// are profile callers; without them, render it here, once.
+		if profiles.SessionSigningPublic != "" && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
+			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+		}
 	}
 	// The MCP server's audience, under its flag on a mode-next install only
 	// (a2aMCPBrokerEnabled), so an install without it confers no mcp role.
