@@ -534,7 +534,13 @@ def verify(
     function for why each one exists. Every failure raises TaskCredentialError
     and returns nothing, and nothing is clamped: a credential asking for more
     than the ceiling is refused, not shortened.
+
+    ``trusted`` is the task-signing keys, a tuple or list. SessionKeys is
+    refused here, so the session-signing keys are trusted only by
+    verify_session.
     """
+    if not isinstance(trusted, (tuple, list)):
+        raise TaskCredentialError("the trusted keys are not a task-signing key list")
     if not trusted:
         raise TaskCredentialError("no task-signing key is trusted")
     if len(trusted) > MAX_TRUSTED_KEYS:
@@ -681,6 +687,88 @@ def verify(
             "or an interactive one naming its requester and nothing else, may omit it"
         )
     return claims
+
+
+# ---------------------------------------------------------------------------
+# The session-signing key (#5624, Track 7).
+# ---------------------------------------------------------------------------
+
+# taskcred.SessionSigningKeysEnv: the session-signing public keys, in
+# A2A_TASK_SIGNING_PUBLIC_KEYS's format.
+SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
+
+
+@dataclass(frozen=True)
+class SessionKeys:
+    """The trusted session-signing public keys (taskcred.SessionKeys).
+
+    A separate keypair from the task-signing key, in the same format. It signs
+    one shape, the claims-only credential for a person's own turn on a session
+    pod, and only verify_session trusts it: verify refuses this type, and
+    verify_session takes nothing else, so neither key set verifies the
+    other's credentials.
+    """
+
+    keys: tuple[str, ...] = ()
+
+    def overlaps(self, task_keys: Iterable[str]) -> bool:
+        """Whether a session-signing key is also a trusted task-signing key."""
+        return any(key in self.keys for key in task_keys)
+
+
+def parse_session_keys(raw: str | None) -> SessionKeys:
+    """A2A_SESSION_SIGNING_PUBLIC_KEYS, read as parse_trusted_keys reads its list."""
+    try:
+        return SessionKeys(keys=parse_trusted_keys(raw or ""))
+    except TaskCredentialError as exc:
+        raise TaskCredentialError(f"session-signing keys: {exc}") from exc
+
+
+def verify_session(
+    token: str,
+    trusted: SessionKeys,
+    now: float,
+    max_lifetime: float,
+    skew: float = SKEW_SECONDS,
+) -> TaskClaims:
+    """Check a session credential and return its claims (taskcred.VerifySession).
+
+    verify against the session-signing keys alone, then the claims-only shape
+    and nothing else: a credential with a target, a permit, a trigger or a
+    scheduled run is refused whatever key signed it. Binding it to the caller
+    is bind_session's.
+    """
+    if not isinstance(trusted, SessionKeys):
+        raise TaskCredentialError("the trusted keys are not session-signing keys")
+    if not trusted.keys:
+        raise TaskCredentialError("no session-signing key is trusted")
+    try:
+        claims = verify(token, trusted.keys, now, max_lifetime, skew)
+    except TaskCredentialError as exc:
+        raise TaskCredentialError(f"session credential: {exc}") from exc
+    if not claims.claims_only:
+        raise TaskCredentialError(
+            "a session credential must be claims-only: a requester and interactive, "
+            "with no target, permit, trigger or scheduled run"
+        )
+    return claims
+
+
+def bind_session(claims: TaskClaims, *, pod: str, pod_uid: str, profile: str) -> None:
+    """Refuse a verified session credential that is not this caller's.
+
+    ``pod`` and ``pod_uid`` come from the TokenReview of the caller's projected
+    token, never from the request, as bind's do. ``profile`` is the session
+    profile the gateway runs every session turn as. The tier is the
+    requester's at turn start, which the broker has no record of to compare;
+    verify has held it to a label that is not REPORT_TIER.
+    """
+    if not pod or claims.pod != pod:
+        raise TaskCredentialError("session credential is for another pod")
+    if not pod_uid or claims.pod_uid != pod_uid:
+        raise TaskCredentialError("session credential is for another pod UID")
+    if claims.profile != profile:
+        raise TaskCredentialError("session credential is for another profile")
 
 
 def _run_claims(
