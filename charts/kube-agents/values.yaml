@@ -2565,3 +2565,42 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # Profiles of your own, one AgentProfile per entry. name is the profile's
+  # name, its address on the bus. An entry sets what the cluster profile above
+  # lets you set, plus parameters; only name, description and persona.image
+  # are required, and the rest defaults as shown. persona.image is your
+  # image's full reference, with a tag or a digest (a bare repository is
+  # refused), used as written: global.imageRegistry does not rewrite it.
+  # parameters repeats the list the persona image declares, in its order:
+  # the design has the worker refuse a task when the profile's list and the
+  # persona's differ, and nothing checks a custom profile's list for you.
+  # A name is a lowercase DNS label of at most 44 characters, and not one of
+  # tse, cluster, fleet-audit, platform or session. Off unless
+  # platformAgent.enabled, like the built-ins.
+  #
+  #   custom:
+  #     - name: finops
+  #       description: Answers cost questions from billing and usage data.
+  #       persona:
+  #         image: registry.example/personas/finops:1.0
+  #       harness:
+  #         image:
+  #           repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+  #           tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+  #         model: model-default
+  #         maxTurns: 90
+  #       allowedTiers:
+  #         - read
+  #       parameters: []
+  #       lifecycle:
+  #         activeDeadlineSeconds: 1800
+  #         ttlSecondsAfterFinished: 600
+  #       concurrency: 1
+  #       resources:
+  #         requests:
+  #           cpu: 250m
+  #           memory: 512Mi
+  #         limits:
+  #           cpu: "1"
+  #           memory: 2Gi
+  custom: []
