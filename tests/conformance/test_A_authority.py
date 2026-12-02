@@ -2148,7 +2148,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             'NOT (resource.type="k8s_container" AND '
             'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
         )
-        excluded = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+        excluded = (
+            'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+        )
         profile = cp.Principal(
             workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
             role=cp.CALLER_ROLE_PROFILE, task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
