@@ -395,7 +395,7 @@ func TestARefusedBuiltinWriteIsReportedNotFatal(t *testing.T) {
 func TestASuspendTheOperatorAppliedFollowsTheRowOnceTheOverrideGoes(t *testing.T) {
 	row := builtinTestRow("compliance-audit", nil)
 	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true})
-	g := newBuiltinRig(t, agent, nil)
+	g := newBuiltinRig(t, agent, []builtinSchedule{row})
 	g.r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }
 	g.pass(t)
 	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
@@ -433,7 +433,7 @@ func TestAHeldSquatterIsNotHammered(t *testing.T) {
 	squatter.DeletionTimestamp = &now
 	squatter.Finalizers = []string{"example.com/hold"}
 	deletes := 0
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, squatter).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, squatter, builtinTestProfile(agent)).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			deletes++
 			return cl.Delete(ctx, obj, opts...)
@@ -454,7 +454,7 @@ func TestAHeldSquatterIsNotHammered(t *testing.T) {
 func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) {
 	agent := builtinTestAgent()
 	creates := 0
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, userSchedule("compliance-audit")).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, userSchedule("compliance-audit"), builtinTestProfile(agent)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
@@ -476,7 +476,7 @@ func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) 
 	owned := builtinTestAgent()
 	g := newBuiltinRig(t, owned, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
 	g.pass(t)
-	conflicting := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(owned).
+	conflicting := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(owned, builtinTestProfile(owned)).
 		WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("stale"))
 		}}).Build()
@@ -891,4 +891,10 @@ func TestABuiltinIsNotRenderedAndNothingIsReadWhenProfilesAreMarkedUnreadable(t 
 	if len(list.Items) != 0 {
 		t.Errorf("schedules %v rendered with profiles marked unreadable", list.Items)
 	}
+}
+
+// builtinTestProfile is the fleet-audit AgentProfile builtinTestRow's rows run on, for a test
+// that builds its own client: a row renders only where its profile is installed.
+func builtinTestProfile(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.AgentProfile {
+	return &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
 }
