@@ -259,7 +259,11 @@ read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
-verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
+verifier's permit runs the task without them (#5624, Track 7). So does a block with no
+`runClaims` against a grant binding some, as an older dispatcher's request carries none: the
+verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
+every claimed run on an install that skipped or rolled back past the release that forwards them.
+A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
 only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
@@ -947,9 +951,35 @@ unchanged, and a worker that predates the part ignores it.
 - `roundsMax` is how many `delegate` requests a profile task may make, the gateway's
   `A2A_DELEGATION_ROUNDS_MAX`. Only a profile task's list carries it, and only when it is over one;
   absent means one. It is at most 16 (`lib.DelegateRoundsCeiling`). The gateway holds the setting to
-  one until a profile task's later rounds ship, so no list carries it yet.
+  one until a later change lifts it (the worker already takes later rounds), so no list carries it yet.
 - A reader that finds a part breaking these bounds ignores it (`lib.DelegateTargetsOf`), as though
   the turn carried none.
+
+**Session turn credential.** A task submitted to a conversation's own session pod may carry
+`{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
+task, on the submission rather than the pod, because one session pod can serve several people in a
+thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
+(`requester` and `interactive`, no target), and that change also decides how a steer from another
+person into the task is handled while the file is there. The session worker writes the token,
+mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
+that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
+and gets neither). The worker names that variable to the task's harness. The name is its own, not
+the profile task token's `CREDENTIAL_PROXY_TASK_TOKEN_FILE`, so the broker client's profile-task
+mode never switches on for a session task. That variable is withheld from every session task.
+
+Every task removes any file already there before it starts, and the worker removes the task's file
+when the task ends, however it ends. A warm or restarted worker removes a file left there before
+it waits. A task without the part runs with no file, and its harness isn't told the variable, so
+it runs exactly as before. Today's broker client doesn't send a credential with no target outside
+the audit-report routes, so it sends none of these yet; the route that reads one will make it.
+
+- The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
+  ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
+  holds only `token`.
+- A reader decodes it strictly (`lib.SessionTurnCredentialOf`): an unknown field, another key, a
+  token out of shape or past the cap, or a second part is refused, and the worker runs the turn as
+  one without a credential.
+- The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
@@ -1017,11 +1047,12 @@ report up by the conversation alone.
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
 carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
-with `reply_to` on a console post; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
+with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
+channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
 report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
-root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack or
-Google Chat thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
+root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
+Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
 report kept for the thread's key, after which the gateway forgets the reports that turn read
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup

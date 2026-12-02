@@ -284,12 +284,16 @@ The rules that keep this safe:
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
   one of those constant names still holds the project's name inside it and isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
-  `owner/repo@<sha>` or in a forge URL (`/blob/<sha>/`), since each pool project's repository has
-  its own history; the fleet audit's clone directory, `declared-intent-` and eight random
-  characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
-  literal. An answer that quotes a bound commit anywhere is served with this run's commit. One
-  that holds a longer or shorter form of it than the request does (`c99b1ab` for
-  `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
+  any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
+  `inspect-repository`, decision memory and the API deprecation scan print), since each pool
+  project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
+  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
+  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
+  placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
+  anywhere is served with this run's commit. One that holds a longer or shorter form of it than
+  the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,

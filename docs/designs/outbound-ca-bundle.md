@@ -17,9 +17,8 @@ PEM certificates. `spec.proxy` already requires a proxy URL, so a bundle with no
 written; the bundle also requires `httpsProxy`, because a proxy for plain HTTP alone re-signs
 nothing.
 
-The pods that trust it are the four the proxy setting reaches: the credential broker, the A2A
-gateway, the Teams inbound receiver and LiteLLM. A fifth, `kube-proxy`, follows in a later change
-([`kube-proxy`](#kube-proxy)). The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
+The pods that trust it are the ones the proxy setting reaches: the credential broker, the A2A
+gateway, the Teams inbound receiver, LiteLLM and `kube-proxy` ([`kube-proxy`](#kube-proxy)). The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
 re-signs every host. The bundle is added to the public CAs, so a host on `noProxy` that shows a
 public certificate keeps working.
 
@@ -28,7 +27,7 @@ An install that sets no bundle renders the same objects as before.
 ## What trusting the bundle means
 
 Whoever holds the private key of a CA in the bundle can present a certificate for any host name
-to these four pods, and so read and change their outside calls, including the ones that carry
+to these pods, and so read and change their outside calls, including the ones that carry
 the forge, chat and cloud credentials. For the company that runs the proxy this is the purpose.
 It is wider than any trust the install grants today, so the setting is guarded:
 
@@ -41,7 +40,7 @@ It is wider than any trust the install grants today, so the setting is guarded:
 
 ## How each pod is made to trust it
 
-The four pods take a CA in three different ways. Each line below was measured in the image named,
+The pods take a CA in three different ways. Each line below was measured in the image named,
 against an HTTPS server signed by a test CA and against a public site.
 
 | Pod                         | Image                               | What works                                                                                        |
@@ -76,7 +75,9 @@ read-only:
   with every Secret-backed volume dropped. It keeps the proxy variables, so it keeps this one
   Secret volume, by name: the bundle holds public certificates, and a brokered command sent
   through the proxy fails on the certificate without it.
-- The gateway and the Teams receiver take a volume and one variable. No file is built.
+- The gateway, the Teams receiver and `kube-proxy` take a volume and one variable. No file is
+  built. `kube-proxy` is the same Go image family as the first row of the table; it was measured
+  on an install, not in the table's run.
 - The `agent-api-auth` container in the agent's pod runs from the broker's image; it gets no
   proxy variables and gets no bundle.
 
@@ -88,11 +89,7 @@ and `ghes-ca`, so it cannot collide with a per-forge bundle or the bus CA.
 ## `kube-proxy`
 
 `<agent>-kube-proxy` also calls out of the cluster: the GKE API, Google's token endpoints and the
-fleet control planes. It takes neither `spec.proxy` nor the bundle today, and with a proxy set
-its requests bypass the proxy.
-
-It gets both. That is built in a follow-up change and not in this design's build, because it
-starts with the proxy variables, which that build does not touch:
+fleet control planes. It takes both `spec.proxy` and the bundle:
 
 - The operator sets `spec.proxy`'s variables on it, with the same built-in `NO_PROXY`. Its
   NetworkPolicy limits ingress only, so it takes no egress rule for the proxy.
@@ -104,7 +101,8 @@ starts with the proxy variables, which that build does not touch:
 ### A fleet cluster reached by IP address
 
 The bundle does not fix one case. `kube-proxy` and the broker's `kubectl` reach a fleet cluster's
-API server by its DNS endpoint or by an IP address. By DNS endpoint, the server's certificate is
+API server by its DNS endpoint or by an IP address. `kube-proxy` reaches the install's own
+cluster the same way when the agent names it by its `gke_` ID, so what follows holds for it too. By DNS endpoint, the server's certificate is
 checked against the system roots, which the bundle adds to. By IP address, it is checked against
 that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails whatever the bundle
 holds.
@@ -151,7 +149,7 @@ Other options considered and not chosen:
 ## Open points for the build
 
 - Rotation: Go reads its roots once and the combined files are written at start, so a changed
-  Secret takes effect on a restart. Whether the operator rolls the four pods on a change, or the
+  Secret takes effect on a restart. Whether the operator rolls the pods on a change, or the
   docs tell the installer to, is decided in the build.
 - A forge with both bundles: git's per-host `http.<url>.sslCAInfo` takes precedence over the
   host-less one. The build must show a forge that names its own CA still verifies through the
@@ -167,9 +165,11 @@ Other options considered and not chosen:
 
 ## Tests
 
-- Operator unit tests: the volume, the mount and the variables on the broker, the gateway and the
-  Teams receiver; nothing on any container of the agent's pod; no change with no bundle set; a
+- Operator unit tests: the volume, the mount and the variables on the broker, the gateway, the
+  Teams receiver and `kube-proxy`; nothing on any container of the agent's pod; no change with no bundle set; a
   bundle beside a per-forge `caBundleRef` with distinct volume names.
+- `kube-proxy`'s own tests: its Container API client and its cluster transports keep the
+  environment's proxy function, and a DNS endpoint's transport names no roots of its own.
 - Chart tests: LiteLLM's init container, volume and variables; the value reaching the
   `PlatformAgent`; no change with no bundle set. The kustomize copy of LiteLLM gets no bundle.
 - Admission: the field refused without `httpsProxy`.

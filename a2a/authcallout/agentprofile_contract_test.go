@@ -56,7 +56,7 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		t.Fatalf("the operator's rendered profiles map does not parse: %v", err)
 	}
 	want := map[string]string{
-		"provision": "", "session": NarrowingPod, "agent": "", "verifier": "",
+		"provision": "", "kv-compact": "", "session": NarrowingPod, "agent": "", "verifier": "",
 		"operator": "", "profile-auditor-read": NarrowingProfile, "profile-cluster-a-read": NarrowingProfile,
 		// The AgentProfile dispatcher, rendered by default, with its
 		// per-profile grants bucketed by default (#5381).

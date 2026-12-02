@@ -11,7 +11,10 @@ import (
 // space, or -1 when there is none.
 func printableOnly(s string) rune {
 	for _, r := range s {
-		if r != ' ' && !unicode.IsPrint(r) {
+		if r != ' ' && (!unicode.IsPrint(r) ||
+			unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) ||
+			unicode.Is(unicode.Variation_Selector, r) ||
+			r == '\u2800') {
 			return r
 		}
 	}
@@ -34,6 +37,11 @@ func TestAStepTitleDropsAnArgumentsNonPrintingCharacters(t *testing.T) {
 		{"read_file", map[string]any{"path": "/scratch/invoice\u202egpj.exe"}, "Reading scratch/invoicegpj.exe."},
 		{"write_file", map[string]any{"path": "/scratch/\x1b[31mred\x1b[0m.txt"}, "Writing scratch/[31mred[0m.txt."},
 		{"search_files", map[string]any{"pattern": "*.ya\u200bml"}, "Inspecting workspace files (*.yaml)."},
+		{"tool_search", map[string]any{"query": "list\u034fclusters"}, "Searching available tools (listclusters)."},
+		{"tool_search", map[string]any{"query": "list\ufe0fclusters"}, "Searching available tools (listclusters)."},
+		{"tool_search", map[string]any{"query": "list\u115fclusters"}, "Searching available tools (listclusters)."},
+		{"tool_search", map[string]any{"query": "list\u3164clusters"}, "Searching available tools (listclusters)."},
+		{"tool_search", map[string]any{"query": "list\u2800clusters"}, "Searching available tools (listclusters)."},
 		{"tool_search", map[string]any{"query": "list\r\nclusters"}, "Searching available tools (list clusters)."},
 		{"skill_view", map[string]any{"name": "gke-\u2066triage"}, "Loading skill gke-triage."},
 		{"mcp__gke__get_cluster", map[string]any{"name": "seeded\u200b-a"}, "Inspecting GKE cluster seeded-a."},
@@ -121,10 +129,30 @@ func TestAStepTitleGetsTheTasksFullScrubBeforeItsCap(t *testing.T) {
 	query := strings.Repeat("q", toolSearchQueryCap-7) + seenValue
 	check("tool_search title", describePlannedTool("tool_search", map[string]any{"query": query}, &a.secrets))
 	check("shell title", describePlannedTool("terminal", map[string]any{"command": "kubectl get pods", "cluster": seenValue}, &a.secrets))
-	// A seen value split by a zero-width character: the strip comes before
-	// the scrub, so the scrub sees it whole.
-	split := seenValue[:4] + "\u200b" + seenValue[4:]
-	check("zero-width split title", describePlannedTool("read_file", map[string]any{"path": "/scratch/" + split}, &a.secrets))
+	// A seen value split by a zero-width character, a default-ignorable
+	// code point, or a blank character: the strip comes before the scrub,
+	// so the scrub sees it whole.
+	for _, tc := range []struct {
+		name string
+		char string
+	}{
+		{"zero-width space", "\u200b"},
+		{"combining grapheme joiner", "\u034f"},
+		{"variation selector-16", "\ufe0f"},
+		{"Hangul choseong filler", "\u115f"},
+		{"Hangul filler", "\u3164"},
+		{"braille pattern blank", "\u2800"},
+	} {
+		split := seenValue[:4] + tc.char + seenValue[4:]
+		readTitle := describePlannedTool("read_file", map[string]any{"path": "/scratch/" + split}, &a.secrets)
+		if strings.Contains(readTitle, seenValue[:4]) || strings.Contains(readTitle, seenValue[4:]) || printableOnly(readTitle) != -1 {
+			t.Errorf("%s split read_file title = %q, carries seen value fragment or non-printing character", tc.name, readTitle)
+		}
+		toolTitle := describePlannedTool("tool_search", map[string]any{"query": split}, &a.secrets)
+		if strings.Contains(toolTitle, seenValue[:4]) || strings.Contains(toolTitle, seenValue[4:]) || printableOnly(toolTitle) != -1 {
+			t.Errorf("%s split tool_search title = %q, carries seen value fragment or non-printing character", tc.name, toolTitle)
+		}
+	}
 	raw, _ := json.Marshal(map[string]any{"path": "/scratch/" + seenValue})
 	check("entry title", a.entryTitleLocked("call-1", "read_file", raw))
 	longTitle := "Inspect " + strings.Repeat("n", shortCardTitleCap-15) + " " + seenValue

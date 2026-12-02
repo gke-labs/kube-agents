@@ -125,7 +125,10 @@ const (
 	a2aSessionStateBucket  = "session-state"
 	a2aFeedbackBucket      = "feedback"
 	a2aPeopleBucket        = "people"
-	a2aKVStreamPrefix      = "KV_"
+	// a2aScheduledReportsBucket is lib.ScheduledReportsBucket: a schedule
+	// trigger's finished runs, written by the gateway alone.
+	a2aScheduledReportsBucket = "SCHEDULED_REPORTS"
+	a2aKVStreamPrefix         = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -543,13 +546,13 @@ const (
 	// the gateway under the same name: how many delegate requests one
 	// profile task may make (the gateway's delegation.rounds rule, #6789).
 	// The chart sets it from operator.delegation.roundsMax. Rendered
-	// explicitly at 1, the only value supported until a profile task's later
-	// rounds land: the operator refuses any other value, logging why at
+	// explicitly at 1, the only value supported for now (lifting it is a
+	// later change): the operator refuses any other value, logging why at
 	// startup (ValidateA2ADelegationRoundsMax) and rendering 1, and the
 	// gateway clamps one over 1 the same way.
 	a2aDelegationRoundsMaxEnvVar = "A2A_DELEGATION_ROUNDS_MAX"
 	// a2aDelegationRoundsSupported is the one value a2aDelegationRoundsMax
-	// renders until rounds past the first are supported.
+	// renders for now.
 	a2aDelegationRoundsSupported = 1
 	// a2aCardStopTimeout is the gateway's default wait for a card-stop
 	// control, rendered explicitly: above the bridge's worst case for one
@@ -925,6 +928,9 @@ const (
 	// a2aProvisionContainerName is the Job pod's one container, named because
 	// the report reader looks its termination state up by name.
 	a2aProvisionContainerName = "provision"
+	// a2aProvisionInboxPrefix is the inbox every connection as provision
+	// passes the CLI, the one its subscribe grant covers.
+	a2aProvisionInboxPrefix = "_INBOX.provision"
 	// a2aProvisionReportAnnotation is stamped on the provision Job once its
 	// report has been read, so the Event fires once per Job run and not on
 	// every pass that sees the same completed Job; the value says what was
@@ -2273,7 +2279,7 @@ var a2aWildcardListenHosts = map[string]bool{"": true, "0.0.0.0": true, "::": tr
 var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
-	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS",
+	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2544,6 +2550,13 @@ func a2aAgentJetStreamGrants() []string {
 //     CONSUMER.DELETE for the desk's watch and the purge's key list. Put and
 //     Delete are publishes on $KV.people.>.
 //
+//   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
+//     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
+//     DIRECT.GET for the run's record, read back before each write so a
+//     redelivered terminal never posts twice. No consumer verb: the gateway
+//     lists no keys. Create and Update are publishes on
+//     $KV.SCHEDULED_REPORTS.>.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2626,6 +2639,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvSessionState := a2aKVStreamPrefix + a2aSessionStateBucket
 	kvFeedback := a2aKVStreamPrefix + a2aFeedbackBucket
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
+	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2646,6 +2660,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvPeople + ".>",
 		"$JS.API.CONSUMER.CREATE." + kvPeople + ".>",
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
+		"$JS.API.STREAM.INFO." + kvScheduledReports,
+		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 	}
 }
 
@@ -3904,6 +3920,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: "provision",
 					}}},
+					// The session-state compact Job's pods, the
+					// kv-compact principal on an hourly schedule
+					// (platformagent_a2a_kv_compact.go).
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: a2aKVCompactComponent,
+					}}},
 					// The bus migration's Jobs and pods
 					// (platformagent_a2a_bus_migration.go). Reaching the port
 					// grants nothing: each authenticates as its run's
@@ -4037,7 +4060,6 @@ if ! $NATS consumer info TASKS ` + a2aGatewayRelayDurable + ` --json 2>/dev/null
   exit 1
 fi`
 	}
-	server := a2aNATSAddress(agent)
 	// The reserve the refusal quotes is this CR's, not the default table's:
 	// a CR that declares a bridge at 6 is told the 44 it was sized for, and
 	// a CR that declares more workers than the bridge's default is told the
@@ -4229,7 +4251,7 @@ BUS_TOKEN="$(cat ` + a2aBusTokenPath + `/` + a2aBusTokenFile + `)"
 # lands on an inbox, and this principal may only subscribe under
 # _INBOX.provision.> — the CLI's default _INBOX.<nuid> would be refused and
 # every call would time out.
-NATS="nats --server ` + a2aNATSTLSScheme + server + ` --tlsca ` + a2aNATSCAFile() + ` --user ${BUS_USER} --password ${BUS_TOKEN} --inbox-prefix=_INBOX.provision"
+NATS="` + a2aBusCLICommand(agent, a2aProvisionInboxPrefix) + `"
 
 # max_consumers caps each stream. Consumer durability is a request-body
 # field, so no permission list can hold web to ephemeral ones (see the web user
@@ -4420,6 +4442,20 @@ $NATS kv info people        >/dev/null 2>&1 || $NATS kv add people --history=1 -
 # dispatcher reads expiry from each record, so a restarted one can still read
 # every lease it has to re-adopt or fail.
 $NATS kv info PROFILE_LEASES >/dev/null 2>&1 || $NATS kv add PROFILE_LEASES --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864
+
+# SCHEDULED_REPORTS: one record per finished run of a schedule trigger, the
+# report and whether and where it was posted (a2a/gateway/scheduled_reports.go;
+# docs/designs/scheduling-on-profiles.md section 4). Written only by the
+# gateway, before any post, so a run is on record whether it posts or not.
+# History 1: each record moves through its statuses in place, and only the
+# last is read. It is the durable record later readers enumerate, so the max
+# age is long, 90 days, rather than none: KV is discard=new, and a bucket with
+# no age would fill and refuse every later run's record, which posts nothing.
+# The gateway cuts a report at 24KiB, and a value is capped at 256KiB, room
+# for that report's JSON escaping at its worst; a full-size record is about
+# 25KB, so 256MiB holds about ten thousand, over a hundred runs a day for the
+# 90 days.
+$NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=2160h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -4856,82 +4892,106 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: a2aLabels(agent, "provision")},
-				Spec: corev1.PodSpec{
-					ImagePullSecrets: resolveImagePullSecrets(agent.Spec.Deployment),
-					RestartPolicy:    corev1.RestartPolicyNever,
-					// Its own ServiceAccount, holding no RBAC at all: the
-					// token exists to authenticate to the bus, not to talk to
-					// the API server. Automount stays off and the bus token is
-					// an explicit projected volume, so the only credential in
-					// this pod is the audience-bound one it actually needs.
-					ServiceAccountName:           a2aProvisionServiceAccountName(agent),
-					AutomountServiceAccountToken: ptr.To(false),
-					SecurityContext: &corev1.PodSecurityContext{
-						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(int64(1000)),
-					},
-					// The nats CLI wants a writable HOME for its context
-					// directory even when every call passes --server, so the
-					// hardened read-only root needs somewhere to point it.
-					Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent), {
-						Name:         "tmp",
-						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(a2aProvisionTmpSizeLimit))}},
-					}},
-					Containers: []corev1.Container{{
-						Name:            a2aProvisionContainerName,
-						Image:           a2aProvisionImage(),
-						Command:         []string{"sh", "-c", script},
-						SecurityContext: hardenedSecurityContext(),
-						Resources:       a2aProvisionResources(),
-						// nats-box ships WORKDIR /root and declares no USER,
-						// so it expects to run as root (measured with
-						// `crane config` on 0.14.5). The pod above runs it as
-						// 1000, which cannot so much as stat a 0700 root-owned
-						// directory: the Job died on "stat .: permission
-						// denied" after printing its provisioning JSON, and a
-						// fresh next install came up with a healthy bus and no
-						// streams at all (#1259).
-						//
-						// An image's WORKDIR is chosen for the user that image
-						// expects, so a render overriding the user owns the
-						// working directory too. See hardenedSecurityContext().
-						// This container wants a writable one rather than
-						// merely a traversable one, because it is also the nats
-						// CLI's HOME.
-						WorkingDir: a2aProvisionWritablePath,
-						Env: []corev1.EnvVar{{
-							Name: "HOME", Value: a2aProvisionWritablePath,
-						}, {
-							Name: "XDG_CONFIG_HOME", Value: a2aProvisionWritablePath,
-						}, {
-							// The ServiceAccount this Job claims to be.
-							// Unverified by construction: the callout
-							// derives the real identity from the TokenReview
-							// and never reads this. It is here so the
-							// connection is legible in a server-side log,
-							// not as any part of the decision.
-							Name:  "BUS_USER",
-							Value: a2aServiceAccountName(agent.Namespace, a2aProvisionServiceAccountName(agent)),
-						}, {
-							// Every stream and bucket the script creates takes
-							// this, never a literal: one copy per server, up to
-							// three (a2aStreamReplicas).
-							Name:  a2aStreamReplicasEnv,
-							Value: strconv.Itoa(a2aStreamReplicas(agent)),
-						}},
-						VolumeMounts: []corev1.VolumeMount{
-							{Name: "tmp", MountPath: a2aProvisionWritablePath},
-							a2aBusTokenVolumeMount(),
-							a2aNATSCABundleMount(),
-						},
-					}},
-				},
+				Spec: a2aBusJobPodSpec(agent, a2aProvisionContainerName, a2aProvisionServiceAccountName(agent), a2aProvisionResources(), script, corev1.EnvVar{
+					// Every stream and bucket the script creates takes
+					// this, never a literal: one copy per server, up to
+					// three (a2aStreamReplicas).
+					Name:  a2aStreamReplicasEnv,
+					Value: strconv.Itoa(a2aStreamReplicas(agent)),
+				}),
 			},
 		},
 	}
 	job.Name = a2aProvisionJobName(agent, job.Spec)
 	return job
+}
+
+// a2aBusJobPodSpec is the pod the operator's nats-box Jobs run: the provision
+// Job's and the session-state compact's (buildA2ASessionStateCompactJob). One
+// container named container running command under sh, as serviceAccount,
+// which is also the BUS_USER it claims, with the bus token projected, the bus
+// CA mounted and a writable HOME for the CLI; extraEnv follows the shared
+// variables. The provision Job's name digests this spec, so a change here
+// re-runs provisioning on every install, which is intended.
+func a2aBusJobPodSpec(agent *agentv1alpha1.PlatformAgent, container, serviceAccount string, resources corev1.ResourceRequirements, command string, extraEnv ...corev1.EnvVar) corev1.PodSpec {
+	return corev1.PodSpec{
+		ImagePullSecrets: resolveImagePullSecrets(agent.Spec.Deployment),
+		RestartPolicy:    corev1.RestartPolicyNever,
+		// Its own ServiceAccount, holding no RBAC at all: the
+		// token exists to authenticate to the bus, not to talk to
+		// the API server. Automount stays off and the bus token is
+		// an explicit projected volume, so the only credential in
+		// this pod is the audience-bound one it actually needs.
+		ServiceAccountName:           serviceAccount,
+		AutomountServiceAccountToken: ptr.To(false),
+		SecurityContext: &corev1.PodSecurityContext{
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			RunAsNonRoot:   ptr.To(true),
+			RunAsUser:      ptr.To(int64(1000)),
+		},
+		// The nats CLI wants a writable HOME for its context
+		// directory even when every call passes --server, so the
+		// hardened read-only root needs somewhere to point it.
+		Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent), {
+			Name:         "tmp",
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(a2aProvisionTmpSizeLimit))}},
+		}},
+		Containers: []corev1.Container{{
+			Name:            container,
+			Image:           a2aProvisionImage(),
+			Command:         []string{"sh", "-c", command},
+			SecurityContext: hardenedSecurityContext(),
+			Resources:       resources,
+			// nats-box ships WORKDIR /root and declares no USER,
+			// so it expects to run as root (measured with
+			// `crane config` on 0.14.5). The pod above runs it as
+			// 1000, which cannot so much as stat a 0700 root-owned
+			// directory: the Job died on "stat .: permission
+			// denied" after printing its provisioning JSON, and a
+			// fresh next install came up with a healthy bus and no
+			// streams at all (#1259).
+			//
+			// An image's WORKDIR is chosen for the user that image
+			// expects, so a render overriding the user owns the
+			// working directory too. See hardenedSecurityContext().
+			// This container wants a writable one rather than
+			// merely a traversable one, because it is also the nats
+			// CLI's HOME.
+			WorkingDir: a2aProvisionWritablePath,
+			Env: append([]corev1.EnvVar{{
+				Name: "HOME", Value: a2aProvisionWritablePath,
+			}, {
+				Name: "XDG_CONFIG_HOME", Value: a2aProvisionWritablePath,
+			}, {
+				// The ServiceAccount this Job claims to be.
+				// Unverified by construction: the callout
+				// derives the real identity from the TokenReview
+				// and never reads this. It is here so the
+				// connection is legible in a server-side log,
+				// not as any part of the decision.
+				Name:  "BUS_USER",
+				Value: a2aServiceAccountName(agent.Namespace, serviceAccount),
+			}}, extraEnv...),
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "tmp", MountPath: a2aProvisionWritablePath},
+				a2aBusTokenVolumeMount(),
+				a2aNATSCABundleMount(),
+			},
+		}},
+	}
+}
+
+// a2aBusCLICommand is the nats CLI invocation, server and credentials
+// included, that a script in a2aBusJobPodSpec prefixes its calls with. It
+// reads BUS_USER and BUS_TOKEN from the script's environment.
+//
+// --inbox-prefix: every stream/kv call is a $JS.API request whose reply
+// lands on an inbox, and a principal may only subscribe under its own
+// _INBOX.<user>.> — the CLI's default _INBOX.<nuid> would be refused and
+// every call would time out.
+func a2aBusCLICommand(agent *agentv1alpha1.PlatformAgent, inboxPrefix string) string {
+	return "nats --server " + a2aNATSTLSScheme + a2aNATSAddress(agent) + " --tlsca " + a2aNATSCAFile() +
+		" --user ${BUS_USER} --password ${BUS_TOKEN} --inbox-prefix=" + inboxPrefix
 }
 
 // a2aProvisionJobName derives the provision Job's name from a digest of its
@@ -5356,12 +5416,18 @@ const (
 	// pods (the callouts and verifiers roll together on the new operator's
 	// reconcile, each surge-first; the chart's own surges are in its count),
 	// one provisioning Job pod (at install, on any spec change and about daily
-	// after its TTL), the scope publisher's Job pods, and three for the
+	// after its TTL), the session-state compact's Job pod (hourly, never two
+	// at once, and able to overlap a provisioning run that starts while it
+	// is going), the scope publisher's Job pods, and three for the
 	// gateway's transient overshoot at the cap: a replacing turn's slot while
 	// its old pod is still going, and a gateway older than #6033, whose
 	// count-then-create race could pass a burst together (a2a/gateway/spawn.go,
 	// refuseAtSessionCap).
-	a2aQuotaTransientMargin = 2 + 1 + a2aScopePublisherJobPods + 3
+	a2aQuotaTransientMargin = 2 + 1 + a2aKVCompactJobPods + a2aScopePublisherJobPods + 3
+	// a2aKVCompactJobPods is the session-state compact's Job pods at once:
+	// one (reconcileA2ASessionStateCompact never starts a run while another
+	// is going, and a run never retries).
+	a2aKVCompactJobPods = 1
 	// a2aScopePublisherJobPods is the scope publisher's Job pods at once: one,
 	// started every scopePublishInterval and never while another is active
 	// (decideScopePublish). The margin counts it in next mode, the only mode
@@ -7426,8 +7492,9 @@ func buildA2AGatewayNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 // primitive spec-chatops-gateway.md, "The mapping table", keeps the table out
 // of a ConfigMap to avoid. The Secret is referenced, never rendered: it is the
 // install admin's to write, through the install path, and no product
-// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000
-// with no fsGroup, and a 0400 Secret file would be root's and unreadable.
+// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000,
+// and a 0400 file of this Secret is readable only through the pod's fsGroup,
+// which the session-signing seed's mount sets (sessionsigningkey.go).
 //
 // A gateway that also carries Chat reads the same Secret: the Chat backend
 // reads no principal map.
@@ -7692,6 +7759,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	if a2aHomeChannelProjected(agent) {
 		homeVolumes = []corev1.Volume{homeChannelProjectionVolume(agent)}
 		homeMounts = []corev1.VolumeMount{homeChannelProjectionMount(a2aGatewayChatHomeDir)}
+	}
+	// The schedule destinations table, with any chat backend
+	// (platformagent_schedule_destinations.go).
+	if scheduleDestinationsMounted(agent) {
+		homeVolumes = append(homeVolumes, scheduleDestinationsVolume(agent))
+		homeMounts = append(homeMounts, scheduleDestinationsMount(a2aGatewayScheduleDestinationsDir))
 	}
 	var chatVolumes []corev1.Volume
 	if a2aChatArmed(agent) {
@@ -8015,7 +8088,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					TopologySpreadConstraints: a2aGatewayTopologySpread(agent),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(int64(1000)),
+						RunAsUser:      ptr.To(int64(a2aGatewayUID)),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
@@ -8064,6 +8137,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
+	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8185,6 +8261,11 @@ type a2aProvisionState struct {
 	// leaseRequeue is how long until a held-back recreate of the gateway's
 	// Lease is due (ensureA2AGatewayLease); zero when none is held.
 	leaseRequeue time.Duration
+	// kvCompactRequeue is when the next session-state compact Job is due
+	// (reconcileA2ASessionStateCompact): just past the hour, or sooner while
+	// an earlier run holds this one back. Zero when the bus isn't
+	// provisioned.
+	kvCompactRequeue time.Duration
 	// busPodRequeue is how long until a bus pod stuck on an old revision is
 	// due for replacement (replaceStuckA2ANATSPod); zero when none waits.
 	busPodRequeue time.Duration
@@ -8403,6 +8484,10 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	taskSigningKey, err := r.ensureA2ATaskSigningKeySecret(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A task-signing key: %w", err)
+	}
+	// Before the gateway, which mounts its seed and can't start without it.
+	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 
 	// Before the config and every client: the server mounts the serving pair
@@ -8997,6 +9082,18 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to delete superseded A2A provision Jobs: %w", err)
 	}
 
+	// The hourly session-state compact (platformagent_a2a_kv_compact.go),
+	// only on a provisioned bus: the bucket exists, and no bus migration is
+	// taking the streams apart underneath. A completed provision Job says
+	// nothing about the identity map: its name digests its own spec, not the
+	// map, so on an upgrade the Job that completed may be the previous
+	// operator's, and the first compact can run before the callouts serve a
+	// map with the kv-compact principal. That run fails to authenticate,
+	// once, and the next hour's goes ahead. Best effort: it returns no error.
+	if a2aKVCompactWanted(agent, state.done) {
+		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
+	}
+
 	// Identity before workload: the gateway pod must not start before the
 	// ServiceAccount its pod spec names exists.
 	// The home-channel record and its projection ride with them: the Role
@@ -9010,6 +9107,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		buildA2AGatewayRoleBinding(agent),
 		buildHomeChannelRecord(agent),
 		buildHomeChannelProjection(agent, state.homeRecord),
+		// The schedule destinations table, which no Role names
+		// (platformagent_schedule_destinations.go).
+		buildScheduleDestinations(agent),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err

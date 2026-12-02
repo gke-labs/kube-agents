@@ -168,9 +168,9 @@ func (coreAgentDriver) ConfigDirEnv(string) string { return "" }
 func (coreAgentDriver) PrepareTurn(context.Context, TurnDirs) error { return checkTurnBoundary() }
 
 // RestartsPerTurn is true: core-agent runs one user turn per process. A
-// steer held during a turn starts a fresh process that resumes the
-// conversation from the history the adapter holds, after the last process
-// and everything it started are gone.
+// steer held during a turn, or a profile task's delegated results, start a
+// fresh process that resumes the conversation from the history the adapter
+// holds, after the last process and everything it started are gone.
 func (coreAgentDriver) RestartsPerTurn() bool { return true }
 
 // HoldsSteers: a steer waits for the turn to end; core-agent has no way in
@@ -180,7 +180,7 @@ func (coreAgentDriver) HoldsSteers() bool { return true }
 // OneTurnPerProcess: the harness reads one envelope and ends with its turn,
 // so a held steer written at the turn boundary is refused rather than left
 // unread in the pipe (processEncoder). The per-turn restart work runs held
-// steers in a fresh process.
+// steers, and a profile task's delegated results, in a fresh process.
 func (coreAgentDriver) OneTurnPerProcess() {}
 
 // KeepsOnlyCompletedTurns: a turn's events join the conversation's history

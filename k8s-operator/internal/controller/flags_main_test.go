@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -25,5 +26,9 @@ func TestMain(m *testing.M) {
 	a2aBusStreamStateDefault = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
 		return map[string]a2aBusStream{a2aTasksStream: {MaxConsumers: -1}}, nil
 	}
+	// The compact's hour is fixed just past an hour, so its requeue (about
+	// an hour away) never undercuts the steady requeue the tests assert;
+	// a test about the compact's own clock sets it.
+	a2aKVCompactClock = func() time.Time { return time.Date(2026, 12, 1, 14, 0, 30, 0, time.UTC) }
 	os.Exit(m.Run())
 }
