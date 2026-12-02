@@ -41,7 +41,7 @@ so `make mirror-images` copies them. The chart sets their env vars (`A2A_NATS_IM
 `A2A_PROVISION_IMAGE`, `A2A_NATS_RELOADER_IMAGE` and `A2A_NATS_EXPORTER_IMAGE`) from its
 `a2aBus.images` values, the same way it sets `FLUENT_BIT_IMAGE`. One exception: `operator.extraEnv` that sets `A2A_NATS_IMAGE` and not `A2A_NATS_EXPORTER_IMAGE` keeps the chart's exporter pin out of the operator's environment, so an install set up before the exporter existed stays without the sidecar (below). Under
 `global.thirdPartyImageRegistry` they render from the mirror, so a mirrored chart install pulls
-the four with nothing more to do. The two pinned by digest render under the prefix by tag alone,
+the four with nothing more to do. Each, pinned by digest, renders under the prefix by tag alone,
 which is the copy `make mirror-images` pushes.
 
 An upgrade with `helm upgrade --reuse-values` from a release before `a2aBus.images` existed
