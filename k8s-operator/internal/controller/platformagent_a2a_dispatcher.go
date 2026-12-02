@@ -1117,7 +1117,9 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 	// warm pools get it (kube_proxy_profiles.go). On keep each template keeps
 	// what its applied param has. A failed read of those is the profile
 	// namespace's failure, handled below with the others: no param is
-	// rewritten on a guess, and the agent's own namespace carries on.
+	// rewritten on a guess, Job mode is off for the pass as for any failed
+	// read of the params (the dispatcher's Jobs Role and its templates come
+	// back on the next), and the agent's own namespace carries on.
 	routeErr := r.routeDispatchJobTemplates(ctx, agent, jobTemplates)
 	// Wanted: the chart's signal, and the policy in the cluster as
 	// rendered. A read that answers neither way changes nothing.

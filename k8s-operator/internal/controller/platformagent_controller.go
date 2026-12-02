@@ -1516,7 +1516,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
-	// CA to the copy and still removes them when the gate goes off.
+	// CA to the copy and still removes the pod read when the gate goes off.
 	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
 	if err != nil {
 		return ctrl.Result{}, err

@@ -372,7 +372,7 @@ What the operator renders per profile, as built (amended 10/6):
   carries a loopback proxy that sends `kubectl` to `<agent>-kube-proxy`; it holds no
   upstream credential, and it starts only when the worker pod has `KUBE_PROXY_URL`, which
   the operator sets once `<agent>-kube-proxy`'s side below is applied and rolled out, unless its
-  `A2A_PROFILE_KUBE_PROXY` is `false`; `kubectl` then goes through that proxy and `gcloud`
+  `A2A_PROFILE_KUBE_PROXY` is set to anything but `true`; `kubectl` then goes through that proxy and `gcloud`
   stays on the broker ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
   The operator renders `<agent>-kube-proxy`'s side of that path from the values
   below: the audience, the identity map, the signing key and the max lifetime on its

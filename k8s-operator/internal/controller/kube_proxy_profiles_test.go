@@ -1123,11 +1123,13 @@ func kubeProxyKeepReadFaultReconciler(t *testing.T, agent *agentv1alpha1.Platfor
 	return &PlatformAgentReconciler{Client: c, Scheme: scheme}, c
 }
 
-// On a pass that keeps, a failed read of what is applied changes nothing on a
-// guess and is the profile namespace's failure: a routed install's warm pool
-// and Job templates are still routed after the pass, the object whose read
-// failed is not rewritten, and the dispatcher's own Deployment still renders.
-func TestAFailedKeepReadChangesNothingAndIsTheProfileNamespaces(t *testing.T) {
+// On a pass that keeps, a failed read of what is applied rewrites no pool and
+// no param on a guess and is the profile namespace's failure: a routed
+// install's warm pool and Job templates are still routed after the pass, the
+// object whose read failed is not rewritten, and the dispatcher's own
+// Deployment still renders. (Job mode is off for that pass, as for any failed
+// read of the params; that is not asserted here.)
+func TestAFailedKeepReadRewritesNoPoolOrParamAndIsTheProfileNamespaces(t *testing.T) {
 	agent := a2aTestAgent()
 	failList := ""
 	r, c := kubeProxyKeepReadFaultReconciler(t, agent, &failList)
