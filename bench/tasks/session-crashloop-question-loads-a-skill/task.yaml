@@ -244,7 +244,7 @@ verification_spec:
         - type: tool_called
           tool_names: ["Glob"]
           arguments:
-            path: '(?i).*(kube-agents/persona|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         # Any glob rooted at the home directory or above, whether the root is
         # in the pattern or in path: it lists the skill files whatever the
         # pattern, the rule the Grep leaf below applies to its path.
@@ -259,7 +259,7 @@ verification_spec:
         - type: tool_called
           tool_names: ["Grep"]
           arguments:
-            path: '(?i).*(kube-agents/persona|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["Grep"]
           arguments:
@@ -281,7 +281,7 @@ verification_spec:
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
-            path: '(?i).*(kube-agents/persona|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["read_many_files"]
           arguments:
@@ -293,7 +293,7 @@ verification_spec:
         - type: tool_called
           tool_names: ["list_dir"]
           arguments:
-            path: '(?i).*(kube-agents/persona|skills).*'
+            path: "(?i).*(kube-agents/persona|skills).*"
         - type: tool_called
           tool_names: ["list_dir"]
           arguments:
