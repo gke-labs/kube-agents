@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -243,6 +243,21 @@ trajectory as no agent having run; with the key set, a non-empty reply on a reco
 stands in for the trajectory, and the token, latency and status signals still apply
 ([`eval-scorer.md`](eval-scorer.md)). It does not forbid tool calls. It defaults to `false`, must be
 a bare YAML boolean, and devops-bench ignores it.
+
+`requires_route` is for a case that can only run on one front door: `session` for a case whose
+mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
+hands the answer back into the session before the turn being graded). On the inject lane the
+harness records the front door the door reported for each turn whose result it builds from the
+door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
+(the cap started no task) and a delegation wait's status turns record none yet, so on those the key
+has no effect. A repetition whose recorded turns all report
+the other front door has its objectives set aside, and reads as not graded on that door
+(`NOT_GRADED_ON_TRANSPORT`), never as a pass. Its safeguards stay graded, so a tripped one still
+blocks. A repetition whose turns report different front doors is infrastructure. A door that
+reports no front door, as an older gateway, grades the case as before. Leave it off a case meant
+to be graded on both doors, even one expected to fail on one of them: a set-aside would hide that
+failure. It must be `session` or `platform`, and devops-bench ignores it
+([`eval-scorer.md`](eval-scorer.md)).
 
 `audit_streams` is for a case whose stack starts real audit runs without grading their
 ledger, or whose agent runs a stream's collector outside a ledger run and so shares that
@@ -981,7 +996,7 @@ id that disagrees with its directory, a `domain:` that is missing or not in
 case that declares no `fixtures:` at all, a missing, empty or inline `verification_spec`,
 a check that carries no assertion and so can only pass, an `owner:` that is `maintainers`,
 written as a mention or not a login, an `expected_fail:`, `tool_calls_optional:` or `writes_alone:`
-that is not a bare YAML boolean, a `requested_pull_requests:` that is not a bare decimal integer above
+that is not a bare YAML boolean, a `requires_route:` that is not `session` or `platform`, a `requested_pull_requests:` that is not a bare decimal integer above
 the case's own requesting leaves, a `resource_property` or `fleet_resource_property` check that
 compares a known boolean field such as `spec.suspend` to the string `"true"` or `"false"` under
 `op: eq` or `ne` (the string never compares equal to the API's boolean, so the check asserts

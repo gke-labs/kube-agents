@@ -98,6 +98,11 @@ SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 # The runner's reader of `scope_exclude:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_EXCLUDE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_exclude.py"
 SCOPE_EXCLUDE_MODULE_NAME = "bench_scope_exclude"
+# The front door a case needs (`requires_route:`, bench/kube_agents_bench/cases.py
+# REQUIRES_ROUTE_KEY and REQUIRED_ROUTES, #7741). Restated rather than imported:
+# this lint runs without the bench package installed.
+REQUIRES_ROUTE_KEY = "requires_route"
+REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
@@ -2362,6 +2367,13 @@ def validate_case(
             f"'tool_calls_optional:' {spec['tool_calls_optional']!r} is not a YAML "
             "boolean; write a bare true or false. bench-gate refuses a quoted "
             "value at spec-load time, after the lease"
+        )
+    # The front door a case needs (#7741): bench-gate's loader refuses any
+    # other value after the lease, so catch it here.
+    if REQUIRES_ROUTE_KEY in spec and spec[REQUIRES_ROUTE_KEY] not in REQUIRED_ROUTES:
+        problems.append(
+            f"'{REQUIRES_ROUTE_KEY}:' {spec[REQUIRES_ROUTE_KEY]!r} is not {' or '.join(sorted(REQUIRED_ROUTES))}; "
+            "bench-gate refuses any other value at spec-load time, after the lease"
         )
     if "writes_alone" in spec and not isinstance(spec["writes_alone"], bool):
         problems.append(

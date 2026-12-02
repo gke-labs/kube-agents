@@ -7081,3 +7081,23 @@ def test_a_vanished_card_is_named_as_adopted_only_when_it_predates_the_run(
         "dropped from the delegation wait, nothing graded for it"
     )
     assert ("this repetition is not independent" in message) is adopted
+
+
+def test_settle_reads_the_door_route_entry_as_no_front_door_action(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The route entry the harness writes for a turn (#7741) is not the front
+    door acting: an inject run whose worker hit a rate-limit storm is still
+    infrastructure with it in the trajectory."""
+    body = "provider rate limit: API retries exhausted (failure_reason=rate_limit): 429"
+    monkeypatch.setattr(harness, "_worker_logs", lambda awaited, to: {"t_1": harness._WorkerLog(body, "100", "100")})
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: harness.worker_trajectory.WorkerCapture(
+        entries=[], tokens={}, unbilled=[], summary={},
+    ))
+    monkeypatch.setattr(harness, "_agent_shell", lambda cmd, to: "")
+    trajectory = [
+        {"name": harness.inject.EVENT_ENTRY_TASK},
+        {"name": harness.inject.ROUTE_ENTRY, "args": {"route": "session"}, "status": "completed"},
+    ]
+    res = harness.AgentResult(output="router ack", trajectory=list(trajectory))
+    harness.KubeAgentsHarness._settle(res, [], ["t_1"], board_messages=[body])
+    assert res.has_errors()
+    assert res.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
