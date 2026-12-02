@@ -134,8 +134,9 @@ TRIGGER_SCHEDULE_SOURCE = "schedule"
 # ScheduledRun: optional, and minted only once the gateway's default-off
 # A2A_MINT_RUN_CLAIMS is set (scheduled_run not yet). requester is the verified
 # human who started the task chain, as a gateway backend token and the sender's
-# install-salted pseudonym (lib.ValidateRequester); interactive is true when a
-# human turn is at the chain's root, and present only when true; scheduled_run
+# install-salted pseudonym (lib.ValidateRequester); interactive is true on a
+# human turn's own root task alone (never on a task below it, which carries the
+# requester without it), and present only when true; scheduled_run
 # is the user schedule a run belongs to (lib.ValidateScheduledRun).
 REQUESTER_CLAIMS = frozenset({"backend", "subject"})
 SCHEDULED_RUN_CLAIMS = frozenset({"origin", "schedule"})

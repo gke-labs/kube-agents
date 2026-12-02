@@ -9696,8 +9696,29 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
-# Bot Framework's Create Conversation: the one call outside a conversation's
+# Bot Framework's Get Conversation Paged Members: the one read the relay
+# serves, a GET with no body on one conversation's members, matched whole.
+# GET is admitted on no other path. The relay writes the query itself (one
+# page, never a continuation token) and does not pass Microsoft's answer on:
+# it returns each member's two ids and whether a further page exists, so no
+# name, email, UPN, role or tenant leaves the broker. The conversation
+# segment admits printable ASCII only, less `/ ? # % \`, matched with case
+# folding off (it would let `K`, U+212A, in as `k`), and is never a lone `.`.
+TEAMS_MEMBERS_METHOD = "GET"
+TEAMS_MEMBERS_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/pagedmembers", re.IGNORECASE
+)
+# The gateway keeps at most 32 members of a conversation and one page is all
+# it reads, so a page this size is more than it uses.
+TEAMS_MEMBERS_PAGE_SIZE = 100
+TEAMS_MEMBERS_PATH_TEMPLATE = "v3/conversations/{conversation}/pagedmembers?pageSize={page_size}"
+TEAMS_MEMBERS_LIST_KEY = "members"
+TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
+TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
+TEAMS_MEMBERS_MORE_KEY = "more"
+TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
 # one person of the install's tenant, and writes the request body itself from
 # the member's id, so a caller can name who the chat is with and nothing else:
@@ -10037,6 +10058,32 @@ class TeamsRelay:
             TEAMS_CREATE_IS_GROUP_KEY: False,
         }
 
+    @staticmethod
+    def _members_answer(content: bytes) -> dict[str, Any]:
+        """Microsoft's paged members answer cut down to ids and a ``more`` flag.
+
+        Each member keeps ``id`` and ``aadObjectId`` when they are strings and
+        nothing else; ``more`` says a continuation token came back. An answer
+        that is not a JSON object with a ``members`` list is an upstream
+        fault, which the route answers 502.
+        """
+        try:
+            answer = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED) from exc
+        members = answer.get(TEAMS_MEMBERS_LIST_KEY) if isinstance(answer, dict) else None
+        if not isinstance(members, list):
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED)
+        continuation = answer.get(TEAMS_MEMBERS_CONTINUATION_KEY)
+        return {
+            TEAMS_MEMBERS_LIST_KEY: [
+                {key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)}
+                for member in members
+                if isinstance(member, dict)
+            ],
+            TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
+        }
+
     def api_call(
         self,
         service_url: str,
@@ -10052,13 +10099,26 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
+        members_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
         else:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
-            if TEAMS_REACTION_PATH_RE.match(clean_path):
+            members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            if members_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's members with no payload")
+                members_read = True
+                clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
+                    conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif upper_method == TEAMS_MEMBERS_METHOD:
+                raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif TEAMS_REACTION_PATH_RE.match(clean_path):
                 if upper_method not in TEAMS_REACTION_METHODS:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
             elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
@@ -10090,6 +10150,8 @@ class TeamsRelay:
         )
         with self._open_url(req, timeout=30) as resp:
             content = resp.read()
+            if members_read:
+                return self._members_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))

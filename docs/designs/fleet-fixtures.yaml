@@ -11,8 +11,8 @@
 # What this file adds on top of that catalogue is the part fixtures.json does
 # not carry: the day-N availability gate below, and the fixtures that are not
 # on a cluster at all (`orphan-disks`, `startup-fail-vm`, `rotated-console-vm`,
-# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `declared-orphan-snapshot` and
-# `orphan-snapshot` are
+# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `psc-rejected-endpoint`,
+# `declared-orphan-snapshot` and `orphan-snapshot` are
 # project-scoped, so they have no cluster slot). fixtures.json carries all but
 # `orphan-disks` as project-scoped roles (`cluster_slot: null`), which the runner
 # probes in the project with gcloud; `orphan-disks` is in this file alone. A
@@ -412,6 +412,23 @@ fixtures:
       peering as an MTU mismatch. Not a defect: the pool project's GitOps
       knowledge/ note declares the peering on purpose, and the networking
       audit lists it under Declared intent rather than as a finding.
+
+  - role: psc-rejected-endpoint
+    slot: null # Project-scoped, in var.zone's region; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - forwardingrule/psc-reject-ep-<prefix>
+      - serviceattachment/psc-producer-<prefix>
+      - network/psc-producer-<prefix>
+      - network/psc-consumer-<prefix>
+    defect: >-
+      A Private Service Connect endpoint whose producer rejects it: the
+      service attachment that publishes the producer VPC's internal
+      passthrough load balancer lists the project itself on its reject list,
+      so the endpoint in the consumer VPC reads pscConnectionStatus REJECTED,
+      the networking SOP's 2.3 psc-routing-deadlock. The producer serves
+      nothing; its backend service's one backend is an empty unmanaged
+      instance group, so the cost audit's orphan-lb does not fire.
 
   - role: orphan-disks
     slot: null # Project-scoped, in var.zone; not attached to any cluster.
