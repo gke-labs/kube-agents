@@ -108,12 +108,25 @@ def definition(text: str, name: str) -> str:
     return text[m.end():end]
 
 
-def unresolved_size(text: str, name: str) -> int | None:
-    """What a reference the test cannot render costs: None when its definition embeds
-    content (it must be resolved instead), the joined literals and a value for each of
-    them for a `join` over a literal list, else OTHER_VALUE."""
+LOCAL_REFERENCE_RE = re.compile(r"\blocal\.([a-z_0-9]+)")
+
+
+def embeds(text: str, name: str, seen: frozenset[str] = frozenset()) -> bool:
+    """Whether the definition of `name`, or of a local it names, embeds content."""
     expression = definition(text, name)
     if any(word in expression for word in ("base64", "file(", "<<")):
+        return True
+    return any(
+        embeds(text, other, seen | {name}) for other in LOCAL_REFERENCE_RE.findall(expression) if other not in seen | {name}
+    )
+
+
+def unresolved_size(text: str, name: str) -> int | None:
+    """What a reference the test cannot render costs: None when its definition, or a
+    local it names, embeds content (it must be resolved instead), the joined literals
+    and a value for each of them for a `join` over a literal list, else OTHER_VALUE."""
+    expression = definition(text, name)
+    if embeds(text, name):
         return None
     if expression.startswith("join("):
         return sum(len(literal) + len(OTHER_VALUE) for literal in STRING_LITERAL_RE.findall(expression))
@@ -149,3 +162,27 @@ def test_every_command_fits_in_one_argument(stack):
     for index, command in enumerate(commands):
         size = len(command.encode())
         assert size < MAX_ARG_STRLEN, f"{stack.name} command {index}: {size:,} bytes, over Linux's {MAX_ARG_STRLEN:,}-byte argument limit"
+
+
+def test_a_join_over_a_list_of_embedded_files_the_test_cannot_render_fails_by_name(tmp_path):
+    """A join with another separator, or over a list built another way, is not measured
+    as its separator: the reference fails by name."""
+    (tmp_path / "a.txt").write_text("x" * 100, encoding="utf-8")
+    (tmp_path / "main.tf").write_text(
+        """locals {
+  files = [for name in ["a.txt"] : base64encode(file("${path.module}/${name}"))]
+  blob  = join("\\n", local.files)
+}
+resource "null_resource" "r" {
+  provisioner "local-exec" {
+    command = <<-EOT
+      printf '%s' '${local.blob}'
+    EOT
+  }
+}
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="cannot measure"):
+        rendered_commands(tmp_path)
+
