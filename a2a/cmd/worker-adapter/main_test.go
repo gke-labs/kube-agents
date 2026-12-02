@@ -785,6 +785,36 @@ func TestSessionWriteRefusalDir(t *testing.T) {
 	}
 }
 
+// TestSessionTurnCredentialFile: only a session pod writes a per-turn
+// credential, at the absolute path the gateway names; a profile pod's worker
+// keeps its own task token there.
+func TestSessionTurnCredentialFile(t *testing.T) {
+	const path = "/var/run/kube-agents/turn-credential/token"
+	for _, tc := range []struct {
+		name, session, profileWorker, file, want string
+	}{
+		{"session with the file", "chat-a", "", path, path},
+		{"session without the file", "chat-a", "", "", ""},
+		{"a relative path", "chat-a", "", "token", ""},
+		{"an unclean path", "chat-a", "", "/var/run/../token", ""},
+		{"no session (a profile pod)", "", "", path, ""},
+		{"a profile worker", "chat-a", "true", path, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				lib.EnvProfileWorker:                         tc.profileWorker,
+				workeradapter.EnvCredentialProxySessionToken: tc.file,
+			}
+			if got := sessionTurnCredentialFile(tc.session, func(k string) string { return env[k] }); got != tc.want {
+				t.Fatalf("sessionTurnCredentialFile = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := profileModeConfig(workeradapter.Config{TurnCredentialFile: path}).TurnCredentialFile; got != "" {
+		t.Errorf("profileModeConfig kept the turn credential file %q", got)
+	}
+}
+
 // On a core-agent worker the session check reads the rendered persona the
 // harness reads, never Claude Code's config directory, whatever the Claude
 // variables say, and it checks only the names a rendering holds.

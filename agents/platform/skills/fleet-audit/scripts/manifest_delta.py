@@ -100,6 +100,32 @@ CHECKS_UNEVALUATED_KEY = "checks_unevaluated"
 CHECKS_REVISION_KEY = "checks_revision"
 OUTCOME_KEY = "outcome"
 ERROR_KEY = "error"
+DR_REGION_PARITY_KEY = "dr_region_parity"
+DR_PARITY_FINDINGS_KEY = "findings"
+DR_PARITY_PAIRS_KEY = "pairs_evaluated"
+DR_PARITY_UNEVALUATED_KEY = "unevaluated"
+DR_PARITY_LIMITATIONS_KEY = "limitations"
+DR_PARITY_QUOTA_SHORTFALLS_KEY = "quota_shortfalls"
+DR_PARITY_ALTERNATIVES_KEY = "recommended_alternatives"
+# Volatile keys on the advisory `dr_region_parity` report: command strings,
+# prose excerpts, and live node/quota headroom quantities change on every run
+# of an unchanged fleet, whereas finding identity, cause, severity, breached
+# quota metric names, alternatives, limitations, and unevaluated entries count.
+VOLATILE_DR_PARITY_KEYS = frozenset({"commands", "note"})
+VOLATILE_DR_PARITY_FINDING_KEYS = frozenset(
+    {
+        "excerpt",
+        "next_steps",
+        "staging_test",
+        "compatibility_checks",
+        "primary_node_count",
+        "dr_existing_node_count",
+        "additional_nodes_needed",
+        "vcpus_needed",
+        "accelerators_needed",
+    }
+)
+VOLATILE_DR_PARITY_SHORTFALL_KEYS = frozenset({"usage", "headroom", "limit", "needed"})
 # The outcomes under which a target is not a gap: the collector read it, or
 # ruled it out of this audit. Any other outcome is a target the run did not
 # read, and a run with one is never closed from a stored document.
@@ -159,6 +185,57 @@ def _normalized_entry(entry: dict) -> dict:
     return out
 
 
+def _normalized_dr_shortfalls(shortfalls: object) -> list:
+    """Regional quota shortfalls kept by metric name, stripping live headroom numbers."""
+    if not isinstance(shortfalls, list):
+        return [shortfalls]
+    rows = []
+    for item in shortfalls:
+        if isinstance(item, dict):
+            rows.append({k: v for k, v in item.items() if k not in VOLATILE_DR_PARITY_SHORTFALL_KEYS})
+        else:
+            rows.append(item)
+    return sorted(rows, key=lambda row: json.dumps(row, sort_keys=True, default=str))
+
+
+def _normalized_dr_parity(parity: object) -> object:
+    """`dr_region_parity` without volatile live counts, command strings, or prose."""
+    if not isinstance(parity, dict):
+        return parity
+    out: dict = {}
+    for key, value in parity.items():
+        if key in VOLATILE_DR_PARITY_KEYS:
+            continue
+        if key == DR_PARITY_FINDINGS_KEY and isinstance(value, list):
+            rows = []
+            for finding in value:
+                if isinstance(finding, dict):
+                    row = {
+                        k: v
+                        for k, v in finding.items()
+                        if k not in VOLATILE_DR_PARITY_FINDING_KEYS
+                    }
+                    if DR_PARITY_QUOTA_SHORTFALLS_KEY in row:
+                        row[DR_PARITY_QUOTA_SHORTFALLS_KEY] = _normalized_dr_shortfalls(
+                            row[DR_PARITY_QUOTA_SHORTFALLS_KEY]
+                        )
+                    if isinstance(row.get(DR_PARITY_ALTERNATIVES_KEY), list):
+                        row[DR_PARITY_ALTERNATIVES_KEY] = sorted(
+                            row[DR_PARITY_ALTERNATIVES_KEY],
+                            key=lambda item: json.dumps(item, sort_keys=True, default=str),
+                        )
+                    rows.append(row)
+                else:
+                    rows.append(finding)
+            out[key] = sorted(rows, key=lambda r: json.dumps(r, sort_keys=True, default=str))
+            continue
+        if key in (DR_PARITY_PAIRS_KEY, DR_PARITY_UNEVALUATED_KEY, DR_PARITY_LIMITATIONS_KEY) and isinstance(value, list):
+            out[key] = sorted(value, key=lambda r: json.dumps(r, sort_keys=True, default=str))
+            continue
+        out[key] = value
+    return out
+
+
 def normalized_manifest(manifest: dict) -> dict:
     """`manifest` without the keys that change on every run of the same fleet.
 
@@ -170,6 +247,9 @@ def normalized_manifest(manifest: dict) -> dict:
     out: dict = {}
     for key, value in manifest.items():
         if key in VOLATILE_MANIFEST_KEYS:
+            continue
+        if key == DR_REGION_PARITY_KEY:
+            out[key] = _normalized_dr_parity(value)
             continue
         if key == CLUSTERS_KEY and isinstance(value, list):
             entries = []
@@ -219,6 +299,9 @@ def manifest_findings_changed_reason(manifest: dict) -> str | None:
             return f"{name} was not collected ({entry.get(OUTCOME_KEY)!r})"
         if entry.get(CHECKS_UNEVALUATED_KEY):
             return f"{name} has checks_unevaluated"
+    dr_parity = manifest.get(DR_REGION_PARITY_KEY)
+    if isinstance(dr_parity, dict) and dr_parity.get(DR_PARITY_UNEVALUATED_KEY):
+        return f"{DR_REGION_PARITY_KEY} has unevaluated pairs"
     return None
 
 
