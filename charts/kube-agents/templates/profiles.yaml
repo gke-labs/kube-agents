@@ -180,6 +180,12 @@ spec:
   identity: {}
   allowedTiers:
     {{- toYaml $fa.allowedTiers | nindent 4 }}
+  {{- /* helm upgrade doesn't apply crds/, so an AgentProfile CRD from before
+  spec.delegates would prune it silently and the canary's run could delegate
+  nothing. Only true needs the guard: dropping false changes nothing. */}}
+  {{- if $fa.delegates }}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.fleetAudit.enabled" "field" "delegates") }}
+  {{- end }}
   delegates: {{ $fa.delegates }}
   {{- /* The persona's own parameters (agents/fleet-audit/persona/persona.yaml),
   as for the cluster profile above: dry_run marks a shadow run. */}}
