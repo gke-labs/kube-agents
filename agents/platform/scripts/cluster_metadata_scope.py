@@ -31,8 +31,9 @@ include_holds).
   - `compute instances get-serial-port-output NAME` is refused when NAME, or
     the last segment of an instance URL or resource name, is named as an
     excluded cluster's node: the port's text is the node's serial console log.
-    A NAME the broker can't read as an instance name is refused while anything
-    is excluded, and every serial port read while the scope file can't be read.
+    A NAME the broker can't read as an instance name (a numeric instance id
+    among them) is refused while anything is excluded, and every serial port
+    read while the scope file can't be read.
 
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
@@ -136,6 +137,11 @@ UNREADABLE_LISTING_FILTER = (
 UNREADABLE_COMMAND = (
     "this install excludes clusters, and the broker can't read this command's flags"
     " to tell which cluster it names"
+)
+UNREADABLE_INSTANCE = (
+    "this install excludes clusters, and the broker can't read this serial port read's instance as an"
+    " instance name (an id, or a spelling it doesn't know) to tell whether it is an excluded cluster's node;"
+    " name the instance"
 )
 EXCLUDED_NODE_SERIAL_PORT = (
     "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
@@ -436,8 +442,8 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
         # gcloud also takes the instance's URL or relative resource name; its
         # last segment is the name.
         name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
-        if not scope_exclude.NAME_PART.fullmatch(name):
-            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_COMMAND)
+        if not scope_exclude.INSTANCE_NAME.fullmatch(name):
+            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_INSTANCE)
         if re.match(pattern, name):
             raise scope_exclude.ExcludedCluster(
                 scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)

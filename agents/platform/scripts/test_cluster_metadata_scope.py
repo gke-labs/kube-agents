@@ -36,7 +36,7 @@ NUMBERED = {"projectId": "123456789012", "location": "europe-west1", "clusterNam
 EXCLUDED_CLAUSE = (
     'NOT resource.labels.cluster_name=~"^(scratch)$"'
     ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
-    ' AND NOT protoPayload.resourceName=~"/gk[e3]-(scratch-)"'
+    ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(scratch-)"'
 )
 
 
@@ -332,7 +332,7 @@ class MetadataScopeTest(unittest.TestCase):
             out[3],
             '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"'
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"'
-            ' AND NOT protoPayload.resourceName=~"/gk[e3]-(legacy-|scratch-)"',
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(legacy-|scratch-)"',
         )
 
     def test_many_exclusions_still_make_three_terms(self):
@@ -356,6 +356,10 @@ class MetadataScopeTest(unittest.TestCase):
             with self.subTest(resource=resource):
                 self.assertRegex(resource, regex)
         self.assertNotRegex("projects/payments-staging/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r", regex)
+        # A cluster's own audit entry about a managed component named gke-<word>.
+        self.assertNotRegex(
+            "apis/apps/v1/namespaces/kube-system/deployments/gke-scratch-filestorecsi", regex
+        )
 
     def test_a_short_name_also_matches_a_cluster_that_starts_with_it_and_a_hyphen(self):
         """A node name can't tell cluster scratch with pool dev-pool from cluster
@@ -422,10 +426,12 @@ class MetadataScopeTest(unittest.TestCase):
         check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", other], exclusions)
 
     def test_a_serial_port_read_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
-        argv = ["gcloud", "compute", "instances", "get-serial-port-output", "projects/p/zones/z/instances/Bad_Name"]
-        with self.assertRaises(ExcludedCluster):
-            check_cluster_reads(argv, self.exclusions(EXCLUDED))
-        check_cluster_reads(argv, self.exclusions())
+        for instance in ("projects/p/zones/z/instances/Bad_Name", "4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
+            with self.subTest(instance=instance):
+                argv = ["gcloud", "compute", "instances", "get-serial-port-output", instance]
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                check_cluster_reads(argv, self.exclusions())
 
     def test_another_instances_serial_port_read_passes(self):
         argv = ["gcloud", "compute", "instances", "get-serial-port-output", "gke-other-default-pool-87211b12-yw3r", "--zone", "us-central1-a"]

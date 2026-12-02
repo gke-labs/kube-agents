@@ -617,6 +617,14 @@ STARTUP_SCRIPT_KEYS = (
 # what the check should do, because a stub on a node Google manages is not the
 # operator's to act on; both matter to a reader deciding from the ledger
 # whether to trust a `not applicable` on this slug.
+# Every instance that runs a startup script is named as an excluded cluster's
+# node (excluded_node_name), so §2.1 asks for no console. No count: the
+# instances are an excluded cluster's.
+EXCLUDED_STARTUP_TARGETS_REASON = (
+    "Each RUNNING instance here that runs a startup script is named as a node of a cluster "
+    "that the install excludes, and the credential broker refuses those consoles, so §2.1 "
+    "reads none on this project. Structural, not a missed read."
+)
 NO_STARTUP_SCRIPT_REASON = (
     "No Compute Engine instance on this project runs a startup script: none of "
     "the {total} RUNNING instance(s) visible to the audit identity carries a "
@@ -2063,7 +2071,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
         # excluded cluster's node, so §2.1 does not ask for it: an excluded
         # cluster is not this audit's to read, and a refusal would read as a
         # console it could not reach on every run.
-        targets = [target for target in targets if not excluded_node_name(target[0])]
+        excluded_targets = [target for target in targets if excluded_node_name(target[0])]
+        targets = [target for target in targets if target not in excluded_targets]
         scripted = set(running_instances(instances, require_startup_script=True))
         # The instances a script is known to run on: its own metadata sets
         # one, or the common metadata read succeeded and sets one. Only on
@@ -2117,6 +2126,8 @@ def collect_project(project: str, *, run: RunFn = default_run) -> dict | None:
                     ),
                 }
             )
+        elif not targets and excluded_targets:
+            not_applicable.append({"check": STARTUP_SLUG, "reason": EXCLUDED_STARTUP_TARGETS_REASON})
         elif not targets:
             not_applicable.append(
                 {

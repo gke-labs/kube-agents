@@ -167,14 +167,21 @@ LOG_INSTANCE_NAME_LABEL = 'labels."compute.googleapis.com/resource_name"'
 LOG_RESOURCE_NAME_FIELD = "protoPayload.resourceName"
 NODE_NAME_START = "^gk[e3]-("
 NODE_NAME_END = ")"
-# The same names as one segment of a resource name: projects/P/zones/Z/instances/NAME.
-NODE_SEGMENT_START = "/gk[e3]-("
+# The same names as the node's own resource in a resource name
+# (projects/P/zones/Z/instances/NAME), its boot disk, its group and its
+# template. Only those collections: a managed component's resource elsewhere
+# can be named gke-<word>, as gke-managed-filestorecsi is in a cluster's own
+# audit entries.
+NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-("
 # A node name alone can't tell cluster `prod` with pool `eu-x` from cluster
 # `prod-eu` with pool `x`, so excluding `prod` also matches every node of a
 # cluster whose name starts with `prod-`. A longer name is matched on the
 # characters every node name keeps, which can match a node of another cluster
 # whose name starts with them. More than the exclusion, never less.
 NODE_NAME_CLUSTER_CHARS = 16
+# A Compute Engine instance's name: a lowercase letter first, so an all-digit
+# instance id is not one.
+INSTANCE_NAME = re.compile(r"^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 # What follows a cluster name that GKE did not shorten.
 NODE_NAME_SEPARATOR = "-"
 

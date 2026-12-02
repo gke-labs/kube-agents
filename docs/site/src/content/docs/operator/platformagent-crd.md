@@ -1359,7 +1359,7 @@ spec:
   cluster's name and a hyphen, or its first 16 characters when it is longer. A cluster whose name
   starts with the excluded name and a hyphen, or with those 16 characters, loses its node entries too.
   An entry that names a node by its instance id alone stays in. `gcloud compute instances
-get-serial-port-output` is refused for such a node, as `scope.excluded-cluster`.
+get-serial-port-output` is refused for such a node, as `scope.excluded-cluster`, and so is one whose instance the broker can't read as a name (an instance id among them) while any cluster is excluded.
 
   A session's or profile task's `gcloud container clusters list` and `gcloud container operations
 list` leave an excluded cluster out too. The broker adds a `--filter` clause that matches its name,

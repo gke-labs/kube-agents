@@ -22123,7 +22123,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         clause = (
             'NOT resource.labels.cluster_name=~"^(scratch)$"'
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
-            ' AND NOT protoPayload.resourceName=~"/gk[e3]-(scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates)/gk[e3]-(scratch-)"'
         )
         for caller_filter, sent_filter in (
             (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),

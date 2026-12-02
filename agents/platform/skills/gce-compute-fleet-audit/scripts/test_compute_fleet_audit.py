@@ -525,6 +525,21 @@ class CollectProjectTest(unittest.TestCase):
         self.assertIn("vm-1", serial[0])
         self.assertNotIn(node, json.dumps(entry))
 
+    def test_a_project_whose_every_scripted_instance_is_an_excluded_node_has_its_own_reason(self):
+        """The common metadata sets a startup script, and the only running
+        instance is an excluded cluster's node: not "no startup script"."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1/scratch")
+        self.addCleanup(cf.declared_scope.set, None, None)
+        node = "gk3-scratch-pool-1-362a4fd7-6qhq"
+        common = '{"commonInstanceMetadata": {"items": [{"key": "startup-script", "value": "#!/bin/sh"}]}}'
+        responses = self.clean(**{
+            "instances list": run_of(0, one_running_instance(node)),
+            "project-info describe": run_of(0, common),
+        })
+        entry = cf.collect_project("proj-1", run=self.fake_run(responses))
+        reasons = {d["check"]: d["reason"] for d in entry["checks_not_applicable"]}
+        self.assertEqual(reasons[cf.STARTUP_SLUG], cf.EXCLUDED_STARTUP_TARGETS_REASON)
+
     # --- schema conformance ------------------------------------------------ #
 
     def test_a_collected_target_carries_every_required_key(self):
