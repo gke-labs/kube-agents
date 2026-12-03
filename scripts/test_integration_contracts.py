@@ -106,6 +106,9 @@ FLAKY_CHECK_EXCLUDED_WORKFLOWS = (
     "UX Evidence",
     # The advisory database moves between attempts.
     "Security Scanning",
+    # A report on registries and the vulnerability data of the day, not a
+    # check on the tree: it gates nothing and shows their failures in its summary.
+    "Image Vulnerability Scan",
     # pull_request_target automations, not checks on the tree.
     "Auto Enqueue",
     "Hold Unresolved Threads",

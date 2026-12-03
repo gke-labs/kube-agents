@@ -290,7 +290,9 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 # `Validate PR Title`, which a title edit legitimately turns green without a
 # commit, and `UX Evidence`, which a body edit does; `Security Scanning`, whose advisory database moves between attempts,
 # so a green re-run there is the database changing rather than the check
-# flaking; and the `pull_request_target` automations (`Risk Classification`,
+# flaking; `Image Vulnerability Scan`, a report on registries and the
+# vulnerability data of the day that gates nothing and shows a failure of
+# those in its summary; and the `pull_request_target` automations (`Risk Classification`,
 # `Hold Unresolved Threads`, `Merge Gate`, `Auto Enqueue`), which are not checks
 # on the tree at all; and `Scale Lane`, a measurement lane that downloads a
 # control plane and seeds a cluster, gates nothing, and reports a red of its

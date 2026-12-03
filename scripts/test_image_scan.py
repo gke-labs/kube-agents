@@ -1,0 +1,764 @@
+"""Tests for image_scan.py, and for the gates of the workflow that runs it.
+
+    python3 -m unittest scripts.test_image_scan
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import gzip
+import io
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import image_scan  # noqa: E402
+
+REPO = Path(__file__).resolve().parents[1]
+WORKFLOW = REPO / ".github" / "workflows" / "image-scan.yml"
+RELEASE = "1.2.3"
+IDS, IDS_WITH_FIX, COUNTS, NEW_COUNT = image_scan.PUBLIC_OUTPUTS
+# Each id in this file is made up: a real id has a year.
+FINDING_WORDS = ("CVE", "openssl", "zlib")
+
+
+def entry(name, origin="third-party", repository="quay.io/example/app", **fields):
+    return {"name": name, "origin": origin, "repository": repository, **fields}
+
+
+def vulnerability(identifier, package, severity, fixed=""):
+    return {"VulnerabilityID": identifier, "PkgName": package, "Severity": severity, "InstalledVersion": "1.0", "FixedVersion": fixed}
+
+
+def trivy_result(*vulnerabilities):
+    return {"SchemaVersion": 2, "Results": [{"Target": "app", "Vulnerabilities": list(vulnerabilities)}]}
+
+
+def baseline(images, findings=(), release="1.2.2", hashed=False, run="https://example.invalid/run/1"):
+    return {"schema": image_scan.BASELINE_SCHEMA, "hashed": hashed, "release": release, "run": run, "images": list(images), "findings": list(findings)}
+
+
+def row(name, registry="quay.io"):
+    return {"name": name, "ref": f"{registry}/example/{name}:1", "pull": f"{registry}/example/{name}:1"}
+
+
+def completed(returncode=0, stdout="", stderr=""):
+    return types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class WorkFolder(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        for folder in (image_scan.RESULT_DIR, image_scan.SARIF_DIR, image_scan.REDUCED_DIR):
+            (self.work / folder).mkdir()
+
+    def reduced(self, name, *vulnerabilities, public_output=IDS, scan=None):
+        reduced = image_scan.reduce_scan(name, trivy_result(*vulnerabilities) if scan is None else scan, public_output)
+        (self.work / image_scan.REDUCED_DIR / f"{name}.summary.json").write_text(json.dumps(reduced), encoding="utf-8")
+
+    def error(self, name, text):
+        (self.work / image_scan.REDUCED_DIR / f"{name}.error").write_text(text, encoding="utf-8")
+
+
+class ImageListTest(unittest.TestCase):
+    def test_a_release_entry_takes_the_release_tag_and_a_pinned_entry_keeps_its_tag(self):
+        rows = image_scan.image_list(
+            {
+                "images": [
+                    entry("own", "first-party", "ghcr.io/example/own", tagPolicy="release"),
+                    entry("other", tag="v1.2.3@sha256:abc"),
+                ]
+            },
+            RELEASE,
+        )
+        self.assertEqual(
+            rows,
+            [
+                {"name": "own", "ref": "ghcr.io/example/own:1.2.3", "pull": "ghcr.io/example/own:1.2.3"},
+                {"name": "other", "ref": "quay.io/example/app:v1.2.3@sha256:abc", "pull": "quay.io/example/app:v1.2.3@sha256:abc"},
+            ],
+        )
+
+    def test_a_docker_hub_image_is_pulled_through_the_mirror_first(self):
+        rows = image_scan.image_list({"images": [entry("nats", repository="docker.io/library/nats", tag="2.10@sha256:abc")]}, RELEASE)
+        self.assertEqual(rows[0]["ref"], "docker.io/library/nats:2.10@sha256:abc")
+        self.assertEqual(rows[0]["pull"], "mirror.gcr.io/library/nats:2.10@sha256:abc")
+
+    def test_a_build_time_entry_is_not_scanned(self):
+        rows = image_scan.image_list({"images": [entry("base", "build-time", tag="1"), entry("app", tag="1")]}, RELEASE)
+        self.assertEqual([item["name"] for item in rows], ["app"])
+
+    def test_an_entry_that_cannot_be_resolved_is_an_error_and_is_not_dropped(self):
+        cases = {
+            "an origin that the scan does not know": [entry("app", "sidecar", tag="1")],
+            "no tag and no release policy": [entry("app")],
+            "a build-time form on a shipped image": [entry("app", tagFrom={"file": "tags.env", "key": "X"})],
+            "a name that cannot be a file name": [entry("../app", tag="1")],
+            "the same name two times": [entry("app", tag="1"), entry("app", tag="2")],
+            "nothing to scan": [entry("base", "build-time", tag="1")],
+        }
+        for label, images in cases.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                image_scan.image_list({"images": images}, RELEASE)
+
+    def test_a_release_that_is_not_a_release_tag_is_refused(self):
+        for release in ("", "v1.2.3", "1.2", "1.2.3\n", "1.2.3; echo x", "main"):
+            with self.subTest(release=release), self.assertRaises(ValueError):
+                image_scan.image_list({"images": [entry("app", tag="1")]}, release)
+
+    def test_the_inventory_of_the_repository_lists_each_shipped_image(self):
+        inventory = json.loads((REPO / "images.json").read_text(encoding="utf-8"))
+        rows = image_scan.image_list(inventory, RELEASE)
+        shipped = [image["name"] for image in inventory["images"] if image["origin"] != "build-time"]
+        self.assertEqual([item["name"] for item in rows], shipped)
+        self.assertGreaterEqual(len(rows), 30)
+        for item in rows:
+            self.assertFalse(item["pull"].startswith("docker.io/"), item)
+
+
+class ReduceTest(unittest.TestCase):
+    def test_one_package_in_two_files_is_one_finding_with_the_most_severe_level(self):
+        scan = {
+            "Results": [
+                {"Target": "a", "Vulnerabilities": [vulnerability("CVE-1", "openssl", "MEDIUM")]},
+                {"Target": "b", "Vulnerabilities": [vulnerability("CVE-1", "openssl", "HIGH", fixed="1.1")]},
+                {"Target": "c", "Vulnerabilities": [vulnerability("CVE-1", "zlib", "LOW")]},
+                {"Target": "no finding"},
+                {"Target": "null list", "Vulnerabilities": None},
+            ]
+        }
+        found = image_scan.findings(scan)
+        self.assertEqual(sorted(found), ["CVE-1 openssl", "CVE-1 zlib"])
+        self.assertEqual(found["CVE-1 openssl"]["severity"], "HIGH")
+        self.assertEqual(found["CVE-1 openssl"]["fixed"], "1.1")
+
+    def test_a_severity_that_is_not_known_counts_as_unknown(self):
+        found = image_scan.findings(trivy_result(vulnerability("CVE-1", "a", "negligible"), {"VulnerabilityID": "CVE-2", "PkgName": "b"}))
+        self.assertEqual({finding["severity"] for finding in found.values()}, {"UNKNOWN"})
+
+    def test_counts_each_severity_and_keeps_only_the_critical_and_high_findings(self):
+        scan = trivy_result(
+            vulnerability("CVE-1", "a", "CRITICAL", fixed="2"),
+            vulnerability("CVE-2", "a", "HIGH"),
+            vulnerability("CVE-3", "a", "HIGH", fixed="2"),
+            vulnerability("CVE-4", "a", "MEDIUM", fixed="2"),
+            vulnerability("CVE-5", "a", "LOW"),
+        )
+        for public_output in (IDS, IDS_WITH_FIX):
+            reduced = image_scan.reduce_scan("api", scan, public_output)
+            self.assertEqual(reduced["counts"], {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 1, "LOW": 1, "UNKNOWN": 0})
+            self.assertEqual(reduced["with_fix"], 2)
+            self.assertEqual(sorted(reduced["alerts"]), ["CVE-1 a", "CVE-2 a", "CVE-3 a"])
+            self.assertEqual(reduced["alerts"]["CVE-1 a"], {"severity": "CRITICAL", "installed": "1.0", "fixed": "2"})
+            self.assertTrue(reduced["packages"])
+
+    def test_a_result_with_no_result_block_has_no_package_list(self):
+        for scan in ({"SchemaVersion": 2}, {"Results": []}, {"Results": None}):
+            self.assertFalse(image_scan.reduce_scan("data", scan, IDS)["packages"])
+        # A package list with no vulnerability is a result: its zero says something.
+        self.assertTrue(image_scan.reduce_scan("app", {"Results": [{"Target": "app", "Class": "os-pkgs"}]}, IDS)["packages"])
+
+    def test_an_output_that_names_no_finding_keeps_no_id_and_no_package(self):
+        scan = trivy_result(vulnerability("CVE-1", "openssl", "CRITICAL", fixed="2"), vulnerability("CVE-2", "zlib", "HIGH"))
+        for public_output in (COUNTS, NEW_COUNT):
+            reduced = image_scan.reduce_scan("api", scan, public_output)
+            text = json.dumps(reduced)
+            for word in (*FINDING_WORDS, "1.0"):
+                self.assertNotIn(word, text)
+            self.assertEqual(reduced["counts"]["CRITICAL"], 1)
+            self.assertEqual(reduced["with_fix"], 1)
+            self.assertEqual(list(reduced["alerts"].values()), [{}, {}])
+            # The same finding gives the same value in the next run, and another value in another image.
+            self.assertEqual(sorted(reduced["alerts"]), sorted(image_scan.reduce_scan("api", scan, public_output)["alerts"]))
+            self.assertFalse(set(reduced["alerts"]) & set(image_scan.reduce_scan("web", scan, public_output)["alerts"]))
+
+    def test_the_last_line_of_a_log_skips_blank_lines(self):
+        self.assertEqual(image_scan.last_line("INFO a\nFATAL 1 error occurred:\n\t* remote error: UNAUTHORIZED\n\n\n"), "* remote error: UNAUTHORIZED")
+        self.assertEqual(image_scan.last_line("\n \n"), "")
+
+
+class FakeTrivy:
+    """A stand-in for `trivy`: it pulls nothing. `fail` holds the references that cannot be scanned."""
+
+    def __init__(self, fail=(), result=None, convert_code=0, stderr_of_failure="FATAL 1 error occurred:\n\t* remote error: UNAUTHORIZED\n\n"):
+        self.fail, self.result, self.convert_code, self.stderr_of_failure = set(fail), result, convert_code, stderr_of_failure
+        self.calls = []
+
+    def __call__(self, command, **options):
+        self.calls.append((command, options))
+        output = Path(command[command.index("--output") + 1])
+        if command[1] == "image":
+            if command[-1] in self.fail:
+                output.write_text('{"partial": true', encoding="utf-8")
+                return completed(1, stderr=self.stderr_of_failure)
+            result = trivy_result(vulnerability("CVE-1", "openssl", "HIGH")) if self.result is None else self.result
+            output.write_text(result if isinstance(result, str) else json.dumps(result), encoding="utf-8")
+            return completed(stderr="WARN a warning of a good scan\n")
+        if self.convert_code:
+            output.write_text("{", encoding="utf-8")
+            return completed(self.convert_code, stderr="FATAL the report cannot be converted\n")
+        output.write_text(json.dumps({"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "Trivy"}}, "results": []}]}), encoding="utf-8")
+        return completed()
+
+
+class ScanTest(WorkFolder):
+    def scan(self, item, trivy, public_output=IDS):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            reason = image_scan.scan_image(item, self.work, public_output, run=trivy)
+        return reason, out.getvalue()
+
+    def files(self):
+        return sorted(str(path.relative_to(self.work)) for path in self.work.rglob("*") if path.is_file())
+
+    def test_a_good_scan_writes_the_result_the_sarif_file_and_the_reduced_file(self):
+        trivy = FakeTrivy()
+        reason, out = self.scan(row("api"), trivy)
+        self.assertEqual(reason, "")
+        self.assertEqual(self.files(), ["reduced/api.summary.json", "sarif/api.sarif", "scan/api.json"])
+        self.assertEqual([command[1] for command, _ in trivy.calls], ["image", "convert"])
+        scan_command, options = trivy.calls[0]
+        self.assertEqual(scan_command[-1], "quay.io/example/api:1")
+        for flag in ("--image-src", "remote", "--platform", "linux/amd64", "--scanners", "vuln", "--quiet"):
+            self.assertIn(flag, scan_command)
+        # The severity sources, in their order, and the wider detection.
+        self.assertEqual(scan_command[scan_command.index("--vuln-severity-source") + 1], "nvd,ghsa,osv,auto")
+        self.assertEqual(scan_command[scan_command.index("--detection-priority") + 1], "comprehensive")
+        # In the work folder, and with no input: no file of the repository reaches the scan.
+        self.assertEqual(options["cwd"], self.work)
+        convert_command = trivy.calls[1][0]
+        self.assertEqual(convert_command[convert_command.index("--severity") + 1], "CRITICAL,HIGH")
+        sarif = json.loads((self.work / "sarif" / "api.sarif").read_text(encoding="utf-8"))
+        self.assertEqual(sarif["runs"][0]["automationDetails"], {"id": "image-scan/api/"})
+        self.assertEqual(sorted(json.loads((self.work / "reduced" / "api.summary.json").read_text(encoding="utf-8"))["alerts"]), ["CVE-1 openssl"])
+        self.assertIn("a warning of a good scan", out)
+
+    def test_a_docker_hub_image_falls_back_from_the_mirror_to_the_inventory_reference(self):
+        item = {"name": "nats", "ref": "docker.io/library/nats:2", "pull": "mirror.gcr.io/library/nats:2"}
+        trivy = FakeTrivy(fail={"mirror.gcr.io/library/nats:2"})
+        reason, _ = self.scan(item, trivy)
+        self.assertEqual(reason, "")
+        self.assertEqual([command[-1] for command, _ in trivy.calls if command[1] == "image"], ["mirror.gcr.io/library/nats:2", "docker.io/library/nats:2"])
+        self.assertEqual(self.files(), ["reduced/nats.summary.json", "sarif/nats.sarif", "scan/nats.json"])
+
+    def test_an_image_that_fails_two_times_gives_the_reason_and_no_file(self):
+        trivy = FakeTrivy(fail={"quay.io/example/api:1"})
+        reason, _ = self.scan(row("api"), trivy)
+        self.assertEqual(reason, "* remote error: UNAUTHORIZED")
+        self.assertEqual(len(trivy.calls), 2)
+        self.assertEqual(self.files(), [])
+
+    def test_a_failure_with_no_message_still_gives_a_reason(self):
+        reason, _ = self.scan(row("api"), FakeTrivy(fail={"quay.io/example/api:1"}, stderr_of_failure="\n\n"))
+        self.assertIn("ended with the code 1 and no message", reason)
+
+    def test_a_result_that_cannot_be_read_or_converted_is_not_a_good_scan(self):
+        reason, _ = self.scan(row("api"), FakeTrivy(result="{ not json"))
+        self.assertIn("cannot be read", reason)
+        self.assertNotIn("reduced/api.summary.json", self.files())
+        reason, _ = self.scan(row("web"), FakeTrivy(convert_code=1))
+        self.assertEqual(reason, "FATAL the report cannot be converted")
+        self.assertEqual([name for name in self.files() if "web" in name], ["scan/web.json"])
+
+    def test_an_output_that_names_no_finding_prints_and_reduces_none(self):
+        for public_output in (COUNTS, NEW_COUNT):
+            reason, out = self.scan(row("api"), FakeTrivy(), public_output)
+            self.assertEqual(reason, "")
+            reduced = (self.work / "reduced" / "api.summary.json").read_text(encoding="utf-8")
+            for word in FINDING_WORDS:
+                self.assertNotIn(word, reduced)
+                self.assertNotIn(word, out)
+
+    def test_a_tool_that_cannot_start_or_writes_a_bad_sarif_file_gives_a_reason(self):
+        def missing(command, **options):
+            raise FileNotFoundError(command[0])
+
+        reason, _ = self.scan(row("api"), missing)
+        self.assertEqual(reason, "`trivy` could not start (FileNotFoundError)")
+        self.assertEqual(self.files(), [])
+
+        class BadSarif(FakeTrivy):
+            def __call__(self, command, **options):
+                result = super().__call__(command, **options)
+                if command[1] == "convert":
+                    Path(command[command.index("--output") + 1]).write_text("[]", encoding="utf-8")
+                return result
+
+        reason, _ = self.scan(row("web"), BadSarif())
+        self.assertIn("SARIF file of `trivy` cannot be read", reason)
+        self.assertEqual(self.files(), ["scan/web.json"])
+
+    def test_a_log_that_is_not_utf_8_does_not_end_the_scan(self):
+        # A real child process, because the decode is in `subprocess`: the byte 0xff is not UTF-8.
+        child = [sys.executable, "-c", "import sys; sys.stderr.buffer.write(b\"FATAL \\xff bad\\n\"); sys.exit(1)"]
+        done = image_scan.run_tool(image_scan.subprocess.run, child, stdin=image_scan.subprocess.DEVNULL, stderr=image_scan.subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stderr), (1, "FATAL \ufffd bad\n"))
+        # Each call of `trivy` goes through `run_tool` with these options.
+        trivy = FakeTrivy()
+        self.scan(row("api"), trivy)
+        self.assertEqual(len(trivy.calls), 2)
+        for _, options in trivy.calls:
+            self.assertEqual((options["text"], options["errors"]), (True, "replace"))
+
+    def test_the_log_of_a_tool_cannot_give_the_runner_a_workflow_command(self):
+        hostile = "FATAL registry said:\n::warning::a line of a registry\n"
+        _, out = self.scan(row("api"), FakeTrivy(fail={"quay.io/example/api:1"}, stderr_of_failure=hostile))
+        lines = out.splitlines()
+        position = lines.index("::warning::a line of a registry")
+        stop = next(line for line in reversed(lines[:position]) if line.startswith("::stop-commands::"))
+        token = stop[len("::stop-commands::") :]
+        self.assertEqual(len(token), 32)
+        self.assertIn(f"::{token}::", lines[position + 1 :])
+
+    def scan_command(self, trivy, clock=None):
+        images = self.work / "images-to-scan.json"
+        images.write_text(json.dumps({"include": [row("api"), row("web")]}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(image_scan.subprocess, "run", trivy):
+            with mock.patch.object(image_scan.time, "monotonic", clock or (lambda: 0.0)):
+                code = image_scan.main(["scan", "--images", str(images), "--work", str(self.work), "--public-output", IDS])
+        return code, out.getvalue()
+
+    def test_the_scan_command_goes_on_after_an_image_that_fails_and_exits_0(self):
+        # A registry, the scanner and its database are outside the commit: they give a warning, not a red job.
+        code, out = self.scan_command(FakeTrivy(fail={"quay.io/example/api:1"}))
+        self.assertEqual(code, 0)
+        self.assertEqual((self.work / "reduced" / "api.error").read_text(encoding="utf-8"), "* remote error: UNAUTHORIZED\n")
+        self.assertTrue((self.work / "reduced" / "web.summary.json").is_file())
+        self.assertIn("::warning title=Image vulnerability scan::api was not scanned", out)
+        self.assertNotIn("::error", out)
+
+    def test_the_scan_command_starts_no_image_after_its_time_is_used(self):
+        times = iter([0.0, 1.0, image_scan.SCAN_BUDGET_SECONDS + 1.0])
+        trivy = FakeTrivy()
+        code, out = self.scan_command(trivy, clock=lambda: next(times))
+        self.assertEqual(code, 0)
+        self.assertEqual([command[-1] for command, _ in trivy.calls if command[1] == "image"], ["quay.io/example/api:1"])
+        self.assertIn("no time left for this image (40 minutes for all images)", (self.work / "reduced" / "web.error").read_text(encoding="utf-8"))
+        self.assertIn("::warning title=Image vulnerability scan::web was not scanned", out)
+
+
+class FakeCodeScanning:
+    """A stand-in for `gh api` on the two code scanning addresses."""
+
+    def __init__(self, refuse=(), states=None):
+        self.refuse, self.states, self.posts, self.reads, self.decodes = set(refuse), states or {}, [], [], []
+
+    def __call__(self, command, **options):
+        self.decodes.append((options.get("text"), options.get("errors")))
+        if "--method" in command:
+            body = json.loads(options["input"])
+            sarif = json.loads(gzip.decompress(base64.b64decode(body["sarif"])))
+            name = sarif["runs"][0]["automationDetails"]["id"].split("/")[1]
+            self.posts.append((command, body, name))
+            if name in self.refuse:
+                return completed(1, stderr="gh: Advanced Security must be enabled (HTTP 403)\n")
+            return completed(stdout=json.dumps({"id": f"id-{name}", "url": "https://example.invalid"}))
+        upload = command[-1].rsplit("/", 1)[1]
+        self.reads.append(upload)
+        states = self.states.get(upload, ["complete"])
+        return completed(stdout=json.dumps({"processing_status": states.pop(0) if len(states) > 1 else states[0]}))
+
+
+class UploadTest(WorkFolder):
+    def sarif(self, name):
+        document = {"version": "2.1.0", "runs": [{"automationDetails": {"id": f"image-scan/{name}/"}, "results": []}]}
+        (self.work / "sarif" / f"{name}.sarif").write_text(json.dumps(document), encoding="utf-8")
+
+    def upload(self, api):
+        sleeps = []
+        problems = image_scan.upload_sarif(self.work, "owner/name", "refs/heads/main", "abc123", run=api, sleep=sleeps.append)
+        return problems, sleeps
+
+    def test_each_image_is_one_upload_for_the_given_ref_and_commit(self):
+        self.sarif("api")
+        self.sarif("web")
+        api = FakeCodeScanning()
+        problems, sleeps = self.upload(api)
+        self.assertEqual(problems, [])
+        self.assertEqual(sleeps, [])
+        self.assertEqual([name for _, _, name in api.posts], ["api", "web"])
+        command, body, _ = api.posts[0]
+        self.assertEqual(command, ["gh", "api", "--method", "POST", "repos/owner/name/code-scanning/sarifs", "--input", "-"])
+        self.assertEqual({key: body[key] for key in ("commit_sha", "ref", "tool_name")}, {"commit_sha": "abc123", "ref": "refs/heads/main", "tool_name": "Trivy"})
+        self.assertEqual(api.reads, ["id-api", "id-web"])
+        # Each call of `gh` decodes its output with a replacement for a byte that is not UTF-8.
+        self.assertEqual(api.decodes, [(True, "replace")] * 4)
+
+    def test_an_upload_that_is_pending_is_read_again(self):
+        self.sarif("api")
+        problems, sleeps = self.upload(FakeCodeScanning(states={"id-api": ["pending", "pending", "complete"]}))
+        self.assertEqual(problems, [])
+        self.assertEqual(sleeps, [image_scan.PROCESSING_WAIT_SECONDS] * 2)
+
+    def test_an_upload_that_is_refused_failed_or_never_read_is_a_problem_and_the_others_go_on(self):
+        for name in ("api", "db", "slow", "web"):
+            self.sarif(name)
+        api = FakeCodeScanning(refuse={"api"}, states={"id-db": ["failed"], "id-slow": ["pending"]})
+        problems, sleeps = self.upload(api)
+        self.assertEqual(
+            problems,
+            [
+                {"name": "api", "reason": "code scanning did not take the upload: gh: Advanced Security must be enabled (HTTP 403)"},
+                {"name": "db", "reason": "code scanning did not read the upload (state: failed)"},
+                {"name": "slow", "reason": "code scanning did not read the upload in the time of this run (state: pending)"},
+            ],
+        )
+        # One wait for all uploads together, not one for each: the time of the step has a limit.
+        self.assertEqual(len(sleeps), image_scan.PROCESSING_TRIES)
+        self.assertEqual([name for _, _, name in api.posts], ["api", "db", "slow", "web"])
+
+    def test_the_upload_command_writes_what_failed_and_exits_0(self):
+        # Code scanning is outside the commit: an upload that fails gives a warning and a line in the report.
+        self.sarif("api")
+        self.sarif("web")
+
+        def no_gh(command, **options):
+            raise FileNotFoundError(command[0])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(image_scan.subprocess, "run", no_gh):
+            code = image_scan.main(["upload", "--work", str(self.work), "--repository", "owner/name", "--ref", "refs/heads/main", "--sha", "abc123"])
+        self.assertEqual(code, 0)
+        written = json.loads((self.work / image_scan.NOT_UPLOADED_FILE).read_text(encoding="utf-8"))
+        self.assertEqual([problem["name"] for problem in written], ["api", "web"])
+        self.assertIn("`gh` could not start (FileNotFoundError)", written[0]["reason"])
+        self.assertIn("::warning title=Image vulnerability scan::api was not sent to code scanning", out.getvalue())
+        self.assertEqual(image_scan.read_not_uploaded(self.work), written)
+
+
+class ReportTest(WorkFolder):
+    def setUp(self):
+        super().setUp()
+        self.rows = [row("api"), row("db"), row("web")]
+
+    def build(self, old=None, public_output=IDS):
+        return image_scan.build_report(self.rows, self.work, old, RELEASE, "https://example.invalid/run/2", public_output)
+
+    def test_the_next_baseline_is_one_list_of_the_critical_and_high_findings(self):
+        self.reduced("api", vulnerability("CVE-1", "a", "CRITICAL", fixed="2"), vulnerability("CVE-2", "a", "HIGH"), vulnerability("CVE-4", "a", "MEDIUM"))
+        self.reduced("db")
+        self.reduced("web")
+        report = self.build()
+        self.assertEqual(report["images"][0]["counts"], {"CRITICAL": 1, "HIGH": 1, "MEDIUM": 1, "LOW": 0, "UNKNOWN": 0})
+        self.assertEqual(report["next_baseline"]["images"], ["api", "db", "web"])
+        self.assertEqual(report["next_baseline"]["findings"], ["api CVE-1 a", "api CVE-2 a"])
+        self.assertFalse(report["next_baseline"]["hashed"])
+
+    def test_names_only_the_alert_findings_that_the_baseline_does_not_have(self):
+        self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL", fixed="2"), vulnerability("CVE-3", "a", "MEDIUM"))
+        self.reduced("db", vulnerability("CVE-1", "a", "HIGH"))
+        self.reduced("web", vulnerability("CVE-9", "b", "HIGH"))
+        # `db` had CVE-2 in the baseline: the finding of another image does not make it old for `api`.
+        old = baseline(["api", "db"], ["api CVE-1 a", "api CVE-0 gone", "db CVE-1 a", "db CVE-2 a"])
+        report = self.build(old)
+        self.assertEqual([(f["name"], f["key"], f["severity"]) for f in report["new_findings"]], [("api", "CVE-2 a", "CRITICAL")])
+        self.assertEqual({image["name"]: image["new"] for image in report["images"]}, {"api": 1, "db": 0, "web": None})
+        summary = image_scan.render_summary(report)
+        self.assertIn("### New Critical and High findings since the baseline: 1", summary)
+        self.assertIn("- `api`: CVE-2 in `a` 1.0 (Critical, fixed in 2)", summary)
+        self.assertIn("| `web` | 0 | 1 | 0 | 0 | 0 | 0 | no baseline |", summary)
+        self.assertIn("Baseline: the scan of release 1.2.2 ([run](https://example.invalid/run/1)).", summary)
+
+    def test_ids_with_fix_names_a_new_finding_only_if_it_has_a_fix(self):
+        self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL", fixed="2"), public_output=IDS_WITH_FIX)
+        self.reduced("db", public_output=IDS_WITH_FIX)
+        self.reduced("web", public_output=IDS_WITH_FIX)
+        old = baseline(["api"])
+        summary = image_scan.render_summary(self.build(old, IDS_WITH_FIX))
+        self.assertIn("### New Critical and High findings since the baseline: 2", summary)
+        self.assertIn("- `api`: CVE-2 in `a`", summary)
+        self.assertNotIn("CVE-1", summary)
+        self.assertIn("- 1 new findings have no fix yet; this report does not name them", summary)
+        # The same data with `ids` names both.
+        self.assertIn("CVE-1", image_scan.render_summary(self.build(old, IDS)))
+
+    def second_run(self, public_output):
+        first = [vulnerability("CVE-1", "openssl", "HIGH")]
+        self.reduced("api", *first, public_output=public_output)
+        self.reduced("db", public_output=public_output)
+        self.reduced("web", public_output=public_output)
+        earlier = self.build(None, public_output)["next_baseline"]
+        self.assertTrue(earlier["hashed"])
+        # One list for all images. It is not private: the image name is in each hash and the hash has no key,
+        # so a person who runs the same scan can still get the count of an image.
+        self.assertEqual(earlier["images"], ["api", "db", "web"])
+        self.assertEqual(len(earlier["findings"]), 1)
+        self.reduced("api", *first, vulnerability("CVE-2", "zlib", "CRITICAL", fixed="2"), public_output=public_output)
+        report = self.build(earlier, public_output)
+        summary = image_scan.render_summary(report)
+        for text in (summary, json.dumps(report["next_baseline"])):
+            for word in FINDING_WORDS:
+                self.assertNotIn(word, text)
+        self.assertIn("### New Critical and High findings since the baseline: 1", summary)
+        self.assertIn("This report names no finding. Code scanning has each one.", summary)
+        return summary
+
+    def test_counts_shows_a_count_for_each_image_and_names_no_finding(self):
+        summary = self.second_run(COUNTS)
+        self.assertIn("| `api` | 1 | 1 | 0 | 0 | 0 | 1 | 1 |", summary)
+
+    def test_new_count_shows_only_the_count_of_the_new_findings(self):
+        summary = self.second_run(NEW_COUNT)
+        self.assertNotIn("| Image |", summary)
+        self.assertNotIn("`api`", summary)
+        self.assertIn("3 images scanned (0 of them with no package list), 0 not scanned.", summary)
+
+    def test_a_first_run_counts_no_finding_as_new(self):
+        for name in ("api", "db", "web"):
+            self.reduced(name, vulnerability("CVE-1", "a", "CRITICAL"))
+        report = self.build()
+        self.assertEqual(report["new_findings"], [])
+        self.assertIn("Baseline: none.", image_scan.render_summary(report))
+
+    def test_an_image_with_no_package_list_is_a_state_of_its_own(self):
+        self.reduced("api", vulnerability("CVE-1", "a", "HIGH"))
+        self.reduced("db", scan={"SchemaVersion": 2, "Results": []})
+        self.reduced("web", scan={"Results": [{"Target": "web", "Class": "os-pkgs"}]})
+        report = self.build()
+        self.assertEqual(report["no_packages"], ["db"])
+        self.assertEqual([image["name"] for image in report["images"]], ["api", "web"])
+        summary = image_scan.render_summary(report)
+        self.assertIn("3 images scanned (1 of them with no package list), 0 not scanned.", summary)
+        self.assertIn("### No package list: 1", summary)
+        self.assertIn("- `db`", summary)
+        self.assertNotIn("| `db` |", summary)
+        self.assertIn("| `web` | 0 | 0 | 0 | 0 | 0 | 0 |", summary)
+        # It is scanned, and the baseline has it with no finding.
+        self.assertEqual(report["not_scanned"], [])
+        self.assertEqual(report["next_baseline"]["images"], ["api", "db", "web"])
+        self.assertEqual(report["next_baseline"]["findings"], ["api CVE-1 a"])
+
+    def test_an_image_with_no_result_is_not_scanned_and_is_not_an_image_with_no_finding(self):
+        self.reduced("api")
+        self.error("db", "FATAL  unable to find the image\n  UNAUTHORIZED: denied\n")
+        (self.work / "reduced" / "web.summary.json").write_text("{ not json", encoding="utf-8")
+        old = baseline(["db"], ["db CVE-1 a"])
+        report = self.build(old)
+        self.assertEqual([image["name"] for image in report["images"]], ["api"])
+        reasons = {image["name"]: image["reason"] for image in report["not_scanned"]}
+        self.assertEqual(reasons["db"], "FATAL unable to find the image UNAUTHORIZED: denied")
+        self.assertIn("cannot be read", reasons["web"])
+        # The image that failed keeps its last known state for the next run; the unreadable one had none.
+        self.assertEqual(report["next_baseline"]["images"], ["api", "db"])
+        self.assertEqual(report["next_baseline"]["findings"], ["db CVE-1 a"])
+        summary = image_scan.render_summary(report)
+        self.assertIn("1 images scanned (0 of them with no package list), 2 not scanned.", summary)
+        self.assertIn("- `db` (`quay.io/example/db:1`): `FATAL unable to find the image UNAUTHORIZED: denied`", summary)
+        self.assertNotIn("| `db` |", summary)
+        self.assertNotIn("Not sent to code scanning", summary)
+
+    def test_a_text_of_a_registry_shows_as_code_in_the_summary(self):
+        self.reduced("api")
+        self.reduced("db")
+        self.error("web", "denied: see [the fix](https://example.invalid) `now` <b>x</b>\n")
+        (self.work / image_scan.NOT_UPLOADED_FILE).write_text(json.dumps([{"name": "api", "reason": "HTTP 503 [retry](https://example.invalid)"}]), encoding="utf-8")
+        summary = image_scan.render_summary(self.build())
+        self.assertIn("- `web` (`quay.io/example/web:1`): `denied: see [the fix](https://example.invalid) \x27now\x27 <b>x</b>`", summary)
+        self.assertIn("### Not sent to code scanning: 1", summary)
+        self.assertIn("- `api`: `HTTP 503 [retry](https://example.invalid)`", summary)
+
+    def test_a_run_that_misses_an_image_does_not_make_its_findings_new_in_the_next_run(self):
+        for public_output in (IDS, COUNTS):
+            with self.subTest(public_output):
+                for name in ("api", "db", "web"):
+                    self.reduced(name, vulnerability("CVE-1", "openssl", "HIGH"), public_output=public_output)
+                first = self.build(None, public_output)["next_baseline"]
+                # Run 2 cannot scan `db`.
+                (self.work / "reduced" / "db.summary.json").unlink()
+                self.error("db", "FATAL no such image")
+                second = self.build(first, public_output)
+                self.assertEqual(second["new_findings"], [])
+                self.assertEqual(second["next_baseline"]["images"], ["api", "db", "web"])
+                # Run 3 scans it again, with one more finding: only that one is new.
+                (self.work / "reduced" / "db.error").unlink()
+                self.reduced("db", vulnerability("CVE-1", "openssl", "HIGH"), vulnerability("CVE-2", "zlib", "HIGH"), public_output=public_output)
+                third = self.build(second["next_baseline"], public_output)
+                self.assertEqual([finding["name"] for finding in third["new_findings"]], ["db"])
+                self.assertEqual({image["name"]: image["new"] for image in third["images"]}, {"api": 0, "db": 1, "web": 0})
+
+    def test_an_image_with_no_file_is_not_scanned(self):
+        report = self.build()
+        self.assertEqual(len(report["not_scanned"]), 3)
+        self.assertIn("gave no result", report["not_scanned"][0]["reason"])
+        self.error("api", "\n")
+        self.assertIn("gave no message", self.build()["not_scanned"][0]["reason"])
+
+    def test_a_reduced_file_with_another_form_is_not_scanned(self):
+        good = image_scan.reduce_scan("api", trivy_result(), IDS)
+        cases = ("[]", json.dumps({**good, "counts": {"HIGH": 1}}), json.dumps({key: value for key, value in good.items() if key != "packages"}))
+        for text in cases:
+            with self.subTest(text=text):
+                (self.work / "reduced" / "api.summary.json").write_text(text, encoding="utf-8")
+                reduced, reason = image_scan.read_reduced(self.work, "api")
+                self.assertIsNone(reduced)
+                self.assertIn("cannot be read", reason)
+
+    def test_a_baseline_that_this_run_cannot_compare_with_counts_as_no_baseline(self):
+        path = self.work / "baseline.json"
+        good = baseline(["api"], ["api CVE-1 a"])
+        unreadable = {
+            "not JSON": "{ not json",
+            "a list": "[]",
+            "another schema": {**good, "schema": 99},
+            "images that are not a list": {**good, "images": {"api": {}}},
+            "no findings key": {key: value for key, value in good.items() if key != "findings"},
+            "a finding that is not a text": {**good, "findings": [["api CVE-1 a"]]},
+            "an image that is not a text": {**good, "images": [1]},
+            "a release that is not a release tag": {**good, "release": "1.2.2 [x](https://example.invalid)"},
+            "a run that is not an address": {**good, "run": "javascript:alert(1)"},
+            "no run key": {key: value for key, value in good.items() if key != "run"},
+        }
+        for label, content in unreadable.items():
+            with self.subTest(label):
+                path.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+                self.assertIsNone(image_scan.read_baseline(path, IDS))
+        self.assertIsNone(image_scan.read_baseline(self.work / "absent.json", IDS))
+        self.assertIsNone(image_scan.read_baseline(None, IDS))
+        # A baseline of ids and a run of hashes (and the reverse) do not compare: each finding would count as new.
+        path.write_text(json.dumps(good), encoding="utf-8")
+        self.assertEqual([image_scan.read_baseline(path, mode) is not None for mode in image_scan.PUBLIC_OUTPUTS], [True, True, False, False])
+        path.write_text(json.dumps({**good, "hashed": True, "run": ""}), encoding="utf-8")
+        self.assertEqual([image_scan.read_baseline(path, mode) is not None for mode in image_scan.PUBLIC_OUTPUTS], [False, False, True, True])
+
+    def test_the_summary_shows_a_bounded_list_of_new_findings(self):
+        many = [vulnerability(f"CVE-{number}", "a", "HIGH") for number in range(image_scan.NEW_FINDINGS_SHOWN + 5)]
+        self.reduced("api", *many)
+        self.reduced("db")
+        self.reduced("web")
+        summary = image_scan.render_summary(self.build(baseline(["api"])))
+        self.assertEqual(summary.count("- `api`: CVE-"), image_scan.NEW_FINDINGS_SHOWN)
+        self.assertIn("- and 5 more", summary)
+
+
+class CommandTest(WorkFolder):
+    def run_main(self, *arguments):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = image_scan.main(list(arguments))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_list_and_report_work_together_and_the_baseline_is_read_again(self):
+        inventory = self.work / "images.json"
+        inventory.write_text(json.dumps({"images": [entry("api", tag="1"), entry("web", tag="1")]}), encoding="utf-8")
+        code, out, _ = self.run_main("list", "--inventory", str(inventory), "--release", RELEASE)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("\n"), 1)
+        images = self.work / "images-to-scan.json"
+        images.write_text(out, encoding="utf-8")
+        self.reduced("api", vulnerability("CVE-1", "a", "HIGH"))
+        self.error("web", "FATAL no such image\n")
+        # The workflow reads and writes the baseline at one path, in a folder that the first run does not have.
+        store = self.work / "baseline" / "baseline.json"
+        summary = self.work / "summary.md"
+        summary.write_text("earlier text\n", encoding="utf-8")
+        arguments = (
+            "report", "--images", str(images), "--work", str(self.work), "--release", RELEASE, "--public-output", IDS,
+            "--baseline", str(store), "--baseline-out", str(store), "--summary", str(summary),
+        )  # fmt: skip
+        code, out, _ = self.run_main(*arguments, "--run-url", "https://example.invalid/run/1")
+        self.assertEqual((code, out), (0, ""))
+        self.assertTrue(summary.read_text(encoding="utf-8").startswith("earlier text\n## Image vulnerability scan: release 1.2.3\n"))
+        written = json.loads(store.read_text(encoding="utf-8"))
+        self.assertEqual((written["images"], written["findings"]), (["api"], ["api CVE-1 a"]))
+        self.assertEqual(image_scan.read_baseline(store, IDS), written)
+        # The next run finds one more finding: a warning, and the command still passes.
+        self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL"))
+        code, out, _ = self.run_main(*arguments, "--run-url", "https://example.invalid/run/2")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "::warning title=Image vulnerability scan::1 new Critical or High findings since the baseline\n")
+        self.assertIn("Baseline: the scan of release 1.2.3 ([run](https://example.invalid/run/1)).", summary.read_text(encoding="utf-8"))
+
+    def test_a_bad_input_fails_with_a_message(self):
+        inventory = self.work / "images.json"
+        inventory.write_text(json.dumps({"images": [entry("api", tag="1")]}), encoding="utf-8")
+        code, out, err = self.run_main("list", "--inventory", str(inventory), "--release", "latest")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("does not have the form", err)
+        code, _, err = self.run_main("scan", "--images", str(self.work / "absent.json"), "--work", str(self.work), "--public-output", IDS)
+        self.assertEqual(code, 1)
+        self.assertIn("image_scan.py:", err)
+        # A value of the switch that the script does not know stops the command: it never gives more than the least public output.
+        for value in ("", "all", "IDS"):
+            with self.assertRaises(SystemExit):
+                self.run_main("scan", "--images", str(self.work / "absent.json"), "--work", str(self.work), "--public-output", value)
+
+
+class WorkflowTest(unittest.TestCase):
+    """The claims of PUBLIC_OUTPUT rest on a few lines of the workflow file. Hold them."""
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+
+        cls.workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        cls.steps = {step["name"]: step for step in cls.workflow["jobs"]["scan"]["steps"]}
+
+    def test_the_value_of_public_output_is_one_that_the_script_knows(self):
+        self.assertIn(self.workflow["env"]["PUBLIC_OUTPUT"], image_scan.PUBLIC_OUTPUTS)
+
+    def test_the_only_artifact_is_kept_only_with_an_output_that_names_findings(self):
+        uploads = [step for step in self.steps.values() if step.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual([step["name"] for step in uploads], ["Keep the full results"])
+        condition = uploads[0]["if"]
+        for public_output in image_scan.PUBLIC_OUTPUTS:
+            named = f"env.PUBLIC_OUTPUT == '{public_output}'" in condition
+            self.assertEqual(named, public_output not in image_scan.HASHED_OUTPUTS, public_output)
+        self.assertNotIn("!=", condition)
+        self.assertEqual(list(self.workflow["jobs"]), ["scan"], "a second job can get a file only through an artifact")
+
+    def test_only_a_recorded_run_sends_alerts_and_saves_the_baseline(self):
+        recorded = ("Send the Critical and High findings to code scanning", "Save the baseline for the next run")
+        for name, step in self.steps.items():
+            self.assertEqual("steps.images.outputs.record == 'true'" in step.get("if", ""), name in recorded, name)
+        script = self.steps["List the images of the release"]["run"]
+        self.assertIn('[ "${EVENT_NAME}" != "pull_request" ] && [ "${release}" = "${newest}" ]', script)
+        self.assertIn('[ "${alerts_ref}" = "refs/heads/${default_branch}" ]', script)
+
+    def test_the_baseline_cache_has_the_output_in_its_key_and_one_path(self):
+        restore, save = self.steps["Restore the baseline"]["with"], self.steps["Save the baseline for the next run"]["with"]
+        self.assertEqual(restore["path"], save["path"])
+        self.assertEqual(restore["key"], save["key"])
+        self.assertIn("${{ env.PUBLIC_OUTPUT }}", restore["key"])
+        self.assertTrue(restore["key"].startswith(restore["restore-keys"]))
+        report = self.steps["Write the report"]["run"]
+        self.assertEqual(report.count("image-scan-baseline/baseline.json"), 2)
+
+    def test_each_step_passes_the_switch(self):
+        for name in ("Scan each image", "Write the report"):
+            self.assertIn('--public-output "${PUBLIC_OUTPUT}"', self.steps[name]["run"], name)
+
+    def test_the_value_in_the_file_is_the_least_public_one_or_the_one_that_was_chosen(self):
+        # Until a way is chosen, the file holds the value that shows the least. Change this line with that choice.
+        self.assertEqual(self.workflow["env"]["PUBLIC_OUTPUT"], NEW_COUNT)
+
+    def test_a_failure_outside_the_commit_ends_the_job_green(self):
+        names = list(self.steps)
+        listing = names.index("List the images of the release")
+        # The list step ends with exit 0 and no `ok` when GitHub or the release cannot be read ...
+        script = self.steps["List the images of the release"]["run"]
+        function = script.split("not_run() {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertTrue(function.rstrip().endswith("exit 0"), function)
+        self.assertEqual(script.count('not_run "'), 6)
+        self.assertNotIn("exit 1", script)
+        # ... and each later step runs only after a good list.
+        for name in names[listing + 1 :]:
+            self.assertIn("steps.images.outputs.ok == 'true'", self.steps[name]["if"], name)
+        # A download of the scanner or an artifact service that fails does not stop the job.
+        for name in ("Install trivy", "Keep the full results"):
+            self.assertIs(self.steps[name]["continue-on-error"], True, name)
+        # No step fails the job for an image that was not scanned.
+        self.assertNotIn("check", " ".join(step.get("run", "") for step in self.steps.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
