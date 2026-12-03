@@ -5098,7 +5098,8 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
 
     The near miss of §3.16, and the one that survives review more easily. The
     selector is right, the pods are up, and the EndpointSlices list them (as
-    does `kubectl describe svc` from kubectl 1.31, which reads them). But a `targetPort` given as a name is resolved
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service it leaves `Endpoints:` empty under the unresolved port). But a `targetPort` given as a name is resolved
     against the pod's `containerPort` names, and when no container declares
     that name the controller drops the port from the slice rather than
     guessing, and the Service refuses on that port. `kubectl get endpoints`
