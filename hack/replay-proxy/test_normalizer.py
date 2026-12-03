@@ -383,6 +383,23 @@ class TablePaddingTest(unittest.TestCase):
         table = "  TYPE     REASON\nabWarning  BackOff"
         self.assertEqual(norm(table), table)
 
+    def test_an_answer_quoting_a_table_keys_alike_once_served(self):
+        # A served answer keeps the recording's spacing with this run's IP, so its
+        # columns no longer line up; re-padding only the recording would split them.
+        def table(ip):
+            width = max(len(ip), len("IP")) + 3
+            return "NAME    " + "IP".ljust(width) + "NODE\nweb-1   " + ip.ljust(width) + "n1"
+
+        def body(ip, answer):
+            b = request("show pods", table(ip), answer, "next")
+            b["messages"][1]["role"] = "tool"
+            b["messages"][2]["role"] = "assistant"
+            return b
+
+        recorded = "Here is the pod:\n" + table("10.4.1.5")
+        served = recorded.replace("10.4.1.5", "10.4.13.170")
+        self.assertEqual(fp(body("10.4.1.5", recorded)), fp(body("10.4.13.170", served)))
+
     def test_whitespace_outside_tables_stays(self):
         text = "a  b    c\nnot  A  TABLE"
         self.assertEqual(norm(text), text)

@@ -1739,7 +1739,8 @@ class Normalizer:
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
         binding pass would have given it. Last, tables are re-padded to their
-        normalized cells (realign_tables), reading columns from the text as it came.
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1771,7 +1772,9 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return realign_tables(raw, text)
+        # Not in an answer: a served answer keeps the recording's spacing with
+        # this run's values, so its columns may no longer line up.
+        return text if self.in_answer else realign_tables(raw, text)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""

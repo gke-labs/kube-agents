@@ -133,10 +133,10 @@ The rules that keep this safe:
   equal or coarser steps, and an answer repeating it is not saved.
 - **A table is re-padded to its placeholders.** `kubectl` pads each column to its longest value, so
   an IP or pod name one character longer in one run moves the spacing of the whole table even after
-  both are swapped. Each table is re-padded to the cells as the key writes them, and marked as
-  re-padded so it never keys like a table left as written, but only when every row has a value at
-  each of the header's column positions; a table with a blank cell stays as written, since splitting
-  it on its gaps could move a value under the wrong column.
+  both are swapped. Each table outside the model's own messages is re-padded to the cells as the key
+  writes them, and marked as re-padded so it never keys like a table left as written, but only when
+  every row has a value at each of the header's column positions; a table with a blank cell stays as
+  written, since splitting it on its gaps could move a value under the wrong column.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
