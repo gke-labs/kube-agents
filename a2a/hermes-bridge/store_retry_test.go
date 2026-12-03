@@ -15,26 +15,10 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// freeLoopbackAddr is a loopback address nothing listens on: the kernel picks
-// a port and the listener is closed, so a connection to it is refused until a
-// test starts a server there.
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
-}
-
-// startRouteStoreAt serves store's handler at addr after delay, as a
-// session-kv server that comes up after the bridge does. Nothing starts once
-// the test is over.
-func startRouteStoreAt(t *testing.T, store *routeStore, addr string, delay time.Duration) {
+// startRouteStoreAt serves store's handler at the held address after delay,
+// as a session-kv server that comes up after the bridge does. Nothing starts
+// once the test is over.
+func startRouteStoreAt(t *testing.T, store *routeStore, held *heldAddr, delay time.Duration) {
 	t.Helper()
 	done := make(chan struct{})
 	started := make(chan *httptest.Server, 1)
@@ -52,7 +36,7 @@ func startRouteStoreAt(t *testing.T, store *routeStore, addr string, delay time.
 			return
 		case <-time.After(delay):
 		}
-		ln, err := net.Listen("tcp", addr)
+		ln, err := held.listen()
 		if err != nil {
 			return // the test sees the refusals and fails on its own terms
 		}
@@ -72,11 +56,12 @@ func TestAQueuedTaskRecordsItsRouteWithALateSessionStore(t *testing.T) {
 	// Queued before the bridge exists, as a message sent mid-roll is.
 	submitFrom(t, c, "task-queued", "ctx-queued", "slack:dm/D1", "hello")
 
-	addr := freeLoopbackAddr(t)
+	held := holdLoopbackAddr(t)
+	addr := held.addr
 	store := &routeStore{status: http.StatusOK}
 	// Past routeTimeout, as the incident's six seconds were: a retry cut off
 	// at one request's timeout would still lose the route.
-	startRouteStoreAt(t, store, addr, routeTimeout+time.Second)
+	startRouteStoreAt(t, store, held, routeTimeout+time.Second)
 	stub := newAPIStub(t, nil)
 	startAPIBridge(t, url, stub, func(cfg *Config) { cfg.RouteURL, cfg.RouteKey = "http://"+addr, "kv-key" })
 
@@ -161,7 +146,8 @@ func TestAHangingSessionStoreIsNotRetried(t *testing.T) {
 // reaches the store clears the mark.
 func TestADeadSessionStoreCostsOneWindowNotOnePerRequest(t *testing.T) {
 	const window = 1500 * time.Millisecond
-	addr := freeLoopbackAddr(t)
+	held := holdLoopbackAddr(t)
+	addr := held.addr
 	b := retryBridge(addr, window)
 	route := conversationRoute{Platform: lib.NotifyPlatformSlack, Conversation: "slack:dm/D1"}
 
@@ -184,7 +170,7 @@ func TestADeadSessionStoreCostsOneWindowNotOnePerRequest(t *testing.T) {
 	}
 
 	store := &routeStore{status: http.StatusOK}
-	startRouteStoreAt(t, store, addr, 0)
+	startRouteStoreAt(t, store, held, 0)
 	waitFor(t, 5*time.Second, "late store listening", func() bool {
 		c, err := net.Dial("tcp", addr)
 		if err == nil {
@@ -202,11 +188,12 @@ func TestADeadSessionStoreCostsOneWindowNotOnePerRequest(t *testing.T) {
 
 // The pushed-report lookup retries a refusal the same way.
 func TestThePushedReportLookupRetriesALateSessionStore(t *testing.T) {
-	addr := freeLoopbackAddr(t)
+	held := holdLoopbackAddr(t)
+	addr := held.addr
 	var hits atomic.Int32
 	go func() {
 		time.Sleep(1500 * time.Millisecond)
-		ln, err := net.Listen("tcp", addr)
+		ln, err := held.listen()
 		if err != nil {
 			return
 		}
@@ -231,12 +218,12 @@ func TestThePushedReportLookupRetriesALateSessionStore(t *testing.T) {
 // refuses: that is the agent container restarting, and the store is about to
 // come back. A task taken then keeps its route.
 func TestAMarkedStoreIsRetriedWhileTheContainerRestarts(t *testing.T) {
-	addr := freeLoopbackAddr(t)
-	b := retryBridge(addr, time.Minute)
-	b.cfg.APIURL = "http://" + freeLoopbackAddr(t) + "/v1/chat/completions" // refusing, as during a restart
+	held := holdLoopbackAddr(t)
+	b := retryBridge(held.addr, time.Minute)
+	b.cfg.APIURL = absentAPIURL(t) // refusing, as during a restart
 	b.storeDown.Store(true)
 	store := &routeStore{status: http.StatusOK}
-	startRouteStoreAt(t, store, addr, 1500*time.Millisecond)
+	startRouteStoreAt(t, store, held, 1500*time.Millisecond)
 
 	route := conversationRoute{Platform: lib.NotifyPlatformSlack, Conversation: "slack:dm/D1"}
 	if err := b.putRoute(testCtx(t), "a2a-ctx-restart", route); err != nil {
@@ -275,7 +262,7 @@ func TestAMarkedStoreIsTriedOnceWhileTheAPIServerAnswers(t *testing.T) {
 // not marked down: the container is still restarting.
 func TestAStoreIsNotMarkedDownWhileTheContainerRestarts(t *testing.T) {
 	b := retryBridge(freeLoopbackAddr(t), 300*time.Millisecond)
-	b.cfg.APIURL = "http://" + freeLoopbackAddr(t) + "/v1/chat/completions"
+	b.cfg.APIURL = absentAPIURL(t)
 	if err := b.putRoute(testCtx(t), "a2a-ctx-down", conversationRoute{Platform: lib.NotifyPlatformSlack, Conversation: "slack:dm/D1"}); err == nil {
 		t.Fatal("putRoute = nil with nothing listening")
 	}

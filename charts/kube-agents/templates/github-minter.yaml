@@ -67,6 +67,26 @@ the module README, which links the upstream guide for doing it by hand).
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /*
+  The install's outbound proxy (platformAgent.proxy) reaches the minter too:
+  it calls the GitHub API, Cloud KMS and Google's sign-in endpoints. It gets the same variables as the
+  other pods, its policy gains the proxy's egress rules, and it trusts the
+  proxy's CA bundle through SSL_CERT_DIR, beside a GitHub Enterprise Server CA
+  when the install has one: Go reads every directory the variable lists.
+*/}}
+{{- $proxy := .Values.platformAgent.proxy | default dict }}
+{{- $proxySet := or $proxy.httpProxy $proxy.httpsProxy }}
+{{- $outboundCA := dict }}
+{{- with include "kube-agents.outboundCABundle" . }}
+{{- $outboundCA = fromJson . }}
+{{- end }}
+{{- $caDirs := list }}
+{{- if and $gheHost $gheCA.name }}
+{{- $caDirs = append $caDirs "/etc/kube-agents/minter-ca" }}
+{{- end }}
+{{- if $outboundCA.name }}
+{{- $caDirs = append $caDirs "/etc/kube-agents/outbound-ca" }}
+{{- end }}
 {{- if $m.appId }}
 ---
 # The App identity the minter signs as. Rendered only when appId is set, so
@@ -256,14 +276,18 @@ spec:
             - name: SOURCE_SYSTEM_API_BASE_URL
               value: "https://{{ $gheHost }}/api/v3"
             {{- end }}
-            {{- if and $gheHost $gheCA.name }}
+            {{- if $caDirs }}
             # minty's HTTP client is Go's default transport, which reads the
             # system roots: the bundle file in the image, and every certificate
             # file in the directories SSL_CERT_DIR lists. So the instance's CA
-            # is trusted beside the image's bundle, for all of minty's outbound
-            # calls. The customer installs a CA that they trust.
+            # and the outbound proxy's are trusted beside the image's bundle,
+            # for all of minty's outbound calls. The customer installs a CA
+            # that they trust.
             - name: SSL_CERT_DIR
-              value: /etc/kube-agents/minter-ca
+              value: {{ join ":" $caDirs | quote }}
+            {{- end }}
+            {{- with include "kube-agents.proxyVariables" (dict "root" $ "extraNoProxy" (list)) }}
+            {{- . | nindent 12 }}
             {{- end }}
           livenessProbe:
             httpGet:
@@ -289,6 +313,11 @@ spec:
               mountPath: /etc/kube-agents/minter-ca
               readOnly: true
             {{- end }}
+            {{- if $outboundCA.name }}
+            - name: outbound-ca
+              mountPath: /etc/kube-agents/outbound-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config-volume
           configMap:
@@ -304,6 +333,18 @@ spec:
             secretName: {{ $gheCA.name }}
             items:
               - key: {{ $gheCA.key }}
+                path: ca.crt
+            defaultMode: 0444
+            optional: true
+        {{- end }}
+        {{- if $outboundCA.name }}
+        # The outbound proxy's CA bundle: the one named key, as ca.crt.
+        # Optional, as above.
+        - name: outbound-ca
+          secret:
+            secretName: {{ $outboundCA.name | quote }}
+            items:
+              - key: {{ $outboundCA.key | quote }}
                 path: ca.crt
             defaultMode: 0444
             optional: true
@@ -417,5 +458,11 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+    {{- if and $proxySet $proxy.egress }}
+    {{- /* Where the proxy listens (platformAgent.proxy.egress), in the form
+           the PlatformAgent takes; values.schema.json holds the list to the
+           CRD's rules. */}}
+    {{- include "kube-agents.proxyEgressRules" $proxy.egress | nindent 4 }}
+    {{- end }}
 {{- end }}
 {{- end }}

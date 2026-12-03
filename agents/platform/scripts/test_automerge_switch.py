@@ -19,11 +19,30 @@ EMPTY = "version: 1\n"
 
 
 class FakeForge:
-    def __init__(self, pending=None):
+    def __init__(self, pending=None, protection=None):
         self.calls, self.pending, self.refuse_delete = [], pending or {}, False
+        self.protection = protection
 
     def __call__(self, verb, payload):
         self.calls.append((verb, payload))
+        if verb == "branch-protection":
+            if isinstance(self.protection, Exception):
+                raise self.protection
+            if self.protection is not None:
+                return self.protection
+            return {
+                "branch": payload.get("branch", "main"),
+                "allowAutoMerge": True,
+                "protection": {
+                    "status": "none",
+                    "reason": "",
+                    "requiredApprovals": 0,
+                    "requireCodeOwners": False,
+                    "hasBypassActors": False,
+                    "rulesetsStatus": "none",
+                    "rulesetsReason": "",
+                },
+            }
         if verb == "proposal-view":
             return {"proposal": self.pending}
         if verb == "proposal-close":
@@ -45,9 +64,9 @@ class FakeForge:
 class FakeVcs:
     """Clones a copy of `rules` (None for no file) and records what is written and published."""
 
-    def __init__(self, rules):
+    def __init__(self, rules, *, workflow=None):
         self.root = Path(tempfile.mkdtemp())
-        self.rules, self.calls, self.written = rules, [], None
+        self.rules, self.workflow, self.calls, self.written = rules, workflow, [], None
 
     def clone(self, repo, *, force, key):
         self.calls.append(("clone", key))
@@ -57,6 +76,10 @@ class FakeVcs:
         if self.rules is not None:
             (tree / ".kube-agents").mkdir()
             (tree / ar.RULES_FILE).write_text(self.rules)
+        if self.workflow is not None:
+            wf_dir = tree / ".github" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "automerge.yml").write_text(self.workflow)
         self.tree = tree
         return {"branch": "main", "path": str(tree)}
 
@@ -293,6 +316,65 @@ class TestMain(unittest.TestCase):
             {"repo": REPO, "number": 7, "state": "merged", "pr": "https://x/pull/7"},
         )
         self.assertEqual(forge.verbs(), ["proposal-view"])
+
+    def test_on_includes_merge_blocker_in_pr_body_and_output(self):
+        protection = {
+            "branch": "main",
+            "allowAutoMerge": True,
+            "protection": {
+                "status": "ok",
+                "reason": "",
+                "requiredApprovals": 1,
+                "requireCodeOwners": True,
+                "hasBypassActors": False,
+                "rulesetsStatus": "none",
+                "rulesetsReason": "",
+            },
+        }
+        forge, vcs = FakeForge(protection=protection), FakeVcs(EMPTY)
+        result = sw.toggle(REPO, "no-pdb", "dev", True, forge=forge, vcs=vcs, now=lambda: 0)
+        self.assertEqual(result["state"], sw.PROPOSED)
+        self.assertIn("Won't merge on its own: main needs 1 approval from CODEOWNERS", result["mergeBlocker"])
+        self.assertIn("no workflow for kube-agents:auto-merge", result["mergeBlocker"])
+        body = dict(forge.calls)["proposal-create"]["body"]
+        self.assertIn("**Unattended merge check:**", body)
+        self.assertIn("https://gke-labs.github.io/kube-agents/reference/automation-rules/", body)
+
+    def test_on_clear_repo_omits_merge_blocker_from_pr_body(self):
+        workflow = "on:\n  pull_request:\njobs:\n  merge:\n    if: contains(github.event.pull_request.labels.*.name, 'kube-agents:auto-merge')\n"
+        forge, vcs = FakeForge(), FakeVcs(EMPTY, workflow=workflow)
+        result = sw.toggle(REPO, "no-pdb", "dev", True, forge=forge, vcs=vcs, now=lambda: 0)
+        self.assertEqual(result["state"], sw.PROPOSED)
+        self.assertNotIn("mergeBlocker", result)
+        body = dict(forge.calls)["proposal-create"]["body"]
+        self.assertNotIn("Unattended merge check", body)
+
+    def test_check_blockers_cli_checks_without_opening_pr(self):
+        seen = []
+
+        def fake_check(repo):
+            seen.append(repo)
+            return {"repo": repo, "branch": "main", "mergeBlocker": "Won't merge on its own: main needs 1 approval", "mergeBlockerStatus": "blocked", "blockers": ["main needs 1 approval"], "warnings": []}
+
+        out = io.StringIO()
+        with (
+            mock.patch("kubeagents_switches.switch", return_value="on"),
+            mock.patch.object(sw, "check_blockers", fake_check),
+            mock.patch.object(sw, "toggle", side_effect=AssertionError("toggled")),
+            redirect_stdout(out),
+        ):
+            code = sw.main(["--check-blockers", "--repo", REPO])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, [REPO])
+        results = json.loads(out.getvalue())
+        self.assertEqual(results[0]["mergeBlockerStatus"], "blocked")
+
+    def test_check_blockers_function_discards_clone(self):
+        forge, vcs = FakeForge(), FakeVcs(EMPTY)
+        result = sw.check_blockers(REPO, forge=forge, vcs=vcs, now=lambda: 0)
+        self.assertEqual(result["mergeBlockerStatus"], "blocked")
+        self.assertIn("no workflow for kube-agents:auto-merge", result["mergeBlocker"])
+        self.assertEqual(vcs.verbs()[-1], "discard")
 
 
 if __name__ == "__main__":

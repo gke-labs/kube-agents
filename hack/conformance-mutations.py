@@ -3125,6 +3125,56 @@ Mutation(
         "naming an interactive claim the grant doesn't carry",
     ),
     Mutation(
+        "A3-run-claims-trigger-grant-interactive",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\t\tTrigger:  trigger,\n", "\t\t\tTrigger:  trigger,\n\t\t\tInteractive: true,\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "mint a schedule's grant as interactive, outside mintTaskCapability "
+        "where the run-claims rows look",
+    ),
+    Mutation(
+        "A3-run-claims-trigger-entry-assigned-at-the-call",
+        "a2a/gateway/trigger_ingress.go",
+        ("""\t\tminted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t})
+""", """\t\te := capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t}
+\t\te.Interactive = true
+\t\tminted, err := g.mintTriggerGrant(ctx, taskID, e)
+"""),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "bind the trigger's Entry to a local and set the interactive claim "
+        "by assignment before minting it, at the call site",
+    ),
+    Mutation(
+        "A3-run-claims-plain-root-requester",
+        "a2a/gateway/authority.go",
+        ("\t\tDelegate: delegate,\n",
+         "\t\tDelegate: delegate,\n\t\tRequester: &capability.Requester{},\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "name a requester on the plain root mintCapability writes, a grant "
+        "no run-claims check reads",
+    ),
+    Mutation(
+        "A3-run-claims-trigger-grant-assigned",
+        "a2a/gateway/trigger_ingress.go",
+        ("\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n",
+         "\te.Interactive = true\n\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "set the interactive claim on a trigger's grant by assignment rather "
+        "than in its literal",
+    ),
+    Mutation(
         "A3-run-claims-comment-on-the-case-line",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:\n",

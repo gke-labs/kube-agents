@@ -11406,7 +11406,9 @@ spec:
                         allowAllUsers:
                           default: false
                           description: |-
-                            AllowAllUsers allows any authenticated tenant user to interact with the bot.
+                            AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+                            The check is on the conversation's tenant, not each sender's, so in a shared channel or a
+                            group chat a member of another organization is admitted too.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
@@ -11751,8 +11753,9 @@ spec:
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
                         The credential broker, the A2A gateway, the Teams inbound receiver and
                         kube-proxy trust them beside the public CAs for every request they make
-                        out of the cluster, and the chart does the same for LiteLLM. The agent
-                        container gets nothing. It needs httpsProxy.
+                        out of the cluster, and the chart does the same for LiteLLM and the
+                        GitHub token minter. The agent container gets nothing. It needs
+                        httpsProxy.
                       properties:
                         key:
                           default: ca.crt

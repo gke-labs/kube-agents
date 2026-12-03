@@ -974,7 +974,7 @@ state is that small on purpose: the claim proves that this install opened the
 proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
-number the caller sends. The claim answers 200 with `{url, number, title}` when
+number the caller sends. The claim answers 200 with `{url, number, title, state}` when
 the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
@@ -993,7 +993,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
 | `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title}`                                                                   |
+| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state}`                                                            |
 | `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
 | `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
@@ -1791,7 +1791,7 @@ GitHub forge and sets the minter's `SOURCE_SYSTEM_API_BASE_URL` to
 too. It is a Go program on the default HTTP transport, which reads the system
 roots: the bundle in its image, and each certificate file in the directories
 `SSL_CERT_DIR` names. So the chart mounts the forge's `caBundleRef` key into
-the minter's pod and points `SSL_CERT_DIR` at it. The minter's client trusts
+the minter's pod and lists its directory in `SSL_CERT_DIR`. The minter's client trusts
 the configured CA for all of its outbound calls, beside the image's bundle.
 The CA is one that the customer trusts and installs. No `githubMinter.*` value
 repeats the host or the CA: the forge declaration is the one place both are

@@ -814,6 +814,9 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 			return none, fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 	}
-	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	state.objects = r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	// Read back only where the answer is used: with a gate, behind the
+	// fence, with the profile namespace's objects applied.
+	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
 	return state, nil
 }
