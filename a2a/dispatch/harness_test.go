@@ -343,25 +343,28 @@ func (b *bus) tombstones() map[string]lib.LeaseRecord {
 // records lists every record in the lease bucket by key.
 func (b *bus) records() map[string]lib.LeaseRecord {
 	b.t.Helper()
-	kv, err := b.js.KeyValue(b.ctx, lib.ProfileLeaseBucket)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	out := map[string]lib.LeaseRecord{}
-	lister, err := kv.ListKeys(b.ctx)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	for k := range lister.Keys() {
-		e, err := kv.Get(b.ctx, k)
-		if err != nil {
-			continue
+	for {
+		kctx, cancel := context.WithTimeout(b.ctx, kvOpTimeout)
+		kv, err := b.js.KeyValue(kctx, lib.ProfileLeaseBucket)
+		if err == nil {
+			out := map[string]lib.LeaseRecord{}
+			err = watchLeases(kctx, kv, ">", func(e jetstream.KeyValueEntry) {
+				var rec lib.LeaseRecord
+				_ = json.Unmarshal(e.Value(), &rec)
+				out[e.Key()] = rec
+			})
+			cancel()
+			if err == nil {
+				return out
+			}
+		} else {
+			cancel()
 		}
-		var rec lib.LeaseRecord
-		_ = json.Unmarshal(e.Value(), &rec)
-		out[k] = rec
+		if b.ctx.Err() != nil {
+			b.t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	return out
 }
 
 // pending is how many deliveries a durable holds unacknowledged, plus how
@@ -752,6 +755,9 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if cond() {
+		return
 	}
 	t.Fatalf("timed out after %v waiting for %s", d, what)
 }

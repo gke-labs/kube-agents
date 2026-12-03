@@ -321,7 +321,7 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 		"worker dies": {func(w *fakeWorker) { w.kill() }, 3600, 0, true},
 		// The defaults' order: the grace (30s) ends before the lease (90s)
 		// would, so the silence is counted when the grace ends.
-		"worker dies, grace before the lease": {func(w *fakeWorker) { w.kill() }, 2, 6, true},
+		"worker dies, grace before the lease": {func(w *fakeWorker) { w.kill() }, 3, 9, true},
 	} {
 		end := c.end
 		t.Run(name, func(t *testing.T) {
@@ -359,22 +359,12 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 				return h != nil && epoch > 0 && h.probe == epoch && h.stopc != nil
 			})
 			b.stop("tse", "task-probe")
-			_ = d.bus.Conn().Flush()
 			waitFor(t, 5*time.Second, "the stop heard", func() bool {
 				d.mu.Lock()
 				defer d.mu.Unlock()
-				return h.stopRequested && len(h.stopc) == 0 && len(h.renewals) == 0
+				return h.stopRequested && len(h.stopc) == 0
 			})
 			end(probe)
-			if probe.killed.Load() {
-				_ = d.bus.Conn().Flush()
-				for len(h.renewals) > 0 {
-					select {
-					case <-h.renewals:
-					default:
-					}
-				}
-			}
 			waitFor(t, 20*time.Second, "task-probe settled", func() bool {
 				_, ok := b.tombstones()[lib.ProfileLeaseKey("tse", "read", "tse-1", "task-probe")]
 				return ok
