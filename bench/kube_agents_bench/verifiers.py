@@ -2656,6 +2656,9 @@ AuditId = Literal[
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:
 # a typo fails at spec-load time, as `AuditId` does for the stream.
 AuditStatus = Literal["OPENED", "UPDATED", "CLEAN", "HELD", "NO_FORGE", "STORE_LEDGER"]
+# The grades a fleet audit gives a finding, `SEVERITIES` in the fleet-audit
+# skill's `audit_report.py`; a misspelt grade fails at load, not as a quiet miss.
+FindingSeverity = Literal["critical", "major", "minor"]
 
 # Environment names carrying the read credential, in precedence order. See
 # LedgerIssueContainsVerifier's docstring for what it has to be. A literal
@@ -10199,6 +10202,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "autoscaler-out-of-resources", "dangling-compute-class", "ccc-unbacked-manual-fallback",
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
+        "nap-multifamily-node-affinity",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
@@ -11156,7 +11160,7 @@ def report_store_command(
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
-    the ``title``, ``recommendation`` and ``remediation`` of each finding whose id contains
+    the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
     every fragment (``findings``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
@@ -11183,7 +11187,7 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
             }}
         if {fragments!r}:
             entry[{_LISTED_FINDINGS_KEY!r}] = [
-                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
             ]
@@ -11330,7 +11334,10 @@ class StoredFindingCheck(BaseModel):
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
-    impact, which ``finish`` keeps with the title, is not read). ``planted_mark`` is
+    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    the finding's ``severity`` as stored, the grade the collector computed and
+    the run published, read as data rather than from a ledger body that may
+    list or cut a finding by its grade. ``planted_mark`` is
     the mark of a previous run the case's stack planted: when no envelope of
     the store holds it, the plant is gone and the check is an error, not a pass.
     """
@@ -11346,6 +11353,7 @@ class StoredFindingCheck(BaseModel):
     forbidden_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
+    severity: FindingSeverity | None = None
     planted_mark: str | None = None
 
     @model_validator(mode="after")
@@ -11403,6 +11411,8 @@ class StoredFindingCheck(BaseModel):
         kept = [word for word in self.title_lacks if word in title]
         if kept:
             found.append(f"its title holds {kept}")
+        if self.severity is not None and finding.get("severity") != self.severity:
+            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
         return found
 
 
@@ -11619,7 +11629,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     it: what the collector observed and ``finish`` published, read where it was
     stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
     also carries ids a run held without finding them.
-    ``finding`` reads one finding's title, recommendation and remediation as data
+    ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
 
     No envelope from this run is a fail: the audit published nothing where the

@@ -129,7 +129,7 @@ class ApiServerClientsRefuseProxyTest(unittest.TestCase):
         status = {"authenticated": True, "audiences": [AUDIENCE], "user": {"username": CALLER, "uid": "sa-uid"}}
         api = self.serve({TOKEN_REVIEW_PATH: {"status": status}})
         authenticator = credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={AUDIENCE: ""},
+            audience_roles={AUDIENCE: credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({CALLER}),
             api_host="127.0.0.1",
             api_port=str(api.port),
