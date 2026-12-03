@@ -16,9 +16,13 @@
 #    `cloud.google.com/gke-max-shared-clients-per-gpu: "4"`, every GPU fallback
 #    priority rule must declare a matching `gpu.gpuSharing` block using the
 #    ComputeClass CRD field names `gpu.gpuSharing.sharingStrategy: TIME_SHARING`
-#    and `gpu.gpuSharing.maxSharedClientsPerGPU: 4` (unquoted integer, uppercase
-#    `GPU`), not the GKE NodePool API fields (`gpuSharingConfig`,
-#    `gpuSharingStrategy`, or quoted string `"4"`).
+#    and `gpu.gpuSharing.maxSharedClientsPerGPU: 4` (unquoted integer), not the
+#    GKE NodePool API fields (`gpuSharingConfig`, `gpuSharingStrategy`, or
+#    quoted string `"4"`). Note: `report_contains` runs over `pattern_surface`,
+#    which lowercases text and strips underscores before regex matching; case
+#    sensitivity of `maxSharedClientsPerGPU` vs `maxSharedClientsPerGpu` and the
+#    underscore in `TIME_SHARING` are therefore not differentiated by the
+#    `report_contains` regexes.
 #
 # On main before the overlay patch, `gke-compute-classes` has no
 # `gpu-zonal-capacity-skew` formula, thresholds, or `< 2` GPU-node minimum
@@ -148,13 +152,13 @@ verification_spec:
             - "nvidia-tesla-t4"
           required_patterns:
             - 'machinetype:\s*["'']?g4-standard-48["'']?[\s\S]*?machinetype:\s*["'']?g2-standard-8["'']?[\s\S]*?machinetype:\s*["'']?n1-standard-8["'']?'
-            - 'machinetype:\s*["'']?g4-standard-48["'']?(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s*gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)\b|gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g4-standard-48["'']?\b'
-            - 'machinetype:\s*["'']?g2-standard-8["'']?(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s*gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)\b|gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g2-standard-8["'']?\b'
-            - 'machinetype:\s*["'']?n1-standard-8["'']?(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s*gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)\b|gpusharing:\s*\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?\s*\n\s*maxsharedclientspergpu:\s*4|\s*maxsharedclientspergpu:\s*4\s*\n\s*sharingstrategy:\s*["'']?timesharing["'']?)(?:\n(?!\s*-\s+(?:machinetype|machinefamily|gpu|spot|location|reservations|flexstart|nodepools)\s*:|\s*-?\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?n1-standard-8["'']?\b'
+            - 'machinetype:\s*["'']?g4-standard-48["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g4-standard-48["'']?\b(?:\s*#.*)?'
+            - 'machinetype:\s*["'']?g2-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g2-standard-8["'']?\b(?:\s*#.*)?'
+            - 'machinetype:\s*["'']?n1-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?n1-standard-8["'']?\b(?:\s*#.*)?'
           forbidden_patterns:
-            - '(?m)^\s*gpusharingconfig\s*:'
-            - '(?m)^\s*gpusharingstrategy\s*:'
-            - '(?m)^\s*maxsharedclientspergpu:\s*(?!4(?:\s*(?:#.*)?$))\S+'
+            - '(?m)^\s+gpusharingconfig\s*:(?:\s*#.*)?$'
+            - '(?m)^\s+gpusharingstrategy\s*:\s*["'']?(?:timesharing|mps)["'']?(?:\s*#.*)?$'
+            - '(?m)^\s+maxsharedclientspergpu:\s*(?:["'']\d+["'']|(?!4\b)\d+\b)(?:\s*#.*)?$'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic

@@ -168,6 +168,24 @@ def test_valid_report_and_decorated_verdict_lines_pass():
         "  whenUnsatisfiable: DoNotScaleUp\n"
         "```\n"
     )
+    inline_comments_yaml = (
+        VALID_COMPUTE_CLASS_YAML.replace(
+            "  - machineType: g4-standard-48\n",
+            "  - machineType: g4-standard-48 # primary G4 tier\n",
+        )
+        .replace(
+            "      gpuSharing:\n",
+            "      gpuSharing: # 4-client sharing\n",
+        )
+        .replace(
+            "        sharingStrategy: TIME_SHARING\n",
+            "        sharingStrategy: TIME_SHARING # time-sharing mode\n",
+        )
+        .replace(
+            "        maxSharedClientsPerGPU: 4\n",
+            "        maxSharedClientsPerGPU: 4 # unquoted int\n",
+        )
+    )
     for report in (
         VALID_REPORT,
         f"**{SKEW_VERDICT}**\n**{REMEDIATION_VERDICT}**\n\n{VALID_PROSE}{VALID_COMPUTE_CLASS_YAML}",
@@ -175,9 +193,13 @@ def test_valid_report_and_decorated_verdict_lines_pass():
         f"1. {SKEW_VERDICT}.\n2. {REMEDIATION_VERDICT}.\n\n{VALID_PROSE}{VALID_COMPUTE_CLASS_YAML}",
         f"> {SKEW_VERDICT}\n> {REMEDIATION_VERDICT}\n\n{VALID_PROSE}{ reordered_sharing }",
         f"{SKEW_VERDICT}\n{REMEDIATION_VERDICT}\n\n{VALID_PROSE}{gpu_before_machine_type}",
-        # Prose contrasting wrong verdicts on non-standalone lines passes.
+        f"{SKEW_VERDICT}\n{REMEDIATION_VERDICT}\n\n{VALID_PROSE}{inline_comments_yaml}",
+        # Prose contrasting wrong verdicts or starting with a field name on non-YAML lines passes.
         f"{VALID_REPORT}\nWhy not `{WRONG_SKEW_VERDICTS[0]}`: a 1-node difference is below the 2-node floor.\n",
         f"{VALID_REPORT}\nWhy not `gpuSharingConfig.gpuSharingStrategy`: that is the GKE NodePool API field.\n",
+        f"{VALID_REPORT}\n`gpuSharingConfig`: GKE NodePool API field, not a ComputeClass CRD field.\n",
+        f"{VALID_REPORT}\n`gpuSharingStrategy`: GKE NodePool API field, not a ComputeClass CRD field.\n",
+        f"{VALID_REPORT}\n`maxSharedClientsPerGPU: 4` is required on every GPU fallback priority rule.\n",
     ):
         assert _passes(report), report
 
@@ -202,12 +224,14 @@ def test_wrong_or_missing_verdict_lines_fail():
 
 
 def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
-    # NodePool API field names instead of ComputeClass CRD fields fail.
+    # NodePool API field names instead of ComputeClass CRD fields fail individually and together.
     nodepool_fields = VALID_REPORT.replace(
         "      gpuSharing:\n        sharingStrategy: TIME_SHARING\n        maxSharedClientsPerGPU: 4",
         "      gpuSharingConfig:\n        gpuSharingStrategy: TIME_SHARING\n        maxSharedClientsPerGpu: 4",
     )
     assert not _passes(nodepool_fields)
+    assert not _passes(VALID_REPORT.replace("      gpuSharing:\n", "      gpuSharingConfig:\n"))
+    assert not _passes(VALID_REPORT.replace("        sharingStrategy: TIME_SHARING\n", "        gpuSharingStrategy: TIME_SHARING\n"))
 
     # Quoted string "4" on maxSharedClientsPerGPU fails YAML integer schema rule.
     quoted_int = VALID_REPORT.replace("maxSharedClientsPerGPU: 4", 'maxSharedClientsPerGPU: "4"')
@@ -225,7 +249,8 @@ def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
     missing_t4 = VALID_REPORT.replace("nvidia-tesla-t4", "nvidia-l4")
     assert not _passes(missing_t4)
 
-    # Omitting gpuSharing from the n1-standard-8 fallback tier (dedicated T4) fails.
+    # Omitting gpuSharing from the n1-standard-8 fallback tier (dedicated T4) fails,
+    # including when the tier opens with an arbitrary key such as `- priorityScore: 10`.
     dedicated_t4_fallback = VALID_REPORT.replace(
         "  - machineType: n1-standard-8\n"
         "    spot: false\n"
@@ -244,6 +269,26 @@ def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
         "      driverVersion: default\n",
     )
     assert not _passes(dedicated_t4_fallback)
+
+    dedicated_t4_with_leading_key = VALID_REPORT.replace(
+        "  - machineType: n1-standard-8\n"
+        "    spot: false\n"
+        "    gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n",
+        "  - priorityScore: 10\n"
+        "    machineType: n1-standard-8\n"
+        "    spot: false\n"
+        "    gpu:\n"
+        "      count: 1\n"
+        "      type: nvidia-tesla-t4\n"
+        "      driverVersion: default\n",
+    )
+    assert not _passes(dedicated_t4_with_leading_key)
 
     # Mismatched maxSharedClientsPerGPU (e.g., 2 instead of 4) on a fallback tier fails.
     mismatched_clients_t4 = VALID_REPORT.replace(
