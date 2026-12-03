@@ -1207,7 +1207,7 @@ class Normalizer:
         self.keep_ips = keep_ips
         # Full shas a GUARDED_SHA_PATTERNS match keeps literal (shas_with_related_hex).
         self.literal_shas = literal_shas
-        # Every full sha in the request, which a shorter commit may abbreviate (abbreviated_full),
+        # Every full sha outside answers' words (without_answer_words), which a shorter commit may abbreviate (abbreviated_full),
         # and those a GUARDED_SHA_PATTERNS match bound (shas_beside_literal_hex).
         self.full_shas = full_shas
         self.guarded_shas: Set[str] = set()
@@ -1833,7 +1833,7 @@ class NormalizedRequest:
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
     # The full shas a GUARDED_SHA_PATTERNS match keeps literal (shas_with_related_hex),
-    # and every full sha in the request (Normalizer.abbreviated_full).
+    # and every full sha outside answers' words (Normalizer.abbreviated_full).
     literal_shas: FrozenSet[str] = frozenset()
     full_shas: FrozenSet[str] = frozenset()
 
@@ -1864,8 +1864,8 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
     raw = json.dumps(kept, ensure_ascii=False)
     keep_ips = CIDR_RE.search(raw) is not None
-    full_shas = frozenset(FULL_SHA_RUN_RE.findall(raw))
-    literal_shas = shas_with_related_hex(raw)
+    full_shas = frozenset(FULL_SHA_RUN_RE.findall(json.dumps(without_answer_words(kept), ensure_ascii=False)))
+    literal_shas = shas_with_related_hex(raw, full_shas)
     normalized, guarded = normalize_kept(kept, now, keep_ips, literal_shas, full_shas)
     # A run of hex related to a guarded full sha that the key still holds
     # literally (bare, or a prefix no pattern binds): that sha stays literal too.
@@ -1899,22 +1899,34 @@ def normalize_kept(kept: Dict[str, Any], now: float, keep_ips: bool, literal_sha
             normalizer.guarded_shas)
 
 
-def shas_with_related_hex(text: str) -> FrozenSet[str]:
+def without_answer_words(kept: Dict[str, Any]) -> Dict[str, Any]:
+    """The body's kept fields without assistant messages' words, which a slot blanks (answer_slots): its tool calls stay."""
+    messages = kept.get(MESSAGES_FIELD)
+    if not isinstance(messages, list):
+        return kept
+    return dict(kept, **{MESSAGES_FIELD: [
+        {k: v for k, v in m.items() if k != CONTENT_FIELD}
+        if isinstance(m, dict) and m.get(ROLE_FIELD) == ASSISTANT_ROLE else m for m in messages]})
+
+
+def shas_with_related_hex(text: str, full_shas: FrozenSet[str]) -> FrozenSet[str]:
     """The full shas in `text` related to another run of hex in it that no abbreviation can carry (GUARDED_SHA_PATTERNS).
 
-    A longer run the sha starts, or a shorter one that starts it and another
-    full sha too. A shorter run that starts it alone is bound as its
-    abbreviation where a pattern binds it, and left literal elsewhere, which
-    shas_beside_literal_hex finds in the finished key.
+    A longer run the sha starts, or a shorter one that does not start it alone
+    among `full_shas` (the full shas outside answers' words, which a slot
+    keeps). A shorter run that does is bound as its abbreviation where a
+    pattern binds it, and left literal elsewhere, which shas_beside_literal_hex
+    finds in the finished key.
     """
     runs = set(RELATED_HEX_RUN_RE.findall(text))
     fulls = set(FULL_SHA_RUN_RE.findall(text))
 
-    def carried(run: str) -> bool:
-        return len(run) < FULL_SHA_HEX and sum(sha.startswith(run) for sha in fulls) == 1
+    def carried(run: str, sha: str) -> bool:
+        # An abbreviation names only a full sha of `full_shas` (Normalizer.abbreviated_full).
+        return len(run) < FULL_SHA_HEX and [full for full in full_shas if full.startswith(run)] == [sha]
 
     return frozenset(sha for sha in fulls
-                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) and not carried(run)
+                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) and not carried(run, sha)
                             for run in runs))
 
 

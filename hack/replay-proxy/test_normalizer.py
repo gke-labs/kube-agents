@@ -1293,6 +1293,26 @@ class CollectorShaTest(unittest.TestCase):
         self.assertNotEqual(fp(fleet_audit_request(RECORDED_SHA)),
                             fp(fleet_audit_request(REPLAYED_SHA, searched=CONTEXT_SHA)))
 
+    def test_a_full_sha_only_an_answers_words_hold_leaves_the_slot_key_alone(self):
+        # A slot blanks an answer's words, so a full sha written there must not change how the user's prefix keys.
+        def body(words):
+            return {"model": "m", "messages": [
+                {"role": "user", "content": f"[AUDIT] searched acme/fleet@{RECORDED_SHA[:7]}"},
+                {"role": "assistant", "content": words},
+                {"role": "user", "content": "go on"}]}
+        context = normalizer.KeyContext("sum", "litellm:1")
+        slot = [normalizer.answer_slots(normalizer.normalize_request(body(words), NOW), context)[0]
+                for words in (f"The head is {RECORDED_SHA}.", "The head is checked.")]
+        self.assertEqual(slot[0], slot[1])
+
+    def test_a_guarded_sha_only_an_answer_holds_stays_literal_beside_its_abbreviation(self):
+        # No abbreviation can name it, so binding it would lose that the user's short commit starts it.
+        answer = json.dumps({"sha": RECORDED_SHA})
+        normalized = normalizer.normalize_request({"model": "m", "messages": [
+            {"role": "user", "content": f"[AUDIT] searched acme/fleet@{RECORDED_SHA[:7]}"},
+            {"role": "assistant", "content": f"noted {answer}"}]}, NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+
     def test_the_head_stays_literal_beside_an_unbound_form_of_it(self):
         for extra in (f"last audit saw {RECORDED_SHA[:10]}; ", f"RepoSync at {RECORDED_SHA}; "):
             with self.subTest(extra=extra):

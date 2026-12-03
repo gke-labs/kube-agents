@@ -291,7 +291,7 @@ The rules that keep this safe:
   has its own history; the fleet audit's clone directory, `declared-intent-` and eight random
   characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
   literal. An uppercase or shorter value under `sha` stays literal. A bound shorter commit that
-  starts exactly one full commit in the request (a spent revision's 12 hex, the audit's
+  starts exactly one full commit outside assistant messages' words (a spent revision's 12 hex, the audit's
   `owner/repo@<7 hex>`) is bound as that commit's abbreviation, `⟦COMMIT_1~12⟧` beside
   `⟦COMMIT_1⟧`, so the key keeps that one abbreviates the other. A full commit under `sha` or in
   the collector line stays literal when the key would otherwise lose such a relation: another form
