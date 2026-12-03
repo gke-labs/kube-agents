@@ -1,19 +1,27 @@
 """
 Entry 12 of docs/designs/upgrade-failure-catalogue.md (node labels and taints): a node pool
 carries the `cloud.google.com/compute-class` label without a matching `NoSchedule` or
-`NoExecute` taint across the GKE 1.35 Cluster Autoscaler pre-filtering boundary.
+`NoExecute` taint across GKE 1.35 and later.
 
-On GKE 1.35 (tested on 1.34.13-gke.1051000, 1.35.8-gke.1796000, and 1.36.4-gke.2377000),
- the scheduler places untargeted pods onto an untainted compute-class node pool while it has
-room, and once the pool is full Cluster Autoscaler pre-filtering skips the pool for pods that
-do not select the class in `nodeSelector` or required `nodeAffinity`, leaving those pods
-Pending with no scale-up. A pool with the matching `cloud.google.com/compute-class=<class>`
-`NoSchedule` or `NoExecute` taint repels pods that do not tolerate and select the class, and a
-target on 1.34 or 1.36 is outside the affected boundary. The rule emits a per-pool risk with
-taint and selector remediation; `CAN_BLOCK` is False because the upgrade itself completes and
-the failure affects autoscaler scale-up for untargeted pods.
+On GKE 1.35 and later, GKE marks a non-default ComputeClass that names an untainted node pool
+`NodepoolMisconfigured` (`TaintMissing`): the scheduler places untargeted pods onto an
+untainted compute-class node pool while it has room, and once the pool is full Cluster
+Autoscaler pre-filtering (GKE 1.35.6 and later) skips the pool for pods that do not select
+the class in `nodeSelector` or required `nodeAffinity`, leaving those pods Pending with no
+scale-up. A pool with the matching `cloud.google.com/compute-class=<class>` `NoSchedule` (or
+`NoExecute`, accepted as an extension beyond the docs' `NoSchedule`) taint repels pods that do
+not select the class (GKE admission automatically injects an `Equal` toleration for
+`cloud.google.com/compute-class=<class>:NoSchedule` onto pods that select the class), a pool
+carrying the cluster-level default ComputeClass (`cloud.google.com/compute-class=default`) is
+exempt per the ComputeClass concepts documentation, and a target below 1.35 is outside the
+affected boundary. When no other untainted pool without a `cloud.google.com/compute-class`
+label exists on the cluster, adding a `NoSchedule` taint directly to the pool would leave pods
+that do not select a ComputeClass (`kube-dns` and general workloads) with no untainted general
+pool during node drain, so the rule orders the remediation to remove the label or ensure an
+untainted general node pool exists before tainting. `CAN_BLOCK` is False because the upgrade
+itself completes and the failure affects autoscaler scale-up for untargeted pods.
 
-Source: https://docs.cloud.google.com/kubernetes-engine/docs/how-to/about-custom-compute-classes
+Source: https://docs.cloud.google.com/kubernetes-engine/docs/concepts/about-custom-compute-classes
 """
 
 import readiness_rules as rules
@@ -39,15 +47,29 @@ MASTER_VERSION_KEY = "currentMasterVersion"
 MEMBER_MASTER_VERSION_KEY = "control_plane_version"
 MEMBER_TARGET_VERSION_KEY = "target_version"
 MINOR_PARTS = 2
+HARD_TAINT_EFFECTS = ("NoSchedule", "NoExecute", "NO_SCHEDULE", "NO_EXECUTE")
 
 FINDING_TEXT = (
     "pool {pool} carries label {label}={compute_class} without a matching "
-    "{taint_key}={compute_class}:NoSchedule (or NoExecute) taint; on GKE 1.35 Cluster "
+    "{taint_key}={compute_class}:NoSchedule (or NoExecute) taint; on GKE 1.35+ Cluster "
+    "Autoscaler pre-filtering skips untainted compute-class pools for pods that do not select "
+    "the class in nodeSelector or required nodeAffinity, blocking scale-up; remove the "
+    "{label} label from the pool, or (once an untainted general node pool without a "
+    "compute-class label exists for pods that do not select a class) add taint "
+    "{taint_key}={compute_class}:NoSchedule to the node pool and select "
+    "{label}: {compute_class} in workload nodeSelector or required nodeAffinity (GKE "
+    "automatically adds the matching compute-class NoSchedule toleration to pods that select "
+    "the class)"
+)
+FINDING_TEXT_WITH_GENERAL_POOL = (
+    "pool {pool} carries label {label}={compute_class} without a matching "
+    "{taint_key}={compute_class}:NoSchedule (or NoExecute) taint; on GKE 1.35+ Cluster "
     "Autoscaler pre-filtering skips untainted compute-class pools for pods that do not select "
     "the class in nodeSelector or required nodeAffinity, blocking scale-up; add taint "
     "{taint_key}={compute_class}:NoSchedule to the node pool and select "
-    "{label}: {compute_class} in workload nodeSelector or required nodeAffinity, or remove "
-    "the {label} label from the pool"
+    "{label}: {compute_class} in workload nodeSelector or required nodeAffinity (GKE "
+    "automatically adds the matching compute-class NoSchedule toleration to pods that select "
+    "the class), or remove the {label} label from the pool"
 )
 
 
@@ -154,6 +176,24 @@ def _pool_compute_class(pool: dict) -> str:
     return str(value).strip() if value is not None else ""
 
 
+def _pool_taints(pool: dict) -> list:
+    config = rules.pool_config(pool)
+    taints = config.get(POOL_TAINTS_KEY)
+    if not isinstance(taints, list):
+        taints = pool.get(POOL_TAINTS_KEY)
+    return taints if isinstance(taints, list) else []
+
+
+def _pool_is_untainted_general(pool: dict) -> bool:
+    """Whether `pool` has no `cloud.google.com/compute-class` label and no `NoSchedule`/`NoExecute` taint."""
+    if _pool_compute_class(pool):
+        return False
+    for taint in _pool_taints(pool):
+        if isinstance(taint, dict) and taint.get(TAINT_EFFECT_FIELD) in HARD_TAINT_EFFECTS:
+            return False
+    return True
+
+
 def _taints_carry_compute_class(taints, compute_class: str) -> bool:
     for taint in taints or []:
         if not isinstance(taint, dict):
@@ -171,18 +211,14 @@ def has_matching_compute_class_taint(pool: dict, compute_class: str) -> bool:
     """Whether `pool` carries a `NoSchedule` or `NoExecute` taint for `compute_class`."""
     if not compute_class:
         return False
-    config = rules.pool_config(pool)
-    taints = config.get(POOL_TAINTS_KEY)
-    if not isinstance(taints, list):
-        taints = pool.get(POOL_TAINTS_KEY)
-    return _taints_carry_compute_class(taints, compute_class)
+    return _taints_carry_compute_class(_pool_taints(pool), compute_class)
 
 
 def _in_prefilter_boundary(minor: tuple[int, int] | None) -> bool:
-    return (
-        minor is not None
-        and tables.COMPUTE_CLASS_PREFILTER_MIN_MINOR <= minor <= tables.COMPUTE_CLASS_PREFILTER_MAX_MINOR
-    )
+    if minor is None or minor < tables.COMPUTE_CLASS_PREFILTER_MIN_MINOR:
+        return False
+    max_minor = tables.COMPUTE_CLASS_PREFILTER_MAX_MINOR
+    return max_minor is None or minor <= max_minor
 
 
 def _version_affected(
@@ -190,7 +226,7 @@ def _version_affected(
     master_minor: tuple[int, int] | None,
     target_minor: tuple[int, int] | None,
 ) -> bool:
-    """Whether the upgrade target (or running minor when no target is given) lands in the GKE 1.35 boundary."""
+    """Whether the upgrade target (or running minor when no target is given) lands in the GKE 1.35+ boundary."""
     if target_minor is not None:
         return _in_prefilter_boundary(target_minor)
     current_minor = pool_minor if pool_minor is not None else master_minor
@@ -204,24 +240,27 @@ def check_compute_class_pool_taint(
     target=None,
     context: dict | None = None,
 ) -> dict:
-    """Grades every node pool in `cluster` for an untainted `cloud.google.com/compute-class` label across GKE 1.35."""
+    """Grades every node pool in `cluster` for an untainted `cloud.google.com/compute-class` label across GKE 1.35+."""
     out = rules.new_result()
     if _is_autopilot(cluster, context):
         return out
     target_minor = _resolve_target_minor(cluster, member, target, context)
     target_text = _resolve_target_text(cluster, member, target, context)
     master_minor = _resolve_master_minor(cluster, member, context)
-    for pool in _pool_records(cluster, context):
+    pools = _pool_records(cluster, context)
+    has_general_pool = any(_pool_is_untainted_general(p) for p in pools)
+    template = FINDING_TEXT_WITH_GENERAL_POOL if has_general_pool else FINDING_TEXT
+    for pool in pools:
         pool_name = str(pool.get(POOL_NAME_KEY) or "")
         compute_class = _pool_compute_class(pool)
-        if not compute_class:
+        if not compute_class or compute_class == tables.COMPUTE_CLASS_DEFAULT_NAME:
             continue
         if has_matching_compute_class_taint(pool, compute_class):
             continue
         pool_minor = _to_minor(pool.get(POOL_PARSED_KEY)) or _to_minor(pool.get(POOL_VERSION_KEY))
         if not _version_affected(pool_minor, master_minor, target_minor):
             continue
-        detail = FINDING_TEXT.format(
+        detail = template.format(
             pool=pool_name,
             label=tables.COMPUTE_CLASS_LABEL,
             compute_class=compute_class,
@@ -234,6 +273,7 @@ def check_compute_class_pool_taint(
                 "grade": rules.GRADE_RISK,
                 "pool": pool_name,
                 "compute_class": compute_class,
+                "has_general_pool": has_general_pool,
                 "pool_version": pool.get(POOL_VERSION_KEY),
                 "target_version": target_text,
                 "detail": detail,
@@ -250,7 +290,8 @@ def describe(finding: dict) -> str:
     detail = finding.get("detail")
     if isinstance(detail, str) and detail.strip():
         return detail
-    return FINDING_TEXT.format(
+    template = FINDING_TEXT_WITH_GENERAL_POOL if finding.get("has_general_pool") else FINDING_TEXT
+    return template.format(
         pool=finding.get("pool", ""),
         label=tables.COMPUTE_CLASS_LABEL,
         compute_class=finding.get("compute_class", ""),

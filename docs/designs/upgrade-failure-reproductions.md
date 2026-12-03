@@ -270,7 +270,7 @@ GKE form: the hand-set label of the reproduction would not survive a node rebuil
 built-in label does until a node image stops setting it. `untainted-compute-class-pool` on seeded-c
 (`default-pool` carrying `cloud.google.com/compute-class=general-ccc` without a matching
 `cloud.google.com/compute-class=general-ccc:NoSchedule` taint) carries the Custom ComputeClass
-node-pool label-and-taint mismatch that `compute-class-pool-taint` grades across GKE 1.35.
+node-pool label-and-taint mismatch that `compute-class-pool-taint` grades across GKE 1.35+.
 
 Reproduction: `bench/upgrade-scenarios/scenarios/12.sh`, evidence
 `bench/upgrade-scenarios/evidence/12/label.txt`, and item 12 of the harness README. Detection, where

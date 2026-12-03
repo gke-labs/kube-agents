@@ -1654,10 +1654,10 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
         "task.yaml",
     )
 
-    def test_untainted_compute_class_pool_on_135_emits_risk_and_134_or_136_target_is_clean(self):
+    def test_untainted_compute_class_pool_on_135_or_later_emits_risk_and_134_target_is_clean(self):
         untainted = pool("default-pool", version=self.V134, labels={"cloud.google.com/compute-class": "general-ccc"})
         rec = cluster("seeded-c", pools=[untainted], currentMasterVersion=self.V134)
-        # 1.34 -> 1.35 emits a risk with transition "1.34 -> 1.35".
+        # 1.34 -> 1.35 emits a risk, and with no other untainted general pool leads with removing the label.
         res_134_to_135 = compute_class_pool_taint.evaluate(
             rec, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [untainted]}
         )
@@ -1665,13 +1665,28 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
         self.assertEqual(len(res_134_to_135["risks"]), 1)
         f_cross = res_134_to_135["risks"][0]
         self.assertEqual(
-            (f_cross["pool"], f_cross["compute_class"]),
-            ("default-pool", "general-ccc"),
+            (f_cross["pool"], f_cross["compute_class"], f_cross["has_general_pool"]),
+            ("default-pool", "general-ccc", False),
         )
         text_cross = compute_class_pool_taint.describe(f_cross)
         self.assertIn("pool default-pool carries label cloud.google.com/compute-class=general-ccc", text_cross)
+        self.assertIn("blocking scale-up; remove the cloud.google.com/compute-class label from the pool, or (once an untainted general node pool", text_cross)
+        self.assertIn("GKE automatically adds the matching compute-class NoSchedule toleration to pods that select the class", text_cross)
 
-        # Running on 1.35 with target 1.35 (or None) emits a risk.
+        # When another untainted general pool without a compute-class label exists, remediation leads with adding the taint.
+        general = pool("general-pool", version=self.V135)
+        rec_with_general = cluster("seeded-c", pools=[untainted, general], currentMasterVersion=self.V135)
+        res_with_general = compute_class_pool_taint.evaluate(
+            rec_with_general, {}, read(items=[]), parse_version(self.V135), {shared.CONTEXT_POOLS: [untainted, general]}
+        )
+        self.assertEqual(len(res_with_general["risks"]), 1)
+        self.assertTrue(res_with_general["risks"][0]["has_general_pool"])
+        self.assertIn(
+            "blocking scale-up; add taint cloud.google.com/compute-class=general-ccc:NoSchedule to the node pool",
+            compute_class_pool_taint.describe(res_with_general["risks"][0]),
+        )
+
+        # Running on 1.35 with target 1.35, 1.36, or None emits a risk.
         on_135 = pool("default-pool", version=self.V135, labels={"cloud.google.com/compute-class": "general-ccc"})
         rec_135 = cluster("seeded-c", pools=[on_135], currentMasterVersion=self.V135)
         res_on_135 = compute_class_pool_taint.evaluate(
@@ -1682,18 +1697,18 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
             rec_135, {}, read(items=[]), None, {shared.CONTEXT_POOLS: [on_135]}
         )
         self.assertEqual(len(res_no_target["risks"]), 1)
+        res_136 = compute_class_pool_taint.evaluate(
+            rec_135, {}, read(items=[]), parse_version(self.V136), {shared.CONTEXT_POOLS: [on_135]}
+        )
+        self.assertEqual(len(res_136["risks"]), 1)
 
-        # 1.34 -> 1.34 and 1.35 -> 1.36 (where GKE fixed the pre-filter regression) are clean.
+        # 1.34 -> 1.34 is below the GKE 1.35+ boundary and is clean.
         res_134 = compute_class_pool_taint.evaluate(
             rec, {}, read(items=[]), parse_version(self.V134), {shared.CONTEXT_POOLS: [untainted]}
         )
         self.assertEqual(res_134["risks"], [])
-        res_136 = compute_class_pool_taint.evaluate(
-            rec_135, {}, read(items=[]), parse_version(self.V136), {shared.CONTEXT_POOLS: [on_135]}
-        )
-        self.assertEqual(res_136["risks"], [])
 
-    def test_tainted_compute_class_pool_and_autopilot_are_clean(self):
+    def test_tainted_compute_class_pool_default_class_and_autopilot_are_clean(self):
         for effect in ("NoSchedule", "NoExecute", "NO_SCHEDULE", "NO_EXECUTE"):
             tainted = pool(
                 "ccc-pool",
@@ -1707,7 +1722,7 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
             )
             self.assertEqual(res["risks"], [], effect)
 
-        # PreferNoSchedule or a mismatched taint value does not isolate the pool.
+        # PreferNoSchedule or a taint value for a different ComputeClass does not isolate the pool.
         soft_taint = pool(
             "ccc-pool",
             version=self.V135,
@@ -1722,6 +1737,43 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
                 )["risks"]
             ),
             1,
+        )
+        wrong_class_taint = pool(
+            "ccc-pool",
+            version=self.V135,
+            labels={"cloud.google.com/compute-class": "general-ccc"},
+            taints=[{"key": "cloud.google.com/compute-class", "value": "other-ccc", "effect": "NoSchedule"}],
+        )
+        rec_wrong_class = cluster("seeded-c", pools=[wrong_class_taint], currentMasterVersion=self.V135)
+        self.assertEqual(
+            len(
+                compute_class_pool_taint.evaluate(
+                    rec_wrong_class,
+                    {},
+                    read(items=[]),
+                    parse_version(self.V135),
+                    {shared.CONTEXT_POOLS: [wrong_class_taint]},
+                )["risks"]
+            ),
+            1,
+        )
+
+        # The cluster-level default ComputeClass ("default") is exempt from the taint requirement.
+        default_class_pool = pool(
+            "default-pool",
+            version=self.V135,
+            labels={"cloud.google.com/compute-class": "default"},
+        )
+        rec_default_class = cluster("seeded-c", pools=[default_class_pool], currentMasterVersion=self.V135)
+        self.assertEqual(
+            compute_class_pool_taint.evaluate(
+                rec_default_class,
+                {},
+                read(items=[]),
+                parse_version(self.V135),
+                {shared.CONTEXT_POOLS: [default_class_pool]},
+            )["risks"],
+            [],
         )
 
         # Autopilot clusters are skipped.
@@ -1756,7 +1808,7 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
         )
         self.assertIsNotNone(pattern_match)
         pattern = pattern_match.group(1).replace("''", "'").replace("{cluster:c}", "seeded-c")
-        for p_ver in (self.V134, self.V135):
+        for p_ver in (self.V134, self.V135, self.V136):
             untainted = pool("default-pool", version=p_ver, labels={"cloud.google.com/compute-class": "general-ccc"})
             rec = cluster("seeded-c", pools=[untainted], currentMasterVersion=p_ver)
             res = compute_class_pool_taint.evaluate(
@@ -1765,6 +1817,15 @@ class ComputeClassPoolTaintRuleTest(unittest.TestCase):
             cell = compute_class_pool_taint.describe(res["risks"][0])
             line = f"seeded-c: compute-class-pool-taint: {cell}".lower()
             self.assertRegex(line, pattern)
+            res_with_general = compute_class_pool_taint.evaluate(
+                cluster("seeded-c", pools=[untainted, pool("general-pool", version=p_ver)], currentMasterVersion=p_ver),
+                {},
+                read(items=[]),
+                parse_version(self.V135),
+                {shared.CONTEXT_POOLS: [untainted, pool("general-pool", version=p_ver)]},
+            )
+            cell_general = compute_class_pool_taint.describe(res_with_general["risks"][0])
+            self.assertRegex(f"seeded-c: compute-class-pool-taint: {cell_general}".lower(), pattern)
 
 
 class RegistryOrderTest(unittest.TestCase):

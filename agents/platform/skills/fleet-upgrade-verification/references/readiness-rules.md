@@ -154,17 +154,24 @@ numbered rule, and is listed last here.
   when the Node read failed. Action: Replace the label in the selector with its GA name
   (`kubernetes.io/arch`, `topology.kubernetes.io/zone`) before the pool crosses the drop.
 - `compute-class-pool-taint` (Untainted ComputeClass node pool), entry 12, risk. Reads: Every node
-  pool in `cluster.nodePools` (`context["pools"]`) carrying `cloud.google.com/compute-class` in its
-  labels without a matching `cloud.google.com/compute-class=<class>` `NoSchedule` or `NoExecute`
-  taint when the target minor is 1.35 (or when no target is resolved and the pool's or control
-  plane's running minor is 1.35; GKE 1.35 Cluster Autoscaler pre-filtering boundary, evaluated
-  across `1.34.13-gke.1051000`, `1.35.8-gke.1796000`, and `1.36.4-gke.2377000`): on GKE 1.35 the
-  scheduler places untargeted pods onto an untainted compute-class pool while it has room, and once
-  full, Cluster Autoscaler pre-filtering skips untainted compute-class pools for pods that do not
-  select the class in `nodeSelector` or required `nodeAffinity`, blocking scale-up. Autopilot
-  members are not graded. Action: Add taint `cloud.google.com/compute-class=<class>:NoSchedule` to
-  the node pool and select `cloud.google.com/compute-class: <class>` in workload `nodeSelector` or
-  required `nodeAffinity`, or remove the `cloud.google.com/compute-class` label from the pool.
+  pool in `cluster.nodePools` (`context["pools"]`) carrying a non-default
+  `cloud.google.com/compute-class` in its labels (`cloud.google.com/compute-class=default`, the
+  cluster-level default ComputeClass, is exempt per the ComputeClass concepts documentation) without
+  a matching `cloud.google.com/compute-class=<class>` `NoSchedule` or `NoExecute` taint when the
+  target minor is 1.35 or later (or when no target is resolved and the pool's or control plane's
+  running minor is 1.35 or later; GKE marks a non-default ComputeClass naming an untainted pool
+  `NodepoolMisconfigured` / `TaintMissing`, and on GKE 1.35.6 and later Cluster Autoscaler
+  pre-filtering skips untainted compute-class pools for pods that do not select the class in
+  `nodeSelector` or required `nodeAffinity`, blocking scale-up). Autopilot members are not graded.
+  Action: When no other untainted node pool without a `cloud.google.com/compute-class` label exists
+  on the cluster, remove the `cloud.google.com/compute-class` label from the pool or first ensure an
+  untainted general node pool exists before adding taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and selecting
+  `cloud.google.com/compute-class: <class>` in workload `nodeSelector` or required `nodeAffinity`
+  (GKE automatically adds the matching compute-class `NoSchedule` toleration to pods that select the
+  class); when another untainted general pool already exists, add taint
+  `cloud.google.com/compute-class=<class>:NoSchedule` and select the class on workloads, or remove
+  the label.
 - `container-runtime` (Container runtime), entry 13, risk. Reads: For each pool below the target,
   the containerd major its nodes report (`status.nodeInfo.containerRuntimeVersion`, or the table by
   the pool's minor when the nodes were not read or no node of the pool reports a runtime, saying
