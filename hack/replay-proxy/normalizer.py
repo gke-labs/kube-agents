@@ -442,6 +442,32 @@ CONTAINER_ID_RE = re.compile(
 # Classes an answer may shorten to a leading run of hex (identifier_left_literal).
 HEX_PREFIX_CLASSES = (COMMIT_CLASS, CONTAINER_CLASS)
 
+# GKE's other per-install names, beside the node's (NODE): a node pool's managed
+# instance group `gk[e3]-<cluster>-<pool>-<8 hex>-grp` (one per zone, its hash
+# the start of its nodes' names), the cluster's pod range
+# `gke-<cluster>-pods-<8 hex>`, and an Autopilot auto-provisioned pool
+# `nap-<8 [a-z0-9]>`. Each install draws new ones, so they differ between
+# otherwise identical runs. Only the hash is replaced: the cluster and pool stay,
+# and each distinct hash gets its own placeholder, so which pool, how many pools
+# and how many groups stay in the key. A group and its nodes get unrelated
+# placeholders; the pool name, and the zone in the group's URL, still tie them. A
+# `nap-` name counts only on its own or inside a node or group name
+# (`nap-location-any` stays).
+GKE_NAME_START = r"\bgk[e3]-(?:[a-z0-9-]|" + re.escape(OPEN) + r"[A-Za-z0-9_]+" + re.escape(CLOSE) + r")+?"
+GKE_NAME_HASH = r"([0-9a-f]{8})"
+GKE_NAME_END = r"(?![A-Za-z0-9_-])"
+MIG_CLASS = "MIG"
+MIG_SUFFIX = "-grp"
+MIG_RE = re.compile(GKE_NAME_START + "-" + GKE_NAME_HASH + re.escape(MIG_SUFFIX) + GKE_NAME_END)
+POD_RANGE_CLASS = "PODRANGE"
+POD_RANGE_PART = "-pods-"
+POD_RANGE_RE = re.compile(GKE_NAME_START + re.escape(POD_RANGE_PART) + GKE_NAME_HASH + GKE_NAME_END)
+NAP_CLASS = "NAP"
+NAP_POOL_PREFIX = "nap-"
+NAP_POOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
+    r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
 # rest of the match stays literal (a pod keeps its workload name).
@@ -469,10 +495,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
-    # GKE node: gke-<cluster>-<pool>-<8 hex>-<4>; the cluster and pool stay. The
-    # name may hold a placeholder already (`gke-⟦EVALPROJECT_1⟧-default-pool-…`).
-    ("NODE", re.compile(r"\bgke-(?:[a-z0-9-]|" + re.escape(OPEN) + r"[A-Za-z0-9_]+" + re.escape(CLOSE) + r")+?"
-                        r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
+    (NAP_CLASS, NAP_POOL_RE, 1),
+    (MIG_CLASS, MIG_RE, 1),
+    (POD_RANGE_CLASS, POD_RANGE_RE, 1),
+    # GKE node: gke-<cluster>-<pool>-<8 hex>-<4> (gk3- on Autopilot); the cluster
+    # and pool stay. The name may hold a placeholder already
+    # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
+    ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
     ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
 ]
@@ -591,7 +620,7 @@ TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
 # Classes whose value is the tail of a longer name (`web-` + the pod's hash
 # suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
 # so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP")
+SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
