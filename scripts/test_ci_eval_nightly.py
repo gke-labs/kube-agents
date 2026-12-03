@@ -745,6 +745,8 @@ class ArrayHygieneTest(unittest.TestCase):
             "networking-health-check-shadowed-partial",
             "networking-health-check-shadowed-destination",
             "networking-shared-vpc-host-read",
+            "networking-orphaned-cluster-firewall-rule",
+            "networking-service-owned-firewall-rules",
             "stockout-shared-reservation-consumers",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",
