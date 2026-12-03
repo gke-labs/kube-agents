@@ -489,6 +489,11 @@ var inlineScrubRules = []inlineScrubRule{
 		s = redactSubmatch(pemPrivateKeyBlockPattern, s, 0, nil)
 		return redactSubmatch(pemPrivateKeyOpenPattern, s, 0, nil)
 	}},
+	// Before every rule that reads a value within one line, so none of them
+	// redacts a wrapped value's head and leaves its rest behind.
+	{"token-wrapped", func(s string, sink secretSink) string {
+		return redactSubmatchTo(wrappedTokenPattern, s, 0, wrappedTokenRedacted, sink)
+	}},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -510,6 +515,21 @@ var inlineScrubRules = []inlineScrubRule{
 	{"env-name-value", scrubEnvNameValuePairs},
 	{"markdown-table", scrubMarkdownTables},
 	{"key-value", scrubInlineKVSecrets},
+}
+
+// wrappedTokenPattern is a token-shaped value, a line break, the next line's
+// indent, and the run that starts that line (#8092): a value an answer
+// wrapped. wrappedTokenRedacted keeps only a head that ends in a joiner
+// character, which a token never ends in, so the run is the rest of the
+// value and not the answer's next line. The whole match, line break
+// included, becomes one marker.
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_./+=-]*`)
+
+// wrappedTokenJoiners are the characters a wrapped token's head may end in.
+const wrappedTokenJoiners = "-_./+="
+
+func wrappedTokenRedacted(s string, m []int) bool {
+	return m[3] > m[2] && strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) >= 0
 }
 
 // ScrubInline is the defence in depth on the text an executor
@@ -837,6 +857,11 @@ func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
+			if strings.HasPrefix(n[lo:], Redacted) {
+				// An earlier rule's marker: the value class stops before
+				// "]", so it would read "[redacted" as a value (#8092).
+				continue
+			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick
 			}
