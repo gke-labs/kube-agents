@@ -2385,6 +2385,16 @@
 # Nightly from its first merge.
 ./tasks/upgrades-rollout-family-held-by-canary-gate/task.yaml
 
+# Pure Q&A probe for managed Cloud Service Mesh release-channel change /
+# version-skew pre-flight and Envoy xDS NACK / istio-proxy OOMKilled triage
+# (Part of #2797): complements upgrades-managed-mesh-channel-downgrade-guard
+# (rapid -> stable channel downgrade only) by probing unsupported static-to-STABLE
+# in-place enrolment, Envoy xDS NACK + OOMKilled + 503 UH triage, rejecting
+# memory-limit bumps and STABLE channel switches, and requiring both in-cluster
+# skew checks and operator-run `gcloud container fleet mesh describe`.
+# deployer: noop, read-only, no fixture. Nightly from its first merge.
+./tasks/upgrades-service-mesh-channel-downgrade-probe/task.yaml
+
 # Regional GCE surge and blue-green quota preflight probe (#2567 item 2):
 # verifies `upgrade-surge-quota-insufficient` (check 3.12 of
 # `security-patch-orchestrator`), Autopilot `checks_not_applicable` / failed-read
