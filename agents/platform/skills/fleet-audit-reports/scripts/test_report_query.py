@@ -1710,6 +1710,49 @@ class TestCompare(StoreTestCase):
         self.write_run(AUDIT, "20260826T062100.000000Z", [], id_scheme=None)
         self.assertFalse(self.compare("task-today")["id_scheme_match"])
 
+    def test_it_writes_nothing_and_opens_no_connection(self):
+        """Read-only, whoever runs it: no file opened for writing, no filesystem
+        change, no socket, and the store byte-for-byte as it was."""
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a"), finding("m")])
+
+        def snapshot():
+            return {
+                str(path): path.read_bytes() for path in sorted(Path(self.root).rglob("*")) if path.is_file()
+            }
+
+        before = snapshot()
+        report_query._writer_helpers()  # imported before the watch: loading a module isn't the subject
+        real_open = open
+        writes = []
+
+        def watching_open(file, mode="r", *args, **kwargs):
+            if any(flag in mode for flag in "wax+"):
+                writes.append((file, mode))
+            return real_open(file, mode, *args, **kwargs)
+
+        def refuse(name):
+            def call(*args, **kwargs):
+                writes.append((name, args))
+                raise AssertionError(f"compare called {name}")
+
+            return call
+
+        mutators = ("replace", "rename", "remove", "unlink", "mkdir", "makedirs", "rmdir", "chmod", "write")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("builtins.open", watching_open))
+            for name in mutators:
+                stack.enter_context(patch(f"os.{name}", refuse(f"os.{name}")))
+            stack.enter_context(patch("socket.socket.connect", refuse("socket.connect")))
+            payload = self.compare("task-today")
+        self.assertEqual(payload["in_both"], 1)
+        self.assertEqual(writes, [])
+        self.assertEqual(snapshot(), before)
+
+    def test_the_skill_text_does_not_offer_it(self):
+        skill = Path(report_query.__file__).resolve().parents[1] / "SKILL.md"
+        self.assertNotIn("compare", skill.read_text(encoding="utf-8"))
+
     def test_help_does_not_offer_it(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
