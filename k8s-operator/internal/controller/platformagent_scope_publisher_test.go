@@ -694,11 +694,13 @@ func TestTheFirstPublisherJobWaitsForTheBrokerToConferTheRole(t *testing.T) {
 		name   string
 		broker func(*agentv1alpha1.PlatformAgent) client.Object
 		jobs   int
+		reason string
+		says   string
 	}{
-		{"no broker Deployment", nil, 0},
-		{"broker mid-roll", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, false, true) }, 0},
-		{"broker template without the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, false) }, 0},
-		{"broker rolled out with the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, true) }, 1},
+		{"no broker Deployment", nil, 0, "ScopeBrokerNotReady", "not found"},
+		{"broker mid-roll", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, false, true) }, 0, "ScopeBrokerNotReady", "1 of 1 replicas updated, 1 available, 2 in all"},
+		{"broker template without the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, false) }, 0, "ScopeBrokerNotReady", "does not name the publisher"},
+		{"broker rolled out with the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, true) }, 1, "Missing", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := scopePublisherAgent()
@@ -718,7 +720,39 @@ func TestTheFirstPublisherJobWaitsForTheBrokerToConferTheRole(t *testing.T) {
 			if tc.jobs == 0 && outcome.requeue != scopePublisherBrokerWait {
 				t.Errorf("requeue %v, want %v while the broker isn't ready", outcome.requeue, scopePublisherBrokerWait)
 			}
+			if outcome.condition == nil || outcome.condition.Status != metav1.ConditionFalse || outcome.condition.Reason != tc.reason ||
+				!strings.Contains(outcome.condition.Message, tc.says) {
+				t.Errorf("condition %+v, want False/%s saying %q", outcome.condition, tc.reason, tc.says)
+			}
 		})
+	}
+}
+
+// A current document keeps its reading while the broker rolls; only a missing
+// or stale one reads ScopeBrokerNotReady, and a ready broker changes nothing.
+func TestScopeBrokerWaitConditionOnlyReplacesAnAbsentDocument(t *testing.T) {
+	agent := scopePublisherAgent()
+	for _, tc := range []struct {
+		reason string
+		ready  bool
+		want   string
+	}{
+		{"Resolved", false, "Resolved"},
+		{"HashMismatch", false, "HashMismatch"},
+		{"Error", false, "Error"},
+		{"Missing", false, "ScopeBrokerNotReady"},
+		{"Stale", false, "ScopeBrokerNotReady"},
+		{"Missing", true, "Missing"},
+		{"Stale", true, "Stale"},
+	} {
+		in := metav1.Condition{Type: scopeResolvedConditionType, Status: metav1.ConditionFalse, Reason: tc.reason}
+		got := scopeBrokerWaitCondition(agent, in, tc.ready, "1 of 2 replicas updated")
+		if got.Reason != tc.want {
+			t.Errorf("%s, broker ready %v: reason %s, want %s", tc.reason, tc.ready, got.Reason, tc.want)
+		}
+		if got.Reason == "ScopeBrokerNotReady" && (got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "1 of 2 replicas updated")) {
+			t.Errorf("%s: %+v, want False naming the replica counts", tc.reason, got)
+		}
 	}
 }
 
@@ -1036,7 +1070,7 @@ func TestTheScopePublisherComesWithTheStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.scopeCondition == nil || state.scopeCondition.Reason != "Missing" || state.scopeRequeue <= 0 {
+	if state.scopeCondition == nil || state.scopeCondition.Reason != "ScopeBrokerNotReady" || state.scopeRequeue <= 0 {
 		t.Errorf("state carries condition %+v, requeue %s", state.scopeCondition, state.scopeRequeue)
 	}
 	key := types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}
