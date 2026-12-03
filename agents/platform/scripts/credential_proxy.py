@@ -18703,6 +18703,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if write:
             # The install's key is read only for a caller that could pass: a
             # role refused anyway is refused without the ConfigMap read.
+            rule = report_write_permitted(
+                role,
+                profile,
+                getattr(task, "trigger", None) if task is not None else None,
+                segments[3],
+                segments[4],
+                gitops_key=None,
+                allowlist=self.report_profiles,
+                registered_keys=frozenset(),
+            )
+            if rule is not None and rule != RULE_REPORT_REPOSITORY_KEY:
+                self._log_audit_report(HTTPStatus.FORBIDDEN, rule)
+                self._refuse_audit_report(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": rule,
+                        "message": "This caller may not write this audit-report stream.",
+                    },
+                )
+                return
             gitops_key: str | None = None
             registered: frozenset[str] = frozenset()
             if role in (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE):

@@ -29,12 +29,34 @@ from unittest import mock
 
 import command_policy
 import credential_proxy
+import no_live_kubectl
 import task_confinement
 import task_credential
 import vcs_broker
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
 from task_confinement import ConfinementRefusal, confine
+
+_NO_KUBECTL: no_live_kubectl.Guard | None = None
+
+
+def setUpModule():
+    # No test here reaches a cluster: a read of the state ConfigMap that a test
+    # leaves unstubbed is unreadable, and any other kubectl found on PATH fails
+    # the module.
+    global _NO_KUBECTL
+    _NO_KUBECTL = no_live_kubectl.install()
+
+
+def tearDownModule():
+    if _NO_KUBECTL is not None:
+        _NO_KUBECTL.uninstall()
+
+
+class TestNoLiveKubectl(unittest.TestCase):
+    def test_no_test_in_this_module_can_reach_a_cluster(self):
+        assert _NO_KUBECTL is not None
+        no_live_kubectl.assert_in_force(self, _NO_KUBECTL)
 
 FIXTURES = Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json"
 DOC = json.loads(FIXTURES.read_text(encoding="utf-8"))

@@ -491,6 +491,20 @@ class RefusalTest(RoutesTestCase):
                 self.assert_refused(self.request(method, path, token=CLAIMS_ONLY["token"]), credential_proxy.RULE_REPORT_NO_TASK)
         self.assertNotIn(CLAIMS_ONLY["token"], "\n".join(self.records))
 
+    def test_an_unpermitted_profile_caller_reads_no_state_on_write(self):
+        # An unpermitted profile caller (no task, claims-only, wrong trigger) is
+        # refused before reading the install's repositories: a slow or unreadable
+        # ConfigMap must not delay or fail an answer the caller cannot pass (#8018).
+        self.set_gate("read")
+        with mock.patch.object(
+            credential_proxy, "report_install_store_keys", side_effect=AssertionError("report_install_store_keys called")
+        ) as install_keys:
+            for token in (None, CLAIMS_ONLY["token"]):
+                for method, path in WRITES:
+                    with self.subTest(token="none" if token is None else "claims-only", method=method, path=path):
+                        self.assert_refused(self.request(method, path, token=token), credential_proxy.RULE_REPORT_NO_TASK)
+        install_keys.assert_not_called()
+
     def test_a_broker_that_verifies_no_credentials_refuses_a_profile_caller(self):
         CredentialProxyHandler.profile_gate = None
         self.assert_refused(self.request("GET", f"{STREAM}/latest"), credential_proxy.RULE_REPORT_NO_TASK)
