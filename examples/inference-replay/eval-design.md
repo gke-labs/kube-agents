@@ -150,8 +150,11 @@ The rules that keep this safe:
   the key keeps is read: a time inside a timestamp that is itself turned into a how-far-from-now
   token doesn't count, since that token keeps its hour, and neither does one in a value the key
   drops or replaces with a placeholder. Dotted and compact times (`10.42.01`, `1042Z`) aren't
-  read, since they look like version numbers. An answer that names one of these dates isn't
-  saved, since replayed the next day it would carry the wrong date.
+  read, since they look like version numbers. The one exception is a 14-digit UTC stamp
+  (`20261203083630`, what `date -u +%Y%m%d%H%M%S` prints for a branch name) from the hour before
+  the request: it is this run's, so it gets a numbered placeholder and is put back in answers like
+  an identifier; an older or future one stays as written. An answer that names one of these dates
+  isn't saved, since replayed the next day it would carry the wrong date.
   The answer is read for dates in any common shape (`memory/2026-11-04.md`, `20261104`,
   `11/04/2026`, "4 November", "nov-04"), and today's date also counts without the year or by its
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
