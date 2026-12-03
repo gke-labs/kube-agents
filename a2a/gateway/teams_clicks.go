@@ -328,6 +328,7 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		MessageID:    turn,
 		Text:         reply,
 		Click:        true,
+		Clicked:      pressed,
 	}
 	label := press.Label
 	q, asked := ux.questions[pressed]

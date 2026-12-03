@@ -441,6 +441,7 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		MessageID:    id,
 		Text:         reply,
 		Click:        true,
+		Clicked:      ev.Message.Name,
 	}, ""
 }
 

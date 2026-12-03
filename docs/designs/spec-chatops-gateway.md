@@ -2372,7 +2372,16 @@ alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a
 frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
 newest report kept for the thread's key, and once that turn's submission is on the bus the gateway
-forgets the reports the turn read (one kept during the publish stays for the next turn); a message
+forgets the reports the turn read (one kept during the publish stays for the next turn); a click on
+a choice button that opens a task in a chat thread is the exception: it names the message it was
+made on, and carries the report kept as that message (each thread report is kept with the id of its
+post) and no other, so that the letter of a fixed option reply (`spec-a2a-payloads.md`,
+"Chat messages") is read against the report of the clicked message; once the click's
+submission is on the bus the gateway forgets that report and the
+older ones, and a newer one stays; with no report kept as that message (an alert's triage, which the route does not
+keep; a report a turn already took; a restart) the click carries none, the thread's kept reports
+stay for the next typed turn, and the bridge's own lookup reads the report stored for the thread,
+which for an alert's thread is the alert's triage, the one its option buttons are on; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's

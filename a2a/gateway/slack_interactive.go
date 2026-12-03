@@ -556,6 +556,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		MessageID:    p.ActionTS,
 		Text:         text,
 		Click:        true,
+		Clicked:      p.Message.TS,
 	}, true
 }
 

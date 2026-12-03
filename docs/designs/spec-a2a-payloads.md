@@ -1108,7 +1108,9 @@ attaches it to a human turn, on any route, that names the task (`replyTo`, read 
 root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
 Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
 report kept for the thread's key, after which the gateway forgets the reports that turn read
-(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
+(`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
+opens a turn in a chat thread carries the report kept as the message the click was made on, or no
+part, whatever the thread's newest is. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`). `text` is at most 64 KiB (`lib.PushedReportTextCap`), cut by the
 gateway with a note; a part with no text, text past the cap, a task id that is not a subject

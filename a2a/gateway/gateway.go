@@ -3808,6 +3808,9 @@ type taskStart struct {
 	// names no message of its own; an answer with no earlier chain marks
 	// itself.
 	Click, Answer bool
+	// Clicked is InboundMessage's: the message a click was made on, which
+	// names the kept report the click's turn is under (relayedReport).
+	Clicked string
 	// ArrivedAt is InboundMessage's: when the adapter received the turn, the
 	// start of the first-ack time; zero where the adapter does not set it.
 	ArrivedAt time.Time
@@ -3922,6 +3925,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		MessageID:     msg.MessageID,
 		SubmissionKey: msg.SubmissionKey,
 		Click:         msg.Click,
+		Clicked:       msg.Clicked,
 		Answer:        msg.Answer,
 		ArrivedAt:     msg.ArrivedAt,
 		Principal:     principal,
@@ -4110,7 +4114,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// bus (below), not here: a publish that fails leaves them for the retry.
 	var threadReportRead uint64
 	if ts.Role == "" {
-		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo); ok {
+		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo, ts.Click, ts.Clicked); ok {
 			if part, err := lib.PushedReportPart(report); err != nil {
 				g.log.Warn("pushed report not attached; the turn runs without it", "taskId", taskID, "err", err)
 			} else {
@@ -4334,10 +4338,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		return "", false
 	}
 	if threadReportRead > 0 {
-		// The turn under the thread's newest report is on the bus: the
-		// reports through the one it read are forgotten, so the next turn
-		// there is not under a report it was not about; one kept during the
-		// publish stays, at the cap too.
+		// The turn under a report kept for the thread (the newest for a
+		// typed turn, the clicked message's for a click) is on the bus: the
+		// reports through the one it read are forgotten, older ones no turn
+		// read included, so the next turn there is not under a report it
+		// was not about; one kept since (during the publish, or after the
+		// report a click read) stays, at the cap too.
 		g.reports.forgetThrough(rec.Key, threadReportRead)
 	}
 

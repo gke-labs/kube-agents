@@ -110,6 +110,12 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// Clicked, beside Click, is the id of the message the clicked button is
+	// on, as the adapter's post of that message returned it. A click that
+	// opens a turn in a chat thread is under the report the notify route
+	// posted as that message and no other, whatever the thread's newest is
+	// (relayedReport). Empty on every message that is not a choice click.
+	Clicked string
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
