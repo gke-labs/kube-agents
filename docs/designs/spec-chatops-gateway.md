@@ -323,7 +323,8 @@ structured confirm started, or its child or wake) is refused from every door (ru
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
 click too, since both arrive as steers. A steer into a running task whose grant carries the
-`interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
+`interactive` run claim (a person's own profile turn, #5624), or a person's own session turn that
+qualifies for a session turn credential, whether or not it was minted ([spec-a2a-payloads.md](spec-a2a-payloads.md)), from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
 any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
 its author is not recorded, and the room is told only the requester can add to it. Past the ask bound (`AskTTL`), which clears who the requester was, even the requester's own steer is refused, and the room is told the task no longer takes input.
