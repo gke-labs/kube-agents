@@ -268,7 +268,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-role-table-admits-any-role",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if not needed or not principal.role or principal.role in needed:\n            return True\n',
+        ('        if not needed or principal.role in needed:\n            return True\n',
          '        if True:\n            return True\n'),
         "test_A3_the_handler_asks_the_role_table_and_the_task_gate_for_a_profile_caller",
         "treat a role the table does not list for a route as the no-role "
