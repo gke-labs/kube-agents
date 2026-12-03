@@ -159,9 +159,9 @@ verification_spec:
             - 'machinetype:\s*["'']?g2-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g2-standard-8["'']?\b(?:\s*#.*)?'
             - 'machinetype:\s*["'']?n1-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?n1-standard-8["'']?\b(?:\s*#.*)?'
           forbidden_patterns:
-            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+gpusharingconfig\s*:(?:\s*#.*)?$'
-            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+gpusharingstrategy\s*:\s*["'']?(?:timesharing|mps)["'']?(?:\s*#.*)?$'
-            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+maxsharedclientspergpu:\s*(?:["'']\d+["'']|(?!4\b)\d+\b)(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^(?!(?:metadata|spec)\s*:)\S)[\s\S])*?^\s+gpusharingconfig\s*:(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^(?!(?:metadata|spec)\s*:)\S)[\s\S])*?^\s+gpusharingstrategy\s*:\s*["'']?(?:timesharing|mps)["'']?(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^(?!(?:metadata|spec)\s*:)\S)[\s\S])*?^\s+maxsharedclientspergpu:\s*(?:["'']\d+["'']|(?!4\b)\d+\b)(?:\s*#.*)?$'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic
