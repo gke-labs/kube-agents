@@ -116,8 +116,10 @@ data:
 # are the same numbers the install prerequisites table quotes, so a change that moves one
 # without updating the other fails here. The A2A stack is in them: the three NATS servers,
 # two callouts, two verifiers, the console, the MCP server, the gateway and its standby, the
-# profile dispatcher, the provisioning Job, the scope publisher's Job pod (counted on every
-# scope since #7106), and the hermes-bridge container in the agent pod.
+# profile dispatcher, the provisioning Job, the hourly session-state compact Job (50m / 128Mi
+# requested, 200m / 768Mi limits, 128Mi ephemeral), the scope publisher's Job pod (counted on
+# every scope since #7106; 50m / 192Mi requested, 500m / 512Mi limits), and the hermes-bridge
+# container in the agent pod.
 # The session pods at the default cap (#6028): maxSessions (10) times the operator's
 # DefaultSession* figures, 150m / 320Mi requested, 2 CPU / 2Gi limits, 1088Mi ephemeral.
 _DEFAULT_MAX_SESSIONS = 10
@@ -128,20 +130,21 @@ _SESSION_LIMIT_MILLIS = 2000
 _SESSION_REQUEST_MEMORY_BYTES = 320 * 1024**2
 _SESSION_LIMIT_MEMORY_BYTES = 2 * 1024**3
 _SESSION_EPHEMERAL_BYTES = 1088 * 1024**2
-_DEFAULT_PODS = 23 + _DEFAULT_MAX_SESSIONS
-_DEFAULT_REQUESTS_CPU_MILLIS = 4586 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
-_DEFAULT_LIMITS_CPU_MILLIS = 24050 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
+_DEFAULT_PODS = 24 + _DEFAULT_MAX_SESSIONS
+_DEFAULT_REQUESTS_CPU_MILLIS = 4636 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
+_DEFAULT_LIMITS_CPU_MILLIS = 24250 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
 # Memory and ephemeral storage are summed by the same helper as CPU but were asserted
 # nowhere, so a generator that stopped parsing them could be regenerated and committed
 # together with a green `--check` (both sides move at once) and nothing would catch it.
-_DEFAULT_REQUESTS_MEMORY_BYTES = 15440 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
-_DEFAULT_LIMITS_MEMORY_BYTES = 33824 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
+_DEFAULT_REQUESTS_MEMORY_BYTES = 15568 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
+_DEFAULT_LIMITS_MEMORY_BYTES = 34592 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
 # Ephemeral-storage requests: the footprint's 11Gi (the agent pod's 3Gi and the credential
-# proxy's 8Gi) plus 512Mi (128Mi on each NATS server and on the provisioning Job), LiteLLM's
+# proxy's 8Gi) plus 640Mi (128Mi on each NATS server, on the provisioning Job and on the
+# session-state compact Job), LiteLLM's
 # 1280Mi per replica (its tmp emptyDir's sizeLimit plus logs) on two replicas, the cleanup
 # hook's 1088Mi, and the profile dispatcher's and MCP server's 64Mi each.
 _LITELLM_EPHEMERAL_REQUEST_BYTES = 1280 * 1024**2
-_DEFAULT_REQUESTS_EPHEMERAL_BYTES = (11 * 1024 + 512 + 2 * 1280 + 1088 + 64 + 64) * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_EPHEMERAL_BYTES
+_DEFAULT_REQUESTS_EPHEMERAL_BYTES = (11 * 1024 + 640 + 2 * 1280 + 1088 + 64 + 64) * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_EPHEMERAL_BYTES
 # The same three additions, because each sets its limit equal to its request.
 _DEFAULT_LIMITS_EPHEMERAL_BYTES = _DEFAULT_REQUESTS_EPHEMERAL_BYTES
 # Cleanup hook Job: 50m requested / 200m limit, 64Mi requested / 128Mi limit, 1 pod.
@@ -2501,7 +2504,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.cpu quota must fail")
         self.assertIn("  - limits.cpu:", res.stderr)
-        self.assertIn('"limits.cpu":"44550m"', res.stderr)
+        self.assertIn('"limits.cpu":"44750m"', res.stderr)
 
     def test_limits_memory_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.memory must be refused and named in the patch."""
@@ -2510,7 +2513,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.memory quota must fail")
         self.assertIn("  - limits.memory:", res.stderr)
-        self.assertIn('"limits.memory":"57376Mi"', res.stderr)
+        self.assertIn('"limits.memory":"58144Mi"', res.stderr)
 
     def test_limits_ephemeral_storage_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.ephemeral-storage must be refused and named in the patch."""
@@ -2521,8 +2524,8 @@ class PreflightDecisionTest(unittest.TestCase):
             res.returncode, 0, "a too-small limits.ephemeral-storage quota must fail"
         )
         self.assertIn("  - limits.ephemeral-storage:", res.stderr)
-        # The release's 26432Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 1280Mi.
-        self.assertIn('"limits.ephemeral-storage":"27712Mi"', res.stderr)
+        # The release's 26560Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 1280Mi.
+        self.assertIn('"limits.ephemeral-storage":"27840Mi"', res.stderr)
 
     def test_shorthand_cpu_spelling_is_enforced(self) -> None:
         """`cpu` is the shorthand spelling for `requests.cpu` and must be checked."""
@@ -2531,8 +2534,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small cpu shorthand quota must fail")
         self.assertIn("  - cpu:", res.stderr)
-        # The release's 6086m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
-        self.assertIn('"cpu":"6186m"', res.stderr)
+        # The release's 6136m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
+        self.assertIn('"cpu":"6236m"', res.stderr)
 
     def test_shorthand_memory_spelling_is_enforced(self) -> None:
         """`memory` is the shorthand spelling for `requests.memory` and must be checked."""
@@ -2541,8 +2544,8 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small memory shorthand quota must fail")
         self.assertIn("  - memory:", res.stderr)
-        # The release's 18640Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
-        self.assertIn('"memory":"20688Mi"', res.stderr)
+        # The release's 18768Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
+        self.assertIn('"memory":"20816Mi"', res.stderr)
 
     def test_shorthand_ephemeral_storage_spelling_is_enforced(self) -> None:
         """`ephemeral-storage` is the shorthand spelling for `requests.ephemeral-storage`."""
@@ -2553,8 +2556,8 @@ class PreflightDecisionTest(unittest.TestCase):
             res.returncode, 0, "a too-small ephemeral-storage shorthand quota must fail"
         )
         self.assertIn("  - ephemeral-storage:", res.stderr)
-        # The release's 26432Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 1280Mi.
-        self.assertIn('"ephemeral-storage":"27712Mi"', res.stderr)
+        # The release's 26560Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 1280Mi.
+        self.assertIn('"ephemeral-storage":"27840Mi"', res.stderr)
 
     def test_shorthand_storage_spelling_is_enforced(self) -> None:
         """`storage` is the shorthand spelling for `requests.storage`."""

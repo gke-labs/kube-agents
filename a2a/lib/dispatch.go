@@ -165,7 +165,10 @@ type DispatchMessage struct {
 	// dispatcher checked at admission. A task that names no cluster gets
 	// none, except an unattended task a trigger started, which gets a report
 	// credential with no target that the broker holds to the audit-report
-	// routes (#5619). Both name the task, its profile and tier, the pod and its UID,
+	// routes (#5619), and a top-level interactive turn whose run claims the
+	// verifier checked, which gets a claims-only credential with no target,
+	// carrying its requester and interactive, that grants nothing (#5624,
+	// taskcred.Claims.ClaimsOnly). Both name the task, its profile and tier, the pod and its UID,
 	// and expire at the task's deadline plus a clock-skew allowance, never
 	// past the configured maximum lifetime.
 	TaskCredential string `json:"taskCredential,omitempty"`

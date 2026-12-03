@@ -1047,7 +1047,16 @@ spec:
             "random", "secrets", "time", "datetime", "uuid",
             "openai", "anthropic", "google", "litellm",
         }
-        modules = ("__init__.py", "__main__.py", "types.py", "parser.py", "k8s_rules.py", "classifier.py", "git_loader.py")
+        modules = (
+            "__init__.py",
+            "__main__.py",
+            "types.py",
+            "parser.py",
+            "k8s_rules.py",
+            "classifier.py",
+            "git_loader.py",
+            "kustomize.py",
+        )
         for name in modules:
             src = (pkg_dir / name).read_text(encoding="utf-8")
             tree = ast.parse(src, filename=name)

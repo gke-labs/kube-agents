@@ -39,7 +39,8 @@ SCOPE_NETWORK_HOSTS_FLAG = "--scope-network-hosts"
 SCOPE_NETWORK_HOSTS_HELP = (
     "comma-separated project IDs from the same tool: declared Shared VPC hosts (spec.scope.sharedVpcHosts) that "
     "are not also in --scope-projects. The install holds roles/compute.viewer there and no cluster read, so the "
-    "networking audit reads their Compute objects (firewall rules among them) and nothing else; the other "
+    "networking audit reads their Compute objects (firewall rules among them) and nothing else; the stockout "
+    "collector counts them in the declared scope when it splits a shared reservation's consumers; the other "
     "collectors accept the flag and ignore it"
 )
 SCOPE_UNREAD_HELP = (
