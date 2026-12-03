@@ -323,10 +323,11 @@ func TestAnAgyHeldTailThatIsNoStepLineStillReachesProgress(t *testing.T) {
 	tool := map[string]any{"step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command",
 		"tool_info": map[string]any{"name": "run_command", "parameters": map[string]any{"CommandLine": "kubectl get pods"}}}
 	for name, steps := range map[string][]map[string]any{
-		"before a tool call": {agyDelta(1, "Checking the pods.\n[ne"), tool, agyDelta(3, "Found them.")},
-		"before the result":  {agyDelta(1, "Checking the pods.\n[ne")},
-		"before no result":   {agyDelta(1, "Checking the pods.\n[ne")},
-		"before more prose":  {agyDelta(1, "Checking the pods.\n[ne"), agyDelta(1, "xt: a]"), agyDelta(1, "\nMore prose.")},
+		"before a tool call":        {agyDelta(1, "Checking the pods.\n[ne"), tool, agyDelta(3, "Found them.")},
+		"before the result":         {agyDelta(1, "Checking the pods.\n[ne")},
+		"before no result":          {agyDelta(1, "Checking the pods.\n[ne")},
+		"before more prose":         {agyDelta(1, "Checking the pods.\n[ne"), agyDelta(1, "xt: a]"), agyDelta(1, "\nMore prose.")},
+		"newline before more prose": {agyDelta(1, "Checking the pods.\n[next: a]\n"), agyDelta(1, "More prose.")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			id := "task-agy-tail-" + strings.ReplaceAll(name, " ", "-")
@@ -338,7 +339,7 @@ func TestAnAgyHeldTailThatIsNoStepLineStillReachesProgress(t *testing.T) {
 			if out.err != nil || out.res.State != want {
 				t.Fatalf("state=%q err=%v, want %q", out.res.State, out.err, want)
 			}
-			if name == "before more prose" {
+			if name == "before more prose" || name == "newline before more prose" {
 				if got := artifactText(task, lib.ArtifactProgress); !strings.Contains(got, "[next: a]\nMore prose.") {
 					t.Errorf("progress %q, want the step line kept as text before the prose after it", got)
 				}
