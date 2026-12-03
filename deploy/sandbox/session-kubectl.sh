@@ -200,7 +200,8 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
     # plain 404, read back as "the server could not find the requested
     # resource" (#7965). Refused here with the real reason instead. Only when
     # nothing else can name a cluster: no --context (registered above) and no
-    # --kubeconfig, --server or a mounted in-cluster token. Not for the
+    # --kubeconfig or --server. Profile workers and session pods mount no
+    # service account token, so kubectl has no in-cluster config either. Not for the
     # commands that read no cluster (config, completion, help, plugin,
     # kustomize, options, version --client, --local, --dry-run=client), and a
     # word that only looks like one of them leaves kubectl to run as before.
@@ -209,17 +210,13 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
     *)
       if [ ! -e "$KUBECONFIG" ]; then
         refuse=1
-        # kubectl's in-cluster config, where the pod mounts a token, is a cluster.
-        if [ -n "${KUBERNETES_SERVICE_HOST:-}" ] && [ -e /var/run/secrets/kubernetes.io/serviceaccount/token ]; then
-          refuse=''
-        fi
         for a do
           case $a in
           --kubeconfig | --kubeconfig=* | --server | --server=* | -s | -s?* | --local | --local=* | --dry-run=client | config | completion | help | plugin | kustomize | options | --client | --client=* | -h | --help) refuse='' ;;
           esac
         done
         if [ -n "$refuse" ]; then
-          printf '%s\n' "kubectl: KUBECONFIG names $KUBECONFIG, which does not exist, so no cluster is configured for this command. Fetch the cluster's credentials into it first (gcloud container clusters get-credentials), or name the cluster with --context." >&2
+          printf '%s\n' "kubectl: KUBECONFIG names $KUBECONFIG, which does not exist, so no cluster is configured for this command. Fetch the cluster's credentials into it first (gcloud container clusters get-credentials), or unset KUBECONFIG and name the cluster with --context." >&2
           exit 1
         fi
       fi

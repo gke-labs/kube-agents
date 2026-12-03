@@ -120,6 +120,7 @@ class SessionKubectlWrapperTest(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn(missing, result.stderr)
         self.assertIn("does not exist", result.stderr)
+        self.assertIn("unset KUBECONFIG", result.stderr)
         self.assertFalse(self.kubectl_log.exists(), "kubectl never ran")
         self.assertEqual([], self.client_calls(), "a refusal records no write attempt: nothing reached kube-proxy")
 
@@ -137,6 +138,11 @@ class SessionKubectlWrapperTest(unittest.TestCase):
             (("help",), {"KUBECONFIG": missing}),
             (("completion", "bash"), {"KUBECONFIG": missing}),
             (("plugin", "list"), {"KUBECONFIG": missing}),
+            (("kustomize", "."), {"KUBECONFIG": missing}),
+            (("options",), {"KUBECONFIG": missing}),
+            (("version", "--client=true"), {"KUBECONFIG": missing}),
+            (("set", "image", "--local=true", "-o", "yaml"), {"KUBECONFIG": missing}),
+            (("-shttps://kube-proxy", "version"), {"KUBECONFIG": missing}),
             (("--server", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
             (("-s", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
             (("--server=https://kube-proxy", "version"), {"KUBECONFIG": missing}),
