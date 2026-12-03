@@ -218,7 +218,8 @@ The rules that keep this safe:
   key needs it. Thinking blocks are kept, since a client that sends them back keys on them.
 - **An answer that repeats a number we swapped isn't saved.** Some values are swapped in the
   request but can't safely be put back in an answer: bare numbers like a `pid`, a row `id`, a
-  kanban `comment_id`, `resourceVersion` or `generation`, and epoch timestamps, which become an unnumbered
+  kanban `comment_id`, `resourceVersion` or `generation`, the `build-id` label most bench fixtures
+  put on what they plant (the Prow build id), and epoch timestamps, which become an unnumbered
   how-far-from-now time token. If the model's answer repeats one of those values (say it answers
   `kill 4821` after reading `pid 4821`), a later run would get the old number back. So the proxy checks each answer before
   saving it, and if it repeats any of those values, it doesn't save it. That request just goes to
@@ -314,8 +315,7 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run,
-  with its `build-id` label keyed as a bare number. An uppercase or shorter value under either key stays literal, and so does a
+  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
@@ -370,7 +370,8 @@ from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
 `submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
 and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
-lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
+lane, and the compact UTC stamp, the Cloud Monitoring alert policy and condition ids and the
+`build-id` label from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the
