@@ -1232,25 +1232,21 @@ func (p *BusStreamPoller) writeRecord(ctx context.Context, agent *agentv1alpha1.
 // write the reconciler made since the read fails it rather than being
 // overwritten; the next poll writes it again.
 func (p *BusStreamPoller) writeCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, status metav1.ConditionStatus, reason, message string) error {
-	return p.writeConditionOf(ctx, agent, busStreamsPresentConditionType, status, reason, message)
+	return p.setCondition(ctx, agent, metav1.Condition{Type: busStreamsPresentConditionType, Status: status, Reason: reason, Message: message})
 }
 
-// writeConditionOf writes one of the poller's conditions, skipping a write
-// that would change nothing.
-func (p *BusStreamPoller) writeConditionOf(ctx context.Context, agent *agentv1alpha1.PlatformAgent, condType string, status metav1.ConditionStatus, reason, message string) error {
-	if existing := meta.FindStatusCondition(agent.Status.Conditions, condType); existing != nil &&
-		existing.Status == status && existing.Reason == reason && existing.Message == message {
+// setCondition writes one of the poller's conditions, skipping a write that
+// would change nothing. Each caller names the Type by its constant, so the
+// documentation test can find every condition written.
+func (p *BusStreamPoller) setCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, cond metav1.Condition) error {
+	if existing := meta.FindStatusCondition(agent.Status.Conditions, cond.Type); existing != nil &&
+		existing.Status == cond.Status && existing.Reason == cond.Reason && existing.Message == cond.Message {
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
 		base := agent.DeepCopy()
-		meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
-			Type:               condType,
-			Status:             status,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: agent.Generation,
-		})
+		cond.ObservedGeneration = agent.Generation
+		meta.SetStatusCondition(&agent.Status.Conditions, cond)
 		err := p.r.Status().Patch(ctx, agent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if err == nil || !apierrors.IsConflict(err) || attempt == 2 {
 			return err

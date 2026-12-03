@@ -92,8 +92,8 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	}
 	if v.Formed {
 		streak.metaOutside = nil
-		return p.writeConditionOf(ctx, agent, busMetaCurrentConditionType, metav1.ConditionTrue, busMetaReasonAllCurrent,
-			fmt.Sprintf("All %d servers agree on the JetStream meta leader %s, which lists every other server as current.", replicas, v.Leader))
+		return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
+			Message: fmt.Sprintf("All %d servers agree on the JetStream meta leader %s, which lists every other server as current.", replicas, v.Leader)})
 	}
 	seen := map[string]time.Time{}
 	for _, pod := range v.Outside {
@@ -118,8 +118,8 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 		return nil
 	}
 	slices.Sort(named)
-	return p.writeConditionOf(ctx, agent, busMetaCurrentConditionType, metav1.ConditionFalse, busMetaReasonServerOutside,
-		busMetaOutsideMessage(agent, v, named, earliest))
+	return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside,
+		Message: busMetaOutsideMessage(agent, v, named, earliest)})
 }
 
 // busMetaOutsideMessage names the servers outside, since when, and what to do.
