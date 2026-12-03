@@ -11407,8 +11407,11 @@ spec:
                           default: false
                           description: |-
                             AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-                            The check is on the conversation's tenant, not each sender's, so in a shared channel or a
-                            group chat a member of another organization is admitted too.
+                            Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+                            channel or a group chat is refused. A guest account of the install's tenant is served, and an
+                            Entra object ID listed in allowedUsers admits one outside person.
+                            On the hermes backend the check is on the conversation's tenant, not each sender's, so there
+                            a member of another organization is admitted too.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
