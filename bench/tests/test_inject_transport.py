@@ -5612,3 +5612,14 @@ def test_a_plain_final_answer_is_not_graded_with_an_earlier_layout() -> None:
     fold.apply(entry(3, inject.ENTRY_POST, text="Which pool first?", messageId="inj-1"))
     fold.apply(entry(4, inject.ENTRY_POST, text="Drained pool-a; pool-b is next.", messageId="inj-2"))
     assert fold.answer_chat == {}
+
+
+def test_a_probe_reads_the_route_and_the_session_pod_and_tells_absent_from_null():
+    """The transport keeps "the door didn't say" (an older door) apart from
+    "the door said null" (no task), and both apart from a name."""
+    named = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": "chat-warm-1"}})
+    assert named.route == "session" and named.session_pod_reported and named.session_pod == "chat-warm-1"
+    null = inject.Probe.from_body({"probe": {"route": "session", "sessionPod": None}})
+    assert null.session_pod_reported and null.session_pod is None
+    older = inject.Probe.from_body({"probe": {}})
+    assert older.route == "" and not older.session_pod_reported
