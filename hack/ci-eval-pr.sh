@@ -5078,6 +5078,8 @@ unit_cost_hint() {
     # (a percentage minAvailable that blocks every eviction). About 8 minutes
     # a repetition on a dev install (2026-12-01).
     obtainability-blocking-pdb-percent-min-available) echo 900 ;;
+    # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
+    obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
@@ -5375,6 +5377,7 @@ unit_delegation_timeout() {
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
     obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
+    obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;

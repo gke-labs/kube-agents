@@ -1357,7 +1357,7 @@ CHECK_PHRASES = {
     "service-port-unresolved": "{object} points at a port no pod exposes",
     "liveness-preempts-readiness": "{object} restarts before it is ready",
     "spread-not-achieved": "{object} isn't spread the way it asks",
-    "prestop-outlives-grace": "{object} is killed before its shutdown hook ends",
+    "prestop-outlives-grace": "{object} gets about two seconds to shut down",
     "rwo-claim-contended": "{object} shares a volume only one node can write",
     "hpa-floors-at-one": "{object} can scale down to one replica",
     "pdb-overlapping": "{object} has overlapping disruption budgets",
