@@ -171,8 +171,8 @@ type eventDispatcher interface {
 	// admitted as one. The watcher calls it for every mark a list or
 	// watch-list stream carries, before the informer delivers any of that
 	// batch (see recordMark); the same event reaches Dispatch when the batch
-	// is delivered, where it is counted once and logged through the
-	// rate-limited scale-up mark slot.
+	// is delivered, where it is counted once and logged via the per-pod
+	// repeat-throttled scale-up mark memo.
 	RecordScaleUpMark(ev TriageEvent) bool
 }
 
@@ -838,7 +838,7 @@ func (w *watcher) dispatch(ctx context.Context, ev *corev1.Event) {
 // replaced and so before any of the batch reaches delivery.
 // Recording keeps the latest mark by event time and is idempotent, so the
 // informer delivering the same mark afterwards changes nothing; the
-// dispatcher counts it once and logs it through the rate-limited mark slot.
+// dispatcher counts it once and logs it via the per-pod repeat-throttled mark memo.
 func (w *watcher) recordMark(ev *corev1.Event) bool {
 	if scaleUpVerdictFor(ev.Reason) == scaleUpNone {
 		return false

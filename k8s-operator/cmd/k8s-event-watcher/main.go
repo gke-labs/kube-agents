@@ -124,7 +124,9 @@ const (
 	// the cost of a directory read plus a describe per new profile.
 	defaultProfilesRescan = time.Minute
 
-	// Throttled dispatch log formats emitted through logDispatch.
+	// Dispatch log formats. Settle holds, scale-up marks, and dedup
+	// suppressions log via logDispatch with per-pod repeat throttling; settle
+	// releases explain a forwarded alert and log unthrottled.
 	dispatchLogSettleHoldFormat    = "held %s pod=%s/%s (count=%d, lasted %s of the %s settle period); not forwarded yet"
 	dispatchLogScaleUpMarkFormat   = "recorded %s pod=%s/%s as scale-up %s (%s); not forwarded"
 	dispatchLogSettleReleaseFormat = "settled %s pod=%s/%s (count=%d, lasted %s); forwarding"
@@ -926,7 +928,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		}
 	}
 	// Stamped before the filter for the same reason PullClass is: the gate
-	// that reads the verdict runs inside decideDispatch, and the verdict arrived on a
+	// that reads the verdict runs inside decideWithCanonical, and the verdict arrived on a
 	// different event. Only FailedScheduling carries it; the marks themselves
 	// are recorded below, once the filter has admitted them, so the --reason
 	// list and the namespace rules decide which verdicts are remembered. The
@@ -944,11 +946,11 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 			ev.FirstSeen = start
 		}
 	}
-	if gate := d.filter.decideDispatch(ev, canonical, appliesSettle, now); gate != gateAccepted {
+	if gate := d.filter.decideWithCanonical(ev, canonical, appliesSettle, now); gate != gateAccepted {
 		if gate == gateSettle {
 			d.settles.Hold(ev, canonical, now)
-			if allowed, suppressed := d.filter.allowDispatchLog(dispatchLogSettleHold, now); allowed {
-				logDispatch(suppressed, dispatchLogSettleHoldFormat,
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogSettleHold, ev, canonical, dispatchLogStateSettle, now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogSettleHoldFormat,
 					ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second), d.filter.cfg.settle)
 			}
 		}
@@ -962,8 +964,8 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		if gate == gateScaleUpMark {
 			verdict := scaleUpVerdictFor(ev.Key.Reason)
 			d.scaleUps.Record(ev.Namespace, ev.Key.UID, verdict, ev.LastSeen)
-			if allowed, suppressed := d.filter.allowDispatchLog(dispatchLogScaleUpMark, now); allowed {
-				logDispatch(suppressed, dispatchLogScaleUpMarkFormat,
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogScaleUpMark, ev, "", verdict.String(), now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogScaleUpMarkFormat,
 					ev.Key.Reason, ev.Namespace, ev.Name, verdict, ev.Message)
 			}
 		}
@@ -982,13 +984,14 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	}
 	// Only a sighting in the family releases a hold: every Failed on a pod
 	// shares one key, and a start error accepted on its first sighting is
-	// not the held config error lasting the period.
+	// not the held config error lasting the period. Settle releases explain a
+	// forwarded alert and stay unthrottled; forgetting the settle-hold memo
+	// entry lets a subsequent repeat blip log its hold as a state change.
 	if appliesSettle && d.settles.Release(ev, canonical) {
 		d.metrics.settleOutcomes.WithLabelValues(ev.Cluster, ev.Project, ev.Location, canonical, settleOutcomeForwarded).Inc()
-		if allowed, suppressed := d.filter.allowDispatchLog(dispatchLogSettleRelease, now); allowed {
-			logDispatch(suppressed, dispatchLogSettleReleaseFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second))
-		}
+		d.filter.forgetDispatchDecision(dispatchLogSettleHold, ev, canonical)
+		log.Printf(dispatchLogSettleReleaseFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second))
 	}
 	result := d.dedup.Observe(ev.Key, ev.Message, ev.LastSeen)
 	d.metrics.activeIncidents.WithLabelValues(ev.Cluster, ev.Project, ev.Location).Set(float64(d.dedup.Len()))
@@ -996,8 +999,8 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		reopened, ok := d.reopenPolicyFiltered(ev, result.Replay)
 		if !ok {
 			d.metrics.eventsDedupSuppress.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
-			if allowed, suppressed := d.filter.allowDispatchLog(dispatchLogDedupSuppress, now); allowed {
-				logDispatch(suppressed, dispatchLogDedupSuppressFormat,
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogDedupSuppress, ev, canonical, dispatchLogStateDedup, now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogDedupSuppressFormat,
 					ev.Key.Reason, ev.Namespace, ev.Name, result.Count)
 			}
 			return
@@ -1005,7 +1008,10 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		// Overwritten, not merged: the entry this event now owns was created
 		// by the reopen and counts from 1, and everything downstream of the
 		// payload treats Count as the number of sightings this row stands for.
+		d.filter.forgetDispatchDecision(dispatchLogDedupSuppress, ev, canonical)
 		result = reopened
+	} else {
+		d.filter.forgetDispatchDecision(dispatchLogDedupSuppress, ev, canonical)
 	}
 	// Create or reuse a troubleshooter session, then inject event telemetry.
 	// opened says this dispatch created the session, which is what

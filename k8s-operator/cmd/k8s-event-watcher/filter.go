@@ -315,15 +315,22 @@ const (
 	// names returned by canonicalizeReason.
 	reasonCrashLoopBackOff = "CrashLoopBackOff"
 	reasonImagePullBackOff = "ImagePullBackOff"
-	// dispatchLogThrottleEvery bounds fleet-wide emission of high-volume
-	// dispatch hold and suppression logs (settle holds, scale-up marks,
-	// settle releases, dedup suppressions, and FailedScheduling gate
-	// decisions) to one emission per category per window. Independent of
-	// failedSchedulingStaleAfter so tuning staleness does not change the
-	// log throttle window for unrelated gates.
-	dispatchLogThrottleEvery    = 15 * time.Minute
-	dispatchLogSuppressedFormat = "%s [suppressed=%d]"
-	// FailedScheduling gate log formats used by evalFailedSchedulingGate.
+	// dispatchLogThrottleEvery is the repeat-suppression and per-cluster summary
+	// window for hold and suppression logs (settle holds, scale-up marks, dedup
+	// suppressions, and FailedScheduling holds). Independent of
+	// failedSchedulingStaleAfter so tuning staleness does not change the log
+	// throttle window for unrelated gates.
+	dispatchLogThrottleEvery           = 15 * time.Minute
+	maxDispatchLogEntries              = 50_000
+	dispatchLogSuppressedFormat        = "%s [suppressed=%d]"
+	dispatchLogClusterSuppressedFormat = "%s [cluster=%s suppressed=%d]"
+	dispatchLogStateSettle             = "settle"
+	dispatchLogStateDedup              = "dedup"
+	dispatchLogKindSettleKey           = "settle"
+	dispatchLogKindScaleUpKey          = "scaleup"
+	dispatchLogKindDedupKey            = "dedup"
+	dispatchLogKindFailedSchedulingKey = "fs"
+	// FailedScheduling gate log formats used by failedSchedulingGate.
 	fsLogStaleFormat            = "held %s pod=%s/%s (count=%d): last sighting %s ago, the pod is no longer pending"
 	fsLogDeclinedFallbackFormat = "%s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, %s after this sighting; the scheduler has not retried since, falling back to the count backstop"
 	fsLogDeclinedPassFormat     = "pass %s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, short-circuiting the count backstop"
@@ -352,29 +359,30 @@ const (
 	podEtcHostsMissingSuffix = "/etc-hosts: no such file or directory"
 )
 
-// dispatchLogKind identifies a fleet-wide throttled log category on filter.
-// Each kind owns an independent dispatchLogSlot so a burst in one category
-// does not silence another.
+// dispatchLogKind identifies a repeat-throttled hold or suppression log
+// category on filter. Forwarded-alert explanation lines (settle releases and
+// FailedScheduling pass lines) are intentionally excluded and stay unthrottled.
 type dispatchLogKind uint8
 
 const (
 	dispatchLogSettleHold dispatchLogKind = iota
 	dispatchLogScaleUpMark
-	dispatchLogSettleRelease
 	dispatchLogDedupSuppress
 	dispatchLogFailedScheduling
-	dispatchLogKindCount
 )
 
-const (
-	// dispatchLogStateIdle, dispatchLogStateClaiming and dispatchLogStateActive
-	// are the states of a dispatchLogSlot. Separating idle from active lets the
-	// first log emit immediately regardless of the clock's epoch (including
-	// Unix epoch 0 in tests).
-	dispatchLogStateIdle uint32 = iota
-	dispatchLogStateClaiming
-	dispatchLogStateActive
-)
+func (k dispatchLogKind) keyPrefix() string {
+	switch k {
+	case dispatchLogSettleHold:
+		return dispatchLogKindSettleKey
+	case dispatchLogScaleUpMark:
+		return dispatchLogKindScaleUpKey
+	case dispatchLogDedupSuppress:
+		return dispatchLogKindDedupKey
+	default:
+		return dispatchLogKindFailedSchedulingKey
+	}
+}
 
 // newFilterConfig creates a new filterConfig, applying defaults for missing values.
 func newFilterConfig(reasons []string, allowNamespaces, excludeNamespaces []string, th filterThresholds) filterConfig {
@@ -494,50 +502,70 @@ func stringSet(xs []string) map[string]struct{} {
 	return out
 }
 
-// dispatchLogSlot rate-limits one fleet-wide dispatch log category to at most
-// one emission per dispatchLogThrottleEvery window, counting suppressed calls
-// so the next emitted line reports how many were skipped.
+// clusterLogKey scopes repeat-suppression summary counters to one watched
+// cluster identity and one log category so a burst on one cluster never
+// silences or misattributes counts on another.
+type clusterLogKey struct {
+	project  string
+	location string
+	cluster  string
+	kind     dispatchLogKind
+}
+
+// dispatchLogSlot tracks suppressed repeat log counts and a monotonic
+// dispatchLogThrottleEvery summary window for one (cluster, category).
+// Storing time.Time and comparing with time.Time.Sub preserves Go's monotonic
+// clock reading when present so wall-clock step-backs do not silence logs.
 type dispatchLogSlot struct {
-	state        atomic.Uint32
-	lastUnixNano atomic.Int64
-	suppressed   atomic.Int64
+	mu         sync.Mutex
+	active     bool
+	last       time.Time
+	suppressed int64
 }
 
-func (s *dispatchLogSlot) allow(now time.Time) (bool, int64) {
-	nowNs := now.UnixNano()
-	if s.state.Load() == dispatchLogStateActive {
-		last := s.lastUnixNano.Load()
-		if nowNs < last || uint64(nowNs)-uint64(last) < uint64(dispatchLogThrottleEvery) {
-			s.suppressed.Add(1)
-			return false, 0
-		}
-		if s.lastUnixNano.CompareAndSwap(last, nowNs) {
-			return true, s.suppressed.Swap(0)
-		}
-		s.suppressed.Add(1)
-		return false, 0
+func (s *dispatchLogSlot) recordSuppressed(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active || now.Sub(s.last) < 0 {
+		s.active = true
+		s.last = now
 	}
-	if s.state.CompareAndSwap(dispatchLogStateIdle, dispatchLogStateClaiming) {
-		s.lastUnixNano.Store(nowNs)
-		s.state.Store(dispatchLogStateActive)
-		return true, 0
-	}
-	s.suppressed.Add(1)
-	return false, 0
+	s.suppressed++
 }
 
-func (s *dispatchLogSlot) isThrottled(now time.Time) bool {
-	if s.state.Load() != dispatchLogStateActive {
-		return false
+func (s *dispatchLogSlot) takeSuppressed(now time.Time) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.active {
+		s.active = true
+		s.last = now
+		return 0
 	}
-	nowNs := now.UnixNano()
-	last := s.lastUnixNano.Load()
-	return nowNs < last || uint64(nowNs)-uint64(last) < uint64(dispatchLogThrottleEvery)
+	elapsed := now.Sub(s.last)
+	if elapsed < 0 {
+		// Non-monotonic wall clock stepped backward: re-anchor to now so the
+		// window recovers within dispatchLogThrottleEvery instead of staying
+		// silent for the duration of the backward jump.
+		s.last = now
+		return 0
+	}
+	if elapsed < dispatchLogThrottleEvery {
+		return 0
+	}
+	n := s.suppressed
+	s.suppressed = 0
+	s.last = now
+	return n
 }
 
-func logDispatch(suppressed int64, format string, args ...any) {
+func logDispatch(cluster string, suppressed int64, format string, args ...any) {
 	if suppressed > 0 {
-		log.Printf(dispatchLogSuppressedFormat, fmt.Sprintf(format, args...), suppressed)
+		msg := fmt.Sprintf(format, args...)
+		if cluster != "" {
+			log.Printf(dispatchLogClusterSuppressedFormat, msg, cluster, suppressed)
+			return
+		}
+		log.Printf(dispatchLogSuppressedFormat, msg, suppressed)
 		return
 	}
 	log.Printf(format, args...)
@@ -546,31 +574,111 @@ func logDispatch(suppressed int64, format string, args ...any) {
 // filter evaluates triage events using a filterConfig. One instance serves
 // every cluster's dispatcher. The decisions themselves read nothing but the
 // event and, for the FailedScheduling gate, the clock; the only state is the
-// memo of what that gate last logged per pod (fsLogged), its sweep clock, and
-// the fleet-wide dispatch log rate limiters (dispatchLogs), which decide
-// whether a decision is written to the log and never what it is.
+// bounded per-pod log memos (fsLogged for FailedScheduling holds, dispatchLogged
+// for settle holds, scale-up marks, and dedup suppressions) and the per-cluster
+// repeat-suppression summary slots (clusterSlots), which decide whether a repeat
+// decision is written to the log and never what the decision is.
 type filter struct {
 	cfg filterConfig
 	// now is the clock the FailedScheduling gate ages marks and events
 	// against. nil means time.Now; tests set it.
 	now func() time.Time
-	// fsLogged is the per-pod FailedScheduling decision memo used by direct
-	// Decide callers (logFailedSchedulingDecision), keyed by cluster identity,
+	// fsLogged is the per-pod FailedScheduling hold memo used by both Decide
+	// and Dispatch (logFailedSchedulingDecision), keyed by cluster identity,
 	// namespace, and UID; fsLastSweep tracks expired-entry sweeps. Safe for
-	// concurrent callers via fsLogMu. Production Dispatch calls decideDispatch,
-	// which rate-limits FailedScheduling logs fleet-wide via dispatchLogs.
-	fsLogMu      sync.Mutex
-	fsLogged     boundedEntries[filterGate]
-	fsLastSweep  time.Time
-	dispatchLogs [dispatchLogKindCount]dispatchLogSlot
+	// concurrent callers via fsLogMu.
+	fsLogMu     sync.Mutex
+	fsLogged    boundedEntries[filterGate]
+	fsLastSweep time.Time
+	// dispatchLogged extends the same bounded per-pod memo pattern to settle
+	// holds, recorded scale-up marks, and dedup suppressions so every pod's
+	// first decision and every state change are logged while unchanged repeats
+	// within dispatchLogThrottleEvery are suppressed.
+	dispatchLogMu     sync.Mutex
+	dispatchLogged    boundedEntries[string]
+	dispatchLastSweep time.Time
+	// clusterSlots tracks suppressed repeat counts per (cluster identity, kind)
+	// so summary suffixes carry the cluster name and stay isolated across
+	// clusters.
+	clusterSlotsMu sync.Mutex
+	clusterSlots   map[clusterLogKey]*dispatchLogSlot
 	// alertExclude is the alert-exclude rules in force: cfg.alertExclude at
 	// start, replaced whole when --alert-exclude-file changes (see
 	// reloadAlertExcludeFile). Read from every cluster's delivery goroutine.
 	alertExclude atomic.Pointer[[]alertExcludeRule]
 }
 
-func (f *filter) allowDispatchLog(kind dispatchLogKind, now time.Time) (bool, int64) {
-	return f.dispatchLogs[kind].allow(f.clockOr(now))
+func (f *filter) clusterSlot(kind dispatchLogKind, ev TriageEvent) *dispatchLogSlot {
+	key := clusterLogKey{
+		project:  ev.Project,
+		location: ev.Location,
+		cluster:  ev.Cluster,
+		kind:     kind,
+	}
+	f.clusterSlotsMu.Lock()
+	defer f.clusterSlotsMu.Unlock()
+	if f.clusterSlots == nil {
+		f.clusterSlots = make(map[clusterLogKey]*dispatchLogSlot)
+	}
+	slot := f.clusterSlots[key]
+	if slot == nil {
+		slot = &dispatchLogSlot{}
+		f.clusterSlots[key] = slot
+	}
+	return slot
+}
+
+func (f *filter) recordSuppressedDispatchLog(kind dispatchLogKind, ev TriageEvent, now time.Time) {
+	f.clusterSlot(kind, ev).recordSuppressed(now)
+}
+
+func (f *filter) takeSuppressedDispatchLog(kind dispatchLogKind, ev TriageEvent, now time.Time) int64 {
+	return f.clusterSlot(kind, ev).takeSuppressed(now)
+}
+
+func dispatchLogKey(kind dispatchLogKind, ev TriageEvent, scope string) string {
+	return strings.Join([]string{kind.keyPrefix(), ev.Project, ev.Location, ev.Cluster, ev.Namespace, ev.Key.UID, scope}, failedSchedulingLogKeySep)
+}
+
+// allowPodDispatchLog checks the per-pod memo for a dispatch-level hold or
+// suppression log (settle hold, scale-up mark, or dedup suppression). It returns
+// (true, suppressed) for a pod's first sighting, any state change, after
+// dispatchLogThrottleEvery elapses, for keyless events, or when the memo is full;
+// otherwise it counts one suppressed repeat for the event's cluster and returns
+// (false, 0).
+func (f *filter) allowPodDispatchLog(kind dispatchLogKind, ev TriageEvent, scope, state string, now time.Time) (bool, int64) {
+	now = f.clockOr(now)
+	if ev.Key.UID != "" && ev.Namespace != "" && !f.rememberDispatchDecision(kind, ev, scope, state, now) {
+		f.recordSuppressedDispatchLog(kind, ev, now)
+		return false, 0
+	}
+	return true, f.takeSuppressedDispatchLog(kind, ev, now)
+}
+
+func (f *filter) rememberDispatchDecision(kind dispatchLogKind, ev TriageEvent, scope, state string, now time.Time) bool {
+	key := dispatchLogKey(kind, ev, scope)
+	f.dispatchLogMu.Lock()
+	defer f.dispatchLogMu.Unlock()
+	if f.dispatchLogged.max == 0 {
+		f.dispatchLogged = newBoundedEntries[string](dispatchLogThrottleEvery, maxDispatchLogEntries)
+	}
+	return rememberPodDecision(&f.dispatchLogged, &f.dispatchLastSweep, key, state, now)
+}
+
+// forgetDispatchDecision clears a pod's remembered state for (kind, scope) when
+// the pod transitions out of that hold/suppression (for example on settle
+// release or incident open/reopen), so a subsequent hold or dedup logs as a
+// state change.
+func (f *filter) forgetDispatchDecision(kind dispatchLogKind, ev TriageEvent, scope string) {
+	if ev.Key.UID == "" || ev.Namespace == "" {
+		return
+	}
+	key := dispatchLogKey(kind, ev, scope)
+	f.dispatchLogMu.Lock()
+	defer f.dispatchLogMu.Unlock()
+	if f.dispatchLogged.entries != nil {
+		delete(f.dispatchLogged.entries, key)
+	}
 }
 
 func (f *filter) clockOr(fallback time.Time) time.Time {
@@ -581,7 +689,12 @@ func (f *filter) clockOr(fallback time.Time) time.Time {
 }
 
 func newFilter(cfg filterConfig) *filter {
-	f := &filter{cfg: cfg, fsLogged: newBoundedEntries[filterGate](failedSchedulingLogEvery, maxFailedSchedulingLogEntries)}
+	f := &filter{
+		cfg:            cfg,
+		fsLogged:       newBoundedEntries[filterGate](failedSchedulingLogEvery, maxFailedSchedulingLogEntries),
+		dispatchLogged: newBoundedEntries[string](dispatchLogThrottleEvery, maxDispatchLogEntries),
+		clusterSlots:   make(map[clusterLogKey]*dispatchLogSlot),
+	}
 	f.setAlertExclude(cfg.alertExclude)
 	return f
 }
@@ -685,34 +798,18 @@ const (
 func (f *filter) Decide(ev TriageEvent) filterGate {
 	canonical := canonicalizeReason(ev.Key.Reason, ev.Message)
 	appliesSettle := f.cfg.settle > 0 && settleApplies(canonical, ev.Message)
-	if gate := f.decideCommon(ev, canonical, appliesSettle); gate != gateAccepted {
-		return gate
-	}
-	if ev.Key.Reason == reasonFailedScheduling {
-		return f.failedSchedulingGate(ev)
-	}
-	return gateAccepted
+	return f.decideWithCanonical(ev, canonical, appliesSettle, f.clock())
 }
 
-// decideDispatch runs the same gates as Decide for the production Dispatch hot
-// path, reusing canonical/appliesSettle and routing FailedScheduling gate logs
-// through the fleet-wide dispatchLogFailedScheduling slot instead of the
-// per-pod fsLogged memo so startup bursts across thousands of distinct Pending
-// pods stay bounded to one emission per dispatchLogThrottleEvery window.
-func (f *filter) decideDispatch(ev TriageEvent, canonical string, appliesSettle bool, now time.Time) filterGate {
+// decideWithCanonical runs the exact same gates and per-pod log memo as Decide,
+// reusing canonical, appliesSettle, and now that (*dispatcher).Dispatch has
+// already computed.
+func (f *filter) decideWithCanonical(ev TriageEvent, canonical string, appliesSettle bool, now time.Time) filterGate {
 	if gate := f.decideCommon(ev, canonical, appliesSettle); gate != gateAccepted {
 		return gate
 	}
 	if ev.Key.Reason == reasonFailedScheduling {
-		now = f.clockOr(now)
-		if f.dispatchLogs[dispatchLogFailedScheduling].isThrottled(now) {
-			gate, noted := f.evalFailedSchedulingGate(ev, now, nil)
-			if noted {
-				f.dispatchLogs[dispatchLogFailedScheduling].suppressed.Add(1)
-			}
-			return gate
-		}
-		return f.failedSchedulingGateDispatch(ev, now)
+		return f.failedSchedulingGate(ev, f.clockOr(now))
 	}
 	return gateAccepted
 }
@@ -849,73 +946,35 @@ func (f *filter) decideCommon(ev TriageEvent, canonical string, appliesSettle bo
 // The scale-up hold and the span are measured on the event's own stamps,
 // never on the watcher's clock, so a replay after a restart reads as it did
 // live; the span is the only hold on an event's age with no verdict on record.
-// Direct Decide callers log per pod via logFailedSchedulingDecision; production
-// Dispatch calls decideDispatch, which rate-limits FailedScheduling gate logs
-// fleet-wide through dispatchLogFailedScheduling. The gate labels on
-// k8s_event_watcher_events_filtered_total always count every sighting.
-func (f *filter) failedSchedulingGate(ev TriageEvent) (gate filterGate) {
-	now := f.clock()
-	// Noted, not formatted: most sightings' lines are dropped by the memo
-	// (see logFailedSchedulingDecision), so the formatting waits for the
-	// ones that are written.
+// Both Decide and Dispatch run through this gate and logFailedSchedulingDecision:
+// every pod's first hold and every hold transition are logged, unchanged repeats
+// within failedSchedulingLogEvery are suppressed and counted per cluster, and
+// accepted-alert explanations (such as a declined scale-up pass) are always
+// logged unthrottled. The gate labels on k8s_event_watcher_events_filtered_total
+// always count every sighting.
+func (f *filter) failedSchedulingGate(ev TriageEvent, now time.Time) (gate filterGate) {
+	// Noted, not formatted: repeated holds for the same pod are dropped by
+	// logFailedSchedulingDecision, so formatting waits for the lines that emit.
 	var lines []notedLine
 	note := func(format string, args ...any) {
 		lines = append(lines, notedLine{format: format, args: args})
 	}
 	defer func() { f.logFailedSchedulingDecision(ev, gate, now, lines) }()
-	gate, _ = f.evalFailedSchedulingGate(ev, now, note)
-	return gate
-}
-
-func (f *filter) failedSchedulingGateDispatch(ev TriageEvent, now time.Time) filterGate {
-	var lines []notedLine
-	note := func(format string, args ...any) {
-		lines = append(lines, notedLine{format: format, args: args})
-	}
-	gate, _ := f.evalFailedSchedulingGate(ev, now, note)
-	if len(lines) == 0 {
-		return gate
-	}
-	allowed, suppressed := f.dispatchLogs[dispatchLogFailedScheduling].allow(now)
-	if !allowed {
-		return gate
-	}
-	for i, line := range lines {
-		if i == 0 {
-			logDispatch(suppressed, line.format, line.args...)
-			continue
-		}
-		log.Printf(line.format, line.args...)
-	}
-	return gate
-}
-
-func (f *filter) evalFailedSchedulingGate(ev TriageEvent, now time.Time, note func(format string, args ...any)) (filterGate, bool) {
-	noted := false
 	if !ev.LastSeen.IsZero() && now.Sub(ev.LastSeen) > failedSchedulingStaleAfter {
-		noted = true
-		if note != nil {
-			note(fsLogStaleFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.LastSeen).Round(time.Second))
-		}
-		return gateFailedSchedulingStale, noted
+		note(fsLogStaleFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.LastSeen).Round(time.Second))
+		return gateFailedSchedulingStale
 	}
 	switch ev.ScaleUp.Verdict {
 	case scaleUpDeclined:
 		if !ev.LastSeen.IsZero() && !ev.LastSeen.Truncate(time.Second).After(ev.ScaleUp.At.Truncate(time.Second)) {
-			noted = true
-			if note != nil {
-				note(fsLogDeclinedFallbackFormat,
-					ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), ev.ScaleUp.At.Sub(ev.LastSeen).Round(time.Second))
-			}
+			note(fsLogDeclinedFallbackFormat,
+				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), ev.ScaleUp.At.Sub(ev.LastSeen).Round(time.Second))
 			break
 		}
-		noted = true
-		if note != nil {
-			note(fsLogDeclinedPassFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second))
-		}
-		return gateAccepted, noted
+		note(fsLogDeclinedPassFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second))
+		return gateAccepted
 	case scaleUpTriggered:
 		// An event with no timestamp is aged as a live one, as the staleness
 		// check treats it: the present is the only sighting it can claim.
@@ -925,54 +984,38 @@ func (f *filter) evalFailedSchedulingGate(ev TriageEvent, now time.Time, note fu
 		}
 		sinceMark := sighting.Sub(ev.ScaleUp.At)
 		if sinceMark <= f.cfg.scaleUpHold {
-			noted = true
-			if note != nil {
-				note(fsLogScaleUpHoldFormat,
-					ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), max(sinceMark, 0).Round(time.Second), f.cfg.scaleUpHold)
-			}
-			return gateScaleUpHold, noted
+			note(fsLogScaleUpHoldFormat,
+				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), max(sinceMark, 0).Round(time.Second), f.cfg.scaleUpHold)
+			return gateScaleUpHold
 		}
-		noted = true
-		if note != nil {
-			note(fsLogScaleUpExpiredFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), sinceMark.Round(time.Second), f.cfg.scaleUpHold)
-		}
+		note(fsLogScaleUpExpiredFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), sinceMark.Round(time.Second), f.cfg.scaleUpHold)
 	}
 	if f.cfg.autopilotScaleToZeroHold && autopilotScaleToZero(ev) {
-		noted = true
-		if note != nil {
-			note(fsLogAutopilotZeroFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.Message, ev.Cluster)
-		}
-		return gateAutopilotScaleToZero, noted
+		note(fsLogAutopilotZeroFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.Message, ev.Cluster)
+		return gateAutopilotScaleToZero
 	}
 	if belowMinCount(ev.Count, f.cfg.failedSchedulingMinCount) {
-		noted = true
-		if note != nil {
-			note(fsLogMinCountFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, f.cfg.failedSchedulingMinCount)
-		}
-		return gateFailedSchedulingMinCount, noted
+		note(fsLogMinCountFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, f.cfg.failedSchedulingMinCount)
+		return gateFailedSchedulingMinCount
 	}
 	if f.cfg.failedSchedulingMinSpan > 0 && !settled(ev, f.cfg.failedSchedulingMinSpan) {
-		noted = true
-		if note != nil {
-			note(fsLogMinSpanFormat,
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second), f.cfg.failedSchedulingMinSpan)
-		}
-		return gateFailedSchedulingMinSpan, noted
+		note(fsLogMinSpanFormat,
+			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second), f.cfg.failedSchedulingMinSpan)
+		return gateFailedSchedulingMinSpan
 	}
-	return gateAccepted, noted
+	return gateAccepted
 }
 
 // logFailedSchedulingDecision writes the lines failedSchedulingGate noted for
-// a sighting when the decision is worth a line: the pod's first decision,
-// a decision different from the one last logged for it, or the same decision
-// once failedSchedulingLogEvery has passed since it was last logged. Any
-// other sighting is decided as before and counted on the gate's metric, and
-// is not logged. The memo is dated by the watcher's clock at the line, not by
-// the sighting: the question is how long the log has been quiet about this
-// pod, which a replayed event's own stamps do not answer.
+// a sighting when the decision is worth a line: accepted-alert explanations
+// (such as a declined scale-up pass) always log unthrottled and clear any prior
+// hold state for the pod; holds log on the pod's first decision, on every
+// change of decision, and again once failedSchedulingLogEvery has passed with
+// the decision unchanged, attributing suppressed repeat counts to the event's
+// cluster on line 0 when the summary window elapses.
 //
 // An event with no involvedObject UID or namespace names no one pod and is
 // not memoised, so every such sighting is logged; filing two hand-made
@@ -983,14 +1026,41 @@ func (f *filter) evalFailedSchedulingGate(ev TriageEvent, now time.Time, note fu
 // made no room, writes the lines and keeps nothing.
 //
 // The lines are written after the lock is released so stderr writes never run
-// while fsLogMu is held. Production Dispatch calls decideDispatch instead,
-// using dispatchLogFailedScheduling rather than fsLogged.
+// while fsLogMu is held.
 func (f *filter) logFailedSchedulingDecision(ev TriageEvent, gate filterGate, now time.Time, lines []notedLine) {
-	if ev.Key.UID != "" && ev.Namespace != "" && !f.rememberFailedSchedulingDecision(ev, gate, now) {
+	if gate == gateAccepted {
+		if ev.Key.UID != "" && ev.Namespace != "" {
+			f.forgetFailedSchedulingDecision(ev)
+		}
+		for _, line := range lines {
+			log.Printf(line.format, line.args...)
+		}
 		return
 	}
-	for _, line := range lines {
+	if ev.Key.UID != "" && ev.Namespace != "" && !f.rememberFailedSchedulingDecision(ev, gate, now) {
+		f.recordSuppressedDispatchLog(dispatchLogFailedScheduling, ev, now)
+		return
+	}
+	suppressed := f.takeSuppressedDispatchLog(dispatchLogFailedScheduling, ev, now)
+	for i, line := range lines {
+		if i == 0 {
+			logDispatch(ev.Cluster, suppressed, line.format, line.args...)
+			continue
+		}
 		log.Printf(line.format, line.args...)
+	}
+}
+
+func failedSchedulingLogKey(ev TriageEvent) string {
+	return strings.Join([]string{ev.Project, ev.Location, ev.Cluster, ev.Namespace, ev.Key.UID}, failedSchedulingLogKeySep)
+}
+
+func (f *filter) forgetFailedSchedulingDecision(ev TriageEvent) {
+	key := failedSchedulingLogKey(ev)
+	f.fsLogMu.Lock()
+	defer f.fsLogMu.Unlock()
+	if f.fsLogged.entries != nil {
+		delete(f.fsLogged.entries, key)
 	}
 }
 
@@ -999,23 +1069,32 @@ func (f *filter) logFailedSchedulingDecision(ev TriageEvent, gate filterGate, no
 // the memo already holds this decision for the pod inside its life, true
 // otherwise, whether or not the memo had room to remember it.
 func (f *filter) rememberFailedSchedulingDecision(ev TriageEvent, gate filterGate, now time.Time) bool {
-	key := strings.Join([]string{ev.Project, ev.Location, ev.Cluster, ev.Namespace, ev.Key.UID}, failedSchedulingLogKeySep)
+	key := failedSchedulingLogKey(ev)
 	f.fsLogMu.Lock()
 	defer f.fsLogMu.Unlock()
-	last, _, known := f.fsLogged.lookup(key, now)
-	if known && last == gate {
+	return rememberPodDecision(&f.fsLogged, &f.fsLastSweep, key, gate, now)
+}
+
+// rememberPodDecision records state for key inside entries (caller holds its
+// mutex) and reports whether the event should log: false when the memo already
+// holds the same state for key inside its TTL without backward clock skew,
+// true on a pod's first sighting, any state change, after the TTL elapses, or
+// when a full memo has no room after sweeping expired entries.
+func rememberPodDecision[V comparable](entries *boundedEntries[V], lastSweep *time.Time, key string, state V, now time.Time) bool {
+	last, at, known := entries.lookup(key, now)
+	if known && last == state && now.Sub(at) >= 0 {
 		return false
 	}
-	if !known && f.fsLogged.full() {
-		if now.Sub(f.fsLastSweep) >= failedSchedulingLogSweepEvery {
-			f.fsLogged.expire(now)
-			f.fsLastSweep = now
+	if !known && entries.full() {
+		if now.Sub(*lastSweep) >= failedSchedulingLogSweepEvery || now.Sub(*lastSweep) < 0 {
+			entries.expire(now)
+			*lastSweep = now
 		}
-		if f.fsLogged.full() {
+		if entries.full() {
 			return true
 		}
 	}
-	f.fsLogged.store(key, gate, now, now)
+	entries.store(key, state, now, now)
 	return true
 }
 
