@@ -974,6 +974,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: "default"
       # The proxy calls no Kubernetes API.
       automountServiceAccountToken: false

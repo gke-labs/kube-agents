@@ -182,11 +182,15 @@ operator:
   topologySpread:
     enabled: true
   # Pod placement onto specific node pools — the canonical home for these three
-  # knobs; litellm, hindsight.api, hindsight.postgresql and githubMinter defer
-  # here. Empty values omit each field from the rendered PodSpec, so a default
-  # render adds no scheduling constraints. Neither the installer nor the chart's
-  # quota preflight checks node-pool labels, taints, or per-node schedulable
-  # capacity against custom placement rules.
+  # knobs; litellm, litellm.replayShadow, hindsight.api, hindsight.postgresql,
+  # githubMinter, platformAgent.cleanupHook and webConsole defer here. Empty
+  # values omit each field from the rendered PodSpec, so a default render adds
+  # no scheduling constraints. Neither the installer nor the chart's quota
+  # preflight checks node-pool labels, taints, or per-node schedulable capacity
+  # against custom placement rules. Avoid a key-less `operator: Exists`
+  # toleration or the GKE Sandbox taint toleration on control-plane and
+  # credentialed pods, or they can schedule onto a dedicated `gvisor-pool` meant
+  # only for sandboxed execution pods.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -862,6 +866,9 @@ litellm:
         cpu: "1"
         memory: 2Gi
         ephemeral-storage: 2304Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
 
 # The Hindsight memory store: the API the agents call for long-term memory,
 # the Postgres/pgvector StatefulSet behind it, NetworkPolicies isolating the
@@ -1647,8 +1654,8 @@ platformAgent:
       # PlatformAgent CR when non-empty. The operator applies these three
       # fields to <agent>-gateway, <agent>-credential-proxy,
       # <agent>-credential-proxy-exec-tier (when credentialProxy.exec.replicas
-      # is above 0), and <agent>-kube-proxy; they do not reach <agent>-shell or
-      # the A2A stack pods.
+      # is above 0), and <agent>-kube-proxy; they do not reach <agent>-shell,
+      # the A2A stack pods, AgentProfile workers, or the Teams inbound receiver.
       nodeSelector: {}
       tolerations: []
       affinity: {}
@@ -1952,6 +1959,9 @@ platformAgent:
     # Bounds the Job itself (image pull, scheduling) above the combined
     # agentProfileTimeout + timeout waits.
     activeDeadlineSeconds: 300
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   security:
     # Kubernetes ServiceAccount the credential broker pod runs as; the agent
     # gateway pod runs as its own unannotated `<name>-gateway-agent`, which the
@@ -2611,6 +2621,9 @@ webConsole:
     capabilities:
       drop:
         - ALL
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # Optional built-in specialist AgentProfiles deployed into the cluster.
 # `profiles.cluster` is the generic cluster agent, described at its key below.
