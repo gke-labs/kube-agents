@@ -1753,6 +1753,22 @@ class TestCompare(StoreTestCase):
         skill = Path(report_query.__file__).resolve().parents[1] / "SKILL.md"
         self.assertNotIn("compare", skill.read_text(encoding="utf-8"))
 
+    def test_a_stream_name_that_walks_out_of_the_store_is_refused_before_anything_reads_it(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        cases = (
+            ("--against", ["compare", self.CANARY, "--task", "task-today", "--against", "../outside"]),
+            ("stream", ["compare", "../outside", "--task", "task-today", "--against", AUDIT]),
+        )
+        for what, argv in cases:
+            with self.subTest(what=what), patch.object(
+                report_query.report_status, "project_stream", side_effect=AssertionError("projected")
+            ) as projected:
+                payload = self.refused(*argv, report_query.INCLUDE_SHADOW_FLAG)
+                self.assertIn("is not a name inside the report store", payload["error"])
+                self.assertNotIn("died", payload)
+                projected.assert_not_called()
+
     def test_help_does_not_offer_it(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):

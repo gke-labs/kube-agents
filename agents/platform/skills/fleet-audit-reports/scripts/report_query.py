@@ -1156,6 +1156,11 @@ def cmd_compare(args: argparse.Namespace) -> dict:
     """
     writer = _writer_helpers()
     root = _root_of(args)
+    # Both names come from the command line: each is held to one name inside
+    # the store before anything projects or lists it, as `diff` and `runs`
+    # resolve theirs before projecting.
+    _inside_store(args.stream, "stream")
+    _inside_store(args.against, "stream")
     if _stream_state_and_shadow(root, args.against)[2]:
         raise QueryError(f"{args.against} is a shadow run's stream: --against names the live audit's")
     if args.stream not in _stream_ids(root):
