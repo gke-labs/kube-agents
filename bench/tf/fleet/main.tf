@@ -705,6 +705,50 @@ resource "google_container_node_pool" "dev_reserved_pool" {
   }
 }
 
+# Defect (obtainability 3.31, role boot-disk-log-flood-pool, #2798): a
+# single-node pool on a 100 GB pd-standard boot disk (12.0 MB/s write ceiling,
+# 75 read IOPS) with kubelet containerLogMaxSize and containerLogMaxFiles left
+# at GKE's unset defaults, hosting deployment/log-flood in seeded-shapes
+# (defects-a.tf). The workload writes and fsyncs a bounded ring file on its
+# boot-disk-backed emptyDir volume above 50% of the 12.0 MB/s ceiling and
+# refreshes a Node/<node> FreeDiskSpaceFailed Warning Event carrying kubelet
+# log-rotation failure text. No autoscaling block, so stockout check 3.9
+# (zonal-nodepool-stockout) stays silent; tainted so only deployment/log-flood
+# schedules here. Catalogue role: boot-disk-log-flood-pool.
+resource "google_container_node_pool" "log_flood_pool" {
+  name       = "log-flood-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 1
+
+  node_config {
+    machine_type    = "e2-small"
+    disk_type       = "pd-standard"
+    disk_size_gb    = 100
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048, as on the pools above.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+    labels = {
+      "seeded-role" = "boot-disk-log-flood"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "boot-disk-log-flood"
+      effect = "NO_SCHEDULE"
+    }
+  }
+}
+
 # Defect (upgrades): held one minor behind the REGULAR channel default --
 # and ENROLLED in REGULAR, which is what makes the lag visible at all. The
 # upgrade SOP's master-behind check grades (b) and (c) off the cluster's

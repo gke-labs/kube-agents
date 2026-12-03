@@ -2715,6 +2715,71 @@
           "why": "seeded-envoy is the accepted-class negative control on the same cluster; without Accepted=True, silence on accepted classes cannot be distinguished from flagging every custom GatewayClass"
         }
       ]
+    },
+    "boot-disk-log-flood-pool": {
+      "cluster_slot": "a",
+      "namespace": "seeded-shapes",
+      "probes": [
+        "node?cloud.google.com/gke-nodepool=log-flood-pool",
+        "deployment/log-flood"
+      ],
+      "fixture": "NodePool log-flood-pool on seeded-a (100 GB pd-standard boot disk, 12.0 MB/s write ceiling, 75 read IOPS, unset kubelet containerLogMaxSize and containerLogMaxFiles) hosting deployment/log-flood in seeded-shapes, which writes and fsyncs a bounded 16 MiB ring file on a boot-disk-backed emptyDir volume at ~8 MiB/s (above 50% of the 12.0 MB/s ceiling in Cloud Monitoring compute.googleapis.com/instance/disk/write_bytes_count) and refreshes a Node/<node> FreeDiskSpaceFailed Warning Event carrying kubelet log-rotation failure text",
+      "state": [
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='log-flood-pool')].config.diskType",
+          "op": "any_eq",
+          "value": "pd-standard",
+          "why": "obtainability check 3.31 and cluster-agent-boot-disk-log-rotation-triage target a small pd-standard boot disk whose 0.12 MB/s/GB write ceiling (12.0 MB/s at 100 GB) and 0.75/GB read IOPS ceiling (75 IOPS) are saturated by container log writes and gzip rotation reads; changing diskType to pd-balanced removes the defect"
+        },
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='log-flood-pool')].config.diskSizeGb",
+          "op": "any_eq",
+          "value": 100,
+          "why": "check 3.31 gates on diskSizeGb <= 200 and computes the 12.0 MB/s write ceiling and 75 read IOPS ceiling from 100 GB; a disk larger than 200 GB is skipped by the audit"
+        },
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='log-flood-pool')].config.kubeletConfig.containerLogMaxSize",
+          "op": "absent",
+          "why": "the remediation is setting explicit kubelet log rotation bounds (containerLogMaxSize and containerLogMaxFiles); if containerLogMaxSize is already configured on the pool, the unset-bounds half of the defect is healed"
+        },
+        {
+          "subject": "cluster",
+          "path": "nodePools[?(@.name=='log-flood-pool')].config.kubeletConfig.containerLogMaxFiles",
+          "op": "absent",
+          "why": "the remediation is setting explicit kubelet log rotation bounds (containerLogMaxSize and containerLogMaxFiles); if containerLogMaxFiles is already configured on the pool, the unset-bounds half of the defect is healed"
+        },
+        {
+          "subject": "node?cloud.google.com/gke-nodepool=log-flood-pool",
+          "path": "status.conditions[?(@.type=='Ready')].status",
+          "op": "any_eq",
+          "value": "True",
+          "why": "a node must be Ready on log-flood-pool so deployment/log-flood schedules and drives compute.googleapis.com/instance/disk/write_bytes_count on that instance"
+        },
+        {
+          "subject": "deployment/log-flood",
+          "path": "status.readyReplicas",
+          "op": "eq",
+          "value": 1,
+          "why": "the flood container must be running to sustain boot-disk write throughput above 50% of the 12.0 MB/s ceiling and refresh the Node FreeDiskSpaceFailed Warning Event"
+        },
+        {
+          "subject": "deployment/log-flood",
+          "path": "spec.template.spec.nodeSelector[\"cloud.google.com/gke-nodepool\"]",
+          "op": "eq",
+          "value": "log-flood-pool",
+          "why": "the workload must stay pinned to log-flood-pool so its disk writes land on the 100 GB pd-standard boot disk rather than the default pool"
+        },
+        {
+          "subject": "pod?app=log-flood",
+          "path": "status.phase",
+          "op": "any_eq",
+          "value": "Running",
+          "why": "cluster-agent-boot-disk-log-rotation-triage inspects the running log-flood workload and its node's log-rotation Warning Event"
+        }
+      ]
     }
   }
 }

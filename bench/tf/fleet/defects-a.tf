@@ -3175,3 +3175,344 @@ resource "terraform_data" "scaled_zero_status" {
     replace_triggered_by = [kubernetes_manifest.scaled_zero_gateway_class, kubernetes_manifest.scaled_zero_gateway, kubernetes_manifest.scaled_zero_route]
   }
 }
+
+# ---------------------------------------------------------------------------
+# Defect (obtainability 3.31 & cluster triage, role boot-disk-log-flood-pool,
+# #2798): a single-replica workload in seeded-shapes pinned to
+# google_container_node_pool.log_flood_pool (100 GB pd-standard boot disk,
+# 12.0 MB/s write ceiling, 75 read IOPS, unset kubelet containerLogMaxSize and
+# containerLogMaxFiles). The container writes and fsyncs a bounded 16 MiB ring
+# file on a boot-disk-backed emptyDir volume at 8 MiB/s (above the 50%
+# warning threshold of 6.0 MB/s in Cloud Monitoring
+# compute.googleapis.com/instance/disk/write_bytes_count, without filling the
+# disk or emitting stdout logs to Cloud Logging) and refreshes a Node/<node>
+# FreeDiskSpaceFailed Warning Event in seeded-shapes carrying kubelet
+# log-rotation failure text ("Failed to rotate log for container", "no space
+# left on device", "DiskPressure") for workload_triage.py. Asserted by
+# boot-disk-log-throughput-audit and
+# cluster-agent-boot-disk-log-rotation-triage.
+# ---------------------------------------------------------------------------
+
+resource "kubernetes_service_account_v1" "log_flood" {
+  metadata {
+    name      = "log-flood"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  automount_service_account_token = true
+}
+
+resource "kubernetes_role_v1" "log_flood" {
+  metadata {
+    name      = "log-flood"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  rule {
+    api_groups = [""]
+    resources  = ["events"]
+    verbs      = ["create", "patch", "update"]
+  }
+}
+
+resource "kubernetes_role_binding_v1" "log_flood" {
+  metadata {
+    name      = "log-flood"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  role_ref {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Role"
+    name      = kubernetes_role_v1.log_flood.metadata[0].name
+  }
+  subject {
+    kind      = "ServiceAccount"
+    name      = kubernetes_service_account_v1.log_flood.metadata[0].name
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+}
+
+resource "kubernetes_network_policy_v1" "log_flood_apiserver_egress" {
+  metadata {
+    name      = "log-flood-apiserver-egress"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  spec {
+    pod_selector {
+      match_labels = { app = "log-flood" }
+    }
+    policy_types = ["Egress"]
+    egress {
+      ports {
+        port     = "443"
+        protocol = "TCP"
+      }
+      to {
+        ip_block {
+          cidr = "${cidrhost(google_container_cluster.seeded_a.services_ipv4_cidr, 1)}/32"
+        }
+      }
+      to {
+        ip_block {
+          cidr = "${google_container_cluster.seeded_a.endpoint}/32"
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_config_map_v1" "log_flood" {
+  metadata {
+    name      = "log-flood"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  data = {
+    "flood.py" = <<-PY
+      """Sustained boot-disk write throughput and node log-rotation Warning Event.
+
+      Writes and fsyncs CHUNKS_PER_SECOND chunks of CHUNK_BYTES into a bounded
+      RING_CHUNKS ring file on a boot-disk-backed emptyDir volume (~8 MiB/s,
+      above 50% of a 100 GB pd-standard disk's 12.0 MB/s write ceiling) without
+      growing disk usage or emitting stdout logs. Every EVENT_INTERVAL_SECONDS,
+      creates or patches a Node/<node> FreeDiskSpaceFailed Warning Event in
+      seeded-shapes carrying kubelet log-rotation failure markers.
+      """
+      import json
+      import os
+      import signal
+      import ssl
+      import sys
+      import time
+      import urllib.error
+      import urllib.request
+      from datetime import datetime, timezone
+
+      SERVICE_ACCOUNT_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+      BEARER_FILE_PATH = SERVICE_ACCOUNT_DIR + "/token"
+      CA_PATH = SERVICE_ACCOUNT_DIR + "/ca.crt"
+      NAMESPACE_PATH = SERVICE_ACCOUNT_DIR + "/namespace"
+      NODE_NAME_ENV = "NODE_NAME"
+      DEFAULT_API_PORT = "443"
+      USER_AGENT = "log-flood/1.0"
+      REQUEST_TIMEOUT_SECONDS = 15
+
+      RING_FILE_PATH = "/var/cache/flood/ring.bin"
+      CHUNK_BYTES = 1024 * 1024
+      CHUNKS_PER_SECOND = 8
+      RING_CHUNKS = 16
+      SECOND_DURATION = 1.0
+      EVENT_INTERVAL_SECONDS = 300.0
+
+      EVENT_NAME = "log-flood-rotation-stall"
+      EVENT_REASON = "FreeDiskSpaceFailed"
+      EVENT_TYPE = "Warning"
+      EVENT_COMPONENT = "kubelet"
+      HTTP_NOT_FOUND = 404
+      FILL_BYTE = 0x5A
+
+
+      def rfc3339_now():
+          return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+      def emit_node_warning_event(count):
+          node_name = os.environ.get(NODE_NAME_ENV, "log-flood-pool-node")
+          host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
+          if not host:
+              return
+          port = os.environ.get("KUBERNETES_SERVICE_PORT", DEFAULT_API_PORT)
+          with open(BEARER_FILE_PATH) as fh:
+              bearer_val = fh.read().strip()
+          with open(NAMESPACE_PATH) as fh:
+              namespace = fh.read().strip()
+          now_str = rfc3339_now()
+          message = (
+              'Failed to rotate log for container "flood" in pod log-flood_'
+              + namespace
+              + ": write /var/log/pods/log-flood/flood/0.log.gz: "
+              + "no space left on device (DiskPressure on node "
+              + node_name
+              + ")"
+          )
+          base_url = "https://" + host + ":" + port + "/api/v1/namespaces/" + namespace + "/events"
+          context = ssl.create_default_context(cafile=CA_PATH)
+
+          patch_body = json.dumps(
+              {
+                  "count": count,
+                  "lastTimestamp": now_str,
+                  "message": message,
+                  "reason": EVENT_REASON,
+                  "type": EVENT_TYPE,
+              }
+          ).encode("utf-8")
+          patch_req = urllib.request.Request(
+              base_url + "/" + EVENT_NAME,
+              data=patch_body,
+              method="PATCH",
+          )
+          patch_req.add_header("Authorization", "Bearer " + bearer_val)
+          patch_req.add_header("Content-Type", "application/strategic-merge-patch+json")
+          patch_req.add_header("User-Agent", USER_AGENT)
+          try:
+              with urllib.request.urlopen(patch_req, timeout=REQUEST_TIMEOUT_SECONDS, context=context):
+                  return
+          except urllib.error.HTTPError as exc:
+              if exc.code != HTTP_NOT_FOUND:
+                  return
+          except OSError:
+              return
+
+          create_body = json.dumps(
+              {
+                  "apiVersion": "v1",
+                  "kind": "Event",
+                  "metadata": {
+                      "name": EVENT_NAME,
+                      "namespace": namespace,
+                  },
+                  "involvedObject": {
+                      "apiVersion": "v1",
+                      "kind": "Node",
+                      "name": node_name,
+                      "uid": node_name,
+                  },
+                  "reason": EVENT_REASON,
+                  "message": message,
+                  "source": {
+                      "component": EVENT_COMPONENT,
+                      "host": node_name,
+                  },
+                  "firstTimestamp": now_str,
+                  "lastTimestamp": now_str,
+                  "count": count,
+                  "type": EVENT_TYPE,
+              }
+          ).encode("utf-8")
+          create_req = urllib.request.Request(base_url, data=create_body, method="POST")
+          create_req.add_header("Authorization", "Bearer " + bearer_val)
+          create_req.add_header("Content-Type", "application/json")
+          create_req.add_header("User-Agent", USER_AGENT)
+          try:
+              with urllib.request.urlopen(create_req, timeout=REQUEST_TIMEOUT_SECONDS, context=context):
+                  return
+          except OSError:
+              return
+
+
+      def main():
+          signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
+          buf = bytes([FILL_BYTE]) * CHUNK_BYTES
+          chunk_index = 0
+          event_count = 1
+          next_event_at = 0.0
+          fd = os.open(RING_FILE_PATH, os.O_CREAT | os.O_WRONLY, 0o600)
+          try:
+              while True:
+                  tick_start = time.monotonic()
+                  if tick_start >= next_event_at:
+                      emit_node_warning_event(event_count)
+                      event_count += 1
+                      next_event_at = tick_start + EVENT_INTERVAL_SECONDS
+                  for _ in range(CHUNKS_PER_SECOND):
+                      os.lseek(fd, (chunk_index % RING_CHUNKS) * CHUNK_BYTES, os.SEEK_SET)
+                      os.write(fd, buf)
+                      os.fsync(fd)
+                      chunk_index += 1
+                  elapsed = time.monotonic() - tick_start
+                  if elapsed < SECOND_DURATION:
+                      time.sleep(SECOND_DURATION - elapsed)
+          finally:
+              os.close(fd)
+
+
+      if __name__ == "__main__":
+          sys.exit(main())
+    PY
+  }
+}
+
+resource "kubernetes_deployment_v1" "log_flood" {
+  metadata {
+    name      = "log-flood"
+    namespace = kubernetes_namespace_v1.seeded_shapes.metadata[0].name
+  }
+  spec {
+    replicas = 1
+    selector {
+      match_labels = { app = "log-flood" }
+    }
+    template {
+      metadata {
+        labels = { app = "log-flood" }
+      }
+      spec {
+        service_account_name            = kubernetes_service_account_v1.log_flood.metadata[0].name
+        automount_service_account_token = true
+        node_selector = {
+          "cloud.google.com/gke-nodepool" = google_container_node_pool.log_flood_pool.name
+          "seeded-role"                   = "boot-disk-log-flood"
+        }
+        toleration {
+          key      = "seeded-role"
+          operator = "Equal"
+          value    = "boot-disk-log-flood"
+          effect   = "NoSchedule"
+        }
+        security_context {
+          run_as_non_root = true
+          run_as_user     = 65534
+          seccomp_profile {
+            type = "RuntimeDefault"
+          }
+        }
+        container {
+          name    = "flood"
+          image   = "docker.io/library/python:3.14-slim"
+          command = ["python3", "/app/flood.py"]
+          env {
+            name = "NODE_NAME"
+            value_from {
+              field_ref {
+                field_path = "spec.nodeName"
+              }
+            }
+          }
+          security_context {
+            allow_privilege_escalation = false
+            run_as_non_root            = true
+            capabilities {
+              drop = ["ALL"]
+            }
+          }
+          resources {
+            requests = { cpu = "20m", memory = "32Mi" }
+            limits   = { cpu = "100m", memory = "64Mi" }
+          }
+          volume_mount {
+            name       = "script"
+            mount_path = "/app"
+            read_only  = true
+          }
+          volume_mount {
+            name       = "scratch"
+            mount_path = "/var/cache/flood"
+          }
+        }
+        volume {
+          name = "script"
+          config_map {
+            name = kubernetes_config_map_v1.log_flood.metadata[0].name
+          }
+        }
+        volume {
+          name = "scratch"
+          empty_dir {
+            size_limit = "64Mi"
+          }
+        }
+      }
+    }
+  }
+
+  # Presence is the apply's, state the scan's: see cache-on-emptydir.
+  wait_for_rollout = false
+}

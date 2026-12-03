@@ -944,3 +944,24 @@ fixtures:
       in seeded-shapes bound to it (zero Pods or Services provisioned).
       GatewayClass seeded-envoy (Accepted=True via gateway_status.py) serves as
       the accepted-class negative control on the same cluster.
+
+  - role: boot-disk-log-flood-pool
+    slot: a
+    available_from_day: 0
+    objects:
+      - nodepool/log-flood-pool
+      - deployment/log-flood
+      - configmap/log-flood
+      - serviceaccount/log-flood
+      - role/log-flood
+      - rolebinding/log-flood
+    namespace: seeded-shapes
+    defect: >-
+      NodePool log-flood-pool on seeded-a (100 GB pd-standard boot disk, 12.0
+      MB/s write ceiling, 75 read IOPS, unset kubelet containerLogMaxSize and
+      containerLogMaxFiles) hosting deployment/log-flood in seeded-shapes, which
+      writes and fsyncs a bounded 16 MiB ring file on a boot-disk-backed
+      emptyDir volume at ~8 MiB/s (above 50% of the 12.0 MB/s write ceiling in
+      Cloud Monitoring compute.googleapis.com/instance/disk/write_bytes_count)
+      and refreshes a Node/<node> FreeDiskSpaceFailed Warning Event carrying
+      kubelet log-rotation failure text.

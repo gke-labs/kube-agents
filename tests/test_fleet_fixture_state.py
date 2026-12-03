@@ -503,6 +503,20 @@ _DEV_RESERVED_POOL = {
     },
 }
 
+# seeded-a's log-flood-pool as `clusters describe` reports it (main.tf, #2798):
+# 100 GB pd-standard boot disk, no autoscaling, unset kubelet log bounds.
+_LOG_FLOOD_POOL = {
+    "name": "log-flood-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "config": {
+        "machineType": "e2-small",
+        "diskType": "pd-standard",
+        "diskSizeGb": 100,
+        "taints": [{"key": "seeded-role", "value": "boot-disk-log-flood", "effect": "NO_SCHEDULE"}],
+    },
+}
+
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
@@ -538,12 +552,12 @@ def _reserved_batch() -> dict:
 def _peer(*, block: dict | None = _OPEN_BLOCK, created: str | None = None) -> dict:
     """A drift-cohort peer's cluster document (slot a or d).
 
-    Carries seeded-a's declared pool and its two reservation pools so a peer
-    document a test rewrites for its authorized-networks block still converges
-    the three pools' roles; slot d's document carries them too, which no role on
-    slot d reads.
+    Carries seeded-a's declared pool, its two reservation pools, and
+    log-flood-pool so a peer document a test rewrites for its
+    authorized-networks block still converges those roles; slot d's document
+    carries them too, which no role on slot d reads.
     """
-    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL]}
+    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, _LOG_FLOOD_POOL]}
     if block is not None:
         doc["masterAuthorizedNetworksConfig"] = block
     return doc
@@ -815,6 +829,12 @@ def _healthy_world() -> dict:
                 "spec": {"template": {"spec": {"containers": [{"name": "controller", "args": ["--kube-api-qps=-1"]}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
             },
+            "node?cloud.google.com/gke-nodepool=log-flood-pool": {"items": [_node(taint="boot-disk-log-flood")]},
+            "deployment/log-flood": {
+                "spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-nodepool": "log-flood-pool", "seeded-role": "boot-disk-log-flood"}}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
+            "pod?app=log-flood": _pods(_pod(restarts=0, last_reason=None)),
         },
         # The project-scoped roles: Compute Engine objects no cluster carries.
         "compute": {
@@ -2088,7 +2108,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 15} role(s) in their designed state, 0 drifted, 15 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -3290,7 +3310,7 @@ class AutoscaledReservationPoolRoleTest(_Harness):
         pool = json.loads(json.dumps(_DEV_RESERVED_POOL))
         change(pool)
         world = _healthy_world()
-        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, pool]}
+        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, pool, _LOG_FLOOD_POOL]}
         return world
 
     def test_the_role_converges_in_its_designed_state(self):
@@ -3498,6 +3518,7 @@ class ReportTest(_Harness):
                 "declared-mtu-peering": "converged",
                 "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",
+                "boot-disk-log-flood-pool": "converged",
             },
         )
         self.assertEqual(doc["roles"]["no-pdb-workload"]["detail"], self.drift_files()["no-pdb-workload"].splitlines())
@@ -3557,6 +3578,71 @@ class UnacceptedGatewayClassRoleTest(_Harness):
                 done = self.run_script(world)
                 assert set(self.drift_files()) == {self.ROLE}, done.stderr
                 assert expected_substring in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+
+class BootDiskLogFloodPoolRoleTest(_Harness):
+    """The boot-disk-log-flood-pool fixture (#2798): NodePool log-flood-pool on
+    slot a (100 GB pd-standard boot disk, unset kubelet containerLogMaxSize and
+    containerLogMaxFiles) and deployment/log-flood in seeded-shapes."""
+
+    ROLE = "boot-disk-log-flood-pool"
+    POOL = "nodePools[?(@.name=='log-flood-pool')]"
+
+    def with_pool(self, change):
+        pool = json.loads(json.dumps(_LOG_FLOOD_POOL))
+        change(pool)
+        world = _healthy_world()
+        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, pool]}
+        return world
+
+    def test_each_pool_or_workload_mutation_is_drift(self):
+        def balanced_disk(pool):
+            pool["config"]["diskType"] = "pd-balanced"
+
+        def larger_disk(pool):
+            pool["config"]["diskSizeGb"] = 250
+
+        def max_size_set(pool):
+            pool["config"]["kubeletConfig"] = {"containerLogMaxSize": "50Mi"}
+
+        def max_files_set(pool):
+            pool["config"]["kubeletConfig"] = {"containerLogMaxFiles": 3}
+
+        for change, expected in (
+            (balanced_disk, f'cluster {self.POOL}.config.diskType any_eq "pd-standard": observed "pd-balanced"'),
+            (larger_disk, f"cluster {self.POOL}.config.diskSizeGb any_eq 100: observed 250"),
+            (max_size_set, f'cluster {self.POOL}.config.kubeletConfig.containerLogMaxSize absent: observed "50Mi"'),
+            (max_files_set, f"cluster {self.POOL}.config.kubeletConfig.containerLogMaxFiles absent: observed 3"),
+        ):
+            with self.subTest(change=change.__name__):
+                done = self.run_script(self.with_pool(change))
+                assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                assert expected in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+        def node_unready(k):
+            k["node?cloud.google.com/gke-nodepool=log-flood-pool"] = {"items": [_node(ready="False", taint="boot-disk-log-flood")]}
+
+        def deployment_unready(k):
+            k["deployment/log-flood"]["status"]["readyReplicas"] = 0
+
+        def deployment_retargeted(k):
+            k["deployment/log-flood"]["spec"]["template"]["spec"]["nodeSelector"]["cloud.google.com/gke-nodepool"] = "default-pool"
+
+        def pod_pending(k):
+            k["pod?app=log-flood"] = _pods(_pod(restarts=0, last_reason=None, phase="Pending"))
+
+        for defect, expected in (
+            (node_unready, 'node?cloud.google.com/gke-nodepool=log-flood-pool status.conditions[?(@.type==\'Ready\')].status any_eq "True": observed "False"'),
+            (deployment_unready, "deployment/log-flood status.readyReplicas eq 1: observed 0"),
+            (deployment_retargeted, 'deployment/log-flood spec.template.spec.nodeSelector["cloud.google.com/gke-nodepool"] eq "log-flood-pool": observed "default-pool"'),
+            (pod_pending, 'pod?app=log-flood status.phase any_eq "Running": observed "Pending"'),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.ROLE}, done.stderr
+                assert expected in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
 
 
 if __name__ == "__main__":
