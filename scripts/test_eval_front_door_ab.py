@@ -657,6 +657,19 @@ class OpeningTurnSecondsTest(unittest.TestCase):
         self.assertIn("| 10.0 (3/3) | 9.0 (1/3) |", out.getvalue())
         self.assertIn("Untimed graded repetitions (an opening that failed or ran past the deadline): A 0, B 2", out.getvalue())
 
+    def test_an_even_count_takes_the_lower_middle_value_for_words_and_seconds(self) -> None:
+        """The nearest-rank median, as the dashboard takes it: of two values, the lower."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / ab.GRADING_LOG).write_text(
+                "Task c Result: [PASSED]\n"
+                "  rep 1: pass -- ok\n  rep 1 timing: turn1_s=30.0\n  rep 1 shape: answer_words=200\n"
+                "  rep 2: pass -- ok\n  rep 2 timing: turn1_s=10.0\n  rep 2 shape: answer_words=100\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(ab.read_answer_words(d), {"c": 100})
+            self.assertEqual(ab.read_turn_seconds(d)["c"].median, 10.0)
+
     def test_a_case_with_no_timed_repetition_shows_a_dash_and_its_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
