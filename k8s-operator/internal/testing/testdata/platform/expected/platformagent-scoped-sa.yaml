@@ -3538,12 +3538,12 @@ metadata:
   name: platformagent-a2a-authmap-0
   namespace: kubeagents-system
   ownerReferences:
-  - apiVersion: kubeagents.x-k8s.io/v1alpha1
-    blockOwnerDeletion: true
-    controller: true
-    kind: PlatformAgent
-    name: platformagent
-    uid: ""
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -3921,12 +3921,12 @@ metadata:
   name: platformagent-a2a-nats-config
   namespace: kubeagents-system
   ownerReferences:
-  - apiVersion: kubeagents.x-k8s.io/v1alpha1
-    blockOwnerDeletion: true
-    controller: true
-    kind: PlatformAgent
-    name: platformagent
-    uid: ""
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
 stringData:
   nats.conf: |
     # PLAYGROUND POSTURE (stage 1): no audit exporter, no breaker, gateway sweep as

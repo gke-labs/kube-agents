@@ -105,11 +105,13 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 		// a failed post, tried again, and never one whose outcome is unknown.
 		return homePost{}, fmt.Errorf("the day's thread on %s was not read in time: %w", key, ctx.Err())
 	}
-	// The writes after the post, bounded so the post's outcome is still
-	// recorded inside scheduledPostStale.
-	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), scheduledKVReserve/2)
-	defer cancelWrite()
-	threads := g.threadStore(writeCtx)
+	// The writes after the post, each bounded from when it starts, after the
+	// post returned, so a slow post never spends their time and the post's
+	// outcome is still recorded inside scheduledPostStale.
+	afterPost := func() (scheduledStore, context.CancelFunc) {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledKVReserve/2)
+		return g.threadStore(writeCtx), cancel
+	}
 
 	var post homePost
 	switch {
@@ -124,7 +126,9 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
 			if post, err = reporter.postHomeReport(ctx, home, "", report.Text); err == nil {
+				threads, done := afterPost()
 				g.keepDayThread(threads, key, post, rev, logArgs)
+				done()
 			}
 		}
 	case owned:
@@ -134,13 +138,17 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			// It may yet land: the claim stays, and goes stale.
 		case err != nil:
 			// Unclaimed, so the day's next report opens the thread.
+			threads, done := afterPost()
 			if derr := threads.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 				return kv.Delete(ctx, key, jetstream.LastRevision(rev))
 			}); derr != nil {
 				g.log.Warn("schedule thread claim not released", append(logArgs, "err", derr)...)
 			}
+			done()
 		default:
+			threads, done := afterPost()
 			g.keepDayThread(threads, key, post, rev, logArgs)
+			done()
 		}
 	default:
 		// A thread in another channel: the home channel changed today. A
