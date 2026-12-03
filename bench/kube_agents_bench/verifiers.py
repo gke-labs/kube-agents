@@ -4887,13 +4887,26 @@ class DelegatedToVerifier(BaseVerifier):
 # A whole-sentence headline's shape (reply_chat headline_sentence): enough
 # words to say something, and a sentence's end rather than a label's colon.
 _HEADLINE_SENTENCE_MIN_WORDS = 4
-_HEADLINE_SENTENCE_END = (".", "!", "?")
+# ``…`` is the presenter's own end on a first sentence it cut at a word
+# (slack_presenter.split_answer), so a whole sentence too long to keep passes.
+_HEADLINE_SENTENCE_END = (".", "!", "?", "…")
 
 
 def _is_sentence_headline(headline: str) -> bool:
-    """Whether ``headline`` reads as a whole sentence rather than a label."""
+    """Whether ``headline`` reads as a whole sentence rather than a label.
+
+    It grades the headline the presenter derives from the answer's first
+    sentence, which keeps the sentence's stop; English only. A word is a token
+    with a letter or digit in it, so an emoji or a bullet adds none.
+    """
     text = headline.strip().rstrip("\"'”’)*_`").strip()
-    return len(text.split()) >= _HEADLINE_SENTENCE_MIN_WORDS and text.endswith(_HEADLINE_SENTENCE_END)
+    words = [w for w in text.split() if any(ch.isalnum() for ch in w)]
+    return len(words) >= _HEADLINE_SENTENCE_MIN_WORDS and text.endswith(_HEADLINE_SENTENCE_END)
+
+
+def _word_count(text: str) -> int:
+    """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
 
 
 # How much of the answer's headline a reply_chat reason quotes, so a failure
@@ -4923,8 +4936,10 @@ class ReplyChatVerifier(BaseVerifier):
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
     ``headline_sentence``: the headline is a whole sentence that answers, not
-    a label: at least four words, ending in ``.``, ``!`` or ``?``, and not in
-    a colon (``PodDisruptionBudgets:`` is a label).
+    a label: at least four words, ending in ``.``, ``!``, ``?`` or the
+    presenter's ``…`` on a sentence it cut, so not in a colon
+    (``PodDisruptionBudgets:`` is a label). English only; the four-word floor
+    is deliberate, so a three-word sentence fails too.
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
@@ -4990,7 +5005,7 @@ class ReplyChatVerifier(BaseVerifier):
         if self.headline_sentence and not _is_sentence_headline(headline):
             problems.append("the answer's headline is not a whole sentence (a label, a clause ending in a colon, or too short)")
         if self.max_option_words is not None:
-            long = [str(c.get("text") or "") for c in options if len(str(c.get("text") or "").split()) > self.max_option_words]
+            long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
                 problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:60]!r}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"

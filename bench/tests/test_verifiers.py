@@ -15432,7 +15432,10 @@ def test_reply_chat_headline_sentence_refuses_a_label_or_fragment():
     # Bold or a closing quote around a sentence still reads as a sentence.
     _chat(dict(_CHAT, headline="**payments-api is OOMKilled on every start.**"))
     assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
-    for label in ("PodDisruptionBudgets:", "Rollout options for the fleet:", "Yes.", "payments-api is crash-looping", "   "):
+    # The presenter ends a first sentence it cut at a word with an ellipsis.
+    _chat(dict(_CHAT, headline="Scaling payments across every regional pool tonight requires draining each node…"))
+    assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
+    for label in ("🚀 Drain pool-a now.", "PodDisruptionBudgets:", "Rollout options for the fleet:", "Yes.", "payments-api is crash-looping", "   "):
         _chat(dict(_CHAT, headline=label))
         res = ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0)
         assert not res.success and res.status != "error", label
@@ -15451,6 +15454,12 @@ def test_reply_chat_max_option_words_reads_options_not_the_next_step():
     # A next step is a button's action, not an option; its length is not read.
     _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
     assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
 
 
 def test_reply_chat_new_checks_fail_text_alone():
@@ -15461,3 +15470,9 @@ def test_reply_chat_new_checks_fail_text_alone():
     ):
         res = v.verify(5.0)
         assert not res.success and "text alone" in res.reason
+    _chat(None)
+    for v in (
+        ReplyChatVerifier(type="reply_chat", headline_sentence=True),
+        ReplyChatVerifier(type="reply_chat", max_option_words=3),
+    ):
+        assert v.verify(5.0).status == "error"

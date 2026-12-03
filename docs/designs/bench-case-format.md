@@ -500,7 +500,7 @@ from the route's `childCount`, which counts a repeated addressee each time where
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; `headline_sentence`, that the headline is a whole sentence of four or more words ending in `.`, `!` or `?` rather than a label;
+choices; `headline_sentence`, that the headline is a whole sentence of four or more words ending in `.`, `!`, `?` or the presenter's `…` on a sentence it cut, rather than a label;
 `max_option_words`, that no other choice runs past that many words; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
