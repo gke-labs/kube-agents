@@ -44,3 +44,46 @@ func TestARestoredStreamThatVanishedFailsTheRun(t *testing.T) {
 		t.Fatalf("err = %v, want stream B named as vanished", err)
 	}
 }
+
+// restoredCheck is one call of the post-restore check.
+type restoredCheck struct {
+	streams []string
+	until   time.Time
+}
+
+// recordRestoredChecks shortens the abandoned-restore window for the test and
+// records every post-restore check restoreAll makes, still running the real
+// one.
+func recordRestoredChecks(t *testing.T) *[]restoredCheck {
+	t.Helper()
+	var checks []restoredCheck
+	wait, verify := abandonedRestoreWait, verifyRestored
+	abandonedRestoreWait = 300 * time.Millisecond
+	verifyRestored = func(ctx context.Context, nc *nats.Conn, streams []string, until time.Time) error {
+		checks = append(checks, restoredCheck{streams: append([]string(nil), streams...), until: until})
+		return verify(ctx, nc, streams, until)
+	}
+	t.Cleanup(func() { abandonedRestoreWait, verifyRestored = wait, verify })
+	return &checks
+}
+
+// A run whose restores all succeeded the first time checks its streams at
+// once: nothing it abandoned can still be cleaned up.
+func TestACleanRestoreChecksItsStreamsWithoutWaiting(t *testing.T) {
+	meta, data := snapshotTasks(t)
+	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
+	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	defer shutdown(dst)
+	nc, err := nats.Connect(dst.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	checks := recordRestoredChecks(t)
+	if _, _, err := restoreAll(context.Background(), nc, []string{"TASKS"}, dir, run, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(*checks) != 1 || !(*checks)[0].until.IsZero() {
+		t.Errorf("post-restore checks %+v, want one with nothing to wait out", *checks)
+	}
+}

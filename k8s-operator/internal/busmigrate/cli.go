@@ -263,7 +263,8 @@ func writeReport(path string, r Report) error {
 
 // restoreRetries bounds the attempts at one stream's restore when the server
 // is not ready for it (a name the conversion's orphan cleanup still holds, or
-// an earlier attempt's unfinished restore, freed before the next);
+// an earlier attempt's unfinished restore, freed and waited out before the
+// next: abandonedRestoreWait);
 // a digest or policy refusal is never retried.
 const restoreRetries = 30
 
@@ -295,6 +296,8 @@ func restoreAll(ctx context.Context, nc *nats.Conn, streams []string, dir string
 // the snapshot recorded it (RestoreAsItWas), at either server count. A
 // reshape, which restores into the bus at the count it runs, can be one
 // server going forward.
+// Before it returns, every restored stream is checked to be still on the bus
+// (verifyRestored), after waiting out the restore of a failed attempt.
 func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, dir string, run RunFile, replicas int, forward bool) ([]string, time.Duration, error) {
 	fresh, err := LoadFreshStreams()
 	if err != nil {
@@ -393,16 +396,12 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 				if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, name), nil, nil); derr != nil && !isStreamNotFound(derr) {
 					fmt.Fprintf(restoreLog, "stream %s: freeing the name: %v\n", name, derr)
 				}
-				// That earlier restore may still be open on the server, and
-				// its cleanup would delete the next attempt's stream.
-				if err := waitOutAbandonedRestore(ctx); err != nil {
-					return warnings, 0, err
-				}
 			}
-			select {
-			case <-ctx.Done():
-				return warnings, 0, ctx.Err()
-			case <-time.After(2 * time.Second):
+			// The failed attempt's restore, or the earlier one whose name was
+			// just freed, may still be open on the server, and its cleanup
+			// would delete the next attempt's stream: wait it out.
+			if err := waitOutAbandonedRestore(ctx); err != nil {
+				return warnings, 0, fmt.Errorf("stream %s: %w", name, err)
 			}
 		}
 		if err != nil {
@@ -425,7 +424,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		}
 	}
 	if replicas <= 1 {
-		return warnings, 0, verifyRestoredStreams(ctx, nc, streams, abandonedUntil(lastAbandoned))
+		return warnings, 0, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
 	}
 	// Into three servers: the raised streams settle (replicas current, the
 	// restored durables up on their leaders) before the run releases the
@@ -444,7 +443,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		fmt.Fprintf(restoreLog, "restore-window: %s R%d current and %d durables up after %s\n", name, replicas, len(durables[name]), took.Round(time.Millisecond))
 	}
 	took := time.Since(start)
-	return warnings, took, verifyRestoredStreams(ctx, nc, streams, abandonedUntil(lastAbandoned))
+	return warnings, took, verifyRestored(ctx, nc, streams, abandonedUntil(lastAbandoned))
 }
 
 // abandonedUntil is when a restore attempt that failed at abandoned can no
@@ -455,6 +454,10 @@ func abandonedUntil(abandoned time.Time) time.Time {
 	}
 	return abandoned.Add(abandonedRestoreWait)
 }
+
+// verifyRestored is the post-restore check restoreAllDirected runs; a var so
+// tests can watch what it is asked.
+var verifyRestored = verifyRestoredStreams
 
 // verifyRestoredStreams waits until until (a run with no failed attempt
 // passes zero and doesn't wait), then checks every restored stream is still

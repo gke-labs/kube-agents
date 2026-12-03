@@ -218,7 +218,9 @@ type Opener func() (io.ReadCloser, error)
 // restores, hashing exactly the bytes it sends, and sends the restore's
 // final message, the one on which nats-server builds the stream, only when
 // they match too. On a late mismatch it withholds that message and deletes
-// the name, which a clustered server keeps reserved after a stalled restore.
+// the name, which a clustered server keeps reserved after a stalled restore,
+// then waits out the abandoned restore (abandonedRestoreWait) before it
+// returns, so a caller doesn't restore the same name inside that window.
 // state is the snapshot's, which the server uses only to size the restore.
 func RestoreVerified(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, state nats.StreamState, takenAt time.Time, open Opener, wantDigest string, policy StreamPolicy) error {
 	_, err := RestoreVerifiedCounting(ctx, nc, cfg, state, takenAt, open, wantDigest, policy)
@@ -315,11 +317,14 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 // abandonedRestoreWait is how long a restore the client stopped sending
 // stays open on the server: nats-server gives up on a restore after 5s with
 // no chunk (processStreamRestore's activity interval), plus margin for the
-// clustered path's answer. A stream restored under the same name within that
-// window can be deleted when the abandoned one is cleaned up: measured on
-// 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus, and seen on
-// 2.15.3 in CI (TestAFailedThreeToOneRunIsUndone).
-const abandonedRestoreWait = 7 * time.Second
+// clustered path to apply the cleanup. A stream restored under the same name
+// within that window can be deleted when the abandoned one is cleaned up:
+// measured on 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus,
+// and seen on 2.15.3 in CI (TestAFailedThreeToOneRunIsUndone). It is a margin,
+// not a confirmation: the server says nothing when the cleanup has been
+// applied, so a meta leader slow enough to apply it later still could, and
+// verifyRestoredStreams is the check after it. A var so tests can shorten it.
+var abandonedRestoreWait = 7 * time.Second
 
 // waitOutAbandonedRestore waits abandonedRestoreWait, or until ctx ends.
 func waitOutAbandonedRestore(ctx context.Context) error {
