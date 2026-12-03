@@ -582,14 +582,34 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertTrue(table)
         for case in table:
             with self.subTest(case=case["name"]):
-                req = self._requirements(values={"platformAgent": {"harness": {"tuning": {
+                values = {"platformAgent": {"harness": {"tuning": {
                     "maxSessions": 1, "sessionResources": case["override"],
-                }}}})
+                }}}}
+                if case.get("tier"):
+                    values["platformAgent"]["deployment"] = {
+                        "env": [{"name": "KUBEAGENTS_KUBECTL_COST_TIER", "value": case["tier"]}],
+                    }
+                req = self._requirements(values=values)
                 want = case["want"]
                 self.assertEqual(req["sessionRequestsCpu"], want["cpuRequestMillis"])
                 self.assertEqual(req["sessionLimitsCpu"], want["cpuLimitMillis"])
                 self.assertEqual(req["sessionRequestsMemory"], want["memoryRequestBytes"])
                 self.assertEqual(req["sessionLimitsMemory"], want["memoryLimitBytes"])
+
+    def test_the_fleet_tier_reads_the_tier_as_the_operator_does(self) -> None:
+        """kubectlCostTier: the first literal KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and
+        lowercased; a valueFrom entry is never read (#6988)."""
+        def limit(env: list) -> int:
+            return self._requirements(values={"platformAgent": {
+                "harness": {"tuning": {"maxSessions": 1}},
+                "deployment": {"env": env},
+            }})["sessionLimitsMemory"]
+        name = "KUBEAGENTS_KUBECTL_COST_TIER"
+        fleet, default = 6 * 1024**3, 2 * 1024**3
+        self.assertEqual(limit([{"name": name, "value": " Fleet "}]), fleet)
+        self.assertEqual(limit([{"name": "OTHER", "value": "fleet"}]), default)
+        self.assertEqual(limit([{"name": name, "value": "default"}, {"name": name, "value": "fleet"}]), default)
+        self.assertEqual(limit([{"name": name, "valueFrom": {"configMapKeyRef": {"name": "t", "key": "k"}}}]), default)
 
     def test_a_limit_below_the_default_request_lowers_the_request_to_it(self) -> None:
         """ResolveSessionResources: per key, then a request above its limit drops to it."""

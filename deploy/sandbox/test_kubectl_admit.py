@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -674,6 +675,45 @@ class RunTest(unittest.TestCase):
 
     def test_a_signal_exit_is_reported_as_the_shell_does(self):
         self.assertEqual(self.run_child(-admit.signal.SIGTERM)[0], 128 + admit.signal.SIGTERM)
+
+
+class FleetSessionMemoryTest(unittest.TestCase):
+    """The session pod's memory limit default on a fleet-tier install
+    (DefaultSessionMemoryLimitFleet, k8s-operator/api/v1alpha1/session_resources.go, #6988)
+    admits every cluster-wide list the shipped fleet column charges, except the full-object
+    pod lists, which the platform pod's shell and credential broker refuse on that tier too.
+    A cost table re-measure that outgrows it fails here, not on a fleet install."""
+
+    # What a session turn's harness holds besides the read: the session pod's memory request,
+    # sized from the harness's measured peak (DefaultSessionMemoryRequest).
+    HARNESS = 320 * MIB
+
+    def limit(self, constant):
+        source = (Path(__file__).parents[2] / "k8s-operator" / "api" / "v1alpha1" / "session_resources.go").read_text()
+        match = re.search(constant + r'\s*=\s*"(\d+)Gi"', source)
+        self.assertIsNotNone(match, f"{constant} not found as a whole number of Gi")
+        return int(match.group(1)) * GIB
+
+    def one_read(self, limit):
+        return guard.effective_watermark(limit, False, 0) - admit.SHELL_FLOOR_BYTES - self.HARNESS
+
+    def test_the_fleet_default_admits_every_cluster_list_but_full_object_pod_lists(self):
+        table = json.loads(TABLE_PATH.read_text())
+        cap = self.one_read(self.limit("DefaultSessionMemoryLimitFleet"))
+        refused = []
+        for key, entry in table["tiers"]["fleet"]["commands"].items():
+            if " cluster " not in key:
+                continue
+            if entry["peak_mib"] * MIB > cap:
+                refused.append(key)
+        self.assertEqual(sorted(refused), ["get cronjobs,daemonsets,deployments,pods,statefulsets cluster json",
+                                           "get pods cluster json"])
+
+    def test_the_default_limit_refuses_the_fleet_pod_table_the_fleet_default_takes(self):
+        table = json.loads(TABLE_PATH.read_text())
+        need = table["tiers"]["fleet"]["commands"]["get pods cluster table"]["peak_mib"] * MIB
+        self.assertGreater(need, self.one_read(self.limit("DefaultSessionMemoryLimit")))
+        self.assertLessEqual(need, self.one_read(self.limit("DefaultSessionMemoryLimitFleet")))
 
 
 if __name__ == "__main__":
