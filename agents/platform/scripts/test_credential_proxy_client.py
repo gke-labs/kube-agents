@@ -1873,9 +1873,10 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertIn("nothing to export", said)
         self.assertEqual(1, len(said.strip().splitlines()), said)
 
-    def run_routed_get_credentials(self, kubeconfig_env, kubeconfig_dir):
+    def run_routed_get_credentials(self, kubeconfig_env, kubeconfig_dir, context=GKE_CONTEXT,
+                                   proxy_url="http://127.0.0.1:41234"):
         """A get-credentials in a task on a worker routed through kube-proxy (#7965)."""
-        generated = write_kubeconfig(self.directory).read_text(encoding="utf-8")
+        generated = write_kubeconfig(self.directory, context).read_text(encoding="utf-8")
         stderr = io.StringIO()
 
         def fake_open(request, *args, **kwargs):
@@ -1883,7 +1884,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
 
         environ = self.task_env(
             KUBECONFIG=str(kubeconfig_env),
-            KUBE_PROXY_URL="http://127.0.0.1:41234",
+            KUBE_PROXY_URL=proxy_url,
             **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
         )
         with patch.dict("os.environ", environ, clear=False):
@@ -1911,7 +1912,28 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(GKE_CONTEXT, doc["current-context"])
         self.assertEqual("http://127.0.0.1:41234/clusters/" + GKE_CONTEXT, doc["clusters"][0]["cluster"]["server"])
         self.assertEqual({}, doc["users"][0]["user"], "the loopback supplies the credential; the file holds none")
-        self.assertNotIn("KUBECONFIG", said)
+        self.assertNotIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_task_lands_through_a_linked_kubeconfig_dir(self):
+        # The directory is compared resolved: KUBECONFIG may spell it by its
+        # real path while KUBE_AGENTS_KUBECONFIG_DIR names a link to it.
+        real = self.directory / "real-kubeconfigs"
+        real.mkdir()
+        link = self.directory / "kubeconfigs"
+        link.symlink_to(real, target_is_directory=True)
+        target = real / "kubeconfig_p_c_l.yaml"
+        self.run_routed_get_credentials(target, link)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_files_nothing_it_could_not_rewrite(self):
+        # A context the shim can't read leaves gcloud's own file, which names
+        # the real endpoint; only the loopback file lands.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
+        self.assertFalse(target.exists())
 
     def test_a_routed_task_writes_nothing_outside_the_kubeconfig_dir(self):
         kubeconfig_dir = self.directory / "kubeconfigs"
@@ -1943,10 +1965,9 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         kubeconfig_dir = self.directory / "kubeconfigs"
         kubeconfig_dir.mkdir()
         target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
-        with patch.dict("os.environ", {"KUBE_PROXY_URL": ""}, clear=False):
-            environ = self.task_env(KUBECONFIG=str(target), **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)})
-            with patch.dict("os.environ", environ, clear=False):
-                self.assertIsNone(credential_proxy_client.task_kubeconfig_landing())
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, proxy_url="")
+        self.assertFalse(target.exists())
+        self.assertIn("KUBECONFIG", said)
 
     def test_cloudsdk_settings_do_not_redirect_a_task(self):
         redirecting = {
