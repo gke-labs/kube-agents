@@ -3,11 +3,16 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -18,11 +23,13 @@ import (
 // the broker refuses it from then on.
 
 // turnEnds subscribes to the turn-end subject on the rig's server and
-// collects what arrives.
+// collects what arrives: the turn ends, the heartbeats, and every message
+// that is not a heartbeat (raw).
 type turnEnds struct {
-	mu   sync.Mutex
-	recs []lib.SessionTurnEnd
-	raw  [][]byte
+	mu    sync.Mutex
+	recs  []lib.SessionTurnEnd
+	beats []lib.SessionTurnEndHeartbeat
+	raw   [][]byte
 }
 
 func watchTurnEnds(t *testing.T, url string) *turnEnds {
@@ -36,9 +43,14 @@ func watchTurnEnds(t *testing.T, url string) *turnEnds {
 	if _, err := nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		rec, err := lib.ParseSessionTurnEndRecord(m.Data)
+		if err == nil && rec.Heartbeat != nil {
+			w.beats = append(w.beats, *rec.Heartbeat)
+			return
+		}
 		w.raw = append(w.raw, m.Data)
-		if rec, err := lib.ParseSessionTurnEnd(m.Data); err == nil {
-			w.recs = append(w.recs, rec)
+		if err == nil {
+			w.recs = append(w.recs, *rec.End)
 		}
 	}); err != nil {
 		t.Fatal(err)
@@ -53,6 +65,24 @@ func (w *turnEnds) all() ([]lib.SessionTurnEnd, int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return append([]lib.SessionTurnEnd(nil), w.recs...), len(w.raw)
+}
+
+// heartbeats is the heartbeats heard so far.
+func (w *turnEnds) heartbeats() []lib.SessionTurnEndHeartbeat {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]lib.SessionTurnEndHeartbeat(nil), w.beats...)
+}
+
+// heartbeatsFrom counts the heartbeats heard from source.
+func (w *turnEnds) heartbeatsFrom(source string) int {
+	n := 0
+	for _, b := range w.heartbeats() {
+		if b.Source == source {
+			n++
+		}
+	}
+	return n
 }
 
 // submission is the turn's submission envelope on the bus.
@@ -174,7 +204,9 @@ func TestSessionTurnEnd_ATrimmedCredentialedEntryIsPublished(t *testing.T) {
 	if len(held) != 2 {
 		t.Fatalf("held %+v, want the two credentialed entries", held)
 	}
-	c.g.publishTrimmedSessionTurnEnds(held, []string{"dropped-held", "dropped-none"})
+	if failed := c.g.publishTrimmedSessionTurnEnds(held, []string{"dropped-held", "dropped-none"}, time.Now()); failed != nil {
+		t.Fatalf("failed %v", failed)
+	}
 	waitFor(t, "the trimmed turn end", func() bool {
 		_, n := ends.all()
 		return n > 0
@@ -191,5 +223,173 @@ func TestSessionTurnEnd_NoCredentialHeldIsNil(t *testing.T) {
 	t.Parallel()
 	if held := sessionCredentialsHeld(&SessionRecord{Tasks: []TaskRef{{ID: "a"}}}); held != nil {
 		t.Fatalf("held %+v, want nil", held)
+	}
+}
+
+// disconnectedGateway is a gateway whose bus client has lost its server, and
+// a watcher on a live server it cannot reach.
+func disconnectedGateway(t *testing.T) *Gateway {
+	t.Helper()
+	srv := startServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client, err := connectClientTest(ctx, srv.ClientURL(), lib.WithName("gateway-disconnected"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	srv.Shutdown()
+	srv.WaitForShutdown()
+	waitFor(t, "the client to see the server go", func() bool {
+		return client.PublishSessionTurnEnd("probe", time.Now().Add(time.Hour)) != nil
+	})
+	return &Gateway{client: client, cfg: &Config{}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+// With the bus unreachable the publish fails rather than buffering, and the
+// entry keeps its mark, so a later path to the end publishes it.
+func TestSessionTurnEnd_ADisconnectedPublishKeepsTheMark(t *testing.T) {
+	t.Parallel()
+	g := disconnectedGateway(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	rec := &SessionRecord{Tasks: []TaskRef{{ID: "t1", SessionCredential: &SessionCredentialRef{ID: "jti-1", Expires: exp}}}}
+	g.publishSessionTurnEnd(rec, "t1")
+	if rec.Tasks[0].SessionCredential == nil {
+		t.Fatal("the mark was cleared though nothing reached the server")
+	}
+}
+
+// A trimmed entry whose end fails to publish is put back in its place with
+// its mark, and is not reported dropped; one whose credential has expired
+// leaves without a publish.
+func TestSessionTurnEnd_ATrimmedEntryWhosePublishFailsIsKept(t *testing.T) {
+	t.Parallel()
+	g := disconnectedGateway(t)
+	now := time.Now()
+	live := now.Add(time.Hour).Unix()
+	expired := now.Add(-time.Hour).Unix()
+	untrimmed := []TaskRef{
+		{ID: "a", SessionCredential: &SessionCredentialRef{ID: "jti-a", Expires: live}},
+		{ID: "b"},
+		{ID: "c", SessionCredential: &SessionCredentialRef{ID: "jti-c", Expires: expired}},
+		{ID: "d"},
+	}
+	rec := &SessionRecord{Tasks: append([]TaskRef(nil), untrimmed[3:]...)}
+	held := sessionCredentialsHeld(&SessionRecord{Tasks: untrimmed})
+	dropped := []string{"a", "b", "c"}
+	failed := g.publishTrimmedSessionTurnEnds(held, dropped, now)
+	if len(failed) != 1 || !failed["a"] {
+		t.Fatalf("failed %v, want only a", failed)
+	}
+	stay := rec.keepUnpublished(untrimmed, dropped, failed)
+	if !slices.Equal(stay, []string{"b", "c"}) {
+		t.Fatalf("still dropped %v, want b and c", stay)
+	}
+	if len(rec.Tasks) != 2 || rec.Tasks[0].ID != "a" || rec.Tasks[0].SessionCredential == nil || rec.Tasks[1].ID != "d" {
+		t.Fatalf("tasks %+v, want a (with its mark) then d", rec.Tasks)
+	}
+}
+
+// The heartbeat loop publishes at once and then on its interval, naming
+// this replica and its term, and stops when its context ends.
+func TestSessionTurnEnd_TheHeartbeatLoopPublishesOnTheIntervalAndStops(t *testing.T) {
+	t.Parallel()
+	srv := startServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client, err := connectClientTest(ctx, srv.ClientURL(), lib.WithName("gateway-heartbeat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	w := watchTurnEnds(t, srv.ClientURL())
+	g := &Gateway{client: client, cfg: &Config{PodName: "gateway-7", SessionSigningSeedFile: "/seed"},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil)), heartbeatEvery: 50 * time.Millisecond}
+	if !g.heartbeatsSessionTurnEnds() {
+		t.Fatal("a gateway with the seed configured does not heartbeat")
+	}
+	loopCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		g.sessionTurnEndHeartbeatLoop(loopCtx)
+	}()
+	waitFor(t, "five heartbeats", func() bool { return len(w.heartbeats()) >= 5 })
+	if elapsed := time.Since(start); elapsed < 4*g.heartbeatEvery {
+		t.Fatalf("five heartbeats in %s, faster than the %s interval", elapsed, g.heartbeatEvery)
+	}
+	for _, b := range w.heartbeats() {
+		if b.Source != "gateway-7" || b.Term != 0 || b.At <= 0 {
+			t.Fatalf("heartbeat %+v", b)
+		}
+	}
+	stop()
+	<-done
+	n := len(w.heartbeats())
+	time.Sleep(5 * g.heartbeatEvery)
+	if after := len(w.heartbeats()); after > n+1 {
+		t.Fatalf("%d heartbeats after the loop stopped", after-n)
+	}
+	if _, raw := w.all(); raw != 0 {
+		t.Fatalf("%d non-heartbeat records", raw)
+	}
+
+	off := &Gateway{client: client, cfg: &Config{}}
+	if off.heartbeatsSessionTurnEnds() {
+		t.Fatal("a gateway with no seed heartbeats")
+	}
+}
+
+// Under the election only the leader heartbeats: the standby publishes
+// none; a leader that loses its lease stops; the replica that takes over
+// heartbeats under its own name and a new term.
+func TestSessionTurnEnd_OnlyTheLeaderHeartbeats(t *testing.T) {
+	t.Parallel()
+	base, _ := startRigWithSpawnerCap(t, targetPlatform, 0, func(c *Config) { c.SessionSigningSeedFile = "/seed" })
+	base.stop()
+	<-base.ran
+	w := watchTurnEnds(t, base.url)
+	cs := fake.NewClientset()
+	failing := failRenewalsOf(cs, "pod-a")
+
+	a := electedRig(t, base)
+	a.g.cfg.PodName, a.g.heartbeatEvery = "pod-a", 50*time.Millisecond
+	aDone := elect(t, cs, a, "pod-a")
+	waitFor(t, "pod-a's term", func() bool { return a.g.reg.Epoch() == 1 })
+	waitFor(t, "pod-a's heartbeats", func() bool { return w.heartbeatsFrom("pod-a") >= 3 })
+
+	b := electedRig(t, base)
+	b.g.cfg.PodName, b.g.heartbeatEvery = "pod-b", 50*time.Millisecond
+	bDone := elect(t, cs, b, "pod-b")
+	time.Sleep(2 * testLeaseDuration)
+	if n := w.heartbeatsFrom("pod-b"); n != 0 {
+		t.Fatalf("the standby published %d heartbeats", n)
+	}
+	for _, hb := range w.heartbeats() {
+		if hb.Source == "pod-a" && hb.Term != 1 {
+			t.Fatalf("pod-a's heartbeat %+v, want term 1", hb)
+		}
+	}
+
+	failing.Store(true)
+	if err := receive(t, aDone, 20*time.Second, "pod-a's Run to return"); !errors.Is(err, ErrLeadershipLost) {
+		t.Fatalf("pod-a after losing the lease: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond) // a heartbeat already sent reaches the watcher
+	stoppedAt := w.heartbeatsFrom("pod-a")
+	waitFor(t, "pod-b's term", func() bool { return b.g.reg.Epoch() == 2 })
+	waitFor(t, "pod-b's heartbeats", func() bool { return w.heartbeatsFrom("pod-b") >= 3 })
+	if n := w.heartbeatsFrom("pod-a"); n != stoppedAt {
+		t.Fatalf("pod-a published %d heartbeats after losing the lease", n-stoppedAt)
+	}
+	for _, hb := range w.heartbeats() {
+		if hb.Source == "pod-b" && hb.Term != 2 {
+			t.Fatalf("pod-b's heartbeat %+v, want term 2", hb)
+		}
+	}
+	b.stop()
+	if err := receive(t, bDone, 20*time.Second, "pod-b's Run to return"); err != nil {
+		t.Fatalf("pod-b after SIGTERM: %v", err)
 	}
 }

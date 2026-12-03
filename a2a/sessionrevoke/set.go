@@ -9,7 +9,8 @@
 // only while the subscription is live, only if it was issued at or after the
 // moment the subscription was last confirmed (anything earlier may have
 // ended while nobody was listening), only if its jti is not remembered as
-// ended, and only while nothing has been dropped for want of room.
+// ended, only while the gateway's heartbeat keeps arriving on the same
+// subject, and only while nothing has been dropped for want of room.
 package sessionrevoke
 
 import (
@@ -26,9 +27,9 @@ import (
 const (
 	// turnEndsPerSecond is the sustained rate of session turn ends the set
 	// is sized for. An entry lives at most the credential lifetime ceiling
-	// plus the clock skew (Set.Add clamps it there), so the most entries
-	// the set can need at that rate is the rate times that horizon: 86,520
-	// at the 6h default, a few MB of jti strings. One install's session
+	// plus twice the clock skew (Set.Add clamps it there), so the most
+	// entries the set can need at that rate is the rate times that horizon:
+	// 86,640 at the 6h default, a few MB of jti strings. One install's session
 	// turns end far below 4 a second; a sustained rate above it is not a
 	// workload this set should grow for.
 	turnEndsPerSecond = 4
@@ -67,13 +68,13 @@ func ParseMaxLifetime(raw string) (time.Duration, error) {
 }
 
 // CapFor is the entry cap for a credential lifetime ceiling: turnEndsPerSecond
-// times the longest an entry is kept (maxLifetime plus taskcred.Skew), within
-// [minCap, maxCap].
+// times the longest an entry is kept (maxLifetime plus twice taskcred.Skew,
+// Set.Add), within [minCap, maxCap].
 func CapFor(maxLifetime time.Duration) int {
 	if maxLifetime <= 0 {
 		maxLifetime = taskcred.DefaultMaxLifetime
 	}
-	n := math.Ceil((maxLifetime + taskcred.Skew).Seconds()) * turnEndsPerSecond
+	n := math.Ceil((maxLifetime + 2*taskcred.Skew).Seconds()) * turnEndsPerSecond
 	switch {
 	case n < minCap:
 		return minCap
@@ -92,9 +93,10 @@ type Set struct {
 	cap         int
 
 	// revoked maps an ended credential's jti to the Unix second after
-	// which it is forgotten: its exp, clamped to now plus maxLifetime when
-	// the record arrived, plus taskcred.Skew, the allowance the broker
-	// gives an expiry.
+	// which it is forgotten: its exp, clamped to now plus maxLifetime plus
+	// taskcred.Skew when the record arrived (the broker takes an exp up to
+	// iat plus the ceiling plus the skew), plus taskcred.Skew again, the
+	// allowance the broker gives an expiry.
 	revoked map[string]int64
 	// overflowUntil is set when an end arrives with the set full and is
 	// dropped: every credential is refused until this Unix second, the
@@ -107,6 +109,14 @@ type Set struct {
 	// epoch counts disconnects, so a confirmation that started before one
 	// cannot mark the subscription live after it (Confirm).
 	epoch uint64
+
+	// heartbeatSeen is whether a heartbeat has arrived since the
+	// subscription was last confirmed, lastHeartbeat when the latest did
+	// (this process's clock), and publisher the source and term it came
+	// from (lib.SessionTurnEndHeartbeat.Publisher).
+	heartbeatSeen bool
+	lastHeartbeat time.Time
+	publisher     string
 }
 
 // NewSet is an empty set, not connected, for credentials whose lifetime is
@@ -145,7 +155,7 @@ func (s *Set) Add(e lib.SessionTurnEnd) error {
 	defer s.mu.Unlock()
 	now := s.now()
 	exp := e.Exp
-	if limit := now.Add(s.maxLifetime).Unix(); exp > limit {
+	if limit := now.Add(s.maxLifetime + taskcred.Skew).Unix(); exp > limit {
 		exp = limit
 	}
 	forget := exp + int64(taskcred.Skew/time.Second)
@@ -199,6 +209,8 @@ func (s *Set) Disconnected() uint64 {
 	defer s.mu.Unlock()
 	s.connected = false
 	s.epoch++
+	s.heartbeatSeen = false
+	s.publisher = ""
 	return s.epoch
 }
 
@@ -221,7 +233,40 @@ func (s *Set) Confirm(epoch uint64) bool {
 	}
 	s.connected = true
 	s.connectedSince = s.now()
+	s.heartbeatSeen = false
+	s.publisher = ""
 	return true
+}
+
+// Heartbeat records the gateway's heartbeat h. Heard while not subscribed it
+// is ignored: it vouches for nothing until a confirmation. It is a gap
+// (Gap), and true is returned, when it comes after a silence longer than
+// lib.SessionTurnEndHeartbeatStale (since the last heartbeat, or since the
+// confirmation if it is the first), since ends may have been lost in the
+// silence; or when it comes from another publisher than the last one (a
+// leader handover, a new term), since ends the old one sent may have been
+// lost on its way out.
+func (s *Set) Heartbeat(h lib.SessionTurnEndHeartbeat) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.connected {
+		return false
+	}
+	now := s.now()
+	last := s.connectedSince
+	if s.heartbeatSeen {
+		last = s.lastHeartbeat
+	}
+	publisher := h.Publisher()
+	gap := now.Sub(last) > lib.SessionTurnEndHeartbeatStale ||
+		(s.heartbeatSeen && publisher != s.publisher)
+	if gap {
+		s.connectedSince = now
+	}
+	s.heartbeatSeen = true
+	s.lastHeartbeat = now
+	s.publisher = publisher
+	return gap
 }
 
 // Gap says ends may have been lost while connected (a slow-consumer drop, a
@@ -254,6 +299,10 @@ func (s *Set) Check(jti string, iat int64) (bool, string) {
 	switch {
 	case !s.connected:
 		return false, "not subscribed to session turn ends"
+	case !s.heartbeatSeen:
+		return false, "no heartbeat from the gateway since subscribing to session turn ends"
+	case now.Sub(s.lastHeartbeat) > lib.SessionTurnEndHeartbeatStale:
+		return false, fmt.Sprintf("no heartbeat from the gateway for over %s", lib.SessionTurnEndHeartbeatStale)
 	case time.Unix(iat, 0).Before(s.connectedSince.Add(taskcred.Skew)):
 		// iat is the gateway's clock and connectedSince this process's, so
 		// the bar is taskcred.Skew past the confirmation: a gateway clock

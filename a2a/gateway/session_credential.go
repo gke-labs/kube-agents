@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -193,12 +194,14 @@ type SessionCredentialRef struct {
 // credential from now on though it has not expired (lib.SessionTurnEnd). It
 // runs from logTaskTerminal, the one place every terminal path a task's own
 // end takes is logged, so a turn ending any way publishes. The mark is
-// cleared on the entry once published, so the next record write drops it and
-// a second path to the same end (the heal, then the relay) publishes at most
-// once more, which the broker takes as it took the first. A publish that
-// fails is logged and the turn ends as it would have; the mark stays, so a
-// later path to the end tries again, and the credential still expires at its
-// turn's deadline.
+// cleared on the entry once the server has the record
+// (lib.Client.PublishSessionTurnEnd waits for that), so the next record
+// write drops it and a second path to the same end (the heal, then the
+// relay) publishes at most once more, which the broker takes as it took the
+// first. A publish that fails, the bus down included, is logged and the turn
+// ends as it would have; the mark stays, so a later path to the end tries
+// again (another terminal, or the trim, publishTrimmedSessionTurnEnds), and
+// the credential still expires at its turn's deadline.
 func (g *Gateway) publishSessionTurnEnd(rec *SessionRecord, taskID string) {
 	for i := range rec.Tasks {
 		ref := &rec.Tasks[i]
@@ -238,26 +241,128 @@ func sessionCredentialsHeld(rec *SessionRecord) map[string]SessionCredentialRef 
 }
 
 // publishTrimmedSessionTurnEnds publishes the end of each turn trimHistory
-// dropped while it still held an unpublished credential. A dropped entry is
-// never live (trimHistory keeps those), so its terminal may never be logged
-// once the record no longer lists it, and without this its credential would
-// last until its turn's deadline. A publish that fails is logged; the
-// credential still expires at that deadline.
-func (g *Gateway) publishTrimmedSessionTurnEnds(held map[string]SessionCredentialRef, dropped []string) {
+// dropped while it still held an unpublished credential, and returns the
+// ids of those whose publish failed. A dropped entry is never live
+// (trimHistory keeps those), so its terminal may never be logged once the
+// record no longer lists it, and without this its credential would last
+// until its turn's deadline. A credential already past its expiry and the
+// skew at now needs no end, and is not published.
+func (g *Gateway) publishTrimmedSessionTurnEnds(held map[string]SessionCredentialRef, dropped []string, now time.Time) map[string]bool {
+	var failed map[string]bool
 	for _, id := range dropped {
 		cred, ok := held[id]
 		if !ok {
 			continue
 		}
-		if g.client == nil {
-			g.log.Warn("trimmed session turn end not published: no bus client", "taskId", id, "jti", cred.ID)
+		if time.Unix(cred.Expires, 0).Add(taskcred.Skew).Before(now) {
 			continue
 		}
-		if err := g.client.PublishSessionTurnEnd(cred.ID, time.Unix(cred.Expires, 0)); err != nil {
-			g.log.Error("trimmed session turn end not published; the credential stays good until it expires",
+		var err error
+		if g.client == nil {
+			err = errors.New("no bus client")
+		} else {
+			err = g.client.PublishSessionTurnEnd(cred.ID, time.Unix(cred.Expires, 0))
+		}
+		if err != nil {
+			g.log.Error("trimmed session turn end not published; the entry is kept so a later trim tries again",
 				"taskId", id, "jti", cred.ID, "expires", cred.Expires, "err", err)
+			if failed == nil {
+				failed = map[string]bool{}
+			}
+			failed[id] = true
 			continue
 		}
 		g.log.Info("trimmed session turn end published", "taskId", id, "jti", cred.ID)
+	}
+	return failed
+}
+
+// keepUnpublished puts back, in their places, the entries trimHistory
+// dropped from untrimmed whose session turn end failed to publish
+// (publishTrimmedSessionTurnEnds), so their marks stay and the next trim
+// tries again, and returns the ids that stay dropped. The history runs over
+// its cap by those entries until then; each leaves at its credential's
+// expiry at the latest.
+func (rec *SessionRecord) keepUnpublished(untrimmed []TaskRef, dropped []string, failed map[string]bool) []string {
+	if len(failed) == 0 {
+		return dropped
+	}
+	kept := make(map[string]bool, len(rec.Tasks))
+	for _, ref := range rec.Tasks {
+		kept[ref.ID] = true
+	}
+	tasks := make([]TaskRef, 0, len(rec.Tasks)+len(failed))
+	for _, ref := range untrimmed {
+		if kept[ref.ID] || failed[ref.ID] {
+			tasks = append(tasks, ref)
+		}
+	}
+	rec.Tasks = tasks
+	stay := make([]string, 0, len(dropped))
+	for _, id := range dropped {
+		if !failed[id] {
+			stay = append(stay, id)
+		}
+	}
+	return stay
+}
+
+// heartbeatsSessionTurnEnds says this gateway publishes the session turn end
+// heartbeat: it has a bus client and the session-signing seed is configured,
+// the one switch without which it never mints a session turn credential
+// (mintsSessionTurnCredential). It runs from RunWith, so only the replica
+// leading the election (or an unelected gateway) publishes, and it stops
+// with the run, on a lost lease included: a standby keeping the broker fresh
+// would hide the leader being cut off.
+func (g *Gateway) heartbeatsSessionTurnEnds() bool {
+	return g.client != nil && g.cfg.SessionSigningSeedFile != ""
+}
+
+// sessionTurnEndHeartbeatSource is the heartbeat's source: this replica's
+// pod name, else its host name.
+func (g *Gateway) sessionTurnEndHeartbeatSource() string {
+	if g.cfg.PodName != "" {
+		return g.cfg.PodName
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "gateway"
+}
+
+// sessionTurnEndHeartbeatLoop publishes the session turn end heartbeat
+// (lib.SessionTurnEndHeartbeat) at once and then every interval until ctx
+// ends, naming this replica and its term (Registry.Epoch). The broker's
+// revocation process refuses every session credential while it hears none,
+// and takes a change of source or term as a gap. A publish that fails is
+// logged when the failures start and when they stop.
+func (g *Gateway) sessionTurnEndHeartbeatLoop(ctx context.Context) {
+	every := g.heartbeatEvery
+	if every <= 0 {
+		every = lib.SessionTurnEndHeartbeatInterval
+	}
+	source := g.sessionTurnEndHeartbeatSource()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	failing := false
+	for {
+		var term uint64
+		if g.reg != nil {
+			term = g.reg.Epoch()
+		}
+		err := g.client.PublishSessionTurnEndHeartbeat(source, term, time.Now())
+		switch {
+		case err != nil && !failing:
+			failing = true
+			g.log.Warn("session turn end heartbeat not published; the broker refuses session credentials while it hears none", "err", err)
+		case err == nil && failing:
+			failing = false
+			g.log.Info("session turn end heartbeat published again")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }

@@ -30,16 +30,30 @@ func (c *clock) advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
+// testBeat is the heartbeat the tests' gateway sends.
+var testBeat = lib.SessionTurnEndHeartbeat{At: 1, Source: "gateway-0", Term: 1}
+
+// beating advances the clock by d with the gateway's heartbeat arriving on
+// its interval, so the set never goes stale and never sees a gap.
+func (c *clock) beating(s *Set, d time.Duration) {
+	for d > 0 {
+		step := min(d, lib.SessionTurnEndHeartbeatInterval)
+		c.advance(step)
+		s.Heartbeat(testBeat)
+		d -= step
+	}
+}
+
 // connectedSet is a set confirmed at the clock's now, which the clock then
-// passes by the skew and a second, so a credential issued "now" clears the
-// bar (Check).
+// passes by the skew and a second with the heartbeat arriving, so a
+// credential issued "now" clears the bar (Check).
 func connectedSet(t *testing.T, c *clock, maxLifetime time.Duration) *Set {
 	t.Helper()
 	s := NewSet(maxLifetime, c.now)
 	if !s.Confirm(s.Epoch()) {
 		t.Fatal("confirm refused")
 	}
-	c.advance(taskcred.Skew + time.Second)
+	c.beating(s, taskcred.Skew+time.Second)
 	return s
 }
 
@@ -87,21 +101,38 @@ func TestAnAlreadyExpiredEndIsNotKept(t *testing.T) {
 	}
 }
 
-// An expiry past the lifetime ceiling is held at now plus the ceiling, so a
-// far-future exp cannot pin an entry.
+// An expiry past the lifetime ceiling is held at now plus the ceiling plus
+// the skew (the latest exp the broker takes), so a far-future exp cannot pin
+// an entry, and then kept a skew past that, as any expiry is.
 func TestExpIsClampedToTheLifetimeCeiling(t *testing.T) {
 	c := newClock()
 	s := connectedSet(t, c, time.Hour)
 	if err := s.Add(lib.SessionTurnEnd{JTI: "far", Exp: c.now().Add(365 * 24 * time.Hour).Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	c.advance(time.Hour + taskcred.Skew)
+	c.advance(time.Hour + 2*taskcred.Skew)
 	if n := s.Prune(); n != 0 {
-		t.Fatalf("pruned %d at the ceiling plus skew; it is kept through that second", n)
+		t.Fatalf("pruned %d at the ceiling plus twice the skew; it is kept through that second", n)
 	}
 	c.advance(time.Second)
 	if n := s.Prune(); n != 1 || s.Len() != 0 {
-		t.Fatalf("pruned %d past the ceiling plus skew, %d left; the exp was not clamped", n, s.Len())
+		t.Fatalf("pruned %d past the ceiling plus twice the skew, %d left; the exp was not clamped", n, s.Len())
+	}
+}
+
+// An end whose exp is the latest the broker would take (iat plus the
+// ceiling plus the skew, with iat now) is not forgotten while the broker
+// still takes the credential: through exp plus the skew.
+func TestAnEndAtTheLatestAcceptableExpIsKeptWhileAcceptable(t *testing.T) {
+	c := newClock()
+	s := connectedSet(t, c, time.Hour)
+	exp := c.now().Add(time.Hour + taskcred.Skew)
+	if err := s.Add(lib.SessionTurnEnd{JTI: "edge", Exp: exp.Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	c.advance(exp.Add(taskcred.Skew).Sub(c.now()))
+	if n := s.Prune(); n != 0 || s.Len() != 1 {
+		t.Fatalf("pruned %d while the broker still takes the credential", n)
 	}
 }
 
@@ -111,8 +142,8 @@ func TestCapIsDerivedFromTheLifetime(t *testing.T) {
 		life time.Duration
 		want int
 	}{
-		{taskcred.DefaultMaxLifetime, int((taskcred.DefaultMaxLifetime + taskcred.Skew).Seconds()) * turnEndsPerSecond},
-		{0, int((taskcred.DefaultMaxLifetime + taskcred.Skew).Seconds()) * turnEndsPerSecond},
+		{taskcred.DefaultMaxLifetime, int((taskcred.DefaultMaxLifetime + 2*taskcred.Skew).Seconds()) * turnEndsPerSecond},
+		{0, int((taskcred.DefaultMaxLifetime + 2*taskcred.Skew).Seconds()) * turnEndsPerSecond},
 		{time.Minute, minCap},
 		{7 * 24 * time.Hour, maxCap},
 	} {
@@ -120,7 +151,7 @@ func TestCapIsDerivedFromTheLifetime(t *testing.T) {
 			t.Errorf("CapFor(%s) = %d, want %d", tc.life, got, tc.want)
 		}
 	}
-	if CapFor(taskcred.DefaultMaxLifetime) != 86520 {
+	if CapFor(taskcred.DefaultMaxLifetime) != 86640 {
 		t.Errorf("the default cap moved: %d", CapFor(taskcred.DefaultMaxLifetime))
 	}
 }
@@ -149,13 +180,13 @@ func TestPastTheCapEveryCredentialIsRefusedUntilTheDroppedOneExpires(t *testing.
 	}
 	// The first batch expires and is pruned, but the dropped end's
 	// credential is still live: refused still.
-	c.advance(time.Minute + taskcred.Skew + time.Second)
+	c.beating(s, time.Minute+taskcred.Skew+time.Second)
 	s.Prune()
 	if s.Len() != 0 {
 		t.Fatalf("%d left after the batch expired", s.Len())
 	}
 	mustCheck(t, s, "over", c.now().Unix(), false)
-	c.advance(30 * time.Second)
+	c.beating(s, 30*time.Second)
 	mustCheck(t, s, "fresh2", c.now().Unix(), true)
 	mustCheck(t, s, "over", c.now().Unix(), true) // expired anyway; the broker refuses it on exp
 }
@@ -182,7 +213,7 @@ func TestDisconnectedRefusesEverything(t *testing.T) {
 	s := NewSet(time.Hour, c.now)
 	mustCheck(t, s, "j", c.now().Unix(), false)
 	s.Confirm(s.Epoch())
-	c.advance(taskcred.Skew + time.Second)
+	c.beating(s, taskcred.Skew+time.Second)
 	mustCheck(t, s, "j", c.now().Unix(), true)
 	s.Disconnected()
 	mustCheck(t, s, "j", c.now().Unix(), false)
@@ -196,12 +227,13 @@ func TestIssuedBeforeTheSubscriptionIsRefusedAndAReconnectResetsIt(t *testing.T)
 	s := NewSet(time.Hour, c.now)
 	before := c.now().Add(-time.Second).Unix()
 	s.Confirm(s.Epoch())
+	s.Heartbeat(testBeat)
 	mustCheck(t, s, "a", before, false)
 	mustCheck(t, s, "a2", c.now().Unix(), false)
 	mustCheck(t, s, "a3", c.now().Add(taskcred.Skew-time.Second).Unix(), false)
 	mustCheck(t, s, "b", c.now().Add(taskcred.Skew).Unix(), true)
 
-	c.advance(time.Minute)
+	c.beating(s, time.Minute)
 	issued := c.now().Unix()
 	mustCheck(t, s, "c", issued, true)
 	epoch := s.Disconnected()
@@ -209,6 +241,7 @@ func TestIssuedBeforeTheSubscriptionIsRefusedAndAReconnectResetsIt(t *testing.T)
 	if !s.Confirm(epoch) {
 		t.Fatal("confirm after the disconnect refused")
 	}
+	s.Heartbeat(testBeat)
 	if reason := mustCheck(t, s, "c", issued, false); reason == "" {
 		t.Fatal("no reason")
 	}
@@ -238,7 +271,7 @@ func TestAGapRefusesWhatWasIssuedBeforeIt(t *testing.T) {
 	c.advance(time.Second)
 	s.Gap()
 	mustCheck(t, s, "j", issued, false)
-	c.advance(taskcred.Skew + time.Second)
+	c.beating(s, taskcred.Skew+time.Second)
 	mustCheck(t, s, "k", c.now().Unix(), true)
 }
 
@@ -266,4 +299,119 @@ func TestParseMaxLifetime(t *testing.T) {
 			t.Errorf("ParseMaxLifetime(%q) accepted", raw)
 		}
 	}
+}
+
+// Subscribed but with no heartbeat yet, every credential is refused; the
+// first heartbeat within the stale bound of the confirmation lets them
+// through without moving the mark.
+func TestNoHeartbeatYetRefusesEverything(t *testing.T) {
+	c := newClock()
+	s := NewSet(time.Hour, c.now)
+	s.Confirm(s.Epoch())
+	_, since := s.Connected()
+	c.advance(lib.SessionTurnEndHeartbeatInterval)
+	iat := since.Add(taskcred.Skew).Unix()
+	if reason := mustCheck(t, s, "j", iat, false); reason == "" {
+		t.Fatal("no reason")
+	}
+	if s.Heartbeat(testBeat) {
+		t.Fatal("the first heartbeat on time was taken for a gap")
+	}
+	if _, after := s.Connected(); !after.Equal(since) {
+		t.Fatalf("the mark moved from %s to %s", since, after)
+	}
+	mustCheck(t, s, "j", iat, true)
+}
+
+// Silent past the stale bound, every credential is refused, and the
+// heartbeat that ends the silence moves the mark, so what was issued during
+// it stays refused.
+func TestAStaleHeartbeatRefusesAndItsResumptionIsAGap(t *testing.T) {
+	c := newClock()
+	s := connectedSet(t, c, time.Hour)
+	issued := c.now().Unix()
+	mustCheck(t, s, "j", issued, true)
+
+	c.advance(lib.SessionTurnEndHeartbeatStale) // at the bound: still fresh
+	mustCheck(t, s, "j", issued, true)
+	c.advance(time.Second)
+	if reason := mustCheck(t, s, "j", issued, false); reason == "" {
+		t.Fatal("no reason")
+	}
+	duringSilence := c.now().Unix()
+
+	c.advance(time.Minute)
+	if !s.Heartbeat(testBeat) {
+		t.Fatal("a heartbeat after a stale silence was not a gap")
+	}
+	if _, since := s.Connected(); !since.Equal(c.now()) {
+		t.Fatalf("the mark is %s, want now %s", since, c.now())
+	}
+	mustCheck(t, s, "j", issued, false)
+	mustCheck(t, s, "k", duringSilence, false)
+	mustCheck(t, s, "l", c.now().Add(taskcred.Skew).Unix(), true)
+}
+
+// The first heartbeat after a confirmation that comes later than the stale
+// bound is a gap too.
+func TestALateFirstHeartbeatIsAGap(t *testing.T) {
+	c := newClock()
+	s := NewSet(time.Hour, c.now)
+	s.Confirm(s.Epoch())
+	c.advance(lib.SessionTurnEndHeartbeatStale + time.Second)
+	if !s.Heartbeat(testBeat) {
+		t.Fatal("a late first heartbeat was not a gap")
+	}
+	if _, since := s.Connected(); !since.Equal(c.now()) {
+		t.Fatalf("the mark is %s, want now %s", since, c.now())
+	}
+}
+
+// A heartbeat from another replica, or the same replica in a new term, is a
+// gap: a credential issued before the handover plus the skew is refused.
+func TestAHeartbeatFromAnotherPublisherIsAGap(t *testing.T) {
+	for name, next := range map[string]lib.SessionTurnEndHeartbeat{
+		"another replica": {At: 1, Source: "gateway-1", Term: 2},
+		"a new term":      {At: 1, Source: testBeat.Source, Term: testBeat.Term + 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newClock()
+			s := connectedSet(t, c, time.Hour)
+			issued := c.now().Unix()
+			mustCheck(t, s, "j", issued, true)
+			c.advance(time.Second)
+			if !s.Heartbeat(next) {
+				t.Fatal("a heartbeat from another publisher was not a gap")
+			}
+			mustCheck(t, s, "j", issued, false)
+			mustCheck(t, s, "k", c.now().Add(taskcred.Skew-time.Second).Unix(), false)
+			mustCheck(t, s, "l", c.now().Add(taskcred.Skew).Unix(), true)
+			c.advance(time.Second)
+			if s.Heartbeat(next) {
+				t.Fatal("the new publisher's second heartbeat was a gap")
+			}
+		})
+	}
+}
+
+// A heartbeat heard while not subscribed counts for nothing, and a
+// reconnect needs a fresh one.
+func TestAHeartbeatWhileDisconnectedIsIgnored(t *testing.T) {
+	c := newClock()
+	s := NewSet(time.Hour, c.now)
+	if s.Heartbeat(testBeat) {
+		t.Fatal("a heartbeat before the subscription was a gap")
+	}
+	s.Confirm(s.Epoch())
+	c.advance(taskcred.Skew + time.Second)
+	mustCheck(t, s, "j", c.now().Unix(), false)
+
+	c2 := newClock()
+	s2 := connectedSet(t, c2, time.Hour)
+	epoch := s2.Disconnected()
+	s2.Heartbeat(testBeat)
+	s2.Confirm(epoch)
+	mustCheck(t, s2, "j", c2.now().Add(taskcred.Skew).Unix(), false)
+	s2.Heartbeat(testBeat)
+	mustCheck(t, s2, "j", c2.now().Add(taskcred.Skew).Unix(), true)
 }

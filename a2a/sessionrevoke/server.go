@@ -143,7 +143,8 @@ type Config struct {
 
 // Run subscribes to session turn ends and serves the check API until ctx
 // ends or the bus connection closes for good. The set starts not connected,
-// so every check is refused until the subscription is confirmed.
+// so every check is refused until the subscription is confirmed and the
+// gateway's first heartbeat has arrived.
 func Run(ctx context.Context, cfg Config) error {
 	log := cfg.Log
 	if log == nil {
@@ -219,15 +220,22 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer nc.Close()
 	if _, err := nc.Subscribe(lib.SessionTurnEndSubject, func(m *nats.Msg) {
-		e, err := lib.ParseSessionTurnEnd(m.Data)
+		rec, err := lib.ParseSessionTurnEndRecord(m.Data)
 		if err != nil {
-			// An end that cannot be read may be one that mattered.
+			// A record that cannot be read may be an end that mattered.
 			set.Gap()
 			log.Error("a session turn end did not parse; credentials issued before now are refused", "err", err)
 			return
 		}
-		if err := set.Add(e); err != nil {
-			log.Error("session turn end not kept", "jti", e.JTI, "err", err)
+		if hb := rec.Heartbeat; hb != nil {
+			if set.Heartbeat(*hb) {
+				log.Warn("the gateway's heartbeat resumed after a silence or came from another publisher; credentials issued before now are refused",
+					"source", hb.Source, "term", hb.Term)
+			}
+			return
+		}
+		if err := set.Add(*rec.End); err != nil {
+			log.Error("session turn end not kept", "jti", rec.End.JTI, "err", err)
 		}
 	}); err != nil {
 		return fmt.Errorf("subscribe to %s: %w", lib.SessionTurnEndSubject, err)

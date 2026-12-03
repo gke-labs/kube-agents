@@ -49,7 +49,7 @@ func TestHandler(t *testing.T) {
 	}
 
 	s.Confirm(s.Epoch())
-	c.advance(taskcred.Skew + time.Second)
+	c.beating(s, taskcred.Skew+time.Second)
 	iat = c.now().Unix()
 	if code, a := get(t, h, http.MethodGet, "/healthz"); code != http.StatusOK || !a.OK {
 		t.Fatalf("healthz subscribed: %d %+v", code, a)
@@ -164,15 +164,11 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// End to end on a real server: refused until subscribed; a published turn
-// end refuses its jti; a server restart refuses everything while down and,
-// once resubscribed, every credential issued before that.
-func TestRunSubscribesAndAnswersOnTheSocket(t *testing.T) {
-	srv := startServer(t, -1)
-	port := srv.Addr().(*net.TCPAddr).Port
-	url := srv.ClientURL()
+// startRun runs the subscriber against url with its socket in a temp dir,
+// and returns an HTTP client over that socket.
+func startRun(t *testing.T, url string) *http.Client {
+	t.Helper()
 	sock := filepath.Join(t.TempDir(), "r.sock")
-
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -186,7 +182,63 @@ func TestRunSubscribesAndAnswersOnTheSocket(t *testing.T) {
 		cancel()
 		<-done
 	})
-	cl := socketClient(sock)
+	return socketClient(sock)
+}
+
+// heartbeats publishes the gateway's heartbeat from source in term on url
+// every 100ms until the returned stop is called (also at cleanup). It
+// follows the server through a restart on the same port.
+func heartbeats(t *testing.T, url, source string, term uint64) (stop func()) {
+	t.Helper()
+	nc, err := nats.Connect(url, nats.ReconnectWait(50*time.Millisecond), nats.ReconnectJitter(0, 0), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quit := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			body, _ := json.Marshal(lib.SessionTurnEndHeartbeat{At: time.Now().Unix(), Source: source, Term: term})
+			if nc.IsConnected() {
+				_ = nc.Publish(lib.SessionTurnEndSubject, body)
+			}
+			select {
+			case <-quit:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	var stopped bool
+	stop = func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		close(quit)
+		<-finished
+		nc.Close()
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// freshIAT is an iat the subscription's mark passes if the mark is now or
+// earlier: the next whole second past the skew.
+func freshIAT() int64 { return time.Now().Add(taskcred.Skew).Unix() + 1 }
+
+// End to end on a real server: refused until subscribed; a published turn
+// end refuses its jti; a server restart refuses everything while down and,
+// once resubscribed, every credential issued before that.
+func TestRunSubscribesAndAnswersOnTheSocket(t *testing.T) {
+	srv := startServer(t, -1)
+	port := srv.Addr().(*net.TCPAddr).Port
+	url := srv.ClientURL()
+	heartbeats(t, url, "gateway-0", 1)
+	cl := startRun(t, url)
 	before := time.Now().Add(-time.Second).Unix()
 
 	// Subscribed: a credential issued after the confirmation passes, one
@@ -242,4 +294,78 @@ func TestRunSubscribesAndAnswersOnTheSocket(t *testing.T) {
 	if code, a := check(t, cl, "other", issued); code != http.StatusForbidden || a.OK {
 		t.Fatalf("a credential issued before the reconnect: %d %+v", code, a)
 	}
+}
+
+// Subscribed, but with no heartbeat from the gateway, every credential is
+// refused; the first heartbeat lets fresh ones through.
+func TestRunRefusesUntilTheFirstHeartbeat(t *testing.T) {
+	srv := startServer(t, -1)
+	t.Cleanup(srv.Shutdown)
+	url := srv.ClientURL()
+	cl := startRun(t, url)
+	// Give the subscription time to confirm: refused all the same.
+	time.Sleep(500 * time.Millisecond)
+	if code, a := check(t, cl, "j", freshIAT()); code != http.StatusForbidden || a.OK || a.Reason == "" {
+		t.Fatalf("with no heartbeat: %d %+v", code, a)
+	}
+	heartbeats(t, url, "gateway-0", 1)
+	waitUntil(t, "the first heartbeat", func() bool {
+		code, _ := check(t, cl, "j", freshIAT())
+		return code == http.StatusOK
+	})
+}
+
+// Heartbeats from a new publisher (a leader handover) move the mark: a
+// credential issued before the switch is refused, a fresh one passes.
+func TestRunALeaderHandoverIsAGap(t *testing.T) {
+	srv := startServer(t, -1)
+	t.Cleanup(srv.Shutdown)
+	url := srv.ClientURL()
+	stopOld := heartbeats(t, url, "gateway-0", 1)
+	cl := startRun(t, url)
+	var issued int64
+	waitUntil(t, "the subscription confirmed", func() bool {
+		issued = freshIAT()
+		code, _ := check(t, cl, "probe", issued)
+		return code == http.StatusOK
+	})
+	stopOld()
+	time.Sleep(1100 * time.Millisecond) // so "fresh" is a later second than "issued"
+	heartbeats(t, url, "gateway-1", 2)
+	waitUntil(t, "the handover refused the old credential", func() bool {
+		code, _ := check(t, cl, "old", issued)
+		return code == http.StatusForbidden
+	})
+	waitUntil(t, "a fresh credential passes", func() bool {
+		code, _ := check(t, cl, "fresh", freshIAT())
+		return code == http.StatusOK
+	})
+}
+
+// A record that is neither a turn end nor a heartbeat is a gap.
+func TestRunAMalformedRecordIsAGap(t *testing.T) {
+	srv := startServer(t, -1)
+	t.Cleanup(srv.Shutdown)
+	url := srv.ClientURL()
+	heartbeats(t, url, "gateway-0", 1)
+	cl := startRun(t, url)
+	var issued int64
+	waitUntil(t, "the subscription confirmed", func() bool {
+		issued = freshIAT()
+		code, _ := check(t, cl, "probe", issued)
+		return code == http.StatusOK
+	})
+	pub, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.Close()
+	time.Sleep(1100 * time.Millisecond)
+	if err := pub.Publish(lib.SessionTurnEndSubject, []byte(`{"jti":"a","exp":1,"heartbeat":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the gap refused the earlier credential", func() bool {
+		code, _ := check(t, cl, "j", issued)
+		return code == http.StatusForbidden
+	})
 }

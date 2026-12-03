@@ -1007,9 +1007,27 @@ that credential from then on, though it has not expired. The broker honours a se
 only while the process is subscribed, and only if the credential was issued at least the clock skew
 allowance (`taskcred.Skew`) after the process last confirmed its subscription, since `iat` is the
 gateway's clock. So a broker restart or a bus disconnect refuses every credential issued before the
-process resubscribed, or within that allowance after, until the next turn mints a fresh one. A turn dropped from
-the session's history while it still holds its credential publishes its end then too. A publish that fails
-is logged, and that credential lasts until it expires.
+process resubscribed, or within that allowance after, until the next turn mints a fresh one.
+
+The leading gateway replica (the one holding the election's lease, or the only one when the gateway
+is unelected), and no standby, also publishes a heartbeat on the same subject every 5 seconds while the session-signing seed is configured:
+`{"heartbeat", "source", "term"}`, its Unix time, its pod name and its gateway term
+(`lib.SessionTurnEndHeartbeat`). A message is exactly one of the two shapes; anything else is
+malformed. The broker refuses every session credential until the first heartbeat after the process
+subscribes, and again once 15 seconds pass without one, so a connection that looks live but
+delivers nothing can't hide a turn's end. A heartbeat that ends such a silence, one from another
+source or term (a leader handover), and a malformed message each count as the process
+resubscribing: credentials issued before it, or within the skew allowance after, are refused.
+
+The process holds a bounded number of ended credentials, sized from the lifetime ceiling. If ends
+arrive faster than that, the one that doesn't fit is dropped and every session credential is refused
+until the dropped one would have expired: at most the lifetime ceiling plus twice the skew
+allowance. Only the gateway publishes ends, so only the gateway can cause this.
+
+The gateway counts an end as published once the bus server confirms it. A turn dropped from the
+session's history while it still holds its credential publishes its end then too, and stays in the
+history if that publish fails. A publish that fails is logged and tried again on the turn's next
+path to its end; if none comes, that credential lasts until it expires.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries
