@@ -29,6 +29,19 @@ const (
 	// AgentScheduleOriginUser is a schedule a person created.
 	AgentScheduleOriginUser = "user"
 
+	// AgentScheduleCreatedByBackendAnnotation and
+	// AgentScheduleCreatedBySubjectAnnotation name a user schedule's creator:
+	// the verified backend (a dot-free DNS-1123 label, such as slack) and the
+	// pseudonymous subject ("hmac:" and 32 lowercase hex digits, the
+	// gateway's install-salted pseudonym) of the person who last defined what
+	// its runs do, stamped by the broker's schedule tool from the requester
+	// on that person's credential (docs/designs/scheduling-on-profiles.md,
+	// section 6). Tier membership is keyed on the same pair, so the gateway
+	// resolves the person's tier when the schedule fires. A user schedule
+	// with no creator, or one in another form, reads NeedsAdoption.
+	AgentScheduleCreatedByBackendAnnotation = "kubeagents.x-k8s.io/created-by-backend"
+	AgentScheduleCreatedBySubjectAnnotation = "kubeagents.x-k8s.io/created-by-subject"
+
 	// AgentScheduleRunNowAnnotation asks for one run now: setting it to a
 	// token the status has not handled yet starts a run, or adopts the one
 	// in flight (docs/designs/scheduling-on-profiles.md, section 7).
@@ -41,8 +54,10 @@ const (
 	// nothing else happens.
 	AgentScheduleStopAnnotation = "kubeagents.x-k8s.io/stop"
 
-	// AgentScheduleConditionAccepted reports whether the schedule parses and
-	// its profile allows the unattended tier.
+	// AgentScheduleConditionAccepted reports whether the schedule may fire: it
+	// parses, and it passes the built-in checks (its profile allows the
+	// unattended tier) or the user checks (a creator, within the limits, its
+	// profile exists).
 	AgentScheduleConditionAccepted = "Accepted"
 	// AgentScheduleConditionSubmitted reports how the gateway answered the
 	// schedule's last submission: True once it took a run, False when it
@@ -130,8 +145,9 @@ type AgentScheduleSpec struct {
 	// +optional
 	Suspend bool `json:"suspend,omitempty"`
 
-	// ProfileRef is the AgentProfile the runs go to. It must allow the
-	// unattended tier.
+	// ProfileRef is the AgentProfile the runs go to. A built-in schedule's
+	// must allow the unattended tier; a user schedule's need only exist,
+	// since its runs go at its creator's tier.
 	// +required
 	ProfileRef AgentScheduleProfileRef `json:"profileRef"`
 

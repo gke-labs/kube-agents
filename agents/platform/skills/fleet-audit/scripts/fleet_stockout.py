@@ -91,7 +91,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, NamedTuple, Sequence
 
 MANIFEST_VERSION = 1
 # The stream this collector serves, as `audit_report.py finish --audit` names it.
@@ -642,6 +642,80 @@ POOL_SPECIFIC_RESERVATION = "SPECIFIC_RESERVATION"
 # an affinity value that is a path: `projects/<owner>/reservations/<name>`.
 RESERVATION_OWNER_SEGMENT = "projects"
 RESERVATION_NAME_SEGMENT = "reservations"
+# §3.10(c) on a shared reservation, read from the v1 `Reservation.shareSettings`
+# that `gcloud compute reservations list` returns (Compute Engine REST v1,
+# `ShareSettings`; discovery document revision 20261106). `shareType` is one of
+# LOCAL, SPECIFIC_PROJECTS, ORGANIZATION and SHARE_TYPE_UNSPECIFIED, and an
+# absent `shareSettings` or `shareType` is LOCAL. `projectMap` is valid only
+# under SPECIFIC_PROJECTS and maps a consumer's project ID to
+# `{"projectId": <the same ID>}`. The beta-only `folderMap` and `projects`
+# are not v1 fields and are not read.
+SHARE_SETTINGS_FIELD = "shareSettings"
+SHARE_TYPE_FIELD = "shareType"
+SHARE_PROJECT_MAP_FIELD = "projectMap"
+SHARE_PROJECT_ID_FIELD = "projectId"
+SHARE_TYPE_LOCAL = "LOCAL"
+SHARE_TYPE_SPECIFIC_PROJECTS = "SPECIFIC_PROJECTS"
+SHARE_TYPE_ORGANIZATION = "ORGANIZATION"
+# What a `projectMap` entry may name: a project ID (GCP's own rule: 6 to 30
+# characters, a lowercase letter first, lowercase letters, digits and hyphens,
+# no trailing hyphen), or a project number. Anything else is dropped and
+# counted, so no free text from the API reaches the excerpt the model reads.
+PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+PROJECT_NUMBER_RE = re.compile(r"[0-9]+")
+# How many consumer projects one list in the excerpt names; the rest are
+# counted. `audit_report.py` clips an excerpt at 2,000 characters, and a
+# shared reservation can name dozens of consumers.
+SHARED_RESERVATION_CONSUMERS_NAMED_MAX = 10
+# The clauses a flagged shared reservation adds to its excerpt. The owner
+# project always consumes its own reservation and the API refuses it in the
+# share list, so `projectMap` never names it: the counts are "besides the owner".
+SHARED_WITH_PROJECTS = "shareType=SPECIFIC_PROJECTS with {count} consumer project(s) besides the owner"
+SHARED_WITH_NO_PROJECT = "shareType=SPECIFIC_PROJECTS with no consumer project besides the owner in projectMap"
+SHARED_CONSUMERS_UNSPLIT = "consumer projects, not compared with the declared scope on this run: {projects}"
+SHARED_CONSUMERS_IN_SCOPE = "in the declared scope ({count}): {projects}"
+SHARED_CONSUMERS_OUT_OF_SCOPE = "outside the declared scope ({count}): {projects}"
+SHARED_CONSUMERS_NONE = "none"
+# The API keys `projectMap` by project number even when the share was made by
+# ID, so a numeric consumer is matched against the declared projects' numbers,
+# read with the describe that `collect.refusal_owner` already makes (one
+# read per declared project per run, and only for an idle shared reservation
+# with a numeric consumer). A number that matches none is outside the scope
+# only when every declared project's number was read; otherwise it stays
+# here, neither inside nor outside (as
+# `fleet_scope_args.PROJECT_NUMBER_UNRESOLVED_ERROR` refuses to guess).
+SHARED_CONSUMERS_UNRESOLVED = (
+    "project numbers not compared with the declared scope, since not every declared project's number was read ({count}): {projects}"
+)
+PROJECT_NUMBER_FORMAT = "value(projectNumber)"
+# The project-number read as a finding's command shows it: one read for each
+# declared project, so the project is a slot, as NODE_NAME_SHOWN is for §3.15.
+PROJECT_NUMBER_READ_SHOWN = f"gcloud projects describe <project> --format '{PROJECT_NUMBER_FORMAT}'"
+# A number read has to fit in what is left of the run's budget
+# (`collect_fleet`'s deadline): a read started later is not made, and the
+# project counts as not read. The read's own timeout is the collector's.
+SCOPE_NUMBER_READ_S = DEFAULT_TIMEOUT_S
+# Why a declared project's number was not read, as the excerpt names it. No
+# stderr: the class is what the reader needs, and a refusal's text is not
+# for the model.
+NUMBER_READ_TIMED_OUT = "timed out"
+NUMBER_READ_FAILED = "rc={rc}"
+NUMBER_READ_NOT_A_NUMBER = "not a number"
+NUMBER_READ_NO_TIME = "not read before the run's deadline"
+NUMBER_READ_UNREAD = "a declared project the install could not read"
+NUMBER_READ_ITEM = "{project} ({reason})"
+SHARED_NUMBERS_NOT_READ = "declared projects whose number was not read: {projects}"
+# Set on a §3.10(c) hit whose split used the project-number reads; removed by
+# `collect_project`, which stamps the read onto the hit's command.
+NUMBERS_READ_KEY = "_scope_numbers_read"
+# (one, several) for the `projectMap` entries dropped as not a project ID.
+SHARED_CONSUMERS_REJECTED = (
+    "1 projectMap entry that is not a project ID or number was omitted",
+    "{count} projectMap entries that are not project IDs or numbers were omitted",
+)
+SHARED_WITH_ORGANIZATION = (
+    "shareType=ORGANIZATION: any project in the organization can consume it, and the API lists no consumer projects for this share type"
+)
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -2289,7 +2363,230 @@ def check_gpu_pool_missing_taint(
 # --------------------------------------------------------------------------- #
 
 
-def check_reservation(reservation: dict) -> dict | None:
+class ReservationShare(NamedTuple):
+    """What `reservation_share` reads from one reservation."""
+
+    # The v1 `shareSettings.shareType` as the API spells it, LOCAL when the
+    # reservation carries no `shareSettings` or no `shareType`.
+    share_type: str
+    # The consumers of a SPECIFIC_PROJECTS share, one per `projectMap`
+    # entry, each a project ID or an all-digit project number, sorted and
+    # without repeats; empty for every other share type.
+    consumers: tuple[str, ...]
+    # The `projectMap` entries that named neither, and were dropped.
+    rejected: int = 0
+
+
+def reservation_share(reservation: object) -> ReservationShare | None:
+    """The share type and the consumer projects of one reservation.
+
+    `reservation` is one entry of `gcloud compute reservations list
+    --format=json`, which reads the v1 API. The function makes no read of its
+    own and changes nothing, so any collector can call it on an entry it
+    already holds.
+
+    - `share_type` is `shareSettings.shareType` as given: `LOCAL`,
+      `SPECIFIC_PROJECTS`, `ORGANIZATION`, or another value the API adds. An
+      absent `shareSettings`, or one with no `shareType`, is `LOCAL`.
+    - `consumers` holds one project per `shareSettings.projectMap` entry:
+      the entry's `projectId` if it is a project ID, else its key if that is
+      one, else whichever of the two is an all-digit project number (in that
+      order). The v1 reference says key and `projectId` are the same ID; this
+      reads one of them, so an entry is never counted twice. Sorted, without
+      repeats. A consumer that is all digits is a project number the caller
+      has to resolve before comparing it with project IDs. Read only under
+      `SPECIFIC_PROJECTS`, the one type the reference allows a `projectMap`
+      for; an `ORGANIZATION` share names no consumers. The owner project is
+      never among them: it always consumes its own reservation, and the API
+      refuses it in the share list, so `projectMap` does not carry it.
+    - `rejected` counts the entries in which neither the key nor `projectId`
+      is a project ID (`PROJECT_ID_RE`) or number (`PROJECT_NUMBER_RE`).
+      Their text is dropped, never returned.
+
+    Returns None when the entry cannot be read: it is no JSON object, its
+    `shareSettings` is no object, its `shareType` is no string, or a
+    `SPECIFIC_PROJECTS` share's `projectMap` is present and no object. Only
+    v1 fields are read: the beta `folderMap` and `projects` are ignored."""
+    if not isinstance(reservation, dict):
+        return None
+    settings = reservation.get(SHARE_SETTINGS_FIELD)
+    if settings is None:
+        return ReservationShare(SHARE_TYPE_LOCAL, ())
+    if not isinstance(settings, dict):
+        return None
+    share_type = settings.get(SHARE_TYPE_FIELD)
+    if share_type is None:
+        share_type = SHARE_TYPE_LOCAL
+    if not isinstance(share_type, str):
+        return None
+    if share_type != SHARE_TYPE_SPECIFIC_PROJECTS:
+        return ReservationShare(share_type, ())
+    project_map = settings.get(SHARE_PROJECT_MAP_FIELD)
+    if project_map is None:
+        return ReservationShare(share_type, ())
+    if not isinstance(project_map, dict):
+        return None
+    consumers: set[str] = set()
+    rejected = 0
+    for key, config in project_map.items():
+        project_id = config.get(SHARE_PROJECT_ID_FIELD) if isinstance(config, dict) else None
+        names = [name for name in (project_id, key) if isinstance(name, str)]
+        chosen = next((n for n in names if PROJECT_ID_RE.fullmatch(n)), None) or next(
+            (n for n in names if PROJECT_NUMBER_RE.fullmatch(n)), None
+        )
+        if chosen is None:
+            rejected += 1
+        else:
+            consumers.add(chosen)
+    return ReservationShare(share_type, tuple(sorted(consumers)), rejected)
+
+
+class ScopeNumbers(NamedTuple):
+    """The declared projects' numbers, as `ScopeNumberLookup` read them."""
+
+    # `{project number: project ID}` for every declared project whose number
+    # was read.
+    by_number: dict[str, str]
+    # Whether every declared project's number was read: only then is a number
+    # that matches none of them outside the scope.
+    complete: bool
+    # `(project, why)` for each declared project whose number was asked for
+    # and not read, and for each unread declared project, sorted.
+    not_read: tuple[tuple[str, str], ...] = ()
+
+
+class ScopeNumberLookup:
+    """Reads the project numbers of the declared scope, each at most once a
+    run, for every thread that asks. `projects` are read; `unread` are the
+    declared projects the install could not read, whose numbers are not asked
+    for and leave the answer incomplete.
+
+    A call reads only until every number it is handed has matched, since an
+    in-scope verdict needs only its match while an outside one needs every
+    number; what it learns is kept for the next call. A read is not started
+    when `SCOPE_NUMBER_READ_S` no longer fits before `deadline`. Each project
+    has its own lock, so no lock is held across another project's read."""
+
+    def __init__(self, projects: frozenset[str], unread: frozenset[str], run: RunFn, deadline: float | None = None) -> None:
+        self.projects = sorted(projects - unread)
+        self.unread = unread
+        self.run = run
+        self.deadline = deadline
+        self.guard = threading.Lock()
+        self.locks: dict[str, threading.Lock] = {}
+        self.numbers: dict[str, str] = {}
+        self.failures: dict[str, str] = {}
+
+    def _read(self, project: str) -> None:
+        with self.guard:
+            lock = self.locks.setdefault(project, threading.Lock())
+        with lock:
+            if project in self.numbers or project in self.failures:
+                return
+            if self.deadline is not None and time.monotonic() + SCOPE_NUMBER_READ_S > self.deadline:
+                self.failures[project] = NUMBER_READ_NO_TIME
+                return
+            result = self.run([*PROJECT_DESCRIBE_ARGV, project, "--format", PROJECT_NUMBER_FORMAT])
+            number = result.stdout.strip()
+            if result.rc == TIMEOUT_RC:
+                self.failures[project] = NUMBER_READ_TIMED_OUT
+            elif result.rc != 0:
+                self.failures[project] = NUMBER_READ_FAILED.format(rc=result.rc)
+            elif not PROJECT_NUMBER_RE.fullmatch(number):
+                self.failures[project] = NUMBER_READ_NOT_A_NUMBER
+            else:
+                self.numbers[project] = number
+
+    def __call__(self, wanted: frozenset[str] = frozenset()) -> ScopeNumbers:
+        for project in self.projects:
+            with self.guard:
+                known = set(self.numbers.values())
+            if wanted and wanted <= known:
+                break
+            self._read(project)
+        with self.guard:
+            by_number = {number: project for project, number in self.numbers.items()}
+            complete = not self.unread and all(p in self.numbers for p in self.projects)
+            not_read = sorted({**self.failures, **{p: NUMBER_READ_UNREAD for p in self.unread}}.items())
+        return ScopeNumbers(by_number, complete, tuple(not_read))
+
+
+def _needs_scope_numbers(reservation: dict, scope_projects: frozenset[str] | None) -> frozenset[str]:
+    """The consumers named by number that the split of this reservation has
+    to match; empty when there are none, or no split."""
+    share = reservation_share(reservation)
+    if scope_projects is None or share is None or share.share_type != SHARE_TYPE_SPECIFIC_PROJECTS:
+        return frozenset()
+    return frozenset(p for p in share.consumers if PROJECT_NUMBER_RE.fullmatch(p))
+
+
+def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] | None, scope_numbers: ScopeNumbers | None = None) -> str | None:
+    """The clause a flagged reservation's excerpt gains when it is shared, or
+    None for a LOCAL one, an unknown share type, or `shareSettings` that
+    `reservation_share` cannot read, so those excerpts stay as they were.
+
+    `scope_projects` is the install's declared scope, or None when this run
+    has none to compare with: then the consumers are listed unsplit.
+    `scope_numbers` maps the declared projects' numbers to their IDs: a
+    numeric consumer that matches one is in the scope under its ID, one that
+    matches none is outside when the numbers are complete, and every other
+    numeric consumer, or every one when `scope_numbers` is None, is listed as
+    not compared."""
+    share = reservation_share(reservation)
+    if share is None:
+        return None
+    if share.share_type == SHARE_TYPE_ORGANIZATION:
+        return SHARED_WITH_ORGANIZATION
+    if share.share_type != SHARE_TYPE_SPECIFIC_PROJECTS:
+        return None
+    def named(projects: list[str]) -> str:
+        return _named_with_rest(projects, SHARED_RESERVATION_CONSUMERS_NAMED_MAX) or SHARED_CONSUMERS_NONE
+
+    if not share.consumers:
+        clauses = [SHARED_WITH_NO_PROJECT]
+    elif scope_projects is None:
+        clauses = [SHARED_WITH_PROJECTS.format(count=len(share.consumers))]
+        clauses.append(SHARED_CONSUMERS_UNSPLIT.format(projects=named(list(share.consumers))))
+    else:
+        known = scope_numbers.by_number if scope_numbers else {}
+        complete = bool(scope_numbers and scope_numbers.complete)
+        inside: list[str] = []
+        outside: list[str] = []
+        numbers: list[str] = []
+        for p in share.consumers:
+            if not PROJECT_NUMBER_RE.fullmatch(p):
+                (inside if p in scope_projects else outside).append(p)
+            elif p in known:
+                inside.append(known[p])
+            elif complete:
+                outside.append(p)
+            else:
+                numbers.append(p)
+        inside = sorted(set(inside))
+        # Counted after the numbers resolve: one project listed by both its
+        # number and its ID is one consumer, as the lists below show it.
+        clauses = [SHARED_WITH_PROJECTS.format(count=len(inside) + len(outside) + len(numbers))]
+        clauses.append(SHARED_CONSUMERS_IN_SCOPE.format(count=len(inside), projects=named(inside)))
+        clauses.append(SHARED_CONSUMERS_OUT_OF_SCOPE.format(count=len(outside), projects=named(outside)))
+        if numbers:
+            clauses.append(SHARED_CONSUMERS_UNRESOLVED.format(count=len(numbers), projects=named(numbers)))
+            if scope_numbers and scope_numbers.not_read:
+                items = [NUMBER_READ_ITEM.format(project=p, reason=why) for p, why in scope_numbers.not_read]
+                clauses.append(SHARED_NUMBERS_NOT_READ.format(projects=named(items)))
+    if share.rejected:
+        clauses.append(SHARED_CONSUMERS_REJECTED[share.rejected > 1].format(count=share.rejected))
+    return EXCERPT_SEPARATOR.join(clauses)
+
+
+def check_reservation(
+    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None
+) -> dict | None:
+    """§3.10(c): a reservation at most half used with at least
+    `RESERVATION_IDLE_MIN_INSTANCES` idle. A shared one's excerpt also names
+    who may consume it (`shared_reservation_clause`), split against
+    `scope_projects`, the install's declared scope, when the run has one.
+    `scope_numbers` is called only for a flagged reservation with a numeric
+    consumer to match; the hit then carries `NUMBERS_READ_KEY`."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
@@ -2306,11 +2603,20 @@ def check_reservation(reservation: dict) -> dict | None:
         from fleet_waste import _location_of  # the cost stream's located objects use the same parser
 
         zone = _location_of(reservation)
-        return {
+        excerpt = f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)"
+        wanted = _needs_scope_numbers(reservation, scope_projects)
+        numbers = scope_numbers(wanted) if scope_numbers and wanted else None
+        shared = shared_reservation_clause(reservation, scope_projects, numbers)
+        if shared:
+            excerpt += EXCERPT_SEPARATOR + shared
+        hit = {
             "object": f"Reservation/{zone}:{reservation.get('name', '')}",
-            "excerpt": f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)",
+            "excerpt": excerpt,
             "severity": "major",
         }
+        if numbers is not None:
+            hit[NUMBERS_READ_KEY] = True
+        return hit
     return None
 
 
@@ -4829,7 +5135,19 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     return entry
 
 
-def collect_project(project: str, cluster_regions: set[str], *, run: RunFn) -> dict | None:
+def collect_project(
+    project: str,
+    cluster_regions: set[str],
+    *,
+    run: RunFn,
+    scope_projects: frozenset[str] | None = None,
+    scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+) -> dict | None:
+    """One project's own reads: its reservations and its regional quotas.
+    `scope_projects` is the install's declared scope (`shared_reservation_scope`),
+    which a shared reservation's consumers are split against, and
+    `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
+    number."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -4892,8 +5210,10 @@ def collect_project(project: str, cluster_regions: set[str], *, run: RunFn) -> d
             # §3.10 does not flag non-production.
             if is_non_production(reservation.get("name", ""), reservation.get("resourceLabels")):
                 continue
-            for hit in [check_reservation(reservation)]:
+            for hit in [check_reservation(reservation, scope_projects, scope_numbers)]:
                 if hit:
+                    if hit.pop(NUMBERS_READ_KEY, False):
+                        hit["command"] = f"{shlex.join(res_argv)}{CHAIN_SEPARATOR}{PROJECT_NUMBER_READ_SHOWN}"
                     candidates.append(_emit("reservation-mismatch-risk", hit))
     if quota_records and not failed_regions:
         commands.append({"check": "quota-exhaustion-risk", **next(iter(quota_records.values()))})
@@ -4923,6 +5243,25 @@ def collect_project(project: str, cluster_regions: set[str], *, run: RunFn) -> d
     if limitations:
         entry["limitations"] = "; ".join(limitations)
     return entry
+
+
+def shared_reservation_scope(cli_project: str | None) -> frozenset[str] | None:
+    """The projects a shared reservation's consumers count as inside the fleet
+    against: the install's declared scope, the members it could read, the
+    ones it could not (`--scope-unread`), and the declared Shared VPC hosts
+    the sweep does not cover (`--scope-network-hosts`), which are all inside
+    it.
+    None, so the consumers are listed unsplit, when the sweep is not the
+    declared scope as the fleet_scope tool handed it: no scope declared, the
+    flags missing, a `--project` run, or the unresolved-scope row, under which
+    the members are what is unknown (`DeclaredScope.sweep_is_declared`).
+
+    Which reservations are read is another matter: a host's own are read only
+    when `spec.scope.projects` lists it, since `spec.scope.sharedVpcHosts`
+    sweeps the host's service projects and not the host."""
+    if not declared_scope.sweep_is_declared(cli_project):
+        return None
+    return frozenset(declared_scope.projects or ()) | frozenset(p for p, _ in declared_scope.unread) | frozenset(declared_scope.network_hosts)
 
 
 def _before(deadline: float) -> bool:
@@ -5040,6 +5379,11 @@ def collect_fleet(
             not_running_dr_clusters.append(dr_meta)
     readable = [p for p in projects if p not in enumeration_failed]
 
+    consumer_scope = shared_reservation_scope(project)
+    consumer_numbers = (
+        ScopeNumberLookup(consumer_scope, frozenset(p for p, _ in declared_scope.unread), run, deadline) if consumer_scope is not None else None
+    )
+
     # A quota or a reservation belongs to a project rather than to a cluster,
     # and a project with no cluster can still hold a reservation nobody uses
     # (§3.10), so every readable project gets its project-scoped reads. They
@@ -5053,7 +5397,7 @@ def collect_fleet(
         # whose only cluster is not running does not hold "no cluster".
         regions = {region_of(c["location"]) for c in (*enumerated[p][0], *enumerated[p][1]) if c.get("location")}
         try:
-            return (collect_project(p, regions, run=run),)
+            return (collect_project(p, regions, run=run, scope_projects=consumer_scope, scope_numbers=consumer_numbers),)
         except Exception as exc:  # noqa: BLE001 — see crashed_project_error
             return crashed_project_error(p, exc)
 
@@ -5216,7 +5560,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(report, indent=2))
         return 0
-    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters, args.scope_network_hosts)
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     manifest = collect_fleet(

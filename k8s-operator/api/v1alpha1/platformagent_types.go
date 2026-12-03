@@ -632,7 +632,9 @@ type TeamsSpec struct {
 	// +optional
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
-	// AllowAllUsers allows any authenticated tenant user to interact with the bot.
+	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+	// The check is on the conversation's tenant, not each sender's, so in a shared channel or a
+	// group chat a member of another organization is admitted too.
 	// When false (default), users not listed in allowedUsers are rejected.
 	// +kubebuilder:default=false
 	// +optional

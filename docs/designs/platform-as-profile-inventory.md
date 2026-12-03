@@ -30,7 +30,7 @@ Path shorthands:
 An AgentProfile is a stateless, time-boxed worker for bus tasks.
 
 - **Pods.** A warm-pool Deployment per interactive tier, or a Job per task. Each pod has one `worker` container: wa/ driving the Claude Code binary from the Agent SDK. Its config dir and transcript are deleted after each task, and it has emptyDirs only, no PVC. `lifecycle.activeDeadlineSeconds` is required, so it can't run daemons. AP:116-258, `wa/profile.go:237-250`.
-- **No pod extras.** No Secrets, sidecars, custom env, initContainers, volumes, Service or ingress. Egress is DNS, NATS, LiteLLM and the broker only.
+- **No pod extras.** No Secrets, sidecars, custom env, initContainers, volumes, Service or ingress. A worker routed through `<agent>-kube-proxy` gets three operator-set variables and a read-only mount of that proxy's CA ConfigMap. Egress is DNS, NATS, LiteLLM and the broker only, plus `<agent>-kube-proxy` once it admits profile workers.
 - **Identity.** One operator-made ServiceAccount per tier, with no RBAC and no Workload Identity annotation; RBAC only by naming an existing ServiceAccount in `spec.identity`. `op/agentprofile_identities.go:121-126`.
 - **How work arrives.** Tasks come from the dispatcher, which is on by default (`op/platformagent_a2a_dispatcher.go:108-115`); the comment at `op/agentschedule_controller.go:48-51` saying otherwise is stale. The worker publishes events on its own task, and publishes and subscribes only the topics listed in `spec.bus`, with no wildcards. Writes are limited to `shared.*` and `agent.<self>.*` (`a2a/authcallout/profile_narrowing.go:150`).
 
