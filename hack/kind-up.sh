@@ -109,8 +109,8 @@ fi
 # ─── Chart ───────────────────────────────────────────────────────────────────
 # harness.location=kind tells the operator there is no GKE cluster: the
 # credential proxy uses the cluster it runs in. No gVisor; no PodMonitoring
-# (LiteLLM's is switched off, the gateway's follows the cluster and kind serves
-# no such API); one small LiteLLM replica.
+# (every PodMonitoring knob follows the cluster and kind serves no such API);
+# one small LiteLLM replica.
 log "installing the chart"
 helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/charts/kube-agents" \
   --namespace "${NAMESPACE}" --create-namespace \
@@ -118,9 +118,10 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-string "platformAgent.deployment.image.repository=kind.local/platform-agent" --set-string "platformAgent.deployment.image.tag=${AGENT_TAG}" \
   --set-string "platformAgent.deployment.image.pullPolicy=IfNotPresent" \
   --set-string "agentSandbox.image.repository=kind.local/agent-sandbox" --set-string "agentSandbox.image.tag=${SANDBOX_TAG}" \
-  --set-string "platformAgent.harness.projectId=kind" --set-string "platformAgent.harness.location=kind" --set-string "platformAgent.harness.clusterName=kind" \
-  --set "platformAgent.deployment.availability.runtimeClassName=" \
+  --set-string "platformAgent.harness.projectId=kind" --set-string "platformAgent.harness.location=kind" --set-string "platformAgent.harness.clusterName=${CLUSTER_NAME}" \
+  --set "platformAgent.harness.experimental.shellSandbox.runtimeClassName=" \
   --set "platformAgent.harness.hermes.dashboardEnabled=false" \
+  --set "platformAgent.harness.tuning.busReplicas=1" \
   --set "platformAgent.credentials.create=true" \
   --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
   --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${GEMINI_API_KEY}" \
@@ -128,7 +129,7 @@ helm --kube-context "${CONTEXT}" upgrade --install kube-agents "${REPO_ROOT}/cha
   --set-file "platformAgent.credentials.data.SANDBOX_SSH_PUBLIC_KEY=${KEY_DIR}/id_sandbox.pub" \
   --set-string "litellm.modelProvider=gemini" --set-string "litellm.modelDefaultName=gemini-3.7-flash" --set "litellm.replicaCount=1" \
   --set-string "litellm.resources.requests.memory=256Mi" --set-string "litellm.resources.limits.memory=1Gi" \
-  --set "litellm.podMonitoring=false" --set "litellm.podDisruptionBudget.enabled=false" --set "litellm.topologySpread.enabled=false" \
+  --set "litellm.podDisruptionBudget.enabled=false" --set "litellm.topologySpread.enabled=false" \
   --set "operator.podDisruptionBudget.enabled=false" --set "operator.topologySpread.enabled=false" \
   --wait --timeout 15m
 
@@ -169,6 +170,6 @@ kube-agents is up in kind cluster '${CLUSTER_NAME}' (context ${CONTEXT}). To run
 
   export AGENT_CLUSTER_CONTEXT=${CONTEXT} PLATFORM_AGENT_TOKEN=${API_SERVER_KEY}
   export JUDGE_PROVIDER=gemini JUDGE_MODEL=gemini-3.7-flash AGENT_API_KEY="\${GEMINI_API_KEY}"
-  export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=kind
+  export BENCH_TF_ROOT=./tf PROJECT_ID=kind CLUSTER_NAME=${CLUSTER_NAME}
   cd bench && uv sync && uv run devops-bench ./tasks/chat-routing-own-cluster-namespaces --agent-type kubeagents
 EOF

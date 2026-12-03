@@ -10,9 +10,11 @@ commands that do touch the network are driven through a single recorded seam
 (audit_report.run_cmd) plus stubs for credential minting.
 """
 
+import base64
 import contextlib
 import copy
 import fnmatch
+import hashlib
 import importlib.util
 import io
 import argparse
@@ -46,7 +48,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 import audit_report  # noqa: E402
 import credential_proxy_client  # noqa: E402
 import gitops_workspace  # noqa: E402
+import no_live_google_auth  # noqa: E402
+import no_live_kubectl  # noqa: E402
 import providers  # noqa: E402
+import report_status  # noqa: E402
 import vcs_broker  # noqa: E402
 import vcs_client  # noqa: E402
 import workspace_paths  # noqa: E402
@@ -55,6 +60,36 @@ import workspace_paths  # noqa: E402
 # need not each carry a manifest; the guard's own tests put this back.
 REAL_COLLECTOR_AUDITS = audit_report.COLLECTOR_AUDITS
 SKILL_ROOT = Path(__file__).resolve().parents[1]
+
+
+def setUpModule():
+    # No test here reaches a cluster: a read of the state ConfigMap that a test
+    # leaves unstubbed is unreadable, and any other kubectl found on PATH fails
+    # the module.
+    global _NO_KUBECTL
+    _NO_KUBECTL = no_live_kubectl.install()
+    # Nor does one load google.auth. The collectors that this module starts as child processes
+    # open a Cloud Monitoring session with `google.auth.default()`. In a child that has the
+    # library, the guard's variable makes that fail at once; a child without it fails at the import.
+    global _NO_GOOGLE_AUTH
+    _NO_GOOGLE_AUTH = no_live_google_auth.install()
+
+
+def tearDownModule():
+    try:
+        _NO_GOOGLE_AUTH.uninstall()
+    finally:
+        _NO_KUBECTL.uninstall()
+
+
+class TestNoLiveKubectl(unittest.TestCase):
+    def test_no_test_in_this_module_can_reach_a_cluster(self):
+        no_live_kubectl.assert_in_force(self, _NO_KUBECTL)
+
+
+class TestNoLiveGoogleAuth(unittest.TestCase):
+    def test_no_test_in_this_module_can_load_google_auth(self):
+        no_live_google_auth.assert_in_force(self, _NO_GOOGLE_AUTH)
 
 
 def skill_text() -> str:
@@ -82,6 +117,8 @@ DECLARING_AUDIT = "obtainability-audit"
 # is the patch stream.
 NON_DECLARING_AUDIT = "ai-security-audit"
 NOW = datetime(2026, 8, 1, 9, 30, tzinfo=timezone.utc)
+# The stamp a later `start` leaves in the run record (`a_later_start_lands_after_the_staleness_check`).
+LATER_START = "2099-01-01T00:00:00Z"
 # How far the run-record stamp may sit from wall-clock and still be this run's.
 # Wide enough for a loaded CI worker, narrow enough that a hardcoded date fails.
 STAMP_TOLERANCE_SECONDS = 300
@@ -229,6 +266,16 @@ NUMBER_WORDS = {
             "twenty-two",
             "twenty-three",
             "twenty-four",
+            "twenty-five",
+            "twenty-six",
+            "twenty-seven",
+            "twenty-eight",
+            "twenty-nine",
+            "thirty",
+            "thirty-one",
+            "thirty-two",
+            "thirty-three",
+            "thirty-four",
         )
     )
 }
@@ -527,6 +574,11 @@ BROKER_GIT_ENV = {
     "GIT_COMMITTER_EMAIL": "test@example.com",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_SYSTEM": os.devnull,
+    # The default from Git 3.0, on every git the broker runs here: a call that
+    # takes a bare repository from its working directory fails.
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "safe.bareRepository",
+    "GIT_CONFIG_VALUE_0": "explicit",
 }
 
 
@@ -716,6 +768,8 @@ class Recorder:
         self.cwds: list[str | None] = []
         # The payload each forge call carried, None for a command.
         self.payloads: list[dict | None] = []
+        # The (verb, target) of each forge call: the finding it named for the post-merge check.
+        self.targets: list[tuple[str, dict | None]] = []
         self.replies = replies or {}
         self.failures = failures or {}
         # What `identity` answers for each comment author, filled from the
@@ -757,8 +811,9 @@ class Recorder:
                 return CompletedProcess(cmd, 0, payload, "")
         return CompletedProcess(cmd, 0, "", "")
 
-    def forge(self, verb, payload, repository=None):
-        """`vcs_client.forge`, answered from `replies` and `failures`."""
+    def forge(self, verb, payload, repository=None, target=None):
+        """`vcs_client.forge`, answered from `replies` and `failures`; a `target` lands in `targets`."""
+        self.targets.append((verb, target))
         payload = {k: v for k, v in dict(payload).items() if v is not None}
         if repository is not None:
             payload["repository"] = repository
@@ -1065,6 +1120,10 @@ class BaseTestCase(unittest.TestCase):
                 # The sweep is on unless a test says otherwise: a host with the
                 # switch off would otherwise fail every auto-promotion test.
                 audit_report.AUTO_PROMOTE_ENV: "",
+                # No ledger scope unless a test sets one: a host with the GKE
+                # identity exported would put the suite on the scoped path.
+                **{name: "" for name in audit_report.SCOPE_IDENTITY_ENVS},
+                audit_report.LEDGER_SCOPE_ENV: "",
             },
         )
         env.start()
@@ -1095,10 +1154,12 @@ class BaseTestCase(unittest.TestCase):
         self.patch_attr("SCRATCH_DIR", str(self.tmp_path / "scratch"))
 
     @staticmethod
-    def forge_through_recorder(verb, payload, repository=None):
+    def forge_through_recorder(verb, payload, repository=None, target=None):
         recorder = audit_report.run_cmd
         if not isinstance(recorder, Recorder):
             raise AssertionError(f"forge {verb} called with no Recorder installed")
+        if target:
+            return recorder.forge(verb, payload, repository=repository, target=target)
         return recorder.forge(verb, payload, repository=repository)
 
     def issue_list(self, number=42, url="https://github.com/acme/fleet/issues/42"):
@@ -1224,6 +1285,30 @@ class BaseTestCase(unittest.TestCase):
                 *argv_extra,
             ]
         )
+
+    def a_later_start_lands_after_the_staleness_check(self):
+        """Make a later `start` rewrite the run record as soon as `finish`'s
+        `findings_predate_run` has passed (#4268). Returns the start the
+        record holds now, as an envelope carries it."""
+        record = Path(audit_report.run_record_path_for(AUDIT))
+        own = json.loads(record.read_text())[audit_report.RUN_RECORD_STARTED_KEY]
+        real = audit_report.findings_predate_run
+
+        def next_start_lands_after_the_check(*args, **kwargs):
+            stale_since = real(*args, **kwargs)
+            data = json.loads(record.read_text())
+            data[audit_report.RUN_RECORD_STARTED_KEY] = LATER_START
+            record.write_text(json.dumps(data))
+            return stale_since
+
+        self.patch_attr("findings_predate_run", next_start_lands_after_the_check)
+        return datetime.fromtimestamp(audit_report._utc_seconds(own), timezone.utc).isoformat()
+
+    def assert_the_envelope_keeps_its_runs_start(self, envelope, own):
+        """The later start landed in the run record, and `envelope` carries `own`."""
+        record = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text())
+        self.assertEqual(record[audit_report.RUN_RECORD_STARTED_KEY], LATER_START, "the later start did not land")
+        self.assertEqual(envelope[audit_report.ENVELOPE_STARTED_KEY], own)
 
     def git_add_calls(self, recorder):
         # "add" is not at a fixed index: the harness passes git-level flags
@@ -1370,6 +1455,73 @@ class HarnessTestCase(BaseTestCase):
 # --------------------------------------------------------------------------- #
 # Rendering
 # --------------------------------------------------------------------------- #
+
+
+class TestEnvelopeStartedAt(BaseTestCase):
+    """The report-store envelope names when its run opened (#4268), so a reader
+    can refuse a report from a run that started before its own window."""
+
+    NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
+    RECORD_STAMP = "2026-11-10T10:00:00Z"
+    RECORD_ISO = "2026-11-10T10:00:00+00:00"
+    NOTE_EPOCH = datetime(2026, 11, 10, 11, 0, tzinfo=timezone.utc).timestamp()
+    NOTE_ISO = "2026-11-10T11:00:00+00:00"
+
+    def setUp(self):
+        super().setUp()
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+
+    def write_record(self, audit=AUDIT):
+        Path(audit_report.run_record_path_for(AUDIT)).write_text(
+            json.dumps({"audit": audit, audit_report.RUN_RECORD_STARTED_KEY: self.RECORD_STAMP})
+        )
+
+    def write_note(self):
+        Path(audit_report.inflight_path_for(AUDIT)).write_text(
+            json.dumps({"audit": AUDIT, audit_report.INFLIGHT_STARTED_KEY: self.NOTE_EPOCH})
+        )
+
+    def test_the_run_record_names_the_start_over_the_note(self):
+        self.write_record()
+        self.write_note()
+        self.assertEqual(audit_report.run_started_iso(AUDIT, self.NOW), self.RECORD_ISO)
+
+    def test_the_record_outlives_a_released_note(self):
+        self.write_record()
+        self.assertEqual(audit_report.run_started_iso(AUDIT, self.NOW), self.RECORD_ISO)
+
+    def test_the_note_stands_in_when_there_is_no_record(self):
+        self.write_note()
+        self.assertEqual(audit_report.run_started_iso(AUDIT, self.NOW), self.NOTE_ISO)
+
+    def test_another_streams_record_is_not_this_runs(self):
+        self.write_record(audit="obtainability-audit")
+        self.assertIsNone(audit_report.run_started_iso(AUDIT, self.NOW))
+
+    def test_a_record_that_does_not_parse_falls_back_to_the_note(self):
+        Path(audit_report.run_record_path_for(AUDIT)).write_text("{not json")
+        self.write_note()
+        self.assertEqual(audit_report.run_started_iso(AUDIT, self.NOW), self.NOTE_ISO)
+
+    def test_nothing_to_read_is_none(self):
+        self.assertIsNone(audit_report.run_started_iso(AUDIT, self.NOW))
+
+    def test_the_envelope_carries_the_start(self):
+        self.write_record()
+        envelope = audit_report.report_envelope(
+            AUDIT,
+            {},
+            {},
+            self.NOW,
+            repo="acme/fleet",
+            issue_number=None,
+            ledger_body="",
+            new_ids=[],
+            resolved_ids=[],
+            rendered_ids=[],
+        )
+        self.assertEqual(envelope[audit_report.ENVELOPE_STARTED_KEY], self.RECORD_ISO)
+        self.assertEqual(envelope["finished_at"], self.NOW.isoformat())
 
 
 class TestRenderBody(unittest.TestCase):
@@ -2779,9 +2931,11 @@ class TestAuditCatalogue(unittest.TestCase):
                 "github-repo-watcher",
                 "eod-event-watcher-daily-report",
                 "stall-watch",
+                "post-merge-check",
                 "kanban-workspace-gc",
                 "session-retention",
                 "kanban-board-health",
+                "kanban-block-recheck",
                 "findings-morning-nudge",
                 "chat-delivery-watch",
                 "feedback-prompt",
@@ -3221,6 +3375,8 @@ class TestAuditCatalogue(unittest.TestCase):
         for audit_id, spec in sorted(audit_report.AUDITS.items()):
             with self.subTest(audit=audit_id):
                 self.assertIn(audit_id, jobs, f"{audit_id} has no cron job")
+                # `start` works out "scheduled" for the run-start record by
+                # itself (#6812), so the prompt does not pass it there.
                 phrase = (
                     "pass --scheduled to precheck and finish"
                     if audit_id in PRECHECK_STREAMS
@@ -3640,7 +3796,7 @@ class TestAuditCatalogue(unittest.TestCase):
         """Drift SOP must instruct declaring non-configurable facets in checks_not_applicable."""
         sop = self.sop_dir() / audit_report.AUDITS["fleet-consistency-drift"].sop
         text = sop.read_text(encoding="utf-8")
-        self.assertIn("eleven §4 facets marked _Standard cohorts only_", text)
+        self.assertIn("thirteen §4 facets marked _Standard cohorts only_", text)
         self.assertIn("reads as complete at eight of eight", text)
         self.assertIn("logging-components", text)
         self.assertIn("monitoring-components", text)
@@ -3682,6 +3838,9 @@ class TestAuditCatalogue(unittest.TestCase):
                 "managed-prometheus",
                 "logging-components",
                 "monitoring-components",
+                "boot-disk",
+                "kubelet-config",
+                "kubelet-cpu-cfs-quota",
             ],
         }
         for audit_id, checks in expected_na_checks.items():
@@ -5038,12 +5197,16 @@ class TestNewMarker(HarnessTestCase):
         def cost(f):
             return len("\n".join(audit_report.render_finding(f))) + 2 + len(str(f["id"])) + 3
 
-        # Room for both unmarked; marking the first leaves no room for the second.
+        # Room for both unmarked; marking the first demotes the second from full.
         budget = sum(cost(f) for f in both)
-        _, omitted = audit_report.select_rendered_findings(both, budget)
-        self.assertEqual(omitted, [])
-        _, omitted = audit_report.select_rendered_findings(both, budget, new_ids={str(finding["id"])})
-        self.assertEqual(len(omitted), 1)
+        full, listed, omitted = audit_report.split_findings_for_body(both, budget)
+        self.assertEqual(len(full), 2)
+        self.assertEqual(listed + omitted, [])
+        full, listed, omitted = audit_report.split_findings_for_body(
+            both, budget, new_ids={str(finding["id"])}
+        )
+        self.assertEqual(len(full), 1)
+        self.assertEqual(len(listed) + len(omitted), 1)
 
 
 class TestFinishClean(HarnessTestCase):
@@ -5911,7 +6074,10 @@ class TestStart(HarnessTestCase):
         note = Path(audit_report.inflight_path_for(AUDIT))
         self.assertNotIn(str(note.parent), self.err)
         self.assertIn("a lease on the stream, not a process", self.err)
-        self.assertEqual(set(json.loads(note.read_text())), {"audit", "started_at"})
+        # The run id (#6812) names the run for its run-start record, not a
+        # process, and the refusal never prints it.
+        self.assertEqual(set(json.loads(note.read_text())), {"audit", "started_at", "run_id"})
+        self.assertNotIn(json.loads(note.read_text())["run_id"], self.err)
         # Refused means refused: the other run's note is still there.
         self.assertTrue(note.is_file())
         # There is no flag past the guard. The CLI had `--takeover` until
@@ -6446,6 +6612,213 @@ class TestStart(HarnessTestCase):
 # --------------------------------------------------------------------------- #
 
 
+class TestRunStartRecord(HarnessTestCase):
+    """`start` writes a run-start record and `finish` marks its own run's done (#6812)."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch_attr("findings_path_for", lambda audit_id: str(self.tmp_path / f"findings_{audit_id}.json"))
+        self.patch_attr("run_record_path_for", lambda audit_id: str(self.tmp_path / f"run_{audit_id}.json"))
+        self.patch_attr("declarations_path_for", lambda audit_id: str(self.tmp_path / f"declarations_{audit_id}.json"))
+        audit_report._RUN_START_LOGGED.clear()
+        self.addCleanup(audit_report._RUN_START_LOGGED.clear)
+        self.harness.replies = {"issue-list": self.issue_list()}
+        # No cron run unless a test names one, wherever the suite runs from.
+        env = patch.dict(os.environ, {"HERMES_CRON_RUN": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def as_cron_run(self, name):
+        """This process is one Hermes cron run's command, as session-command.sh exports it."""
+        env = patch.dict(os.environ, {"HERMES_CRON_RUN": name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def records(self, repo="acme/fleet"):
+        directory = self.store_dir(repo=repo) / report_status.RUN_STARTS_DIR
+        if not directory.is_dir():
+            return {}
+        return {path.stem: json.loads(path.read_text()) for path in directory.glob("*.json")}
+
+    def unfinished(self):
+        return report_status.unfinished_run_of(str(self.reports_dir), AUDIT, "acme/fleet")
+
+    def as_task(self, task_id, trigger=None):
+        """This process holds a task credential naming `task_id`, as a profile worker does,
+        with `trigger` as its `nats.trigger` claim when given."""
+        token = self.tmp_path / "task-token"
+        nats = {"task": task_id}
+        if trigger is not None:
+            nats["trigger"] = trigger
+        claims = base64.urlsafe_b64encode(json.dumps({"nats": nats}).encode()).decode().rstrip("=")
+        token.write_text(f"e30.{claims}.sig")
+        env = patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: str(token)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_start_records_the_run_and_finish_marks_it_done(self):
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        note = json.loads(Path(audit_report.inflight_path_for(AUDIT)).read_text())
+        records = self.records()
+        self.assertEqual([note["run_id"]], list(records))
+        record = records[note["run_id"]]
+        self.assertTrue(note["run_id"].startswith(audit_report.RUN_ID_LOCAL_PREFIX))
+        self.assertIs(record["scheduled"], True)
+        self.assertNotIn("done_at", record)
+        # Running: readers say the last run did not finish, beside the report.
+        self.assertEqual(note["run_id"], self.unfinished()["run_id"])
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0, self.err)
+        record = self.records()[note["run_id"]]
+        self.assertEqual(note["run_id"], record["run_id"])
+        self.assertIsInstance(record["done_at"], str)
+        self.assertTrue(record["outcome"])
+        self.assertIsNone(self.unfinished())
+
+    def test_a_run_started_by_hand_is_recorded_not_scheduled(self):
+        # The shell, no cron run, no task credential, no flag: a run a person asked for.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        (record,) = self.records().values()
+        self.assertTrue(record["run_id"].startswith(audit_report.RUN_ID_LOCAL_PREFIX))
+        self.assertIs(record["scheduled"], False)
+
+    def test_a_hermes_cron_run_is_recorded_scheduled_without_the_flag(self):
+        # Rule (a): HERMES_CRON_RUN, or a cwd under <home>/cron/runs/<name>,
+        # the detection the run id uses. No prompt passes --scheduled.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        self.as_cron_run("job_7c1e2a_e1")
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        (record,) = self.records().values()
+        self.assertTrue(record["run_id"].startswith(audit_report.RUN_ID_CRON_PREFIX))
+        self.assertIs(record["scheduled"], True)
+        # Only the run directory, as in the agent pod.
+        self.as_cron_run("")
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        directory = (self.tmp_path / "home/cron/runs/job_7c1e2a_e2").resolve()
+        directory.mkdir(parents=True)
+        os.chdir(directory)
+        self.assertTrue(audit_report.run_is_scheduled())
+        os.chdir(here)
+        self.assertFalse(audit_report.run_is_scheduled())
+
+    def test_a_profile_task_under_a_builtin_schedule_is_recorded_scheduled_without_the_flag(self):
+        # Rule (b): the task credential carries a builtin schedule's trigger.
+        self.as_task("task-sched", trigger={"name": f"schedule/{AUDIT}", "origin": "builtin", "stream": AUDIT})
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        self.assertIs(self.records()["task-sched"]["scheduled"], True)
+        # A task with no trigger, or one that is not a builtin schedule's, is not scheduled.
+        for trigger in (None, {"name": "slack", "origin": "builtin"}, {"name": f"schedule/{AUDIT}", "origin": "user"}):
+            with self.subTest(trigger=trigger):
+                self.as_task("task-other", trigger=trigger)
+                self.assertFalse(audit_report.run_is_scheduled())
+        # The flag is still taken as an override.
+        self.assertTrue(audit_report.run_is_scheduled(True))
+
+    def test_a_run_that_never_finished_reads_as_unfinished(self):
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        # Its finish died on the forge: nothing was published, and the record
+        # keeps no done mark.
+        self.harness.failures = {"issue-update": 1, "issue-create": 1}
+        self.assertEqual(self.run_finish(make_doc(), declined(make_doc())), 1, self.err)
+        unfinished = self.unfinished()
+        self.assertEqual("the last run did not finish", unfinished["note"])
+        self.assertTrue(unfinished["scheduled"])
+
+    def test_a_dry_run_marks_nothing(self):
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        self.assertEqual(self.run_finish(make_doc(findings=[]), argv_extra=("--dry-run",)), 0, self.err)
+        (record,) = self.records().values()
+        self.assertNotIn("done_at", record)
+
+    def test_a_profile_task_is_its_own_run_and_a_late_finish_marks_only_its_own(self):
+        self.as_task("task-old")
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        self.as_task("task-new")
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        self.assertEqual({"task-old", "task-new"}, set(self.records()))
+        # The older task's finish lands after the newer one started.
+        self.as_task("task-old")
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0, self.err)
+        records = self.records()
+        self.assertIn("done_at", records["task-old"])
+        self.assertNotIn("done_at", records["task-new"])
+        self.assertEqual("task-new", self.unfinished()["run_id"])
+
+    def test_a_cron_shell_run_marks_only_its_own_record_after_a_newer_start(self):
+        # Two Hermes cron runs of the stream in the shell: the older outlived
+        # its lease, and the newer run's `start` took the in-flight note over.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        older, newer = ("cron-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+                        for name in ("job_7c1e2a_e1", "job_7c1e2a_e2"))
+        self.as_cron_run("job_7c1e2a_e1")
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        note = Path(audit_report.inflight_path_for(AUDIT))
+        stale = json.loads(note.read_text())
+        self.assertEqual(older, stale["run_id"])
+        stale["started_at"] -= audit_report.INFLIGHT_TTL_SECONDS + 1
+        note.write_text(json.dumps(stale))
+        self.as_cron_run("job_7c1e2a_e2")
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+        self.assertEqual(newer, json.loads(note.read_text())["run_id"])
+        # The older run's `finish`, now: it marks its own record, not the
+        # note's, so the newer run still reads as running.
+        self.as_cron_run("job_7c1e2a_e1")
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0, self.err)
+        records = self.records()
+        self.assertEqual({older, newer}, set(records))
+        self.assertIn("done_at", records[older])
+        self.assertNotIn("done_at", records[newer])
+        self.assertEqual(newer, self.unfinished()["run_id"])
+
+    def test_a_cron_run_id_comes_from_the_variable_or_the_run_directory(self):
+        want = "cron-" + hashlib.sha256(b"job_7c1e2a_e1").hexdigest()[:16]
+        self.as_cron_run("job_7c1e2a_e1")
+        self.assertEqual(want, audit_report.cron_run_id())
+        self.assertRegex(want, report_status.RUN_ID_RE)
+        # In the agent pod only the directory is there: read as session-command.sh reads it.
+        self.as_cron_run("")
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        for sub, expected in (
+            ("home/cron/runs/job_7c1e2a_e1", want),
+            ("home/cron/runs/job_7c1e2a_e1/sub/dir", want),
+            ("home/cron/other", None),
+            ("home/cron/runs/bad name", None),
+        ):
+            with self.subTest(cwd=sub):
+                directory = (self.tmp_path / sub).resolve()
+                directory.mkdir(parents=True, exist_ok=True)
+                os.chdir(directory)
+                self.assertEqual(expected, audit_report.cron_run_id())
+                os.chdir(here)
+        # A hand-started shell run has none, and `start` makes a random id.
+        self.assertTrue(audit_report.new_run_id().startswith(audit_report.RUN_ID_LOCAL_PREFIX))
+
+    def test_a_first_run_makes_no_store_for_its_record(self):
+        self.harness.replies = {"issue-list": {"issues": []}}
+        self.assertFalse(self.store_dir().exists())
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        self.assertFalse(self.store_dir().exists())
+        self.assertNotIn("run-start", self.err)
+
+    def test_a_store_that_refuses_the_record_never_stops_the_run(self):
+        # An older broker or listener refuses the name (404 or 400): `start`
+        # says so once and goes on, and `finish` marks nothing and says nothing.
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        refusal = report_status.ReportStoreUnavailable("the report store is unavailable: HTTP 404 (not_found)", 404)
+        with patch.object(report_status, "write_run_start", side_effect=refusal), patch.object(
+            report_status, "read_run_start", side_effect=refusal
+        ):
+            self.assertEqual(self.run_main(["start", "--audit", AUDIT, "--scheduled"]), 0, self.err)
+            self.assertEqual(1, self.err.count("does not take run-start records yet"))
+            self.assertEqual(self.run_finish(make_doc(findings=[])), 0, self.err)
+        self.assertNotIn("not marked done", self.err)
+
+
 class TestDryRun(BaseTestCase):
     """No credential or repo-root stubs here on purpose: --dry-run must not need them."""
 
@@ -6669,7 +7042,7 @@ class TestDeclaredIntent(BaseTestCase):
                 self.validate(doc)
 
     def test_a_stream_without_a_declared_intent_step_rejects_the_list(self):
-        # Five streams have no declared-intent step. A worker on one of them that writes a
+        # The streams with no declared-intent step. A worker on one of them that writes a
         # `declared` list has misread a step that does not exist for it, and a
         # hostile document has found a stream with no rule to break; both are
         # rejected whole rather than admitted because the check is on the
@@ -6681,7 +7054,7 @@ class TestDeclaredIntent(BaseTestCase):
             if not spec.declarable
         ]
         self.assertIn(NON_DECLARING_AUDIT, silent)
-        self.assertEqual(len(silent), len(audit_report.AUDITS) - 4)
+        self.assertEqual(len(silent), len(audit_report.AUDITS) - 7)
         for audit_id in silent:
             with self.subTest(audit=audit_id):
                 doc = make_doc(audit=audit_id, findings=[])
@@ -7732,6 +8105,461 @@ class TestCostDeclaredShapes(HarnessTestCase):
                 self.assertIn("never a roll-up", str(caught.exception))
 
 
+class TestStockoutDeclaredShapes(HarnessTestCase):
+    """The stockout stream's one posture: a zone-locked pool. The pool at its ceiling shares the slug and stays a finding."""
+
+    STOCKOUT = "stockout-prevention"
+    CLUSTER = "acme-prod/us-east1-b/prod-us-east"
+    PROJECT = "project/acme-prod"
+    # The two arms as fleet_stockout.py's check_single_zone_nodepool spells
+    # them; a pool matching both carries both clauses, joined.
+    ZONE_LOCKED = "single-zone (['us-east1-b']), autoscaling enabled, no NAP, tainted (seeded-role), so no other pool is counted as its fallback"
+    AT_CEILING = "at its autoscaling ceiling: 9/10 live nodes (90% of maxNodeCount 10 x 1 zone), zones ['us-east1-b']"
+
+    def _pool_finding(self, fid, obj, excerpt):
+        return make_finding(fid=fid, check="single-zone-nodepool", severity="major", cluster=self.CLUSTER, namespace="", obj=obj, excerpt=excerpt, command="gcloud container node-pools list --cluster=prod-us-east --location=us-east1-b --project=acme-prod --format=json", remediation={"kind": "manual", "note": "a human decides"})
+
+    def _quota_finding(self):
+        return make_finding(fid="quota", check="quota-exhaustion-risk", severity="critical", cluster=self.PROJECT, namespace="", obj="Quota/us-east1:CPUS", excerpt="CPUS at 95% of its limit", command="gcloud compute regions describe us-east1 --project=acme-prod --format=json(quotas)", remediation={"kind": "manual", "note": "a human decides"})
+
+    def _doc(self, findings):
+        clusters = [
+            {"name": self.CLUSTER, "location": "us-east1-b", "project": "acme-prod", "checks_run": list(audit_report.audit_target_checks(self.STOCKOUT, self.CLUSTER))},
+            {"name": self.PROJECT, "location": "-", "project": "acme-prod", "checks_run": list(audit_report.audit_target_checks(self.STOCKOUT, self.PROJECT))},
+        ]
+        return audit_report.validate_findings(make_doc(findings=findings, audit=self.STOCKOUT, clusters=clusters), self.STOCKOUT)
+
+    def _declaration(self, obj, check="single-zone-nodepool", **extra):
+        return {"check": check, "namespace": "", "object": obj, "repo": "acme/fleet", "path": "knowledge/zonal-pools.md", "excerpt": "x", **extra}
+
+    def test_the_declarable_set_is_the_zone_locked_pool(self):
+        # Pinned as a literal: the catalogue test only checks the set is a
+        # subset of the roster, and a fault slipping in would pass it.
+        self.assertEqual(audit_report.audit_declarable_checks(self.STOCKOUT), frozenset({"single-zone-nodepool"}))
+        for fault in ("quota-exhaustion-risk", "autoscaler-out-of-resources", "ccc-no-ondemand-floor", "dangling-compute-class", "spot-scarcity-risk", "capacity-buffer-not-ready"):
+            self.assertNotIn(fault, audit_report.audit_declarable_checks(self.STOCKOUT))
+
+    def test_a_declaration_moves_the_zone_locked_pool_and_not_one_at_its_ceiling(self):
+        # One note names three pools and a quota. The zone-locked pool moves;
+        # the pool at its ceiling and the pool matching both arms stay, each
+        # said on stderr; the quota is never looked up.
+        locked = self._pool_finding("locked", "NodePool/zonal-batch", self.ZONE_LOCKED)
+        ceiling = self._pool_finding("ceiling", "NodePool/regional-web", self.AT_CEILING)
+        both = self._pool_finding("both", "NodePool/zonal-full", f"{self.ZONE_LOCKED}; {self.AT_CEILING}")
+        doc = self._doc([locked, ceiling, both, self._quota_finding()])
+        declarations = [self._declaration(obj) for obj in ("NodePool/zonal-batch", "NodePool/regional-web", "NodePool/zonal-full")]
+        declarations.append(self._declaration("Quota/us-east1:CPUS", check="quota-exhaustion-risk"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = audit_report.apply_declarations(doc, declarations)
+        self.assertEqual([f["object"] for f in moved], ["NodePool/zonal-batch"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["NodePool/regional-web", "NodePool/zonal-full", "Quota/us-east1:CPUS"])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["NodePool/zonal-batch"])
+        self.assertEqual(err.getvalue().count("DECLARATION NOT APPLIED"), 2)
+        self.assertIn("at its autoscaling ceiling", err.getvalue())
+        self.assertIn("SOP §3.9", err.getvalue())
+        self.assertIn("acme/fleet:knowledge/zonal-pools.md stands and the finding publishes", err.getvalue())
+
+    def test_the_manifest_route_declares_a_zone_locked_candidate_and_not_one_at_its_ceiling(self):
+        locked = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-batch", "severity": "major", "excerpt": self.ZONE_LOCKED}
+        full = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-full", "severity": "major", "excerpt": f"{self.ZONE_LOCKED}; {self.AT_CEILING}"}
+        manifest = {"clusters": [{"name": self.CLUSTER, "candidates": [locked, full]}]}
+        doc = self._doc([])
+        declarations = [self._declaration("NodePool/zonal-batch"), self._declaration("NodePool/zonal-full")]
+        with contextlib.redirect_stderr(io.StringIO()):
+            added = audit_report.declare_collector_candidates(doc, declarations, manifest)
+        self.assertEqual(added, [audit_report._shorten_id(audit_report.derive_finding_id(locked))])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["NodePool/zonal-batch"])
+
+    def test_an_incomplete_search_withholds_both_arms_and_publishes_the_faults(self):
+        # The withhold cannot tell the arms apart without reading the excerpt
+        # and errs toward holding, as it does for `hpa-cannot-scale`.
+        locked = self._pool_finding("locked", "NodePool/zonal-batch", self.ZONE_LOCKED)
+        ceiling = self._pool_finding("ceiling", "NodePool/regional-web", self.AT_CEILING)
+        doc = self._doc([locked, ceiling, self._quota_finding()])
+        doc.pop(audit_report.DECLARED_INTENT_SEARCHED_KEY, None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            withheld = audit_report.withhold_unsearched_postures(doc, None)
+        self.assertEqual(sorted(f["object"] for f in withheld), ["NodePool/regional-web", "NodePool/zonal-batch"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["Quota/us-east1:CPUS"])
+        # The coverage-gap sentence says why a fault sits among the withheld
+        # postures, as it does for the hpa dangling-target fault.
+        gap = audit_report._declared_intent_gap(doc)
+        self.assertIn("single-zone-nodepool at its autoscaling ceiling shares its slug", gap)
+        # And the ledger body's rendering of the same gap carries the footnote,
+        # so an operator is not told the held-back fault is a posture.
+        body = "\n".join(audit_report._render_declared_intent_search(doc))
+        self.assertIn("`single-zone-nodepool` at its autoscaling ceiling is a fault", body)
+        self.assertIn("NodePool/regional-web", body)
+
+    def test_the_validator_rejects_a_declared_fault_and_an_object_that_is_not_a_pool(self):
+        doc = self._doc([])
+        doc["declared"] = [make_declared(check="single-zone-nodepool", cluster=self.CLUSTER, namespace="", obj="NodePool/zonal-batch", title="zonal-batch stays in one zone by design", repo="acme/fleet", path="knowledge/zonal-pools.md", excerpt="x")]
+        audit_report.validate_findings(copy.deepcopy(doc), self.STOCKOUT)
+        for fault in ("quota-exhaustion-risk", "autoscaler-out-of-resources", "spot-scarcity-risk", "ccc-missing-fallbacks"):
+            with self.subTest(fault):
+                doc["declared"][0]["check"] = fault
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.STOCKOUT)
+                self.assertIn("declared[0].check", str(cm.exception))
+                self.assertIn("fault, not a posture", str(cm.exception))
+        doc["declared"][0]["check"] = "single-zone-nodepool"
+        for obj in ("Cluster/prod-us-east", "Deployment/web", "ComputeClass/zonal"):
+            with self.subTest(obj):
+                doc["declared"][0]["object"] = obj
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.STOCKOUT)
+                self.assertIn("declared[0].object", str(cm.exception))
+                self.assertIn("nodepool", str(cm.exception))
+
+    def test_an_expired_declaration_leaves_the_pool_a_finding_and_a_standing_one_moves_it(self):
+        # Dates judged against the run's start day; pinned with the clock
+        # pinned beside it, so the test reads neither live.
+        run_day = date(2026, 11, 9)
+        self.patch_attr("run_start_day", lambda audit_id: run_day)
+        self.patch_attr("_today_utc", lambda: run_day)
+        yesterday = (run_day - timedelta(days=1)).strftime(audit_report.DECLARATION_EXPIRES_FORMAT)
+        next_year = (run_day + timedelta(days=365)).strftime(audit_report.DECLARATION_EXPIRES_FORMAT)
+        locked = self._pool_finding("locked", "NodePool/zonal-batch", self.ZONE_LOCKED)
+        ceiling = self._pool_finding("ceiling", "NodePool/regional-web", self.AT_CEILING)
+        doc = self._doc([locked, ceiling])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NodePool/zonal-batch", expires=yesterday), self._declaration("NodePool/regional-web", expires=yesterday)])
+        self.assertEqual(moved, [])
+        lapsed, held = doc["findings"]
+        self.assertEqual(lapsed[audit_report.EXPIRED_DECLARATION_FIELD]["path"], "knowledge/zonal-pools.md")
+        self.assertEqual(lapsed[audit_report.EXPIRED_DECLARATION_FIELD]["expires"], yesterday)
+        # A lapsed note is reported only against a posture it did cover: the
+        # pool at its ceiling was never covered, so it carries no line.
+        self.assertNotIn(audit_report.EXPIRED_DECLARATION_FIELD, held)
+        self.assertEqual(err.getvalue().count("DECLARATION EXPIRED"), 1)
+        doc = self._doc([self._pool_finding("locked", "NodePool/zonal-batch", self.ZONE_LOCKED)])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NodePool/zonal-batch", expires=next_year)])
+        self.assertEqual([f["object"] for f in moved], ["NodePool/zonal-batch"])
+        self.assertEqual(doc["declared"][0]["declaration"]["expires"], next_year)
+
+    def test_the_arm_marks_are_the_collectors_prefixes(self):
+        # The join reads the arm off the excerpt the collector writes, so each
+        # prefix's two copies are pinned to each other and to what
+        # check_single_zone_nodepool produces for a zone-locked pool and for
+        # one at its ceiling; a rewording on one side alone fails here.
+        import fleet_stockout
+
+        self.assertEqual(audit_report.ZONE_LOCKED_ARM_MARK, fleet_stockout.ZONE_LOCKED_ARM_PREFIX)
+        self.assertEqual(audit_report.CEILING_ARM_MARK, fleet_stockout.CEILING_ARM_PREFIX)
+        pool = {"name": "zonal-batch", "locations": ["us-east1-b"], "autoscaling": {"enabled": True, "minNodeCount": 0, "maxNodeCount": 2}, "config": {"machineType": "e2-small", "taints": [{"key": "seeded-role", "value": "zonal", "effect": "NO_SCHEDULE"}]}}
+        locked = fleet_stockout.check_single_zone_nodepool(pool, False, 0)
+        full = fleet_stockout.check_single_zone_nodepool(pool, False, 2)
+        self.assertTrue(audit_report._is_zone_locked_arm(locked), locked)
+        self.assertTrue(audit_report._is_ceiling_arm(full), full)
+        self.assertFalse(audit_report._is_zone_locked_arm(full), full)
+
+    def test_a_hand_written_excerpt_naming_no_arm_is_not_moved(self):
+        # A finding the worker wrote on a cluster the collector could not read
+        # carries the worker's wording; with neither prefix nothing says which
+        # arm it is, and the join errs toward not silencing.
+        prose = self._pool_finding("prose", "NodePool/zonal-batch", "2/2 live nodes, 100% of maxNodeCount 2, in us-east1-b")
+        # The zone-locked prefix counts only where the collector writes it, at
+        # the start: a full pool described in prose that mentions a single
+        # zone later on is still not the posture.
+        trailing = self._pool_finding("trailing", "NodePool/zonal-full", "2/2 live nodes, 100% of maxNodeCount 2, single-zone (us-east1-b) pool cannot grow")
+        doc = self._doc([prose, trailing])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NodePool/zonal-batch"), self._declaration("NodePool/zonal-full")])
+        self.assertEqual(moved, [])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["NodePool/zonal-batch", "NodePool/zonal-full"])
+        self.assertEqual(err.getvalue().count("opens neither 3.9 arm"), 2)
+
+    def test_a_namespace_a_worker_wrote_onto_the_pool_is_folded_before_the_join(self):
+        # The collector files the pool with no namespace and the note writes
+        # `namespace: ""`; a worker's namespace would give the pool a third
+        # identity that neither matches, so the validator empties it
+        # (UNNAMESPACED_CHECKS) and the declaration still joins.
+        stray = make_finding(fid="stray", check="single-zone-nodepool", severity="major", cluster=self.CLUSTER, namespace="kube-system", obj="NodePool/zonal-batch", excerpt=self.ZONE_LOCKED, command="gcloud container node-pools list --cluster=prod-us-east --location=us-east1-b --project=acme-prod --format=json", remediation={"kind": "manual", "note": "a human decides"})
+        doc = self._doc([stray])
+        self.assertEqual(doc["findings"][0]["namespace"], "")
+        self.assertIn("._.nodepool-zonal-batch", doc["findings"][0]["id"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NodePool/zonal-batch")])
+        self.assertEqual([f["object"] for f in moved], ["NodePool/zonal-batch"])
+
+    def test_a_hand_written_declared_entry_for_a_pool_at_its_ceiling_is_refused_against_the_manifest(self):
+        # A `declared[]` entry carries no excerpt, so the validator cannot tell
+        # the arms apart and lets the entry through; its identity would then
+        # enter `known` and keep the collector's at-ceiling candidate off the
+        # ledger. The manifest is where the entry meets the arm: exit 2.
+        full = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-full", "severity": "major", "excerpt": f"{self.ZONE_LOCKED}; {self.AT_CEILING}"}
+        locked = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-batch", "severity": "major", "excerpt": self.ZONE_LOCKED}
+        manifest = {"clusters": [{"name": self.CLUSTER, "candidates": [full, locked]}]}
+        doc = self._doc([])
+        doc["declared"] = [make_declared(check="single-zone-nodepool", cluster=self.CLUSTER, namespace="", obj="NodePool/zonal-full", title="zonal-full stays in one zone by design", repo="acme/fleet", path="knowledge/zonal-pools.md", excerpt="x")]
+        doc = audit_report.validate_findings(doc, self.STOCKOUT)
+        with self.assertRaises(audit_report.ValidationError) as cm:
+            audit_report.reject_declared_ceiling_pools(doc, manifest)
+        self.assertIn("declared[]", str(cm.exception))
+        self.assertIn("NodePool/zonal-full", str(cm.exception))
+        self.assertIn(audit_report.CEILING_ARM_MARK, str(cm.exception))
+        # The same entry for the zone-locked pool stands, and a run without a
+        # manifest has nothing to hold the entry to.
+        doc["declared"][0]["object"] = "NodePool/zonal-batch"
+        self.assertIsNone(audit_report.reject_declared_ceiling_pools(doc, manifest))
+        doc["declared"][0]["object"] = "NodePool/zonal-full"
+        self.assertIsNone(audit_report.reject_declared_ceiling_pools(doc, None))
+
+    def test_remediate_reads_the_collectors_excerpt_before_judging_the_arm(self):
+        # The worker reworded the excerpt of a declared zone-locked pool.
+        # `finish` adopts the collector's wording before the join and lists the
+        # pool under Declared intent; `remediate` reads the same wording and
+        # refuses the id as declared, instead of opening a pull request for a
+        # posture the ledger calls declared.
+        workspace = self.gitops_root / self.STOCKOUT / "acme__fleet"
+        (workspace / ".git").mkdir(parents=True)
+        audit_report.set_workspace(workspace)
+        self.patch_attr("repo_root", lambda: workspace)
+        self.harness.replies = {"issue-list": {"issues": []}}
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        audit_report.write_run_record(self.STOCKOUT, "acme/fleet", [], searched=[f"acme/fleet@{SEARCH_SHA}"], sources=[])
+        audit_report.write_declarations(self.STOCKOUT, "acme/fleet", [self._declaration("NodePool/zonal-batch")])
+        prose = self._pool_finding("prose", "NodePool/zonal-batch", "pool pinned to one zone, autoscaling on, nothing else to fall back to")
+        doc = self._doc([prose])
+        fid = doc["findings"][0]["id"]
+        candidate = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-batch", "severity": "major", "excerpt": self.ZONE_LOCKED, "command": "gcloud container node-pools list --cluster=prod-us-east --location=us-east1-b --project=acme-prod --format=json"}
+        manifest_path = self.tmp_path / "manifest_stockout.json"
+        manifest_path.write_text(json.dumps({"audit": self.STOCKOUT, "clusters": [{"name": self.CLUSTER, "outcome": "collected", "candidates": [candidate]}]}), encoding="utf-8")
+        rc = self.run_main(["remediate", "--audit", self.STOCKOUT, "--findings-file", self.write_findings(doc), "--manifest-file", str(manifest_path), "--finding", fid, "--dry-run", "--repo", "acme/fleet"])
+        self.assertEqual(rc, 2, self.err)
+        self.assertIn("a repository declaration covers this posture", self.err)
+        self.assertNotIn("opens neither 3.9 arm", self.err)
+        # Through the same call site: a `declared[]` entry the worker wrote for
+        # a pool the manifest reports at its ceiling is refused before the join.
+        full = {"check": "single-zone-nodepool", "cluster": self.CLUSTER, "namespace": "", "object": "NodePool/zonal-full", "severity": "major", "excerpt": f"{self.ZONE_LOCKED}; {self.AT_CEILING}", "command": candidate["command"]}
+        manifest_path.write_text(json.dumps({"audit": self.STOCKOUT, "clusters": [{"name": self.CLUSTER, "outcome": "collected", "candidates": [candidate, full]}]}), encoding="utf-8")
+        written = self._doc([self._quota_finding()])
+        written["declared"] = [make_declared(check="single-zone-nodepool", cluster=self.CLUSTER, namespace="", obj="NodePool/zonal-full", title="zonal-full stays in one zone by design", repo="acme/fleet", path="knowledge/zonal-pools.md", excerpt="x")]
+        quota_id = written["findings"][0]["id"]
+        rc = self.run_main(["remediate", "--audit", self.STOCKOUT, "--findings-file", self.write_findings(written), "--manifest-file", str(manifest_path), "--finding", quota_id, "--dry-run", "--repo", "acme/fleet"])
+        self.assertEqual(rc, 2, self.err)
+        self.assertIn("declared[]: NodePool/zonal-full", self.err)
+        self.assertIn(audit_report.CEILING_ARM_MARK, self.err)
+
+
+class TestComputeDeclaredShapes(HarnessTestCase):
+    """The compute stream's one posture: a snapshot kept after its source disk is gone. One arm, one object kind."""
+
+    COMPUTE = "gce-compute-fleet-audit"
+    PROJECT = "project/acme-prod"
+    # The collector's excerpt for 2.5 (compute_fleet_audit.py
+    # check_orphaned_snapshot): the snapshot, its gone source disk and the
+    # server-set timestamp.
+    SNAPSHOT_EXCERPT = '{"name": "legal-hold-2025", "sourceDisk": "ledger-disk", "creationTimestamp": "2025-01-10T09:00:00.000-08:00"}'
+
+    def _snapshot_finding(self, fid="snap", obj="Snapshot/legal-hold-2025", namespace=""):
+        return make_finding(fid=fid, check="orphaned-snapshots", severity="minor", cluster=self.PROJECT, namespace=namespace, obj=obj, excerpt=self.SNAPSHOT_EXCERPT, command="gcloud compute snapshots list --project=acme-prod --format=json", remediation={"kind": "manual", "note": "a human decides"})
+
+    def _startup_finding(self):
+        return make_finding(fid="boot", check="gce-startup-script-status", severity="critical", cluster=self.PROJECT, namespace="", obj="ComputeInstance/us-central1-a/vm-1", excerpt="startup-script exit status 1", command="gcloud compute instances get-serial-port-output vm-1 --zone=us-central1-a --project=acme-prod --port=1", remediation={"kind": "manual", "note": "a human decides"})
+
+    def _doc(self, findings):
+        clusters = [{"name": self.PROJECT, "location": "global", "project": "acme-prod", "checks_run": list(audit_report.audit_target_checks(self.COMPUTE, self.PROJECT))}]
+        return audit_report.validate_findings(make_doc(findings=findings, audit=self.COMPUTE, clusters=clusters), self.COMPUTE)
+
+    def _declaration(self, obj, check="orphaned-snapshots", **extra):
+        return {"check": check, "namespace": "", "object": obj, "repo": "acme/fleet", "path": "knowledge/legal-hold.md", "excerpt": "x", **extra}
+
+    def test_the_declarable_set_is_the_orphaned_snapshot(self):
+        # Pinned as a literal: the catalogue test only checks the set is a
+        # subset of the roster, and a fault slipping in would pass it.
+        self.assertEqual(audit_report.audit_declarable_checks(self.COMPUTE), frozenset({"orphaned-snapshots"}))
+        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom", "node-conntrack-saturation"):
+            self.assertNotIn(fault, audit_report.audit_declarable_checks(self.COMPUTE))
+
+    def test_a_declaration_moves_the_snapshot_and_leaves_the_failed_startup_script(self):
+        # One note names the snapshot and the instance. The snapshot moves;
+        # the failed boot is a fault and is never looked up, whatever the
+        # note says.
+        doc = self._doc([self._snapshot_finding(), self._startup_finding()])
+        declarations = [self._declaration("Snapshot/legal-hold-2025"), self._declaration("ComputeInstance/us-central1-a/vm-1", check="gce-startup-script-status")]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = audit_report.apply_declarations(doc, declarations)
+        self.assertEqual([f["object"] for f in moved], ["Snapshot/legal-hold-2025"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["ComputeInstance/us-central1-a/vm-1"])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["Snapshot/legal-hold-2025"])
+        self.assertEqual(doc["declared"][0]["declaration"]["path"], "knowledge/legal-hold.md")
+        self.assertNotIn("DECLARATION NOT APPLIED", err.getvalue())
+
+    def test_a_scoped_declaration_covers_its_project_alone(self):
+        # `cluster` on the item is the finding's `project/<id>`; a note scoped
+        # to another project leaves this one's snapshot a finding.
+        doc = self._doc([self._snapshot_finding()])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("Snapshot/legal-hold-2025", cluster="project/other-prod")])
+        self.assertEqual(moved, [])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["Snapshot/legal-hold-2025"])
+        doc = self._doc([self._snapshot_finding()])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("Snapshot/legal-hold-2025", cluster=self.PROJECT)])
+        self.assertEqual([f["object"] for f in moved], ["Snapshot/legal-hold-2025"])
+
+    def test_the_manifest_route_declares_a_covered_candidate(self):
+        candidate = {"check": "orphaned-snapshots", "cluster": self.PROJECT, "namespace": "", "object": "Snapshot/legal-hold-2025", "severity": "minor", "excerpt": self.SNAPSHOT_EXCERPT}
+        manifest = {"clusters": [{"name": self.PROJECT, "candidates": [candidate]}]}
+        doc = self._doc([])
+        with contextlib.redirect_stderr(io.StringIO()):
+            added = audit_report.declare_collector_candidates(doc, [self._declaration("Snapshot/legal-hold-2025")], manifest)
+        self.assertEqual(added, [audit_report._shorten_id(audit_report.derive_finding_id(candidate))])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["Snapshot/legal-hold-2025"])
+
+    def test_an_incomplete_search_withholds_the_snapshot_and_publishes_the_faults(self):
+        doc = self._doc([self._snapshot_finding(), self._startup_finding()])
+        doc.pop(audit_report.DECLARED_INTENT_SEARCHED_KEY, None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            withheld = audit_report.withhold_unsearched_postures(doc, None)
+        self.assertEqual([f["object"] for f in withheld], ["Snapshot/legal-hold-2025"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["ComputeInstance/us-central1-a/vm-1"])
+
+    def test_the_validator_rejects_a_declared_fault_and_an_object_that_is_not_a_snapshot(self):
+        doc = self._doc([])
+        doc["declared"] = [make_declared(check="orphaned-snapshots", cluster=self.PROJECT, namespace="", obj="Snapshot/legal-hold-2025", title="legal-hold-2025 is kept under a legal hold by design", repo="acme/fleet", path="knowledge/legal-hold.md", excerpt="x")]
+        audit_report.validate_findings(copy.deepcopy(doc), self.COMPUTE)
+        for fault in ("gce-startup-script-status", "mig-convergence-stalled", "sole-tenant-headroom", "node-conntrack-saturation"):
+            with self.subTest(fault):
+                doc["declared"][0]["check"] = fault
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.COMPUTE)
+                self.assertIn("declared[0].check", str(cm.exception))
+                self.assertIn("fault, not a posture", str(cm.exception))
+        doc["declared"][0]["check"] = "orphaned-snapshots"
+        for obj in ("Disk/ledger-disk", "Project/acme-prod", "ComputeInstance/us-central1-a/vm-1"):
+            with self.subTest(obj):
+                doc["declared"][0]["object"] = obj
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.COMPUTE)
+                self.assertIn("declared[0].object", str(cm.exception))
+                self.assertIn("snapshot", str(cm.exception))
+
+    def test_a_namespace_a_worker_wrote_onto_the_snapshot_is_folded_before_the_join(self):
+        # The collector files the snapshot with no namespace on a project
+        # target and the note writes `namespace: ""`; a worker's namespace
+        # would give the snapshot a second identity, so the validator empties
+        # it (UNNAMESPACED_CHECKS) and the declaration still joins.
+        doc = self._doc([self._snapshot_finding(namespace="default")])
+        self.assertEqual(doc["findings"][0]["namespace"], "")
+        self.assertIn("._.snapshot-legal-hold-2025", doc["findings"][0]["id"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("Snapshot/legal-hold-2025")])
+        self.assertEqual([f["object"] for f in moved], ["Snapshot/legal-hold-2025"])
+
+
+class TestNetworkingDeclaredShapes(HarnessTestCase):
+    """The networking stream's one posture: two peered networks kept at different MTUs. One arm, one object kind."""
+
+    NETWORKING = "gcp-networking-fabric-audit"
+    PROJECT = "project/acme-prod"
+    # The collector's excerpt for 2.4 (networking_audit.py check_mtu_mismatch),
+    # the pair sorted so `default` leads.
+    MTU_EXCERPT = "default mtu=1460 peered with jumbo-storage mtu=8896"
+
+    def _mtu_finding(self, fid="mtu", obj="NetworkPeering/default--jumbo-storage", namespace=""):
+        return make_finding(fid=fid, check="mtu-packet-fragmentation", severity="major", cluster=self.PROJECT, namespace=namespace, obj=obj, excerpt=self.MTU_EXCERPT, command="gcloud compute networks list --project=acme-prod --format=json", remediation={"kind": "manual", "note": "align the MTUs"})
+
+    def _world_open_finding(self):
+        return make_finding(fid="open", check="firewall-world-open-ingress", severity="critical", cluster=self.PROJECT, namespace="", obj="FirewallRule/allow-etcd-anywhere", excerpt="tcp:2379 from 0.0.0.0/0 reaches 1 RUNNING instance with an external address", command="gcloud compute firewall-rules list --project=acme-prod --format=json", remediation={"kind": "manual", "note": "narrow the source range"})
+
+    def _doc(self, findings):
+        clusters = [{"name": self.PROJECT, "location": "-", "project": "acme-prod", "checks_run": list(audit_report.audit_target_checks(self.NETWORKING, self.PROJECT))}]
+        return audit_report.validate_findings(make_doc(findings=findings, audit=self.NETWORKING, clusters=clusters), self.NETWORKING)
+
+    def _declaration(self, obj, check="mtu-packet-fragmentation", **extra):
+        return {"check": check, "namespace": "", "object": obj, "repo": "acme/fleet", "path": "knowledge/jumbo-peering.md", "excerpt": "x", **extra}
+
+    def test_the_declarable_set_is_the_mtu_mismatch(self):
+        # Pinned as a literal: the catalogue test only checks the set is a
+        # subset of the roster, and a fault slipping in would pass it.
+        self.assertEqual(audit_report.audit_declarable_checks(self.NETWORKING), frozenset({"mtu-packet-fragmentation"}))
+        for fault in ("subnet-ip-exhaustion", "cloud-nat-exhaustion", "psc-routing-deadlock", "cloud-armor-false-positive", "firewall-world-open-ingress"):
+            self.assertNotIn(fault, audit_report.audit_declarable_checks(self.NETWORKING))
+
+    def test_a_declaration_moves_the_peering_and_leaves_the_world_open_rule(self):
+        # One note names the peering and the firewall rule. The peering moves;
+        # the rule is a fault and is never looked up, whatever the note says.
+        doc = self._doc([self._mtu_finding(), self._world_open_finding()])
+        declarations = [self._declaration("NetworkPeering/default--jumbo-storage"), self._declaration("FirewallRule/allow-etcd-anywhere", check="firewall-world-open-ingress")]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            moved = audit_report.apply_declarations(doc, declarations)
+        self.assertEqual([f["object"] for f in moved], ["NetworkPeering/default--jumbo-storage"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["FirewallRule/allow-etcd-anywhere"])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["NetworkPeering/default--jumbo-storage"])
+        self.assertEqual(doc["declared"][0]["declaration"]["path"], "knowledge/jumbo-peering.md")
+        self.assertNotIn("DECLARATION NOT APPLIED", err.getvalue())
+
+    def test_a_scoped_declaration_covers_its_project_alone(self):
+        # `cluster` on the item is the finding's `project/<id>`; a note scoped
+        # to another project leaves this one's peering a finding.
+        doc = self._doc([self._mtu_finding()])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NetworkPeering/default--jumbo-storage", cluster="project/other-prod")])
+        self.assertEqual(moved, [])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["NetworkPeering/default--jumbo-storage"])
+        doc = self._doc([self._mtu_finding()])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NetworkPeering/default--jumbo-storage", cluster=self.PROJECT)])
+        self.assertEqual([f["object"] for f in moved], ["NetworkPeering/default--jumbo-storage"])
+
+    def test_the_manifest_route_declares_a_covered_candidate(self):
+        candidate = {"check": "mtu-packet-fragmentation", "cluster": self.PROJECT, "namespace": "", "object": "NetworkPeering/default--jumbo-storage", "severity": "major", "excerpt": self.MTU_EXCERPT}
+        manifest = {"clusters": [{"name": self.PROJECT, "candidates": [candidate]}]}
+        doc = self._doc([])
+        with contextlib.redirect_stderr(io.StringIO()):
+            added = audit_report.declare_collector_candidates(doc, [self._declaration("NetworkPeering/default--jumbo-storage")], manifest)
+        self.assertEqual(added, [audit_report._shorten_id(audit_report.derive_finding_id(candidate))])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["NetworkPeering/default--jumbo-storage"])
+
+    def test_an_incomplete_search_withholds_the_peering_and_publishes_the_faults(self):
+        doc = self._doc([self._mtu_finding(), self._world_open_finding()])
+        doc.pop(audit_report.DECLARED_INTENT_SEARCHED_KEY, None)
+        with contextlib.redirect_stderr(io.StringIO()):
+            withheld = audit_report.withhold_unsearched_postures(doc, None)
+        self.assertEqual([f["object"] for f in withheld], ["NetworkPeering/default--jumbo-storage"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["FirewallRule/allow-etcd-anywhere"])
+
+    def test_the_validator_rejects_a_declared_fault_and_an_object_that_is_not_a_peering(self):
+        doc = self._doc([])
+        doc["declared"] = [make_declared(check="mtu-packet-fragmentation", cluster=self.PROJECT, namespace="", obj="NetworkPeering/default--jumbo-storage", title="jumbo-storage stays at 8896 beside default by design", repo="acme/fleet", path="knowledge/jumbo-peering.md", excerpt="x")]
+        audit_report.validate_findings(copy.deepcopy(doc), self.NETWORKING)
+        for fault in ("subnet-ip-exhaustion", "cloud-nat-exhaustion", "psc-routing-deadlock", "cloud-armor-false-positive", "firewall-world-open-ingress"):
+            with self.subTest(fault):
+                doc["declared"][0]["check"] = fault
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.NETWORKING)
+                self.assertIn("declared[0].check", str(cm.exception))
+                self.assertIn("fault, not a posture", str(cm.exception))
+        doc["declared"][0]["check"] = "mtu-packet-fragmentation"
+        for obj in ("Network/jumbo-storage", "Project/acme-prod", "Subnet/jumbo-a"):
+            with self.subTest(obj):
+                doc["declared"][0]["object"] = obj
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), self.NETWORKING)
+                self.assertIn("declared[0].object", str(cm.exception))
+                self.assertIn("networkpeering", str(cm.exception))
+
+    def test_a_namespace_a_worker_wrote_onto_the_peering_is_folded_before_the_join(self):
+        # The collector files the peering with no namespace on a project
+        # target and the note writes `namespace: ""`; a worker's namespace
+        # would give the pair a second identity, so the validator empties it
+        # (UNNAMESPACED_CHECKS) and the declaration still joins.
+        doc = self._doc([self._mtu_finding(namespace="default")])
+        self.assertEqual(doc["findings"][0]["namespace"], "")
+        self.assertIn("._.networkpeering-default-jumbo-storage", doc["findings"][0]["id"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, [self._declaration("NetworkPeering/default--jumbo-storage")])
+        self.assertEqual([f["object"] for f in moved], ["NetworkPeering/default--jumbo-storage"])
+
+
 class TestDeclaredIntentSearch(HarnessTestCase):
     """`declared_intent_searched`: the record that the §4a step ran, or the postures are withheld.
 
@@ -8191,6 +9019,27 @@ class TestDeclaredIntentSearch(HarnessTestCase):
         )
         self.assertEqual(rc, 0, self.err)
         self.assertEqual(len(self.stdout_json()["prs_opened"]), 1)
+
+    def test_remediate_dates_a_relative_age_in_the_pull_request_body(self):
+        # The direct-ask path renders the same finding text as `finish`, so
+        # it dates a relative age the same way.
+        self.record_run(context=self.CONTEXT)
+        doc = self.doc()
+        for finding in doc["findings"]:
+            finding["impact"] = "The budget last blocked an eviction 5 days ago."
+        findings_file = self.write_findings(doc)
+        fault = derived_id(
+            check="blocking-pdb", namespace="payments", obj="PodDisruptionBudget/payments-db"
+        )
+        rc = self.run_main(
+            ["remediate", "--audit", DECLARING_AUDIT, "--findings-file", findings_file,
+             "--finding", fault]
+        )
+        self.assertEqual(rc, 0, self.err)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        bodies = self.harness.bodies_for("proposal-create")
+        self.assertEqual(len(bodies), 1)
+        self.assertIn(f"5 days ago as of {today}.", bodies[0])
 
     # -- a standing /remediate on a withheld posture ---------------------------
 
@@ -10359,17 +11208,235 @@ class TestRenderBudget(BaseTestCase):
             listed_seen = listed_seen or bool(rendered.listed)
         self.assertTrue(listed_seen, "the sweep never reached a listed body")
 
-    def test_criticals_keep_their_full_blocks_over_names_of_minors(self):
+    def test_criticals_give_up_full_blocks_so_lower_bands_are_named(self):
+        # When every finding can be named alongside all critical full blocks,
+        # criticals keep their full blocks; when not, critical full blocks past
+        # the first yield to one-line names so lower bands stay visible.
+        fits = bulk_findings(5, severity="critical", prefix="c") + bulk_findings(
+            100, prefix="m"
+        )
+        whole = audit_report.render_issue_body(make_doc(findings=fits), generated_at=NOW)
+        self.assertEqual(whole.omitted, [])
+        self.assertEqual({f["severity"] for f in whole.listed}, {"minor"})
+
         criticals = bulk_findings(20, severity="critical", prefix="c")
         minors = bulk_findings(380, prefix="m")
         rendered = audit_report.render_issue_body(
             make_doc(findings=criticals + minors), generated_at=NOW
         )
-        for finding in criticals:
-            self.assertIn(finding["id"], rendered.rendered_ids)
-        self.assertTrue(rendered.listed)
-        self.assertEqual({f["severity"] for f in rendered.listed + rendered.omitted}, {"minor"})
+        self.assertEqual(rendered.omitted, [])
+        self.assertEqual(len(rendered.rendered_ids), len(criticals) + len(minors))
+        self.assertIn(f"<!-- finding:{criticals[0]['id']} -->", rendered.body)
+        self.assertEqual({f["severity"] for f in rendered.listed}, {"critical", "minor"})
         self.assertLessEqual(len(rendered.body), GITHUB_BODY_LIMIT)
+
+        overflow = audit_report.render_issue_body(
+            make_doc(findings=criticals + bulk_findings(600, prefix="m")), generated_at=NOW
+        )
+        for finding in criticals:
+            self.assertIn(finding["id"], overflow.rendered_ids)
+        self.assertEqual({f["severity"] for f in overflow.omitted}, {"minor"})
+        self.assertLessEqual(len(overflow.body), GITHUB_BODY_LIMIT)
+
+    def test_compliance_boundaries_at_80_120_and_300_findings_with_states(self):
+        # Realistic compliance shape (#5052): eight clusters, ~100-char derived
+        # ids, multi-line excerpts, and `states` populated for every finding as
+        # `handle_finish` passes it.
+        clusters = [
+            {
+                "name": f"seeded-cluster-{i}",
+                "location": "us-central1",
+                "project": "acme-prod",
+                "checks_run": [
+                    {
+                        "check": slug,
+                        "command": f"kubectl --context seeded-cluster-{i} get pods -A -o json",
+                    }
+                    for slug in audit_report.AUDITS[AUDIT].checks
+                ],
+            }
+            for i in range(8)
+        ]
+
+        def compliance_doc(n_crit: int, n_maj: int, n_min: int) -> dict:
+            raw: list[dict] = []
+            idx = 0
+            bands = (
+                ("critical", n_crit, "privileged-container"),
+                ("major", n_maj, "default-sa-automount"),
+                ("minor", n_min, "image-floating-tag"),
+            )
+            for sev, count, check in bands:
+                for _ in range(count):
+                    cluster = clusters[idx % len(clusters)]["name"]
+                    ns = f"seeded-workload-ns-{idx:03d}"
+                    obj = f"Deployment/metrics-agent-deploy-{idx:03d}"
+                    raw.append(
+                        make_finding(
+                            fid=f"placeholder-{idx:04d}",
+                            severity=sev,
+                            check=check,
+                            title=f"{obj} in {ns} deviates from the {check} posture baseline",
+                            cluster=cluster,
+                            namespace=ns,
+                            obj=obj,
+                            command=(
+                                f"kubectl --context {cluster} -n {ns} get deployment "
+                                f"metrics-agent-deploy-{idx:03d} -o jsonpath='{{.spec.template.spec}}'"
+                            ),
+                            excerpt="\n".join(
+                                f"container[{k}]: securityContext.privileged=true"
+                                for k in range(18)
+                            ),
+                            remediation={
+                                "kind": "manual",
+                                "path": "",
+                                "note": "Update the workload pod template in the owning manifest.",
+                            },
+                        )
+                    )
+                    idx += 1
+            return audit_report.validate_findings(
+                {"audit": AUDIT, "scope": {"clusters": clusters, "skipped": []}, "findings": raw},
+                AUDIT,
+            )
+
+        for total, counts in ((80, (20, 35, 25)), (120, (30, 50, 40))):
+            with self.subTest(total=total):
+                doc = compliance_doc(*counts)
+                findings = doc["findings"]
+                states = {f["id"]: audit_report.STATE_OPEN for f in findings}
+                rendered = audit_report.render_issue_body(
+                    doc, generated_at=NOW, audit_id=AUDIT, states=states
+                )
+                self.assertEqual(rendered.omitted, [])
+                self.assertEqual(len(rendered.rendered_ids), total)
+                self.assertEqual(
+                    {f["severity"] for f in rendered.listed},
+                    {"critical", "major", "minor"},
+                )
+                locations = audit_report.parse_finding_locations(rendered.body)
+                self.assertEqual(
+                    {fid: loc["object"] for fid, loc in locations.items()},
+                    {f["id"]: f["object"] for f in findings},
+                )
+                if "</details>" not in rendered.body:
+                    self.assertRegex(
+                        rendered.body,
+                        r"The commands behind this run's \d+ check\(s\).*omitted here.*stored report",
+                    )
+                self.assertLessEqual(len(rendered.body), GITHUB_BODY_LIMIT)
+
+        doc_300 = compliance_doc(50, 120, 130)
+        findings_300 = doc_300["findings"]
+        states_300 = {f["id"]: audit_report.STATE_OPEN for f in findings_300}
+        rendered_300 = audit_report.render_issue_body(
+            doc_300, generated_at=NOW, audit_id=AUDIT, states=states_300
+        )
+        self.assertTrue(rendered_300.omitted)
+        crit_ids = {f["id"] for f in findings_300 if f["severity"] == "critical"}
+        self.assertLessEqual(crit_ids, set(rendered_300.rendered_ids))
+        self.assertIn("major", {f["severity"] for f in rendered_300.listed})
+        self.assertNotIn("critical", {f["severity"] for f in rendered_300.omitted})
+        locations_300 = audit_report.parse_finding_locations(rendered_300.body)
+        self.assertEqual(set(locations_300), set(rendered_300.rendered_ids))
+        self.assertRegex(
+            rendered_300.body,
+            r"omitted findings \(\d+ major, \d+ minor\) are the least severe",
+        )
+        self.assertNotIn("</details>", rendered_300.body)
+        self.assertRegex(
+            rendered_300.body,
+            r"The commands behind this run's \d+ check\(s\).*omitted here.*stored report",
+        )
+        self.assertLessEqual(len(rendered_300.body), GITHUB_BODY_LIMIT)
+
+    def test_dropped_check_evidence_notice_survives_omission_and_held_sections(self):
+        # Even when omitted findings AND collector-held rows compete for the
+        # remaining body budget, reserving the dropped-table notice up front
+        # guarantees the notice is never silently dropped.
+        doc = make_doc(findings=bulk_findings(500, severity="minor", prefix="m"))
+        held = [
+            {
+                "id": f"held.prod-us-east.ns.deploy-{i}",
+                "title": f"Held finding {i}",
+                "cluster": "prod-us-east",
+                "namespace": "ns",
+                "object": f"Deployment/held-{i}",
+                "check": "netpol-missing",
+                "commands": ["kubectl get netpol -A"],
+            }
+            for i in range(15)
+        ]
+        rendered = audit_report.render_issue_body(
+            doc, generated_at=NOW, audit_id=AUDIT, held=held
+        )
+        self.assertTrue(rendered.omitted)
+        self.assertNotIn("</details>", rendered.body)
+        self.assertRegex(
+            rendered.body,
+            r"The commands behind this run's \d+ check\(s\).*omitted here.*stored report",
+        )
+        self.assertLessEqual(len(rendered.body), GITHUB_BODY_LIMIT)
+
+        # Even if the guaranteed first finding pushes `spent` past BODY_BUDGET
+        # (while still fitting under MAX_BODY_CHARS), the dropped-table notice
+        # is still emitted.
+        one_finding_doc = make_doc(findings=[bulk_findings(1, severity="critical", prefix="c")[0]])
+        with mock.patch.object(audit_report, "BODY_BUDGET", 1000):
+            squeezed = audit_report.render_issue_body(
+                one_finding_doc, generated_at=NOW, audit_id=AUDIT
+            )
+        self.assertNotIn("</details>", squeezed.body)
+        self.assertRegex(
+            squeezed.body,
+            r"The commands behind this run's \d+ check\(s\).*omitted here.*stored report",
+        )
+        self.assertLessEqual(len(squeezed.body), GITHUB_BODY_LIMIT)
+
+    def test_listed_finding_marks_new_and_charges_it_against_budget(self):
+        self.assertEqual(audit_report.split_findings_for_body([], 1000), ([], [], []))
+        finding = make_finding(fid="f-0001", severity="critical", title="Critical listed finding")
+        plain = audit_report.render_listed_finding(finding)
+        marked = audit_report.render_listed_finding(finding, new=True)
+        self.assertEqual(
+            marked,
+            f"{plain}\n{audit_report.LISTED_CONTINUATION_INDENT}{audit_report.NEW_MARKER}",
+        )
+        body = (
+            f"### Listed without detail (1)\n\n{audit_report.LISTED_SECTION_BEGIN}\n"
+            f"{marked}\n{audit_report.LISTED_SECTION_END}\n"
+        )
+        self.assertEqual(
+            audit_report._listed_locations(body)["f-0001"]["title"],
+            "Critical listed finding",
+        )
+        # Charging `NEW_MARKER` on listed rows keeps the last row out when
+        # marking it pushes it past the remaining budget.
+        items = bulk_findings(3, severity="critical", prefix="c")
+        header = len("\n".join(audit_report._listed_header(len(items)))) + len(
+            "\n" + audit_report.LISTED_SECTION_END
+        )
+        line_cost = lambda f, is_new=False: (
+            len(audit_report.render_listed_finding(f, new=is_new))
+            + 1
+            + len(f["id"])
+            + audit_report.DELTA_SLOT_CHARS
+        )
+        budget = (
+            audit_report._full_row_cost(items[0])
+            + header
+            + line_cost(items[1])
+            + line_cost(items[2])
+        )
+        _, listed_plain, omitted_plain = audit_report.split_findings_for_body(items, budget)
+        self.assertEqual(len(listed_plain), 2)
+        self.assertEqual(omitted_plain, [])
+        _, listed_new, omitted_new = audit_report.split_findings_for_body(
+            items, budget, new_ids={items[1]["id"]}
+        )
+        self.assertEqual(len(listed_new), 1)
+        self.assertEqual(len(omitted_new), 1)
 
     def test_majors_give_up_full_blocks_so_every_minor_is_named(self):
         # The live shape that left 49 minors as a count: the major band's full
@@ -10622,13 +11689,14 @@ class TestRenderBudget(BaseTestCase):
         findings = bulk_findings(3, severity="minor") + bulk_findings(
             2, severity="critical", prefix="c"
         )
-        rendered, omitted = audit_report.select_rendered_findings(findings, 1)
+        rendered, listed, omitted = audit_report.split_findings_for_body(findings, 1)
         self.assertEqual(len(rendered), 1)
         self.assertEqual(rendered[0]["severity"], "critical")
+        self.assertEqual(listed, [])
         self.assertEqual(len(omitted), 4)
 
     def test_at_least_one_finding_always_renders(self):
-        rendered, _ = audit_report.select_rendered_findings(bulk_findings(5), 0)
+        rendered, _, _ = audit_report.split_findings_for_body(bulk_findings(5), 0)
         self.assertEqual(len(rendered), 1)
 
     def test_a_target_late_in_the_alphabet_keeps_a_row_when_the_body_truncates(self):
@@ -10640,13 +11708,15 @@ class TestRenderBudget(BaseTestCase):
         late = [{**f, "cluster": "zulu"} for f in bulk_findings(2, prefix="zulu")]
         findings = early + late
         one = len("\n".join(audit_report.render_finding(early[0]))) + 2 + len(early[0]["id"]) + 3
-        rendered, omitted = audit_report.select_rendered_findings(findings, one * 4)
+        rendered, listed, omitted = audit_report.split_findings_for_body(findings, one * 6)
         clusters = [f["cluster"] for f in rendered]
         self.assertIn("zulu", clusters)
-        self.assertEqual(len(rendered) + len(omitted), len(findings))
-        # The fair-share order decides membership only. Both lists keep the
-        # display order.
+        self.assertLess(len(rendered), len(findings))
+        self.assertEqual(len(rendered) + len(listed) + len(omitted), len(findings))
+        # The fair-share order decides membership only. Every partition keeps
+        # the display order.
         self.assertEqual(rendered, audit_report.sort_findings(rendered))
+        self.assertEqual(listed, audit_report.sort_findings(listed))
         self.assertEqual(omitted, audit_report.sort_findings(omitted))
 
     def test_fair_share_never_moves_a_finding_across_a_severity_band(self):
@@ -10884,12 +11954,13 @@ class TestScopePhrase(BaseTestCase):
 
 
 class TestIndexOverhead(BaseTestCase):
-    """The index is reserved out of the budget, not charged to a finding.
+    """The state index is charged per full-row prefix via `_index_prefix_costs`.
 
-    It replaced a flat per-row allowance of 160 characters that a real id had
-    already outgrown: ids run to 100 characters and the state cell can carry a
-    full pull request URL. Under-reserving spends budget the findings were
-    promised, and the body only fails once it crosses GitHub's hard limit.
+    It replaced both a flat 160-character per-row allowance (outgrown by
+    100-character ids with pull-request URLs) and a worst-case 50-row upfront
+    reservation (which starved overflowing bodies that show only a few full
+    rows). Under-charging spends budget the findings were promised; gating on a
+    truthy state keeps stateless prefixes at zero.
     """
 
     def rendered_table(self, body):
@@ -10908,7 +11979,7 @@ class TestIndexOverhead(BaseTestCase):
             rows.append(line)
         return "\n".join(rows)
 
-    def test_the_reservation_covers_what_the_table_actually_costs(self):
+    def test_prefix_cost_covers_what_the_table_actually_costs_and_gates_on_state(self):
         # Worst realistic row: a 100-character id (the charset ceiling) and a
         # state cell carrying a pull request URL.
         fid = "f" + "-long" * 19 + "-end"
@@ -10917,6 +11988,15 @@ class TestIndexOverhead(BaseTestCase):
             make_finding(fid=f"{fid[:95]}-{i:03d}", severity="critical")
             for i in range(10)
         ]
+        order = audit_report._fair_share_order(audit_report.sort_findings(findings))
+        self.assertEqual(
+            audit_report._index_prefix_costs(order, None, None),
+            [0] * (len(order) + 1),
+        )
+        self.assertEqual(
+            audit_report._index_prefix_costs(order, {order[-1]["id"]: audit_report.STATE_OPEN}, None)[:-1],
+            [0] * len(order),
+        )
         states = {f["id"]: audit_report.STATE_PR_OPEN for f in findings}
         urls = {
             f["id"]: "https://github.com/an-org/a-repository/pull/12345"
@@ -10928,44 +12008,101 @@ class TestIndexOverhead(BaseTestCase):
             states=states,
             pr_urls=urls,
         )
-        reserved = audit_report.index_overhead(findings, states, urls)
-        self.assertGreaterEqual(reserved, len(self.rendered_table(body)))
+        costs = audit_report._index_prefix_costs(order, states, urls)
+        self.assertGreaterEqual(costs[len(order)], len(self.rendered_table(body)))
 
-    def test_the_reservation_bounds_the_table_of_a_fair_share_selection(self):
+    def test_prefix_costs_bound_every_fair_share_selection_including_past_cap(self):
         # A rendered set is a prefix of the fair-share order, not of the
-        # display order. Here the display order puts the short `alpha` rows
-        # first, but a truncated selection alternates alpha and zulu, so the
-        # table shows the wide zulu rows too. The reservation must cover each
-        # table that a selection can show.
+        # display order. Check both display orders — narrow `alpha` ahead of
+        # wide `zulu`, and wide `alpha` ahead of narrow `zulu` — across
+        # selections below, at, and past `MAX_DELTA_ROWS` (`cap + 10 > 50`) so
+        # past-cap eviction (`shown.pop()`) and the overflow row are exercised.
         cap = audit_report.MAX_DELTA_ROWS
-        wide = "z" + "-wide" * 18
-        alpha = [{**f, "cluster": "alpha"} for f in bulk_findings(cap + 10, prefix="a")]
-        zulu = [
-            {**f, "id": f"{wide}-{i:03d}", "cluster": "zulu"}
-            for i, f in enumerate(bulk_findings(cap + 10, prefix="z"))
-        ]
-        findings = alpha + zulu
-        states = {f["id"]: audit_report.STATE_PR_OPEN for f in findings}
-        urls = {f["id"]: "https://github.com/an-org/a-repository/pull/12345" for f in zulu}
-        reserved = audit_report.index_overhead(findings, states, urls)
-        one = len("\n".join(audit_report.render_finding(alpha[0], state=audit_report.STATE_PR_OPEN)))
-        for count in (cap // 2, cap, cap + cap // 2):
-            with self.subTest(count=count):
-                rendered, _ = audit_report.select_rendered_findings(
-                    findings, one * count, states=states, pr_urls=urls
+        for wide_cluster in ("zulu", "alpha"):
+            alpha_base = bulk_findings(cap + 10, prefix="a")
+            zulu_base = bulk_findings(cap + 10, prefix="z")
+            alpha = [
+                {
+                    **f,
+                    "id": f"{'a' + '-wide' * 18}-{i:03d}" if wide_cluster == "alpha" else f["id"],
+                    "cluster": "alpha",
+                }
+                for i, f in enumerate(alpha_base)
+            ]
+            zulu = [
+                {
+                    **f,
+                    "id": f"{'z' + '-wide' * 18}-{i:03d}" if wide_cluster == "zulu" else f["id"],
+                    "cluster": "zulu",
+                }
+                for i, f in enumerate(zulu_base)
+            ]
+            findings = alpha + zulu
+            order = audit_report._fair_share_order(audit_report.sort_findings(findings))
+            states = {f["id"]: audit_report.STATE_PR_OPEN for f in findings}
+            wide_rows = alpha if wide_cluster == "alpha" else zulu
+            urls = {
+                f["id"]: "https://github.com/an-org/a-repository/pull/12345"
+                for f in wide_rows
+            }
+            costs = audit_report._index_prefix_costs(order, states, urls)
+            full_costs = [
+                audit_report._full_row_cost(f, states=states, pr_urls=urls) for f in order
+            ]
+            line_costs = [
+                len(
+                    audit_report.render_listed_finding(
+                        f, state=states.get(f["id"]), pr_url=urls.get(f["id"])
+                    )
                 )
-                table = sum(
-                    len(audit_report._index_row(f, states[f["id"]], urls.get(f["id"]))) + 1
-                    for f in rendered[:cap]
+                + 1
+                + len(f["id"])
+                + audit_report.DELTA_SLOT_CHARS
+                for f in order
+            ]
+            header = len("\n".join(audit_report._listed_header(len(order)))) + len(
+                "\n" + audit_report.LISTED_SECTION_END
+            )
+            for target_full in (cap // 2, cap, cap + 10):
+                budget = (
+                    sum(full_costs[:target_full])
+                    + costs[target_full]
+                    + header
+                    + sum(line_costs[target_full:])
                 )
-                self.assertGreaterEqual(reserved, table)
+                with self.subTest(wide_cluster=wide_cluster, target_full=target_full):
+                    lines, listed, omitted = audit_report._render_findings(
+                        findings, budget, states=states, pr_urls=urls
+                    )
+                    full_count = len(findings) - len(listed) - len(omitted)
+                    self.assertEqual(full_count, target_full)
+                    self.assertEqual(omitted, [])
+                    rendered_table = self.rendered_table("\n".join(lines))
+                    if target_full > cap:
+                        self.assertIn(f"…and {target_full - cap} more below", rendered_table)
+                    self.assertGreaterEqual(costs[full_count], len(rendered_table))
+                    without_states, _, _ = audit_report.split_findings_for_body(
+                        findings, budget
+                    )
+                    self.assertGreaterEqual(len(without_states), full_count)
 
-    def test_the_reservation_bounds_a_table_that_hits_the_row_cap(self):
-        findings = bulk_findings(audit_report.MAX_DELTA_ROWS + 20)
+    def test_prefix_cost_bounds_a_table_that_hits_the_row_cap(self):
+        cap = audit_report.MAX_DELTA_ROWS
+        findings = bulk_findings(cap + 20)
         states = {f["id"]: audit_report.STATE_OPEN for f in findings}
-        reserved = audit_report.index_overhead(findings, states, {})
-        body = render_body(make_doc(findings=findings), generated_at=NOW, states=states)
-        self.assertGreaterEqual(reserved, len(self.rendered_table(body)))
+        order = audit_report._fair_share_order(audit_report.sort_findings(findings))
+        costs = audit_report._index_prefix_costs(order, states, {})
+        all_full_budget = (
+            sum(audit_report._full_row_cost(f, states=states) for f in order)
+            + costs[len(order)]
+        )
+        lines, listed, omitted = audit_report._render_findings(
+            findings, all_full_budget, states=states
+        )
+        self.assertEqual(listed + omitted, [])
+        table = self.rendered_table("\n".join(lines))
+        self.assertIn("…and 20 more below", table)
+        self.assertGreaterEqual(costs[len(order)], len(table))
 
 
 # --------------------------------------------------------------------------- #
@@ -12105,6 +13242,23 @@ class TestAMachineCannotAuthorizeItself(BaseTestCase):
             audit_report.pending_remediate_targets([collaborator_bot]), []
         )
 
+    def test_request_times_keep_each_ids_newest_authorized_request(self):
+        """What `plan_generated_fixes` weighs against a closed pull request: the
+        same requests `start` reports, each with its newest time."""
+        comments = [
+            comment("/remediate a", node_id="IC_1", created_at="2026-10-01T00:00:00Z"),
+            comment("/remediate a\n/remediate b", node_id="IC_2", created_at="2026-10-03T00:00:00Z"),
+            comment("/remediate a", node_id="IC_3", created_at="2026-10-02T00:00:00Z"),
+            comment("/remediate c", association="NONE", login="drive-by", node_id="IC_4"),
+            self.bot("/remediate d", association="MEMBER"),
+            comment("/remediate all", node_id="IC_5"),
+        ]
+        self.assertEqual(
+            audit_report.remediate_request_times(comments),
+            {"a": "2026-10-03T00:00:00Z", "b": "2026-10-03T00:00:00Z"},
+        )
+        self.assertEqual(audit_report.pending_remediate_targets(comments), ["a", "b"])
+
     def test_a_collaborator_bot_is_still_refused_promotion(self):
         collaborator_bot = self.bot("/remediate netpol-missing", association="MEMBER")
         targets, refusals, _, _ = self.parse([collaborator_bot])
@@ -12372,6 +13526,27 @@ class TestOpenRemediationPr(HarnessTestCase):
         # The file the pull request carries comes from the snapshot, not from
         # whatever survived the forced checkout.
         self.assertEqual((self.workspace / self.path).read_bytes(), b"# fix\n")
+
+    def test_create_names_the_finding_of_a_one_finding_no_pdb_group(self):
+        self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
+        self.group = [dict(f, check=audit_report.GENERATED_FIX_CHECK, object="Deployment/web") for f in self.group]
+        self.open_it()
+        [target] = [t for verb, t in self.harness.targets if verb == "proposal-create"]
+        self.assertEqual(target, {"finding_id": self.group[0]["id"], "cluster": "prod-us-east",
+                                  "namespace": "payments", "object": "Deployment/web"})
+
+    def test_create_names_no_target_for_another_check(self):
+        self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
+        self.group = [dict(f, check="no-hpa") for f in self.group]
+        self.open_it()
+        self.assertIn(("proposal-create", None), self.harness.targets)
+
+    def test_remediation_target_only_for_one_no_pdb_finding(self):
+        one = {"id": "no-pdb.c.ns.Deployment/x", "check": "no-pdb", "cluster": "c", "namespace": "ns", "object": "Deployment/x"}
+        self.assertEqual(audit_report.remediation_target([one])["finding_id"], "no-pdb.c.ns.Deployment/x")
+        self.assertIsNone(audit_report.remediation_target([one, dict(one, id="no-pdb.c.ns.Deployment/y")]))
+        self.assertIsNone(audit_report.remediation_target([dict(one, check="no-hpa")]))
+        self.assertIsNone(audit_report.remediation_target([]))
 
     def test_create_carries_all_four_labels(self):
         self.harness.replies = {"proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8")}
@@ -13661,6 +14836,15 @@ class TestRemediateSubcommand(HarnessTestCase):
             },
         )
 
+    def test_an_explain_only_install_is_refused_before_anything_is_cloned(self):
+        # Review: at writeMode none this cloned, was refused at the publish, and
+        # still printed REMEDIATED.
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        self.harness.replies = {"capabilities": {"forge": "github", "writeMode": "none"}}
+        self.assertEqual(self.run_remediate(make_doc(), [derived_id()]), 2)
+        self.assertIn("explain-only", self.err)
+        self.assertEqual(["capabilities"], [call[1] for call in self.harness.calls])
+
     def human_closed_pr_reply(self, doc):
         """A pull request on this finding's own branch, closed by a person."""
         branch = audit_report.group_branch_for(AUDIT, doc["findings"])
@@ -14818,6 +16002,75 @@ class TestCoverageGaps(unittest.TestCase):
 
     def test_a_complete_run_has_no_gaps(self):
         self.assertEqual(audit_report.coverage_gaps(make_doc()), [])
+
+    def test_a_note_is_never_a_gap(self):
+        """`notes` says what a check read but could not see on a target whose
+        checks all ran: the GCE collector's rotated serial consoles, the state
+        of every VM that has run for some weeks. Counted as a gap, it would
+        hold a healthy stream's ledger open for good."""
+        doc = make_doc(
+            clusters=[
+                {
+                    "name": "prod-us-east",
+                    "location": "us-east1",
+                    "project": "acme-prod",
+                    "notes": "startup-script status of 1 instance(s) is not visible: web-1",
+                }
+            ]
+        )
+        self.assertEqual(audit_report.coverage_gaps(doc), [])
+        self.assertEqual(
+            audit_report.scope_notes(doc),
+            ["prod-us-east: startup-script status of 1 instance(s) is not visible: web-1"],
+        )
+
+    def test_a_note_must_be_a_string(self):
+        doc = make_doc(clusters=[{"name": "prod-us-east", "location": "us-east1", "project": "acme-prod", "notes": ["x"]}])
+        with self.assertRaisesRegex(audit_report.ValidationError, "notes"):
+            audit_report.validate_findings(doc, AUDIT)
+
+    def test_notes_are_adopted_from_collected_manifest_targets_only(self):
+        doc = make_doc(
+            clusters=[
+                {"name": "a", "location": "l", "project": "p", "notes": "the model's draft"},
+                {"name": "b", "location": "l", "project": "p"},
+            ]
+        )
+        manifest = {
+            "clusters": [
+                {"name": "a", "outcome": audit_report.MANIFEST_OUTCOME_COLLECTED, "notes": "the collector's note"},
+                {"name": "b", "outcome": "gate-failed", "notes": "not adopted"},
+            ]
+        }
+        self.assertEqual(audit_report.adopt_collector_notes(doc, manifest), ["a"])
+        clusters = {c["name"]: c for c in doc["scope"]["clusters"]}
+        self.assertEqual(clusters["a"]["notes"], "the collector's note")
+        self.assertNotIn("notes", clusters["b"])
+        self.assertEqual(audit_report.adopt_collector_notes(doc, None), [])
+
+    def test_a_stale_note_is_cleared_when_the_collector_has_none(self):
+        """A precheck replays a stored document, so its note can be from an
+        earlier collection. A collected target with no note in this manifest
+        loses it; a target with no collected entry keeps its own."""
+        doc = make_doc(
+            clusters=[
+                {"name": "a", "location": "l", "project": "p", "notes": "an earlier collection's note"},
+                {"name": "b", "location": "l", "project": "p", "notes": "kept: gate-failed"},
+                {"name": "c", "location": "l", "project": "p", "notes": "kept: no entry"},
+            ]
+        )
+        manifest = {
+            "clusters": [
+                {"name": "a", "outcome": audit_report.MANIFEST_OUTCOME_COLLECTED},
+                {"name": "b", "outcome": "gate-failed"},
+            ]
+        }
+        self.assertEqual(audit_report.adopt_collector_notes(doc, manifest), ["a"])
+        clusters = {c["name"]: c for c in doc["scope"]["clusters"]}
+        self.assertNotIn("notes", clusters["a"])
+        self.assertEqual(clusters["b"]["notes"], "kept: gate-failed")
+        self.assertEqual(clusters["c"]["notes"], "kept: no entry")
+        self.assertEqual(audit_report.scope_notes(doc), ["b: kept: gate-failed", "c: kept: no entry"])
 
     def test_an_unrun_check_is_a_gap_even_with_no_limitations(self):
         """The gap prose cannot catch a run that never admits to one."""
@@ -16407,6 +17660,18 @@ class TestFindExistingIssue(HarnessTestCase):
         self.err = err.getvalue()
         return result
 
+    def test_a_ledger_body_that_is_not_a_text_is_a_body_that_did_not_arrive(self):
+        """The broker's GitHub translation gives None for a body that is not a text. The read
+        gives None for it too, which is "the body did not arrive": a run leaves that ledger's
+        body alone. The empty text is a real empty body, which a run can write over."""
+        url = "https://github.com/acme/fleet/issues/42"
+        for body in (None, [["nested"]], {"a": 1}, 7):
+            with self.subTest(body=body):
+                self.harness.replies = {"issue-list": issues_view([{"number": 42, "url": url, "body": body}])}
+                self.assertIsNone(self.find()[2])
+        self.harness.replies = {"issue-list": issues_view([{"number": 42, "url": url, "body": ""}])}
+        self.assertEqual("", self.find()[2])
+
     def test_the_highest_number_wins_so_the_choice_converges(self):
         # Duplicates exist because some run created one — and that run wrote
         # this stream's state into the higher number and linked it from every
@@ -17206,6 +18471,85 @@ class TestContentWorkspaceReachesEveryForge(unittest.TestCase):
         self.assertIn("a retry will not change this", refusal)
 
 
+class TestExplainOnlyInstallTakesNoRemediation(unittest.TestCase):
+    """Review: on an install at writeMode none, remediation cloned per group, and
+    /remediate was answered with a retry the broker would refuse every time."""
+
+    def setUp(self):
+        audit_report._CAPABILITIES.clear()
+        self.addCleanup(audit_report._CAPABILITIES.clear)
+
+    def _broker(self, write_mode):
+        asked = []
+
+        def forge(verb, repo, payload):
+            asked.append(verb)
+            if verb != "capabilities":
+                raise AssertionError(f"{verb} reached the broker on an explain-only install")
+            answer = {"forge": "github", "verbs": ["issue-list"]}
+            if write_mode is not None:
+                answer["writeMode"] = write_mode
+            return answer
+
+        return forge, asked
+
+    def test_none_is_a_refusal_with_no_retry(self):
+        forge, _ = self._broker("none")
+        with patch.object(audit_report, "forge", forge):
+            refusal = audit_report.write_mode_refusal("acme/fleet")
+        self.assertIn("explain-only", refusal)
+        self.assertIn("a retry will not change this", refusal)
+
+    def test_a_misspelt_value_carries_the_brokers_reason(self):
+        def forge(verb, repo, payload):
+            return {"forge": "github", "writeMode": "none", "writeModeDetail": "KUBEAGENTS_WRITE_MODE is set to a value that is neither none nor propose"}
+
+        with patch.object(audit_report, "forge", forge):
+            refusal = audit_report.write_mode_refusal("acme/fleet")
+        self.assertIn("explain-only", refusal)
+        self.assertIn("neither none nor propose", refusal)
+
+    def test_the_reply_to_remediate_names_the_write_mode_and_promises_no_retry(self):
+        forge, _ = self._broker("none")
+        requests = type("R", (), {"targets": ["f1"]})()
+        plan = type("P", (), {"already_open": set(), "superseded": set()})()
+        with patch.object(audit_report, "forge", forge):
+            refusal = audit_report.write_mode_refusal("acme/fleet")
+        outcomes = audit_report._remediation_outcomes(requests, plan, {}, [], "pull request", refusal)
+        self.assertIn("explain-only", outcomes["f1"])
+        self.assertNotIn("will retry", outcomes["f1"])
+
+    def test_promoted_groups_are_not_cloned_at_none(self):
+        forge, asked = self._broker("none")
+        with patch.object(audit_report, "forge", forge):
+            opened = audit_report._open_promoted_prs(
+                "acme/fleet",
+                "compliance-audit",
+                [{"id": "f1"}],
+                ["f1"],
+                {},
+                root=Path("/nonexistent"),
+                issue_number=None,
+                generated_at=datetime(2026, 11, 11, tzinfo=timezone.utc),
+            )
+        self.assertEqual([], opened)
+        self.assertEqual(["capabilities"], asked)
+
+    def test_propose_or_an_older_broker_refuses_nothing(self):
+        for mode in ("propose", None):
+            audit_report._CAPABILITIES.clear()
+            forge, _ = self._broker(mode)
+            with self.subTest(mode=mode), patch.object(audit_report, "forge", forge):
+                self.assertEqual("", audit_report.write_mode_refusal("acme/fleet"))
+
+    def test_an_unreadable_answer_refuses_nothing(self):
+        def forge(verb, repo, payload):
+            raise audit_report.ForgeError("broker down")
+
+        with patch.object(audit_report, "forge", forge):
+            self.assertEqual("", audit_report.write_mode_refusal("acme/fleet"))
+
+
 class TestWorkspaceGetsGitHubsBareSlug(unittest.TestCase):
     """Review: an install with a second forge spells GitHub's repositories
     `github.com/owner/name`, and the declared-intent clone refused that spelling."""
@@ -17706,6 +19050,364 @@ class TestCarryUnchangedFindings(unittest.TestCase):
         ids, _ = self.carry(self.before(), self.before())
         self.assertEqual(ids, [])
 
+    def test_corroboration_monthly_saving_drift_still_carries_wording(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+        }
+        # Single corroboration dict: rolling monthly_saving changes by 1 cent.
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.43 USD/month"},
+            }
+        )
+        now = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: {**base_corr, "monthly_saving": "59.44 USD/month"},
+            },
+        )
+        ids, out = self.carry(before, now)
+        self.assertEqual(ids, [self.FID])
+        self.assertEqual(out["title"], before["title"])
+        self.assertEqual(out["impact"], before["impact"])
+        self.assertEqual(out["recommendation"], before["recommendation"])
+        self.assertEqual(out["remediation"], before["remediation"])
+        # Newly adopted corroboration (including updated monthly_saving) stays intact.
+        self.assertEqual(
+            out["evidence"][audit_report.CORROBORATION_KEY]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+        # List of corroboration dicts: monthly_saving drift in any entry still carries.
+        second_corr = {
+            "name": f"{rec_name}-2",
+            "description": "Resize disk.",
+        }
+        before_list = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.43 USD/month"},
+                    {**second_corr, "monthly_saving": "8.50 USD/month"},
+                ],
+            }
+        )
+        now_list = self.before(
+            title="rewritten title",
+            impact="rewritten impact",
+            recommendation={"action": "rewritten action"},
+            remediation={"kind": "manual", "note": "rewritten note"},
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: [
+                    {**base_corr, "monthly_saving": "59.44 USD/month"},
+                    second_corr,
+                ],
+            },
+        )
+        ids_list, out_list = self.carry(before_list, now_list)
+        self.assertEqual(ids_list, [self.FID])
+        self.assertEqual(out_list["title"], before_list["title"])
+        self.assertEqual(
+            out_list["evidence"][audit_report.CORROBORATION_KEY][0]["monthly_saving"],
+            "59.44 USD/month",
+        )
+
+    def test_corroboration_identity_change_stops_carry(self):
+        rec_name = (
+            "projects/123/locations/us-east4/recommenders/"
+            "google.container.DiagnosisRecommender/recommendations/rec-1"
+        )
+        base_corr = {
+            "recommendation": rec_name,
+            "recommender": "google.container.DiagnosisRecommender",
+            "subtype": "WORKLOAD_OVERPROVISIONED",
+            "description": "Reduce CPU request.",
+            "monthly_saving": "59.43 USD/month",
+        }
+        before = self.before(
+            evidence={
+                "command": "gcloud container node-pools list",
+                "excerpt": "a",
+                audit_report.CORROBORATION_KEY: base_corr,
+            }
+        )
+        for label, new_corr in (
+            ("changed recommendation name", {**base_corr, "recommendation": f"{rec_name}-new"}),
+            ("changed description", {**base_corr, "description": "Reduce memory request."}),
+            (
+                "added corroboration entry",
+                [base_corr, {**base_corr, "recommendation": f"{rec_name}-2"}],
+            ),
+            ("removed corroboration", None),
+        ):
+            with self.subTest(case=label):
+                ev = {"command": "gcloud container node-pools list", "excerpt": "a"}
+                if new_corr is not None:
+                    ev[audit_report.CORROBORATION_KEY] = new_corr
+                now = self.before(
+                    title="fresh title",
+                    impact="fresh impact",
+                    recommendation={"action": "fresh action"},
+                    remediation={"kind": "manual", "note": "fresh note"},
+                    evidence=ev,
+                )
+                ids, out = self.carry(before, now)
+                self.assertEqual(ids, [])
+                self.assertEqual(out["title"], "fresh title")
+                self.assertEqual(out["impact"], "fresh impact")
+                self.assertEqual(out["recommendation"], {"action": "fresh action"})
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": "fresh note"})
+
+
+class TestServiceOwnedRuleCarry(unittest.TestCase):
+    """A carried delete or update of a firewall rule GKE wrote for a Service
+    gives way to this run's text: GKE reconciles the rule back, and SOP §2.6
+    fixes the Service's loadBalancerSourceRanges instead."""
+
+    RULE = "k8s-fw-svc-mgmt-ci1"
+    EXCERPT = (
+        "sourceRanges 0.0.0.0/0 allows tcp:22 (SSH); targetTags ['http-server']; 1 instance(s) visible to the "
+        "audit identity are reachable today: claw; the rule written by GKE for Service(s) bench-svc/bastion; "
+        "network firewall rules only; firewall policies were not read"
+    )
+    DELETE = f"gcloud compute firewall-rules delete {RULE} --project=p --quiet"
+    UPDATE = f"gcloud compute firewall-rules update {RULE} --project=p --source-ranges=35.235.240.0/20"
+    RIGHT = "Set spec.loadBalancerSourceRanges on Service bench-svc/bastion; GKE writes it into the rule."
+
+    def finding(self, note, kind="manual", check="firewall-world-open-ingress", obj=None, excerpt=None, **overrides):
+        finding = {
+            "id": f"{check}.project-p._.firewallrule-{self.RULE}",
+            "check": check,
+            "cluster": "project/p",
+            "object": obj or f"FirewallRule/{self.RULE}",
+            "title": "previous title",
+            "impact": "Any host on the internet can open a TCP connection.",
+            "recommendation": {"action": "Fix it.", "risk": "None."},
+            "remediation": {"kind": kind, "note": note},
+            "evidence": {"command": "gcloud compute firewall-rules list --project=p --format=json",
+                         "excerpt": self.EXCERPT if excerpt is None else excerpt},
+            "severity": "critical",
+        }
+        finding.update(overrides)
+        return finding
+
+    def carry(self, before, now):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            audit_report.carry_unchanged_findings([now], {"findings": [before]})
+        return now, err.getvalue()
+
+    def test_a_carried_delete_or_update_gives_way_to_the_service_fix(self):
+        for wrong in (self.DELETE, self.UPDATE, f"Run `{self.DELETE}` after review.",
+                      f"gcloud beta compute firewall-rules delete other-rule {self.RULE} --project=p"):
+            with self.subTest(wrong=wrong):
+                out, err = self.carry(self.finding(wrong, kind="gcloud"), self.finding(self.RIGHT))
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": self.RIGHT})
+                self.assertIn(f"({audit_report.CARRY_RULE_SERVICE_OWNED_RULE})", err)
+
+    def test_a_carried_delete_stays_when_this_runs_text_also_fails(self):
+        out, err = self.carry(self.finding(self.DELETE, kind="gcloud"), self.finding(self.UPDATE, kind="gcloud"))
+        self.assertEqual(out["remediation"]["note"], self.DELETE)
+        self.assertNotIn("not carried forward", err)
+
+    def test_other_checks_other_rules_and_other_excerpts_are_not_judged(self):
+        shadowed = self.EXCERPT.replace("the rule written by GKE", "the shadowed allow(s) written by GKE")
+        for label, kwargs in (
+            ("health-check DENY", {"check": "firewall-health-check-shadowed", "excerpt": shadowed}),
+            ("orphan", {"check": "firewall-orphaned-cluster-rule"}),
+            ("no Service clause", {"excerpt": "sourceRanges 0.0.0.0/0 allows tcp:22 (SSH)"}),
+            ("another rule", {"obj": "FirewallRule/allow-ssh"}),
+            ("not a firewall rule object", {"obj": "k8s-fw-svc-mgmt-ci1"}),
+        ):
+            with self.subTest(case=label):
+                out, err = self.carry(self.finding(self.DELETE, kind="gcloud", **kwargs),
+                                      self.finding(self.RIGHT, **kwargs))
+                self.assertEqual(out["remediation"]["note"], self.DELETE)
+                self.assertNotIn("not carried forward", err)
+
+    def test_a_list_or_describe_of_the_rule_is_not_judged(self):
+        for read in (f"gcloud compute firewall-rules describe {self.RULE} --project=p",
+                     "gcloud compute firewall-rules list --project=p"):
+            with self.subTest(read=read):
+                out, _ = self.carry(self.finding(read, kind="gcloud"), self.finding(self.RIGHT))
+                self.assertEqual(out["remediation"]["note"], read)
+
+    def test_known_limit_a_carried_delete_in_prose_only_still_carries(self):
+        """A rule reads commands; prose naming the delete has none to read."""
+        prose = f"Delete the {self.RULE} firewall rule."
+        out, _ = self.carry(self.finding(prose), self.finding(self.RIGHT))
+        self.assertEqual(out["remediation"]["note"], prose)
+
+
+class TestCarryRules(unittest.TestCase):
+    """A carried remediation that fails a `CARRY_RULES` rule gives way to this
+    run's, and one that no rule can judge stays."""
+
+    CLUSTER = "acme-prod/us-east4/seeded-c"
+    FLAGS = "--enable-master-authorized-networks --master-authorized-networks"
+    RIGHT = f"gcloud container clusters update seeded-c --location=us-east4 {FLAGS}=<ranges>"
+    REWORDED = f"gcloud container clusters update seeded-c --region us-east4 {FLAGS}=<owner-ranges>"
+
+    def finding(self, note, check="authorized-networks", cluster=CLUSTER, kind="gcloud", **overrides):
+        finding = {
+            "id": f"{check}.c._.cluster-seeded-c",
+            "check": check,
+            "cluster": cluster,
+            "title": "seeded-c has no authorized networks",
+            "impact": "The control plane answers every address.",
+            "recommendation": {"action": "Enable authorized networks.", "risk": "None."},
+            "remediation": {"kind": kind, "note": note},
+            "evidence": {"command": "gcloud container clusters list", "excerpt": "a"},
+            "severity": "critical",
+        }
+        finding.update(overrides)
+        return finding
+
+    def carry(self, before, now):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ids = audit_report.carry_unchanged_findings([now], {"findings": [before]})
+        return ids, now, err.getvalue()
+
+    def assert_kept(self, note, **kwargs):
+        """The previous note stays, and the run log does not name a rule."""
+        before = self.finding(note, title="previous title", **kwargs)
+        _, out, err = self.carry(before, self.finding(self.REWORDED, **kwargs))
+        self.assertEqual(out["remediation"]["note"], note)
+        self.assertEqual(out["title"], "previous title")
+        self.assertNotIn("not carried forward", err)
+
+    def assert_replaced(self, note, rule, **kwargs):
+        """This run's pair is published; title and impact still carry."""
+        before = self.finding(
+            note, title="previous title", recommendation={"action": "Previous action."}, **kwargs
+        )
+        now = self.finding(self.REWORDED, **kwargs)
+        ids, out, err = self.carry(before, now)
+        self.assertEqual(out["remediation"]["note"], self.REWORDED)
+        self.assertEqual(out["recommendation"]["action"], "Enable authorized networks.")
+        self.assertEqual(out["title"], "previous title")
+        self.assertEqual(ids, [now["id"]])
+        self.assertIn(f"{now['id']}: the previous run's remediation is not carried forward ({rule}).", err)
+        self.assertNotIn("gcloud", err)
+
+    def test_a_right_command_for_the_same_cluster_is_kept(self):
+        self.assert_kept(self.RIGHT)
+        self.assert_kept(self.RIGHT.replace("--location=us-east4", "--location us-east4 --project=acme-prod"))
+
+    def test_a_command_for_another_cluster_is_replaced(self):
+        for wrong in (
+            self.RIGHT.replace("seeded-c", "seeded-a"),
+            self.RIGHT.replace("us-east4", "us-west1"),
+            self.RIGHT + " --project=acme-dev",
+            f"{self.RIGHT}\n{self.RIGHT.replace('seeded-c', 'seeded-a')}",
+            f"# Close the endpoint.\n$ {self.RIGHT.replace('seeded-c', 'seeded-a')}",
+        ):
+            with self.subTest(wrong=wrong):
+                self.assert_replaced(wrong, audit_report.CARRY_RULE_OTHER_CLUSTER, check="release-channel")
+
+    def test_a_wrong_command_in_a_manual_note_or_the_recommendation_is_replaced(self):
+        wrong = self.RIGHT.replace("seeded-c", "seeded-a")
+        before = self.finding(f"Run `{wrong}` in a change window.", kind="manual", check="release-channel")
+        now = self.finding("Ask the owner.", kind="manual", check="release-channel")
+        _, out, _ = self.carry(before, now)
+        self.assertEqual(out["remediation"]["note"], "Ask the owner.")
+        for field in audit_report.COMMAND_BEARING_RECOMMENDATION_FIELDS:
+            with self.subTest(field=field):
+                before = self.finding(self.RIGHT, recommendation={field: f"Run `{wrong}`."})
+                _, out, _ = self.carry(before, self.finding(self.REWORDED))
+                self.assertEqual(out["remediation"]["note"], self.REWORDED)
+
+    def test_the_note_before_the_route_cut_is_read(self):
+        wrong = self.RIGHT.replace("seeded-c", "seeded-a")
+        before = self.finding("See the route note.", check="release-channel")
+        before["remediation"][audit_report.ROUTE_UNCUT_NOTE_FIELD] = wrong
+        _, out, _ = self.carry(before, self.finding(self.REWORDED, check="release-channel"))
+        self.assertEqual(out["remediation"], {"kind": "gcloud", "note": self.REWORDED})
+
+    def test_a_command_the_rule_cannot_judge_is_kept(self):
+        update = "gcloud container clusters update"
+        for note in (
+            f"{update} <C> --location=<L> --project=<PROJECT> {self.FLAGS}=<CIDR>",
+            f"{update} $CLUSTER --location $LOCATION {self.FLAGS}=${{RANGES}}",
+            f"{update} seeded-c --location=us-east4 --project=123456789012 {self.FLAGS}=<ranges>",
+            f"{update} seeded-a {self.FLAGS}=<ranges>",
+            f"{update} projects/acme-prod/locations/us-east4/clusters/seeded-c --location=us-east4",
+            f"{update} SEEDED-C --location=US-EAST4 --project=Acme-Prod",
+            f"{update} seeded-a --location=us-west1 {self.FLAGS}=<ranges the cluster's own owner approves>",
+            "gcloud container node-pools update pool-1 --cluster=seeded-a --location=us-west1",
+            "Update seeded-a in us-west1 with gcloud container clusters update.",
+        ):
+            with self.subTest(note=note):
+                self.assert_kept(note)
+
+    def test_a_scope_that_is_not_one_cluster_is_kept(self):
+        wrong = self.RIGHT.replace("seeded-c", "seeded-a")
+        for cluster in ("project/acme-prod", "seeded-c", ""):
+            with self.subTest(cluster=cluster):
+                self.assert_kept(wrong, cluster=cluster, check="release-channel")
+
+    def test_a_literal_range_where_the_sop_leaves_it_to_the_owner_is_replaced(self):
+        for value in (
+            "=203.0.113.0/24",
+            " 203.0.113.0/24",
+            "=<ranges>,203.0.113.7",
+            '="198.51.100.0/24,203.0.113.0/24"',
+            "=2001:db8::/32",
+        ):
+            with self.subTest(value=value):
+                note = self.RIGHT.replace("=<ranges>", value)
+                self.assert_replaced(note, audit_report.CARRY_RULE_OWNER_VALUE)
+
+    def test_a_range_the_owner_rule_does_not_cover_is_kept(self):
+        literal = self.RIGHT.replace("<ranges>", "203.0.113.0/24")
+        self.assert_kept(literal, check="release-channel")
+        # `public-control-plane` has no row; its carried command still gets its repair.
+        before = self.finding(literal, check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
+        now = self.finding(self.REWORDED, check=audit_report.PUBLIC_CONTROL_PLANE_CHECK)
+        _, out, _ = self.carry(before, now)
+        self.assertEqual(
+            out["remediation"]["note"], f"{literal} {audit_report.GOOGLE_CLOUD_ACCESS_FLAG}"
+        )
+        self.assert_kept(self.RIGHT.replace("<ranges>", "<CIDR/len>,<X>/32"))
+        self.assert_kept(f"{self.RIGHT}  # not 203.0.113.0/24, which is a peer's")
+        self.assert_kept(f"{self.RIGHT} --cluster-ipv4-cidr=10.0.0.0/14")
+
+    def test_the_previous_pair_stays_when_this_runs_pair_fails_too(self):
+        previous = self.RIGHT.replace("<ranges>", "203.0.113.0/24")
+        mine = self.RIGHT.replace("<ranges>", "198.51.100.0/24")
+        _, out, err = self.carry(self.finding(previous), self.finding(mine))
+        self.assertEqual(out["remediation"]["note"], previous)
+        self.assertNotIn("not carried forward", err)
+
+    def test_a_previous_remediation_validation_would_refuse_is_not_carried(self):
+        for remediation in ({"kind": "script", "note": "x"}, {"note": "x"}, {"kind": "manual", "note": 7}):
+            with self.subTest(remediation=remediation):
+                before = self.finding("x", title="previous title", remediation=remediation)
+                _, out, _ = self.carry(before, self.finding("Ask the owner.", kind="manual"))
+                self.assertEqual(out["remediation"], {"kind": "manual", "note": "Ask the owner."})
+                self.assertEqual(out["title"], "previous title")
+
+    def test_a_previous_remediation_with_no_note_is_still_carried(self):
+        before = self.finding("x", remediation={"kind": "manual"})
+        _, out, _ = self.carry(before, self.finding("Ask the owner.", kind="manual"))
+        self.assertEqual(out["remediation"], {"kind": "manual", "note": ""})
+
 
 class TestCarryUnchangedFindingsInFinish(HarnessTestCase):
     """`finish` reads the previous run's document and keeps its wording, in a
@@ -17796,6 +19498,25 @@ class TestCarryUnchangedFindingsInFinish(HarnessTestCase):
         body = self.harness.forge_calls("issue-create")[0]["body"]
         self.assertIn(self.OLD_TITLE, body)
         self.assertNotIn(self.NEW_TITLE, body)
+
+    def test_a_previous_command_for_another_cluster_is_not_published(self):
+        cluster = "acme-prod/us-east4/prod-us-east"
+        update = "gcloud container clusters update {} --location=us-east4 --enable-network-policy"
+
+        def finding(title, name):
+            return make_finding(
+                title=title, cluster=cluster, remediation={"kind": "gcloud", "note": update.format(name)}
+            )
+
+        before = finding(self.OLD_TITLE, "prod-us-west")
+        before["id"] = derived_id(cluster=cluster)
+        self.store({"findings": [before]})
+        rc = self.run_finish(make_doc(findings=[finding(self.NEW_TITLE, "prod-us-east")]), ["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertIn(self.OLD_TITLE, self.out)
+        self.assertIn(update.format("prod-us-east"), self.out)
+        self.assertNotIn("prod-us-west", self.out)
+        self.assertIn(f"not carried forward ({audit_report.CARRY_RULE_OTHER_CLUSTER})", self.err)
 
     def test_changed_evidence_publishes_the_new_wording(self):
         self.store(self.previous(excerpt="an older excerpt"))
@@ -21978,6 +23699,116 @@ class TestDraftFindings(BaseTestCase):
         )
         self.assertEqual(json.loads(out.read_text())["findings"][0]["check"], "netpol-missing")
 
+    def draft(self, *extra):
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(self.manifest()), encoding="utf-8")
+        self.out = self.err = ""
+        return self.run_main(["draft", "--audit", AUDIT, "--manifest-file", str(path), *extra])
+
+    def test_the_draft_goes_to_the_findings_path_and_not_through_the_worker(self):
+        """With no --out the document is on disk where `finish` reads it, and the
+        output is a status line: a document printed to stdout enters the worker's
+        context and has to be sent back through one tool call to become a file."""
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        self.assertEqual(self.draft(), 0, self.err)
+        written = json.loads(Path(audit_report.findings_path_for(AUDIT)).read_text(encoding="utf-8"))
+        self.assertEqual(written["findings"][0]["check"], "netpol-missing")
+        said = self.out + self.err
+        self.assertNotIn('"findings"', said)
+        self.assertIn(f"wrote {audit_report.findings_path_for(AUDIT)}", said)
+        self.assertIn("in place", said)
+        self.assertIn("Never send the document, or a block of its findings, through a tool call", said)
+        self.assertIn("one `patch` for one finding's fields", said)
+        # The card gate reads a JSON line with these key pairs as a `start` or a `finish`.
+        for line in said.splitlines():
+            self.assertFalse(line.lstrip().startswith("{"), line)
+
+    def test_a_dash_prints_the_draft_for_a_person(self):
+        self.assertEqual(self.draft("--out", audit_report.DRAFT_STDOUT), 0, self.err)
+        self.assertEqual(json.loads(self.out)["findings"][0]["check"], "netpol-missing")
+        self.assertFalse(Path(audit_report.findings_path_for(AUDIT)).exists())
+
+    def test_a_second_draft_does_not_erase_filled_findings(self):
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        target = Path(audit_report.findings_path_for(AUDIT))
+        self.assertEqual(self.draft(), 0, self.err)
+        self.assertEqual(self.draft(), 0, "an unfilled draft is replaced: " + self.err)
+        document = json.loads(target.read_text(encoding="utf-8"))
+        document["findings"][0]["recommendation"] = {"action": "a", "rationale": "r", "risk": "k"}
+        target.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaises(SystemExit) as refused:
+            self.draft()
+        self.assertIn("a second draft would erase", str(refused.exception))
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["findings"][0]["recommendation"]["action"], "a")
+        self.assertEqual(self.draft("--overwrite"), 0, self.err)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["findings"][0]["recommendation"]["action"], "")
+
+    def test_a_second_draft_keeps_an_edit_to_any_field(self):
+        """The worker fills more than recommendations in place, and a run with no finding has no
+        recommendation at all, so the guard reads the whole document."""
+        Path(audit_report.SCRATCH_DIR).mkdir(parents=True, exist_ok=True)
+        target = Path(audit_report.findings_path_for(AUDIT))
+
+        def remediation_only(document):
+            document["findings"][0]["remediation"] = {"kind": "manual", "note": "narrow the rule"}
+
+        def resolved_because(document):
+            document["resolved_because"] = {"some.finding.id": "the workload is gone"}
+
+        def declared(document):
+            document["declared"] = {"some.finding.id": "accepted by the owner"}
+
+        def scope_note(document):
+            document["scope"]["clusters"][0]["limitations"] = ["one read failed"]
+
+        for edit in (remediation_only, resolved_because, declared, scope_note):
+            with self.subTest(edit=edit.__name__):
+                self.assertEqual(self.draft("--overwrite"), 0, self.err)
+                document = json.loads(target.read_text(encoding="utf-8"))
+                edit(document)
+                kept = json.dumps(document)
+                target.write_text(kept, encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    self.draft()
+                self.assertEqual(target.read_text(encoding="utf-8"), kept)
+        with self.subTest(edit="a file that no longer parses"):
+            target.write_text('{"audit": "half an edit', encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                self.draft()
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"audit": "half an edit')
+        with self.subTest(edit="an empty file is not work"):
+            target.write_text("", encoding="utf-8")
+            self.assertEqual(self.draft(), 0, self.err)
+            self.assertIn("findings", json.loads(target.read_text(encoding="utf-8")))
+
+    def test_the_fill_step_bounds_a_tool_call_under_half_the_stale_bound(self):
+        """A tool call's arguments arrive only when complete, so the call must be written well
+        inside the runtime's stale bound: by the fill step an audit's prompt is large, which is the
+        300 s tier (the configured base when that is higher), and a slow writer produces 25 tokens a
+        second at about 3.5 characters each."""
+        large_prompt_stale_seconds = 300
+        slow_chars_per_second = 25 * 3.5
+        config = (Path(__file__).resolve().parents[3] / "config.yaml").read_text(encoding="utf-8")
+        base = int(re.search(r"^\s*stale_timeout_seconds:\s*(\d+)\s*$", config, re.M).group(1))
+        bound = max(base, large_prompt_stale_seconds)
+        self.assertLessEqual(audit_report.DRAFT_FILL_CALL_CHARS / slow_chars_per_second, bound / 2)
+        self.assertIn(str(audit_report.DRAFT_FILL_CALL_CHARS), audit_report.DRAFT_FILL_HINT)
+        skill = (Path(__file__).resolve().parents[1] / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f"about {audit_report.DRAFT_FILL_CALL_CHARS:,} characters", skill)
+
+    def test_no_procedure_orders_the_document_through_one_call(self):
+        """Three procedures said "in one shot"; a worker that obeys writes the whole
+        document as one tool call, which is the call the runtime drops."""
+        governance = Path(__file__).resolve().parents[3] / "governance"
+        skill = Path(__file__).resolve().parents[1]
+        texts = list(governance.glob("*_sop.md")) + [skill / "SKILL.md"] + list((skill / "references").glob("*.md"))
+        self.assertTrue(texts)
+        for text in texts:
+            with self.subTest(file=text.name):
+                body = text.read_text(encoding="utf-8")
+                self.assertNotIn("in one shot", body)
+                self.assertNotIn("Write the whole document", body)
+
 
 class TestUnwrittenSweepFixes(HarnessTestCase):
     """`finish` refuses a fix the sweep would open and nobody wrote, until it is
@@ -22007,7 +23838,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
 
     SELECTOR = {"matchLabels": {"app": "a"}, "matchExpressions": [{"key": "tier", "operator": "In", "values": ["web"]}]}
 
-    def generate(self, selector=SELECTOR, declines=None, prs=None, namespace_pdbs=(), prime=False):
+    def generate(self, selector=SELECTOR, declines=None, prs=None, namespace_pdbs=(), prime=False, requested_at=None):
         manifest = self.manifest()
         manifest["clusters"][0]["candidates"][0].update(
             {"pod_selector": selector, "namespace": "web", "namespace_pdbs": list(namespace_pdbs)}
@@ -22023,7 +23854,8 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
                 # As the Config Connector scan does before planning.
                 probe.broker()
             planned, self.answered = audit_report.plan_generated_fixes(
-                findings, manifest, unwritten, declines or {}, prs or [], self.workspace, probe, AUDIT
+                findings, manifest, unwritten, declines or {}, prs or [], self.workspace, probe, AUDIT,
+                requested_at=requested_at,
             )
             probe.close()
             audit_report.write_generated_fixes(findings, planned, self.workspace)
@@ -22104,6 +23936,35 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
                 self.assertEqual(written, [])
                 # Answered, so `finish` does not refuse over it either.
                 self.assertEqual(self.answered, {"a"})
+
+    def test_a_request_after_the_carrying_pull_request_closed_plans_the_budget_again(self):
+        """#7013: a budget's pull request merged, a person later removed the file, and every
+        `/remediate` on the finding was refused as not a `manifest`. A request newer than the
+        merge or close sets that pull request aside; an older or untimed one leaves it answering,
+        so an old comment never re-proposes a budget a person removed."""
+        delta = audit_report.delta_block(["a"])
+        for state, fields in {
+            "merged": {"state": "MERGED", "mergedAt": "2026-10-01T00:00:00Z", "closedAt": "2026-10-01T00:00:00Z"},
+            "closed by a person": {"state": "CLOSED", "closedAt": "2026-10-01T00:00:00Z"},
+        }.items():
+            carrying = {**fields, "headRefName": "x", "body": delta}
+            for asked, planned in {
+                "2026-10-02T00:00:00Z": ["a"],
+                "2026-09-30T00:00:00Z": [],
+                "": [],
+            }.items():
+                with self.subTest(state, asked=asked or "untimed"):
+                    self.unclone()
+                    self.workspace.mkdir(parents=True, exist_ok=True)
+                    written, finding = self.generate(prs=[carrying], requested_at={"a": asked})
+                    self.assertEqual(written, planned)
+                    self.assertEqual(self.answered, set() if planned else {"a"})
+                    self.assertEqual(finding["remediation"]["kind"], "manifest" if planned else "manual")
+        # An open pull request is live work, whenever the request came.
+        live = {"state": "OPEN", "headRefName": "x", "body": delta}
+        written, _ = self.generate(prs=[live], requested_at={"a": "2026-10-02T00:00:00Z"})
+        self.assertEqual(written, [])
+        self.assertEqual(self.answered, {"a"})
 
     def test_a_pull_request_carrying_a_fix_finish_cannot_build_answers_it(self):
         """No usable selector, so the worker wrote it by hand once; its pull
@@ -22905,6 +24766,7 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             with self.subTest(attempt=attempt):
                 self.assertEqual(self.run_finish(make_doc()), 2)
                 self.assertIn("their fix is not written", self.err)
+                self.assertNotIn("Writing a fix opens nothing", self.err, "only the sweep-off refusal says it")
                 self.assertIn("clusters/prod-us-east/payments-netpol.yaml", self.err)
                 self.assertFalse(self.harness.forge_calls("issue-create"))
         self.assertEqual(self.run_finish(make_doc(), declined(make_doc())), 0, self.err)
@@ -22926,12 +24788,27 @@ class TestUnwrittenSweepFixes(HarnessTestCase):
             with patch.object(audit_report, "AUTO_PROMOTE_FILE", switch):
                 self.assertEqual(self.run_finish(doc), 2)
                 self.assertIn("need their fix written before a `/remediate`", self.err)
+                # Writing the fix is not an ask to open it (#2953): a worker wrote three
+                # and then ran `remediate` on them.
+                self.assertIn("Writing a fix opens nothing unless a person's `/remediate` already asks for it", self.err)
                 self.assertNotIn("automatic pull request", self.err, "no sweep opens one on this install")
                 self.touch(doc["findings"][0]["remediation"]["path"])
                 self.assertEqual(self.run_finish(doc), 0, self.err)
                 self.assertFalse(self.harness.forge_calls("proposal-create"))
                 body = "".join(self.harness.bodies_for("issue-*"))
                 self.assertIn("## Awaiting `/remediate`", body)
+                # The worker is told a direct ask still opens these: a request that itself
+                # asks for the fixes, by id or as a set, runs `remediate`.
+                self.assertIn("only when the request itself asks for fixes to be opened", self.err)
+                self.assertIn("for each fix it asks for, by id or as a set", self.err)
+                self.assertIn("run `remediate --finding", self.err)
+                # ...and that an audit-only ask is not one. Worded loosely, a worker read
+                # its card's "remediation PRs required by the SOP" as the ask and opened an
+                # unrequested pull request (nightly 2026-11-11, obtainability-planted-pdb;
+                # #5093's smoke, compliance-rbac-overgrant).
+                self.assertIn("A request only to run an audit or follow its SOP is not that ask", self.err)
+                self.assertIn("a line that attributes remediation pull requests to the SOP", self.err)
+                self.assertIn("stop at the ledger and name the findings it lists as awaiting a fix", self.err)
                 self.assertIn(f"`{audit_report.AUTO_PROMOTE_ENV}={audit_report.AUTO_PROMOTE_OFF}`", body)
                 self.assertIn(derived_id(), body[body.index("## Awaiting `/remediate`"):])
 
@@ -24288,7 +26165,8 @@ metadata:
     def test_the_live_run_a_degraded_fix_names_the_planted_declaration(self):
         """The worker named a file it never wrote, so the fix degraded to
         `manual`; the planted declaration was in the repository. The paragraph
-        keeps the eval's first sentence and names the planted file."""
+        names the planted file in its first sentence, and does not say "this
+        file", because the fix's file is not the declaration."""
         self.write(self.PLANTED, self.PLANTED_DECLARATION)
         finding = self.pool_finding({"kind": "manifest", "path": "clusters/fa2-seeded-a/pinned-inference-pool.tf", "note": "Append zones."})
         audit_report.degrade_missing_remediations([finding], self.root)
@@ -24296,11 +26174,176 @@ metadata:
         declarations = audit_report.kcc_declarations(self.root)
         self.assertEqual(audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations), ["pool"])
         paragraph = finding["remediation"]["note"].split("\n\n")[-1]
-        self.assertTrue(paragraph.startswith(audit_report.KCC_STALLED_NOTE_MARK), paragraph[:120])
-        self.assertIn(f"The declaration is `{self.PLANTED}`.", paragraph)
+        self.assertTrue(paragraph.startswith(f"**Config Connector is not applying `{self.PLANTED}`.**"), paragraph[:120])
+        self.assertNotIn("this file", paragraph)
         self.assertIn("`ContainerNodePool eval-kcc-stalled/pinned-inference-pool`", paragraph)
         self.assertIn("DependencyNotFound", paragraph)
         self.assertIn("pinned-inference-pool", finding[audit_report.KCC_STALLED_FINDING_FIELD])
+
+    def test_a_copied_paragraph_that_names_a_file_is_stripped_and_written_again(self):
+        """The strip-and-rewrite pattern covers the first sentence that names
+        a file, as it covers the two fixed forms."""
+        self.write(self.PLANTED, self.PLANTED_DECLARATION)
+        declarations = audit_report.kcc_declarations(self.root)
+        finding = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
+        audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations)
+        once = finding["remediation"]["note"]
+        self.assertEqual(audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations), [])
+        self.assertEqual(finding["remediation"]["note"], once)
+        self.assertEqual(once.count(audit_report.KCC_STALLED_MARK_PREFIX), 1)
+        audit_report.disclose_stalled_kcc_remediations([finding], kcc_manifest(), self.root, declarations)
+        self.assertEqual(finding["remediation"]["note"], "Spread the pool.")
+
+    def test_guard_the_workers_own_text_stays_before_the_paragraph(self):
+        """A guard, not a fix test: it passed before any change. Two live
+        ledger rows showed only the paragraph as the fix's text, because the
+        worker gave no note. The pass keeps the worker's own text, when there
+        is any, before the paragraph, for a manifest fix of the declaring
+        file, a fix of another file, a manual fix and a note long enough to
+        be cut; with no worker text, the paragraph is the whole note and
+        nothing is made up in its place."""
+        self.write(self.PLANTED, self.PLANTED_DECLARATION)
+        declarations = audit_report.kcc_declarations(self.root)
+        long_text = ("Append us-central1-b and us-central1-c to the pool's node locations. " * 40).strip()
+        for remediation, expected in (
+            ({"kind": "manifest", "path": self.PLANTED, "note": "Append zones."}, "Append zones."),
+            ({"kind": "manifest", "path": "clusters/fa2-seeded-a/other.yaml", "note": "Append zones."}, "Append zones."),
+            ({"kind": "manual", "note": "Append zones."}, "Append zones."),
+            ({"kind": "manual", "note": long_text}, long_text[:200]),
+        ):
+            with self.subTest(kind=remediation["kind"], path=remediation.get("path")):
+                finding = self.pool_finding(dict(remediation))
+                audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations)
+                note = finding["remediation"]["note"]
+                self.assertTrue(note.startswith(expected), note[:200])
+                self.assertLess(note.index(expected), note.index(audit_report.KCC_STALLED_MARK_PREFIX))
+        for remediation in ({"kind": "manifest", "path": self.PLANTED, "note": ""}, {"kind": "manifest", "path": self.PLANTED}):
+            finding = self.pool_finding(dict(remediation))
+            audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations)
+            self.assertTrue(finding["remediation"]["note"].startswith(audit_report.KCC_STALLED_NOTE_MARK))
+
+    def test_a_worker_sentence_with_the_same_start_is_not_stripped(self):
+        """Review finding: the strip pattern took everything after the shared
+        start of the paragraph's first sentence, so a worker sentence that
+        starts the same way lost its end. Only an exact first sentence is a
+        copied paragraph."""
+        worker = ("Raise maxNodeCount to 6 in the pool file. **Config Connector is not applying the pool's last change**, "
+                  "so check its status first, then merge the pull request.")
+        finding = self.pool_finding({"kind": "manual", "note": worker})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.disclose_stalled_kcc_and_log([finding], kcc_manifest(), self.root, declarations={})
+        self.assertEqual(finding["remediation"]["note"], worker)
+        self.assertNotIn("removed", err.getvalue())
+
+    def test_every_exact_first_sentence_is_stripped(self):
+        tail = " When the audit ran, Config Connector reported `Ready=False` on `X a/b` (`UpdateFailed`)."
+        for mark in (
+            audit_report.KCC_STALLED_NOTE_MARK,
+            audit_report.KCC_STALLED_OBJECT_MARK,
+            audit_report.KCC_STALLED_DECLARED_MARK.format(path="`a/b.yaml`"),
+            audit_report.KCC_STALLED_DECLARED_MARK.format(path="`a/b.yaml` in the repository `acme/infra`"),
+        ):
+            with self.subTest(mark=mark):
+                remediation = {"kind": "manual", "note": "Do it.\n\n" + mark + tail}
+                audit_report._strip_kcc_stalled_note(remediation)
+                self.assertEqual(remediation["note"], "Do it.")
+
+    def test_a_worker_sentence_with_a_code_span_is_not_stripped(self):
+        """Review finding: the first-sentence pattern took any code span, so a
+        worker sentence that names an object in one lost the sentence and the
+        rest of its line, and the log called it a copied paragraph. A copied
+        paragraph is one that goes on as `finish` writes it."""
+        worker = ("Raise maxNodeCount to 6. **Config Connector is not applying `pinned-inference-pool`.** "
+                  "Check its status first, then merge.")
+        finding = self.pool_finding({"kind": "manual", "note": worker})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.disclose_stalled_kcc_and_log([finding], kcc_manifest(), self.root, declarations={})
+            audit_report.disclose_manual_routes_and_log([finding], kcc_manifest(), set())
+        self.assertEqual(finding["remediation"]["note"], worker)
+        self.assertNotIn("copied", err.getvalue())
+        self.assertNotIn("removed", err.getvalue())
+
+    def test_every_paragraph_finish_writes_is_stripped(self):
+        """Every step of each paragraph form, the context-repository form
+        included, is stripped and written again."""
+        self.write(self.PLANTED, self.PLANTED_DECLARATION)
+        stalled = audit_report.kcc_health(self.live_manifest()).stalled
+        objects = audit_report.kcc_stalled_objects(stalled, stalled)
+        texts = [audit_report.KCC_STALLED_NOTE.format(objects=objects), audit_report.KCC_STALLED_NOTE_CORE.format(objects=objects)]
+        for path in ("`a/b.yaml`", "`a/b.yaml` in the repository `acme/infra`"):
+            texts += [audit_report.KCC_STALLED_DECLARED_NOTE.format(path=path, objects=objects),
+                      audit_report.KCC_STALLED_DECLARED_CORE.format(path=path, objects=objects)]
+        for search in (audit_report.KCC_DECLARATION_NOT_NAMED, audit_report.KCC_DECLARATION_SEARCH_MANY.format(count=2)):
+            texts += [audit_report.KCC_STALLED_UNDECLARED_NOTE.format(search=search, objects=objects),
+                      audit_report.KCC_STALLED_UNDECLARED_CORE.format(search=search, objects=objects)]
+        for text in texts:
+            with self.subTest(text=text[:60]):
+                remediation = {"kind": "manual", "note": "Do it.\n\n" + text}
+                audit_report._strip_kcc_stalled_note(remediation)
+                self.assertEqual(remediation["note"], "Do it.")
+
+    # The paragraph that main wrote before the first sentence named the file:
+    # "this file" and then a second sentence that names it. A previous ledger
+    # can hold it, and the carry copies it.
+    MAIN_DECLARED_CORE = ("**Config Connector is not applying this file.** The declaration is {path}. "
+                          "When the audit ran, Config Connector reported {objects}.")
+    MAIN_DECLARED_TAIL = (" Config Connector does not apply the object until that reason is gone, so a change to the "
+                          "declaration does not take effect before then, and this finding comes back on each run until "
+                          "then. If the reason rejects the declaration, correct it there.")
+
+    def carried_main_paragraph(self, path, manifest, tail=True):
+        """Run the carry with a previous ledger whose manual fix has main's
+        paragraph, then the paragraph pass on this run's manifest."""
+        self.write(self.PLANTED, self.PLANTED_DECLARATION)
+        declarations = audit_report.kcc_declarations(self.root)
+        stalled = audit_report.kcc_health(self.live_manifest()).stalled
+        objects = audit_report.kcc_stalled_objects(stalled, stalled)
+        old = self.MAIN_DECLARED_CORE.format(path=path, objects=objects) + (self.MAIN_DECLARED_TAIL if tail else "")
+        before = self.pool_finding({"kind": "manual", "note": "Spread the pool by hand.\n\n" + old})
+        now = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
+        self.assertEqual(audit_report.carry_unchanged_findings([now], {"findings": [before]}), ["pool"])
+        audit_report.disclose_stalled_kcc_remediations([now], manifest, self.root, declarations)
+        return now["remediation"]["note"]
+
+    def main_paths(self):
+        return (f"`{self.PLANTED}`", f"`{self.PLANTED}` in the repository `acme/infra`")
+
+    def test_a_carried_paragraph_from_main_goes_when_the_stall_clears(self):
+        """Review finding: main's paragraph has a second sentence between
+        "this file.**" and the text that every paragraph goes on with, so the
+        strip pattern did not match it. The carry copied it, and the note
+        kept a stall that this run did not see."""
+        for path in self.main_paths():
+            for tail in (True, False):
+                with self.subTest(path=path, tail=tail):
+                    note = self.carried_main_paragraph(path, kcc_manifest(), tail)
+                    self.assertEqual(note, "Spread the pool by hand.")
+
+    def test_a_carried_paragraph_from_main_is_written_again_once_when_the_stall_continues(self):
+        """The same carry while the stall continues: the note holds one
+        paragraph, this run's, and not main's paragraph beside it."""
+        for path in self.main_paths():
+            for tail in (True, False):
+                with self.subTest(path=path, tail=tail):
+                    note = self.carried_main_paragraph(path, self.live_manifest(), tail)
+                    self.assertTrue(note.startswith("Spread the pool by hand.\n\n"), note[:120])
+                    self.assertEqual(note.count(audit_report.KCC_STALLED_MARK_PREFIX), 1, note)
+                    self.assertNotIn("The declaration is", note)
+                    self.assertNotIn(audit_report.KCC_STALLED_NOTE_MARK, note)
+
+    def test_a_worker_sentence_like_mains_first_two_sentences_is_not_stripped(self):
+        """Main's two first sentences, without the text that every paragraph
+        goes on with, are a worker's sentences and stay."""
+        worker = ("Raise maxNodeCount to 6. **Config Connector is not applying this file.** "
+                  "The declaration is `clusters/prod.yaml`. Check its status first, then merge.")
+        finding = self.pool_finding({"kind": "manual", "note": worker})
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            audit_report.disclose_stalled_kcc_and_log([finding], kcc_manifest(), self.root, declarations={})
+        self.assertEqual(finding["remediation"]["note"], worker)
+        self.assertNotIn("removed", err.getvalue())
 
     def test_no_declaration_found_gives_the_sibling_sentence(self):
         finding = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
@@ -24332,10 +26375,10 @@ metadata:
         self.assertEqual(changed, ["pool"])
         self.assertEqual(finding["remediation"]["note"], command)
         paragraph = finding[audit_report.KCC_STALLED_PARAGRAPH_FIELD]
-        self.assertIn(f"The declaration is `{self.PLANTED}`.", paragraph)
+        self.assertIn(f"**Config Connector is not applying `{self.PLANTED}`.**", paragraph)
         rendered = "\n".join(audit_report.render_finding(finding))
-        self.assertLess(rendered.index(command), rendered.index(audit_report.KCC_STALLED_NOTE_MARK))
-        self.assertIn("```\n\n" + audit_report.KCC_STALLED_NOTE_MARK, rendered)
+        self.assertLess(rendered.index(command), rendered.index(audit_report.KCC_STALLED_MARK_PREFIX))
+        self.assertIn("```\n\n" + audit_report.KCC_STALLED_MARK_PREFIX, rendered)
         # A worker's copy of the field is dropped.
         finding[audit_report.KCC_STALLED_PARAGRAPH_FIELD] = "made up"
         validated = audit_report.validate_findings(make_doc(findings=[finding]), AUDIT)
@@ -24361,7 +26404,7 @@ metadata:
         scan = audit_report.kcc_declarations_via_broker("acme/fleet", self.broker(files), every_kind=True)
         finding = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
         audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, scan)
-        self.assertIn(f"The declaration is `{self.PLANTED}`.", finding["remediation"]["note"])
+        self.assertIn(f"**Config Connector is not applying `{self.PLANTED}`.**", finding["remediation"]["note"])
 
     def test_content_mode_indexes_every_config_connector_kind(self):
         """A PubSubTopic, not only the container kinds, and a file whose only
@@ -24377,7 +26420,7 @@ metadata:
         finding = make_finding(fid="t", check="kcc-object-wedged", cluster="acme/us-central1/hub", obj="PubSubTopic/events",
                                namespace="infra", remediation={"kind": "manual", "note": "Grant the role."})
         audit_report.disclose_stalled_kcc_remediations([finding], kcc_manifest(dict(KCC_TOPIC, name="events")), self.root, scan)
-        self.assertIn("The declaration is `pubsub/events.yaml`.", finding["remediation"]["note"])
+        self.assertIn("**Config Connector is not applying `pubsub/events.yaml`.**", finding["remediation"]["note"])
 
     def test_the_gcloud_check_reads_the_container_kinds_and_the_paragraph_every_kind(self):
         """The gcloud check reads only the files that name the container
@@ -24431,7 +26474,7 @@ metadata:
             with self.subTest(mode=label):
                 finding = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
                 audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, declarations)
-                self.assertIn(f"The declaration is `{path}`.", finding["remediation"]["note"])
+                self.assertIn(f"**Config Connector is not applying `{path}`.**", finding["remediation"]["note"])
 
     def test_the_absence_sentence_is_gone(self):
         """No text the audit writes says that no file declares an object."""
@@ -24483,7 +26526,7 @@ metadata:
         self.assertEqual(
             audit_report.disclose_stalled_kcc_remediations([finding], kcc_manifest(stall), self.root, declarations), ["b"]
         )
-        self.assertIn("The declaration is `projects/b/cluster.yaml`.", finding["remediation"]["note"])
+        self.assertIn("**Config Connector is not applying `projects/b/cluster.yaml`.**", finding["remediation"]["note"])
         # The gcloud check still takes the first declaration of the name, as before.
         command = make_finding(fid="g", cluster="proj-b/us-central1/prod", obj="Cluster/prod",
                                remediation={"kind": "gcloud", "note": "gcloud container clusters update prod --release-channel regular"})
@@ -24510,7 +26553,7 @@ metadata:
         audit_report.disclose_stalled_kcc_remediations([finding], self.live_manifest(), self.root, audit_report.kcc_declarations(self.root))
         paragraph = finding["remediation"]["note"].split("\n\n")[-1]
         self.assertEqual(paragraph, audit_report.KCC_STALLED_NOTE.format(objects=finding[audit_report.KCC_STALLED_FINDING_FIELD]))
-        self.assertNotIn("The declaration is", paragraph)
+        self.assertNotIn("**Config Connector is not applying `", paragraph)
 
     def test_both_first_sentences_are_stripped_and_written_again(self):
         finding = self.pool_finding({"kind": "manual", "note": "Spread the pool."})
@@ -24536,7 +26579,7 @@ metadata:
                 manifest = {"clusters": [{"name": "hubp/us-central1/hub", "outcome": "collected", "kcc_unready": [
                     {"kind": "PubSubTopic", "namespace": ns, "name": "events", "project": "p", "why": "UpdateFailed: 403"}]}]}
                 audit_report.disclose_stalled_kcc_remediations([finding], manifest, self.root, declarations)
-                self.assertIn(f"The declaration is `{path}`.", finding["remediation"]["note"])
+                self.assertIn(f"**Config Connector is not applying `{path}`.**", finding["remediation"]["note"])
 
     POOL_STALL = {"kind": "ContainerNodePool", "namespace": "infra", "name": "pinned-inference-pool", "cluster": "c1",
                   "project": "p", "why": "DependencyNotFound: reference ContainerCluster infra/c1 is not found"}
@@ -24572,6 +26615,36 @@ metadata:
         self.assertTrue(paragraph.startswith(audit_report.KCC_STALLED_OBJECT_MARK), paragraph[:120])
         self.assertLessEqual(len(audit_report.publishable_text(note).strip()), audit_report.MAX_NOTE_CHARS)
         self.assertEqual(audit_report.clip_text(note, audit_report.MAX_NOTE_CHARS), note.strip())
+        self.assertIn("the fix says so", err.getvalue())
+
+    def test_a_shortened_kustomize_block_keeps_the_location_note(self):
+        """The copied file fills the cap beside a declared-file note and the
+        reconciler note. The shorter block makes room for the paragraph's
+        core and for both route notes: the location note is not pushed out."""
+        reason = ("did not open a pull request for this fix. `clusters/a/provisioning/pool.yaml` is a new file in the "
+                  "Kustomize root `clusters/a`, and `clusters/a/kustomization.yaml` does not list it. "
+                  f"{audit_report.KUSTOMIZE_NOTE_MARK} To apply the fix, add the file and add the line `- provisioning/pool.yaml` "
+                  "under `resources:` in `clusters/a/kustomization.yaml`")
+        prefix = f"_(The audit {reason}.)_"
+        declared = audit_report.DECLARED_NOTE.format(path="clusters/a/provisioning/pool.yaml")
+        reconciled = audit_report.RECONCILED_NOTE.format(reconciler="the Argo CD Application `infra`")
+        routes = "\n\n" + declared + "\n\n" + reconciled
+        lines = ["apiVersion: container.cnrm.cloud.google.com/v1beta1", "kind: ContainerNodePool", "metadata:",
+                 "  name: pinned-inference-pool", "spec:", "  location: us-central1"] + [
+            f"  # a long explanatory comment line in the worker file, number {i:02d}, kept as is" for i in range(40)]
+        block = audit_report._sized_manifest_block(
+            lines, True, lambda b: len(audit_report.publishable_text(prefix + b + routes)) <= audit_report.MAX_NOTE_CHARS
+        )
+        finding = self.harness_finding(prefix + block + " Raise the cap." + routes)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            audit_report.disclose_stalled_kcc_and_log([finding], kcc_manifest(self.POOL_STALL), self.root, declarations={})
+        note = finding["remediation"]["note"]
+        self.assertTrue(note.startswith(prefix), note[:200])
+        self.assertIn(declared, note)
+        self.assertIn(reconciled, note)
+        self.assertEqual(note.count("```") % 2, 0)
+        self.assertTrue(note.split("\n\n")[-1].startswith(audit_report.KCC_STALLED_OBJECT_MARK), note[-300:])
+        self.assertLessEqual(len(audit_report.publishable_text(note).strip()), audit_report.MAX_NOTE_CHARS)
         self.assertIn("the fix says so", err.getvalue())
 
     def test_the_paragraph_never_cuts_the_degraded_fix_text(self):
@@ -24678,12 +26751,12 @@ metadata:
         declarations = audit_report.kcc_declarations(self.root)
         finding = self.wedged("p/us-central1/hub-a", kind="manual")
         self.assertEqual(audit_report.disclose_stalled_kcc_remediations([finding], manifest, self.root, declarations), ["w"])
-        self.assertIn("The declaration is `pubsub/events.yaml`.", finding["remediation"]["note"])
+        self.assertIn("**Config Connector is not applying `pubsub/events.yaml`.**", finding["remediation"]["note"])
         # The fix of the declaring file gets the paragraph about that file.
         finding = self.wedged("p/us-central1/hub-a")
         self.assertEqual(audit_report.disclose_stalled_kcc_remediations([finding], manifest, self.root, declarations), ["w"])
         self.assertIn(audit_report.KCC_STALLED_NOTE_MARK, finding["remediation"]["note"])
-        self.assertNotIn("The declaration is", finding["remediation"]["note"])
+        self.assertNotIn("**Config Connector is not applying `", finding["remediation"]["note"])
         manifest["clusters"][0]["kcc_unready"] = [dict(self.TOPIC_STALL, project="other")]
         finding = self.wedged("p/us-central1/hub-a", kind="manual")
         self.assertEqual(audit_report.disclose_stalled_kcc_remediations([finding], manifest, self.root, declarations), [])
@@ -24745,6 +26818,26 @@ metadata:
                 self.assertIn(audit_report.KCC_DECLARATION_NOT_NAMED, note)
                 self.assertNotIn(path, note)
 
+    def test_the_paragraph_never_pushes_out_a_location_note(self):
+        """Review finding: a paragraph step was accepted as shorter although
+        it pushed out the location note (here the declared file), and only the
+        reconciler note was held. Every route note already on the note stays."""
+        prose = (f"This object is declared in the GitOps repository at `clusters/c1/pool.yaml`, whose spec sets "
+                 f"`autoscaling`. {audit_report.KCC_REVERTED_NOTE_MARK}, so the command below is reverted on the next "
+                 "reconcile and this finding returns on the next run. Make the change in that file instead.")
+        reconciled = audit_report.RECONCILED_NOTE.format(reconciler="the Argo CD Application `infra`")
+        declared = audit_report.DECLARED_NOTE.format(path="clusters/c1/pool.yaml")
+        for repeats in range(20, 40):
+            command = "gcloud container node-pools update pinned-inference-pool --cluster c1 " + "--node-locations us-central1-a " * repeats
+            note = f"{prose}\n\n```bash\n{command.strip()}\n```" + "\n\n" + declared + "\n\n" + reconciled
+            finding = self.harness_finding(note)
+            audit_report.disclose_stalled_kcc_remediations([finding], kcc_manifest(self.POOL_STALL), self.root, {})
+            with self.subTest(repeats=repeats):
+                result = finding["remediation"]["note"]
+                self.assertIn(declared, result)
+                self.assertIn(reconciled, result)
+                self.assertIn(audit_report.KCC_STALLED_MARK_PREFIX, result)
+
     def test_the_paragraph_never_pushes_out_the_reconciler_note(self):
         """A note of a reverted gcloud command (about 1,400 characters), which
         `finish` wrote and never cuts, leaves room for the reconciler note or
@@ -24782,7 +26875,7 @@ metadata:
         self.write("b/prod.yaml", cluster.format(project="proj-b", location="europe-west1"))
         finding["remediation"]["note"] = "Set the channel."
         audit_report.disclose_stalled_kcc_remediations([finding], kcc_manifest(stall), self.root, audit_report.kcc_declarations(self.root))
-        self.assertIn("The declaration is `b/prod.yaml`.", finding["remediation"]["note"])
+        self.assertIn("**Config Connector is not applying `b/prod.yaml`.**", finding["remediation"]["note"])
 
     def test_a_kubernetes_kind_never_takes_a_config_connector_object_of_the_same_kind_name(self):
         """A compliance `lb-world-open` finding on the Kubernetes Service
@@ -25278,6 +27371,7 @@ class TestTriageMarkedFindings(BaseTestCase):
             "namespace-token",
             "service-selector",
             "hard-spread",
+            "reserved-pool",
         ):
             with self.subTest(marker=marker):
                 self.assertIn(marker, audit_report.NO_SWEEP_TRIAGE)
@@ -25870,6 +27964,758 @@ class TestCollectorStreamsRequireAManifest(HarnessTestCase):
         path.write_text(json.dumps(_full_manifest()), encoding="utf-8")
         rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", str(path)])
         self.assertEqual(rc, 0, self.err)
+
+
+# A target's note, as the GCE collector writes one when a serial console
+# has rotated past the last startup-script run.
+ROTATED_NOTE = "netpol-missing: the status of 1 object is not visible: Namespace/a."
+# The noted object's own read, as the collector records it on the entry.
+NOTED_READ = "kubectl --context prod-us-east get networkpolicy -n payments -o json"
+
+
+class TestScopeNotesReachTheReader(HarnessTestCase):
+    """A collector's `notes` on a target reaches the worker on every status,
+    and a previous finding on a noted object cannot be written as resolved."""
+
+    def manifest_file(self, manifest):
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return str(path)
+
+    def noted_manifest(self, noted_objects=True):
+        manifest = _full_manifest()
+        manifest["clusters"][0]["notes"] = ROTATED_NOTE
+        if noted_objects:
+            manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+                {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a", "command": NOTED_READ}
+            ]
+        return manifest
+
+    def previous_a(self):
+        """An open ledger whose last body carried finding `a`."""
+        previous_body = published_body(make_doc(findings=[make_finding(fid="a", title="Alpha finding")]), generated_at=NOW)
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous_body}),
+        }
+        return previous_body
+
+    def test_a_clean_run_with_no_ledger_carries_the_notes_on_its_line(self):
+        """No issue is opened, closed or commented on, so the JSON line is
+        the only place the note can reach anyone."""
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual(payload["status"], "CLEAN")
+        self.assertEqual(payload["notes"], [{"target": "prod-us-east", "note": ROTATED_NOTE}])
+        self.assertEqual(payload["coverage_gaps"], [])
+
+    def test_a_findings_run_carries_the_notes_on_its_line(self):
+        self.harness.replies = {"issue-list": issues_view([]), "issue-create": created("issue", "https://github.com/acme/fleet/issues/7")}
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        rc = self.run_finish(make_doc(), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual(payload["status"], "OPENED")
+        self.assertEqual(payload["notes"], [{"target": "prod-us-east", "note": ROTATED_NOTE}])
+
+    def test_the_short_held_note_does_not_claim_a_candidate_for_a_noted_entry(self):
+        entry = {"id": "x", "title": "t", "check": "c", "cluster": "k", "namespace": "", "object": "o", "commands": ["cmd"], audit_report.NOTED_HELD_KEY: True}
+        text = "\n".join(audit_report._render_held_note([entry]))
+        self.assertIn("For 1 of them the collector does not flag the object", text)
+        self.assertNotIn("still emits a candidate", text)
+
+    def test_a_dry_run_previews_no_noted_object_as_held(self):
+        """The dry run reads no ledger, so it cannot know that a noted object
+        is carried; it does not preview one as still flagged."""
+        self.harness.replies = {"issue-list": issues_view([])}
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        rc = self.run_finish(doc, ["--dry-run", "--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertNotIn(derived_id(fid="a"), self.out)
+
+    def test_a_run_without_notes_prints_no_notes_key(self):
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(_full_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertNotIn("notes", self.stdout_json())
+        self.assertNotIn(audit_report.REPORT_NOTES_KEY, self.stdout_json())
+        self.assertNotIn("NOTES: the report must carry report_notes", self.err)
+
+    def test_the_line_carries_ready_made_report_lines(self):
+        """`report_notes` beside `notes` on the forge statuses: the worker
+        copies these lines into its report verbatim, directly before the
+        closing ledger line, so the relay is a copy rather than a rule to
+        remember — on the forge path, where the report is model-composed,
+        two runs in five dropped the relay. stderr carries the reminder in
+        the NOT VISIBLE style, on the published, non-silent line only."""
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual(
+            payload[audit_report.REPORT_NOTES_KEY],
+            [f"{audit_report.REPORT_NOTE_PREFIX} prod-us-east: {ROTATED_NOTE}"],
+        )
+        # No ledger line on this run (`issue_url` is null), so the reminder
+        # anchors the lines at the end of the report instead.
+        self.assertIsNone(payload["issue_url"])
+        self.assertIn(audit_report.REPORT_NOTES_REMINDER_NO_LEDGER, self.err)
+        self.assertNotIn(audit_report.REPORT_NOTES_REMINDER, self.err)
+        # The findings run carries the same lines, and its reminder anchors
+        # them directly before the closing ledger line.
+        self.harness.replies = {
+            "issue-list": issues_view([]),
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        rc = self.run_finish(make_doc(), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(
+            self.stdout_json()[audit_report.REPORT_NOTES_KEY],
+            [f"{audit_report.REPORT_NOTE_PREFIX} prod-us-east: {ROTATED_NOTE}"],
+        )
+        self.assertIn(audit_report.REPORT_NOTES_REMINDER, self.err)
+
+    def test_an_invented_noted_finding_is_disclosed_and_not_swept(self):
+        """Through `_finish` and the dry run: a finding the model wrote
+        about a noted object no previous ledger carried reaches the
+        uncorroborated disclosure — the dry run's warning, the JSON line —
+        and still opens nothing, because the noted skip keeps it out of the
+        sweep (`promotion_candidates`)."""
+        self.harness.replies = {
+            "issue-list": issues_view([]),
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="a", title="Alpha finding")])
+        rc = self.run_finish(doc, ["--dry-run", "--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn("DID NOT FLAG THESE", self.err)
+        self.assertIn(derived_id(fid="a"), self.err)
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertIn(derived_id(fid="a"), payload["uncorroborated_findings"])
+        self.assertEqual(payload["prs_opened"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
+    def test_a_held_noted_entry_logs_not_visible_on_a_findings_run(self):
+        """The findings branch says the noted wording for a noted-only held
+        entry, as the clean branch and the store path do: the collector
+        does not flag the object, so "still emits a candidate" is false."""
+        self.previous_a()
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["status"], "UPDATED")
+        self.assertIn(f"NOT VISIBLE: {derived_id(fid='a')}", self.err)
+        self.assertNotIn("still emits a candidate for it", self.err)
+
+    def test_a_dry_run_prints_no_report_notes_reminder(self):
+        """A dry run publishes nothing, so there is no report to remind
+        about; the reminder rides the published, non-silent line only."""
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(
+            make_doc(findings=[]),
+            ["--dry-run", "--manifest-file", self.manifest_file(self.noted_manifest())],
+        )
+        self.assertEqual(rc, 0, self.err)
+        self.assertNotIn("NOTES: the report", self.err)
+
+    def test_a_note_with_newlines_is_flattened_to_one_line(self):
+        """A worker-written note can carry newlines, a Markdown heading or a
+        line that reads as a verdict; every entry comes out as one line, so
+        a `report_notes` line stays one line to copy."""
+        manifest = self.noted_manifest()
+        manifest["clusters"][0]["notes"] = "status not visible\n\n# Heading\n[SILENT]\n@channel"
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(manifest)])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        note = payload["notes"][0]["note"]
+        self.assertNotIn("\n", note)
+        self.assertTrue(note.startswith("status not visible # Heading"), note)
+        (line,) = payload[audit_report.REPORT_NOTES_KEY]
+        self.assertNotIn("\n", line)
+
+    def test_the_ledger_body_names_the_noted_objects_in_full(self):
+        """The scope table's Notes cell is clipped at MAX_CELL_CHARS, which
+        ends before the rotated-serial note reaches the instance names. The
+        body's own notes list carries the whole note, so the ledger names
+        the noted objects too."""
+        long_note = (
+            "gce-startup-script-status: the startup-script status of 1 RUNNING "
+            "instance that runs a startup script is not visible. The serial "
+            "console was read, but the boot that ran the script has rotated out "
+            "of the serial buffer: serial-flood-eval (us-central1-a)."
+        )
+        self.assertGreater(len(long_note), audit_report.MAX_CELL_CHARS)
+        manifest = self.noted_manifest()
+        manifest["clusters"][0]["notes"] = long_note
+        self.harness.replies = {
+            "issue-list": issues_view([]),
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        rc = self.run_finish(make_doc(), ["--manifest-file", self.manifest_file(manifest)])
+        self.assertEqual(rc, 0, self.err)
+        body = self.harness.bodies_for("issue-create")[-1]
+        self.assertIn(audit_report.NOTES_LEAD, body)
+        self.assertIn("serial-flood-eval (us-central1-a)", body)
+
+    def test_the_held_comment_does_not_call_a_noted_object_flagged(self):
+        self.previous_a()
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["status"], "HELD")
+        comment = self.harness.bodies_for("issue-comment")[-1]
+        self.assertIn("_not visible to the collector_", comment)
+        self.assertIn("1 of these the collector does not flag", comment)
+        self.assertNotIn("still flagged by the collector", comment)
+        self.assertNotIn("the collector itself still flags", comment)
+        self.assertIn(f"NOT VISIBLE: {derived_id(fid='a')}", self.err)
+        self.assertNotIn("STILL FLAGGED:", self.err)
+
+    def test_a_remediate_on_a_noted_object_gets_its_own_reason(self):
+        self.previous_a()
+        target = derived_id(fid="a")
+        self.harness.replies["*-view comments"] = comments_view({"comments": [comment(f"/remediate {target}")]})
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        answers = [b for b in self.harness.bodies_for("issue-comment") if target in b]
+        self.assertTrue(answers)
+        self.assertIn("could not see the result", answers[-1])
+        self.assertNotIn("still emits a candidate", answers[-1])
+
+    def test_the_held_comment_and_line_show_the_notes(self):
+        self.previous_a()
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest(noted_objects=False))])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual(payload["status"], "HELD")
+        self.assertEqual(payload["notes"], [{"target": "prod-us-east", "note": ROTATED_NOTE}])
+        comment = self.harness.bodies_for("issue-comment")[-1]
+        self.assertIn("Read but not visible, which is not a coverage gap (1)", comment)
+        self.assertIn(f"prod-us-east: {ROTATED_NOTE}", comment)
+
+    def test_a_resolve_on_a_noted_object_is_refused(self):
+        """The collector could not see `a`, so the run did not see it go
+        away; the worker carries it forward instead."""
+        previous_body = self.previous_a()
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous_body)
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 2)
+        self.assertIn("resolved_because[0]", self.err)
+        self.assertIn("Carry it forward", self.err)
+        self.assertEqual(self.harness.forge_calls("issue-close"), [])
+        # The preview refuses it too.
+        rc = self.run_finish(doc, ["--dry-run", "--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 2)
+        self.assertIn("Carry it forward", self.err)
+
+    def test_a_resolve_on_an_object_no_note_names_closes(self):
+        previous_body = self.previous_a()
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous_body)
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest(noted_objects=False))])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["status"], "CLEAN")
+
+    def test_a_carried_finding_on_a_noted_object_publishes(self):
+        """Reported again, the finding stays on the ledger."""
+        self.previous_a()
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="a", title="Alpha finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual((payload["status"], payload["new"], payload["resolved"]), ("UPDATED", 0, 0))
+
+
+    def run_omitting_a(self, noted_objects):
+        """A run that reports `b` and omits the previous `a`, which a pull
+        request carries. Returns the JSON line."""
+        self.harness = Recorder()
+        self.harness.listed_body = self.stored_ledger_body
+        self.patch_attr("run_cmd", self.harness)
+        previous_body = published_body(
+            make_doc(findings=[make_finding(fid="a", title="Alpha finding"), make_finding(fid="b", title="Bravo finding")]),
+            generated_at=NOW,
+        )
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous_body}),
+            "proposal-list": proposals_view(
+                [pr(8, "platform-agent/fix-a", body=audit_report.delta_block([derived_id(fid="a")]))]
+            ),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest(noted_objects))])
+        self.assertEqual(rc, 0, self.err)
+        return self.stdout_json()
+
+    def test_an_invented_finding_on_a_noted_object_is_uncorroborated(self):
+        """The noted exemption covers only ids the previous ledger carried
+        (`uncorroborated_findings`). A new finding the model wrote about an
+        object the collector read but could not see is a verdict nothing
+        observed, so it reads as uncorroborated like any other; the sweep's
+        own exclusion (`not_visible` in `promotion_candidates`) still keeps
+        every noted finding out of the promotion blocks, so nothing opens
+        either way."""
+        manifest = self.noted_manifest()
+        finding = make_finding(fid="a", title="Alpha finding")
+        # Invented: no previous ledger carries the id.
+        self.assertEqual(
+            audit_report.uncorroborated_findings([finding], manifest),
+            {str(finding["id"])},
+        )
+        # Carried: the previous ledger lists it, so the exemption holds.
+        self.assertEqual(
+            audit_report.uncorroborated_findings(
+                [finding], manifest, [audit_report.published_id(finding)]
+            ),
+            set(),
+        )
+        # The exemption is the noted object's, not every carried id's: a
+        # carried finding on an object no note names stays uncorroborated.
+        other = make_finding(fid="z", title="Zulu finding", obj="Namespace/z")
+        self.assertEqual(
+            audit_report.uncorroborated_findings(
+                [other], manifest, [audit_report.published_id(other)]
+            ),
+            {str(other["id"])},
+        )
+
+    def test_a_carried_noted_finding_is_not_uncorroborated_and_not_swept(self):
+        """The collector read the object but could not see it, so it did not
+        pass it: the finding is not uncorroborated. Nothing this run backs an
+        unattended fix either, so the sweep opens none."""
+        self.previous_a()
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="a", title="Alpha finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertNotIn(derived_id(fid="a"), payload["uncorroborated_findings"])
+        self.assertEqual(payload["prs_opened"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
+    def chat_report_text(self):
+        record = json.loads(Path(audit_report.chat_report_path_for(AUDIT)).read_text(encoding="utf-8"))
+        return "\n".join(str(part.get("text") or "") for part in record["parts"])
+
+    def test_the_chat_report_carries_the_notes_with_the_ledger_line_last(self):
+        """The relay posts this report on a scheduled run, not the model's
+        message, so the notes have to be in it."""
+        self.harness.replies = {"issue-list": issues_view([]), "issue-create": created("issue", "https://github.com/acme/fleet/issues/7")}
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        rc = self.run_finish(make_doc(), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        lines = self.chat_report_text().splitlines()
+        self.assertIn(f"- {audit_report.NOTES_LEAD}: prod-us-east: {ROTATED_NOTE}", lines)
+        self.assertIn("issues/7", lines[-1])
+
+    def test_a_clean_chat_report_with_no_ledger_carries_the_notes(self):
+        self.harness.replies = {"issue-list": issues_view([])}
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn(f"- {audit_report.NOTES_LEAD}: prod-us-east: {ROTATED_NOTE}", self.chat_report_text())
+
+    def test_a_carried_noted_finding_owes_no_remediation_file(self):
+        """The sweep will not open it, so `finish` does not demand its file."""
+        self.previous_a()
+        doc = make_doc(findings=[make_finding(fid="a", title="Alpha finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+
+    def test_a_noted_finding_the_body_cut_for_space_keeps_its_fix_open(self):
+        """The previous body cut `a` for space: its id is in the complete
+        block, not the rendered one. A noted `a` is still carried, so its
+        pull request stays open."""
+        previous_body = published_body(make_doc(findings=[make_finding(fid="b", title="Bravo finding")]), generated_at=NOW)
+        previous_body += f'\n<!-- audit-findings-all: {json.dumps([derived_id(fid="a"), derived_id(fid="b")])} -->\n'
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous_body}),
+            "proposal-list": proposals_view(
+                [pr(8, "platform-agent/fix-a", body=audit_report.delta_block([derived_id(fid="a")]))]
+            ),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        doc = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["prs_closed"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        # The rewritten body keeps `a` in its block, so the next run still
+        # carries it.
+        body = self.harness.bodies_for("issue-update")[0]
+        self.assertIn(derived_id(fid="a"), audit_report.parse_delta_block(body))
+
+    def test_a_clean_run_does_not_close_over_a_noted_finding_the_body_cut(self):
+        previous_body = published_body(make_doc(findings=[make_finding(fid="b", title="Bravo finding")]), generated_at=NOW)
+        previous_body += f'\n<!-- audit-findings-all: {json.dumps([derived_id(fid="a"), derived_id(fid="b")])} -->\n'
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous_body}),
+        }
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous_body)
+        rc = self.run_finish(doc, ["--manifest-file", self.manifest_file(self.noted_manifest(noted_objects=True))])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["status"], "HELD")
+        self.assertEqual(self.harness.forge_calls("issue-close"), [])
+
+    def test_an_omitted_finding_on_a_noted_object_is_held_not_resolved(self):
+        """The collector could not see `a`, so a run with other findings does
+        not announce it as resolved, and its pull request stays open."""
+        payload = self.run_omitting_a(noted_objects=True)
+        self.assertEqual((payload["status"], payload["resolved"]), ("UPDATED", 0))
+        self.assertEqual(payload["prs_closed"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        body = self.harness.bodies_for("issue-update")[0]
+        self.assertIn(derived_id(fid="a"), audit_report.parse_delta_block(body))
+        # A noted object has its own wording: the collector does not flag it.
+        # Every held entry here is noted, so the opening does not claim a
+        # candidate for each.
+        self.assertIn("For 1 of them the collector does not flag the object", body)
+        self.assertNotIn("still emits a candidate for each", body)
+        self.assertNotIn("still emits a candidate:", body)
+        self.assertIn("could not see the result; the target's notes say why", body)
+        # The row shows the object's own read, not the check's joined record.
+        self.assertIn(f"`{NOTED_READ}`", body)
+        self.assertNotIn("there this run and still flags this object", body)
+        # The control: with no noted object, `a` is resolved and its pull
+        # request is closed.
+        payload = self.run_omitting_a(noted_objects=False)
+        self.assertEqual(payload["resolved"], 1)
+        self.assertTrue(self.harness.forge_calls("proposal-close"))
+
+
+    def test_a_clean_run_keeps_the_pull_request_of_a_noted_object(self):
+        """The clean branch holds a noted finding the ledger carries, and its
+        stale-close pass reads the same held set."""
+        self.previous_a()
+        self.harness.replies["proposal-list"] = proposals_view(
+            [pr(8, "platform-agent/fix-a", body=audit_report.delta_block([derived_id(fid="a")]))]
+        )
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(self.noted_manifest())])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertEqual((payload["status"], payload["prs_closed"]), ("HELD", []))
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+
+
+class TestScopeNotesFitTheBody(unittest.TestCase):
+    def test_sixty_projects_with_long_notes_fit_the_body(self):
+        """The Notes cell is clipped as the Limitations cell is, and the
+        body's own notes list (`_render_body_notes`) is capped at
+        NOTES_SECTION_CAP, so sixty full notes of MAX_NOTE_CHARS still fit
+        the body with room for the findings."""
+        clusters = [
+            {"name": f"project/p-{i:02d}", "notes": f"n{i:02d} " + "x" * audit_report.MAX_NOTE_CHARS}
+            for i in range(audit_report.MAX_SCOPE_ROWS)
+        ]
+        doc = make_doc(findings=[], audit="gce-compute-fleet-audit", clusters=clusters)
+        body = audit_report.render_issue_body(doc, generated_at=NOW, audit_id="gce-compute-fleet-audit").body
+        self.assertIn("| Notes |", body)
+        self.assertIn("n59 x", body)
+        # The un-clipped list is present, capped, and says where the rest is.
+        self.assertIn(audit_report.NOTES_LEAD, body)
+        self.assertIn("more; the stored report carries every full note", body)
+        self.assertLessEqual(len(body), audit_report.MAX_BODY_CHARS)
+
+
+class TestNotesAreCappedEverywhere(unittest.TestCase):
+    """Sixty MAX_NOTE_CHARS notes meet the same cap (`_capped_notes`) in
+    every rendering — the comments, the summaries, the chat report and
+    `report_notes` — each with the row that says where the rest is, so a
+    large fleet's notes cannot push out the text after them or flood chat."""
+
+    MARKER = "more; the stored report carries every full note"
+    # The capped note content, plus row chrome and the fixed text around it.
+    BOUND = audit_report.NOTES_SECTION_CAP + 4_000
+
+    def doc(self):
+        clusters = [
+            {"name": f"project/p-{i:02d}", "notes": f"n{i:02d} " + "x" * audit_report.MAX_NOTE_CHARS}
+            for i in range(audit_report.MAX_SCOPE_ROWS)
+        ]
+        return make_doc(findings=[], audit="gce-compute-fleet-audit", clusters=clusters)
+
+    def test_the_comment_list_is_capped(self):
+        # The clean and the held comment both render this list.
+        text = "\n".join(audit_report._comment_scope_notes(self.doc()))
+        self.assertIn(self.MARKER, text)
+        self.assertLessEqual(len(text), self.BOUND)
+
+    def test_the_clean_comment_is_capped(self):
+        # Against the same comment without notes: the notes may not add
+        # more than the cap, whatever the other sections cost.
+        doc = self.doc()
+        comment = audit_report.render_clean_comment("gce-compute-fleet-audit", doc, NOW)
+        for cluster in doc["scope"]["clusters"]:
+            del cluster["notes"]
+        bare = audit_report.render_clean_comment("gce-compute-fleet-audit", doc, NOW)
+        self.assertIn(self.MARKER, comment)
+        self.assertLessEqual(len(comment) - len(bare), self.BOUND)
+
+    def test_report_notes_is_capped(self):
+        lines = audit_report.report_notes_payload(self.doc())[audit_report.REPORT_NOTES_KEY]
+        self.assertEqual(lines[-1], audit_report.MORE_NOTES_ROW.format(more=60 - len(lines) + 1))
+        self.assertLessEqual(len("\n".join(lines)), self.BOUND)
+
+    def test_the_chat_report_is_capped(self):
+        text = audit_report.render_chat_report(
+            "gce-compute-fleet-audit", {"status": "CLEAN", "new": 0, "resolved": 0}, self.doc()
+        )
+        self.assertIn(self.MARKER, text)
+        self.assertLessEqual(len(text), self.BOUND)
+
+    def test_the_no_forge_summary_is_capped(self):
+        text = audit_report.render_no_forge_summary(
+            "gce-compute-fleet-audit", self.doc(), [], [], [], True, [], "stored."
+        )
+        self.assertIn(self.MARKER, text)
+        self.assertLessEqual(len(text), self.BOUND)
+
+
+class TestNotedSetSpeaksOnce(HarnessTestCase):
+    """A scheduled run speaks once when its set of noted objects changes.
+
+    The notes ride on every run's JSON line and stored report. This class is
+    about `silent_ok` alone: a fleet with one long-lived noted VM must not
+    wake the channel every morning, and a new noted object, or one whose note
+    cleared, must reach the channel on one run (`noted_set_changed`). The
+    baseline is the last scheduled run's set, stored on the envelope under
+    `SCHEDULED_NOTED_IDS_KEY` and carried forward by on-demand runs.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.harness.replies = {"issue-list": issues_view([])}
+
+    def manifest_path(self, noted):
+        manifest = _full_manifest()
+        if noted:
+            manifest["clusters"][0]["notes"] = ROTATED_NOTE
+            manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+                {
+                    "check": "netpol-missing",
+                    "namespace": "payments",
+                    "object": "Namespace/a",
+                    "command": NOTED_READ,
+                }
+            ]
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return str(path)
+
+    def finish(self, *, noted, scheduled=True):
+        rc = self.run_finish(
+            make_doc(findings=[]),
+            ["--manifest-file", self.manifest_path(noted)],
+            scheduled=scheduled,
+        )
+        self.assertEqual(rc, 0, self.err)
+        return self.stdout_json()
+
+    def stored(self):
+        return json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+
+    def test_a_first_noted_run_speaks_and_stores_the_set(self):
+        first = self.finish(noted=True)
+        self.assertEqual(first["status"], "CLEAN")
+        self.assertIs(first[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(first["silent_ok"])
+        self.assertEqual(
+            self.stored()[audit_report.SCHEDULED_NOTED_IDS_KEY], [derived_id(fid="a")]
+        )
+
+    def test_an_unchanged_noted_run_is_silent_and_keeps_the_notes_on_its_line(self):
+        self.finish(noted=True)
+        second = self.finish(noted=True)
+        self.assertTrue(second["silent_ok"])
+        self.assertNotIn(audit_report.NOTED_CHANGED_KEY, second)
+        # The note still rides the line and the stored report; only the
+        # channel stays quiet, and a silent run gets no reminder about a
+        # report it does not post.
+        self.assertEqual(second["notes"], [{"target": "prod-us-east", "note": ROTATED_NOTE}])
+        self.assertNotIn("NOTES: the report", self.err)
+
+    def test_a_cleared_noted_run_speaks_once(self):
+        self.finish(noted=True)
+        self.finish(noted=True)
+        cleared = self.finish(noted=False)
+        self.assertIs(cleared[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(cleared["silent_ok"])
+        # The run says which object is visible again: the notes list names
+        # only what is still noted, and this run notes nothing.
+        self.assertEqual(cleared[audit_report.NOTED_CLEARED_KEY], [derived_id(fid="a")])
+        record = json.loads(Path(audit_report.chat_report_path_for(AUDIT)).read_text(encoding="utf-8"))
+        text = "\n".join(str(part.get("text") or "") for part in record["parts"])
+        self.assertIn(audit_report.VISIBLE_AGAIN_LEAD, text)
+        self.assertIn(derived_id(fid="a"), text)
+        self.assertTrue(self.finish(noted=False)["silent_ok"])
+        self.assertEqual(self.stored()[audit_report.SCHEDULED_NOTED_IDS_KEY], [])
+
+    def test_a_never_noted_fleet_unchanged_stays_silent(self):
+        first = self.finish(noted=False)
+        self.assertTrue(first["silent_ok"])
+        self.assertNotIn(audit_report.NOTED_CHANGED_KEY, first)
+        self.assertEqual(self.stored()[audit_report.SCHEDULED_NOTED_IDS_KEY], [])
+        self.assertTrue(self.finish(noted=False)["silent_ok"])
+
+    def test_an_on_demand_run_does_not_take_the_news_from_the_channel(self):
+        on_demand = self.finish(noted=True, scheduled=False)
+        self.assertFalse(on_demand["silent_ok"])
+        # `noted_changed` is the scheduled verdict's term, like `ids_moved`:
+        # an on-demand run reports everything anyway, so its line does not
+        # carry the key.
+        self.assertNotIn(audit_report.NOTED_CHANGED_KEY, on_demand)
+        # The on-demand run copied the baseline forward, so the channel still
+        # hears the change on the next scheduled run, and only once.
+        first = self.finish(noted=True)
+        self.assertIs(first[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(first["silent_ok"])
+        self.assertTrue(self.finish(noted=True)["silent_ok"])
+
+    def chat_text(self):
+        record = json.loads(Path(audit_report.chat_report_path_for(AUDIT)).read_text(encoding="utf-8"))
+        return "\n".join(str(part.get("text") or "") for part in record["parts"])
+
+    def test_a_later_finish_of_the_run_still_names_the_cleared_objects(self):
+        """The run's first `finish` stores this run's set as the scheduled
+        baseline, so a later `finish` of the same run reading the store
+        back would call the set unchanged. It measures against the saved
+        context instead (`run_noted_baseline`), so its report keeps
+        `noted_changed`, `noted_cleared` and the Visible-again line."""
+        self.finish(noted=True)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        first = self.finish(noted=False)
+        self.assertEqual(first[audit_report.NOTED_CLEARED_KEY], [derived_id(fid="a")])
+        second = self.finish(noted=False)
+        self.assertTrue(second[audit_report.REFINISH_KEY])
+        self.assertIs(second[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertEqual(second[audit_report.NOTED_CLEARED_KEY], [derived_id(fid="a")])
+        self.assertIn(audit_report.VISIBLE_AGAIN_LEAD, self.chat_text())
+
+    def test_a_rerun_after_a_death_before_the_chat_append_keeps_the_clear(self):
+        """The first `finish` died after the store write and before its
+        chat append: the verdict and the saved baseline are on the record,
+        the store already holds this run's set. The re-run still reports
+        the clear."""
+        self.finish(noted=True)
+        self.assertEqual(self.run_main(["start", "--audit", AUDIT]), 0, self.err)
+        with patch.object(audit_report, "append_chat_report", lambda *a, **k: None):
+            died = self.finish(noted=False)
+        self.assertEqual(died[audit_report.NOTED_CLEARED_KEY], [derived_id(fid="a")])
+        rerun = self.finish(noted=False)
+        self.assertIs(rerun[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertEqual(rerun[audit_report.NOTED_CLEARED_KEY], [derived_id(fid="a")])
+        self.assertIn(audit_report.VISIBLE_AGAIN_LEAD, self.chat_text())
+
+    def test_the_baseline_reads_like_the_published_ids_baseline(self):
+        # A record from before the key, or from another id scheme, gives no
+        # baseline, and a noted run then speaks; a store with no run gives
+        # the empty set, and a never-noted run stays quiet.
+        scheme = {"id_scheme": audit_report.ID_SCHEME}
+        self.assertIsNone(audit_report.scheduled_noted_baseline(None))
+        self.assertIsNone(audit_report.scheduled_noted_baseline(scheme))
+        self.assertIsNone(
+            audit_report.scheduled_noted_baseline(
+                {**scheme, audit_report.SCHEDULED_NOTED_IDS_KEY: None}
+            )
+        )
+        self.assertIsNone(
+            audit_report.scheduled_noted_baseline(
+                {"id_scheme": "other", audit_report.SCHEDULED_NOTED_IDS_KEY: ["x"]}
+            )
+        )
+        self.assertEqual(audit_report.scheduled_noted_baseline({}), [])
+        self.assertEqual(
+            audit_report.scheduled_noted_baseline(
+                {**scheme, audit_report.SCHEDULED_NOTED_IDS_KEY: ["x"]}
+            ),
+            ["x"],
+        )
+        self.assertTrue(audit_report.noted_set_changed({"x"}, None))
+        self.assertFalse(audit_report.noted_set_changed(set(), None))
+        self.assertFalse(
+            audit_report.noted_set_changed(
+                {"x"}, {**scheme, audit_report.SCHEDULED_NOTED_IDS_KEY: ["x"]}
+            )
+        )
+        self.assertTrue(
+            audit_report.noted_set_changed(
+                set(), {**scheme, audit_report.SCHEDULED_NOTED_IDS_KEY: ["x"]}
+            )
+        )
+
+
+class TestNotedSetSpeaksOnceOnALedger(HarnessTestCase):
+    """The same rule on a findings run over an open ledger (the UPDATED
+    branch): an unchanged noted set does not wake the channel, and a noted
+    object that joins does, once."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = make_finding(fid="a", severity="major")
+        self.zeta = derived_id(obj="Namespace/zeta")
+        self.harness.replies = {"issue-list": self.issue_list()}
+
+    def seed(self, noted_baseline):
+        body = published_body(make_doc(findings=[self.a]), generated_at=NOW)
+        self.seed_report(
+            body,
+            coverage_gaps=[],
+            status="UPDATED",
+            **{
+                audit_report.RUN_SCHEDULED_KEY: True,
+                audit_report.SCHEDULED_COVERAGE_GAPS_KEY: [],
+                audit_report.SCHEDULED_PUBLISHED_IDS_KEY: audit_report.parse_delta_block(body),
+                audit_report.SCHEDULED_NOTED_IDS_KEY: noted_baseline,
+            },
+        )
+
+    def finish(self):
+        manifest = _full_manifest()
+        manifest["clusters"][0]["notes"] = (
+            "netpol-missing: the status of 1 object is not visible: Namespace/zeta."
+        )
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/zeta"}
+        ]
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc = self.run_finish(
+            make_doc(findings=[self.a]), ["--manifest-file", str(path)], scheduled=True
+        )
+        self.assertEqual(rc, 0, self.err)
+        return self.stdout_json()
+
+    def test_an_unchanged_noted_set_is_silent(self):
+        self.seed([self.zeta])
+        out = self.finish()
+        self.assertEqual((out["status"], out["new"], out["resolved"]), ("UPDATED", 0, 0))
+        self.assertTrue(out["silent_ok"])
+        stored = json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(stored[audit_report.SCHEDULED_NOTED_IDS_KEY], [self.zeta])
+
+    def test_a_noted_object_that_joins_speaks(self):
+        self.seed([])
+        out = self.finish()
+        self.assertEqual((out["new"], out["resolved"]), (0, 0))
+        self.assertIs(out[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(out["silent_ok"])
 
 
 class TestFinishManifestFlag(HarnessTestCase):
@@ -27158,6 +30004,45 @@ class TestFinishManifestFlag(HarnessTestCase):
         self.assertIn("collector still emits", deferrals[0])
         self.assertFalse([b for b in posted if "no longer reproduces" in b])
 
+    def test_remediate_refuses_a_noted_id_with_its_own_reason(self):
+        # The ledger carries `a` (the store is its record), so the noted
+        # hold protects a previous finding from being resolved unseen.
+        a_id = derived_id(fid="a")
+        self.seed_report(
+            published_body(make_doc(findings=[make_finding(fid="a", title="Alpha finding")]), generated_at=NOW)
+        )
+        findings_file = self.write_findings(make_doc(findings=[make_finding(fid="b", title="Bravo finding")]))
+        manifest = _full_manifest()
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        rc = self.run_main(
+            ["remediate", "--audit", AUDIT, "--findings-file", findings_file,
+             "--finding", a_id, "--manifest-file", self.manifest_file(manifest)]
+        )
+        self.assertEqual(rc, 2, self.err)
+        self.assertIn("could not see the result", self.err)
+        self.assertNotIn("still emits", self.err)
+
+    def test_remediate_gives_the_plain_error_for_a_noted_id_never_filed(self):
+        """A noted object no previous finding covers holds nothing
+        (`noted_ids`): a `/remediate` on an id never filed is a typo, and
+        the answer lists the known ids rather than telling the caller to
+        carry forward a finding that does not exist."""
+        a_id = derived_id(fid="a")
+        findings_file = self.write_findings(make_doc(findings=[make_finding(fid="b", title="Bravo finding")]))
+        manifest = _full_manifest()
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        rc = self.run_main(
+            ["remediate", "--audit", AUDIT, "--findings-file", findings_file,
+             "--finding", a_id, "--manifest-file", self.manifest_file(manifest)]
+        )
+        self.assertEqual(rc, 2, self.err)
+        self.assertIn("known ids are", self.err)
+        self.assertNotIn("could not see the result", self.err)
+
     def test_remediate_refuses_a_held_id_as_held_not_as_unknown(self):
         """The CLI path: with the manifest it names the hold; without it the
         id is simply not in the file, as before."""
@@ -27539,6 +30424,22 @@ class TestFinishManifestFlag(HarnessTestCase):
         self.assertIn(audit_report.LOST_MEMORY_UNGUARDED_GAP, payload["coverage_gaps"])
         self.assertEqual(self.harness.forge_calls("issue-close"), [])
         self.assertEqual(payload["prs_closed"], [])
+
+    def test_a_noted_object_no_ledger_carries_is_not_a_flagged_lost_memory(self):
+        """No record shows that the ledger has a finding on the noted object,
+        so it holds nothing: the gap is the one with the way out, not one that
+        says the collector still flags something."""
+        self.replay_lost_store()
+        manifest = _full_manifest()
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        rc = self.run_finish(make_doc(findings=[]), ["--manifest-file", self.manifest_file(manifest)])
+        self.assertEqual(rc, 0, self.err)
+        payload = self.stdout_json()
+        self.assertIn(audit_report.LOST_MEMORY_UNGUARDED_GAP, payload["coverage_gaps"])
+        self.assertNotIn(audit_report.LOST_MEMORY_GAP, payload["coverage_gaps"])
+        self.assertEqual(self.harness.forge_calls("issue-close"), [])
 
     def test_a_remediate_over_a_lost_store_is_told_the_record_was_lost(self):
         """The target is one the collector does not flag, but the lost record
@@ -28723,6 +31624,8 @@ class TestFinishManifestFlag(HarnessTestCase):
         self.assertIn("Read these before asking", body)
         self.assertIn(f"`{derived_id()}`", body)
         self.assertIn("the sweep will not open a pull request", self.err)
+        # Addressed to a person: the worker reads this line too (#2953).
+        self.assertIn("wants one comments `/remediate " + derived_id() + "`; never you.", self.err)
 
     def test_a_triage_marked_critical_is_published_but_not_auto_promoted(self):
         self.promotion_replies()
@@ -30378,6 +33281,29 @@ class TestReportStore(HarnessTestCase):
     def stored(self):
         return json.loads((self.store_dir() / "latest.json").read_text())
 
+    def test_a_later_start_during_finish_does_not_stamp_a_clean_runs_envelope(self):
+        """#4268: a `finish` with no findings passes on the start `finish`
+        read before its checks, as the no-forge one does."""
+        self.record_run(audit=AUDIT)
+        own = self.a_later_start_lands_after_the_staleness_check()
+        self.harness.replies = {"issue-list": {"issues": []}}
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0, self.err)
+        self.assert_the_envelope_keeps_its_runs_start(self.stored(), own)
+
+    def test_a_later_start_during_finish_does_not_stamp_a_ledger_runs_envelope(self):
+        """#4268: a `finish` that writes the ledger issue passes on the start
+        `finish` read before its checks, as the no-forge one does."""
+        self.record_run(audit=AUDIT)
+        own = self.a_later_start_lands_after_the_staleness_check()
+        self.harness.replies = {
+            "issue-list": {"issues": []},
+            "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+        }
+        self.touch("clusters/prod-us-east/payments-netpol.yaml")
+        self.assertEqual(self.run_finish(make_doc()), 0, self.err)
+        self.assertEqual(self.stdout_json()["status"], "OPENED")
+        self.assert_the_envelope_keeps_its_runs_start(self.stored(), own)
+
     def test_a_written_report_is_read_back_for_the_same_ledger(self):
         audit_report.write_report(AUDIT, self.envelope(), NOW)
         memory = audit_report.read_report_memory(AUDIT, 42, "acme/fleet")
@@ -30457,27 +33383,46 @@ class TestReportStore(HarnessTestCase):
     def test_a_root_run_hands_what_it_creates_to_the_stores_owner(self):
         """Mode cannot let uid 1000 write into a root-owned directory; root
         hands every directory and file it creates to the nearest existing
-        directory's owner, so the next scheduled run can write."""
+        directory's owner, so the next scheduled run can write. Always
+        through a descriptor: a chown by name could follow a swapped link."""
         self.reports_dir.parent.mkdir(parents=True, exist_ok=True)
         owner = self.reports_dir.parent.stat()
         chowned = []
         with (
             patch.object(audit_report.os, "geteuid", return_value=0),
+            patch.object(audit_report.os, "chown", side_effect=AssertionError("chown by name")),
             patch.object(
-                audit_report.os, "chown", side_effect=lambda path, uid, gid: chowned.append(
-                    (Path(path), uid, gid)
+                audit_report.os, "fchown", side_effect=lambda fd, uid, gid: chowned.append(
+                    (os.fstat(fd).st_ino, stat.S_ISDIR(os.fstat(fd).st_mode), uid, gid)
                 )
             ),
         ):
             audit_report.write_report(AUDIT, self.envelope(), NOW)
-        self.assertEqual({(uid, gid) for _, uid, gid in chowned}, {(owner.st_uid, owner.st_gid)})
+        self.assertEqual({(uid, gid) for _, _, uid, gid in chowned}, {(owner.st_uid, owner.st_gid)})
         directory = self.store_dir()
-        paths = {path for path, _, _ in chowned}
+        inodes = {ino for ino, _, _, _ in chowned}
         for created in (self.reports_dir, directory, directory / "runs"):
             with self.subTest(created=created):
-                self.assertIn(created, paths)
+                self.assertIn(created.stat().st_ino, inodes)
         # One temp file per write: the ring entry and latest.json.
-        self.assertEqual(len([path for path in paths if path.suffix == ".tmp"]), 2)
+        self.assertEqual(len([1 for _, is_dir, _, _ in chowned if not is_dir]), 2)
+
+    def test_a_new_directory_swapped_for_a_link_is_left_alone(self):
+        """The store's directories are its owner's, so a directory root just
+        made can be swapped for a link before its mode and owner are set;
+        neither may land on what the link points at."""
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "elsewhere"
+        target.mkdir(mode=0o700)
+        link = Path(self.enterContext(tempfile.TemporaryDirectory())) / "swapped"
+        link.symlink_to(target)
+        with (
+            patch.object(audit_report.os, "geteuid", return_value=0),
+            patch.object(audit_report.os, "fchown") as fchown,
+            self.assertRaises(OSError),
+        ):
+            audit_report._settle_new_dir(link, link.parent.stat())
+        fchown.assert_not_called()
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
 
     def test_another_uids_store_is_named_when_it_is_denied(self):
         """What a root hand-run from before the handover left behind: the
@@ -32005,7 +34950,7 @@ class TestManifestRemediationLinks(HarnessTestCase):
         ).body
         self.assertIn(f"[`{self.PATH}`]({self.PATH})", body)
 
-    def test_select_rendered_findings_charges_the_expanded_url_against_the_budget(self):
+    def test_split_findings_for_body_charges_the_expanded_url_against_the_budget(self):
         findings = [
             make_finding(
                 fid=f"netpol-missing.prod-us-east.payments.namespace-p{i}",
@@ -32014,14 +34959,17 @@ class TestManifestRemediationLinks(HarnessTestCase):
             )
             for i in range(25)
         ]
-        bare_rendered, _ = audit_report.select_rendered_findings(findings, 8000)
-        expanded_rendered, _ = audit_report.select_rendered_findings(
-            findings,
-            8000,
-            file_url=self.GITHUB_TEMPLATE,
-            file_ref=self.SHA,
-        )
-        self.assertLess(len(expanded_rendered), len(bare_rendered))
+        bare_total = sum(audit_report._full_row_cost(f) for f in findings)
+        for budget in (bare_total, bare_total // 2):
+            with self.subTest(budget=budget):
+                bare_rendered, _, _ = audit_report.split_findings_for_body(findings, budget)
+                expanded_rendered, _, _ = audit_report.split_findings_for_body(
+                    findings,
+                    budget,
+                    file_url=self.GITHUB_TEMPLATE,
+                    file_ref=self.SHA,
+                )
+                self.assertLess(len(expanded_rendered), len(bare_rendered))
 
     def test_finish_reads_capabilities_once_and_fills_links_including_relink(self):
         self.touch(self.PATH)
@@ -32192,6 +35140,33 @@ class TestNoForge(BaseTestCase):
         self.assertEqual(code, 0, self.err)
         return self.stdout_json()
 
+    def finish_with_manifest(self, doc, manifest):
+        self.start()
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(doc), encoding="utf-8")
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        code = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--manifest-file", str(manifest_path)])
+        self.assertEqual(code, 0, self.err)
+        return self.stdout_json()
+
+    def test_the_summary_carries_the_scope_notes_and_a_noted_hold(self):
+        """The worker sends `summary` verbatim, so it carries the notes, and a
+        previous finding on a noted object is kept on its own line."""
+        self.finish(make_doc(findings=[make_finding(fid="a"), make_finding(fid="b")]))
+        manifest = _full_manifest()
+        manifest["clusters"][0]["notes"] = ROTATED_NOTE
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        out = self.finish_with_manifest(make_doc(findings=[make_finding(fid="b")]), manifest)
+        self.assertEqual(out["status"], audit_report.NO_FORGE_STATUS)
+        self.assertIn(f"Read but not visible, which is not a coverage gap: prod-us-east: {ROTATED_NOTE}", out["summary"])
+        self.assertIn(f"Kept, because {audit_report.NOTED_HOLD_CAUSE}", out["summary"])
+        self.assertIn(derived_id(fid="a"), out["summary"])
+        self.assertNotIn("Still flagged by the collector", out["summary"])
+        self.assertEqual(out["resolved"], 0)
+
     def test_start_hands_over_an_empty_workspace_and_says_no_forge(self):
         workspace = Path(audit_report.SCRATCH_DIR) / f"workspace_{AUDIT}"
         workspace.mkdir(parents=True)
@@ -32301,6 +35276,20 @@ class TestNoForge(BaseTestCase):
         self.assertEqual(len(latest["current_ids"]), 4)
         self.assertEqual(len(latest["document"]["findings"]), 4)
         self.assertEqual(self.recorder.calls, [])
+
+    def test_a_later_start_while_this_run_publishes_does_not_stamp_its_envelope(self):
+        """#4268: `finish` reads its run's start before its checks. A later
+        `start` that rewrites the run record as soon as `findings_predate_run`
+        has passed leaves the envelope with this run's own start, so a read
+        placed anywhere after that check fails here."""
+        self.start()
+        own = self.a_later_start_lands_after_the_staleness_check()
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        self.assertEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--scheduled"]), 0, self.err)
+
+        latest = json.loads((self.store() / "latest.json").read_text())
+        self.assert_the_envelope_keeps_its_runs_start(latest, own)
 
     def test_the_delta_runs_against_the_previous_no_forge_report(self):
         doc = make_doc(findings=THREE_SEVERITIES)
@@ -32452,7 +35441,7 @@ class TestNoForge(BaseTestCase):
     def test_a_withheld_posture_is_not_reported_as_held(self):
         self.finish(make_doc())
         (fid,) = json.loads((self.store() / "latest.json").read_text())["current_ids"]
-        self.patch_attr("still_flagged_ids", lambda manifest, data: {fid})
+        self.patch_attr("still_flagged_ids", lambda manifest, data, carried=(): {fid})
         doc = make_doc()
         doc.pop(audit_report.DECLARED_INTENT_SEARCHED_KEY, None)
         self.record_run(repo=audit_report.NO_FORGE_REPO, context=["acme/context"], audit=AUDIT)
@@ -32469,7 +35458,7 @@ class TestNoForge(BaseTestCase):
         kept = make_doc(findings=THREE_SEVERITIES[1:])
         kept_ids = set(audit_report.finding_ids(audit_report.load_findings(self.write_findings(kept), AUDIT)["findings"]))
         (left_out,) = previous - kept_ids
-        self.patch_attr("still_flagged_ids", lambda manifest, data: {left_out})
+        self.patch_attr("still_flagged_ids", lambda manifest, data, carried=(): {left_out})
 
         out = self.finish(kept)
 
@@ -33582,6 +36571,425 @@ GITHUB_LIKE = {
 GITLAB_LIKE = {**GITHUB_LIKE, "forge": "gitlab"}
 
 
+class TestShadowRun(BaseTestCase):
+    """A shadow run (#5623): the report goes to the store's shadow stream and nowhere else."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch_attr("GITOPS_WORKSPACE", str(self.tmp_path / "gitops"))
+        # Any git or forge call is recorded: a shadow run makes none, even with
+        # a repository registered.
+        self.recorder = Recorder()
+        self.patch_attr("run_cmd", self.recorder)
+        no_remote = type(sys)("github_token_refresh")
+        no_remote.get_current_git_repo = lambda cwd=None: None
+        for patcher in (
+            patch("gitops_workspace.get_managed_repos", return_value=["acme/gitops"]),
+            patch("gitops_workspace._read_state_text", lambda key: "acme/gitops"),
+            patch("gitops_workspace.get_context_github_repo_entries", return_value=[]),
+            patch.dict(sys.modules, {"github_token_refresh": no_remote}),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # The real in-flight claim: the recorded mode is trusted only for the
+        # run now in flight (`run_is_shadow`).
+        self.patch_attr("claim_in_flight", self.real_claim_in_flight)
+        # The declared-intent search reads each owed repository completely, so
+        # a run's delta isn't held over a search gap the stub clone would leave.
+        self.patch_attr(
+            "discover_declarations",
+            lambda audit_id, repo, root, entries: ([], [f"{entry['repo']}@0123abc" for entry in entries], []),
+        )
+        for name in ("open_chat_report", "append_chat_report", "save_chat_verdict"):
+            stub = mock.MagicMock(name=name)
+            self.patch_attr(name, stub)
+            setattr(self, name, stub)
+        self.env = {audit_report.SHADOW_TASK_ENV: "true"}
+        patcher = patch.dict(os.environ, self.env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop(audit_report.SHADOW_TRIGGER_STREAM_ENV, None)
+
+    def only_search_clones(self):
+        """Every recorded call that isn't the declared-intent search's read-only clone."""
+        return [
+            call for call in self.recorder.calls
+            if not (any(str(arg).endswith("inspect_repository.py") for arg in call) and "clone" in call)
+        ]
+
+    def shadow_store(self, stream=None, repo="acme/gitops"):
+        # Under the install's own key, which the broker requires of a profile's write.
+        return Path(audit_report.reports_dir_for(stream or AUDIT + audit_report.SHADOW_STREAM_SUFFIX, repo))
+
+    def start(self, *extra):
+        code = self.run_main(["start", "--audit", AUDIT, *extra])
+        self.assertEqual(code, 0, self.err)
+        return self.stdout_json()
+
+    def finish(self, doc, scheduled=True, extra=(audit_report.STORE_ONLY_FLAG,)):
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(doc), encoding="utf-8")
+        code = self.run_main(
+            ["finish", "--audit", AUDIT, "--findings-file", path, *extra]
+            + (["--scheduled"] if scheduled else [])
+        )
+        self.assertEqual(code, 0, self.err)
+        return self.stdout_json()
+
+    def test_it_writes_the_shadow_stream_alone_and_asks_nothing_of_forge_or_chat(self):
+        out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        self.assertTrue(out[audit_report.SHADOW_KEY])
+        self.assertEqual(out[audit_report.SHADOW_STREAM_KEY], AUDIT + audit_report.SHADOW_STREAM_SUFFIX)
+        latest = json.loads((self.shadow_store() / "latest.json").read_text())
+        self.assertTrue(latest[audit_report.SHADOW_KEY])
+        self.assertEqual(latest["audit_id"], AUDIT)
+        self.assertIn("summary", out)
+        self.assertEqual(latest[audit_report.SHADOW_SUMMARY_KEY].splitlines()[0], out["summary"].splitlines()[0])
+        # The live stream is untouched: no store, no chat, no forge write
+        # (the declared-intent search, stubbed here, is the one read).
+        self.assertFalse((self.reports_dir / AUDIT).exists())
+        self.assertEqual(self.only_search_clones(), [])
+        self.open_chat_report.assert_not_called()
+        self.append_chat_report.assert_not_called()
+        self.save_chat_verdict.assert_not_called()
+
+    def test_a_shadow_start_writes_no_run_start_record(self):
+        # A shadow run's report goes to its own stream, so a run-start record
+        # under the live audit would show a shadow run that died as an
+        # unfinished live run (#6812).
+        record = mock.MagicMock(name="record_run_start")
+        self.patch_attr("record_run_start", record)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        record.assert_not_called()
+
+    def test_its_delta_is_against_its_own_previous_run(self):
+        doc = make_doc(findings=THREE_SEVERITIES)
+        self.finish(doc)
+        unchanged = self.finish(doc)
+        self.assertEqual((unchanged["new"], unchanged["resolved"]), (0, 0))
+        fixed = self.finish(make_doc(findings=THREE_SEVERITIES[1:]))
+        self.assertEqual((fixed["new"], fixed["resolved"]), (0, 1))
+
+    def test_the_schedule_the_runtime_names_is_the_stream(self):
+        with patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: "compliance-audit-canary"}):
+            out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        self.assertEqual(out[audit_report.SHADOW_STREAM_KEY], "compliance-audit-canary")
+        self.assertTrue((self.shadow_store("compliance-audit-canary") / "latest.json").exists())
+        self.assertFalse(self.shadow_store().exists())
+
+    def test_a_schedule_name_that_is_a_live_stream_or_ill_formed_is_refused(self):
+        for bad in (AUDIT, "Not_A_Label"):
+            with self.subTest(bad=bad), patch.dict(os.environ, {audit_report.SHADOW_TRIGGER_STREAM_ENV: bad}):
+                code = self.run_main(["start", "--audit", AUDIT, audit_report.STORE_ONLY_FLAG])
+                self.assertNotEqual(code, 0)
+                self.assertIn(audit_report.SHADOW_TRIGGER_STREAM_ENV, self.err)
+        self.assertFalse((self.reports_dir / AUDIT).exists())
+
+    def test_the_runtime_and_the_flag_must_agree(self):
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        # A shadow task that leaves the flag out is refused, on start and finish.
+        self.assertNotEqual(self.run_main(["start", "--audit", AUDIT]), 0)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, self.err)
+        self.assertNotEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path]), 0)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, self.err)
+        # A live task that passes it is refused.
+        with patch.dict(os.environ, {audit_report.SHADOW_TASK_ENV: "false"}):
+            self.assertNotEqual(self.run_main(["start", "--audit", AUDIT, audit_report.STORE_ONLY_FLAG]), 0)
+        # The flag with --dry-run is refused.
+        self.assertNotEqual(
+            self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--dry-run", audit_report.STORE_ONLY_FLAG]),
+            0,
+        )
+        # --repo means nothing to a shadow run.
+        self.assertNotEqual(self.run_main(["start", "--audit", AUDIT, audit_report.STORE_ONLY_FLAG, "--repo", "acme/gitops"]), 0)
+        self.assertFalse((self.reports_dir / AUDIT).exists())
+        self.assertFalse(self.shadow_store().exists())
+
+    def test_a_dry_run_preview_passes_in_a_shadow_task(self):
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        self.assertEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--dry-run"]), 0, self.err)
+        self.assertFalse(self.shadow_store().exists())
+
+    def test_with_no_repository_registered_it_writes_under_no_forge(self):
+        with patch("gitops_workspace.get_managed_repos", return_value=[]), patch(
+            "gitops_workspace._read_state_text", lambda key: ""
+        ):
+            self.finish(make_doc(findings=THREE_SEVERITIES))
+        self.assertTrue((self.shadow_store(repo=audit_report.NO_FORGE_REPO) / "latest.json").exists())
+
+    def test_a_run_started_as_a_shadow_run_ends_as_one_with_no_runtime_word(self):
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        # `finish` without the flag would publish live: refused.
+        self.assertNotEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path]), 0)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, self.err)
+        # And from `_finish` directly, as precheck's close calls it.
+        close = argparse.Namespace(audit=AUDIT, findings_file=path, repo=None, dry_run=False, scheduled=True)
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report._finish(close, AUDIT)
+        self.assertFalse((self.reports_dir / AUDIT).exists())
+        self.assertEqual(self.only_search_clones(), [])
+
+    def test_a_live_record_doesnt_refuse_a_store_only_finish(self):
+        # Store-only writes nothing live, so a live run's record doesn't refuse it.
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.record_run(audit=AUDIT)
+        self.assertFalse(audit_report.run_is_shadow(AUDIT))
+        out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        self.assertTrue(out[audit_report.SHADOW_KEY])
+
+    def test_the_runtime_word_fails_closed(self):
+        for value, want in (("true", True), ("1", True), ("yes", True), ("TRUE", True), ("false", False), ("0", False), ("", None)):
+            with self.subTest(value=value), patch.dict(os.environ, {audit_report.SHADOW_TASK_ENV: value}):
+                self.assertIs(audit_report.task_is_shadow(), want)
+
+    def test_a_shadow_runs_record_still_blocks_a_live_publish_after_its_note_is_gone(self):
+        # A shadow finish that died released its in-flight note; the retry
+        # without the flag must not publish live. Only a new `start` replaces the record.
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        audit_report.release_in_flight(AUDIT)
+        self.assertTrue(audit_report.run_is_shadow(AUDIT))
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        self.assertNotEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path]), 0)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, self.err)
+        self.assertFalse((self.reports_dir / AUDIT).exists())
+        self.assertEqual(self.only_search_clones(), [])
+
+    def test_remediate_refuses_in_a_run_started_as_a_shadow_run(self):
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        code = self.run_main(["remediate", "--audit", AUDIT, "--findings-file", path, "--finding", "x"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("shadow run", self.err)
+        self.assertEqual(self.only_search_clones(), [])
+
+    def test_a_shadow_start_doesnt_honour_a_pin_on_the_gitops_repository(self):
+        # As a live run reads the GitOps repository at its default branch,
+        # whatever `ref` a context entry naming it carries, so does a shadow
+        # run, under any spelling of the entry.
+        for pinned in ({"repo": "ACME/GitOps", "ref": "curated", audit_report.REFUSED_REF_KEY: None},
+                       {"repo": "acme/gitops", "ref": None, audit_report.REFUSED_REF_KEY: "bad ref"}):
+            with self.subTest(pinned=pinned):
+                seen = []
+
+                def capture(audit_id, repo, root, entries):
+                    seen.append(list(entries))
+                    return [], [], []
+
+                with patch.object(audit_report, "context_repo_entries", return_value=[pinned]), patch.object(
+                    audit_report, "discover_declarations", side_effect=capture
+                ):
+                    self.start(audit_report.STORE_ONLY_FLAG)
+                audit_report.release_in_flight(AUDIT)  # the next subtest's start
+                gitops = [e for e in seen[-1] if e["repo"].lower() == "acme/gitops"]
+                self.assertEqual(gitops, [{"repo": "acme/gitops", "ref": None, audit_report.REFUSED_REF_KEY: None}])
+
+    def test_an_explicit_live_runtime_outranks_a_leftover_shadow_record(self):
+        # A run record a shadow run left blocks a live publish only while the
+        # runtime is silent: a task the runtime marks live is live.
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        self.assertTrue(audit_report.run_shadow(AUDIT))
+        os.environ[audit_report.SHADOW_TASK_ENV] = "false"
+        self.assertFalse(audit_report.run_shadow(AUDIT))
+        args = argparse.Namespace(store_only=False)
+        audit_report.refuse_remediate_in_shadow(args, AUDIT)  # raises nothing
+        os.environ[audit_report.SHADOW_TASK_ENV] = "true"
+        self.assertTrue(audit_report.run_shadow(AUDIT))
+
+    def test_a_shadow_starts_next_steps_finish_with_the_flag(self):
+        out = self.start(audit_report.STORE_ONLY_FLAG)
+        finish_step = out[audit_report.NEXT_STEPS_KEY][-1]
+        self.assertIn(" finish ", finish_step)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, finish_step)
+        self.assertNotIn(audit_report.STORE_ONLY_FLAG, audit_report.next_steps(AUDIT, "/tmp/f.json")[-1])
+
+    def test_an_unreadable_repository_list_fails_the_run_instead_of_writing_under_no_forge(self):
+        with patch("gitops_workspace.get_managed_repos", side_effect=RuntimeError("ConfigMap unreadable")), patch(
+            "gitops_workspace._read_state_text", side_effect=RuntimeError("ConfigMap unreadable")
+        ):
+            code = self.run_main(["start", "--audit", AUDIT, audit_report.STORE_ONLY_FLAG])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(self.shadow_store(repo=audit_report.NO_FORGE_REPO).exists())
+
+    def test_several_repositories_with_none_chosen_write_under_no_forge(self):
+        with patch.object(audit_report, "resolve_repo_or_no_forge", side_effect=audit_report.NoGitOpsRepo("several")):
+            self.assertEqual(audit_report.shadow_store_repo(AUDIT), audit_report.NO_FORGE_REPO)
+
+    def test_a_shadow_start_owes_the_gitops_repositorys_declared_intent_search(self):
+        out = self.start(audit_report.STORE_ONLY_FLAG)
+        self.assertIn("acme/gitops", out[audit_report.DECLARED_INTENT_REPOS_KEY])
+
+    def test_a_shadow_finish_reads_no_earlier_finish_from_the_live_chat_record(self):
+        with patch.object(audit_report, "earlier_finish", return_value={"news": True}) as earlier:
+            out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        earlier.assert_not_called()
+        self.assertNotIn(audit_report.REFINISH_KEY, out)
+
+    def test_a_shadow_preview_carries_wording_from_the_shadow_stream(self):
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        with patch.object(audit_report, "previous_run_document", return_value=None) as previous:
+            self.assertEqual(self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--dry-run"]), 0, self.err)
+        previous.assert_called_once_with(AUDIT + audit_report.SHADOW_STREAM_SUFFIX, "acme/gitops")
+
+    def test_a_flag_without_the_runtime_is_a_shadow_run_started_by_hand(self):
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        out = self.finish(make_doc(findings=THREE_SEVERITIES))
+        self.assertTrue(out[audit_report.SHADOW_KEY])
+        self.assertTrue((self.shadow_store() / "latest.json").exists())
+
+    def test_remediate_refuses(self):
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        args = ["remediate", "--audit", AUDIT, "--findings-file", path, "--finding", "x", "--dry-run"]
+        self.assertNotEqual(self.run_main(args), 0)
+        self.assertIn("shadow run", self.err)
+        os.environ.pop(audit_report.SHADOW_TASK_ENV)
+        self.assertNotEqual(self.run_main(args + [audit_report.STORE_ONLY_FLAG]), 0)
+        self.assertIn("shadow run", self.err)
+        self.assertEqual(self.only_search_clones(), [])
+
+    def test_a_store_write_that_fails_fails_the_run(self):
+        self.start(audit_report.STORE_ONLY_FLAG)
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=THREE_SEVERITIES)), encoding="utf-8")
+        with patch.object(audit_report, "write_report", return_value=False):
+            code = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, audit_report.STORE_ONLY_FLAG])
+        self.assertNotEqual(code, 0)
+        self.assertIn("shadow run", self.err)
+
+    def noted_finish(self, doc, noted=(), live=False):
+        """One scheduled `finish` with a manifest whose first target notes `noted`.
+
+        `noted` is the `fid` of each object the collector could not see.
+        `live` runs it as a live task; otherwise it is a shadow run.
+        """
+        manifest = _full_manifest()
+        if noted:
+            manifest["clusters"][0]["notes"] = ROTATED_NOTE
+            manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+                {"check": "netpol-missing", "namespace": "payments", "object": f"Namespace/{fid}"}
+                for fid in noted
+            ]
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        flag = [] if live else [audit_report.STORE_ONLY_FLAG]
+        with patch.dict(os.environ, {audit_report.SHADOW_TASK_ENV: "false" if live else "true"}):
+            self.start(*flag)
+            path = audit_report.findings_path_for(AUDIT)
+            Path(path).write_text(json.dumps(doc), encoding="utf-8")
+            code = self.run_main(
+                ["finish", "--audit", AUDIT, "--findings-file", path,
+                 "--manifest-file", str(manifest_path), "--scheduled", *flag]
+            )
+        return code
+
+    def shadow_latest(self, repo="acme/gitops"):
+        return json.loads((self.shadow_store(repo=repo) / "latest.json").read_text(encoding="utf-8"))
+
+    def test_a_noted_object_is_on_the_line_and_in_both_summaries(self):
+        self.assertEqual(self.noted_finish(make_doc(findings=[]), noted=["a"]), 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(
+            [entry[audit_report.NOTE_TEXT_FIELD] for entry in out[audit_report.NOTES_RESULT_KEY]],
+            [ROTATED_NOTE],
+        )
+        self.assertIs(out[audit_report.NOTED_CHANGED_KEY], True)
+        latest = self.shadow_latest()
+        for summary in (out["summary"], latest[audit_report.SHADOW_SUMMARY_KEY]):
+            self.assertIn(f"{audit_report.NOTES_LEAD}: ", summary)
+            self.assertIn(ROTATED_NOTE, summary)
+        # The report is the summary, which carries the note. The line has no
+        # second copy, and the worker gets no reminder to copy one.
+        self.assertNotIn(audit_report.REPORT_NOTES_KEY, out)
+        self.assertNotIn(audit_report.REPORT_NOTES_REMINDER, self.err)
+        self.assertNotIn(audit_report.REPORT_NOTES_REMINDER_NO_LEDGER, self.err)
+        # The baseline of the shadow stream is its own.
+        self.assertEqual(latest[audit_report.SCHEDULED_NOTED_IDS_KEY], [derived_id(fid="a")])
+
+    def test_the_stored_summary_names_a_noted_hold_and_an_object_visible_again(self):
+        both = make_doc(findings=[make_finding(fid="a", title="Alpha finding"), make_finding(fid="b", title="Bravo finding")])
+        only_b = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        a_id = derived_id(fid="a")
+        self.assertEqual(self.noted_finish(both), 0, self.err)
+        # The document leaves out `a`, and the collector could not see it.
+        self.assertEqual(self.noted_finish(only_b, noted=["a"]), 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(out["resolved"], 0)
+        latest = self.shadow_latest()
+        self.assertIn(a_id, latest["current_ids"])
+        kept = f"Kept, because {audit_report.NOTED_HOLD_CAUSE}"
+        for summary in (out["summary"], latest[audit_report.SHADOW_SUMMARY_KEY]):
+            [line] = [row for row in summary.splitlines() if row.startswith(kept)]
+            self.assertIn(a_id, line)
+            self.assertNotIn("Still flagged by the collector", summary)
+        # The object is visible again, and the finding is not there.
+        self.assertEqual(self.noted_finish(only_b), 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(out[audit_report.NOTED_CLEARED_KEY], [a_id])
+        for summary in (out["summary"], self.shadow_latest()[audit_report.SHADOW_SUMMARY_KEY]):
+            [line] = [row for row in summary.splitlines() if row.startswith(audit_report.VISIBLE_AGAIN_LEAD)]
+            self.assertIn(a_id, line)
+
+    def test_a_noted_object_is_not_written_as_resolved(self):
+        both = make_doc(findings=[make_finding(fid="a", title="Alpha finding"), make_finding(fid="b", title="Bravo finding")])
+        self.assertEqual(self.noted_finish(both), 0, self.err)
+        before = (self.shadow_store() / "latest.json").read_bytes()
+        only_b = make_doc(findings=[make_finding(fid="b", title="Bravo finding")])
+        only_b["resolved_because"] = [
+            {"check": "netpol-missing", "cluster": "prod-us-east", "namespace": "payments", "object": "Namespace/a",
+             "reason": "kubectl get networkpolicy -n payments now lists default-deny; it was applied on 2026-09-16."}
+        ]
+        self.assertEqual(self.noted_finish(only_b, noted=["a"]), 2, self.err)
+        self.assertIn("could not see the result", self.err)
+        self.assertEqual((self.shadow_store() / "latest.json").read_bytes(), before)
+
+    def test_a_shadow_run_leaves_the_live_noted_baseline(self):
+        """The two streams are under one store key here, which is the nearest
+        they come: the live run still speaks once about the noted object the
+        shadow run saw first, and the shadow run's baseline is its own."""
+        clean = make_doc(findings=[])
+        live_latest = Path(audit_report.reports_dir_for(AUDIT, audit_report.NO_FORGE_REPO)) / "latest.json"
+        with patch("gitops_workspace.get_managed_repos", return_value=[]), patch(
+            "gitops_workspace._read_state_text", lambda key: ""
+        ):
+            self.assertEqual(self.noted_finish(clean, live=True), 0, self.err)
+            self.assertEqual(json.loads(live_latest.read_text())[audit_report.SCHEDULED_NOTED_IDS_KEY], [])
+            before = live_latest.read_bytes()
+            self.assertEqual(self.noted_finish(clean, noted=["a"]), 0, self.err)
+            self.assertIs(self.stdout_json()[audit_report.NOTED_CHANGED_KEY], True)
+            self.assertEqual(live_latest.read_bytes(), before)
+            self.assertEqual(
+                self.shadow_latest(repo=audit_report.NO_FORGE_REPO)[audit_report.SCHEDULED_NOTED_IDS_KEY],
+                [derived_id(fid="a")],
+            )
+            self.assertEqual(self.noted_finish(clean, noted=["a"], live=True), 0, self.err)
+            live = self.stdout_json()
+            self.assertNotIn(audit_report.SHADOW_KEY, live)
+            self.assertIs(live[audit_report.NOTED_CHANGED_KEY], True)
+            self.assertFalse(live["silent_ok"])
+            # The live baseline moved on the live run, so the next one is quiet.
+            self.assertEqual(self.noted_finish(clean, noted=["a"], live=True), 0, self.err)
+            self.assertTrue(self.stdout_json()["silent_ok"])
+            # The shadow run's own baseline is unchanged, so it has no news either.
+            self.assertEqual(self.noted_finish(clean, noted=["a"]), 0, self.err)
+            self.assertNotIn(audit_report.NOTED_CHANGED_KEY, self.stdout_json())
+
+
 class TestForgeWithoutIssuesOrLabels(HarnessTestCase):
     """A forge with proposals and no issue tracker and no labels: Bitbucket's shape.
 
@@ -34443,6 +37851,63 @@ class TestPlainChatLines(unittest.TestCase):
         finding = make_finding(check="privileged-container", cluster="proj/us-central1-a/seeded-a", obj="Deployment/payments-api")
         self.assertEqual(audit_report.summary_row(finding), "`critical` seeded-a/payments: payments-api runs a privileged container")
 
+    def test_ingress_gateway_healthcheck_mismatch_is_rostered_and_phrased(self):
+        self.assertIn(
+            "ingress-gateway-healthcheck-mismatch",
+            audit_report.AUDITS["obtainability-audit"].checks,
+        )
+        finding = make_finding(
+            check="ingress-gateway-healthcheck-mismatch",
+            severity="major",
+            cluster="proj/us-central1/host",
+            namespace="seeded-networking",
+            obj="Service/backend-api-svc",
+        )
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`major` host/seeded-networking: backend-api-svc routes or health-checks a port no pod exposes",
+        )
+
+    def test_network_daemonset_missing_toleration_is_rostered_and_phrased(self):
+        self.assertIn(
+            "network-daemonset-missing-ccc-toleration",
+            audit_report.AUDITS["obtainability-audit"].checks,
+        )
+        finding = make_finding(
+            check="network-daemonset-missing-ccc-toleration",
+            severity="major",
+            cluster="proj/us-central1-a/seeded-a",
+            namespace="seeded-shapes",
+            obj="DaemonSet/cni-shaped-agent",
+        )
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`major` seeded-a/seeded-shapes: cni-shaped-agent can't start on one or more node pools",
+        )
+        # The one obtainability check that files in a system namespace.
+        finding["namespace"], finding["object"] = "kube-system", "DaemonSet/ip-masq-agent"
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`major` seeded-a/kube-system: ip-masq-agent can't start on one or more node pools",
+        )
+
+    def test_missing_ephemeral_storage_limit_is_rostered_and_phrased(self):
+        self.assertIn(
+            "missing-ephemeral-storage-limit",
+            audit_report.AUDITS["obtainability-audit"].checks,
+        )
+        finding = make_finding(
+            check="missing-ephemeral-storage-limit",
+            severity="minor",
+            cluster="proj/us-central1-c/seeded-c",
+            namespace="seeded-compute-class",
+            obj="Deployment/batch-worker-a",
+        )
+        self.assertEqual(
+            audit_report.summary_row(finding),
+            "`minor` seeded-c/seeded-compute-class: batch-worker-a has no ephemeral-storage limit",
+        )
+
     def test_a_cluster_setting_on_an_object_names_it_in_brackets(self):
         finding = make_finding(check="workload-identity-off", obj="NodePool/pool-1", namespace="")
         self.assertEqual(audit_report.summary_row(finding), "`critical` prod-us-east: Workload Identity is off (pool-1)")
@@ -34706,6 +38171,15 @@ class TestStoreLedger(HarnessTestCase):
             "labels": [],
             "body": audit_report.delta_block(ids) + "\n" + audit_report.remediation_stream_marker(AUDIT),
         }
+
+    def test_a_later_start_during_finish_does_not_stamp_the_store_ledger_envelope(self):
+        """#4268: the store-ledger `finish` passes on the start `finish` read
+        before its checks, as the no-forge one does."""
+        self.start()
+        self.touch(self.NETPOL)
+        own = self.a_later_start_lands_after_the_staleness_check()
+        self.assertEqual(self.finish(make_doc()), 0, self.err)
+        self.assert_the_envelope_keeps_its_runs_start(self.latest(), own)
 
     # -- the decision ----------------------------------------------------------
 
@@ -35013,6 +38487,55 @@ class TestStoreLedger(HarnessTestCase):
         self.assertEqual(latest[audit_report.SCHEDULED_COVERAGE_GAPS_KEY], [])
         self.assertEqual(latest[audit_report.SCHEDULED_REPORTED_UNDER_GAP_KEY], [])
 
+    def test_a_store_ledger_run_speaks_once_when_the_noted_set_changes(self):
+        """The store-ledger path applies the noted-set rule as the forge path
+        does: the set speaks when it changes, and an unchanged set is silent."""
+        def run(noted):
+            manifest = _full_manifest()
+            if noted:
+                manifest["clusters"][0]["notes"] = (
+                    "netpol-missing: the status of 1 object is not visible: Namespace/zeta."
+                )
+                manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+                    {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/zeta"}
+                ]
+            manifest_path = self.tmp_path / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.start()
+            path = audit_report.findings_path_for(AUDIT)
+            Path(path).write_text(json.dumps(make_doc(findings=[])), encoding="utf-8")
+            self.new_process()
+            rc = self.run_main(
+                ["finish", "--audit", AUDIT, "--findings-file", path,
+                 "--manifest-file", str(manifest_path), "--scheduled"]
+            )
+            self.assertEqual(rc, 0, self.err)
+            return self.stdout_json()
+
+        first = run(noted=True)
+        self.assertEqual(first["status"], audit_report.STORE_LEDGER_STATUS)
+        self.assertIs(first[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(first["silent_ok"])
+        # The report here is `summary` verbatim, and `summary` carries the
+        # note, so the line has no `report_notes`: a second copy would
+        # print the note twice.
+        self.assertNotIn(audit_report.REPORT_NOTES_KEY, first)
+        self.assertIn("not visible", first["summary"])
+        self.assertEqual(
+            self.latest()[audit_report.SCHEDULED_NOTED_IDS_KEY],
+            [derived_id(obj="Namespace/zeta")],
+        )
+        self.assertTrue(run(noted=True)["silent_ok"])
+        cleared = run(noted=False)
+        self.assertIs(cleared[audit_report.NOTED_CHANGED_KEY], True)
+        self.assertFalse(cleared["silent_ok"])
+        # The summary names the object that is visible again.
+        self.assertEqual(
+            cleared[audit_report.NOTED_CLEARED_KEY], [derived_id(obj="Namespace/zeta")]
+        )
+        self.assertIn(audit_report.VISIBLE_AGAIN_LEAD, cleared["summary"])
+        self.assertTrue(run(noted=False)["silent_ok"])
+
     def test_a_store_ledger_run_speaks_on_a_change_an_on_demand_run_saw_first(self):
         """An on-demand run resolves the finding. The next scheduled run
         counts 0 resolved against it, but the channel did not hear the
@@ -35066,6 +38589,77 @@ class TestStoreLedger(HarnessTestCase):
         self.assertNotIn("labelsAdd", update)
         self.assertEqual(1, len(self.harness.forge_calls("proposal-close")))
         self.assertIn(proposal["url"], out["summary"])
+
+    def test_a_noted_finding_the_stored_ledger_carries_keeps_its_fix_open(self):
+        """The store-ledger path holds a noted object the stored ledger
+        carries, as the forge path does: its fix is not closed as stale."""
+        self.claim()
+        self.touch(self.NETPOL)
+        self.run_once(make_doc(findings=[make_finding(fid="a"), make_finding(fid="b")]))
+        validated = audit_report.load_findings(audit_report.findings_path_for(AUDIT), AUDIT)
+        only_a = {**validated, "findings": [f for f in validated["findings"] if f["object"] == "Namespace/a"]}
+        proposal = self.open_proposal(8, only_a)
+        self.harness.replies["proposal-list"] = {"proposals": [proposal], "truncated": False}
+        manifest = _full_manifest()
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.start()
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=[make_finding(fid="b")])), encoding="utf-8")
+        self.new_process()
+        rc = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--manifest-file", str(manifest_path)])
+        self.assertEqual(rc, 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(out["status"], audit_report.STORE_LEDGER_STATUS)
+        self.assertEqual(out["prs_closed"], [])
+        self.assertEqual([], self.harness.forge_calls("proposal-close"))
+
+    def test_a_clean_run_logs_a_noted_finding_as_not_visible(self):
+        self.claim()
+        self.touch(self.NETPOL)
+        self.run_once(make_doc(findings=[make_finding(fid="a")]))
+        manifest = _full_manifest()
+        manifest["clusters"][0][audit_report.NOTED_OBJECTS_KEY] = [
+            {"check": "netpol-missing", "namespace": "payments", "object": "Namespace/a"}
+        ]
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.start()
+        path = audit_report.findings_path_for(AUDIT)
+        Path(path).write_text(json.dumps(make_doc(findings=[])), encoding="utf-8")
+        self.new_process()
+        rc = self.run_main(["finish", "--audit", AUDIT, "--findings-file", path, "--manifest-file", str(manifest_path)])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn(f"NOT VISIBLE: {derived_id(fid='a')}", self.err)
+        self.assertNotIn("STILL FLAGGED:", self.err)
+
+    def test_a_scoped_install_leaves_another_installs_unlabelled_fix_on_the_store_path(self):
+        # The store ledger on a forge with proposals and labels but no issue
+        # tracker: the stale close is handed the stored ids, so #9, whose id
+        # this install never stored, stays open while this install's own #8
+        # closes.
+        self.forge_is({"forge": "stub", "verbs": PROPOSAL_VERBS, "labels": True})
+        with scoped({audit_report.LEDGER_SCOPE_ENV: "tenant-b"}):
+            self.claim()
+            self.touch(self.NETPOL)
+            doc = make_doc()
+            self.run_once(doc)
+            validated = audit_report.load_findings(audit_report.findings_path_for(AUDIT), AUDIT)
+            ours = self.open_proposal(8, validated)
+            theirs = {**self.open_proposal(9, validated, body_ids=["x"]), "source": "platform-agent/fix-theirs"}
+            self.harness.replies["proposal-list"] = {"proposals": [ours, theirs], "truncated": False}
+            clean = make_doc(findings=[])
+            clean["resolved_because"] = [
+                {**{k: validated["findings"][0][k] for k in ("check", "cluster", "namespace", "object")},
+                 "reason": "kubectl get networkpolicy -n payments now lists default-deny; it was applied on 2026-09-16."}
+            ]
+            out = self.run_once(clean)
+        self.assertEqual(out["prs_closed"], [ours["url"]])
+        self.assertEqual([c["number"] for c in self.harness.forge_calls("proposal-close")], [8])
+        self.assertIn("PR #9 carries no scope label and covers x", self.err)
 
     def test_a_clean_run_over_an_unexplained_finding_closes_nothing(self):
         self.claim()
@@ -35313,6 +38907,42 @@ class TestStoreLedger(HarnessTestCase):
         self.assertEqual(out["prs_closed"], [])
         self.assertIn(audit_report.STORE_LOST_MEMORY_UNGUARDED_GAP, out["coverage_gaps"])
         self.assertEqual([], self.harness.forge_calls("proposal-close"))
+
+    def test_a_clean_run_names_the_findings_it_retires_unread_on_the_store_ledger(self):
+        """A previous finding on a cluster this run lists nowhere leaves the
+        stored ledger, is not resolved, and keeps its fix (#4901)."""
+        self.claim()
+        clusters = [
+            {"name": "prod-us-east", "location": "us-east1", "project": "acme-prod"},
+            {"name": "stage-eu", "location": "europe-west1", "project": "acme-stage"},
+            {"name": RETIRED_CLUSTER, "location": "us-east4", "project": "acme-retired"},
+        ]
+        gone = make_finding(
+            fid="gone", cluster=RETIRED_CLUSTER, remediation={"kind": "manual", "note": "Fix."}
+        )
+        kept = make_finding(fid="a", remediation={"kind": "manual", "note": "Fix."})
+        first = self.run_once(make_doc(findings=[kept, gone], clusters=clusters))
+        self.assertEqual(first["new"], 2)
+        gone_id = derived_id(fid="gone", cluster=RETIRED_CLUSTER)
+        self.start()
+        clean = make_doc(findings=[])
+        clean["resolved_because"] = [
+            entry
+            for entry in resolved_for(
+                published_body(make_doc(findings=[kept, gone], clusters=clusters), generated_at=NOW)
+            )
+            if entry["cluster"] != RETIRED_CLUSTER
+        ]
+        self.assertEqual(self.finish(clean), 0, self.err)
+        out = self.stdout_json()
+        self.assertEqual(out["resolved"], 1)
+        self.assertEqual(out[audit_report.RETIRED_UNLISTED_KEY], [gone_id])
+        self.assertIn("RETIRED UNLISTED:", self.err)
+        self.assertNotIn(gone_id, self.latest().get("current_ids") or [])
+        # The summary is a store-ledger run's whole report, so it says so too.
+        self.assertIn("retired with the ledger, not confirmed fixed", out["summary"])
+        self.assertIn(gone_id, out["summary"])
+        self.assertNotIn(gone_id, self.latest().get("resolved_ids") or [])
 
     def test_the_summary_names_proposals_in_the_forge_s_own_noun(self):
         summary = audit_report.render_no_forge_summary(
@@ -36540,6 +40170,46 @@ class TestPrecheckOnTheForgePath(HarnessTestCase):
         """The record `start` leaves on an install whose harness search read the GitOps repository."""
         audit_report.write_run_record(AUDIT, "acme/fleet", [], searched=["acme/fleet@abc123"])
 
+    def test_a_shadow_task_closes_nothing_from_the_live_stream(self):
+        # The same unchanged run as below, but the task is a shadow run: the
+        # stored document is the live stream's, so precheck closes nothing and
+        # the live store is left as the live run wrote it.
+        a = make_finding(fid="a", severity="major", remediation=REPLAYABLE_REMEDIATION)
+        body = published_body(make_doc(findings=[a]), generated_at=NOW)
+        self.seed_report(
+            body,
+            coverage_gaps=[],
+            status="UPDATED",
+            **{
+                audit_report.RUN_SCHEDULED_KEY: True,
+                audit_report.SCHEDULED_COVERAGE_GAPS_KEY: [],
+                audit_report.SCHEDULED_PUBLISHED_IDS_KEY: audit_report.parse_delta_block(body),
+            },
+        )
+        self.harness.replies = {"issue-list": self.issue_list()}
+        candidate = {"check": "netpol-missing", "cluster": "prod-us-east", "namespace": "payments", "object": "Namespace/a", "severity": "major", "excerpt": "e"}
+        rc = self.run_finish(make_doc(findings=[a]), ["--manifest-file", self.manifest_file("day1", [candidate])])
+        self.assertEqual(rc, 0, self.err)
+        before = (self.store_dir() / "latest.json").read_text(encoding="utf-8")
+
+        self.searched_this_run()
+        with patch.dict(os.environ, {audit_report.SHADOW_TASK_ENV: "true"}):
+            rc = self.run_main(["precheck", "--audit", AUDIT, "--manifest-file", self.manifest_file("day2", [candidate]), "--scheduled"])
+
+        self.assertEqual(rc, 0, self.err)
+        out = self.stdout_json()
+        self.assertIs(out[audit_report.PRECHECK_CLOSED_KEY], False)
+        self.assertIn(audit_report.PRECHECK_SHADOW_REASON, out[audit_report.PRECHECK_REASON_KEY])
+        self.assertEqual((self.store_dir() / "latest.json").read_text(encoding="utf-8"), before)
+
+    def test_finish_refuses_a_live_publish_in_a_shadow_task_from_any_caller(self):
+        # The gate is in `_finish`, which precheck's close calls directly.
+        close = argparse.Namespace(audit=AUDIT, findings_file="unused.json", repo=None, dry_run=False, scheduled=True)
+        with patch.dict(os.environ, {audit_report.SHADOW_TASK_ENV: "true"}):
+            with self.assertRaises(audit_report.ValidationError) as raised:
+                audit_report._finish(close, AUDIT)
+        self.assertIn(audit_report.STORE_ONLY_FLAG, str(raised.exception))
+
     def test_an_unchanged_scheduled_run_closes_with_the_ledger_untouched(self):
         a = make_finding(fid="a", severity="major", remediation=REPLAYABLE_REMEDIATION)
         body = published_body(make_doc(findings=[a]), generated_at=NOW)
@@ -36834,6 +40504,1706 @@ class TestPrecheckOnTheForgePath(HarnessTestCase):
             rc = self.day_two_precheck(candidate, [])
         self.assertEqual(rc, 2)
         self.assertIn("BROKER UNAVAILABLE", self.err)
+
+
+# --------------------------------------------------------------------------- #
+# Ledger scope: one ledger per stream per install (#4901)
+# --------------------------------------------------------------------------- #
+
+
+HOST_IDENTITY = dict(zip(audit_report.SCOPE_IDENTITY_ENVS, ("acme-prod", "us-central1", "platform-host")))
+SCOPE_LABEL_RE = re.compile(r"^audit-scope:[a-z0-9-]+-[0-9a-f]{8}$")
+
+
+def scoped(env):
+    """`patch.dict` over the scope variables; `BaseTestCase.setUp` clears them for every test."""
+    return patch.dict(os.environ, env)
+
+
+class TestLedgerScope(BaseTestCase):
+    def test_no_identity_is_no_scope_and_nothing_changes(self):
+        with scoped({}):
+            self.assertIsNone(audit_report.ledger_scope())
+            self.assertEqual(
+                audit_report.issue_title(AUDIT, []),
+                "[audit] Security & RBAC Posture Audit — 0 findings (0 critical)",
+            )
+            self.assertEqual(audit_report.ledger_labels(AUDIT), ["agent:audit", f"audit:{AUDIT}"])
+            self.assertEqual(len(audit_report.remediation_labels(AUDIT, "major")), 4)
+            self.assertNotIn("belongs to the install", render_body(make_doc(), generated_at=NOW))
+
+    def test_a_partial_identity_is_no_scope(self):
+        with scoped({name: value for name, value in list(HOST_IDENTITY.items())[:2]}):
+            self.assertIsNone(audit_report.ledger_scope())
+
+    def test_the_host_cluster_names_the_scope(self):
+        with scoped(HOST_IDENTITY):
+            scope = audit_report.ledger_scope()
+        self.assertEqual(scope.name, "platform-host")
+        self.assertEqual(scope.identity, "acme-prod/us-central1/platform-host")
+        self.assertTrue(scope.label.startswith("audit-scope:platform-host-"), scope.label)
+        self.assertRegex(scope.label, SCOPE_LABEL_RE)
+        self.assertLessEqual(len(scope.label), audit_report.MAX_LABEL_CHARS)
+
+    def test_two_clusters_of_one_name_in_two_projects_differ(self):
+        with scoped(HOST_IDENTITY):
+            first = audit_report.ledger_scope()
+        with scoped({**HOST_IDENTITY, "GKE_PROJECT_ID": "acme-tenants"}):
+            second = audit_report.ledger_scope()
+        self.assertEqual(first.name, second.name)
+        self.assertNotEqual(first.label, second.label)
+
+    def test_the_override_is_the_whole_identity(self):
+        with scoped({**HOST_IDENTITY, audit_report.LEDGER_SCOPE_ENV: "Tenant B (multi-tenant)"}):
+            scope = audit_report.ledger_scope()
+        self.assertEqual(scope.name, "Tenant B (multi-tenant)")
+        self.assertEqual(scope.identity, "Tenant B (multi-tenant)")
+        self.assertTrue(scope.label.startswith("audit-scope:tenant-b-multi-tenant-"), scope.label)
+        self.assertRegex(scope.label, SCOPE_LABEL_RE)
+
+    def test_a_long_name_is_cut_to_fit_the_label(self):
+        with scoped({audit_report.LEDGER_SCOPE_ENV: "x" * 80}):
+            scope = audit_report.ledger_scope()
+        self.assertEqual(len(scope.label), audit_report.MAX_LABEL_CHARS)
+        self.assertRegex(scope.label, SCOPE_LABEL_RE)
+
+    def test_a_name_with_no_letter_or_digit_still_has_a_slug(self):
+        with scoped({audit_report.LEDGER_SCOPE_ENV: "***"}):
+            scope = audit_report.ledger_scope()
+        self.assertTrue(scope.label.startswith("audit-scope:scope-"), scope.label)
+
+    def test_titles_and_labels_carry_the_scope(self):
+        with scoped(HOST_IDENTITY):
+            scope = audit_report.ledger_scope()
+            title = audit_report.issue_title(AUDIT, [make_finding()])
+            coverage = audit_report.coverage_issue_title(AUDIT, ["a gap"])
+            labels = audit_report.ledger_labels(AUDIT)
+            fix_labels = audit_report.remediation_labels(AUDIT, "major")
+            body = render_body(make_doc(), generated_at=NOW)
+        self.assertEqual(
+            title, "[audit] Security & RBAC Posture Audit (platform-host) — 1 finding (1 critical)"
+        )
+        self.assertIn("(platform-host) — coverage incomplete (1 gap, 0 findings)", coverage)
+        # The coverage-ledger refresh still recognises its own title.
+        self.assertTrue(audit_report.COVERAGE_TITLE_RE.search(coverage))
+        self.assertEqual(labels, ["agent:audit", f"audit:{AUDIT}", scope.label])
+        self.assertEqual(fix_labels[-1], scope.label)
+        self.assertIn("It belongs to the install on `platform-host`", body)
+        self.assertIn(f"`{scope.label}`", body)
+
+    def test_belongs_to_scope(self):
+        with scoped(HOST_IDENTITY):
+            scope = audit_report.ledger_scope()
+        other = "audit-scope:platform-host-00000000"
+        self.assertTrue(audit_report.belongs_to_scope(None, scope))
+        self.assertTrue(audit_report.belongs_to_scope(["agent:audit", f"audit:{AUDIT}"], scope))
+        self.assertTrue(audit_report.belongs_to_scope([scope.label.upper()], scope))
+        self.assertTrue(audit_report.belongs_to_scope([{"name": scope.label}], scope))
+        self.assertFalse(audit_report.belongs_to_scope([other], scope))
+        self.assertFalse(audit_report.belongs_to_scope([{"name": other}], scope))
+        # An unscoped install owns the stream whole, as before scopes.
+        self.assertTrue(audit_report.belongs_to_scope([other], None))
+
+
+class ScopedHarnessTestCase(HarnessTestCase):
+    """A harness test on an install whose ledger scope is `tenant-b`."""
+
+    SCOPE_NAME = "tenant-b"
+
+    def setUp(self):
+        super().setUp()
+        patcher = scoped({audit_report.LEDGER_SCOPE_ENV: self.SCOPE_NAME})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.scope = audit_report.ledger_scope()
+        self.other_label = "audit-scope:platform-host-00000000"
+
+    def ledger_issue(self, labels, number=42):
+        return {
+            "number": number,
+            "url": f"https://github.com/acme/fleet/issues/{number}",
+            "body": "the ledger",
+            "title": "Compliance audit: 1 finding",
+            "labels": labels,
+        }
+
+    def find(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = audit_report.find_existing_issue("acme/fleet", AUDIT)
+        self.err = err.getvalue()
+        return result
+
+
+class TestScopedLedgerLookup(ScopedHarnessTestCase):
+    def test_the_lookup_asks_for_the_stream_and_the_scope(self):
+        self.harness.replies = {
+            "issue-list": issues_view([self.ledger_issue([f"audit:{AUDIT}", self.scope.label])])
+        }
+        self.assertEqual(self.find()[0], 42)
+        listings = self.harness.forge_calls("issue-list")
+        self.assertEqual(listings[0]["labels"], [f"audit:{AUDIT}", self.scope.label])
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(self.harness.forge_calls("issue-update"), [])
+
+    def test_an_unscoped_ledger_is_adopted_and_labelled(self):
+        # The ledger from before scopes: the install upgrades onto it instead
+        # of opening a second one.
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": issues_view([self.ledger_issue(["agent:audit", f"audit:{AUDIT}"])]),
+        }
+        number, url, body, title = self.find()
+        self.assertEqual((number, body, title), (42, "the ledger", "Compliance audit: 1 finding"))
+        self.assertTrue(url.endswith("/42"))
+        labelled = self.harness.forge_calls("issue-update", number=42)
+        self.assertEqual(labelled, [{"number": 42, "labelsAdd": [self.scope.label], "repository": "acme/fleet"}])
+        self.assertIn("Adopted #42", self.err)
+        self.assertIn(self.scope.label, self.err)
+
+    def test_a_listing_without_labels_reads_as_unscoped(self):
+        # The recorder's bare listing, and a forge that returns no labels:
+        # neither says another install owns it.
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": self.issue_list(),
+        }
+        self.assertEqual(self.find()[0], 42)
+        self.assertTrue(self.harness.forge_calls("issue-update", number=42))
+
+    def test_another_installs_ledger_is_not_adopted(self):
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": issues_view(
+                [self.ledger_issue(["agent:audit", f"audit:{AUDIT}", self.other_label])]
+            ),
+        }
+        self.assertEqual(self.find(), (None, None, None, None))
+        self.assertEqual(self.harness.forge_calls("issue-update"), [])
+
+    def test_a_ledger_already_carrying_this_installs_label_is_used_without_a_write(self):
+        # The two-label listing lagged the label write; the stream listing
+        # shows the ledger with this install's own label. It is the ledger,
+        # not a candidate for adoption, and not a reason to open another.
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": issues_view(
+                [self.ledger_issue(["agent:audit", f"audit:{AUDIT}", self.scope.label])]
+            ),
+        }
+        self.assertEqual(self.find()[0], 42)
+        self.assertEqual(self.harness.forge_calls("issue-update"), [])
+        self.assertEqual(self.harness.forge_calls("issue-view"), [])
+
+    def test_the_highest_unscoped_ledger_is_the_one_adopted(self):
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": issues_view(
+                [
+                    self.ledger_issue(["agent:audit", f"audit:{AUDIT}"], number=7),
+                    self.ledger_issue(["agent:audit", f"audit:{AUDIT}", self.other_label], number=50),
+                    self.ledger_issue(["agent:audit", f"audit:{AUDIT}"], number=42),
+                ]
+            ),
+        }
+        self.assertEqual(self.find()[0], 42)
+        self.assertTrue(self.harness.forge_calls("issue-update", number=42))
+        self.assertEqual(self.harness.forge_calls("issue-update", number=50), [])
+
+    def test_a_refused_label_write_still_uses_the_ledger(self):
+        self.harness.replies = {
+            f"issue-list labels={self.scope.label}": issues_view([]),
+            "issue-list": issues_view([self.ledger_issue(["agent:audit", f"audit:{AUDIT}"])]),
+        }
+        self.harness.failures = {"issue-update": 1}
+        self.assertEqual(self.find()[0], 42)
+        self.assertIn("could not add", self.err)
+
+    def test_a_scoped_listing_that_fails_raises(self):
+        self.harness.failures = {"issue-list": 1}
+        with self.assertRaises(audit_report.GitHubLookupError):
+            self.find()
+
+    def test_the_store_fallback_skips_another_installs_ledger(self):
+        self.seed_report("the ledger")
+        self.harness.replies = {
+            "issue-list": issues_view([]),
+            "issue-view !comments": issue_view(
+                {
+                    **self.ledger_issue([f"audit:{AUDIT}", self.other_label]),
+                    "state": "open",
+                }
+            ),
+        }
+        self.assertEqual(self.find(), (None, None, None, None))
+
+    def fallback_finds(self, labels):
+        self.seed_report("the ledger")
+        self.harness.replies = {
+            "issue-list": issues_view([]),
+            "issue-view !comments": issue_view({**self.ledger_issue(labels), "state": "open"}),
+        }
+        return self.find()[0]
+
+    def test_the_store_fallback_takes_an_unscoped_ledger_and_labels_it(self):
+        self.assertEqual(self.fallback_finds([f"audit:{AUDIT}"]), 42)
+        self.assertEqual(
+            self.harness.forge_calls("issue-update", number=42),
+            [{"number": 42, "labelsAdd": [self.scope.label], "repository": "acme/fleet"}],
+        )
+        self.assertIn("Adopted #42", self.err)
+
+    def test_the_store_fallback_takes_this_installs_ledger(self):
+        self.assertEqual(self.fallback_finds([f"audit:{AUDIT}", self.scope.label]), 42)
+
+    def test_the_scope_label_is_created_with_the_others(self):
+        audit_report.ensure_labels("acme/fleet", AUDIT)
+        made = {c["name"]: c for c in self.harness.forge_calls("label-ensure")}
+        self.assertIn(self.scope.label, made)
+        self.assertEqual(len(made), 8)
+        self.assertLessEqual(len(made[self.scope.label]["description"]), 100)
+        self.assertIn(self.SCOPE_NAME, made[self.scope.label]["description"])
+
+    def test_a_new_ledger_carries_the_scope_label_and_name(self):
+        self.harness.replies = {"issue-list": issues_view([])}
+        doc = make_doc(findings=[make_finding(remediation={"kind": "manual", "note": "Add one."})])
+        self.assertEqual(self.run_finish(doc), 0)
+        created = self.harness.forge_calls("issue-create")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["labels"], ["agent:audit", f"audit:{AUDIT}", self.scope.label])
+        self.assertIn(f"({self.SCOPE_NAME}) — 1 finding (1 critical)", created[0]["title"])
+        self.assertIn(f"It belongs to the install on `{self.SCOPE_NAME}`", created[0]["body"])
+
+    def test_a_coverage_ledger_carries_the_scope_label_too(self):
+        self.harness.replies = {"issue-list": issues_view([])}
+        doc = make_doc(findings=[], skipped=[{"cluster": "dr-east", "reason": "unreachable"}])
+        self.assertEqual(self.run_finish(doc), 0)
+        created = self.harness.forge_calls("issue-create")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["labels"][-1], self.scope.label)
+        self.assertIn(f"({self.SCOPE_NAME}) — coverage incomplete", created[0]["title"])
+
+
+class TestScopedRemediationPrs(ScopedHarnessTestCase):
+    def labelled(self, number, names):
+        return {**pr(number, f"platform-agent/fix-{AUDIT}-{number}"), "labels": [{"name": n} for n in names]}
+
+    def test_another_installs_pull_requests_are_not_this_ones(self):
+        self.harness.replies = {
+            "proposal-list": proposals_view(
+                [
+                    self.labelled(7, ["agent:audit", f"audit:{AUDIT}", "audit:remediation", self.other_label]),
+                    self.labelled(8, ["agent:audit", f"audit:{AUDIT}", "audit:remediation"]),
+                    self.labelled(9, ["agent:audit", f"audit:{AUDIT}", "audit:remediation", self.scope.label]),
+                ]
+            )
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        self.assertEqual([p["number"] for p in listed], [8, 9])
+
+    def test_without_a_scope_every_pull_request_is_this_ones(self):
+        self.harness.replies = {
+            "proposal-list": proposals_view(
+                [
+                    self.labelled(7, ["audit:remediation", self.other_label]),
+                    self.labelled(8, ["audit:remediation"]),
+                ]
+            )
+        }
+        with scoped({audit_report.LEDGER_SCOPE_ENV: ""}):
+            listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        self.assertEqual([p["number"] for p in listed], [7, 8])
+
+    NETPOL = "clusters/prod-us-east/payments-netpol.yaml"
+
+    def promoting(self):
+        """A critical manifest finding whose fix is written, as `TestAutoPromotionInFinish` does."""
+        self.touch(self.NETPOL)
+        self.harness.replies.update(
+            {
+                "identity": {"login": "kube-agents-bot"},
+                "issue-list": {"issues": []},
+                "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+                "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8"),
+                "rev-parse --abbrev-ref": "feature-branch\n",
+            }
+        )
+        return make_doc()
+
+    def test_a_branch_another_install_holds_sends_the_fix_to_the_scoped_name(self):
+        # Install A's open pull request sits on the primary branch name. This
+        # install (B) neither adopts nor overwrites it: its fix lands on the
+        # scoped name, and the primary name is left to A.
+        doc = self.promoting()
+        primary = audit_report.group_branch_for(AUDIT, doc["findings"])
+        scoped = audit_report.scoped_group_branch_for(AUDIT, doc["findings"])
+        self.assertEqual(scoped, f"{primary}-{self.scope.label.rsplit('-', 1)[-1]}")
+        self.harness.replies["proposal-list"] = proposals_view(
+            [self.labelled_on(5, primary, ["audit:remediation", self.other_label])]
+        )
+        self.assertEqual(self.run_finish(doc), 0, self.err)
+        created_prs = self.harness.forge_calls("proposal-create")
+        self.assertEqual(len(created_prs), 1)
+        self.assertEqual(created_prs[0]["source"], scoped)
+        self.assertIn("carries another install's open pull request", self.err)
+        self.assertEqual(self.stdout_json()["prs_opened"], ["https://github.com/acme/fleet/pull/8"])
+
+    def test_this_installs_pull_request_on_the_scoped_name_is_found_again(self):
+        # The run after the fallback: the mapping finds the install's own
+        # pull request on the scoped name and reports it rather than opening
+        # a second one on either name.
+        doc = self.promoting()
+        primary = audit_report.group_branch_for(AUDIT, doc["findings"])
+        scoped = audit_report.scoped_group_branch_for(AUDIT, doc["findings"])
+        self.harness.replies["proposal-list"] = proposals_view(
+            [
+                self.labelled_on(5, primary, ["audit:remediation", self.other_label]),
+                self.labelled_on(9, scoped, ["audit:remediation", self.scope.label]),
+            ]
+        )
+        self.assertEqual(self.run_finish(doc), 0, self.err)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+        out = self.stdout_json()
+        self.assertEqual(out["prs_opened"], [])
+        self.assertEqual(out["prs_still_open"], ["https://github.com/acme/fleet/pull/9"])
+
+    def test_with_no_neighbour_the_primary_branch_name_stays(self):
+        doc = self.promoting()
+        self.assertEqual(self.run_finish(doc), 0, self.err)
+        created_prs = self.harness.forge_calls("proposal-create")
+        self.assertEqual(len(created_prs), 1)
+        self.assertEqual(created_prs[0]["source"], audit_report.group_branch_for(AUDIT, doc["findings"]))
+        self.assertNotIn("carries another install's open pull request", self.err)
+
+    def test_the_head_lookup_falls_back_to_the_alternate_name(self):
+        own = pr(9, "platform-agent/fix-x-abcdef12")
+        self.assertIsNone(audit_report._select_pr_by_head([own], "platform-agent/fix-x"))
+        self.assertEqual(
+            audit_report._select_pr_by_head([own], "platform-agent/fix-x", "platform-agent/fix-x-abcdef12"),
+            own,
+        )
+        primary = pr(5, "platform-agent/fix-x")
+        self.assertEqual(
+            audit_report._select_pr_by_head([own, primary], "platform-agent/fix-x", "platform-agent/fix-x-abcdef12"),
+            primary,
+        )
+
+    def labelled_on(self, number, branch, names):
+        return {**pr(number, branch), "labels": [{"name": n} for n in names]}
+
+    def test_another_installs_pull_request_on_the_same_branch_is_not_adopted(self):
+        # Two installs that stage the same path share a branch name. The
+        # open-proposal lookup must not hand the second install the first's
+        # pull request to rewrite as its own.
+        self.harness.replies = {
+            "identity": {"login": "kube-agents-bot"},
+            "proposal-list": proposals_view(
+                [self.labelled(7, ["audit:remediation", self.other_label])]
+            ),
+        }
+        self.harness.standing["kube-agents-bot"] = "MEMBER"
+        self.assertIsNone(audit_report.open_proposal_on("acme/fleet", "platform-agent/fix-x"))
+        self.harness.replies["proposal-list"] = proposals_view(
+            [self.labelled(8, ["audit:remediation", self.scope.label])]
+        )
+        found = audit_report.open_proposal_on("acme/fleet", "platform-agent/fix-x")
+        self.assertEqual((found or {}).get("number"), 8)
+
+
+class TestUnlabelledPullRequestOfAnotherInstall(ScopedHarnessTestCase):
+    """A pre-upgrade remediation pull request carries no scope label (#5229).
+
+    During a mixed-version window every install that shares the repository
+    reads it as its own. A scoped install's stale close therefore leaves an
+    unlabelled open pull request alone when none of the ids it covers was
+    ever on this install's ledger: it is some other install's fix, and this
+    run never looked for its findings.
+    """
+
+    OURS = "platform-agent/fix-ours"
+    THEIRS = "platform-agent/fix-theirs"
+
+    def close(self, prs, current_ids=frozenset(), **kwargs):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            closed = audit_report.close_stale_remediation_prs(
+                "acme/fleet", AUDIT, prs, set(current_ids), {"a": "Old title"}, {}, NOW, **kwargs
+            )
+        self.err = err.getvalue()
+        return closed
+
+    def theirs(self):
+        return pr(9, self.THEIRS, body=audit_report.delta_block(["x"]))
+
+    def test_an_unlabelled_pull_request_this_install_never_listed_is_left_alone(self):
+        self.assertEqual(self.close([self.theirs()], previous_ids=["a"]), [])
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        self.assertEqual(self.harness.forge_calls("proposal-comment"), [])
+        self.assertIn("PR #9 carries no scope label and covers x", self.err)
+        self.assertIn("never listed", self.err)
+
+    def test_one_this_install_listed_is_still_closed(self):
+        ours = pr(8, self.OURS, body=audit_report.delta_block(["a"]))
+        self.assertEqual(self.close([ours], previous_ids=["a"]), [ours["url"]])
+        self.assertTrue(self.harness.forge_calls("proposal-close", number=8))
+
+    def test_one_covering_a_current_finding_is_this_installs(self):
+        # An id this run sees is this install's whatever the ledger listed
+        # before, so the pull request is judged as it always was: the finding
+        # persists, and it stays open for that reason, not for the skip.
+        self.assertEqual(self.close([self.theirs()], {"x"}, previous_ids=["a"]), [])
+        self.assertNotIn("never listed", self.err)
+
+    def test_the_orphan_rule_does_not_reach_it_either(self):
+        # On a findings run the branch rule closes a pull request on no
+        # group's branch, and another install's branch is never one of ours.
+        closed = self.close(
+            [self.theirs()], {"a"}, previous_ids=["a"], branch_by_finding={"a": self.OURS}
+        )
+        self.assertEqual(closed, [])
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        self.assertIn("never listed", self.err)
+
+    def test_a_forge_with_no_labels_skips_nothing(self):
+        # No pull request there carries a scope label, and the listing already
+        # proved each one this install's, so the question does not arise.
+        self.harness.replies["capabilities"] = NO_ISSUES_NO_LABELS
+        theirs = self.theirs()
+        self.harness.replies["proposal-view"] = {"proposal": {"number": 9, "body": theirs["body"]}}
+        self.assertEqual(self.close([theirs], previous_ids=["a"]), [theirs["url"]])
+        self.assertNotIn("never listed", self.err)
+
+    def test_the_shields_close_comes_before_the_skip(self):
+        # A finding in a namespace this install declared is this install's
+        # whatever the ledger listed: the shield closes it, on the
+        # declaration, as it did before (and over a lost memory, where
+        # `previous_ids` is empty).
+        theirs = self.theirs()
+        closed = self.close([theirs], previous_ids=[], shielded_ids={"x"})
+        self.assertEqual(closed, [theirs["url"]])
+        self.assertNotIn("never listed", self.err)
+        self.assertIn("declared", "".join(self.harness.bodies_for("proposal-comment")).lower())
+
+    def test_with_the_labelled_or_unscoped_cases_as_before(self):
+        # This install's own label: the skip is not for it. No scope at all:
+        # the install owns everything on the stream, as before scopes. No
+        # `previous_ids` handed in: the caller has no ledger to judge by.
+        labelled = {**self.theirs(), "labels": [{"name": self.scope.label}]}
+        self.assertEqual(self.close([labelled], previous_ids=["a"]), [labelled["url"]])
+        self.harness.calls.clear()
+        self.harness.payloads.clear()
+        with scoped({audit_report.LEDGER_SCOPE_ENV: ""}):
+            self.assertEqual(self.close([self.theirs()], previous_ids=["a"]), [self.theirs()["url"]])
+        self.harness.calls.clear()
+        self.harness.payloads.clear()
+        self.assertEqual(self.close([self.theirs()]), [self.theirs()["url"]])
+
+    def test_a_clean_run_leaves_another_installs_pre_upgrade_fix_open(self):
+        # End to end: the ledger carried `a`, whose fix is #8; #9 is a fix
+        # some other install opened before scopes for a finding this ledger
+        # never had. The clean run closes #8 and leaves #9 alone.
+        previous = published_body(make_doc(findings=[make_finding(fid="a")]), generated_at=NOW)
+        a_id = derived_id(fid="a")
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": previous}),
+            "proposal-list": proposals_view(
+                [
+                    pr(8, self.OURS, body=audit_report.delta_block([a_id])),
+                    pr(9, self.THEIRS, body=audit_report.delta_block(["x"])),
+                ]
+            ),
+        }
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous)
+        self.assertEqual(self.run_finish(doc), 0, self.err)
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        self.assertEqual([c["number"] for c in self.harness.forge_calls("proposal-close")], [8])
+        self.assertEqual(self.stdout_json()["prs_closed"], ["https://github.com/acme/fleet/pull/8"])
+        self.assertIn("PR #9 carries no scope label and covers x", self.err)
+
+    def test_an_id_the_body_cut_counts_as_listed_on_a_seeded_memory(self):
+        # The store was never written for this ledger, so the memory is
+        # seeded from the issue body and holds no document; the ids the body
+        # budget cut live only in its `audit-findings-all` block. A fix for
+        # one of them is this install's and closes as before.
+        previous = published_body(make_doc(findings=[make_finding(fid="a")]), generated_at=NOW)
+        previous += f'\n<!-- audit-findings-all: {json.dumps([derived_id(fid="a"), "cut.id"])} -->\n'
+        self.harness.replies = {
+            "issue-list": issues_view(
+                [{"number": 42, "url": "https://github.com/acme/fleet/issues/42", "body": previous}]
+            ),
+            "proposal-list": proposals_view([pr(8, self.OURS, body=audit_report.delta_block(["cut.id"]))]),
+        }
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous)
+        # No store the harness wrote on the test's behalf: the body the
+        # listing serves is all the run has, as on the first run after an
+        # upgrade that brings in the store.
+        shutil.rmtree(self.reports_dir, ignore_errors=True)
+        findings_file = self.write_findings(doc)
+        code = BaseTestCase.run_main(
+            self, ["finish", "--audit", AUDIT, "--findings-file", findings_file, "--scheduled"]
+        )
+        self.assertEqual(code, 0, self.err)
+        self.assertIn("seeding this run's memory once", self.err)
+        self.assertEqual([c["number"] for c in self.harness.forge_calls("proposal-close")], [8], self.err)
+        self.assertNotIn("never listed", self.err)
+
+    def test_a_held_open_run_over_a_seeded_memory_keeps_the_cut_ids_listed(self):
+        # The run after a seeded, held-open clean run: the store now holds
+        # the seeded body beside that run's own empty document and
+        # `ledger_held_open`, so no stored document names the cut ids; the
+        # body's complete block still does, and the fix for one closes.
+        previous = published_body(make_doc(findings=[make_finding(fid="a")]), generated_at=NOW)
+        previous += f'\n<!-- audit-findings-all: {json.dumps([derived_id(fid="a"), "cut.id"])} -->\n'
+        self.seed_report(previous, ledger_held_open=True)
+        self.harness.replies = {
+            "issue-list": issues_view(
+                [{"number": 42, "url": "https://github.com/acme/fleet/issues/42", "body": previous}]
+            ),
+            "proposal-list": proposals_view([pr(8, self.OURS, body=audit_report.delta_block(["cut.id"]))]),
+        }
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = resolved_for(previous)
+        self.assertEqual(self.run_finish(doc), 0, self.err)
+        self.assertEqual([c["number"] for c in self.harness.forge_calls("proposal-close")], [8], self.err)
+        self.assertNotIn("never listed", self.err)
+
+    NETPOL = "clusters/prod-us-east/payments-netpol.yaml"
+
+    def test_a_findings_run_leaves_it_open_where_the_branch_rule_closed_it(self):
+        # The findings branch of `finish`: this install's fix goes to its
+        # group's branch, so #9's branch is no group's and the branch rule
+        # would have closed it as moved; the skip comes first.
+        self.touch(self.NETPOL)
+        self.harness.replies.update(
+            {
+                "identity": {"login": "kube-agents-bot"},
+                "issue-list": {"issues": []},
+                "issue-create": created("issue", "https://github.com/acme/fleet/issues/7"),
+                "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8"),
+                "rev-parse --abbrev-ref": "feature-branch\n",
+                "proposal-list": proposals_view([self.theirs()]),
+            }
+        )
+        self.assertEqual(self.run_finish(make_doc()), 0, self.err)
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        self.assertEqual(self.stdout_json()["prs_closed"], [])
+        self.assertIn("PR #9 carries no scope label and covers x", self.err)
+
+    def test_an_old_scheme_body_is_left_open_without_the_never_listed_claim(self):
+        old = pr(9, self.THEIRS, body='<!-- audit-findings: ["x"] -->\n<!-- audit-id-scheme: 0 -->')
+        self.assertEqual(self.close([old], {"a"}, previous_ids=["a"], branch_by_finding={"a": self.OURS}), [])
+        self.assertIn("another id scheme", self.err)
+        self.assertNotIn("never listed", self.err)
+
+
+# --------------------------------------------------------------------------- #
+# Relative ages in finding text are dated to the run (#4901)
+# --------------------------------------------------------------------------- #
+
+
+class TestAnchorRelativeAges(BaseTestCase):
+    def dated(self, text):
+        return audit_report.anchor_relative_age_text(text, NOW)
+
+    def test_an_age_is_dated_to_the_run(self):
+        self.assertEqual(
+            self.dated("The last rollout completed 166 days ago."),
+            "The last rollout completed 166 days ago as of 2026-08-01.",
+        )
+
+    def test_ranges_and_every_unit(self):
+        for text in (
+            "completed 166-167 days ago",
+            "completed 166 – 167 days ago",
+            "created 3 weeks ago",
+            "idle 2 hours ago",
+            "declared 1 month ago",
+            "Last used 1 YEAR AGO",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.dated(text), f"{text} as of 2026-08-01")
+
+    def test_an_age_already_dated_is_left_alone(self):
+        once = self.dated("completed 166 days ago, and again 3 weeks ago.")
+        self.assertEqual(self.dated(once), once)
+        self.assertEqual(
+            self.dated("completed 166 days ago As Of 2026-05-24."),
+            "completed 166 days ago As Of 2026-05-24.",
+        )
+
+    def test_text_without_an_age_is_unchanged(self):
+        for text in ("created on 2026-05-24", "long ago", "7 days of retention", "", "days ago"):
+            with self.subTest(text=text):
+                self.assertEqual(self.dated(text), text)
+
+    def test_an_age_inside_a_code_span_is_a_command_and_stays(self):
+        self.assertEqual(
+            self.dated('Run `journalctl --since "2 days ago"`; it last ran 3 days ago.'),
+            'Run `journalctl --since "2 days ago"`; it last ran 3 days ago as of 2026-08-01.',
+        )
+        fenced = "```\ngh run list --created '>3 days ago'\n```"
+        self.assertEqual(self.dated(fenced), fenced)
+
+    def test_code_spans_are_read_as_commonmark_reads_them(self):
+        # A double-backtick span, a four-backtick fence, and a lone backtick
+        # that opens nothing: the span's body stays, the prose around it is
+        # dated, and an unmatched backtick flips no parity.
+        double = "Read ``gcloud logging read 'timestamp>\"2 days ago\"'``, last run 3 days ago."
+        self.assertEqual(
+            self.dated(double),
+            "Read ``gcloud logging read 'timestamp>\"2 days ago\"'``, last run 3 days ago as of 2026-08-01.",
+        )
+        fence4 = "````\njournalctl --since '2 days ago'\n````\nseen 1 day ago"
+        self.assertEqual(
+            self.dated(fence4), "````\njournalctl --since '2 days ago'\n````\nseen 1 day ago as of 2026-08-01"
+        )
+        # A lone backtick with no partner of its length is literal text, so
+        # it neither opens a span nor flips the double span after it.
+        lone = "a stray ` and ``--since \"2 days ago\"`` and prose 4 days ago"
+        self.assertEqual(
+            self.dated(lone),
+            "a stray ` and ``--since \"2 days ago\"`` and prose 4 days ago as of 2026-08-01",
+        )
+
+    def test_the_fields_dated_and_the_ones_left_as_written(self):
+        finding = make_finding(
+            title="Rollout finished 166 days ago",
+            impact="The last rollout completed 166 days ago.",
+            excerpt="completionTime: 2026-02-16T10:00:00Z (166 days ago)",
+            command="kubectl get jobs --since 2 days ago",
+            recommendation={"action": "Rotate it; last rotated 90 days ago", "rationale": "r", "risk": "k"},
+            remediation={"kind": "manual", "note": "Created 40 days ago; delete it."},
+        )
+        untouched = make_finding(fid="other", impact="Unrestricted.")
+        gcloud = make_finding(
+            fid="cmd",
+            impact="Fine.",
+            remediation={"kind": "gcloud", "note": "gcloud compute disks list --filter 'creationTimestamp<-P30D'  # 30 days ago"},
+        )
+        changed = audit_report.anchor_relative_ages([finding, untouched, gcloud], NOW)
+        self.assertEqual(changed, ["no-network-policy"])
+        self.assertEqual(finding["title"], "Rollout finished 166 days ago as of 2026-08-01")
+        self.assertEqual(finding["impact"], "The last rollout completed 166 days ago as of 2026-08-01.")
+        self.assertEqual(finding["recommendation"]["action"], "Rotate it; last rotated 90 days ago as of 2026-08-01")
+        self.assertEqual(finding["remediation"]["note"], "Created 40 days ago as of 2026-08-01; delete it.")
+        # Evidence stays byte for byte what the collector wrote: the carry of
+        # unchanged wording compares it between runs.
+        self.assertEqual(finding["evidence"]["excerpt"], "completionTime: 2026-02-16T10:00:00Z (166 days ago)")
+        self.assertEqual(finding["evidence"]["command"], "kubectl get jobs --since 2 days ago")
+        self.assertEqual(untouched["impact"], "Unrestricted.")
+        self.assertIn("# 30 days ago", gcloud["remediation"]["note"])
+        self.assertNotIn("as of", gcloud["remediation"]["note"])
+
+
+class TestFinishDatesRelativeAges(HarnessTestCase):
+    def test_the_published_body_and_the_stored_document_carry_the_date(self):
+        self.harness.replies = {"issue-list": issues_view([])}
+        doc = make_doc(
+            findings=[
+                make_finding(
+                    impact="The last rollout completed 166 days ago.",
+                    remediation={"kind": "manual", "note": "Pin the image."},
+                )
+            ]
+        )
+        self.assertEqual(self.run_finish(doc), 0)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        body = self.harness.bodies_for("issue-create")[0]
+        self.assertIn(f"completed 166 days ago as of {today}.", body)
+        self.assertIn("dated 1 relative age(s)", self.err)
+        stored = json.loads((self.store_dir() / "latest.json").read_text(encoding="utf-8"))
+        self.assertIn(f"as of {today}", stored["document"]["findings"][0]["impact"])
+
+
+# --------------------------------------------------------------------------- #
+# A clean close names the findings it retires unread (#4901)
+# --------------------------------------------------------------------------- #
+
+
+RETIRED_CLUSTER = "retired-east"
+
+
+class TestRetiredUnlistedOnClose(HarnessTestCase):
+    """A clean run's fleet listing has no cluster a previous finding sat on.
+
+    The close goes ahead, as `fleet-audit-clean-close-reads-clean` requires
+    of a deleted cluster, but the all-clear names the finding and its
+    cluster, `resolved` leaves it out, and the run is not silent over it.
+    """
+
+    def previous_ledger(self, *findings):
+        clusters = [
+            {"name": "prod-us-east", "location": "us-east1", "project": "acme-prod"},
+            {"name": "stage-eu", "location": "europe-west1", "project": "acme-stage"},
+            {"name": RETIRED_CLUSTER, "location": "us-east4", "project": "acme-retired"},
+        ]
+        body = published_body(make_doc(findings=list(findings), clusters=clusters), generated_at=NOW)
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "issue-view !comments": issue_view({"body": body}),
+        }
+        return body
+
+    def gone(self):
+        return make_finding(fid="gone", cluster=RETIRED_CLUSTER)
+
+    def gone_id(self):
+        return derived_id(fid="gone", cluster=RETIRED_CLUSTER)
+
+    def test_the_close_names_the_finding_and_leaves_it_out_of_resolved(self):
+        previous = self.previous_ledger(make_finding(fid="a"), self.gone())
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = [
+            entry for entry in resolved_for(previous) if entry["cluster"] != RETIRED_CLUSTER
+        ]
+        self.assertEqual(self.run_finish(doc), 0)
+
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        comment = self.harness.bodies_for("issue-comment")[0]
+        self.assertIn("closed as completed", comment)
+        self.assertIn("Not confirmed fixed: 1 previously reported finding", comment)
+        self.assertIn(f"- `{RETIRED_CLUSTER}`: `{self.gone_id()}`", comment)
+        # The lead above that note must not claim what the note takes back.
+        self.assertNotIn("Every finding previously reported here is gone", comment)
+        self.assertIn("1 finding on a cluster this run listed nowhere is not confirmed fixed", comment)
+        # Nor the banner `close_ledger_reads_clean` puts at the top of the
+        # closed ledger: it names the retired id instead of "all resolved".
+        banner = self.harness.bodies_for("issue-update")[-1]
+        self.assertIn(audit_report.CLEAN_CLOSE_MARKER, banner)
+        self.assertNotIn("all of them are resolved", banner)
+        self.assertIn("not confirmed fixed", banner)
+        self.assertIn(f"`{self.gone_id()}`", banner)
+        payload = self.stdout_json()
+        self.assertEqual(payload["status"], "CLEAN")
+        self.assertEqual(payload["resolved"], 1)
+        self.assertEqual(payload[audit_report.RETIRED_UNLISTED_KEY], [self.gone_id()])
+        self.assertFalse(payload["silent_ok"])
+        self.assertIn("RETIRED UNLISTED:", self.err)
+
+    def test_a_finding_on_a_listed_cluster_is_resolved_and_not_retired(self):
+        # The validator admits a `resolved_because` entry only for a cluster the
+        # run read, so a retired cluster's finding is never "explained"; one
+        # on a cluster the run lists and explains resolves as before.
+        previous = self.previous_ledger(make_finding(fid="a"), self.gone())
+        doc = make_doc(
+            findings=[],
+            clusters=[
+                {"name": "prod-us-east", "location": "us-east1", "project": "acme-prod"},
+                {"name": "stage-eu", "location": "europe-west1", "project": "acme-stage"},
+                {"name": RETIRED_CLUSTER, "location": "us-east4", "project": "acme-retired"},
+            ],
+        )
+        doc["resolved_because"] = resolved_for(previous)
+        self.assertEqual(self.run_finish(doc), 0)
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        payload = self.stdout_json()
+        self.assertEqual(payload["resolved"], 2)
+        self.assertNotIn(audit_report.RETIRED_UNLISTED_KEY, payload)
+        comment = self.harness.bodies_for("issue-comment")[0]
+        self.assertNotIn("Not confirmed fixed", comment)
+        self.assertIn("Every finding previously reported here is gone", comment)
+        banner = self.harness.bodies_for("issue-update")[-1]
+        self.assertIn("all of them are resolved", banner)
+        self.assertNotIn("not confirmed fixed", banner)
+
+    def test_the_banner_names_the_retired_ids(self):
+        # The clean banner with nothing retired is the one it always was.
+        plain = audit_report.clean_close_banner(AUDIT, NOW)
+        self.assertIn("found none of the findings below, so all of them are resolved", plain)
+        self.assertEqual(audit_report.clean_close_banner(AUDIT, NOW, retired_ids=[]), plain)
+        banner = audit_report.clean_close_banner(AUDIT, NOW, retired_ids=["z.id", "a.id"])
+        self.assertTrue(banner.startswith(audit_report.CLEAN_CLOSE_MARKER))
+        self.assertNotIn("all of them are resolved", banner)
+        self.assertIn("2 of them are not confirmed fixed", banner)
+        self.assertIn("`a.id`, `z.id`", banner)
+        self.assertIn("retired with the ledger", banner)
+        one = audit_report.clean_close_banner(AUDIT, NOW, retired_ids=["a.id"])
+        self.assertIn("1 of them is not confirmed fixed", one)
+        # The lead of the all-clear comment is conditioned the same way.
+        gone = {"id": "a.id", "cluster": RETIRED_CLUSTER, "check": "c", "object": "o"}
+        comment = audit_report.render_clean_comment(AUDIT, make_doc(findings=[]), NOW, retired=[gone])
+        self.assertNotIn("Every finding previously reported here is gone", comment)
+        self.assertIn("closed as completed", comment)
+        self.assertIn("1 finding on a cluster this run listed nowhere is not confirmed fixed", comment)
+        two = audit_report.render_clean_comment(
+            AUDIT, make_doc(findings=[]), NOW, retired=[gone, {**gone, "id": "b.id"}]
+        )
+        self.assertIn("2 findings on a cluster this run listed nowhere are not confirmed fixed", two)
+
+    def test_a_banner_whose_ids_do_not_fit_counts_them_instead(self):
+        # A body near the forge's limit: the named banner would push it over,
+        # so the count-only banner goes on rather than no banner at all.
+        ids = [f"check-{i}.cluster-{i}.ns-{i}.deployment-{i}" for i in range(40)]
+        named = audit_report.clean_close_banner(AUDIT, NOW, retired_ids=ids)
+        counted = audit_report.clean_close_banner(AUDIT, NOW, retired_ids=ids, named=False)
+        self.assertIn("40 of them are not confirmed fixed, and the closing comment names them.", counted)
+        self.assertNotIn(ids[0], counted)
+        # And the closing comment does name them, with a marker past its cap.
+        many = [{"id": f"c.k.n.d-{i:03d}", "cluster": RETIRED_CLUSTER} for i in range(audit_report.MAX_DELTA_ROWS + 1)]
+        note = "\n".join(audit_report._comment_retired(many))
+        self.assertIn("…and 1 more", note)
+        self.assertIn(f"`{RETIRED_CLUSTER}`: `c.k.n.d-000`", note)
+        room = audit_report.MAX_BODY_CHARS - len(counted) - 2 - 100
+        live = audit_report.delta_block(["a"]) + "\n" + "x" * (room - len(audit_report.delta_block(["a"])) - 1)
+        self.assertGreater(len(named) + 2 + len(live), audit_report.MAX_BODY_CHARS)
+        self.assertTrue(audit_report.close_ledger_reads_clean("acme/fleet", 42, AUDIT, live, NOW, retired_ids=ids))
+        body = self.harness.bodies_for("issue-update")[-1]
+        self.assertTrue(body.startswith(counted))
+        # A body that fits with the named banner keeps it.
+        short = audit_report.delta_block(["a"])
+        self.assertTrue(audit_report.close_ledger_reads_clean("acme/fleet", 42, AUDIT, short, NOW, retired_ids=ids))
+        self.assertTrue(self.harness.bodies_for("issue-update")[-1].startswith(named))
+
+    def test_a_cluster_in_scope_skipped_holds_the_close_instead(self):
+        self.previous_ledger(self.gone())
+        doc = make_doc(findings=[], skipped=[{"cluster": RETIRED_CLUSTER, "reason": "unreachable"}])
+        self.assertEqual(self.run_finish(doc), 0)
+        self.assertEqual(self.harness.forge_calls("issue-close"), [])
+        payload = self.stdout_json()
+        self.assertTrue(payload["partial"])
+        self.assertNotIn(audit_report.RETIRED_UNLISTED_KEY, payload)
+
+    def test_a_held_close_retires_nothing(self):
+        # One finding on a listed cluster the run neither reports nor
+        # explains, one on a cluster listed nowhere: the ledger stays open,
+        # so nothing is retired and the JSON line does not say otherwise.
+        self.previous_ledger(make_finding(fid="a"), self.gone())
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0)
+        self.assertEqual(self.harness.forge_calls("issue-close"), [])
+        payload = self.stdout_json()
+        self.assertEqual(payload["status"], "HELD")
+        self.assertNotIn(audit_report.RETIRED_UNLISTED_KEY, payload)
+        self.assertNotIn("RETIRED UNLISTED", self.err)
+
+    def test_a_retired_findings_fix_is_not_closed_as_no_longer_reproducing(self):
+        self.previous_ledger(self.gone())
+        self.harness.replies["proposal-list"] = proposals_view(
+            [
+                pr(
+                    8,
+                    f"platform-agent/fix-{AUDIT}-gone",
+                    body=audit_report.delta_block([self.gone_id()]),
+                )
+            ]
+        )
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0)
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        self.assertEqual(self.harness.forge_calls("proposal-close"), [])
+        payload = self.stdout_json()
+        self.assertEqual(payload["prs_closed"], [])
+        self.assertEqual(payload[audit_report.RETIRED_UNLISTED_KEY], [self.gone_id()])
+        self.assertIn("its fix stays open", self.err)
+
+    def test_a_close_that_only_retires_is_still_news(self):
+        self.previous_ledger(self.gone())
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0)
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        payload = self.stdout_json()
+        self.assertEqual(payload["resolved"], 0)
+        self.assertEqual(payload[audit_report.RETIRED_UNLISTED_KEY], [self.gone_id()])
+        self.assertFalse(payload["silent_ok"])
+
+    def test_unlisted_previous_findings_reads_the_body(self):
+        previous = self.previous_ledger(make_finding(fid="a"), self.gone())
+        doc = make_doc(findings=[])
+        retired = audit_report.unlisted_previous_findings(previous, doc)
+        self.assertEqual([entry["id"] for entry in retired], [self.gone_id()])
+        self.assertEqual(retired[0]["cluster"], RETIRED_CLUSTER)
+        self.assertEqual(retired[0]["check"], "netpol-missing")
+        # On a listed cluster, reported again, or with no previous body: not retired.
+        listed = make_doc(
+            findings=[self.gone()],
+            clusters=[
+                {"name": "prod-us-east", "location": "us-east1", "project": "acme-prod"},
+                {"name": RETIRED_CLUSTER, "location": "us-east4", "project": "acme-retired"},
+            ],
+        )
+        audit_report.validate_findings(listed, AUDIT)
+        self.assertEqual(audit_report.unlisted_previous_findings(previous, listed), [])
+        self.assertEqual(audit_report.unlisted_previous_findings("", doc), [])
+
+    def test_a_finding_with_no_row_is_placed_from_the_stored_document(self):
+        # A held id in the note tier rides the hidden block with no `Where:`
+        # line; its place is in the stored document, as `unread_held_entries`
+        # reads it, so the close names it rather than counting it resolved.
+        gone = self.gone()
+        audit_report.validate_findings(
+            stored := make_doc(
+                findings=[gone],
+                clusters=[{"name": RETIRED_CLUSTER, "location": "us-east4", "project": "acme-retired"}],
+            ),
+            AUDIT,
+        )
+        body = "\n".join(audit_report.delta_block([self.gone_id()]).splitlines())
+        retired = audit_report.unlisted_previous_findings(
+            body, make_doc(findings=[]), {"document": stored}
+        )
+        self.assertEqual([entry["id"] for entry in retired], [self.gone_id()])
+        self.assertEqual(retired[0]["cluster"], RETIRED_CLUSTER)
+        # Without the memory the body alone places nothing, as before.
+        self.assertEqual(audit_report.unlisted_previous_findings(body, make_doc(findings=[])), [])
+
+    def test_the_stored_envelope_and_the_scheduled_delta_leave_a_retired_finding_out(self):
+        # The run's JSON `resolved`, its envelope's `resolved_ids`, and the
+        # change since the last scheduled run have to agree.
+        previous = self.previous_ledger(make_finding(fid="a"), self.gone())
+        # The stored record is an on-demand run's, so a scheduled clean close
+        # computes the change since the last scheduled run.
+        self.seed_report(previous, scheduled_record=False)
+        doc = make_doc(findings=[])
+        doc["resolved_because"] = [
+            entry for entry in resolved_for(previous) if entry["cluster"] != RETIRED_CLUSTER
+        ]
+        self.assertEqual(self.run_finish(doc, scheduled=True), 0)
+        payload = self.stdout_json()
+        self.assertEqual(payload["resolved"], 1)
+        self.assertNotIn(self.gone_id(), payload.get(audit_report.SINCE_SCHEDULED_KEY, {}).get("resolved", []))
+        runs = sorted((self.store_dir() / audit_report.REPORT_RUNS_DIR).glob("*.json"))
+        envelope = json.loads(runs[-1].read_text(encoding="utf-8"))
+        self.assertNotIn(self.gone_id(), envelope["resolved_ids"])
+        self.assertEqual(len(envelope["resolved_ids"]), 1)
+
+    def test_the_whole_run_chat_line_leaves_a_retired_finding_out_of_resolved(self):
+        # A later `finish` of the same run says the change since the last
+        # scheduled run for the whole run; a finding the close retired
+        # unread is not resolved on that line either.
+        kept = derived_id(fid="a")
+        baseline = audit_report.RunBaseline(
+            ids=[kept, self.gone_id()],
+            known=True,
+            stale_scheme=False,
+            filed=[],
+            from_entry=True,
+            scheduled={
+                audit_report.SCHEDULED_CONTEXT_IDS_KEY: [kept, self.gone_id()],
+                audit_report.SCHEDULED_CONTEXT_REPORTED_KEY: [],
+                audit_report.SCHEDULED_CONTEXT_KIND_KEY: False,
+                audit_report.SCHEDULED_CONTEXT_AGAINST_KEY: True,
+            },
+        )
+        chat = audit_report.whole_run_chat_payload(
+            {"status": "CLEAN"}, baseline, True, set(), [], [], {self.gone_id()}
+        )
+        since = chat.get(audit_report.SINCE_SCHEDULED_KEY) or {}
+        self.assertEqual(since.get("resolved"), [kept])
+        self.assertNotIn(self.gone_id(), since.get("resolved") or [])
+
+    def test_a_standing_remediate_on_a_retired_finding_is_deferred_not_answered_as_gone(self):
+        self.previous_ledger(self.gone())
+        self.harness.replies["*-view comments"] = comments_view(
+            {"comments": [comment(f"/remediate {self.gone_id()}", node_id="IC_9")]}
+        )
+        self.assertEqual(self.run_finish(make_doc(findings=[])), 0)
+        self.assertTrue(self.harness.forge_calls("issue-close", number=42))
+        answers = [b for b in self.harness.bodies_for("issue-comment") if self.gone_id() in b]
+        self.assertTrue(answers, self.harness.bodies_for("issue-comment"))
+        for answer in answers:
+            self.assertNotIn("no longer reproduces", answer)
+        self.assertTrue(any("not confirmed fixed" in a for a in answers))
+
+
+class TestRemediateWritesTheGeneratedBudget(HarnessTestCase):
+    """A direct ask for a declared `no-pdb` finding the worker left `manual`,
+    as the SOP tells it to: `remediate` writes the PodDisruptionBudget `finish`
+    would write and opens it, instead of refusing the finding as not a
+    `manifest`. This is the only way a chat ask reaches that budget on an
+    install whose automatic sweep is off (`KUBEAGENTS_AUDIT_AUTO_PROMOTE=false`),
+    which is every eval lane since #3439."""
+
+    SELECTOR = {"matchLabels": {"app": "checkout-gateway"}}
+    DECLARATION = "clusters/prod-us-east/payments/checkout-gateway.yaml"
+    GENERATED = "clusters/prod-us-east/payments/checkout-gateway-pdb.yaml"
+    STREAM = "obtainability-audit"
+
+    def finding(self):
+        return make_finding(
+            fid="checkout-gateway",
+            check="no-pdb",
+            severity="major",
+            obj="Deployment/checkout-gateway",
+            remediation={"kind": "manual", "note": "Let finish write the budget."},
+        )
+
+    def stream_tree(self):
+        """The obtainability stream's clone; `self.workspace` is the default stream's."""
+        return self.workspace.parent.parent / self.STREAM / self.workspace.name
+
+    def fid(self):
+        return derived_id(check="no-pdb", obj="Deployment/checkout-gateway")
+
+    def manifest_file(self, **fields):
+        candidate = {
+            "check": "no-pdb",
+            "cluster": "prod-us-east",
+            "namespace": "payments",
+            "object": "Deployment/checkout-gateway",
+            "severity": "major",
+            "excerpt": "replicas=2, no PodDisruptionBudget",
+            "impact": "x",
+            "needs_triage": None,
+            "declaration": {"path": self.DECLARATION, "directory": "clusters/prod-us-east/payments"},
+            "pod_selector": self.SELECTOR,
+            **fields,
+        }
+        path = self.tmp_path / "manifest.json"
+        path.write_text(json.dumps(_full_manifest(candidates=[candidate], audit=self.STREAM)), encoding="utf-8")
+        return str(path)
+
+    def run_remediate(self, extra=()):
+        self.record_run(context=["acme/fleet"])
+        path = self.write_findings(searched_doc(findings=[self.finding()]))
+        return self.run_main(
+            ["remediate", "--audit", self.STREAM, "--findings-file", path, "--finding", self.fid(), *extra]
+        )
+
+    def test_it_writes_the_budget_beside_the_declaration_and_opens_it(self):
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/8"),
+        }
+        rc = self.run_remediate(["--manifest-file", self.manifest_file()])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["prs_opened"], ["https://github.com/acme/fleet/pull/8"])
+        self.assertEqual(self.stdout_json()["refused"], [])
+        self.assertIn("GENERATED: " + self.fid(), self.err)
+        document = pytest_yaml().safe_load((self.stream_tree() / self.GENERATED).read_text())
+        self.assertEqual(document["kind"], "PodDisruptionBudget")
+        self.assertEqual(document["metadata"], {"name": "checkout-gateway-pdb", "namespace": "payments"})
+        self.assertEqual(document["spec"], {"maxUnavailable": 1, "selector": self.SELECTOR})
+        self.assertEqual(len(self.harness.forge_calls("proposal-create")), 1)
+
+    def test_without_the_manifest_it_is_refused_and_says_to_pass_it(self):
+        self.assertEqual(self.run_remediate(), 2)
+        self.assertIn("pass the collector's --manifest-file", self.err)
+        self.assertEqual(self.harness.calls, [])
+        self.assertFalse((self.stream_tree() / self.GENERATED).exists())
+
+    def test_a_budget_the_planner_will_not_write_is_refused_with_its_reason(self):
+        self.harness.replies = {"issue-list": self.issue_list()}
+        rc = self.run_remediate(["--manifest-file", self.manifest_file(namespace_pdbs=["checkout-gateway-pdb"])])
+        self.assertEqual(rc, 2)
+        self.assertIn(f"REFUSED {self.fid()}: the namespace already has a PodDisruptionBudget", self.err)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+        self.assertFalse((self.stream_tree() / self.GENERATED).exists())
+
+    def test_the_dry_run_says_it_would_write_the_budget_and_writes_nothing(self):
+        rc = self.run_remediate(["--dry-run", "--manifest-file", self.manifest_file()])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn("the real run writes its PodDisruptionBudget beside " + self.DECLARATION, self.err)
+        self.assertEqual(self.harness.calls, [])
+        self.assertFalse((self.stream_tree() / self.GENERATED).exists())
+
+    WORKER_BUDGET = (
+        "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n"
+        "  name: checkout-gateway-pdb\n  namespace: payments\nspec:\n  maxUnavailable: 1\n"
+    )
+
+    def run_over_declaration(self, extra=()):
+        """The worker wrote its budget over the Deployment's own file, under the
+        conventional `<workload>-pdb` name, and named that file as the fix."""
+        # An existing clone (it has `.git`), so `ensure_workspace` reuses it and the
+        # worker's file is still there when the name search runs; a first clone would
+        # remove it, and the test could not tell `probe.ignored` from its absence.
+        (self.stream_tree() / ".git").mkdir(parents=True, exist_ok=True)
+        declaration = self.stream_tree() / self.DECLARATION
+        declaration.parent.mkdir(parents=True, exist_ok=True)
+        declaration.write_text(self.WORKER_BUDGET, encoding="utf-8")
+        finding = self.finding()
+        finding["remediation"] = {"kind": "manifest", "path": self.DECLARATION, "note": "x"}
+        self.record_run(context=["acme/fleet"])
+        path = self.write_findings(searched_doc(findings=[finding]))
+        return self.run_main(
+            ["remediate", "--audit", self.STREAM, "--findings-file", path, "--finding", self.fid(),
+             "--manifest-file", self.manifest_file(), *extra]
+        )
+
+    def test_a_budget_named_over_the_declaration_is_written_beside_it(self):
+        """A merge of the worker's file would replace the workload, so it is
+        demoted and the budget written beside, as `finish` does. The name search
+        reads past the worker's file, which names nothing the repository holds."""
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/9"),
+        }
+        rc = self.run_over_declaration()
+        self.assertEqual(rc, 0, self.err)
+        self.assertNotIn("already names an object", self.err)
+        self.assertIn("the budget is planned beside it instead", self.err)
+        self.assertEqual(self.stdout_json()["prs_opened"], ["https://github.com/acme/fleet/pull/9"])
+        self.assertTrue((self.stream_tree() / self.GENERATED).is_file())
+        # The worker's file was there for the name search, so `probe.ignored` was what let it pass.
+        self.assertEqual((self.stream_tree() / self.DECLARATION).read_text(), self.WORKER_BUDGET)
+
+    def test_the_dry_run_says_so_for_a_budget_over_the_declaration(self):
+        rc = self.run_over_declaration(["--dry-run"])
+        self.assertEqual(rc, 0, self.err)
+        self.assertIn("DRY RUN: " + self.fid() + " names its PodDisruptionBudget", self.err)
+        self.assertNotIn("the budget is planned beside it instead", self.err)
+        self.assertFalse((self.stream_tree() / self.GENERATED).exists())
+
+    def test_a_withheld_selector_over_the_declaration_is_not_announced_as_written(self):
+        self.manifest_file = lambda real=self.manifest_file: real(pod_selector_withheld="other pods match")
+        self.assertEqual(self.run_over_declaration(), 2)
+        self.assertNotIn("beside it instead", self.err)
+
+    def human_closed_own_branch(self):
+        branch = audit_report.group_branch_for(
+            self.STREAM, [{"id": self.fid(), "remediation": {"kind": "manifest", "path": self.GENERATED}}]
+        )
+        return proposals_view(
+            [
+                {
+                    **pr(8, branch, state="CLOSED", body=audit_report.delta_block([self.fid()])),
+                    "closedAt": "2026-07-15T00:00:00Z",
+                    "labels": [],
+                }
+            ]
+        )
+
+    def test_a_human_close_on_the_budgets_own_branch_is_superseded(self):
+        self.harness.replies = {"issue-list": self.issue_list(), "proposal-list": self.human_closed_own_branch()}
+        rc = self.run_remediate(["--manifest-file", self.manifest_file()])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["superseded"], [self.fid()])
+        self.assertEqual(self.stdout_json()["refused"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
+    def test_the_override_flag_revives_a_human_closed_budget(self):
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "proposal-list": self.human_closed_own_branch(),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/10"),
+        }
+        rc = self.run_remediate(["--manifest-file", self.manifest_file(), "--override-human-close"])
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.stdout_json()["superseded"], [])
+        self.assertEqual(self.stdout_json()["prs_opened"], ["https://github.com/acme/fleet/pull/10"], self.err)
+
+    def finish_over_a_merged_budget(self, asked_at):
+        """`finish` on the finding whose budget merged on 2026-07-15 and is gone
+        again, with a ledger `/remediate` for it written at `asked_at` (#7013)."""
+        branch = audit_report.group_branch_for(
+            self.STREAM, [{"id": self.fid(), "remediation": {"kind": "manifest", "path": self.GENERATED}}]
+        )
+        merged = {
+            **pr(8, branch, state="MERGED", body=audit_report.delta_block([self.fid()])),
+            "closedAt": "2026-07-15T00:00:00Z",
+            "mergedAt": "2026-07-15T00:00:00Z",
+            "labels": [],
+        }
+        request = comment(f"/remediate {self.fid()}", created_at=asked_at)
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            "proposal-list": proposals_view([merged]),
+            "*-view comments": comments_view({"comments": [request]}),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/11"),
+        }
+        self.record_run(context=["acme/fleet"], audit=self.STREAM)
+        return self.run_finish(
+            searched_doc(findings=[self.finding()]),
+            ["--manifest-file", self.manifest_file()],
+            audit=self.STREAM,
+        )
+
+    def test_a_ledger_request_after_the_budget_merged_opens_it_again(self):
+        """The budget's pull request merged, a person removed the file, and a
+        `/remediate` written after the merge was refused as not a `manifest`
+        on every run. Written after the merge, it now plans and opens the budget."""
+        self.assertEqual(self.finish_over_a_merged_budget("2026-07-20T00:00:00Z"), 0, self.err)
+        self.assertIn("GENERATED: " + self.fid(), self.err)
+        self.assertEqual(len(self.harness.forge_calls("proposal-create")), 1, self.err)
+        for body in self.harness.bodies_for("issue-comment"):
+            self.assertNotIn(audit_report.refused_marker("IC_1"), body)
+
+    def test_a_ledger_request_older_than_the_merge_leaves_it_answered(self):
+        """An old comment never re-proposes a budget a person merged and then removed."""
+        self.assertEqual(self.finish_over_a_merged_budget("2026-07-10T00:00:00Z"), 0, self.err)
+        self.assertNotIn("GENERATED: " + self.fid(), self.err)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+        refusals = [b for b in self.harness.bodies_for("issue-comment") if audit_report.refused_marker("IC_1") in b]
+        self.assertEqual(len(refusals), 1)
+
+    def test_a_withheld_selector_is_not_planned(self):
+        manifest = json.loads(pathlib.Path(self.manifest_file(pod_selector_withheld="other pods match")).read_text())
+        self.assertEqual(audit_report.requested_generated_fixes([self.finding()], manifest, [self.fid()]), {})
+
+    def test_a_refusal_names_what_the_collector_did_not_find(self):
+        """A direct ask refused as not a `manifest` says why the budget is not written."""
+        cases = {
+            "no declaration": ({"declaration": None}, "candidate for it carries no `declaration`"),
+            "withheld selector": ({"pod_selector_withheld": "other pods match"}, "withheld the workload's selector: other pods match"),
+            "no candidate": ({"object": "Deployment/other"}, "has no no-pdb candidate for"),
+        }
+        for name, (fields, phrase) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.run_remediate(["--manifest-file", self.manifest_file(**fields)]), 2)
+                self.assertIn(phrase, self.err)
+                self.assertEqual(self.harness.calls, [])
+
+    def budget_pr(self, branch, state="OPEN"):
+        return proposals_view([{**pr(21, branch, state=state, body=audit_report.delta_block([self.fid()])), "labels": []}])
+
+    def own_branch(self):
+        return audit_report.group_branch_for(
+            self.STREAM, [{"id": self.fid(), "remediation": {"kind": "manifest", "path": self.GENERATED}}]
+        )
+
+    def test_a_rerun_meeting_its_own_open_pull_request_reports_it_already_open(self):
+        self.harness.replies = {"issue-list": self.issue_list(), "proposal-list": self.budget_pr(self.own_branch())}
+        self.assertEqual(self.run_remediate(["--manifest-file", self.manifest_file()]), 0, self.err)
+        self.assertEqual(self.stdout_json()["already_open"], [self.fid()])
+        self.assertEqual(self.stdout_json()["prs_opened"], [])
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
+    def test_a_pull_request_on_another_branch_carrying_the_finding_answers_it(self):
+        self.harness.replies = {"issue-list": self.issue_list(), "proposal-list": self.budget_pr("someone/their-budget")}
+        self.assertEqual(self.run_remediate(["--manifest-file", self.manifest_file()]), 2)
+        self.assertIn("already carries it", self.err)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
+    def test_a_budget_already_in_the_repository_reads_as_already_fixed(self):
+        (self.stream_tree() / ".git").mkdir(parents=True, exist_ok=True)
+        existing = self.stream_tree() / self.GENERATED
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_text("kind: PodDisruptionBudget\n", encoding="utf-8")
+        self.harness.replies = {"issue-list": self.issue_list()}
+        self.assertEqual(self.run_remediate(["--manifest-file", self.manifest_file()]), 2)
+        self.assertIn(f"REFUSED {self.fid()}: already fixed: {self.GENERATED} exists", self.err)
+
+    def test_only_named_findings_are_planned(self):
+        named, other = self.finding(), self.finding()
+        other["object"] = "Deployment/other"
+        manifest = json.loads(pathlib.Path(self.manifest_file()).read_text())
+        fixes = audit_report.requested_generated_fixes([named, other], manifest, [str(named["id"])])
+        self.assertEqual(list(fixes), [str(named["id"])])
+
+    def test_a_manifest_finding_is_untouched_by_the_planner(self):
+        """Only a `manual` finding is planned; a worker-written file is opened as written."""
+        finding = self.finding()
+        finding["remediation"] = {"kind": "manifest", "path": "clusters/prod-us-east/payments/own-pdb.yaml", "note": "x"}
+        manifest = json.loads(pathlib.Path(self.manifest_file()).read_text())
+        self.assertEqual(audit_report.requested_generated_fixes([finding], manifest, [str(finding["id"])]), {})
+
+
+class ComplianceWiGsaUnverifiableDeclarableTests(unittest.TestCase):
+    """§2.19 `wi-gsa-iam-binding-unverifiable` is declarable per ServiceAccount (§3a)."""
+
+    SLUG = "wi-gsa-iam-binding-unverifiable"
+    CLUSTER = "prod-us-east"
+
+    def _finding(self, obj="ServiceAccount/kms-signer-sa", ns="payments"):
+        return make_finding(
+            f"{self.SLUG}.{self.CLUSTER}.{ns}.{obj.lower().replace('/', '-')}",
+            check=self.SLUG,
+            cluster=self.CLUSTER,
+            namespace=ns,
+            obj=obj,
+            severity="minor",
+            excerpt="iam.gke.io/gcp-service-account=kms-signer@central-iam.iam.gserviceaccount.com",
+        )
+
+    def _doc(self, findings):
+        return audit_report.validate_findings(make_doc(findings=findings, audit=AUDIT), AUDIT)
+
+    def test_declarable_set_includes_wi_gsa_iam_binding_unverifiable(self):
+        self.assertEqual(
+            audit_report.audit_declarable_checks(AUDIT),
+            frozenset({"netpol-missing", "default-sa-automount", self.SLUG}),
+        )
+
+    def test_declaration_moves_annotated_serviceaccount_to_declared_intent(self):
+        declared_sa = self._finding("ServiceAccount/kms-signer-sa", "payments")
+        undeclared_sa = self._finding("ServiceAccount/other-sa", "payments")
+        doc = self._doc([declared_sa, undeclared_sa])
+        declarations = [
+            {
+                "check": self.SLUG,
+                "namespace": "payments",
+                "object": "ServiceAccount/kms-signer-sa",
+                "repo": "acme/fleet",
+                "path": "knowledge/central-iam.md",
+                "excerpt": "Central IAM project sits outside this install's read scope by design.",
+            }
+        ]
+        with contextlib.redirect_stderr(io.StringIO()):
+            moved = audit_report.apply_declarations(doc, declarations)
+        self.assertEqual([f["object"] for f in moved], ["ServiceAccount/kms-signer-sa"])
+        self.assertEqual([f["object"] for f in doc["findings"]], ["ServiceAccount/other-sa"])
+        self.assertEqual([e["object"] for e in doc["declared"]], ["ServiceAccount/kms-signer-sa"])
+
+    def test_validator_accepts_serviceaccount_and_rejects_other_kinds(self):
+        doc = self._doc([])
+        doc["declared"] = [
+            make_declared(
+                check=self.SLUG,
+                cluster=self.CLUSTER,
+                namespace="payments",
+                obj="ServiceAccount/kms-signer-sa",
+                title="kms-signer-sa uses central IAM project outside install scope",
+                repo="acme/fleet",
+                path="knowledge/central-iam.md",
+                excerpt="Central IAM project.",
+            )
+        ]
+        audit_report.validate_findings(copy.deepcopy(doc), AUDIT)
+        for obj in ("Namespace/payments", "Cluster/prod-us-east", "Deployment/kms-signer"):
+            with self.subTest(obj):
+                doc["declared"][0]["object"] = obj
+                with self.assertRaises(audit_report.ValidationError) as cm:
+                    audit_report.validate_findings(copy.deepcopy(doc), AUDIT)
+                self.assertIn("declared[0].object", str(cm.exception))
+                self.assertIn("serviceaccount", str(cm.exception))
+
+
+class TestKubeletCfsQuotaAuditReportIntegration(unittest.TestCase):
+    """Roster, chat phrases, and stalled-KCC disclosure for `kubelet-cpu-cfs-quota`
+    and `kcc-kubelet-cfs-quota-drift`."""
+
+    def test_both_checks_have_roster_entries_and_chat_phrases(self):
+        self.assertIn("kubelet-cpu-cfs-quota", audit_report.AUDITS["fleet-consistency-drift"].checks)
+        self.assertIn("kcc-kubelet-cfs-quota-drift", audit_report.AUDITS["compliance-audit"].checks)
+        self.assertIn("kubelet-cpu-cfs-quota", audit_report.CHECK_PHRASES)
+        self.assertIn("kcc-kubelet-cfs-quota-drift", audit_report.CHECK_PHRASES)
+        drift_row = audit_report.summary_row(
+            {"check": "kubelet-cpu-cfs-quota", "severity": "major", "cluster": "prod-a", "object": "NodePool/app-pool"}
+        )
+        self.assertIn("app-pool", drift_row)
+        self.assertIn("CPU quota", drift_row)
+        kcc_row = audit_report.summary_row(
+            {
+                "check": "kcc-kubelet-cfs-quota-drift",
+                "severity": "major",
+                "cluster": "hub",
+                "namespace": "infra",
+                "object": "ContainerNodePool/hyperdisk-pool",
+            }
+        )
+        self.assertIn("hyperdisk-pool", kcc_row)
+        self.assertIn("CPU quota", kcc_row)
+        self.assertNotIn("cpuCfsQuota", kcc_row)
+
+    def test_kcc_kubelet_cfs_quota_drift_triggers_kcc_index_and_in_file_disclosure(self):
+        manifest = {
+            "clusters": [
+                {
+                    "name": "acme/us-central1/hub-other",
+                    "outcome": "collected",
+                    "kcc_unready": [],
+                },
+                {
+                    "name": "acme/us-central1/hub",
+                    "outcome": "collected",
+                    "kcc_unready": [
+                        {
+                            "kind": "ContainerNodePool",
+                            "namespace": "infra",
+                            "name": "hyperdisk-pool",
+                            "why": "UpdateFailed: quota exceeded",
+                            "cluster": "spoke-a",
+                            "location": "us-central1-a",
+                            "project": "spoke-proj",
+                        }
+                    ],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            decl_path = root / "clusters/spoke-a/hyperdisk-pool.yaml"
+            decl_path.parent.mkdir(parents=True, exist_ok=True)
+            decl_path.write_text(
+                "apiVersion: container.cnrm.cloud.google.com/v1beta1\n"
+                "kind: ContainerNodePool\n"
+                "metadata:\n"
+                "  name: hyperdisk-pool\n"
+                "  namespace: infra\n"
+                "  annotations:\n"
+                "    cnrm.cloud.google.com/project-id: spoke-proj\n"
+                "spec:\n"
+                "  location: us-central1-a\n"
+                "  clusterRef:\n"
+                "    name: spoke-a\n"
+                "  nodeConfig:\n"
+                "    kubeletConfig:\n"
+                "      cpuCfsQuota: true\n"
+            )
+            finding = make_finding(
+                fid="kcc-cfs",
+                check="kcc-kubelet-cfs-quota-drift",
+                cluster="acme/us-central1/hub",
+                namespace="infra",
+                obj="ContainerNodePool/hyperdisk-pool",
+                remediation={
+                    "kind": "manifest",
+                    "path": "clusters/spoke-a/hyperdisk-pool.yaml",
+                    "note": "Set cpuCfsQuota: true explicitly.",
+                },
+            )
+            self.assertTrue(audit_report.kcc_index_needed([finding], manifest))
+            changed = audit_report.disclose_stalled_kcc_remediations(
+                [finding], manifest, root, audit_report.kcc_declarations(root)
+            )
+            self.assertEqual(changed, ["kcc-cfs"])
+            self.assertIn("**Config Connector is not applying this file.**", finding["remediation"]["note"])
+            self.assertIn("UpdateFailed: quota exceeded", finding["remediation"]["note"])
+
+
+class RecommenderCorroborationReportTest(unittest.TestCase):
+    COST_AUDIT = "fleet-wide-cost-analysis"
+    CLUSTER = "acme/us-central1-a/prod-a"
+    REC_NAME = "projects/123/locations/us-central1-a/recommenders/google.container.DiagnosisRecommender/recommendations/rec-1"
+    UNCOVERED_NAME = (
+        "projects/123456789012/locations/us-central1-a/recommenders/"
+        "google.container.DiagnosisRecommender/recommendations/550e8400-e29b-41d4-a716-446655440000"
+    )
+    INSIGHT_NAME = "projects/123/locations/us-central1-a/insightTypes/google.container.DiagnosisInsight/insights/ins-1"
+
+    def _cost_doc(self, corroboration=None, uncovered=None):
+        finding = {
+            "check": "overrequest",
+            "severity": "major",
+            "title": "checkout over-requests CPU",
+            "cluster": self.CLUSTER,
+            "namespace": "payments",
+            "object": "Deployment/checkout",
+            "evidence": {
+                "command": "kubectl get deploy checkout -n payments -o json",
+                "excerpt": "cpu request 2000m, peak 100m",
+            },
+            "impact": "1.9 vCPU sits reserved and unused.",
+            "recommendation": {
+                "action": "Lower CPU request to 250m.",
+                "rationale": "Peak usage stayed below 100m across 7 days; leaving 2000m blocks bin-packing.",
+                "risk": "Burst latency could rise; confirm traffic seasonality first.",
+            },
+            "remediation": {"kind": "manual", "note": "Update CPU request in deployment YAML."},
+        }
+        if corroboration is not None:
+            finding["evidence"][audit_report.CORROBORATION_KEY] = corroboration
+        doc = {
+            "audit": self.COST_AUDIT,
+            "scope": {
+                "clusters": [
+                    {
+                        "name": self.CLUSTER,
+                        "location": "us-central1-a",
+                        "project": "acme",
+                        "checks_run": [{"check": "overrequest", "command": "kubectl get deploy -A -o json"}],
+                    }
+                ],
+                "skipped": [],
+            },
+            "findings": [finding],
+        }
+        if uncovered is not None:
+            doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY] = uncovered
+        return doc
+
+    def test_validate_accepts_corroboration_and_uncovered_and_rejects_bad_shapes(self):
+        valid = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "$59.43/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(copy.deepcopy(valid), self.COST_AUDIT)
+
+        valid_list = self._cost_doc(
+            corroboration=[{"insight": self.INSIGHT_NAME, "subtype": "K8S_ADMISSION_WEBHOOK_UNAVAILABLE"}]
+        )
+        audit_report.validate_findings(copy.deepcopy(valid_list), self.COST_AUDIT)
+
+        bad_corr = self._cost_doc(corroboration={"subtype": "WORKLOAD_OVERPROVISIONED"})
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_corr, self.COST_AUDIT)
+
+        bad_uncovered = self._cost_doc(uncovered="not-a-list")
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered, self.COST_AUDIT)
+
+        bad_uncovered_entry = self._cost_doc(uncovered=[{"subtype": "MISSING_NAME"}])
+        with self.assertRaises(audit_report.ValidationError):
+            audit_report.validate_findings(bad_uncovered_entry, self.COST_AUDIT)
+
+    def test_draft_and_adopt_copy_corroboration_and_uncovered_recommendations(self):
+        manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                            audit_report.CORROBORATION_KEY: {
+                                "recommendation": self.REC_NAME,
+                                "subtype": "WORKLOAD_OVERPROVISIONED",
+                                "monthly_saving": "$59.43/month",
+                            },
+                        }
+                    ],
+                }
+            ],
+            audit_report.UNCOVERED_RECOMMENDATIONS_KEY: [
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "$73.00/month",
+                }
+            ],
+        }
+        drafted = audit_report.draft_findings(manifest, self.COST_AUDIT)
+        self.assertEqual(drafted["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(drafted[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+        doc = self._cost_doc()
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        audit_report.adopt_collector_evidence(doc["findings"], manifest)
+        audit_report.adopt_uncovered_recommendations(doc, manifest)
+        self.assertEqual(doc["findings"][0]["evidence"][audit_report.CORROBORATION_KEY]["recommendation"], self.REC_NAME)
+        self.assertEqual(doc[audit_report.UNCOVERED_RECOMMENDATIONS_KEY][0]["name"], self.UNCOVERED_NAME)
+
+    def test_render_issue_body_includes_corroboration_and_uncovered_section_without_delta_ids(self):
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": self.REC_NAME,
+                "subtype": "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": "59.43 USD/month",
+            },
+            uncovered=[
+                {
+                    "name": self.UNCOVERED_NAME,
+                    "subtype": "CLUSTER_IDLE_NO_RUNNING_PODS",
+                    "target": "Cluster/idle-c",
+                    "monthly_saving": "73.00 USD/month",
+                }
+            ],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+            new_ids={doc["findings"][0]["id"]},
+        )
+        body = rendered.body
+        self.assertIn("**Corroboration (Cloud Recommender):**", body)
+        self.assertIn(self.REC_NAME, body)
+        self.assertIn("stated monthly saving: 59.43 USD/month", body)
+        self.assertIn(audit_report.UNCOVERED_RECOMMENDATIONS_HEADING, body)
+        self.assertIn(self.UNCOVERED_NAME, body)
+        self.assertIn("not eligible for `/remediate`", body)
+        # Uncovered recommendations must never enter the hidden finding-id delta block.
+        parsed_ids = set(audit_report.parse_delta_block(body))
+        self.assertEqual(parsed_ids, {doc["findings"][0]["id"]})
+
+    def test_corroboration_sanitizes_markdown_and_adoption_clears_stale_values(self):
+        injected = "projects/1/locations/us-central1/recommenders/r/recommendations/x` [click](https://evil.test)\n## Injected"
+        doc = self._cost_doc(
+            corroboration={
+                "recommendation": injected,
+                "subtype": "WORKLOAD_OVERPROVISIONED\n## Bad",
+                "monthly_saving": "12.00 USD/month\n## Bad2",
+            },
+            uncovered=[{"name": self.UNCOVERED_NAME, "subtype": "IDLE_CLUSTER"}],
+        )
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        self.assertNotIn("\n## Injected", rendered.body)
+        self.assertNotIn("\n## Bad", rendered.body)
+        self.assertIn(self.UNCOVERED_NAME, rendered.body)
+
+        empty_manifest = {
+            "version": 1,
+            "audit": self.COST_AUDIT,
+            "clusters": [
+                {
+                    "name": self.CLUSTER,
+                    "project": "acme",
+                    "location": "us-central1-a",
+                    "outcome": "collected",
+                    "commands": [{"check": "overrequest", "command": "kubectl get deploy -A -o json", "rc": 0}],
+                    "candidates": [
+                        {
+                            "check": "overrequest",
+                            "namespace": "payments",
+                            "object": "Deployment/checkout",
+                            "severity": "major",
+                            "excerpt": "cpu request 2000m, peak 100m",
+                            "impact": "1.9 vCPU unused.",
+                        }
+                    ],
+                }
+            ],
+        }
+        audit_report.adopt_collector_evidence(doc["findings"], empty_manifest)
+        audit_report.adopt_uncovered_recommendations(doc, empty_manifest)
+        self.assertNotIn(audit_report.CORROBORATION_KEY, doc["findings"][0]["evidence"])
+        self.assertNotIn(audit_report.UNCOVERED_RECOMMENDATIONS_KEY, doc)
+
+    def test_render_issue_body_enforces_corroboration_and_uncovered_caps(self):
+        long_subtype = "S" * (audit_report.MAX_CORROBORATION_TEXT_CHARS + 50)
+        corroboration = [
+            {
+                "recommendation": f"{self.REC_NAME}-{i}",
+                "subtype": long_subtype if i == 0 else "WORKLOAD_OVERPROVISIONED",
+                "monthly_saving": f"{i + 1}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_CORROBORATION_ENTRIES + 2)
+        ]
+        uncovered = [
+            {
+                "name": f"{self.UNCOVERED_NAME}-{i}",
+                "subtype": "IDLE_CLUSTER",
+                "target": f"Cluster/idle-{i}",
+                "monthly_saving": f"{i + 10}.00 USD/month",
+            }
+            for i in range(audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS + 3)
+        ]
+        doc = self._cost_doc(corroboration=corroboration, uncovered=uncovered)
+        audit_report.validate_findings(doc, self.COST_AUDIT)
+        rendered = audit_report.render_issue_body(
+            doc,
+            generated_at=datetime(2026, 11, 27, tzinfo=timezone.utc),
+            audit_id=self.COST_AUDIT,
+        )
+        body = rendered.body
+        # Corroboration entries capped at MAX_CORROBORATION_ENTRIES with overflow footer.
+        self.assertIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES - 1}", body)
+        self.assertNotIn(f"{self.REC_NAME}-{audit_report.MAX_CORROBORATION_ENTRIES}", body)
+        self.assertIn("_…and 2 more corroborating Recommender item(s)_", body)
+        # Corroboration text fields truncated to MAX_CORROBORATION_TEXT_CHARS.
+        self.assertNotIn(long_subtype, body)
+        # Uncovered recommendations table capped at MAX_UNCOVERED_RECOMMENDATIONS_ROWS.
+        self.assertIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS - 1}", body)
+        self.assertNotIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS}", body)
+        self.assertIn("| _…and 3 more_ |  |  |  |", body)
 
 
 if __name__ == "__main__":

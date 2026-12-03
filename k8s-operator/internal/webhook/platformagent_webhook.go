@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -61,10 +62,13 @@ const DefaultPort = 10250
 // agentv1alpha1.BusCredentialRoutes. Each names the thing matched, so the
 // author reading the field error knows which line to change and why.
 const (
-	busTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus token audience; the operator projects that token for the platform-agent container alone" // #nosec G101 -- Error message format, not a credential
-	busCredsSecretForbiddenFmt   = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                 // #nosec G101 -- Error message format, not a credential
-	forgeCredsSecretForbiddenFmt = "volume %q mounts Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be mounted by the CR"                         // #nosec G101 -- Error message format, not a credential
-	forgeCredsEnvForbiddenFmt    = "container %q references Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be referenced by the CR"               // #nosec G101 -- Error message format, not a credential
+	busTokenAudienceForbiddenFmt     = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus token audience; the operator projects that token for the platform-agent container alone"                    // #nosec G101 -- Error message format, not a credential
+	watcherTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the credential proxy's watcher token audience; the operator projects that token for the agent-api-auth container alone" // #nosec G101 -- Error message format, not a credential
+	busCredsSecretForbiddenFmt       = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                                    // #nosec G101 -- Error message format, not a credential
+	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be mounted by the CR"                                            // #nosec G101 -- Error message format, not a credential
+	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be referenced by the CR"                                  // #nosec G101 -- Error message format, not a credential
+	// inferenceKeySecretForbiddenFmt is validateInferenceKeySource's refusal.
+	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
 )
 
 // The data volume size checks on spec.storage.size. A PersistentVolumeClaim
@@ -76,6 +80,21 @@ const (
 	storageSizeTooLargeFmt    = "the data volume size must be at most %s, the largest persistent disk size"
 	storageSizeShrinkFmt      = "cannot lower the data volume size from %[1]s to %[2]s: a PersistentVolumeClaim cannot shrink. Keep %[1]s or raise it."
 	storageSizeRemovedWarnFmt = "spec.storage.size was removed, so the data volume size goes from %s to the operator default %s. Existing data claims keep their current size, because a PersistentVolumeClaim cannot shrink; only new claims get the default."
+)
+
+// The operator-namespace rule. Every write verb the operator holds on a
+// namespaced kind is in a Role bound in its own namespace and that
+// namespace's profile namespace (docs/designs/operator-namespaced-write-verbs.md),
+// so a PlatformAgent anywhere else fails its first Secret or Deployment write
+// with forbidden and sits Degraded/RBACIncomplete until someone copies the
+// Role and binds it there by hand. A create elsewhere is refused. An update
+// of one that already exists (made while the webhook was off, or before this
+// rule) is allowed with a warning, as validateStorageSize lets a stored value
+// through: the controller's own finalizer and annotation writes pass through
+// this webhook, so a refusal would wedge the object rather than move it.
+const (
+	operatorNamespaceRefusedFmt = "a PlatformAgent must be created in the operator's namespace %[1]q, not %[2]q: the Role that carries the operator's write verbs is bound in %[1]q and its profile namespace only, so an agent in %[2]q cannot be reconciled"
+	operatorNamespaceWarnFmt    = "this PlatformAgent is in namespace %[2]q, not the operator's namespace %[1]q, where the Role that carries the operator's write verbs is bound. It is reconciled only while %[2]q and %[3]q hold a copy of that Role and a RoleBinding to it; a new PlatformAgent outside %[1]q is refused"
 )
 
 // maxStorageSize is the largest spec.storage.size: 64TiB is the largest
@@ -92,12 +111,16 @@ var restrictedServiceAccounts = map[string]struct{}{
 // log is for logging in this package.
 var platformagentlog = logf.Log.WithName("platformagent-resource")
 
-// SetupPlatformAgentWebhookWithManager registers the webhook for PlatformAgent in the manager.
-func SetupPlatformAgentWebhookWithManager(mgr ctrl.Manager) error {
+// SetupPlatformAgentWebhookWithManager registers the webhook for PlatformAgent
+// in the manager. operatorNamespace is the namespace the operator runs in, as
+// main.go reads it from POD_NAMESPACE; PlatformAgentCustomValidator.OperatorNamespace
+// says what it holds the object to and what an empty value means.
+func SetupPlatformAgentWebhookWithManager(mgr ctrl.Manager, operatorNamespace string) error {
 	return ctrl.NewWebhookManagedBy(mgr, &agentv1alpha1.PlatformAgent{}).
 		WithDefaulter(&PlatformAgentCustomDefaulter{}).
 		WithValidator(&PlatformAgentCustomValidator{
-			Client: mgr.GetAPIReader(),
+			Client:            mgr.GetAPIReader(),
+			OperatorNamespace: operatorNamespace,
 		}).
 		Complete()
 }
@@ -129,6 +152,15 @@ func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgen
 			platformAgent.Spec.Harness.Memory.UserProfileEnabled = ptr.To(false)
 		}
 	}
+	// The retired mode. An apply that still says "today" (an install.env or a
+	// manifest from before the removal) is moved, not refused: the object it
+	// writes is the one the operator runs anyway.
+	if platformAgent.Spec.Mode == nil || *platformAgent.Spec.Mode != agentv1alpha1.PlatformAgentModeNext {
+		if platformAgent.Spec.Mode != nil {
+			platformagentlog.Info("rewriting the retired spec.mode", "name", platformAgent.Name, "from", *platformAgent.Spec.Mode, "to", agentv1alpha1.PlatformAgentModeNext)
+		}
+		platformAgent.Spec.Mode = ptr.To(agentv1alpha1.PlatformAgentModeNext)
+	}
 
 	return nil
 }
@@ -138,6 +170,14 @@ func (d *PlatformAgentCustomDefaulter) Default(ctx context.Context, platformAgen
 // PlatformAgentCustomValidator struct to implement admission.Validator.
 type PlatformAgentCustomValidator struct {
 	Client client.Reader
+
+	// OperatorNamespace is the namespace the operator's pods run in, from
+	// POD_NAMESPACE (controller.OperatorNamespaceEnv) as main.go reads it.
+	// A PlatformAgent is admitted in this namespace only, because the Role
+	// that carries the operator's write verbs is bound there and in its
+	// profile namespace and nowhere else. Empty, as under `make run` off the
+	// cluster, skips the rule: there is no namespace to hold the object to.
+	OperatorNamespace string
 }
 
 var _ admission.Validator[*agentv1alpha1.PlatformAgent] = &PlatformAgentCustomValidator{}
@@ -167,6 +207,15 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	var allErrs field.ErrorList
 	var warnings admission.Warnings
 
+	// 0. The agent lives in the operator's namespace, where its write Role is bound.
+	namespaceErrs, namespaceWarnings := v.validateOperatorNamespace(oldObj, platformAgent)
+	allErrs = append(allErrs, namespaceErrs...)
+	warnings = append(warnings, namespaceWarnings...)
+
+	// 0a. GCP resource names that reach gcloud argv, as the schema patterns
+	// hold them, for installs whose CRD predates the patterns.
+	allErrs = append(allErrs, validateGCPResourceNames(oldObj, platformAgent)...)
+
 	// 1. Enforce 1 PlatformAgent per cluster limit (enforced at cluster level on the Hub/Management cluster)
 	if v.Client != nil {
 		var list agentv1alpha1.PlatformAgentList
@@ -192,7 +241,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// 2a. Validate sensitive environment variable overrides and forge credential Secret references
 		allErrs = append(allErrs, validateForgeCredentialEnvVars("platform-agent", platformAgent.Spec.Deployment.Env, platformAgent.Spec.Integration, depPath.Child("env"))...)
 		for i, env := range platformAgent.Spec.Deployment.Env {
-			if _, isSensitive := agentv1alpha1.SensitiveEnvVars[env.Name]; isSensitive {
+			if agentv1alpha1.IsSensitiveEnvVar(env.Name) {
 				allErrs = append(allErrs, field.Forbidden(
 					depPath.Child("env").Index(i).Child("name"),
 					fmt.Sprintf("overriding sensitive environment variable %q is forbidden", env.Name),
@@ -226,6 +275,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			}
 			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("extraVolumes").Index(i).Child("name"))...)
 			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
+			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("extraVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("extraVolumes").Index(i))...)
 		}
 		for i, vol := range platformAgent.Spec.Deployment.SidecarVolumes {
@@ -237,6 +287,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			}
 			allErrs = append(allErrs, validateReservedVolumeName(vol.Name, depPath.Child("sidecarVolumes").Index(i).Child("name"))...)
 			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
+			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("sidecarVolumes").Index(i))...)
 		}
 
@@ -353,6 +404,27 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	allErrs = append(allErrs, storageErrs...)
 	warnings = append(warnings, storageWarnings...)
 
+	// 6. The bus's server count, on an update: a change while a migration
+	// runs is refused; otherwise a change is how a migration starts.
+	allErrs = append(allErrs, validateBusReplicas(oldObj, platformAgent)...)
+	// 7. Leaving next while a bus migration holds the bus: the run's
+	// staging claim can hold the only copy of the bus's data.
+
+	// 8. Effective kanban.admission memoryBudgetMiB >= workerRssCapMiB so a
+	// single worker's RSS cap never exceeds the pod's memory admission budget.
+	admissionErrs, admissionWarnings := validateKanbanAdmission(oldObj, platformAgent)
+	allErrs = append(allErrs, admissionErrs...)
+	warnings = append(warnings, admissionWarnings...)
+
+	// 9. Tier membership (#3659): no unattended or legacy tier for a person,
+	// and no person listed twice. A tier nothing defines yet is let through:
+	// the gateway refuses that member's profile tasks until it exists.
+	memberErrs, err := controller.ValidateTierMembership(ctx, v.Client, oldObj, platformAgent, field.NewPath("spec", "tiers", "membership"))
+	if err != nil {
+		return nil, err
+	}
+	allErrs = append(allErrs, memberErrs...)
+
 	if len(allErrs) > 0 {
 		return warnings, apierrors.NewInvalid(
 			schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "PlatformAgent"},
@@ -362,6 +434,54 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	}
 
 	return warnings, nil
+}
+
+// validateOperatorNamespace holds a PlatformAgent to v.OperatorNamespace: a
+// create elsewhere is refused on metadata.namespace, naming the operator's
+// namespace and why; an update of an object already stored elsewhere (oldObj
+// not nil) is allowed with a warning naming the two namespaces that need the
+// Role. metadata.namespace is immutable, so an update never moves an object
+// into or out of the namespace. An empty OperatorNamespace (off the cluster)
+// checks nothing.
+func (v *PlatformAgentCustomValidator) validateOperatorNamespace(oldObj, platformAgent *agentv1alpha1.PlatformAgent) (field.ErrorList, admission.Warnings) {
+	if v.OperatorNamespace == "" || platformAgent.Namespace == v.OperatorNamespace {
+		return nil, nil
+	}
+	if oldObj != nil {
+		return nil, admission.Warnings{fmt.Sprintf(operatorNamespaceWarnFmt,
+			v.OperatorNamespace, platformAgent.Namespace, controller.ProfileNamespaceName(platformAgent))}
+	}
+	return field.ErrorList{field.Forbidden(field.NewPath("metadata", "namespace"),
+		fmt.Sprintf(operatorNamespaceRefusedFmt, v.OperatorNamespace, platformAgent.Namespace))}, nil
+}
+
+// validateBusReplicas refuses an update that changes
+// spec.harness.tuning.busReplicas while the bus's migration is under way:
+// a run converts to the count it started for, and turning it around mid-way
+// is not a migration it knows how to make. Setting the field to the other
+// count on an existing bus is otherwise how a migration starts (#4225).
+// Best effort: the run is read from the stored object's status.
+func validateBusReplicas(oldObj, platformAgent *agentv1alpha1.PlatformAgent) field.ErrorList {
+	if oldObj == nil {
+		return nil
+	}
+	run := oldObj.Status.BusMigration
+	if run == nil || run.Phase == "Done" || run.Phase == "Abandoned" || run.Phase == "Failed" {
+		return nil
+	}
+	previous, asked := busReplicasField(oldObj), busReplicasField(platformAgent)
+	if (previous == nil) == (asked == nil) && (previous == nil || *previous == *asked) {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(field.NewPath("spec", "harness", "tuning", "busReplicas"),
+		fmt.Sprintf("the A2A bus's %s migration is under way (phase %s); busReplicas can change again once it has ended (status.busMigration)", run.Leg, run.Phase))}
+}
+
+func busReplicasField(pa *agentv1alpha1.PlatformAgent) *int {
+	if pa.Spec.Harness == nil || pa.Spec.Harness.Tuning == nil {
+		return nil
+	}
+	return pa.Spec.Harness.Tuning.BusReplicas
 }
 
 // validateStorageSize refuses a spec.storage.size of zero or less or above
@@ -415,6 +535,23 @@ func storageSize(platformAgent *agentv1alpha1.PlatformAgent) *resource.Quantity 
 		return nil
 	}
 	return platformAgent.Spec.Storage.Size
+}
+
+// validateKanbanAdmission rejects creates or updates whose resolved
+// kanban.admission block sets memoryBudgetMiB below workerRssCapMiB. When
+// oldObj already carried a mismatched configuration and neither
+// spec.deployment.resources nor spec.harness.tuning.admission changed, the
+// update passes with a warning so unrelated edits to an existing CR are not
+// deadlocked.
+func validateKanbanAdmission(oldObj, platformAgent *agentv1alpha1.PlatformAgent) (field.ErrorList, admission.Warnings) {
+	errs := controller.ValidateKanbanAdmission(platformAgent)
+	if len(errs) == 0 {
+		return nil, nil
+	}
+	if oldObj != nil && controller.KanbanAdmissionInputsEqual(oldObj, platformAgent) && len(controller.ValidateKanbanAdmission(oldObj)) > 0 {
+		return nil, admission.Warnings{fmt.Sprintf("%s: %s", errs[0].Field, errs[0].Detail)}
+	}
+	return errs, nil
 }
 
 // validateReservedVolumeMounts refuses a user-authored container that mounts a
@@ -535,12 +672,40 @@ func validateBusCredentialSource(vol corev1.Volume, agentName string, path *fiel
 				path.Child("projected", "sources").Index(route.Source).Child("serviceAccountToken", "audience"),
 				fmt.Sprintf(busTokenAudienceForbiddenFmt, vol.Name, agentv1alpha1.A2ABusTokenAudience),
 			))
+		case agentv1alpha1.BusCredentialRouteWatcherAudience:
+			errs = append(errs, field.Forbidden(
+				path.Child("projected", "sources").Index(route.Source).Child("serviceAccountToken", "audience"),
+				fmt.Sprintf(watcherTokenAudienceForbiddenFmt, vol.Name, agentv1alpha1.WatcherTokenAudience),
+			))
 		case agentv1alpha1.BusCredentialRouteSecret:
 			at := path.Child("secret", "secretName")
 			if route.Source != agentv1alpha1.BusCredentialRouteVolumeSource {
 				at = path.Child("projected", "sources").Index(route.Source).Child("secret", "name")
 			}
 			errs = append(errs, field.Forbidden(at, fmt.Sprintf(busCredsSecretForbiddenFmt, vol.Name, route.Secret)))
+		}
+	}
+	return errs
+}
+
+// validateInferenceKeySource refuses a user-supplied volume that mounts one
+// of the Secrets the operator writes the inference gateway's caller keys into
+// (agentv1alpha1.IsInferenceKeySecretName), as a `secret` volume or a
+// projected `secret` source: a container given another class's key would be
+// admitted by the gateway as that class. A guard against a misconfiguration
+// by the CR's author, as validateBusCredentialSource is; path is the volume's
+// own path.
+func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
+		errs = append(errs, field.Forbidden(path.Child("secret", "secretName"), fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, vol.Secret.SecretName)))
+	}
+	if vol.Projected != nil {
+		for i, src := range vol.Projected.Sources {
+			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
+				errs = append(errs, field.Forbidden(path.Child("projected", "sources").Index(i).Child("secret", "name"),
+					fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret.Name)))
+			}
 		}
 	}
 	return errs
@@ -627,4 +792,67 @@ func (v *PlatformAgentCustomValidator) ValidateDelete(ctx context.Context, platf
 	}
 
 	return nil, nil
+}
+
+var (
+	// gcpNameRE is HarnessSpec's location and clusterName schema pattern.
+	gcpNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+	// gcpProjectRE is the projectId schema pattern: a plain, domain-scoped or
+	// partitioned project ID.
+	gcpProjectRE = regexp.MustCompile(`^([a-z0-9][a-z0-9.-]*:)?[a-z0-9][a-z0-9-]*$`)
+	// pubsubNameRE is GoogleChatSpec's topic and subscription schema pattern.
+	pubsubNameRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._~%+-]{2,254}$`)
+)
+
+// validateGCPResourceNames holds spec.harness's project, location and cluster
+// and spec.integration.googleChat's project, topic and subscription to the
+// schema's GCP name patterns: each is passed to gcloud as an argument. An
+// empty value is left to the fields' own required rules. On an update a value
+// equal to the stored one is not checked, as CRD validation ratcheting leaves
+// it, so an object stored before the patterns existed can still be edited
+// elsewhere.
+func validateGCPResourceNames(oldObj, pa *agentv1alpha1.PlatformAgent) field.ErrorList {
+	type name struct {
+		path      *field.Path
+		value     string
+		old       string
+		re        *regexp.Regexp
+		maxLength int
+	}
+	var names []name
+	if h := pa.Spec.Harness; h != nil {
+		var old agentv1alpha1.HarnessSpec
+		if oldObj != nil && oldObj.Spec.Harness != nil {
+			old = *oldObj.Spec.Harness
+		}
+		hp := field.NewPath("spec", "harness")
+		names = append(names,
+			name{hp.Child("projectId"), h.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{hp.Child("location"), h.Location, old.Location, gcpNameRE, 63},
+			name{hp.Child("clusterName"), h.ClusterName, old.ClusterName, gcpNameRE, 63},
+		)
+	}
+	if pa.Spec.Integration != nil && pa.Spec.Integration.GoogleChat != nil {
+		gc := pa.Spec.Integration.GoogleChat
+		var old agentv1alpha1.GoogleChatSpec
+		if oldObj != nil && oldObj.Spec.Integration != nil && oldObj.Spec.Integration.GoogleChat != nil {
+			old = *oldObj.Spec.Integration.GoogleChat
+		}
+		gp := field.NewPath("spec", "integration", "googleChat")
+		names = append(names,
+			name{gp.Child("projectId"), gc.ProjectID, old.ProjectID, gcpProjectRE, 128},
+			name{gp.Child("topicName"), gc.TopicName, old.TopicName, pubsubNameRE, 255},
+			name{gp.Child("subscriptionName"), gc.SubscriptionName, old.SubscriptionName, pubsubNameRE, 255},
+		)
+	}
+	var errs field.ErrorList
+	for _, n := range names {
+		if n.value == "" || (oldObj != nil && n.value == n.old) {
+			continue
+		}
+		if len(n.value) > n.maxLength || !n.re.MatchString(n.value) {
+			errs = append(errs, field.Invalid(n.path, n.value, fmt.Sprintf("must be a valid Google Cloud resource name (%s, at most %d characters)", n.re.String(), n.maxLength)))
+		}
+	}
+	return errs
 }

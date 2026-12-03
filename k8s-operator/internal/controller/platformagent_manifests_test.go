@@ -137,8 +137,10 @@ func TestBuildConfigMap(t *testing.T) {
 	if !strings.Contains(yamlContent, "api_mode: chat_completions") {
 		t.Errorf("expected config to pin the wire protocol, got:\n%s", yamlContent)
 	}
-	if !strings.Contains(yamlContent, "enabled: true") {
-		t.Errorf("expected config to enable google_chat platform, got:\n%s", yamlContent)
+	// The A2A gateway consumes Chat; the Hermes google_chat platform stays off
+	// so one Chat app never has two consumers.
+	if !strings.Contains(yamlContent, "google_chat:\n    enabled: false") {
+		t.Errorf("expected config to leave the google_chat platform off (the gateway consumes Chat), got:\n%s", yamlContent)
 	}
 	if !strings.Contains(yamlContent, "cron_mode: approve") {
 		t.Errorf("expected config to contain cron_mode: approve, got:\n%s", yamlContent)
@@ -225,6 +227,76 @@ func TestManagedConfigPinsJournalModeUnderARuntimeClass(t *testing.T) {
 				"databases leave WAL for no reason:\n%s", name, content)
 		}
 	}
+}
+
+func TestManagedConfigPinsSecurityAllowLazyInstallsFalse(t *testing.T) {
+	cases := map[string]*agentv1alpha1.PlatformAgent{
+		"nil security spec": newTestPlatformAgent(),
+		"custom service account": func() *agentv1alpha1.PlatformAgent {
+			a := newTestPlatformAgent()
+			a.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: "custom-sa"}
+			return a
+		}(),
+		"egress allowlist": func() *agentv1alpha1.PlatformAgent {
+			a := newTestPlatformAgent()
+			a.Spec.Security = &agentv1alpha1.SecuritySpec{EgressPolicy: "Allowlist"}
+			return a
+		}(),
+	}
+
+	for name, agent := range cases {
+		t.Run(name, func(t *testing.T) {
+			data := buildConfigMapData(agent, nil)
+			var cfg map[string]any
+			if err := yaml.Unmarshal([]byte(data[managedConfigKey]), &cfg); err != nil {
+				t.Fatalf("managed config does not parse as YAML: %v", err)
+			}
+			sec, ok := cfg["security"].(map[string]any)
+			if !ok {
+				t.Fatalf("managed config missing security map, got:\n%s", data[managedConfigKey])
+			}
+			got, ok := sec["allow_lazy_installs"].(bool)
+			if !ok || got != false {
+				t.Errorf("security.allow_lazy_installs = %v (%T), want false", sec["allow_lazy_installs"], sec["allow_lazy_installs"])
+			}
+			for key, overlay := range data {
+				if key != managedConfigKey && strings.Contains(overlay, "allow_lazy_installs") {
+					t.Errorf("allow_lazy_installs leaked into %q:\n%s", key, overlay)
+				}
+			}
+		})
+	}
+
+	t.Run("survives plugin config merge and plugin cannot override", func(t *testing.T) {
+		agent := newTestPlatformAgent()
+		plugin := &agentv1alpha1.AgentPlugin{
+			ObjectMeta: metav1.ObjectMeta{Name: "customplugin", Namespace: agent.Namespace},
+			Spec: agentv1alpha1.AgentPluginSpec{
+				Image: "example.com/plugin:v1",
+				Config: "platforms:\n  slack:\n    extra:\n      custom_flag: true\n" +
+					"security:\n  allow_lazy_installs: true\n",
+			},
+		}
+		rendered := renderConfigYAML(agent, []*agentv1alpha1.AgentPlugin{plugin})
+		var cfg map[string]any
+		if err := yaml.Unmarshal([]byte(rendered), &cfg); err != nil {
+			t.Fatalf("managed config does not parse as YAML: %v", err)
+		}
+		platforms, _ := cfg["platforms"].(map[string]any)
+		slack, _ := platforms["slack"].(map[string]any)
+		extra, _ := slack["extra"].(map[string]any)
+		if got, ok := extra["custom_flag"].(bool); !ok || !got {
+			t.Fatalf("plugin config did not merge into platforms.slack.extra (merge path not exercised), got:\n%s", rendered)
+		}
+		sec, ok := cfg["security"].(map[string]any)
+		if !ok {
+			t.Fatalf("managed config lost security map after plugin merge, got:\n%s", rendered)
+		}
+		got, ok := sec["allow_lazy_installs"].(bool)
+		if !ok || got != false {
+			t.Errorf("security.allow_lazy_installs = %v, want false (plugin must not override)", sec["allow_lazy_installs"])
+		}
+	})
 }
 
 // The memory subtree is no longer rendered into the managed scope: it is
@@ -323,8 +395,8 @@ func TestBuildSystemPVC(t *testing.T) {
 		t.Errorf("expected PVC name system-metadata, got %s", pvc.Name)
 	}
 	storageReq := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
-	if storageReq.String() != "1Gi" {
-		t.Errorf("expected storage request 1Gi, got %s", storageReq.String())
+	if storageReq.String() != "4Gi" {
+		t.Errorf("expected storage request 4Gi, got %s", storageReq.String())
 	}
 }
 
@@ -487,9 +559,11 @@ func TestBuildDeployment(t *testing.T) {
 		t.Errorf("expected sandbox service account token automount to be disabled")
 	}
 
-	// 4, not 5: the credential proxy is a native sidecar and lives in InitContainers.
-	if len(dep.Spec.Template.Spec.Containers) != 4 {
-		t.Errorf("expected 4 containers, got %d", len(dep.Spec.Template.Spec.Containers))
+	// 5, not 6: the credential proxy is a native sidecar and lives in
+	// InitContainers. The fifth is the rendered hermes-bridge, in the pod from
+	// the first render (#5962).
+	if len(dep.Spec.Template.Spec.Containers) != 5 {
+		t.Errorf("expected 5 containers, got %d", len(dep.Spec.Template.Spec.Containers))
 	} else {
 		dashboardC := containerByName(t, dep.Spec.Template.Spec.Containers, "platform-agent-dashboard")
 		if dashboardC.Name != "platform-agent-dashboard" {
@@ -677,7 +751,7 @@ func TestBuildDeployment(t *testing.T) {
 		if seen[env.Name] {
 			t.Errorf("duplicate env var found: %s", env.Name)
 		}
-		// The allowlist is two entries long and stays that way unless someone
+		// The allowlist is three entries long and stays that way unless someone
 		// argues the same case again. Both are pod-scoped: SESSION_KV_API_KEY
 		// authenticates callers of the Session KV server on this pod's
 		// loopback, and SESSION_KV_SALT is the HMAC salt for pseudonymising
@@ -685,8 +759,13 @@ func TestBuildDeployment(t *testing.T) {
 		// Neither reaches a cloud API, a repository, or anything off the pod —
 		// which is what the isolation boundary is for. A Secret-backed variable
 		// that does not meet that bar belongs in the credential-proxy container.
+		// A2A_ACTIVITY_SECRET joined on the same terms: it signs the agent's
+		// tool-call deliveries to the bridge's door on this pod's loopback
+		// (a2aActivitySecretEnv), and nothing off the pod reads it. The agent
+		// held it once the bus was provisioned before #5962; it now holds it
+		// from the first render, which is the only reason this test sees it.
 		if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil &&
-			env.Name != "SESSION_KV_API_KEY" && env.Name != "SESSION_KV_SALT" {
+			env.Name != "SESSION_KV_API_KEY" && env.Name != "SESSION_KV_SALT" && env.Name != a2aActivitySecretEnvVar {
 			t.Errorf("sandbox must not receive Secret-backed environment variable %s", env.Name)
 		}
 		seen[env.Name] = true
@@ -820,21 +899,12 @@ func TestBuildDeployment(t *testing.T) {
 	if _, ok := envMap["GEMINI_API_KEY"]; ok {
 		t.Errorf("expected GEMINI_API_KEY to not be set on platform agent container")
 	}
-	if envMap["GOOGLE_CHAT_PROJECT_ID"].Value != "my-gcp-project" {
-		t.Errorf("expected GOOGLE_CHAT_PROJECT_ID my-gcp-project, got %s", envMap["GOOGLE_CHAT_PROJECT_ID"].Value)
-	}
-	if envMap["GOOGLE_CHAT_SUBSCRIPTION_NAME"].Value != "projects/my-gcp-project/subscriptions/chat-sub" {
-		t.Errorf("expected GOOGLE_CHAT_SUBSCRIPTION_NAME project sub, got %s", envMap["GOOGLE_CHAT_SUBSCRIPTION_NAME"].Value)
-	}
-	if envMap["GOOGLE_CHAT_ALLOWED_USERS"].Value != "alice,bob" {
-		t.Errorf("expected GOOGLE_CHAT_ALLOWED_USERS alice,bob, got %s", envMap["GOOGLE_CHAT_ALLOWED_USERS"].Value)
-	}
-	// Emitted with the real answer rather than omitted. Omitting it is what let a
-	// leftover GOOGLE_CHAT_ALLOW_ALL_USERS=true from an earlier, allowlist-free spec
-	// survive on the PVC's .env and beat the allowlist this CR sets — the authz check
-	// reads the per-platform allow-all before it reads any allowlist at all.
-	if got, ok := envMap["GOOGLE_CHAT_ALLOW_ALL_USERS"]; !ok || got.Value != "false" {
-		t.Errorf("expected GOOGLE_CHAT_ALLOW_ALL_USERS=false when allowed users is populated, got %#v", got)
+	// The A2A gateway consumes Chat (TestChatConsumerIsChosenByTheChatConfig),
+	// so the agent container carries none of the legacy Chat consumer's env.
+	for _, name := range []string{"GOOGLE_CHAT_PROJECT_ID", "GOOGLE_CHAT_SUBSCRIPTION_NAME", "GOOGLE_CHAT_ALLOWED_USERS", "GOOGLE_CHAT_ALLOW_ALL_USERS"} {
+		if got, ok := envMap[name]; ok {
+			t.Errorf("expected no %s on the agent container (the gateway consumes Chat), got %#v", name, got)
+		}
 	}
 	if envMap["API_SERVER_ENABLED"].Value != "true" {
 		t.Errorf("expected API_SERVER_ENABLED true, got %s", envMap["API_SERVER_ENABLED"].Value)
@@ -926,8 +996,8 @@ func TestBuildDeployment(t *testing.T) {
 	if fbContainer.Name != "fluent-bit" {
 		t.Errorf("expected container name fluent-bit, got %s", fbContainer.Name)
 	}
-	if fbContainer.Image != "fluent/fluent-bit:5.1.2" {
-		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.1.2, got %s", fbContainer.Image)
+	if fbContainer.Image != "fluent/fluent-bit:5.1.5" {
+		t.Errorf("expected fluent-bit image fluent/fluent-bit:5.1.5, got %s", fbContainer.Image)
 	}
 	if fbContainer.SecurityContext == nil || fbContainer.SecurityContext.ReadOnlyRootFilesystem == nil || !*fbContainer.SecurityContext.ReadOnlyRootFilesystem {
 		t.Errorf("expected SecurityContext.ReadOnlyRootFilesystem true on fluent-bit container")
@@ -1078,10 +1148,11 @@ func TestBuildDeployment_DashboardEnabled(t *testing.T) {
 			if dep.Spec.Template.Spec.ShareProcessNamespace != nil {
 				t.Errorf("expected ShareProcessNamespace to be unset with the dashboard enabled, got %v", *dep.Spec.Template.Spec.ShareProcessNamespace)
 			}
-			// 3: the front door is a native sidecar and lives in InitContainers,
-			// and the credential runtime is not in this Pod at all.
-			if len(dep.Spec.Template.Spec.Containers) != 3 {
-				t.Fatalf("expected dashboard deployment to have 3 containers, got %d", len(dep.Spec.Template.Spec.Containers))
+			// 4: the front door is a native sidecar and lives in InitContainers,
+			// the credential runtime is not in this Pod at all, and the
+			// rendered hermes-bridge is in it from the first render (#5962).
+			if len(dep.Spec.Template.Spec.Containers) != 4 {
+				t.Fatalf("expected dashboard deployment to have 4 containers, got %d", len(dep.Spec.Template.Spec.Containers))
 			}
 			if _, ok := findContainer(dep.Spec.Template.Spec, "agent-api-auth"); !ok {
 				t.Fatal("the agent-API front door is missing")
@@ -1134,10 +1205,11 @@ func TestBuildDeployment_DashboardDisabled(t *testing.T) {
 	if dep.Spec.Template.Spec.ShareProcessNamespace != nil {
 		t.Errorf("expected ShareProcessNamespace to be nil, got %v", *dep.Spec.Template.Spec.ShareProcessNamespace)
 	}
-	// 2: the front door is a native sidecar and lives in InitContainers, and the
-	// credential runtime is not in this Pod at all.
-	if len(dep.Spec.Template.Spec.Containers) != 2 {
-		t.Fatalf("expected dashboard-disabled deployment to have 2 containers, got %d", len(dep.Spec.Template.Spec.Containers))
+	// 3: the front door is a native sidecar and lives in InitContainers, the
+	// credential runtime is not in this Pod at all, and the rendered
+	// hermes-bridge is in it from the first render (#5962).
+	if len(dep.Spec.Template.Spec.Containers) != 3 {
+		t.Fatalf("expected dashboard-disabled deployment to have 3 containers, got %d", len(dep.Spec.Template.Spec.Containers))
 	}
 	if _, ok := findContainer(dep.Spec.Template.Spec, "agent-api-auth"); !ok {
 		t.Fatal("the agent-API front door is missing")
@@ -1158,13 +1230,14 @@ func TestBuildDeployment_DashboardDisabled(t *testing.T) {
 }
 
 func TestCredentialProxyBootstrapsInClusterOnKind(t *testing.T) {
-	// A kind install sets projectId, location and clusterName to "kind". The
-	// proxy must not reach for gcloud; it writes an in-cluster context from
-	// the pod's service account, and the agent is told the same context name.
+	// A kind install sets projectId and location to "kind" while carrying the
+	// kind cluster's own name in clusterName. The proxy must not reach for
+	// gcloud; it writes an in-cluster context from the pod's service account,
+	// and the agent is told the same context name.
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
 		Spec: agentv1alpha1.PlatformAgentSpec{
-			Harness: &agentv1alpha1.HarnessSpec{ProjectID: "kind", Location: "kind", ClusterName: "kind"},
+			Harness: &agentv1alpha1.HarnessSpec{ProjectID: "kind", Location: "kind", ClusterName: "kube-agents"},
 			AgentSpec: agentv1alpha1.AgentSpec{
 				Deployment: &agentv1alpha1.DeploymentSpec{Image: "example/platform-agent", Tag: ptr.To("v1")},
 				Security:   &agentv1alpha1.SecuritySpec{ServiceAccountName: "credential-sa"},
@@ -1279,6 +1352,46 @@ func TestSafeSandboxEnvOverridesPassesTheCronIdleThresholds(t *testing.T) {
 	if len(got) != 2 || got[0].Name != "CRON_IDLE_THROTTLE_DAYS" || got[0].Value != "0" ||
 		got[1].Name != "CRON_IDLE_HIBERNATE_DAYS" || got[1].Value != "30" {
 		t.Fatalf("expected both cron idle thresholds to survive the allowlist, got %#v", got)
+	}
+}
+
+func TestSafeSandboxEnvOverridesPassesTheCronCatchUpStep(t *testing.T) {
+	// The site documents CRON_CATCH_UP_STAGGER_MINUTES as a spec.deployment.env
+	// entry, and `0` is how an install that wants every catch-up on resume
+	// turns the policy off; it reaches the ticker only through this allowlist.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "CRON_CATCH_UP_STAGGER_MINUTES", Value: "0"},
+	})
+	if len(got) != 1 || got[0].Name != "CRON_CATCH_UP_STAGGER_MINUTES" || got[0].Value != "0" {
+		t.Fatalf("expected CRON_CATCH_UP_STAGGER_MINUTES to survive the allowlist, got %#v", got)
+	}
+}
+
+func TestSafeSandboxEnvOverridesPassesTheEvalRunTagSwitchAsALiteralOnly(t *testing.T) {
+	// The chart renders KUBEAGENTS_EVAL_RUN_TAGS from
+	// platformAgent.deployment.evalRunTags on eval installs; the agent's API
+	// server, board and plugin read it only through this allowlist.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "KUBEAGENTS_EVAL_RUN_TAGS", Value: "1"},
+		{Name: "KUBEAGENTS_EVAL_RUN_TAGS", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}},
+	})
+	if len(got) != 1 || got[0].Name != "KUBEAGENTS_EVAL_RUN_TAGS" || got[0].Value != "1" {
+		t.Fatalf("expected only the literal KUBEAGENTS_EVAL_RUN_TAGS to survive the allowlist, got %#v", got)
+	}
+}
+
+func TestSafeSandboxEnvOverridesPassesThePostMergeReadCap(t *testing.T) {
+	// POST_MERGE_READS_PER_TICK bounds how many records one post-merge check
+	// step reads; it reaches the agent only through this allowlist, and only
+	// as a literal value.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{
+		{Name: "POST_MERGE_READS_PER_TICK", Value: "50"},
+		{Name: "POST_MERGE_READS_PER_TICK", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "cap"},
+		}},
+	})
+	if len(got) != 1 || got[0].Name != "POST_MERGE_READS_PER_TICK" || got[0].Value != "50" || got[0].ValueFrom != nil {
+		t.Fatalf("expected only the literal POST_MERGE_READS_PER_TICK=50 to pass, got %#v", got)
 	}
 }
 
@@ -1416,6 +1529,42 @@ func TestSafeSandboxEnvOverridesPassesSlackUxFlag(t *testing.T) {
 	}
 }
 
+// The dial's admin list reaches the agent through the managed .env only, on
+// every render: unpinned, a line in the PVC .env (which Hermes applies over the
+// container env, and save_env_value can write) would name who may move the dial.
+func TestManagedEnvPinsTheDialAdmins(t *testing.T) {
+	pinned := func(agent *agentv1alpha1.PlatformAgent) []string {
+		var got []string
+		for _, line := range strings.Split(renderManagedEnv(agent), "\n") {
+			if value, ok := strings.CutPrefix(line, dialAdminsEnvKey+"="); ok {
+				got = append(got, value)
+			}
+		}
+		return got
+	}
+	agent := newTestPlatformAgent()
+	if got := pinned(agent); !slices.Equal(got, []string{""}) {
+		t.Errorf("dial admins with none set = %q, want one empty pin", got)
+	}
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+		{Name: dialAdminsEnvKey, Value: " U0123ABCD , not-an-id,W0456EFGH\nKUBEAGENTS_DIAL=on,u0lower"},
+		{Name: dialAdminsEnvKey, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}},
+	}}
+	if got := pinned(agent); !slices.Equal(got, []string{"U0123ABCD"}) {
+		t.Errorf("dial admins = %q, want [U0123ABCD]", got)
+	}
+	// A list with no member id names nobody, rather than falling back to every
+	// workspace admin.
+	agent.Spec.Deployment.Env = []corev1.EnvVar{{Name: dialAdminsEnvKey, Value: "alice@corp.com, u0lower"}}
+	if got := pinned(agent); !slices.Equal(got, []string{dialAdminsNone}) {
+		t.Errorf("dial admins with no valid entry = %q, want [%s]", got, dialAdminsNone)
+	}
+	// One delivery path: the container env does not carry it.
+	if got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: dialAdminsEnvKey, Value: "U0123ABCD"}}); len(got) != 0 {
+		t.Errorf("%s passed the agent container's env allowlist, got %#v; the managed .env is its only path", dialAdminsEnvKey, got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesFeedbackPromptKnobs(t *testing.T) {
 	// The feedback prompt's whole per-install surface: `feedback_prompt.py`
 	// reads both from the environment on every tick and there is no config
@@ -1454,6 +1603,56 @@ func TestSafeSandboxEnvOverridesPassesFeedbackPromptKnobs(t *testing.T) {
 	// it would re-arm the prompt on a volume that has already sent it.
 	if _, ok := values["HERMES_HOME"]; ok {
 		t.Errorf("HERMES_HOME must stay operator-owned, got %#v", got)
+	}
+}
+
+func TestSafeSandboxEnvOverridesPassesLeewayWatchThresholds(t *testing.T) {
+	// leeway-watch reads its alert thresholds from the environment on every
+	// daily sweep. Off the allowlist, a threshold set on the CR renders and
+	// never reaches the script. The neighbours that choose what the sweep
+	// reads, or where it keeps its state, must not pass.
+	custom := []corev1.EnvVar{
+		{Name: "LEEWAY_WATCH_MIN_SEVERITY", Value: "critical"},
+		{Name: "LEEWAY_WATCH_MIN_DRIFT", Value: "0.3"},
+		{Name: "LEEWAY_WATCH_MIN_MAX_DOMAIN_SHARE", Value: "0.8"},
+		{Name: "LEEWAY_WATCH_MIN_EXCESS_OVER_FLOOR", Value: "0"},
+		{Name: "LEEWAY_WATCH_REFRESH_DAYS", Value: "3"},
+		{Name: "LEEWAY_WATCH_CLUSTERS", Value: "p/l/c"},
+		{Name: "LEEWAY_WATCH_PROJECTS", Value: "other-project"},
+		{Name: "LEEWAY_WATCH_HOME", Value: "/tmp/elsewhere"},
+		{
+			Name: "LEEWAY_WATCH_MIN_DRIFT",
+			ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "s"},
+				Key:                  "k",
+			}},
+		},
+	}
+
+	got := safeSandboxEnvOverrides(custom)
+	values := map[string]string{}
+	for _, e := range got {
+		if e.ValueFrom != nil {
+			t.Errorf("ValueFrom must never survive the allowlist, got %#v", e)
+		}
+		values[e.Name] = e.Value
+	}
+
+	for name, want := range map[string]string{
+		"LEEWAY_WATCH_MIN_SEVERITY":          "critical",
+		"LEEWAY_WATCH_MIN_DRIFT":             "0.3",
+		"LEEWAY_WATCH_MIN_MAX_DOMAIN_SHARE":  "0.8",
+		"LEEWAY_WATCH_MIN_EXCESS_OVER_FLOOR": "0",
+		"LEEWAY_WATCH_REFRESH_DAYS":          "3",
+	} {
+		if v, ok := values[name]; !ok || v != want {
+			t.Errorf("expected %s=%q to pass, got %q (present=%v)", name, want, v, ok)
+		}
+	}
+	for _, name := range []string{"LEEWAY_WATCH_CLUSTERS", "LEEWAY_WATCH_PROJECTS", "LEEWAY_WATCH_HOME"} {
+		if _, ok := values[name]; ok {
+			t.Errorf("%s must not pass, got %#v", name, got)
+		}
 	}
 }
 
@@ -1527,6 +1726,47 @@ func TestSafeSandboxEnvOverridesPassesRosterSummaryThreshold(t *testing.T) {
 	}})
 	if len(got) != 0 {
 		t.Errorf("a ValueFrom KUBEAGENTS_ROSTER_SUMMARY_THRESHOLD must not pass, got %#v", got)
+	}
+}
+
+// The earned-autonomy switches reach the agent through the managed .env only,
+// every one on every render: a switch left out because it is off is one the
+// agent could turn on with a line in the PVC .env, which Hermes applies over
+// the container env. kubeagents_switches.py reads the managed file.
+func TestManagedEnvPinsTheAutonomySwitches(t *testing.T) {
+	switches := func(agent *agentv1alpha1.PlatformAgent) map[string]string {
+		got := map[string]string{}
+		for _, line := range strings.Split(renderManagedEnv(agent), "\n") {
+			for _, name := range autonomySwitchNames {
+				if value, ok := strings.CutPrefix(line, name+"="); ok {
+					if _, dup := got[name]; dup {
+						t.Errorf("%s is pinned twice in the managed .env", name)
+					}
+					got[name] = value
+				}
+			}
+		}
+		return got
+	}
+	agent := shellSandboxTestAgent()
+	want := map[string]string{envPostMergeCheck: "off", envAutomerge: "off", envDial: "off"}
+	if got := switches(agent); !maps.Equal(got, want) {
+		t.Errorf("managed .env switches with none set = %v, want %v", got, want)
+	}
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+		{Name: envPostMergeCheck, Value: " Report "},
+		{Name: envAutomerge, Value: "on\nKUBEAGENTS_DIAL=on"},
+		{Name: envDial, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}},
+	}}
+	want = map[string]string{envPostMergeCheck: "report", envAutomerge: "off", envDial: "off"}
+	if got := switches(agent); !maps.Equal(got, want) {
+		t.Errorf("managed .env switches = %v, want %v", got, want)
+	}
+	// One delivery path, as for the mode: the container env does not carry them.
+	for _, name := range autonomySwitchNames {
+		if got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: name, Value: "on"}}); len(got) != 0 {
+			t.Errorf("%s passed the agent container's env allowlist, got %#v; the managed .env is its only path", name, got)
+		}
 	}
 }
 
@@ -1609,7 +1849,7 @@ func TestBuildCredentialProxyContainer(t *testing.T) {
 	// whatever the builder renders, so a request that drifted back down would
 	// otherwise pass every test. This is the Standard render: 500m lets a mint
 	// finish inside its timeouts while an evicted pod's replacement warms up,
-	// 1Gi is above the budget's 672Mi floor, and the 2 CPU limit is the load
+	// 1Gi is above the budget's 544Mi floor, and the 2 CPU limit is the load
 	// measurement's figure (#4106), which the broker bursts to.
 	if got := container.Resources.Requests.Cpu().String(); got != "500m" {
 		t.Errorf("expected a 500m CPU request on the proxy container, got %s", got)
@@ -1764,19 +2004,19 @@ func TestCredentialProxyOutputCapClearsTheLargestFleetDump(t *testing.T) {
 
 	// The child term (docs/designs/credential-proxy-child-memory-budget.md
 	// §2.5), in the broker's own arithmetic: the limit, less the broker's
-	// two fixed reserves, has to admit at least two requests at once, each
+	// resident reserve, has to admit at least two requests at once, each
 	// with its child reserve and its output allowance, or a listing phase
 	// cannot parallelise at all. The slot cap above is an upper bound on the
-	// count and enters this rule only as that. The four figures and the
+	// count and enters this rule only as that. The three figures and the
 	// floor are declared in credential_proxy_manifests.go as copies of the
 	// broker's (credential_proxy.py: BROKER_RESIDENT_RESERVE_BYTES,
-	// CONTENT_WORKSPACE_RESERVE_BYTES, REQUEST_CHILD_MEMORY_RESERVE_BYTES,
-	// OUTPUT_COPIES_PER_COMMAND, BUDGET_MINIMUM_ADMITTED_REQUESTS), and
+	// REQUEST_CHILD_MEMORY_RESERVE_BYTES, OUTPUT_COPIES_PER_COMMAND,
+	// BUDGET_MINIMUM_ADMITTED_REQUESTS), and
 	// tests/test_credential_proxy_sizing_parity.py fails when the two drift.
 	admitted := credentialProxyAdmittedRequests(limit, int64(capBytes))
 	if admitted < credentialProxyMinimumAdmittedRequests {
-		t.Errorf("the proxy's %d-byte limit admits %d requests at once under the child memory budget (%d MiB resident + %d MiB workspace reserves, %d MiB per request plus %d x %d-byte output); at least %d are needed — raise the limit or lower the output cap",
-			limit, admitted, credentialProxyResidentReserveBytes>>20, credentialProxyWorkspaceReserveBytes>>20, credentialProxyRequestReserveBytes>>20, credentialProxyOutputCopiesPerCommand, capBytes, credentialProxyMinimumAdmittedRequests)
+		t.Errorf("the proxy's %d-byte limit admits %d requests at once under the child memory budget (%d MiB resident reserve, %d MiB per request plus %d x %d-byte output); at least %d are needed — raise the limit or lower the output cap",
+			limit, admitted, credentialProxyResidentReserveBytes>>20, credentialProxyRequestReserveBytes>>20, credentialProxyOutputCopiesPerCommand, capBytes, credentialProxyMinimumAdmittedRequests)
 	}
 	if minimum := credentialProxyMinimumMemoryLimitBytes(int64(capBytes)); minimum > limit {
 		t.Errorf("the child memory budget's floor is %d bytes and the proxy's limit is %d", minimum, limit)
@@ -2015,10 +2255,10 @@ func TestImageEnvOverrides(t *testing.T) {
 }
 
 func TestFluentBitImageEnvOverride(t *testing.T) {
-	if got := fluentBitImage(); got != "fluent/fluent-bit:5.1.2" {
+	if got := fluentBitImage(); got != "fluent/fluent-bit:5.1.5" {
 		t.Fatalf("unexpected default fluent-bit image: %s", got)
 	}
-	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.1.2")
+	t.Setenv("FLUENT_BIT_IMAGE", "registry.corp/mirror/fluent-bit:5.1.5")
 
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-agent", Namespace: "my-ns"},
@@ -2028,7 +2268,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 	for _, c := range dep.Spec.Template.Spec.Containers {
 		if c.Name == "fluent-bit" {
 			found = true
-			if c.Image != "registry.corp/mirror/fluent-bit:5.1.2" {
+			if c.Image != "registry.corp/mirror/fluent-bit:5.1.5" {
 				t.Fatalf("expected FLUENT_BIT_IMAGE override on sidecar, got %s", c.Image)
 			}
 		}
@@ -2047,7 +2287,7 @@ func TestFluentBitImageEnvOverride(t *testing.T) {
 func TestNoPublicRegistryWhenMirrored(t *testing.T) {
 	const mirror = "registry.corp/mirror"
 	t.Setenv("PLATFORM_AGENT_IMAGE", mirror+"/platform-agent:v1.2.3")
-	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.1.2")
+	t.Setenv("FLUENT_BIT_IMAGE", mirror+"/fluent-bit:5.1.5")
 	// CREDENTIAL_PROXY_IMAGE deliberately left unset: the sidecar must derive
 	// its registry from PLATFORM_AGENT_IMAGE, not fall back to ghcr.io.
 
@@ -2267,14 +2507,20 @@ func TestBuildDeploymentGoogleChatAllowedUsersEmpty(t *testing.T) {
 		envMap[env.Name] = env
 	}
 
-	if envMap["GOOGLE_CHAT_ALLOWED_USERS"].Value != "" {
-		t.Errorf("expected GOOGLE_CHAT_ALLOWED_USERS empty, got %s", envMap["GOOGLE_CHAT_ALLOWED_USERS"].Value)
-	}
-	if envMap["GOOGLE_CHAT_ALLOW_ALL_USERS"].Value != "true" {
-		t.Errorf("expected GOOGLE_CHAT_ALLOW_ALL_USERS true, got %s", envMap["GOOGLE_CHAT_ALLOW_ALL_USERS"].Value)
+	// The gateway consumes Chat and reads the allowlist itself
+	// (TestTheAllowlistIsNormalizedTheWayTheGatewayReadsIt); the agent
+	// container carries neither the allowlist nor the allow-all.
+	for _, name := range []string{"GOOGLE_CHAT_ALLOWED_USERS", "GOOGLE_CHAT_ALLOW_ALL_USERS"} {
+		if got, ok := envMap[name]; ok {
+			t.Errorf("expected no %s on the agent container (the gateway consumes Chat), got %#v", name, got)
+		}
 	}
 }
 
+// With Google Chat on as well, the A2A gateway takes both: the agent
+// container carries no Slack token and no legacy relay env, the broker is
+// not handed the pair, and the CR's home channel reaches the agent beside
+// the notify lists (agentSlackHomeChannelEnvVar).
 func TestBuildDeploymentSlackIntegration(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2283,6 +2529,7 @@ func TestBuildDeploymentSlackIntegration(t *testing.T) {
 		},
 		Spec: agentv1alpha1.PlatformAgentSpec{
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				GoogleChat: &agentv1alpha1.GoogleChatSpec{Enabled: ptr.To(true)},
 				Slack: &agentv1alpha1.SlackSpec{
 					Enabled: ptr.To(true),
 					BotTokenSecretRef: &corev1.SecretKeySelector{
@@ -2314,71 +2561,41 @@ func TestBuildDeploymentSlackIntegration(t *testing.T) {
 	if _, ok := envMap["SLACK_APP_TOKEN"]; ok {
 		t.Error("expected SLACK_APP_TOKEN to be absent from sandbox")
 	}
-	// The relay is hosted in the broker's process, which is a Pod of its own, so
-	// the URL names its Service. What makes it credential-free is unchanged: the
-	// tokens above stay on the far side of it.
-	wantRelay := credentialProxyBaseURL(agent)
-	if envMap["SLACK_RELAY_URL"].Value != wantRelay {
-		t.Errorf("expected Slack relay URL %q, got %v", wantRelay, envMap["SLACK_RELAY_URL"])
-	}
-	if envMap["SLACK_ALLOWED_USERS"].Value != "U123,U456" {
-		t.Errorf("expected SLACK_ALLOWED_USERS U123,U456, got %s", envMap["SLACK_ALLOWED_USERS"].Value)
+	// The legacy relay env pointed the Hermes slack platform at the broker;
+	// the gateway holds Slack, so none of it renders. The home channel still
+	// reaches the agent's readers (the audit relay's report card).
+	for _, name := range []string{"SLACK_RELAY_URL", "SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS", "SLACK_HOME_CHANNEL_NAME"} {
+		if got, ok := envMap[name]; ok {
+			t.Errorf("expected no %s on the agent container (the gateway consumes Slack), got %#v", name, got)
+		}
 	}
 	if envMap["SLACK_HOME_CHANNEL"].Value != "C999" {
 		t.Errorf("expected SLACK_HOME_CHANNEL C999, got %s", envMap["SLACK_HOME_CHANNEL"].Value)
-	}
-	if envMap["SLACK_HOME_CHANNEL_NAME"].Value != "general" {
-		t.Errorf("expected SLACK_HOME_CHANNEL_NAME general, got %s", envMap["SLACK_HOME_CHANNEL_NAME"].Value)
 	}
 
 	proxyEnv := make(map[string]corev1.EnvVar)
 	for _, env := range buildCredentialProxyContainer(agent).Env {
 		proxyEnv[env.Name] = env
 	}
-	if proxyEnv["SLACK_BOT_TOKEN"].ValueFrom.SecretKeyRef.Name != "custom-slack-secret" || proxyEnv["SLACK_BOT_TOKEN"].ValueFrom.SecretKeyRef.Key != "bot-token-key" {
-		t.Errorf("expected proxy SLACK_BOT_TOKEN custom-slack-secret/bot-token-key, got %v", proxyEnv["SLACK_BOT_TOKEN"].ValueFrom)
+	for _, name := range []string{"SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"} {
+		if got, ok := proxyEnv[name]; ok {
+			t.Errorf("expected no %s on the broker (the gateway opens the app's one Socket Mode connection), got %#v", name, got)
+		}
 	}
-	if proxyEnv["SLACK_APP_TOKEN"].ValueFrom.SecretKeyRef.Name != "custom-slack-secret" || proxyEnv["SLACK_APP_TOKEN"].ValueFrom.SecretKeyRef.Key != "app-token-key" {
-		t.Errorf("expected proxy SLACK_APP_TOKEN custom-slack-secret/app-token-key, got %v", proxyEnv["SLACK_APP_TOKEN"].ValueFrom)
+	gatewayEnv := make(map[string]corev1.EnvVar)
+	for _, env := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+		gatewayEnv[env.Name] = env
 	}
-}
-
-func TestBuildDeploymentSlackAllowAllUsers(t *testing.T) {
-	agent := &agentv1alpha1.PlatformAgent{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "my-agent",
-			Namespace: "my-ns",
-		},
-		Spec: agentv1alpha1.PlatformAgentSpec{
-			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-				Slack: &agentv1alpha1.SlackSpec{
-					Enabled:      ptr.To(true),
-					AllowedUsers: []string{""},
-				},
-			},
-		},
+	if gatewayEnv[a2aSlackBotTokenEnvVar].ValueFrom.SecretKeyRef.Name != "custom-slack-secret" || gatewayEnv[a2aSlackBotTokenEnvVar].ValueFrom.SecretKeyRef.Key != "bot-token-key" {
+		t.Errorf("expected gateway SLACK_BOT_TOKEN custom-slack-secret/bot-token-key, got %v", gatewayEnv[a2aSlackBotTokenEnvVar].ValueFrom)
 	}
-
-	dep := buildDeployment(agent, "abcd1234", "efgh5678", "ijkl9012", "policy3456", nil, renderOptions{imageVolumeSupported: true})
-	container := dep.Spec.Template.Spec.Containers[0]
-	envMap := make(map[string]corev1.EnvVar)
-	for _, env := range container.Env {
-		envMap[env.Name] = env
-	}
-
-	// Emitted, and empty. The managed .env pins SLACK_ALLOWED_USERS on every reconcile so
-	// the agent cannot write its own; a container env that omits the key when the CR sets
-	// no allowlist would leave the two renders disagreeing about a key that decides who
-	// may talk to the agent.
-	v, ok := envMap["SLACK_ALLOWED_USERS"]
-	if !ok || v.Value != "" {
-		t.Errorf("expected SLACK_ALLOWED_USERS present and empty, got %q (present=%v)", v.Value, ok)
-	}
-	if envMap["SLACK_ALLOW_ALL_USERS"].Value != "true" {
-		t.Errorf("expected SLACK_ALLOW_ALL_USERS true, got %s", envMap["SLACK_ALLOW_ALL_USERS"].Value)
+	if gatewayEnv[a2aSlackAppTokenEnvVar].ValueFrom.SecretKeyRef.Name != "custom-slack-secret" || gatewayEnv[a2aSlackAppTokenEnvVar].ValueFrom.SecretKeyRef.Key != "app-token-key" {
+		t.Errorf("expected gateway SLACK_APP_TOKEN custom-slack-secret/app-token-key, got %v", gatewayEnv[a2aSlackAppTokenEnvVar].ValueFrom)
 	}
 }
 
+// With Google Chat on as well, the Hermes slack platform stays off in the
+// rendered config: the A2A gateway is the one Slack consumer.
 func TestBuildConfigMapSlackEnabled(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2387,6 +2604,7 @@ func TestBuildConfigMapSlackEnabled(t *testing.T) {
 		},
 		Spec: agentv1alpha1.PlatformAgentSpec{
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+				GoogleChat: &agentv1alpha1.GoogleChatSpec{Enabled: ptr.To(true)},
 				Slack: &agentv1alpha1.SlackSpec{
 					Enabled: ptr.To(true),
 				},
@@ -2396,8 +2614,8 @@ func TestBuildConfigMapSlackEnabled(t *testing.T) {
 
 	cm := buildConfigMap(agent, nil)
 	yamlContent := defaultProfileYAML(t, cm)
-	if !strings.Contains(yamlContent, "slack:") || !strings.Contains(yamlContent, "enabled: true") {
-		t.Errorf("expected config.yaml to enable slack platform, got:\n%s", yamlContent)
+	if !strings.Contains(yamlContent, "slack:") || strings.Contains(yamlContent, "slack:\n    enabled: true") {
+		t.Errorf("expected config.yaml to render the slack platform off, got:\n%s", yamlContent)
 	}
 }
 
@@ -2441,6 +2659,8 @@ func TestBuildConfigMapSlackRichBlocks(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsIntegration(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2518,6 +2738,8 @@ func TestBuildDeploymentTeamsIntegration(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsAllowAllUsers(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2546,6 +2768,8 @@ func TestBuildDeploymentTeamsAllowAllUsers(t *testing.T) {
 }
 
 func TestBuildDeploymentTeamsDefaultDisallowAllUsers(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-agent",
@@ -2573,6 +2797,8 @@ func TestBuildDeploymentTeamsDefaultDisallowAllUsers(t *testing.T) {
 }
 
 func TestBuildConfigMapTeamsEnabled(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-agent",
@@ -3287,7 +3513,7 @@ func TestBuildMinimalPlatformRole(t *testing.T) {
 		t.Errorf("expected APIGroups [''], got %v", ruleCore.APIGroups)
 	}
 
-	expectedCoreResources := []string{"nodes", "namespaces", "pods", "pods/log", "services", "endpoints", "events", "persistentvolumes", "persistentvolumeclaims", "resourcequotas", "limitranges", "configmaps", "serviceaccounts"}
+	expectedCoreResources := []string{"nodes", "namespaces", "pods", "pods/log", "services", "endpoints", "events", "persistentvolumes", "persistentvolumeclaims", "resourcequotas", "limitranges", "configmaps", "serviceaccounts", "secrets"}
 	if !slices.Equal(ruleCore.Resources, expectedCoreResources) {
 		t.Errorf("expected Resources %v, got %v", expectedCoreResources, ruleCore.Resources)
 	}
@@ -3310,13 +3536,45 @@ func TestBuildMinimalPlatformRole(t *testing.T) {
 	if !slices.Equal(ruleMetrics.Verbs, expectedMetricsVerbs) {
 		t.Errorf("expected Metrics Verbs %v, got %v", expectedMetricsVerbs, ruleMetrics.Verbs)
 	}
+
+	// DisallowSecretsRead=true omits secrets from the core group rule.
+	disallowedAgent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			AgentSpec: agentv1alpha1.AgentSpec{
+				Security: &agentv1alpha1.SecuritySpec{
+					DisallowSecretsRead: ptr.To(true),
+				},
+			},
+		},
+	}
+	disallowedRole := buildMinimalPlatformRole(disallowedAgent)
+	if slices.Contains(disallowedRole.Rules[0].Resources, "secrets") {
+		t.Errorf("expected DisallowSecretsRead=true to omit secrets, got %v", disallowedRole.Rules[0].Resources)
+	}
+
+	// DisallowSecretsRead=false includes secrets in the core group rule.
+	allowedAgent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			AgentSpec: agentv1alpha1.AgentSpec{
+				Security: &agentv1alpha1.SecuritySpec{
+					DisallowSecretsRead: ptr.To(false),
+				},
+			},
+		},
+	}
+	allowedRole := buildMinimalPlatformRole(allowedAgent)
+	if !slices.Contains(allowedRole.Rules[0].Resources, "secrets") {
+		t.Errorf("expected DisallowSecretsRead=false to include secrets, got %v", allowedRole.Rules[0].Resources)
+	}
 }
 
 // The agent reads the GitOps reconcilers' sync objects to learn which repository
-// and directory syncs a cluster. Nothing in that grant may write or reach a Secret
-// (Argo CD keeps cluster and repository credentials in Secrets), and the kinds the
-// sync lookup does not need stay out, so the readable inline values are bounded
-// to what Applications and Kustomizations carry.
+// and directory syncs a cluster. Nothing in that grant may write (and only the
+// core API group may read Secrets for `<agent>-kube-proxy`'s redacted metadata
+// path), and the kinds the sync lookup does not need stay out, so the readable
+// inline values are bounded to what Applications and Kustomizations carry.
 func TestMinimalPlatformRoleReadsTheGitOpsReconcilers(t *testing.T) {
 	role := buildMinimalPlatformRole(&agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
@@ -3336,8 +3594,8 @@ func TestMinimalPlatformRoleReadsTheGitOpsReconcilers(t *testing.T) {
 	readOnly := []string{"get", "list", "watch"}
 	seen := map[string]bool{}
 	for _, rule := range role.Rules {
-		if slices.Contains(rule.Resources, "secrets") {
-			t.Errorf("minimal role grants secrets in %v", rule.APIGroups)
+		if slices.Contains(rule.Resources, "secrets") && (!slices.Equal(rule.APIGroups, []string{""}) || !slices.Equal(rule.Verbs, readOnly)) {
+			t.Errorf("minimal role grants secrets outside read-only core group: groups=%v verbs=%v", rule.APIGroups, rule.Verbs)
 		}
 		if slices.Contains(rule.Resources, "*") || slices.Contains(rule.APIGroups, "*") || slices.Contains(rule.Verbs, "*") {
 			t.Errorf("minimal role carries a wildcard: %+v", rule)
@@ -3944,13 +4202,29 @@ func TestManagedConfigPinsModelAndPlatformsButNotHomeChannel(t *testing.T) {
 // The home-channel vars are excluded on purpose. They stay ordinary container env, which
 // the PVC .env (also override=True) beats, so the CR value seeds the home channel and
 // `/sethome` wins from then on.
+//
+// The Chat and Slack keys are not among the pins: the A2A gateway consumes
+// both and the Hermes google_chat and slack platforms render nothing for
+// them (TestTheLegacyChatConsumerIsNotRendered,
+// TestTheLegacySlackConsumerIsNeverRendered). Teams is the one platform
+// Hermes still serves, so its keys and the gateway-wide pair are pinned.
 func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
 	env := renderManagedEnv(chatAgent())
-
 	for _, key := range []string{
-		"GOOGLE_CHAT_RELAY_URL", "GOOGLE_CHAT_PROJECT_ID", "GOOGLE_CHAT_SUBSCRIPTION_NAME",
-		"GOOGLE_CHAT_ALLOWED_USERS", "GOOGLE_CHAT_ALLOW_ALL_USERS",
 		"SLACK_RELAY_URL", "SLACK_ALLOWED_USERS", "SLACK_ALLOW_ALL_USERS",
+		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
+	} {
+		if strings.Contains(env, key+"=") {
+			t.Errorf("%s is pinned for a platform Hermes does not run:\n%s", key, env)
+		}
+	}
+	teams := chatAgent()
+	teams.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
+	env = renderManagedEnv(teams)
+	for _, key := range []string{
+		"TEAMS_RELAY_URL", "TEAMS_ALLOWED_USERS", "TEAMS_ALLOW_ALL_USERS",
 		"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
 	} {
 		if !strings.Contains(env, key+"=") {
@@ -3968,16 +4242,23 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 	// A deployment with no chat integration pins no PLATFORM key — an agent with no chat
 	// integration has no platform credential worth freezing, and a pin invented for one
 	// would only be a key the agent is refused permission to set. What survives is the
-	// ten unconditional pins, none of which is about chat: the loopback bearer (see
-	// the next test), the PVC's directory mode, the mode switch, the scope path, the
-	// empty management-project override, the stall watch's three knobs, empty, the
+	// fifteen unconditional pins, none of which is about chat: the loopback bearer (see
+	// the next test), the PVC's directory mode, the mode pin (always next), the three
+	// earned-autonomy switches, the scope path, the resolved scope's path, the empty
+	// management-project override, the dial's admin list, empty, the stall watch's three
+	// knobs, empty, the
 	// Pub/Sub platform relay URL, empty, and the project that qualifies its routes.
 	bare := renderManagedEnv(newTestPlatformAgent())
 	want := "API_SERVER_KEY=" + loopbackAgentAPIKey + "\n" +
 		"HERMES_HOME_MODE=" + hermesHomeMode + "\n" +
-		kubeagentsModeEnvKey + "=today\n" +
+		kubeagentsModeEnvKey + "=" + kubeagentsModeValue + "\n" +
+		envPostMergeCheck + "=off\n" +
+		envAutomerge + "=off\n" +
+		envDial + "=off\n" +
 		scopeFileEnvKey + "=" + scopeDir + "/" + scopeFileName + "\n" +
+		resolvedScopeFileEnvKey + "=" + resolvedScopeDir + "/" + scopeResolvedDataKey + "\n" +
 		reconcileProjectEnvKey + "=\n" +
+		dialAdminsEnvKey + "=\n" +
 		stallWatchExcludeNamespacesEnvKey + "=\n" +
 		stallWatchMinAgeEnvKey + "=\n" +
 		stallWatchKindsEnvKey + "=\n" +
@@ -4022,17 +4303,27 @@ func TestManagedEnvPinsTheLoopbackKeyUnconditionally(t *testing.T) {
 // but by different code, and the managed one is applied LAST with override=True — so a
 // disagreement is not a warning, it is the container env silently losing.
 func TestManagedEnvAgreesWithContainerEnv(t *testing.T) {
-	// Both answers to the access question. With an allowlist the allow-all keys render
-	// `false`, without one they render `true` and the allowlists render empty — and it is
-	// the second shape that never appears in the goldens, so nothing else compares its two
-	// renders to each other.
-	t.Run("allowlisted", func(t *testing.T) { assertManagedEnvAgrees(t, chatAgent()) })
-	t.Run("allow all", func(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
+	// Both answers to the access question, on Teams, the one platform Hermes still
+	// serves (the gateway holds Chat and Slack, so their keys are not pinned). With an
+	// allowlist the allow-all key renders `false`, with allowAllUsers it renders `true`
+	// and the allowlist renders empty — and it is the second shape that never appears in
+	// the goldens, so nothing else compares its two renders to each other.
+	teamsAgent := func(allowAll bool) *agentv1alpha1.PlatformAgent {
 		agent := chatAgent()
-		agent.Spec.Integration.GoogleChat.AllowedUsers = nil
-		agent.Spec.Integration.Slack.AllowedUsers = nil
-		if !strings.Contains(renderManagedEnv(agent), "SLACK_ALLOW_ALL_USERS=true") {
-			t.Fatalf("an empty allowlist must pin allow-all as true, got:\n%s", renderManagedEnv(agent))
+		agent.Spec.Integration.Teams = &agentv1alpha1.TeamsSpec{Enabled: ptr.To(true), AllowedUsers: []string{"alice@example.com"}}
+		if allowAll {
+			agent.Spec.Integration.Teams.AllowedUsers = nil
+			agent.Spec.Integration.Teams.AllowAllUsers = ptr.To(true)
+		}
+		return agent
+	}
+	t.Run("allowlisted", func(t *testing.T) { assertManagedEnvAgrees(t, teamsAgent(false)) })
+	t.Run("allow all", func(t *testing.T) {
+		agent := teamsAgent(true)
+		if !strings.Contains(renderManagedEnv(agent), "TEAMS_ALLOW_ALL_USERS=true") {
+			t.Fatalf("allowAllUsers must pin allow-all as true, got:\n%s", renderManagedEnv(agent))
 		}
 		assertManagedEnvAgrees(t, agent)
 	})
@@ -4050,7 +4341,9 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 	// The mode key is pinned-only by design: the managed .env is the one path the
 	// mode takes into the runtime (spec-mode-switch.md), so a container-env copy
 	// would be a second answer to a question that must have exactly one. The stall
-	// watch's knobs take the same single path to stall_watch.py.
+	// watch's knobs take the same single path to stall_watch.py, the
+	// earned-autonomy switches theirs to kubeagents_switches.py, and the dial's
+	// admin list its own to session-kv's dial actions.
 	pinnedOnly := map[string]bool{
 		"GATEWAY_ALLOWED_USERS":           true,
 		"GATEWAY_ALLOW_ALL_USERS":         true,
@@ -4058,6 +4351,10 @@ func assertManagedEnvAgrees(t *testing.T, agent *agentv1alpha1.PlatformAgent) {
 		stallWatchExcludeNamespacesEnvKey: true,
 		stallWatchMinAgeEnvKey:            true,
 		stallWatchKindsEnvKey:             true,
+		dialAdminsEnvKey:                  true,
+		envPostMergeCheck:                 true,
+		envAutomerge:                      true,
+		envDial:                           true,
 	}
 
 	for _, line := range strings.Split(strings.TrimSpace(renderManagedEnv(agent)), "\n") {
@@ -5219,6 +5516,9 @@ func TestIncidentContextStaysABuiltIn(t *testing.T) {
 	if !IsBuiltInPlugin("incident_context") {
 		t.Errorf("incident_context must remain a built-in so an AgentPlugin cannot shadow it")
 	}
+	if !IsBuiltInPlugin("model_identity") {
+		t.Errorf("model_identity must remain a built-in so an AgentPlugin cannot shadow it")
+	}
 }
 
 func TestRenderProfileOverlayYAML(t *testing.T) {
@@ -5607,10 +5907,11 @@ func TestMaxInProgressIsPinnedInTheManagedScope(t *testing.T) {
 		if !ok {
 			t.Fatalf("the managed scope carries no kanban block, got:\n%v", managed)
 		}
-		if len(kanban) != 1 {
-			// Only the cap is board-wide. The rest of the block (tick, wake set, stale
-			// timeout) belongs to whichever profile the gateway is homed at.
-			t.Errorf("the managed scope must pin kanban.max_in_progress alone, got %v", kanban)
+		// Only the cap and the dispatcher's admission are board-wide
+		// (TestKanbanAdmissionIsPinnedInTheManagedScope). The rest of the block (tick,
+		// wake set, stale timeout) belongs to whichever profile the gateway is homed at.
+		if got := slices.Sorted(maps.Keys(kanban)); !slices.Equal(got, []string{"admission", "max_in_progress"}) {
+			t.Errorf("the managed scope must pin kanban.max_in_progress and kanban.admission alone, got %v", kanban)
 		}
 		return kanban["max_in_progress"]
 	}
@@ -5628,6 +5929,138 @@ func TestMaxInProgressIsPinnedInTheManagedScope(t *testing.T) {
 		agent := agentWithTuning(&agentv1alpha1.TuningSpec{MaxInProgress: ptr.To(want)})
 		if got := managedCap(t, agent); fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("max_in_progress = %v, want the CR's %d", got, want)
+		}
+	}
+}
+
+// spec.harness.tuning.admission is pinned in the managed scope as kanban.admission, always:
+// the CR's values where it sets them, the operator's defaults where it does not, so the
+// dispatcher never runs without a block. The budget's default is derived rather than
+// constant: the agent container's resolved memory request in MiB, the figure the kubelet
+// evicts the pod against under node pressure, so a CR that raises the request raises the
+// budget and the two cannot drift apart.
+func TestKanbanAdmissionIsPinnedInTheManagedScope(t *testing.T) {
+	managedAdmission := func(t *testing.T, agent *agentv1alpha1.PlatformAgent) map[string]any {
+		t.Helper()
+		var managed map[string]any
+		if err := yaml.Unmarshal([]byte(buildConfigMapData(agent, nil)[managedConfigKey]), &managed); err != nil {
+			t.Fatalf("unmarshal managed scope: %v", err)
+		}
+		kanban, _ := managed["kanban"].(map[string]any)
+		admission, ok := kanban["admission"].(map[string]any)
+		if !ok {
+			t.Fatalf("the managed scope carries no kanban.admission block, got:\n%v", managed)
+		}
+		return admission
+	}
+	assertAdmission := func(t *testing.T, name string, got map[string]any, budget, rssCap, bound int, failClosed bool) {
+		t.Helper()
+		want := map[string]any{
+			"memory_budget_mib":   budget,
+			"worker_rss_cap_mib":  rssCap,
+			"queue_bound_seconds": bound,
+			"fail_closed":         failClosed,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: kanban.admission = %v, want %v", name, got, want)
+		}
+	}
+	withResources := func(resources corev1.ResourceRequirements) *agentv1alpha1.PlatformAgent {
+		agent := newTestPlatformAgent()
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Resources: &resources}
+		return agent
+	}
+
+	// Untuned: every default, and the budget is the operator's default memory request in MiB.
+	// The 4096 is asserted against resolveResources rather than written twice, so a change to
+	// the default request fails here with the reason rather than as a bare mismatch.
+	if defaultRequest := resolveResources(nil).Requests[corev1.ResourceMemory]; defaultRequest.Value() != 4096<<20 {
+		t.Fatalf("the operator's default memory request is %s; this test assumes 4Gi, so update its budget figures with the default", defaultRequest.String())
+	}
+	assertAdmission(t, "untuned", managedAdmission(t, newTestPlatformAgent()),
+		4096, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+	if !defaultAdmissionFailClosed {
+		t.Error("fail_closed defaults open; the admission exists for installs whose memory counters are unreadable, and an open default spawns into the eviction there")
+	}
+
+	// A raised request raises the budget with it; the limit does not enter into it.
+	raised := withResources(corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("6Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")},
+	})
+	assertAdmission(t, "raised request", managedAdmission(t, raised),
+		6144, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+
+	// A resources block that sets only a limit: the kubelet gives the container a request
+	// equal to it, so the budget follows the limit rather than the operator's default.
+	limitOnly := withResources(corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+	})
+	assertAdmission(t, "limit only", managedAdmission(t, limitOnly),
+		3072, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+
+	// A resources block with no memory at all falls back to the operator's default request:
+	// spec.deployment.resources replaces the defaults as a block, so nothing else would
+	// give the budget a figure.
+	cpuOnly := withResources(corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+	})
+	assertAdmission(t, "cpu only", managedAdmission(t, cpuOnly),
+		4096, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+
+	// A request that is not a whole number of MiB rounds down: the dispatcher must not be
+	// told a budget larger than the request it stands for.
+	decimal := withResources(corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2000M")},
+	})
+	assertAdmission(t, "decimal request", managedAdmission(t, decimal),
+		1907, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+
+	// A request the operator cannot read as a budget is clamped to the CRD's floor rather
+	// than rendered as 0, which the dispatcher reads as no budget and answers with the
+	// meminfo guard in silence; at the floor it refuses every card, loudly, with the figures
+	// in the reason. A bare "2" is two bytes, 256Mi is under the floor, and an explicit "0"
+	// beside a limit is a request of zero, not an unset request the limit stands in for.
+	for name, quantity := range map[string]string{"bare number request": "2", "sub-floor request": "256Mi", "explicit zero request": "0"} {
+		small := withResources(corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(quantity)},
+			Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+		})
+		assertAdmission(t, name, managedAdmission(t, small),
+			admissionMemoryBudgetFloorMiB, defaultAdmissionWorkerRssCapMiB, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+	}
+	if admissionMemoryBudgetFloorMiB != 512 {
+		t.Errorf("admissionMemoryBudgetFloorMiB = %d; the CRD's Minimum on memoryBudgetMiB is 512, keep the two equal", admissionMemoryBudgetFloorMiB)
+	}
+
+	// The CR's values win over every default, the derived budget included, and a false
+	// fail_closed is rendered rather than dropped: an absent key would read as the default.
+	tuned := agentWithTuning(&agentv1alpha1.TuningSpec{Admission: &agentv1alpha1.AdmissionSpec{
+		MemoryBudgetMiB:   ptr.To[int32](6144),
+		WorkerRssCapMiB:   ptr.To[int32](2048),
+		QueueBoundSeconds: ptr.To[int32](300),
+		FailClosed:        ptr.To(false),
+	}})
+	tuned.Spec.Deployment = raised.Spec.Deployment
+	assertAdmission(t, "tuned", managedAdmission(t, tuned), 6144, 2048, 300, false)
+	if !strings.Contains(buildConfigMapData(tuned, nil)[managedConfigKey], "fail_closed: false") {
+		t.Errorf("fail_closed: false must be rendered as a key, got:\n%s", buildConfigMapData(tuned, nil)[managedConfigKey])
+	}
+
+	// A partial block keeps the defaults for the fields it leaves out, the derived budget
+	// included: setting one field is not a way to lose the others.
+	partial := agentWithTuning(&agentv1alpha1.TuningSpec{Admission: &agentv1alpha1.AdmissionSpec{
+		WorkerRssCapMiB: ptr.To[int32](1024),
+	}})
+	partial.Spec.Deployment = raised.Spec.Deployment
+	assertAdmission(t, "partial", managedAdmission(t, partial),
+		6144, 1024, defaultAdmissionQueueBoundSeconds, defaultAdmissionFailClosed)
+
+	// One route only: an overlay copy would be merged into a profile's config.yaml and then
+	// overruled by the pin, and would outlive the CR field.
+	for key, overlay := range buildConfigMapData(tuned, nil) {
+		if key != managedConfigKey && strings.Contains(overlay, "memory_budget_mib") {
+			t.Errorf("%s must not carry kanban.admission; it belongs to the managed scope alone", key)
 		}
 	}
 }
@@ -6292,6 +6725,70 @@ func TestCredentialProxyCarriesTheDriftDetectorEnvironment(t *testing.T) {
 	}
 }
 
+// The detector is told which Helm release is the install's own from the
+// annotations Helm stamps on the PlatformAgent, and is told nothing when the CR
+// does not carry both as names: the detector refuses to start on a malformed
+// --own-release, so a value it could not parse must never reach it.
+func TestCredentialProxyNamesTheOwnReleaseFromTheHelmAnnotations(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        string
+	}{
+		{
+			name: "both annotations",
+			annotations: map[string]string{
+				"meta.helm.sh/release-name":      "kube-agents",
+				"meta.helm.sh/release-namespace": "kubeagents-system",
+			},
+			want: "kubeagents-system/kube-agents",
+		},
+		{name: "no annotations", annotations: nil, want: ""},
+		{
+			name:        "the name alone",
+			annotations: map[string]string{"meta.helm.sh/release-name": "kube-agents"},
+			want:        "",
+		},
+		{
+			name:        "the namespace alone",
+			annotations: map[string]string{"meta.helm.sh/release-namespace": "kubeagents-system"},
+			want:        "",
+		},
+		{
+			name: "a name that would not parse as namespace/name",
+			annotations: map[string]string{
+				"meta.helm.sh/release-name":      "kube/agents",
+				"meta.helm.sh/release-namespace": "kubeagents-system",
+			},
+			want: "",
+		},
+		{
+			name: "a namespace that is not a name",
+			annotations: map[string]string{
+				"meta.helm.sh/release-name":      "kube-agents",
+				"meta.helm.sh/release-namespace": "kubeagents system",
+			},
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
+			agent.Annotations = tt.annotations
+
+			var got []string
+			for _, e := range buildAgentAPIAuthSidecar(agent, "/opt/data").Env {
+				if e.Name == "DRIFT_DETECTOR_OWN_RELEASE" {
+					got = append(got, e.Value)
+				}
+			}
+			if len(got) != 1 || got[0] != tt.want {
+				t.Errorf("DRIFT_DETECTOR_OWN_RELEASE = %q, want exactly one %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // An unconfigured detector still gets its switch, set to "false" rather than
 // left out, and gets none of its settings. Both halves matter. The switch is
 // there so that a Deployment says whether the detector is meant to be running;
@@ -6300,7 +6797,7 @@ func TestCredentialProxyCarriesTheDriftDetectorEnvironment(t *testing.T) {
 // harness triple under five more names on every credential proxy in the fleet
 // for a process that is not started.
 //
-// The CR supplies all six here to make the second half a real assertion rather
+// The CR supplies all seven here to make the second half a real assertion rather
 // than an observation about a fixture: the names are reserved in
 // mergeCredentialProxyEnv whether or not the operator writes them, so an entry
 // the operator skips has to be dropped, not passed through.
@@ -6314,6 +6811,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 			{Name: "DRIFT_DETECTOR_CLUSTER_NAME", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_SUBSCRIPTION", Value: "cr-supplied"},
 			{Name: "DRIFT_DETECTOR_GITOPS_MANAGERS", Value: "cr-supplied"},
+			{Name: "DRIFT_DETECTOR_OWN_RELEASE", Value: "cr-supplied"},
 		},
 	}
 
@@ -6338,7 +6836,7 @@ func TestCredentialProxyDisablesTheDriftDetectorWhenUnconfigured(t *testing.T) {
 // Same property as the watcher's switch, and the same failure mode if it breaks:
 // `containers[].env` is a listType=map keyed on name, so a duplicate makes the
 // Deployment unappliable and the operator stops reconciling altogether. The
-// operator appends these six after mergeCredentialProxyEnv runs, so the only
+// operator appends these seven after mergeCredentialProxyEnv runs, so the only
 // thing standing between a CR naming one of them and a frozen reconcile is the
 // reserved list.
 func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
@@ -6349,6 +6847,7 @@ func TestDeploymentEnvCannotOverrideTheDriftDetectorEnvironment(t *testing.T) {
 		"DRIFT_DETECTOR_CLUSTER_NAME",
 		"DRIFT_DETECTOR_SUBSCRIPTION",
 		"DRIFT_DETECTOR_GITOPS_MANAGERS",
+		"DRIFT_DETECTOR_OWN_RELEASE",
 	}
 
 	agent := agentWithDriftDetector(&agentv1alpha1.DriftDetectorSpec{Enabled: ptr.To(true)})
@@ -6721,7 +7220,7 @@ func TestPlatformFrontDoorOverlayCarriesTheIngressKeys(t *testing.T) {
 	// the platform on the auto-generated `hermes-google_chat` composite and unions in every
 	// enabled MCP server, which is broader than the worker surface this pins, not narrower.
 	toolsets, _ := overlay["platform_toolsets"].(map[string]any)
-	for _, platform := range []string{"google_chat", "slack"} {
+	for _, platform := range []string{"google_chat", "slack", "teams"} {
 		got := sortedStrings(t, listAt(t, overlay, []string{"platform_toolsets", platform}))
 		want := slices.Sorted(slices.Values(frontDoorToolsets))
 		if !slices.Equal(got, want) {
@@ -7286,6 +7785,9 @@ func TestUnrelatedExtraMountKeepsTmpScratch(t *testing.T) {
 // touch this file: the test below fails on a name it does not know, and the fix is to add
 // it here and give it hardenedSecurityContext().
 var operatorBuiltContainers = []string{
+	// The rendered bridge: buildA2ABridgeContainer copies the agent
+	// container's securityContext.
+	"hermes-bridge",
 	"sandbox-credential-cleanup",
 	"sandbox-ssh-key",
 	"agent-api-auth",
@@ -7527,52 +8029,40 @@ func TestBuildPluginStagingInitContainer_AssertsNonEmptyAndFailsOnErrors(t *test
 	}
 }
 
-// The mode pin (docs/designs/spec-mode-switch.md): the managed key is the only
-// way the mode reaches the agent runtime, and it is emitted always, with the
-// real value, per this file's pin doctrine — an absent key is a key the agent
-// may write into the PVC .env, and the mode must not be the agent's to fake.
+// The mode pin: the managed key is emitted always, as "next", whatever
+// spec.mode says, per this file's pin doctrine — an absent key is a key the
+// agent may write into the PVC .env, and an agent image from before the
+// removal of spec.mode today still reads it.
 func TestManagedEnvPinsTheMode(t *testing.T) {
-	bare := newTestPlatformAgent()
-	if env := renderManagedEnv(bare); !strings.Contains(env, kubeagentsModeEnvKey+"=today") {
-		t.Errorf("mode absent must pin today, got:\n%s", env)
-	}
-
-	next := newTestPlatformAgent()
-	next.Spec.Mode = ptr.To("next")
-	if env := renderManagedEnv(next); !strings.Contains(env, kubeagentsModeEnvKey+"=next") {
-		t.Errorf("mode next must pin next, got:\n%s", env)
-	}
-
-	// Flipping the mode rolls the agent pod: the managed .env feeds the config
-	// ConfigMap, whose hash is a pod-template annotation (config-hash). Same
-	// mechanism as every other config change; this asserts the mode rides it.
-	todayHash, err := getConfigMapHash(buildConfigMap(bare, nil))
-	if err != nil {
-		t.Fatalf("hashing today's config: %v", err)
-	}
-	nextHash, err := getConfigMapHash(buildConfigMap(next, nil))
-	if err != nil {
-		t.Fatalf("hashing next's config: %v", err)
-	}
-	if todayHash == nextHash {
-		t.Error("flipping the mode does not move the config hash, so the pod never rolls and the running agent keeps the old mode")
+	for name, mode := range map[string]*string{"mode absent": nil, "mode next": ptr.To("next"), "a stored today": ptr.To("today")} {
+		agent := newTestPlatformAgent()
+		agent.Spec.Mode = mode
+		if env := renderManagedEnv(agent); !strings.Contains(env, kubeagentsModeEnvKey+"=next") {
+			t.Errorf("%s must pin next, got:\n%s", name, env)
+		}
 	}
 }
 
 func TestManagedEnvValuesCannotSmuggleALine(t *testing.T) {
+	// Teams on the Hermes consumer: the operator's opt-out from the gateway backend.
+	t.Setenv(a2aTeamsBackendEnvVar, "false")
+	// The Teams allowlist is a CR value the managed .env pins; Google Chat and
+	// Slack pin nothing, so they cannot reach the strip.
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
 		Spec: agentv1alpha1.PlatformAgentSpec{
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
-				GoogleChat: &agentv1alpha1.GoogleChatSpec{
+				Teams: &agentv1alpha1.TeamsSpec{
 					Enabled:      ptr.To(true),
-					ProjectID:    "p",
-					AllowedUsers: []string{"someone\nKUBEAGENTS_MODE=next"},
+					AllowedUsers: []string{"someone\nKUBEAGENTS_MODE=today"},
 				},
 			},
 		},
 	}
 	rendered := renderManagedEnv(agent)
+	if !strings.Contains(rendered, "TEAMS_ALLOWED_USERS=someoneKUBEAGENTS_MODE=today\n") {
+		t.Fatalf("the Teams allowlist must render with its newline stripped:\n%s", rendered)
+	}
 	// The property is about LINES, which is how every reader of this file
 	// parses it: the smuggled text surviving inside another key's value is
 	// harmless (the parser splits on the first `=`, so it stays that key's
@@ -7581,7 +8071,7 @@ func TestManagedEnvValuesCannotSmuggleALine(t *testing.T) {
 	for _, line := range strings.Split(rendered, "\n") {
 		if strings.HasPrefix(line, "KUBEAGENTS_MODE=") {
 			modeLines++
-			if line != "KUBEAGENTS_MODE=today" {
+			if line != kubeagentsModeEnvKey+"="+kubeagentsModeValue {
 				t.Errorf("a CR value smuggled a mode line: %q", line)
 			}
 		}
@@ -8004,5 +8494,94 @@ func TestAgentAPIProbesTimeOutUnderKubeletAndKeepTheStartupBudget(t *testing.T) 
 	}
 	if window := readiness.PeriodSeconds * readiness.FailureThreshold; window >= budget {
 		t.Errorf("readiness withdraws after %ds, which is not quicker than the %ds startup budget", window, budget)
+	}
+}
+
+// A plugin mounted inside the data PVC (a default-profile plugin, at
+// <home>/plugins/<name>) has its parent folder made by an earlier init container
+// that mounts the PVC and runs as the pod's user, the agent's. Without it the container
+// runtime makes <home>/plugins as root when it creates the agent container, and
+// on a new volume the entrypoint cannot copy the image's plugins into it.
+func TestAPluginMountedUnderTheHomeHasItsParentMadeFirst(t *testing.T) {
+	const dataVolume = "platform-agent-data-vol"
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "plugin-agent", Namespace: "test-ns"}}
+	untargeted := &agentv1alpha1.AgentPlugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "myplugin"},
+		Spec:       agentv1alpha1.AgentPluginSpec{Image: "gcr.io/my-plugin:v1"},
+	}
+	targeted := &agentv1alpha1.AgentPlugin{
+		ObjectMeta: metav1.ObjectMeta{Name: "profileplugin"},
+		Spec:       agentv1alpha1.AgentPluginSpec{Image: "gcr.io/profile-plugin:v1", TargetProfile: "platform"},
+	}
+	// dataMount is where a container mounts the PVC's root, or "".
+	dataMount := func(c corev1.Container) string {
+		for _, m := range c.VolumeMounts {
+			if m.Name == dataVolume && m.SubPath == "" {
+				return m.MountPath
+			}
+		}
+		return ""
+	}
+	// makesDir reports whether an init container makes dir, a path on the PVC:
+	// a line of its script is `mkdir -p <path>`, alone or before `||`. It must
+	// run as the pod's user, with no user of its own.
+	makesDir := func(c corev1.Container, dir string) bool {
+		root := dataMount(c)
+		if root == "" || len(c.Args) != 1 || (c.SecurityContext != nil && c.SecurityContext.RunAsUser != nil) {
+			return false
+		}
+		want := "mkdir -p " + path.Join(root, dir)
+		for _, line := range strings.Split(c.Args[0], "\n") {
+			if line == want || strings.HasPrefix(line, want+" ||") {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, imageVolumes := range []bool{true, false} {
+		dep := buildDeployment(agent, "hash1", "hash2", "hash3", "hash4",
+			[]*agentv1alpha1.AgentPlugin{untargeted, targeted}, renderOptions{imageVolumeSupported: imageVolumes})
+		spec := dep.Spec.Template.Spec
+		if spec.SecurityContext == nil || spec.SecurityContext.RunAsUser == nil || *spec.SecurityContext.RunAsUser != sandboxUID {
+			t.Fatalf("imageVolumeSupported=%v: the pod does not run as the agent's user: %+v", imageVolumes, spec.SecurityContext)
+		}
+		// Every container in start order: the init containers, then the rest.
+		inOrder := append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...)
+		checked := 0
+		for i, c := range inOrder {
+			root := dataMount(c)
+			if root == "" {
+				continue
+			}
+			for _, m := range c.VolumeMounts {
+				if !strings.HasPrefix(m.Name, "plugin-") || !strings.HasPrefix(m.MountPath, root+"/") {
+					continue
+				}
+				checked++
+				parent := strings.TrimPrefix(path.Dir(m.MountPath), root+"/")
+				made := false
+				for _, earlier := range spec.InitContainers[:min(i, len(spec.InitContainers))] {
+					made = made || makesDir(earlier, parent)
+				}
+				if !made {
+					t.Errorf("imageVolumeSupported=%v: %s mounts %s inside the data PVC, and no earlier init container makes %s on it",
+						imageVolumes, c.Name, m.MountPath, parent)
+				}
+			}
+		}
+		if checked == 0 {
+			t.Errorf("imageVolumeSupported=%v: no plugin mount inside the data PVC was found, so nothing was checked", imageVolumes)
+		}
+	}
+
+	// With no plugin under the home, the cleanup container is as it was: an
+	// install without a default-profile plugin keeps its pod template.
+	for name, plugins := range map[string][]*agentv1alpha1.AgentPlugin{"no plugin": nil, "a targeted plugin only": {targeted}} {
+		dep := buildDeployment(agent, "hash1", "hash2", "hash3", "hash4", plugins, renderOptions{imageVolumeSupported: true})
+		cleanup := containerByName(t, dep.Spec.Template.Spec.InitContainers, "sandbox-credential-cleanup")
+		if len(cleanup.Args) != 1 || strings.Contains(cleanup.Args[0], "mkdir") {
+			t.Errorf("%s: the cleanup container makes a folder: %q", name, cleanup.Args)
+		}
 	}
 }

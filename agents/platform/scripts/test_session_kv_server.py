@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import MagicMock, patch
 from pathlib import Path
@@ -63,8 +63,27 @@ except Exception:  # pragma: no cover
     sys.modules["mcp.server"] = _stub
 
 import chat_notify
+import no_live_kubectl
 import session_kv_server
+from test_session_kv_openers_refuse_proxy import _LiveServer
 from session_kv_server import clean_workload_name, clean_reason_label, clean_event_message, get_severity_details
+
+
+def setUpModule():
+    # No test here reaches a cluster: a read of the state ConfigMap that a test
+    # leaves unstubbed is unreadable, and any other kubectl found on PATH fails
+    # the module.
+    global _NO_KUBECTL
+    _NO_KUBECTL = no_live_kubectl.install()
+
+
+def tearDownModule():
+    _NO_KUBECTL.uninstall()
+
+
+class TestNoLiveKubectl(unittest.TestCase):
+    def test_no_test_in_this_module_can_reach_a_cluster(self):
+        no_live_kubectl.assert_in_force(self, _NO_KUBECTL)
 
 
 class ParkedTriagePool:
@@ -143,6 +162,47 @@ class TestSessionKvServerUtils(unittest.TestCase):
         self.assertEqual(clean_workload_name("Pod", "ingest-queue"), "ingest")
         # Only Pod names change.
         self.assertEqual(clean_workload_name("Deployment", "ingest-batch"), "ingest-batch")
+
+    def test_clean_workload_name_reads_a_deployment_pod_name_that_kubernetes_cut(self):
+        """Kubernetes cuts a generated pod name at 63 characters: it keeps 58
+        characters of `<deployment>-<hash>-` and adds five. Every name here is
+        built by that rule (`cut_pod_name`), not typed. If the cleaner changes,
+        change these cases and the design doc together.
+        """
+
+        def cut_pod_name(deployment, pod_hash="55c6d97c65", suffix="q5rwx"):
+            return f"{deployment}-{pod_hash}-"[:58] + suffix
+
+        # With a ten-character hash the hyphen before the five is gone from 47
+        # characters; at 53, four characters of the hash are left. Those fold
+        # into the Deployment.
+        for length in (47, 48, 53):
+            deployment = "billing-" + "x" * (length - 8)
+            name = cut_pod_name(deployment)
+            self.assertEqual(len(name), 63)
+            self.assertEqual(clean_workload_name("Pod", name), deployment, length)
+        # A nine-character hash is cut the same way.
+        deployment = "billing-" + "x" * 40
+        self.assertEqual(clean_workload_name("Pod", cut_pod_name(deployment, pod_hash="5c6d97c65")), deployment)
+        # With fewer than four characters of the hash left, the start of a
+        # name segment passes for a hash, so the name stays as it is.
+        for length in (54, 56):
+            name = cut_pod_name("billing-" + "x" * (length - 8))
+            self.assertEqual(clean_workload_name("Pod", name), name, length)
+        # At 57 the hyphen is back, and the five-character rule applies.
+        deployment = "billing-" + "x" * 49
+        self.assertEqual(clean_workload_name("Pod", cut_pod_name(deployment)), deployment)
+        # Only a name of exactly 63 characters can be a cut name: the same
+        # ending on a shorter name and on a longer, typed name stays.
+        self.assertEqual(clean_workload_name("Pod", "web-55c6d97c65q5rwx"), "web-55c6d97c65q5rwx")
+        typed = "x" * 48 + "-55c6d97c65q5rwx"
+        self.assertEqual((len(typed), clean_workload_name("Pod", typed)), (64, typed))
+        # A 63-character name whose tail is no hash stays: a character that no
+        # pod-template hash has, and more characters than a hash has.
+        no_hash = "x" * 47 + "-0123456789q5rwx"
+        self.assertEqual((len(no_hash), clean_workload_name("Pod", no_hash)), (63, no_hash))
+        too_long = "x" * 46 + "-55c6d97c65fq5rwx"
+        self.assertEqual((len(too_long), clean_workload_name("Pod", too_long)), (63, too_long))
 
     def test_clean_reason_label_camel_case(self):
         self.assertEqual(clean_reason_label("FailedToDrainNode"), "Failed to drain node")
@@ -1225,10 +1285,149 @@ class TestSlackIncidentAlertDelivery(unittest.TestCase):
 
     def test_under_next_a_google_chat_thread_gets_the_title(self):
         # The title heads the plan the cards draw, which the gateway lays out on
-        # Google Chat under next.
+        # Google Chat, which the gateway holds.
         with patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "google_chat"}):
             self._run(lambda _platform, _msg, _session: "spaces/AAA/threads/T1")
         session_kv_server._record_alert_title.assert_called_once()
+
+    def test_under_next_a_microsoft_teams_thread_gets_the_title(self):
+        # The gateway lays the plan out on Teams too, when it holds Teams.
+        with patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "teams"}), \
+             patch.object(session_kv_server, "enabled_chat_platforms", return_value=["teams"]):
+            alert = self._run(lambda _platform, _msg, _session: "19:h@thread.tacv2;messageid=1")
+        self.assertEqual([c.args for c in alert.call_args_list], [("teams", "alert", "s1")])
+        session_kv_server._record_alert_title.assert_called_once()
+
+    def test_the_alert_goes_to_one_platform_when_both_are_routed(self):
+        # both routed: _trigger_agent_troubleshooter posts the initial alert to google_chat only (CHAT_PLATFORMS order),
+        # registers one session route, and logs the "will not receive it" warning naming slack.
+        argvs = []
+
+        def notify(argv, **_kwargs):
+            argvs.append(argv)
+            return session_kv_server.subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"message_id": "m1", "thread_id": "spaces/AAA/threads/T1"}), stderr="")
+
+        pool = park_triage_starts()
+        with patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "google_chat,slack"}), \
+             patch.object(session_kv_server.subprocess, "run", side_effect=notify), \
+             self.assertLogs("session_kv_server", level="WARNING") as logs:
+            session_kv_server.trigger_agent_troubleshooter("s1", "alert", {}, 7, slack_alert_msg="slack alert")
+            pool.run()
+        self.assertEqual([argv[:4] for argv in argvs], [[chat_notify.A2A_CLI, "notify", "--platform", "google_chat"]])
+        session_kv_server._register_session_routing.assert_called_once_with("s1", "google_chat", "spaces/AAA/threads/T1")
+        self.assertTrue(any("slack will not receive it" in line for line in logs.output), logs.output)
+
+
+class TestAlertGoesToTheFirstHomePostPlatform(unittest.TestCase):
+    """The alert picks the first platform chat_notify.routed_platforms()
+    names, Chat first: Slack alone when no CR home is set and the projected
+    file names a channel, and Chat (kept for its digest) when no platform
+    has a home."""
+
+    def setUp(self):
+        for attribute in ("MANAGED_CONFIG_PATH", "CONFIG_PATH"):
+            p = patch.object(session_kv_server, attribute, "/nonexistent/kube-agents-test-absent.yaml")
+            p.start()
+            self.addCleanup(p.stop)
+        for name in ("_register_session_routing", "_record_alert_title", "mark_delivery_failed"):
+            p = patch.object(session_kv_server, name)
+            p.start()
+            self.addCleanup(p.stop)
+        for name in ("_create_gateway_session", "_start_agent_turn"):
+            p = patch.object(session_kv_server, name, return_value=STARTED)
+            p.start()
+            self.addCleanup(p.stop)
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        p = patch.object(chat_notify, "HOME_FILE_DIR", self.dir)
+        p.start()
+        self.addCleanup(p.stop)
+        env = patch.dict(os.environ, {
+            chat_notify.NOTIFY_PLATFORM_ENV: "",
+            chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack",
+            "GOOGLE_CHAT_HOME_CHANNEL": "",
+            "SLACK_HOME_CHANNEL": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("GOOGLE_CHAT_RELAY_URL", "GOOGLE_CHAT_PROJECT_ID", "SLACK_RELAY_URL", "SLACK_BOT_TOKEN"):
+            os.environ.pop(name, None)
+
+    def _run(self, notify):
+        argvs = []
+
+        def run(argv, **_kwargs):
+            argvs.append(argv)
+            return notify(argv)
+
+        pool = park_triage_starts()
+        with patch.object(session_kv_server.subprocess, "run", side_effect=run):
+            session_kv_server.trigger_agent_troubleshooter("s1", "alert", {}, 7, slack_alert_msg="slack alert")
+            pool.run()
+        return [argv[:4] for argv in argvs]
+
+    def _write_home_file(self, text):
+        with open(os.path.join(self.dir, chat_notify.HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def test_a_projected_slack_channel_takes_the_alert_when_no_cr_home_is_set(self):
+        self._write_home_file("C1\n")
+        legs = self._run(lambda argv: session_kv_server.subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"message_id": "1712345678.000100", "thread_id": "1712345678.000100"}), stderr=""))
+        self.assertEqual(legs, [[chat_notify.A2A_CLI, "notify", "--platform", "slack"]])
+        session_kv_server._register_session_routing.assert_called_once()
+        self.assertEqual(session_kv_server._register_session_routing.call_args.args[1], "slack")
+
+    # (A2A_NOTIFY_PLATFORM, slack_home, gchat_home, the platform picked): a
+    # configured home before a learned one, Chat before Slack when alike.
+    PICKS = (
+        ("slack", "", "spaces/AAA\n", "slack"),
+        ("google_chat", "C1\n", "", "google_chat"),
+        ("", "C1\n", "spaces/AAA\n", "google_chat"),
+        ("google_chat,slack", "", "", "google_chat"),
+    )
+
+    def _homes(self, listed, slack_file, gchat_file):
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = listed
+        self._write_home_file(slack_file)
+        with open(os.path.join(self.dir, chat_notify.GCHAT_HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write(gchat_file)
+
+    def test_the_alert_takes_a_configured_home_ahead_of_a_learned_one(self):
+        for listed, slack_file, gchat_file, picked in self.PICKS:
+            with self.subTest(listed=listed, slack=slack_file, gchat=gchat_file):
+                self._homes(listed, slack_file, gchat_file)
+                session_kv_server._register_session_routing.reset_mock()
+                thread = "spaces/AAA/threads/T1" if picked == "google_chat" else "1712345678.000100"
+                legs = self._run(lambda argv: session_kv_server.subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"message_id": "m1", "thread_id": thread}), stderr=""))
+                self.assertEqual(legs, [[chat_notify.A2A_CLI, "notify", "--platform", picked]])
+                self.assertEqual(session_kv_server._register_session_routing.call_args.args[1], picked)
+
+    def test_every_single_destination_reader_takes_the_same_platform(self):
+        # The pick the alert and the drift digest make, and the first platform
+        # the data-volume warning and send_notification try.
+        import chat_platforms
+        for listed, slack_file, gchat_file, picked in self.PICKS:
+            with self.subTest(listed=listed, slack=slack_file, gchat=gchat_file):
+                self._homes(listed, slack_file, gchat_file)
+                platforms = session_kv_server.enabled_chat_platforms()
+                self.assertEqual(platforms, chat_notify.routed_platforms())
+                self.assertEqual(session_kv_server.get_active_platform(platforms), picked)
+                with patch.object(chat_platforms, "MANAGED_CONFIG_PATH", "/nonexistent/kube-agents-test-absent.yaml"), \
+                     patch.object(chat_platforms, "CONFIG_PATH", "/nonexistent/kube-agents-test-absent.yaml"):
+                    self.assertEqual(chat_platforms.enabled_chat_platforms()[0], picked)
+
+    def test_with_no_home_the_alert_goes_to_chat_and_is_kept(self):
+        self._write_home_file("")
+
+        def kept(argv):
+            raise session_kv_server.subprocess.CalledProcessError(chat_notify.NOTIFY_KEPT, argv, stderr="kept")
+
+        legs = self._run(kept)
+        self.assertEqual(legs, [[chat_notify.A2A_CLI, "notify", "--platform", "google_chat"]])
+        session_kv_server._register_session_routing.assert_not_called()
 
 
 class TestAlertTitleRecord(unittest.TestCase):
@@ -1347,10 +1546,14 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/tasks/t-1", None),
         ("PUT", "/v1/sessions/sess-1/origin", {"origin": "chat", "platform": "slack"}),
         ("GET", "/v1/sessions/sess-1/origin", None),
+        ("PUT", "/v1/sessions/sess-1/eval-run", {"eval_run": "devops-bench-abc/case-a/1"}),
+        ("GET", "/v1/sessions/sess-1/eval-run", None),
         ("PUT", "/v1/cron/jobs/j-1/origin", {"origin": "chat", "platform": "slack"}),
         ("GET", "/v1/cron/jobs/j-1/origin", None),
         ("POST", "/v1/proposals/opened", {"url": "https://example.invalid/pull/1", "origin": "other"}),
         ("GET", "/v1/proposals/opened/counts", None),
+        ("POST", "/v1/post-merge/records", {"url": "https://github.com/a/b/pull/1", "finding_id": "no-pdb.c.n.D/x", "cluster": "c", "object": "D/x", "origin": "audit"}),
+        ("GET", "/v1/post-merge/clean-merges", None),
         ("POST", "/v1/board/stamp-tickets", {"origin": "issue"}),
         ("POST", "/v1/board/stamp-tickets/tk-1/redeem", None),
     )
@@ -1764,6 +1967,21 @@ class TestActivePlatformFallback(unittest.TestCase):
     def test_an_install_with_neither_falls_back_to_google_chat(self):
         self.assertEqual(session_kv_server.get_active_platform(), "google_chat")
 
+    def test_teams_is_a_platform_only_through_the_gateway_route(self):
+        # The gateway's Teams backend is a destination through its chat.notify
+        # route (A2A_NOTIFY_PLATFORM names it when the CR sets a home); the
+        # Hermes teams platform never was one here, and stays that way.
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "teams"
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "teams"
+        self.assertEqual(session_kv_server.enabled_chat_platforms(), ["teams"])
+        self.assertEqual(session_kv_server.get_active_platform(), "teams")
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,teams"
+        self.assertEqual(session_kv_server.enabled_chat_platforms(), ["google_chat", "teams"])
+        os.environ.pop(chat_notify.NOTIFY_PLATFORM_ENV)
+        os.environ.pop(chat_notify.NOTIFY_CONVERSATIONS_ENV)
+        os.environ["TEAMS_HOME_CHANNEL"] = "19:abc@thread.tacv2"
+        self.assertEqual(session_kv_server.get_active_platform(), "google_chat")
+
     def test_an_absent_config_falls_back_rather_than_raising(self):
         # setUp writes an unparseable file; a missing one takes a different
         # branch of the same `except` and must not escape to the caller.
@@ -2070,9 +2288,9 @@ class TestSlackHomeChannelResolution(unittest.TestCase):
         self.assertEqual(session_kv_server._slack_home_channel(), "")
 
     def test_a_mounted_projection_outranks_the_config_files(self):
-        # Under `next` the operator projects the home channel into a file the
-        # kubelet refreshes in place, and the gateway posts into that value. A
-        # `/sethome` channel left in the data volume by today mode must not
+        # The operator projects the home channel into a file the kubelet
+        # refreshes in place, and the gateway posts into that value. A
+        # `/sethome` channel an earlier release's Hermes Slack platform left in the data volume must not
         # make the agent name a different channel than the gateway, so a
         # mounted file decides, empty or not; the config files count only
         # where no file is mounted.
@@ -3285,7 +3503,7 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             self._inject("aborted-api-6cfdb6b98b-aaaaa")
             pool = self._queue_real_start("sess-aborted", self._rows("aborted-api")[0][0])
             # What the pool does when the gateway refuses the key on the create.
-            with patch("session_kv_server.urllib.request.urlopen", side_effect=[_http_error(401)]):
+            with patch("session_kv_server.urllib.request.OpenerDirector.open", side_effect=[_http_error(401)]):
                 pool.run()
             self.assertEqual(self._inject("aborted-api-6cfdb6b98b-bbbbb")["status"], "injected")
 
@@ -3299,16 +3517,16 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             (307, S.START_FATAL), (400, S.START_FATAL), (404, S.START_RETRY),
             (500, S.START_UNKNOWN), (502, S.START_UNKNOWN), (503, S.START_RETRY),
         ):
-            with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("http://gw", code, "x", {}, None)):
+            with patch("urllib.request.OpenerDirector.open", side_effect=urllib.error.HTTPError("http://gw", code, "x", {}, None)):
                 self.assertEqual(S._start_agent_turn("http://gw", "s", "q", {}).outcome, outcome, code)
-        with patch("urllib.request.urlopen", side_effect=TimeoutError("read timed out")):
+        with patch("urllib.request.OpenerDirector.open", side_effect=TimeoutError("read timed out")):
             self.assertEqual(S._start_agent_turn("http://gw", "s", "q", {}).outcome, S.START_UNKNOWN)
         # An error while connecting or sending: the gateway never had the request.
         for exc in (
             urllib.error.URLError(ConnectionRefusedError(111, "refused")),
             urllib.error.URLError(TimeoutError("connect timed out")),
         ):
-            with patch("urllib.request.urlopen", side_effect=exc):
+            with patch("urllib.request.OpenerDirector.open", side_effect=exc):
                 self.assertEqual(S._start_agent_turn("http://gw", "s", "q", {}).outcome, S.START_RETRY)
 
     def test_a_retry_that_never_starts_releases_the_anchor(self):
@@ -3319,7 +3537,7 @@ class TestWorkloadIncidentFold(unittest.TestCase):
             # Queued and not yet started: a start is on its way, so a sibling folds.
             self.assertEqual(self._inject("refusedturn-api-6cfdb6b98b-bbbbb")["status"], "folded")
             # The gateway drains for longer than the retry budget.
-            with patch("session_kv_server.urllib.request.urlopen", side_effect=[_answered()] + [_http_error(503)] * 50):
+            with patch("session_kv_server.urllib.request.OpenerDirector.open", side_effect=[_answered()] + [_http_error(503)] * 50):
                 pool.run()
             self.assertEqual(self._inject("refusedturn-api-6cfdb6b98b-ccccc")["status"], "injected")
             self.send.assert_called_once()
@@ -4161,7 +4379,7 @@ class TestIncidentTriagePullRequestOptIn(unittest.TestCase):
         self.assertEqual(loaded["PREEXISTING_VAR"], "from_env")
 
     def test_a_mirrored_home_channel_yields_to_a_mounted_projection(self):
-        # A today-era /sethome left SLACK_HOME_CHANNEL in the PVC .env. With
+        # A /sethome on an earlier release's Hermes Slack platform left SLACK_HOME_CHANNEL in the PVC .env. With
         # the operator's projection mounted the file is the home channel the
         # gateway posts into, so the mirror is skipped; without it, it loads.
         with tempfile.TemporaryDirectory() as directory:
@@ -4385,7 +4603,7 @@ class TestGatewaySessionBody(unittest.TestCase):
         # only when `gateway.multiplex_profiles` is on. A `profile` key in this
         # body is accepted with a 201 and dropped -- which read as success for
         # a whole release while every triage ran on the default profile.
-        with patch("session_kv_server.urllib.request.urlopen") as urlopen:
+        with patch("session_kv_server.urllib.request.OpenerDirector.open") as urlopen:
             urlopen.return_value.__enter__.return_value = MagicMock(status=200)
             ok = session_kv_server._create_gateway_session(
                 "http://127.0.0.1:8642", "k8s-evt-abc123", {"Content-Type": "application/json"}
@@ -4393,6 +4611,86 @@ class TestGatewaySessionBody(unittest.TestCase):
         self.assertTrue(ok)
         body = json.loads(urlopen.call_args[0][0].data.decode("utf-8"))
         self.assertEqual(set(body), {"session_id", "title"})
+
+
+class TestGatewayCallsRefuseAProxy(unittest.TestCase):
+    """The gateway API is on the pod's loopback. With a proxy variable and no
+    NO_PROXY entry for 127.0.0.1, urllib hands a turn's prompt to the proxy."""
+
+    HEADERS = {"Authorization": "Bearer gateway-key"}
+
+    def test_the_session_create_reaches_the_gateway(self):
+        server = _LiveServer(self)
+        attempt = session_kv_server._create_gateway_session(server.url, "k8s-evt-1", self.HEADERS)
+        self.assertEqual(attempt.outcome, session_kv_server.START_OK)
+        self.assertEqual([("POST", "/api/sessions", "Bearer gateway-key")], server.seen)
+
+    def test_the_turn_start_reaches_the_gateway(self):
+        server = _LiveServer(self)
+        attempt = session_kv_server._start_agent_turn(server.url, "k8s-evt-1", "q", self.HEADERS)
+        self.assertEqual(attempt.outcome, session_kv_server.START_OK)
+        self.assertEqual([("POST", "/api/sessions/k8s-evt-1/chat", "Bearer gateway-key")], server.seen)
+
+
+class TestGatewayCallsFollowNoRedirect(unittest.TestCase):
+    """The two calls send the gateway key in the `Authorization` header. urllib sends a
+    POST again as a GET for a 301, 302 or 303 answer, with the same header, and a 200
+    answer to that GET read as a session made or a turn started."""
+
+    HEADERS = {"Authorization": "Bearer gateway-key"}
+
+    def _serve(self, handler) -> str:
+        import http.server
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_a_redirect_answer_is_a_failure_and_the_key_goes_nowhere_else(self):
+        import http.server
+
+        seen_elsewhere = []
+
+        class Elsewhere(http.server.BaseHTTPRequestHandler):
+            def _answer(self):
+                seen_elsewhere.append((self.command, self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = _answer  # noqa: N815 - the stdlib's names
+
+            def log_message(self, *args):
+                pass
+
+        elsewhere = self._serve(Elsewhere)
+        # urllib followed a 301, 302 or 303 for a POST before; it never followed a 307 or 308.
+        for status in (301, 302, 303, 307, 308):
+
+            class Redirect(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):  # noqa: N802 - the stdlib's name
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    self.send_response(status)
+                    self.send_header("Location", elsewhere + "/api/sessions")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+                def log_message(self, *args):
+                    pass
+
+            gateway = self._serve(Redirect)
+            for name, call in (
+                ("create", lambda: session_kv_server._create_gateway_session(gateway, "k8s-evt-1", self.HEADERS)),
+                ("chat", lambda: session_kv_server._start_agent_turn(gateway, "k8s-evt-1", "q", self.HEADERS)),
+            ):
+                with self.subTest(status=status, call=name):
+                    del seen_elsewhere[:]
+                    attempt = call()
+                    self.assertEqual(seen_elsewhere, [])
+                    self.assertEqual((attempt.outcome, attempt.detail), (session_kv_server.START_FATAL, f"http-{status}"))
 
 
 class TestGatewayApiToken(unittest.TestCase):
@@ -4614,7 +4912,7 @@ class TestCronReportRelay(unittest.TestCase):
         report = "**Fleet audit:** 2 findings\n\n- seeded-a: cluster-admin bound to default"
         with patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat"]), \
              patch.object(session_kv_server, "_create_gateway_session") as create, \
-             patch.object(session_kv_server.urllib.request, "urlopen") as urlopen, \
+             patch.object(session_kv_server.urllib.request.OpenerDirector, "open") as urlopen, \
              patch.object(session_kv_server, "_send_to_chat", return_value="spaces/AAA/threads/T1") as send:
             response = self.client.post(
                 "/v1/cron-reports",
@@ -4654,6 +4952,31 @@ class TestCronReportRelay(unittest.TestCase):
         # First call has no thread to reply into; the second one does.
         self.assertEqual(send.call_args_list[0].args[2:], ("", ""))
         self.assertEqual(send.call_args_list[1].args[2:], ("spaces/AAA", "spaces/AAA/threads/T1"))
+
+    def test_second_report_same_day_in_a_teams_chat_is_a_post_of_its_own(self):
+        # A Teams personal chat has no threads: the gateway names the chat as
+        # where the first report landed, and a second one sent "on that thread"
+        # would be drawn as a reply, with no rating controls.
+        chat = "a:1UxxASmI_WSV5PQj3K0Nd3K292l62BfKLXmPpH6cQlZN7Ogxu7L"
+        with patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "teams"}), \
+             patch.object(session_kv_server, "enabled_chat_platforms", return_value=["teams"]), \
+             patch.object(session_kv_server, "_send_to_chat", return_value=chat) as send:
+            self.client.post("/v1/cron-reports", json={"job_id": "j2t", "report": "first"})
+            self.client.post("/v1/cron-reports", json={"job_id": "j2t", "report": "second"})
+
+        self.assertEqual(send.call_args_list[0].args[2:], ("", ""))
+        self.assertEqual(send.call_args_list[1].args[2:], ("", ""))
+
+    def test_second_report_same_day_in_a_teams_channel_replies_into_the_first_thread(self):
+        thread = "19:11fb65f1e6c941b382a410dd0e383724@thread.tacv2;messageid=1794603936403"
+        with patch.dict(os.environ, {"A2A_NOTIFY_PLATFORM": "teams"}), \
+             patch.object(session_kv_server, "enabled_chat_platforms", return_value=["teams"]), \
+             patch.object(session_kv_server, "_send_to_chat", return_value=thread) as send:
+            self.client.post("/v1/cron-reports", json={"job_id": "j2c", "report": "first"})
+            self.client.post("/v1/cron-reports", json={"job_id": "j2c", "report": "second"})
+
+        self.assertEqual(send.call_args_list[0].args[2:], ("", ""))
+        self.assertEqual(send.call_args_list[1].args[3], thread)
 
     def test_a_delivered_report_reads_as_relayed_ok(self):
         """`relay` and `relay_detail` stay in the answer for the callers that read them."""
@@ -5209,8 +5532,9 @@ class TestRelayWithNoChatRoute(unittest.TestCase):
 
     The case that found it: `spec.mode: next`, the gateway holding Slack, no
     home channel. The managed scope turns both Hermes platforms off and
-    `A2A_NOTIFY_PLATFORM` is absent, so the platform walk resolves nothing and
-    the fallback used to post the report to Google Chat.
+    `A2A_NOTIFY_PLATFORM` is absent; the fallback used to post the report to
+    Google Chat. Now every armed route takes the home posts when no platform
+    has a home, so only an install with no armed route reaches the refusal.
     """
 
     SLACK_REFUSAL = (
@@ -5268,24 +5592,15 @@ class TestRelayWithNoChatRoute(unittest.TestCase):
                 patcher.stop()
         return response, mocks
 
-    def test_slack_with_no_home_channel_sends_nothing_and_names_the_field(self):
-        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "slack"
-        response, mocks = self._post()
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(response.json()["detail"], f"chat relay failed: {self.SLACK_REFUSAL}")
-        for name, mock in mocks.items():
-            mock.assert_not_called()
-
-    def test_google_chat_with_no_home_channel_names_its_own_field(self):
-        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "google_chat"
-        response, mocks = self._post()
-        self.assertEqual(response.status_code, 502)
-        self.assertIn(
-            "composed but not delivered to google_chat (no home channel: set "
-            "spec.integration.googleChat.homeChannel / GOOGLE_CHAT_HOME_CHANNEL)",
-            response.json()["detail"],
-        )
-        mocks["_send_to_chat"].assert_not_called()
+    def test_an_armed_route_with_no_home_channel_takes_the_report(self):
+        # No platform has a home, so every armed route takes the home posts:
+        # the report goes to the gateway, which keeps it for its digest.
+        for platform in ("slack", "google_chat"):
+            with self.subTest(platform=platform):
+                os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = platform
+                _, mocks = self._post()
+                mocks["_send_to_chat"].assert_called_once()
+                self.assertEqual(mocks["_send_to_chat"].call_args.args[0], platform)
 
     def test_no_gateway_backend_gets_the_neutral_refusal(self):
         """No chat at all and a malformed home channel both leave the variable
@@ -5309,6 +5624,9 @@ class TestRelayWithNoChatRoute(unittest.TestCase):
 
         self.assertEqual(chat_delivery_watch.platforms_from(self.SLACK_REFUSAL), ["slack"])
         self.assertEqual(chat_delivery_watch.platforms_from(session_kv_server.NO_CHAT_ROUTE_ERROR), [])
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "google_chat,slack"
+        self.assertEqual(
+            chat_delivery_watch.platforms_from(session_kv_server._no_chat_route_error()), ["google_chat", "slack"])
 
     def test_a_routed_platform_is_not_refused(self):
         """The control: with a home channel the operator renders
@@ -5318,6 +5636,47 @@ class TestRelayWithNoChatRoute(unittest.TestCase):
         _, mocks = self._post()
         self.assertEqual(
             [call.args[0] for call in mocks["_send_to_chat"].call_args_list], ["slack"])
+
+    def test_the_no_route_error_names_every_gateway_platform_without_a_home(self):
+        with patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack",
+                                     chat_notify.NOTIFY_PLATFORM_ENV: ""}, clear=False):
+            msg = session_kv_server._no_chat_route_error()
+        self.assertIn("not delivered to google_chat (no home channel: set", msg)
+        self.assertIn("not delivered to slack (no home channel: set", msg)
+        self.assertIn("; ", msg)
+        with patch.dict(os.environ, {chat_notify.NOTIFY_CONVERSATIONS_ENV: "teams",
+                                     chat_notify.NOTIFY_PLATFORM_ENV: ""}, clear=False):
+            msg = session_kv_server._no_chat_route_error()
+        self.assertIn("not delivered to teams (no home channel: set spec.integration.teams.homeChannel)", msg)
+
+    def test_the_relay_posts_one_leg_per_routed_platform(self):
+        # both platforms routed, no earlier delivery: relay_cron_report sends one leg to google_chat and one to slack,
+        # each through the gateway (`a2a notify --platform <p>`), and never two legs to one platform.
+        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "google_chat,slack"
+        os.environ[chat_notify.NOTIFY_PLATFORM_ENV] = "google_chat,slack"
+        argvs = []
+
+        def notify(argv, **_kwargs):
+            argvs.append(argv)
+            return session_kv_server.subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"message_id": "m1", "thread_id": "t1"}), stderr="")
+
+        outbound = [
+            patch.object(session_kv_server, name, return_value=None)
+            for name in ("_post_audit_blocks", "_post_failed_audit_via_gateway", "_slack_audit_headline",
+                         "_failed_audit_line")
+        ]
+        for patcher in outbound:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with patch.object(session_kv_server.subprocess, "run", side_effect=notify):
+            response = self.client.post(
+                "/v1/cron-reports",
+                json={"job_id": "fleet-wide-cost-analysis", "profile": "platform", "report": "finding"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(all(argv[:3] == [chat_notify.A2A_CLI, "notify", "--platform"] for argv in argvs), argvs)
+        self.assertEqual(sorted(argv[3] for argv in argvs), ["google_chat", "slack"])
 
     def test_an_install_no_source_describes_keeps_the_fallback(self):
         """No file says anything, so nothing is explicitly off: the relay still
@@ -6304,7 +6663,7 @@ class TestBoardHealthCardRelay(unittest.TestCase):
     """The kanban-board-health job's Slack leg posts its card, with Retry and Drop on each row.
 
     Only for the report the card was said with, with KAGE_SLACK_UX on: as Block
-    Kit through the Slack relay, or under next as a chat message through the
+    Kit through the Slack relay, or as a chat message through the
     gateway. Everywhere else, and whenever the card does not post, the report
     goes out as written.
     """
@@ -6378,7 +6737,7 @@ class TestBoardHealthCardRelay(unittest.TestCase):
         self.assertEqual(self._stored(), [(self.HOME, self.BLOCKS_TS, self.REPORT)])
 
     def test_under_next_the_card_goes_to_the_gateway_on_google_chat_too(self):
-        # The gateway lays the card out on Google Chat under next; under today the
+        # The gateway lays the card out on Google Chat; without the gateway the
         # report goes as text there (test_flag_off_another_job_or_google_chat_posts_the_report).
         os.environ["A2A_NOTIFY_PLATFORM"] = "google_chat"
         with patch.object(
@@ -6389,6 +6748,21 @@ class TestBoardHealthCardRelay(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(via.call_args.args[0], "google_chat")
         chat, text = via.call_args.args[3:5]
+        self.assertEqual(chat["rows"][0]["actions"], ["retry", "drop"])
+        self.assertEqual(text, self.REPORT)
+
+    def test_under_next_the_card_goes_to_the_gateway_on_microsoft_teams_too(self):
+        # The gateway draws each row's Retry and Drop on Teams, under the row.
+        os.environ["A2A_NOTIFY_PLATFORM"] = "teams"
+        with patch.object(
+            session_kv_server, "_post_audit_chat_via_gateway", return_value=session_kv_server.AuditPost("19:h@thread.tacv2;messageid=1")
+        ) as via:
+            response, calls = self._post(platforms=("teams",))
+        self.assertEqual(response.json()["status"], "delivered")
+        self.assertEqual(calls, [])
+        self.assertEqual(via.call_args.args[0], "teams")
+        chat, text = via.call_args.args[3:5]
+        self.assertEqual(chat["rows"][0]["tasks"], ["t_1"])
         self.assertEqual(chat["rows"][0]["actions"], ["retry", "drop"])
         self.assertEqual(text, self.REPORT)
 
@@ -6445,6 +6819,228 @@ class TestBoardHealthCardRelay(unittest.TestCase):
         _, calls = self._post(blocks_post=lambda *a, **k: self.BLOCKS_TS)
         self.assertEqual(self.posts, [])
         self.assertEqual([c.args for c in calls], [("slack", self.REPORT, "", "")])
+
+
+class TestFindingsNudgeCardRelay(unittest.TestCase):
+    """The findings-morning-nudge cron relay posts its cards and stores hidden thread metadata."""
+
+    SLACK_THREAD = "1712345678.000100"
+    HOME = "C0123456789"
+    BLOCKS_TS = "1712345999.000200"
+    REPORT = (
+        "2 critical issues will block cluster upgrades · 4 open across 2 clusters\n\n"
+        "- critical · kube-system/istiod on prod-central — PodDisruptionBudget blocks drain. "
+        "Allow at least 1 disruption.\n"
+        "- critical · gke-pool-1 on prod-central — Orphan Node has no backing VM. "
+        "Delete the orphan Node object.\n\n"
+        "2 more issues are queued (1 critical, 1 lower priority)."
+    )
+    HIDDEN_CONTEXT = (
+        REPORT
+        + "\n\n[Queued item metadata for thread replies]\n"
+        + "1. [reminder] id=urr-pdb.1 members=urr-pdb.1 location=proj/prod-central/kube-system/istiod covers=1 unreported=0"
+    )
+    CARD = {
+        "version": 1,
+        "text": REPORT,
+        "thread_context": HIDDEN_CONTEXT,
+        "headline": "2 critical issues will block cluster upgrades",
+        "note": "· 4 open across 2 clusters",
+        "tone": "critical",
+        "rows": [
+            {
+                "severity": "critical",
+                "text": "**kube-system/istiod** on `prod-central` — PodDisruptionBudget blocks drain",
+                "detail": "Allow at least 1 disruption.",
+            },
+            {
+                "severity": "critical",
+                "text": "**gke-pool-1** on `prod-central` — Orphan Node has no backing VM",
+                "detail": "Delete the orphan Node object.",
+            },
+        ],
+        "after": ["2 more issues are queued (1 critical, 1 lower priority)."],
+        "fold": {
+            "title": "Queue breakdown (2 more queued)",
+            "table": {
+                "columns": ["Cluster", "Critical", "Major", "Lower", "Next queued issue"],
+                "rows": [
+                    ["prod-central", "1", "0", "0", "billing/worker: mounts static key"],
+                    ["staging-east", "0", "1", "0", "ledger: missing ResourceQuota"],
+                ],
+            },
+        },
+        "choices": ["Fix first issue", "See all 4 items"],
+        "replies": {"Fix first issue": "Fix first issue: kube-system/istiod on prod-central — PodDisruptionBudget blocks drain"},
+        "links": [["Open backlog", "https://github.com/acme/ops/issues/9"]],
+    }
+
+    def setUp(self):
+        import sqlite3
+
+        from fastapi.testclient import TestClient
+
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in PLATFORM_SIGNAL_KEYS + (
+            "KAGE_SLACK_UX",
+            "SLACK_RELAY_URL",
+            "A2A_NOTIFY_PLATFORM",
+            "FINDINGS_NUDGE_HOME",
+        ):
+            os.environ.pop(key, None)
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        os.environ["SLACK_HOME_CHANNEL"] = self.HOME
+        os.environ["KAGE_SLACK_UX"] = "1"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        profile = Path(tmp.name, "profiles", "platform")
+        profile.mkdir(parents=True)
+        os.environ["PLATFORM_AGENT_HOME"] = tmp.name
+        session_kv_server.findings_nudge_card.save(
+            session_kv_server.findings_nudge_card.card_path(profile),
+            self.CARD,
+        )
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("DELETE FROM session_metadata")
+            conn.execute("DELETE FROM incidents")
+
+    def _post(self, report=REPORT, platforms=("slack",), job_id="findings-morning-nudge", blocks_post=None):
+        answers = {"slack": self.SLACK_THREAD, "google_chat": "spaces/AAA/threads/T1"}
+
+        def send(platform, message, chat_id="", thread_id="", timeout=None):
+            return answers[platform]
+
+        with patch.object(session_kv_server, "enabled_chat_platforms", return_value=list(platforms)), \
+             patch.object(session_kv_server.slack_blocks_post, "post", side_effect=blocks_post) as poster, \
+             patch.object(session_kv_server, "_send_to_chat", side_effect=send) as sender:
+            response = self.client.post("/v1/cron-reports", json={"job_id": job_id, "report": report})
+        self.posts = poster.call_args_list
+        return response, sender.call_args_list
+
+    def _stored(self):
+        import sqlite3
+
+        with sqlite3.connect(temp_db_path) as conn:
+            return conn.execute("SELECT chat_id, thread_id, report FROM incidents").fetchall()
+
+    def test_slack_relay_posts_blocks_with_collapsible_table_and_stores_hidden_context(self):
+        os.environ["SLACK_RELAY_URL"] = "http://127.0.0.1:8765"
+        response, calls = self._post(blocks_post=lambda *a, **k: self.BLOCKS_TS)
+        self.assertEqual(response.json()["status"], "delivered")
+        self.assertEqual(calls, [])
+        (args, _kwargs), = [(c.args, c.kwargs) for c in self.posts]
+        channel, text, blocks, _thread = args
+        self.assertEqual((channel, text), (self.HOME, self.REPORT))
+        self.assertNotIn("urr-pdb.1", json.dumps(blocks))
+        self.assertIn("container", [b["type"] for b in blocks])
+        # Hidden finding IDs are stored in incidents for thread replies, never in visible chat.
+        self.assertEqual(self._stored(), [(self.HOME, self.BLOCKS_TS, self.HIDDEN_CONTEXT)])
+
+    def test_gateway_route_posts_v1_chat_message_on_slack_and_google_chat(self):
+        for platform, thread in (("slack", "7.7"), ("google_chat", "spaces/H/threads/T")):
+            with self.subTest(platform=platform):
+                os.environ["A2A_NOTIFY_PLATFORM"] = platform
+                with patch.object(
+                    session_kv_server, "_post_audit_chat_via_gateway", return_value=session_kv_server.AuditPost(thread)
+                ) as via:
+                    response, calls = self._post(platforms=(platform,))
+                self.assertEqual(response.json()["status"], "delivered")
+                self.assertEqual(calls, [])
+                chat, text = via.call_args.args[3:5]
+                self.assertEqual(chat["schema"], "kube-agents.chat/v1")
+                self.assertEqual(chat["tone"], "critical")
+                self.assertEqual(chat["fold"]["title"], "Queue breakdown (2 more queued)")
+                self.assertEqual([c["text"] for c in chat["choices"]], ["Fix first issue", "See all 4 items"])
+                self.assertEqual(text, self.REPORT)
+                self.assertNotIn("urr-pdb.1", json.dumps(chat))
+
+    def test_text_fallback_still_stores_hidden_thread_context_when_ux_flag_is_off(self):
+        os.environ["KAGE_SLACK_UX"] = "false"
+        _, calls = self._post()
+        self.assertEqual([c.args for c in calls], [("slack", self.REPORT, "", "")])
+        self.assertEqual(self._stored(), [(self.HOME, self.SLACK_THREAD, self.HIDDEN_CONTEXT)])
+
+    EARLY_REPORT = (
+        "1 critical issue will delay or block cluster upgrades · 4 open across 2 clusters\n\n"
+        "- critical · kube-system/istiod on prod-central — PodDisruptionBudget blocks drain. Allow at least 1 disruption."
+    )
+    EARLY_ITEM = "1. [new] id=urr-pdb.1 members=urr-pdb.1 location=proj/prod-central/kube-system/istiod covers=1 unreported=0"
+    LATER_REPORT = (
+        "1 new issue needs review · 5 open across 2 clusters\n\n"
+        "- major · billing/worker on staging-east — Deployment mounts a static key. Use Workload Identity."
+    )
+    LATER_ITEM = "1. [new] id=static-key.9 members=static-key.9 location=proj/staging-east/billing/worker covers=1 unreported=0"
+    ITEMS_HEADER = "\n\n[Queued item metadata for thread replies]\n"
+
+    def test_each_chat_leg_keeps_the_earlier_items_of_its_own_thread(self):
+        """Slack and Google Chat have a thread each. The earlier items come from the row of
+        the leg that is written, so a leg that got only the later card keeps none."""
+        os.environ["KAGE_SLACK_UX"] = "false"
+        early = {"severity": "critical", "text": "**kube-system/istiod** on `prod-central` — PodDisruptionBudget blocks drain"}
+        later = {"severity": "major", "text": "**billing/worker** on `staging-east` — Deployment mounts a static key"}
+        self._post_card(self.EARLY_REPORT, self.EARLY_ITEM, early)
+        card = {**self.CARD, "text": self.LATER_REPORT, "thread_context": self.LATER_REPORT + self.ITEMS_HEADER + self.LATER_ITEM, "rows": [later]}
+        profile = Path(os.environ["PLATFORM_AGENT_HOME"], "profiles", "platform")
+        session_kv_server.findings_nudge_card.save(session_kv_server.findings_nudge_card.card_path(profile), card)
+        self._post(report=self.LATER_REPORT, platforms=("slack", "google_chat"))
+        stored = {thread_id: report for _chat_id, thread_id, report in self._stored()}
+        self.assertIn("[id=urr-pdb.1 covers=1]", stored[self.SLACK_THREAD])
+        self.assertEqual(stored["spaces/AAA/threads/T1"], self.LATER_REPORT + self.ITEMS_HEADER + self.LATER_ITEM)
+
+    def _post_card(self, report, item, row):
+        """One nudge of the day: its card saved, then its report relayed."""
+        card = {**self.CARD, "text": report, "thread_context": report + self.ITEMS_HEADER + item, "rows": [row]}
+        profile = Path(os.environ["PLATFORM_AGENT_HOME"], "profiles", "platform")
+        session_kv_server.findings_nudge_card.save(session_kv_server.findings_nudge_card.card_path(profile), card)
+        return self._post(report=report)
+
+    def test_a_later_nudge_of_the_day_keeps_the_earlier_cards_items_in_the_threads_context(self):
+        """The thread and its one stored row are per day, and the card prints no id: a
+        later nudge that replaced the row left a reply or a click under the earlier card
+        with the later card's items."""
+        os.environ["KAGE_SLACK_UX"] = "false"
+        self._post_card(
+            self.EARLY_REPORT,
+            self.EARLY_ITEM,
+            {"severity": "critical", "text": "**kube-system/istiod** on `prod-central` — PodDisruptionBudget blocks drain"},
+        )
+        self._post_card(
+            self.LATER_REPORT,
+            self.LATER_ITEM,
+            {"severity": "major", "text": "**billing/worker** on `staging-east` — Deployment mounts a static key"},
+        )
+        ((chat_id, thread_id, stored),) = self._stored()
+        self.assertEqual((chat_id, thread_id), (self.HOME, self.SLACK_THREAD))
+        self.assertEqual(
+            stored,
+            self.LATER_REPORT
+            + self.ITEMS_HEADER
+            + self.LATER_ITEM
+            + "\n\n"
+            + session_kv_server.findings_nudge_card.EARLIER_HEADER
+            + "\n(message 1 before the newest)\n"
+            + "- critical · kube-system/istiod on prod-central — PodDisruptionBudget blocks drain. "
+            + "Allow at least 1 disruption. [id=urr-pdb.1 covers=1]",
+        )
+
+        # A nudge whose card is not to hand stores its text and still keeps the earlier items.
+        bare = "A findings nudge with no matching card file."
+        self._post(report=bare)
+        ((_chat, _thread, stored),) = self._stored()
+        self.assertTrue(stored.startswith(bare + "\n\n" + session_kv_server.findings_nudge_card.EARLIER_HEADER))
+        self.assertIn("[id=static-key.9 covers=1]", stored)
+        self.assertIn("(message 2 before the newest)\n- critical · kube-system/istiod", stored)
+
+        # Only the nudge keeps earlier items: another job's later report replaces what its thread stored.
+        with sqlite3.connect(temp_db_path) as conn, conn:
+            conn.execute("DELETE FROM incidents")
+        self._post(job_id="some-other-job")
+        self._post(report="A later report of the same job.", job_id="some-other-job")
+        self.assertEqual([row[2] for row in self._stored()], ["A later report of the same job."])
+
 class TestSlackAuditHeadline(unittest.TestCase):
     """With KAGE_SLACK_UX on, a fleet-audit report leads with a headline in Slack.
 
@@ -6676,7 +7272,7 @@ class TestSlackAuditHeadline(unittest.TestCase):
         self.assertEqual(text, self.FAILED.strip())
 
     def test_under_next_a_failed_audit_whose_card_did_not_post_goes_out_whole(self):
-        # A reply cannot bring the report back under next, so the line alone would lose it.
+        # A reply cannot bring the report back through the gateway, so the line alone would lose it.
         os.environ["KAGE_SLACK_UX"] = "1"
         os.environ["A2A_NOTIFY_PLATFORM"] = "slack"
         with patch.object(session_kv_server, "_post_audit_chat_via_gateway", return_value=None):
@@ -6784,7 +7380,7 @@ class TestSlackAuditHeadline(unittest.TestCase):
         self.assertEqual(via.call_args.args[0], "slack")
 
     def test_under_next_the_headline_card_goes_to_the_gateway_on_google_chat(self):
-        # The gateway lays the card out on Google Chat under next, as on Slack, and
+        # The gateway lays the card out on Google Chat, as on Slack, and
         # posts into its home space itself, so no home channel env is needed here.
         os.environ["KAGE_SLACK_UX"] = "1"
         os.environ["A2A_NOTIFY_PLATFORM"] = "google_chat"
@@ -6795,6 +7391,22 @@ class TestSlackAuditHeadline(unittest.TestCase):
         self.assertEqual(response.json()["status"], "delivered")
         self.assertEqual(calls, [])
         self.assertEqual(via.call_args.args[0], "google_chat")
+        chat, text = via.call_args.args[3:5]
+        self.assertEqual(chat["schema"], "kube-agents.chat/v1")
+        self.assertTrue(text)
+
+    def test_under_next_the_headline_card_goes_to_the_gateway_on_microsoft_teams(self):
+        # The gateway lays the card out on Teams, as on Google Chat, and posts
+        # into its home conversation itself.
+        os.environ["KAGE_SLACK_UX"] = "1"
+        os.environ["A2A_NOTIFY_PLATFORM"] = "teams"
+        with patch.object(
+            session_kv_server, "_post_audit_chat_via_gateway", return_value=session_kv_server.AuditPost("19:h@thread.tacv2;messageid=1")
+        ) as via:
+            response, calls = self._post(platforms=("teams",))
+        self.assertEqual(response.json()["status"], "delivered")
+        self.assertEqual(calls, [])
+        self.assertEqual(via.call_args.args[0], "teams")
         chat, text = via.call_args.args[3:5]
         self.assertEqual(chat["schema"], "kube-agents.chat/v1")
         self.assertTrue(text)
@@ -7421,7 +8033,7 @@ class TestFindingsQueueApi(unittest.TestCase):
         day = added["first_shown_at"][:10]
         self.assertEqual(
             self.client.get(f"/v1/findings/additions?day={day}").json(),
-            {"day": day, "critical": 0, "noncritical": 1},
+            {"day": day, "critical": 0, "noncritical": 1, "lines": [["probes-readiness", "acme-prod", "prod-eu"]]},
         )
 
     def test_the_first_report_marks_a_critical_addition(self):
@@ -7435,7 +8047,7 @@ class TestFindingsQueueApi(unittest.TestCase):
         day = added["first_shown_at"][:10]
         self.assertEqual(
             self.client.get(f"/v1/findings/additions?day={day}").json(),
-            {"day": day, "critical": 1, "noncritical": 0},
+            {"day": day, "critical": 1, "noncritical": 0, "lines": [["probes-readiness", "acme-prod", "prod-eu"]]},
         )
 
     def test_the_first_report_may_not_mark_a_dismissed_finding(self):
@@ -7941,6 +8553,21 @@ class TestDriftInject(unittest.TestCase):
             / "SKILL.md"
         )
         self.assertTrue(bundle.is_file(), f"{bundle} is named by the drift card and does not exist")
+
+    def test_the_card_titles_the_two_ways_out_as_the_buttons_read(self):
+        """slack_ux_incident turns each option's title into its button, so the card fixes the two usual ones.
+
+        The "What's wrong" section is a headline paragraph and a what-who-when
+        paragraph, which the drift layout shows under the headline, and "Why"
+        opens on the diff the layout's "diff" fold is named for.
+        """
+        card = session_kv_server._drift_task_body(self._payload())
+        self.assertIn("the revert is `Put Git's version back`", card)
+        self.assertIn("is `Keep it · update Git`", card)
+        self.assertIn("## What's wrong\n\n<object> on <cluster> was changed outside Git.\n\n<1-2 sentences:", card)
+        self.assertIn("## Why\n\n```diff\n- <field>:", card)
+        without = session_kv_server._drift_task_body_without_gitops(self._payload())
+        self.assertNotIn(session_kv_server.DRIFT_REVERT_TITLE, without)
 
     def test_the_card_handles_an_object_git_does_not_declare(self):
         """No declared state means no revert, and the card has to say so twice.
@@ -8671,6 +9298,78 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
         )
         self.assertEqual(polled["next_since_id"], polled["events"][-1]["id"])
 
+    def _ledger_row_aged(self, session_id, hours_ago):
+        """One suppressed row, dated `hours_ago` back in the ledger's own clock."""
+        row_id = session_kv_server.record_intercepted_event(
+            cluster="gke-1", namespace="prod", workload=session_id, object_uid=session_id,
+            object_kind="Pod", reason="BackOff", message="m", severity="Warning",
+            occurrences=1, notified=False, session_id=session_id,
+        )
+        with closing_db() as conn:
+            conn.execute(
+                "UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                (f"-{hours_ago} hours", row_id),
+            )
+            conn.commit()
+        return row_id
+
+    def test_intercepted_events_since_filters_the_newest_first_page(self):
+        for session_id, hours_ago in (("old-a", 72), ("old-b", 48), ("new-c", 1), ("new-d", 0)):
+            self._ledger_row_aged(session_id, hours_ago)
+        since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+
+        page = self.client.get(f"/v1/intercepted-events?since={since}&limit=1").json()
+        self.assertEqual([e["session_id"] for e in page["events"]], ["new-d"])
+        # `truncated` counts the window's rows only: one more inside it, two outside.
+        self.assertTrue(page["truncated"])
+        full = self.client.get(f"/v1/intercepted-events?since={since}&limit=10").json()
+        self.assertEqual([e["session_id"] for e in full["events"]], ["new-d", "new-c"])
+        self.assertFalse(full["truncated"])
+        self.assertEqual(full["next_since_id"], full["events"][0]["id"])
+        # Without `since` the page is what it always was.
+        self.assertEqual(len(self.client.get("/v1/intercepted-events?limit=10").json()["events"]), 4)
+
+    def test_intercepted_events_since_filters_the_cursor_page(self):
+        ids = {}
+        for session_id, hours_ago in (("old-a", 72), ("old-b", 48), ("new-c", 1), ("new-d", 0)):
+            ids[session_id] = self._ledger_row_aged(session_id, hours_ago)
+        since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+
+        first = self.client.get(f"/v1/intercepted-events?since_id=0&since={since}&limit=1").json()
+        self.assertEqual([e["session_id"] for e in first["events"]], ["new-c"])
+        self.assertTrue(first["truncated"])
+        self.assertEqual(first["next_since_id"], ids["new-c"])
+        rest = self.client.get(f"/v1/intercepted-events?since_id={first['next_since_id']}&since={since}&limit=1").json()
+        self.assertEqual([e["session_id"] for e in rest["events"]], ["new-d"])
+        self.assertFalse(rest["truncated"])
+        # An empty filtered page keeps the cursor where it was.
+        none = self.client.get(f"/v1/intercepted-events?since_id={ids['new-d']}&since={since}").json()
+        self.assertEqual(none, {"events": [], "truncated": False, "next_since_id": ids["new-d"]})
+        # Without `since` the cursor walk starts at the oldest row, as before.
+        self.assertEqual(
+            self.client.get("/v1/intercepted-events?since_id=0&limit=1").json()["events"][0]["session_id"], "old-a"
+        )
+
+    def test_intercepted_events_unpadded_since_is_normalised_before_the_compare(self):
+        """`strptime` takes `9:00:00`; the string compare against zero-padded `created_at`
+        would not (`'12' < '9:'`), so the route re-renders `since` before binding it."""
+        row_id = self._ledger_row_aged("noon", 0)
+        with closing_db() as conn:
+            conn.execute("UPDATE intercepted_events SET created_at = '2026-01-01 12:00:00' WHERE id = ?", (row_id,))
+            conn.commit()
+        for since in ("2026-01-01 9:00:00", "2026-01-01 09:00:00"):
+            with self.subTest(since=since):
+                page = self.client.get("/v1/intercepted-events", params={"since": since}).json()
+                self.assertEqual([e["session_id"] for e in page["events"]], ["noon"])
+
+    def test_intercepted_events_bad_since_is_a_400(self):
+        for bad in ("yesterday", "2026-11-16T00:00:00Z", "2026-11-16", "2026-13-01 00:00:00"):
+            with self.subTest(bad=bad):
+                response = self.client.get(f"/v1/intercepted-events?since={bad}")
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("YYYY-MM-DD HH:MM:SS", response.json()["detail"])
+        self.assertEqual(self.client.get("/v1/intercepted-events?since=2026-11-16 00:00:00").status_code, 200)
+
     def test_kanban_task_feeds_and_detail(self):
         # Before kanban.db exists: empty list feed with board=False, 404 on detail
         empty_sess = self.client.get("/v1/sessions/k8s-evt-1/tasks").json()
@@ -8721,6 +9420,19 @@ class TestReadOnlyActivityFeed(unittest.TestCase):
         self.assertEqual(len(detail["events"]), 1)
         self.assertEqual(len(detail["comments"]), 1)
         self.assertEqual(self.client.get("/v1/tasks/no-such-task").status_code, 404)
+
+    def test_init_db_adds_changed_paths_to_an_existing_post_merge_records(self):
+        import sqlite3
+
+        legacy_db = self.root / "legacy_post_merge.db"
+        with sqlite3.connect(legacy_db) as conn:
+            conn.execute("CREATE TABLE post_merge_records (url TEXT PRIMARY KEY, repo TEXT, number INTEGER)")
+            conn.execute("INSERT INTO post_merge_records VALUES ('u', 'r', 1)")
+        with patch.object(session_kv_server, "SESSION_KV_DB_PATH", str(legacy_db)):
+            session_kv_server.init_db()
+            session_kv_server.init_db()
+        with sqlite3.connect(legacy_db) as conn:
+            self.assertEqual(conn.execute("SELECT url, changed_paths FROM post_merge_records").fetchall(), [("u", None)])
 
     def test_init_db_adds_session_id_column_idempotently_to_legacy_ledger(self):
         import sqlite3
@@ -9715,6 +10427,9 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
         # test_worker_transcript.py; this test reads it through the wrapper).
         withheld = [
             "kubectl get secret db -o jsonpath='{.data.password}' | base64 -d",
+            # An escaped backslash before the newline is not a continuation, so
+            # the read on the next line is its own command.
+            "echo done\\\\\nkubectl get secret db -o yaml",
             "kubectl get secret db -o=go-template='{{.data.password}}'",
             "kubectl get secret db --output=go-template='{{index .data \"password\"}}'",
             "kubectl get secret db -o json | jq -r '.data.password | @base64d'",
@@ -9757,9 +10472,28 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
             "printf secret/db | xargs kubectl get -n prod -o yaml",
             "aws secretsmanager batch-get-secret-value --secret-id-list db",
             "gcloud secrets list | xargs -I{} gcloud secrets versions access latest --secret={}",
+            # a token print, and a dump of the environment (#5484)
+            "gcloud auth print-access-token",
+            "gcloud config config-helper --format=json",
+            "env | grep PATH",
+            "printenv GITHUB_TOKEN",
+            "kubectl exec deploy/api -- env",
+            "cat /proc/self/environ",
+            'echo "$(env)"',
+            "sh -c env arg0",
+            # another tool's token printer, and another language's print of its environment (#5803)
+            "gh auth token",
+            "kubectl create token builder",
+            # forms that the rule's second read withholds
+            "find . -exec true \\; -exec env \\;",
+            "env$(true)",
+            "python3 -c 'import os; print(os.environ)'",
+            # a service account's token from the metadata server
+            'curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
         ]
         served = [
             "kubectl get secrets -n kube-system",
+            'curl -s -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email',
             "kubectl get secret db -n prod --ignore-not-found",
             "kubectl get secrets -A 2>/dev/null",
             "kubectl get secrets -n prod | wc -l",
@@ -9775,6 +10509,12 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
             "az keyvault secret list --vault-name kv",
             "kubectl exec deploy/api -- cat /opt/data/report.txt",
             "kubectl exec deploy/secrets-api -- cat /opt/data/report.txt",
+            "gcloud auth list",
+            "env FOO=1 python3 x.py",
+            "printenv HOME",
+            "kubectl get pods -n env",
+            "gh auth status",
+            "python3 -c 'import os; print(os.environ[\"HOME\"])'",
         ]
         for cmd in withheld:
             with self.subTest(cmd=cmd):
@@ -9863,6 +10603,59 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
             [session_kv_server.WORKER_STEP_WITHHELD, "pod-a Running", session_kv_server.WORKER_STEP_WITHHELD],
         )
         self.assertNotIn(secret_val, json.dumps(steps))
+
+    def test_a_secret_read_after_an_even_backslash_run_is_withheld(self):
+        # The read sits on its own line after an escaped backslash; the fold
+        # used to join it onto the line above, so its output was served.
+        secret_val = "even-run-secret-hunter2-value"
+        read_args = json.dumps({"command": "echo done\\\\\nkubectl get secret db -o yaml"})
+        self._write_profile_store(
+            "platform",
+            [
+                ("sess-even", "user", "work kanban task t_d1c3323e", None, None, 101.0, None, None),
+                ("sess-even", "assistant", None, None, [{"id": "c1", "function": {"name": "terminal", "arguments": read_args}}], 102.0, None, None),
+                ("sess-even", "tool", f"done\\\ndata:\n  password: {secret_val}\n", "terminal", None, 103.0, None, "c1"),
+            ],
+            with_tool_call_id=True,
+        )
+        steps = self.client.get("/v1/tasks/t_d1c3323e").json()["steps"]
+        self.assertEqual([s["preview"] for s in steps if s["kind"] == "tool_result"], [session_kv_server.WORKER_STEP_WITHHELD])
+        self.assertNotIn(secret_val, json.dumps(steps))
+
+    def test_a_token_print_and_an_environment_dump_are_withheld(self):
+        # The output of `gcloud auth print-access-token` and of `env` is the
+        # credential itself; the feed withholds it whatever shape it has.
+        token_val = "opaque-token-with-no-known-shape-0042"
+        print_args = json.dumps({"command": "gcloud auth print-access-token"})
+        dump_args = json.dumps({"command": "env | sort"})
+        self._write_profile_store(
+            "platform",
+            [
+                ("sess-print", "user", "work kanban task t_d1c3323e", None, None, 101.0, None, None),
+                (
+                    "sess-print",
+                    "assistant",
+                    None,
+                    None,
+                    [
+                        {"id": "c1", "function": {"name": "terminal", "arguments": print_args}},
+                        {"id": "c2", "function": {"name": "terminal", "arguments": dump_args}},
+                    ],
+                    102.0,
+                    None,
+                    None,
+                ),
+                ("sess-print", "tool", f"{token_val}\n", "terminal", None, 103.0, None, "c1"),
+                ("sess-print", "tool", f"HOME=/root\nSERVICE_CREDENTIAL={token_val}\n", "terminal", None, 104.0, None, "c2"),
+            ],
+            with_tool_call_id=True,
+        )
+        steps = self.client.get("/v1/tasks/t_d1c3323e").json()["steps"]
+        self.assertEqual(
+            [s["preview"] for s in steps if s["kind"] == "tool_result"],
+            [session_kv_server.WORKER_STEP_WITHHELD, session_kv_server.WORKER_STEP_WITHHELD],
+        )
+        self.assertNotIn(token_val, json.dumps(steps))
 
     def test_steps_truncated_is_true_when_sql_row_window_clips_older_rows(self):
         rows: list[tuple] = [
@@ -10797,6 +11590,10 @@ class TestCardStop(unittest.TestCase):
         self.addCleanup(modules.stop)
         os.environ["SESSION_KV_API_KEY"] = API_KEY
         self.addCleanup(lambda: os.environ.pop("SESSION_KV_API_KEY", None))
+        # Each test is its own conversation's stops: no joined result carries
+        # over from another test's stop on the same session (#5528).
+        session_kv_server._card_stop_flights.clear()
+        self.addCleanup(session_kv_server._card_stop_flights.clear)
         self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
 
     # -- the stub Hermes ---------------------------------------------------
@@ -11219,14 +12016,201 @@ class TestCardStop(unittest.TestCase):
         body = self.stop().json()
         self.assertEqual((body["stopped"], body["rounds"], self.sleeps), ([], 0, []))
 
-    def test_a_second_call_stops_nothing(self):
+    def test_a_second_call_past_the_join_window_stops_nothing(self):
         self.the_tree()
         first = self.stop().json()
         self.assertEqual(len(first["stopped"]), 4)
-        second = self.stop()
+        with patch.object(session_kv_server, "CARD_STOP_JOIN_WINDOW_S", 0.0):
+            second = self.stop()
         self.assertEqual(second.status_code, 200)
         self.assertEqual(second.json()["stopped"], [])
         self.assertEqual(second.json()["rounds"], 0)
+        self.assertNotIn("joined", second.json())
+
+    def test_a_second_call_inside_the_join_window_gets_the_first_answer(self):
+        # #5528: the gateway's card-stop control and the bridge's cancel
+        # archive both stop one session; the later one must not read
+        # "stopped 0" against the cards the earlier one stopped.
+        # Filed a while before the stop, as real cards are: one filed in the
+        # stop's own second counts as possibly new (whole-second stamps).
+        self.card("t_a", "ready", session=self.SESSION, created=time.time() - 10)
+        self.card("t_b", "todo", session=self.SESSION, created=time.time() - 10)
+        first = self.stop().json()
+        self.assertEqual(self.stopped_ids(first), ["t_a", "t_b"])
+        second = self.stop()
+        self.assertEqual(second.status_code, 200)
+        body = second.json()
+        self.assertTrue(body["joined"])
+        self.assertEqual(self.stopped_ids(body), self.stopped_ids(first))
+        self.assertNotIn("joined", first)
+
+    def test_a_card_filed_after_the_first_stop_began_gets_a_fresh_stop(self):
+        # The planner's correction to #5528: a joined answer is stale once the
+        # conversation has a card the first scan could not have seen.
+        self.the_tree()
+        first = self.stop().json()
+        self.card("t_new", "running", session=self.SESSION, created=time.time() + 1)
+        second = self.stop().json()
+        self.assertNotIn("joined", second)
+        self.assertEqual(self.stopped_ids(second), ["t_new"])
+        self.assertEqual(self.status("t_new"), "archived")
+        self.assertNotIn("t_new", self.stopped_ids(first))
+
+    def test_a_card_filed_in_the_same_second_the_first_stop_began_gets_a_fresh_stop(self):
+        # Hermes stamps created_at in whole seconds, so a card filed just
+        # after the first scan began can carry a stamp below it. It is open,
+        # and an open card after a complete stop is new: a fresh stop.
+        import math
+
+        self.the_tree()
+        first_stamp = math.floor(time.time())
+        self.stop()
+        self.card("t_same_second", "running", session=self.SESSION, created=first_stamp)
+        second = self.stop().json()
+        self.assertNotIn("joined", second)
+        self.assertEqual(self.stopped_ids(second), ["t_same_second"])
+
+    def test_a_done_card_filed_just_before_the_first_stop_still_joins(self):
+        # As verify_card_stop.py runs it against real Hermes: an earlier
+        # answer's card, done, filed in the first stop's own second. It is
+        # not open, so a second stop at once joins the first.
+        self.card("t_earlier", "done", session=self.SESSION, created=time.time())
+        first = self.stop().json()
+        second = self.stop().json()
+        self.assertTrue(second.get("joined"), second)
+        self.assertEqual(second["settled"], first["settled"])
+
+    def test_concurrent_stops_for_one_conversation_scan_once_and_answer_alike(self):
+        import threading as _threading
+
+        release, entered = _threading.Event(), _threading.Event()
+        calls = []
+
+        def run(deadline=None):
+            calls.append(1)
+            entered.set()
+            release.wait(5)
+            return {"session_id": self.SESSION, "stopped": [{"id": "t_1"}]}
+
+        out = {}
+
+        def caller(name):
+            out[name] = session_kv_server._card_stop_single_flight(self.SESSION, self.CONVERSATION, run)
+
+        a = _threading.Thread(target=caller, args=("a",))
+        a.start()
+        self.assertTrue(entered.wait(5))
+        b = _threading.Thread(target=caller, args=("b",))
+        b.start()
+        time.sleep(0.2)
+        release.set()
+        a.join(5)
+        b.join(5)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(out["a"]["stopped"], out["b"]["stopped"])
+        self.assertNotIn("joined", out["a"])
+        self.assertTrue(out["b"]["joined"])
+
+    def test_a_partial_first_stop_is_never_reused(self):
+        # A card archived mid-claim (unresolved) may still get a worker: the
+        # second stop runs afresh rather than repeating a partial answer.
+        self.card("t_claimed", "running", session=self.SESSION, created=time.time() - 10)
+        first = self.stop().json()
+        self.assertEqual([c["id"] for c in first["unresolved"]], ["t_claimed"])
+        second = self.stop().json()
+        self.assertNotIn("joined", second)
+
+    def test_joining_a_running_stop_rescans_when_a_card_was_filed_since(self):
+        import threading as _threading
+
+        release, entered = _threading.Event(), _threading.Event()
+        calls = []
+
+        def run(deadline=None):
+            calls.append(1)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(5)
+            return {"session_id": self.SESSION, "stopped": [{"id": f"t_{len(calls)}"}]}
+
+        out = {}
+
+        def caller(name):
+            out[name] = session_kv_server._card_stop_single_flight(self.SESSION, self.CONVERSATION, run)
+
+        with patch.object(session_kv_server, "_card_stop_tree_has_open_card", lambda *a: True):
+            a = _threading.Thread(target=caller, args=("a",))
+            a.start()
+            self.assertTrue(entered.wait(5))
+            b = _threading.Thread(target=caller, args=("b",))
+            b.start()
+            time.sleep(0.2)
+            release.set()
+            a.join(5)
+            b.join(5)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("joined", out["b"])
+
+    def test_a_join_and_its_own_stop_share_one_deadline(self):
+        # A call that joins a running stop whose answer can't be reused stops
+        # for itself on what is left of its own deadline, not a fresh one, so
+        # the whole call stays inside CARD_STOP_JOIN_WORST_CASE_S.
+        import threading as _threading
+
+        clock = [1000.0]
+        release, entered = _threading.Event(), _threading.Event()
+        deadlines = []
+
+        def run(deadline=None):
+            deadlines.append(deadline)
+            if len(deadlines) == 1:
+                entered.set()
+                release.wait(5)
+                return {"session_id": self.SESSION, "stopped": [], "unresolved": [{"id": "t_1"}]}
+            return {"session_id": self.SESSION, "stopped": [{"id": "t_1"}]}
+
+        out = {}
+
+        def caller(name):
+            out[name] = session_kv_server._card_stop_single_flight(self.SESSION, self.CONVERSATION, run)
+
+        with patch.object(session_kv_server, "_card_stop_clock", lambda: clock[0]):
+            a = _threading.Thread(target=caller, args=("a",))
+            a.start()
+            self.assertTrue(entered.wait(5))
+            clock[0] = 1005.0
+            b = _threading.Thread(target=caller, args=("b",))
+            b.start()
+            time.sleep(0.2)
+            clock[0] = 1015.0
+            release.set()
+            a.join(5)
+            b.join(5)
+        deadline = session_kv_server.CARD_STOP_DEADLINE_S
+        self.assertEqual(deadlines, [1000.0 + deadline, 1005.0 + deadline])
+        self.assertNotIn("joined", out["b"])
+
+    def test_a_joined_stop_answers_inside_the_bridges_timeout(self):
+        # The bridge's POST bound, DefaultCardStopTimeout in
+        # a2a/hermes-bridge/cardstop.go (35 s), must cover a joined stop.
+        self.assertLess(session_kv_server.CARD_STOP_JOIN_WORST_CASE_S, 35.0)
+
+    def test_a_truncated_tree_read_counts_as_a_new_card(self):
+        self.card("t_a", "ready", session=self.SESSION, created=time.time() - 10)
+        truncated = session_kv_server._CardTree({}, [], True)
+        with patch.object(session_kv_server, "_collect_card_tree", lambda *a, **k: truncated):
+            self.assertTrue(session_kv_server._card_stop_tree_has_open_card(self.SESSION, self.CONVERSATION))
+
+    def test_another_conversation_never_joins(self):
+        calls = []
+
+        def run(deadline=None):
+            calls.append(1)
+            return {"stopped": []}
+
+        session_kv_server._card_stop_single_flight(self.SESSION, "slack:C1/1", run)
+        session_kv_server._card_stop_single_flight(self.SESSION, "slack:C1/2", run)
+        self.assertEqual(len(calls), 2)
 
     def test_the_set_is_capped_and_says_so(self):
         import sqlite3
@@ -12036,6 +13020,21 @@ class TestBoardAction(unittest.TestCase):
     def act(self, action, tasks, by="Jayanti"):
         return self.client.post("/v1/board/actions", json={"action": action, "tasks": tasks, "by": by})
 
+    def test_a_dial_action_is_the_dials_and_touches_no_card(self):
+        seen = []
+
+        def handle(action, payload):
+            seen.append((action, payload.get("user"), payload.get("level")))
+            return {"action": action, "ok": True, "message": "Set to Explain."}
+
+        self.card("t_a", "blocked")
+        with patch.object(session_kv_server.dial_state, "handle", handle):
+            response = self.client.post("/v1/board/actions", json={"action": "dial.level", "user": "U0ADMIN01", "level": "explain"})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"action": "dial.level", "ok": True, "message": "Set to Explain."})
+        self.assertEqual(seen, [("dial.level", "U0ADMIN01", "explain")])
+        self.assertEqual((self.calls, self.status("t_a")), ([], "blocked"))
+
     def test_retry_unblocks_a_blocked_card(self):
         self.card("t_a", "blocked", "Investigate payments-api")
         response = self.act("retry", ["t_a"])
@@ -12284,6 +13283,12 @@ class TestDriftBacklog(unittest.TestCase):
         body = self.client.get("/healthz").json()
         self.assertIn(session_kv_server.DRIFT_BACKLOG_FEATURE, body["features"])
 
+    def test_healthz_advertises_that_it_reads_the_own_release_marks(self):
+        """The detector sends a live own-release record to the digest route
+        only when it reads this, so the name is part of the contract."""
+        body = self.client.get("/healthz").json()
+        self.assertIn("drift-own-release", body["features"])
+
     def test_a_backlog_record_is_recorded_with_no_session_quota_or_turn(self):
         with patch.object(session_kv_server, "trigger_agent_troubleshooter") as trigger:
             response = self._post()
@@ -12371,6 +13376,26 @@ class TestDriftBacklog(unittest.TestCase):
         self.addCleanup(enabled.stop)
         self.addCleanup(off.stop)
 
+    def test_the_digest_takes_a_configured_home_ahead_of_a_learned_one(self):
+        # Slack's home on the CR, Chat's only learned: the digest goes to Slack.
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        with open(os.path.join(directory, chat_notify.GCHAT_HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write("spaces/AAA\n")
+        with open(os.path.join(directory, chat_notify.HOME_FILE_KEY), "w", encoding="utf-8") as handle:
+            handle.write("")
+        self._burst()
+        sent = []
+        with patch.object(chat_notify, "HOME_FILE_DIR", directory), \
+             patch.dict(os.environ, {chat_notify.NOTIFY_PLATFORM_ENV: "slack",
+                                     chat_notify.NOTIFY_CONVERSATIONS_ENV: "google_chat,slack"}), \
+             patch.object(session_kv_server, "MANAGED_CONFIG_PATH", "/nonexistent/kube-agents-test-absent.yaml"), \
+             patch.object(session_kv_server, "CONFIG_PATH", "/nonexistent/kube-agents-test-absent.yaml"), \
+             patch.object(session_kv_server, "_send_drift_backlog_digest",
+                          side_effect=lambda platform, _message: sent.append(platform) or True):
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        self.assertEqual(sent, ["slack"])
+
     def test_one_digest_names_the_count_and_the_principals(self):
         self._chat()
         for i in range(7):
@@ -12388,6 +13413,432 @@ class TestDriftBacklog(unittest.TestCase):
         by_principal = {r["principal"]: r["backlog"] for r in self._rows()}
         self.assertEqual(by_principal["installer@example.com"], session_kv_server.DRIFT_BACKLOG_DIGESTED)
         self.assertEqual(by_principal["ada@example.com"], session_kv_server.DRIFT_BACKLOG_CARDED)
+
+    RELEASE_RECORD = {"version": "v1", "namespace": "kubeagents-system", "resource": "secrets"}
+    # An object no other row of a test names, for the row a digest asks a person to review.
+    REVIEWED = {"group": "apps", "version": "v1", "namespace": "payments", "resource": "deployments", "name": "ledger"}
+
+    def _own(self, insert_id, principal="installer@example.com", kind="release", **overrides):
+        """A live write the detector marked as kube-agents' own."""
+        return self._post(insert_id=insert_id, principal=principal, backlog=False, own_release=kind, **overrides)
+
+    def _upgrade_start(self, principal="installer@example.com", revision="12", insert_id="", **overrides):
+        """The create of Helm's record Secret for a new revision: the start of an upgrade."""
+        record = dict(self.RELEASE_RECORD, name=f"sh.helm.release.v1.kube-agents.v{revision}")
+        return self._own(
+            insert_id or f"start-{principal}-{revision}",
+            principal,
+            verb="create",
+            resource=record,
+            own_release_revision=revision,
+            **overrides,
+        )
+
+    def _upgrade_end(self, principal="installer@example.com", revision="12", insert_id="", **overrides):
+        """Helm's update of that Secret: the end of the upgrade, deployed or failed."""
+        record = dict(self.RELEASE_RECORD, name=f"sh.helm.release.v1.kube-agents.v{revision}")
+        return self._own(
+            insert_id or f"end-{principal}-{revision}",
+            principal,
+            verb="update",
+            resource=record,
+            own_release_revision_end=revision,
+            **overrides,
+        )
+
+    UPGRADE_LINE = "Helm upgrade: installer@example.com started revision {revision} of release kubeagents-system/kube-agents at {started} UTC."
+
+    def _digest(self):
+        """Post the pending rows' digest and return the chat message, or None when none was posted."""
+        with patch.object(session_kv_server.subprocess, "run") as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        return run.call_args.args[0][-1] if run.called else None
+
+    def _marks(self):
+        return {r["object_uid"]: r["backlog"] for r in self._rows()}
+
+    def _wait_for_triggers(self, count):
+        deadline = time.monotonic() + 5
+        while self.trigger.call_count < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.trigger.call_count, count)
+
+    def _drift_sent(self):
+        return self.client.get("/v1/alert-quota").json()["severities"][session_kv_server.DRIFT_QUOTA_KEY]["sent"]
+
+    def test_an_upgrade_window_digests_its_principals_own_release_rows(self):
+        """A principal that started a Helm upgrade has its own-release rows in
+        one digest that names the upgrade and spends nothing. A second
+        principal's own-release row in the same burst has no upgrade behind it
+        and is carded."""
+        self._chat()
+        self._upgrade_start()
+        for i in range(4):
+            self._own(f"own-{i}")
+        self._own("ada-own", principal="ada@example.com")
+        message = self._digest()
+        self.assertIn(
+            "5 changes touched only kube-agents' own objects while a Helm upgrade by the same principal was under way", message
+        )
+        self.assertIn(", so they are listed here instead of triaged one card each.\n", message)
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
+        self.assertNotIn("late", message)
+        self.assertIn("installer@example.com (5)", message)
+        self.assertNotIn("ada@example.com", message)
+        marks = self._marks()
+        self.assertEqual(marks.pop("ada-own"), session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self._wait_for_triggers(1)
+        self.assertEqual(self._drift_sent(), 1)
+
+    def test_own_release_rows_with_no_upgrade_are_carded_whatever_their_count(self):
+        """Where a write lands does not show that an upgrade made it: a live
+        burst on kube-agents' own objects with no Helm upgrade is a person's
+        burst. Late rows on the same objects keep the rule of three, as an
+        install's burst did before the detector could mark them."""
+        self._chat()
+        for i in range(4):
+            self._own(f"own-{i}")
+        for i in range(3):
+            self._post(insert_id=f"late-{i}", principal="bob@example.com", own_release="release")
+        # A live one by the principal whose late rows are a burst: still a card.
+        self._own("bob-live", principal="bob@example.com")
+        message = self._digest()
+        self.assertIn("3 changes reached drift detection late", message)
+        self.assertIn("bob@example.com (3)", message)
+        self.assertNotIn("installer@example.com", message)
+        marks = self._marks()
+        self.assertEqual({marks[f"late-{i}"] for i in range(3)}, {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self.assertEqual({marks[f"own-{i}"] for i in range(4)}, {session_kv_server.DRIFT_BACKLOG_CARDED})
+        self.assertEqual(marks["bob-live"], session_kv_server.DRIFT_BACKLOG_CARDED)
+        self._wait_for_triggers(5)
+        self.assertEqual(self._drift_sent(), 5)
+
+    def test_a_window_covers_only_the_principal_that_opened_it(self):
+        self._chat()
+        self._upgrade_start()
+        for i in range(3):
+            self._own(f"ada-{i}", principal="ada@example.com")
+        message = self._digest()
+        self.assertIn(
+            "1 change touched only kube-agents' own objects while a Helm upgrade by the same principal was under way, "
+            "so it is listed here instead of triaged on a card of its own.",
+            message,
+        )
+        self.assertNotIn("ada@example.com", message)
+        marks = self._marks()
+        self.assertEqual(marks.pop("start-installer@example.com-12"), session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_CARDED})
+        self._wait_for_triggers(3)
+
+    def test_a_window_runs_from_the_start_of_the_upgrade_to_its_end(self):
+        """The window is the upgrade itself, by the time each change was made:
+        from Helm's create of the release record to its update of it. A change
+        before the start or after the end is a person's, and is carded: the
+        hand fix after a failed upgrade is what a drift alert is for. The
+        start and the end are read from the ledger, so they need not be in the
+        same digest as the row."""
+        self._chat()
+        self._own("before", timestamp="2026-09-20T10:59:00Z")
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:00:00"), self._digest())
+        self.assertEqual(self._marks()["before"], session_kv_server.DRIFT_BACKLOG_CARDED)
+        self._wait_for_triggers(1)
+
+        self._own("during-live", timestamp="2026-09-20T11:04:00Z")
+        self._post(insert_id="during-late", principal="installer@example.com", own_release="release", timestamp="2026-09-20T11:04:30Z")
+        self._upgrade_end(timestamp="2026-09-20T11:05:00Z")
+        self._own("same-second-as-the-end", timestamp="2026-09-20T11:05:01Z")
+        self._own("after-the-end", timestamp="2026-09-20T11:05:30Z")
+        message = self._digest()
+        self.assertIn("4 changes touched only kube-agents' own objects", message)
+        marks = self._marks()
+        self.assertEqual(marks.pop("after-the-end"), session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(marks.pop("before"), session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self._wait_for_triggers(2)
+
+    def test_a_window_with_no_end_seen_closes_after_its_longest_time(self):
+        """A failed or killed upgrade may never update its record. The window
+        then closes on its own, and an end of another revision does not close
+        it early."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(revision="11", timestamp="2026-09-20T11:00:02Z")
+        self._own("inside", timestamp="2026-09-20T11:14:00Z")
+        self._own("past-the-window", timestamp="2026-09-20T11:15:30Z")
+        self._own("no-time", timestamp="")
+        message = self._digest()
+        self.assertIn("3 changes touched only kube-agents' own objects", message)
+        marks = self._marks()
+        self.assertEqual(marks["inside"], session_kv_server.DRIFT_BACKLOG_DIGESTED)
+        self.assertEqual(marks["past-the-window"], session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(marks["no-time"], session_kv_server.DRIFT_BACKLOG_CARDED)
+        self._wait_for_triggers(2)
+
+    def test_a_later_update_of_an_old_record_does_not_stretch_its_upgrade(self):
+        """Helm updates a revision's record twice: when its upgrade ends, and
+        again when the next upgrade supersedes it. The first one is the end.
+        A change by hand between two upgrades is then outside both, and is
+        carded, and each row names the upgrade it was made in."""
+        self._chat()
+        self._upgrade_start(revision="9", timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(revision="9", timestamp="2026-09-20T11:01:00Z")
+        self._own("by-hand-between", timestamp="2026-09-20T11:05:00Z")
+        self._upgrade_start(revision="10", timestamp="2026-09-20T11:10:00Z")
+        self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
+        self._upgrade_end(revision="9", insert_id="superseded", timestamp="2026-09-20T11:11:00Z")
+        self._upgrade_end(revision="10", timestamp="2026-09-20T11:12:00Z")
+        message = self._digest()
+        self.assertIn("6 changes touched only kube-agents' own objects", message)
+        # In the order they ran, which the revisions' text order is not.
+        self.assertEqual(
+            [line for line in message.split("\n") if line.startswith("Helm upgrade: ")],
+            [
+                self.UPGRADE_LINE.format(revision="9", started="2026-09-20 11:00:00"),
+                self.UPGRADE_LINE.format(revision="10", started="2026-09-20 11:10:00"),
+            ],
+        )
+        marks = self._marks()
+        self.assertEqual(marks.pop("by-hand-between"), session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self._wait_for_triggers(1)
+
+    def test_an_update_from_before_the_create_does_not_end_the_upgrade(self):
+        """A revision's record can be made again after it was removed, as the
+        eval fixture does on each repetition. The update that ended the
+        earlier one is before this create, so it is not this upgrade's end."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._upgrade_end(timestamp="2026-09-20T11:01:00Z")
+        self._upgrade_start(insert_id="made-again", timestamp="2026-09-20T11:10:00Z")
+        self._own("in-the-second", timestamp="2026-09-20T11:10:30Z")
+        self.assertIn("4 changes touched only kube-agents' own objects", self._digest())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        time.sleep(0.05)
+        self.trigger.assert_not_called()
+
+    def test_a_row_inside_two_upgrades_names_the_newer(self):
+        """An upgrade with no end seen stays open for its longest time, so a
+        second one can start inside it. A row made in both is the second's."""
+        self._chat()
+        self._upgrade_start(timestamp="2026-09-20T11:00:00Z")
+        self._digest()
+        self._upgrade_start(revision="13", timestamp="2026-09-20T11:10:00Z")
+        self._digest()
+        self._own("in-both", timestamp="2026-09-20T11:11:00Z")
+        message = self._digest()
+        self.assertIn(self.UPGRADE_LINE.format(revision="13", started="2026-09-20 11:10:00"), message)
+        self.assertNotIn("revision 12", message)
+
+    def test_crd_rows_need_no_upgrade_and_keep_the_count_rule(self):
+        """The installer applies the CRDs before Helm starts, so no upgrade is
+        asked of them; one principal's lone CRD write is still carded."""
+        self._chat()
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._own("ada-crd", principal="ada@example.com", kind="crd")
+        message = self._digest()
+        self.assertIn(
+            "3 changes were made to kube-agents' own CRDs, as its installer makes them before an upgrade, so they are",
+            message,
+        )
+        self.assertNotIn("Helm upgrade:", message)
+        marks = self._marks()
+        self.assertEqual(marks.pop("ada-crd"), session_kv_server.DRIFT_BACKLOG_CARDED)
+        self.assertEqual(set(marks.values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        self._wait_for_triggers(1)
+
+    def test_a_digest_of_several_causes_says_the_point_first_and_one_cause_a_line(self):
+        """The first line alone says what the message is. Each cause then has
+        its own line, the one a person has to act on first, and each agrees in
+        number with its own count."""
+        self._chat()
+        self._burst()
+        self._upgrade_start()
+        self._own("own-0")
+        for i in range(3):
+            self._own(f"crd-{i}", kind="crd")
+        self._own("ada-own", principal="ada@example.com", resource=self.REVIEWED)
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
+        lines = message.split("\n")
+        self.assertEqual(
+            lines[:6],
+            [
+                "🗂️ **Drift backlog:** 9 changes: they are listed here instead of triaged one card each; 1 needs review.",
+                "1 touched kube-agents' own objects with no Helm upgrade by the same principal seen under way and "
+                "got no drift alert (today's limit is spent, or the alert could not be recorded).",
+                "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1",
+                f"3 reached drift detection late (they queued before it started pulling, or waited over {wait}).",
+                "3 were made to kube-agents' own CRDs, as its installer makes them before an upgrade.",
+                "2 touched only kube-agents' own objects while a Helm upgrade by the same principal was under way.",
+            ],
+        )
+        self.assertTrue(lines[6].startswith("Helm upgrade: "))
+        # The row to review is named once, on its own line, and not among the rest.
+        [including] = [line for line in lines if line.startswith("Including: ")]
+        self.assertNotIn("payments/deployments/ledger", including)
+        time.sleep(0.05)
+        self.trigger.assert_not_called()
+
+    def test_a_card_of_several_causes_keeps_the_lines_that_explain_them_together(self):
+        self._headless()
+        self._burst()
+        self._upgrade_start()
+        self._own("own-0")
+        self._own("ada-own", principal="ada@example.com", resource=self.REVIEWED)
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)), \
+             patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        argv = run.call_args.args[0]
+        body = argv[argv.index("--body") + 1].split("\n")
+        self.assertEqual(body[0], "6 changes; 1 needs review:")
+        self.assertTrue(body[1].startswith("1 touched kube-agents' own objects with no Helm upgrade by the same"))
+        self.assertEqual(body[2], "Review: ada@example.com changed payments/deployments/ledger on prod-us-east1")
+        self.assertEqual(body[5], self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"))
+        self.assertEqual(body[6], session_kv_server.DRIFT_BACKLOG_BOARD_REMARK)
+
+    def test_an_own_release_row_the_ceiling_refuses_is_named_as_having_no_upgrade(self):
+        self._chat()
+        for i in range(3):
+            self._own(f"own-{i}")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        lines = message.split("\n")
+        self.assertEqual(
+            lines[0],
+            "🗂️ **Drift backlog:** 3 changes touched kube-agents' own objects with no Helm upgrade by the same "
+            "principal seen under way and got no drift alert (today's limit is spent, or the alert could not be "
+            "recorded), so they are listed here instead of triaged one card each.",
+        )
+        # The ledger does not say why a row was digested, so the digest names the rows to review itself.
+        one = "installer@example.com changed prod/deployments/checkout on prod-us-east1"
+        self.assertEqual(lines[1], "Review: " + ", ".join([one] * 3))
+        self.assertFalse([line for line in lines if line.startswith("Including: ")])
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_DIGESTED})
+        time.sleep(0.05)
+        self.trigger.assert_not_called()
+
+    def test_an_oversize_payload_whose_join_failed_keeps_its_own_reason(self):
+        self._chat()
+        owners = [{"manager": "helm", "fields": ["x" * session_kv_server.DRIFT_BACKLOG_PAYLOAD_MAX_CHARS]}]
+        self._own("crd-0", kind="crd", owners=owners, join="failed", lookup_error="forbidden")
+        stored = json.loads(self._rows()[0]["payload"])
+        self.assertEqual((stored["join"], stored["lookup_error"]), ("failed", "forbidden"))
+
+    def test_a_row_carded_as_a_persons_does_not_count_toward_the_three(self):
+        """Two changes by hand to kube-agents' objects get a card each. A CRD
+        edit and a late row by the same person are then two rows, and are
+        carded too: the first two are no burst that a digest speaks for."""
+        self._chat()
+        self._own("hand-0")
+        self._own("hand-1")
+        self._own("crd-alone", kind="crd")
+        self._post(insert_id="late-alone", principal="installer@example.com")
+        self.assertIsNone(self._digest())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_CARDED})
+        self._wait_for_triggers(4)
+
+    def test_a_time_no_window_can_be_reckoned_from_is_no_time(self):
+        """A time at the edge of what a datetime holds would raise in the
+        window arithmetic, and the rows would stay pending for good."""
+        self._chat()
+        self._upgrade_start(timestamp="9999-12-31T23:59:59Z")
+        self._upgrade_start(revision="13", insert_id="first-year", timestamp="0001-01-01T00:00:00Z")
+        self._own("own-0", timestamp="9999-12-31T23:59:59+14:00")
+        self.assertIsNone(self._digest())
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_CARDED})
+        self._wait_for_triggers(3)
+
+    def test_the_review_line_is_capped_as_the_digests_objects_are(self):
+        self._chat()
+        count = session_kv_server.DRIFT_BACKLOG_MAX_OBJECTS + 2
+        for i in range(count):
+            self._own(f"own-{i}")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        one = "installer@example.com changed prod/deployments/checkout on prod-us-east1"
+        named = ", ".join([one] * session_kv_server.DRIFT_BACKLOG_MAX_OBJECTS)
+        self.assertIn(f"\nReview: {named}, and 2 more\n", message)
+
+    def test_one_late_row_the_ceiling_refuses_is_worded_as_one(self):
+        self._chat()
+        self._post(insert_id="alone")
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 1)):
+            message = self._digest()
+        wait = session_kv_server.DRIFT_BACKLOG_MAX_WAIT_TEXT
+        self.assertIn(
+            f"1 change reached drift detection late (it queued before the detector started pulling, or waited over {wait}), "
+            "so it is listed here instead of triaged on a card of its own.",
+            message,
+        )
+        self.assertNotIn("Review:", message)
+
+    def test_an_oversize_own_release_payload_keeps_its_marks(self):
+        self._chat()
+        padding = "x" * session_kv_server.DRIFT_BACKLOG_PAYLOAD_MAX_CHARS
+        self._upgrade_start(summary=padding)
+        self._own("own-0", summary=padding)
+        self.assertEqual(
+            sorted(r["payload"] for r in self._rows()),
+            [
+                '{"own_release": "release", "own_release_revision": "12", "timestamp": "2026-09-20T11:04:07Z"}',
+                '{"own_release": "release", "timestamp": "2026-09-20T11:04:07Z"}',
+            ],
+        )
+        message = self._digest()
+        self.assertIn("2 changes touched only kube-agents' own objects while a Helm upgrade", message)
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), message)
+
+    def test_an_oversize_own_release_payload_loses_only_its_field_ownership(self):
+        """A joined record's field ownership is what grows with the object. A
+        row stored without it still makes a card that says who changed what."""
+        self._chat()
+        owners = [{"manager": "helm", "fields": ["x" * session_kv_server.DRIFT_BACKLOG_PAYLOAD_MAX_CHARS]}]
+        self._own("crd-0", kind="crd", owners=owners)
+        [row] = self._rows()
+        stored = json.loads(row["payload"])
+        self.assertNotIn("owners", stored)
+        self.assertEqual(stored, {k: v for k, v in dict(self.PAYLOAD, **stored).items() if k != "owners"})
+        self.assertEqual(stored["principal"], "installer@example.com")
+        # The join read the ownership; the row does not hold it. A card that
+        # said "read, and no managedFields entries" would state that nothing
+        # manages an object the installer's apply owns.
+        self.assertNotIn("lookup_error", stored)
+        ownership = session_kv_server._drift_ownership_block(stored)
+        self.assertTrue(ownership.startswith("- **Field ownership: read, but too large to keep with this record.**"))
+        self.assertNotIn("Nothing is managing it", ownership)
+        self.assertNotIn("not read", ownership)
+        self.assertIsNone(self._digest())
+        self._wait_for_triggers(1)
+        carded = self.trigger.call_args.args[2]
+        self.assertEqual(carded["summary"], self.PAYLOAD["summary"])
+        self.assertEqual(carded["resource"], self.PAYLOAD["resource"])
+        self.assertEqual(carded["user_agent"], self.PAYLOAD["user_agent"])
+
+    def test_an_upgrade_digest_with_no_chat_route_is_a_card_that_names_the_upgrade(self):
+        self._headless()
+        self._upgrade_start()
+        for i in range(2):
+            self._own(f"own-{i}")
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[3], "Drift backlog: 3 changes listed here, not triaged one card each")
+        body = argv[argv.index("--body") + 1]
+        self.assertTrue(body.startswith("3 changes touched only kube-agents' own objects while a Helm upgrade"))
+        self.assertIn(self.UPGRADE_LINE.format(revision="12", started="2026-09-20 11:04:07"), body)
+        self.assertNotIn("late", body.split("By principal")[0])
+        self.assertEqual(set(self._marks().values()), {session_kv_server.DRIFT_BACKLOG_HEADLESS})
+
+    def test_a_card_of_one_own_release_row_is_titled_as_one(self):
+        self._headless()
+        self._upgrade_start()
+        with patch.object(session_kv_server.subprocess, "run", return_value=self._card_created()) as run:
+            self.assertTrue(session_kv_server._post_drift_backlog_digest())
+        self.assertEqual(run.call_args.args[0][3], "Drift backlog: 1 change listed here, not triaged on a card of its own")
 
     def test_an_install_with_no_chat_route_files_one_blocked_card(self):
         self._headless()
@@ -12444,17 +13895,16 @@ class TestDriftBacklog(unittest.TestCase):
             self.assertTrue(session_kv_server._post_drift_backlog_digest())
         stamp.assert_called_once_with("t_digest1", "drift", "")
 
-    def test_a_next_install_whose_platform_has_no_home_channel_files_the_card(self):
+    def test_a_next_install_with_no_armed_route_files_the_card(self):
         """The platform walk itself, not a patched answer: `spec.mode: next`,
-        the gateway holding Slack with no home channel. The operator renders
-        both Hermes platforms off and `A2A_NOTIFY_CONVERSATIONS` without
-        `A2A_NOTIFY_PLATFORM`, which it sets only with a home channel."""
+        both Hermes platforms off, and no route armed on the gateway, so
+        neither notify variable is rendered. An armed route with no home
+        channel is not headless: it takes the home posts for the digest."""
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
-        for key in PLATFORM_SIGNAL_KEYS + (chat_notify.NOTIFY_PLATFORM_ENV,):
+        for key in PLATFORM_SIGNAL_KEYS + (chat_notify.NOTIFY_PLATFORM_ENV, chat_notify.NOTIFY_CONVERSATIONS_ENV):
             os.environ.pop(key, None)
-        os.environ[chat_notify.NOTIFY_CONVERSATIONS_ENV] = "slack"
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         managed = os.path.join(tmp.name, "config.yaml")
@@ -12896,7 +14346,7 @@ class TestTriageStartRetry(unittest.TestCase):
         )
 
     def _run(self, urlopen_effects, **start):
-        with patch("session_kv_server.urllib.request.urlopen", side_effect=urlopen_effects) as urlopen, \
+        with patch("session_kv_server.urllib.request.OpenerDirector.open", side_effect=urlopen_effects) as urlopen, \
                 self.assertLogs("session_kv_server", level="INFO") as logs:
             session_kv_server._run_triage_start(self._start(**start))
         return urlopen, "\n".join(logs.output)
@@ -13252,16 +14702,17 @@ class TestTriageStartBurst(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-        real_urlopen = session_kv_server.urllib.request.urlopen
+        # A bound method, read before the patch, still calls the real `open`.
+        real_urlopen = session_kv_server._GATEWAY_OPENER.open
         # The probe below must not go through `scaled`, which the patch applies
-        # to every `urllib.request.urlopen` in the process.
+        # to every opener in the process.
         self.real_urlopen = real_urlopen
 
         def scaled(req, timeout=None):
             return real_urlopen(req, timeout=timeout * self.TIMEOUT_SCALE)
 
         patches = [
-            patch.object(session_kv_server.urllib.request, "urlopen", side_effect=scaled),
+            patch.object(session_kv_server.urllib.request.OpenerDirector, "open", side_effect=scaled),
             patch.dict(os.environ, {"PLATFORM_API_URL": f"http://127.0.0.1:{self.server.server_port}"}),
             patch.object(session_kv_server, "enabled_chat_platforms", lambda: [session_kv_server.DEFAULT_CHAT_PLATFORM]),
             patch.object(session_kv_server, "_chat_platforms_disabled", lambda: True),
@@ -13799,7 +15250,7 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
 
     def _run_start(self, start, urlopen_effects):
         with patch.object(session_kv_server, "_gateway_api_token", lambda: "tok"), \
-                patch("session_kv_server.urllib.request.urlopen", side_effect=urlopen_effects), \
+                patch("session_kv_server.urllib.request.OpenerDirector.open", side_effect=urlopen_effects), \
                 patch.object(session_kv_server, "_triage_sleep", lambda _s: None), \
                 patch.object(session_kv_server, "_send_to_chat", return_value="thread") as send, \
                 patch.object(session_kv_server, "_start_agent_turn", wraps=session_kv_server._start_agent_turn) as turn:
@@ -13872,6 +15323,62 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
             os.environ.pop(self.LIMIT, None)
             session_kv_server._load_dotenv_ignoring_operator_switches(path)
             self.assertIsNone(os.environ.get(self.LIMIT))
+
+
+class TestSessionEvalRun(unittest.TestCase):
+    """The session's eval run tag (deploy/docker/patches/eval_run_tag.py): first write wins, read through compression."""
+
+    def setUp(self):
+        import sqlite3
+        from fastapi.testclient import TestClient
+
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(lambda: os.environ.pop("SESSION_KV_API_KEY", None))
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.execute("DROP TABLE IF EXISTS session_eval_runs")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_no_table_reads_as_no_tag(self):
+        self.assertEqual(self.client.get("/v1/sessions/ev-none/eval-run").status_code, 404)
+
+    def test_the_first_write_wins(self):
+        first = self.client.put("/v1/sessions/ev-1/eval-run", json={"eval_run": "devops-bench-aa/case-a/1"})
+        self.assertEqual(first.status_code, 200, first.text)
+        second = self.client.put("/v1/sessions/ev-1/eval-run", json={"eval_run": "devops-bench-bb/case-b/2"})
+        self.assertEqual(second.json(), {"eval_run": "devops-bench-aa/case-a/1"})
+        self.assertEqual(self.client.get("/v1/sessions/ev-1/eval-run").json(), {"eval_run": "devops-bench-aa/case-a/1"})
+
+    def test_a_malformed_tag_is_refused(self):
+        for bad in ("", "no-slashes", "a/b/c", "a/b/1\nX: y", 7, None):
+            response = self.client.put("/v1/sessions/ev-bad/eval-run", json={"eval_run": bad})
+            self.assertEqual(response.status_code, 400, bad)
+        self.assertEqual(self.client.get("/v1/sessions/ev-bad/eval-run").status_code, 404)
+
+    def test_the_session_metadata_row_is_not_touched(self):
+        self.client.put("/v1/sessions/ev-meta/eval-run", json={"eval_run": "devops-bench-aa/case-a/1"})
+        self.assertEqual(session_kv_server._session_metadata("ev-meta"), {})
+
+    def test_a_compressed_child_reads_its_parents_tag(self):
+        state_db = self.tmp / "state.db"
+        with closing_state(state_db) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, end_reason TEXT);
+                INSERT INTO sessions VALUES ('ev-root', NULL, 'compression');
+                INSERT INTO sessions VALUES ('ev-child', 'ev-root', NULL);
+                INSERT INTO sessions VALUES ('ev-other', 'ev-lone', NULL);
+                INSERT INTO sessions VALUES ('ev-lone', NULL, 'user_exit');
+                """
+            )
+        self.client.put("/v1/sessions/ev-root/eval-run", json={"eval_run": "devops-bench-aa/case-a/3"})
+        self.client.put("/v1/sessions/ev-lone/eval-run", json={"eval_run": "devops-bench-aa/case-b/1"})
+        with patch.object(session_kv_server, "CARD_STOP_STATE_DB_PATH", str(state_db)):
+            child = self.client.get("/v1/sessions/ev-child/eval-run")
+            self.assertEqual(child.json(), {"eval_run": "devops-bench-aa/case-a/3"})
+            # A parent that did not end in compression is another conversation.
+            self.assertEqual(self.client.get("/v1/sessions/ev-other/eval-run").status_code, 404)
 
 
 class TestProposalOrigin(unittest.TestCase):
@@ -14070,6 +15577,178 @@ class TestProposalOrigin(unittest.TestCase):
         self.assertEqual(self.client.post("/v1/proposals/opened", json=dict(body, url="")).status_code, 400)
         self.assertEqual(self.client.post("/v1/proposals/opened", json=dict(body, url=url + "8", origin="eval")).status_code, 400)
 
+    def test_post_merge_record_is_written_once_per_url_with_its_fields(self):
+        import sqlite3
+
+        profiles = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, profiles)
+        (profiles / "cluster-prod").mkdir()
+        (profiles / "cluster-prod" / "config.yaml").write_text(
+            "cluster_identity: {project: acme-prod, cluster: prod, location: us-central1}\n"
+        )
+        url = "https://github.com/example/fleet/pull/12"
+        body = {
+            "url": url, "finding_id": "no-pdb.prod.shop.Deployment/checkout", "cluster": "prod", "namespace": "shop",
+            "object": "Deployment/checkout", "origin": "audit", "platform": "", "opened_at": "2026-11-10T10:00:00+00:00",
+            "task_id": "t_1", "thread_platform": "slack", "thread_chat_id": "C1", "thread_id": "17.1",
+            "repo": "https://evil.example/forged", "kind": "something-else",
+        }
+        with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
+            first = self.client.post("/v1/post-merge/records", json=body)
+            second = self.client.post("/v1/post-merge/records", json=dict(body, thread_chat_id="C2"))
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json(), {"recorded": True})
+        self.assertEqual(second.json(), {"recorded": False})
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(row) for row in conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,))]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(
+            (row["repo"], row["number"], row["kind"], row["finding_id"], row["project"], row["location"], row["cluster"],
+             row["namespace"], row["object"], row["origin"], row["opened_at"], row["task_id"], row["thread_platform"],
+             row["thread_chat_id"], row["thread_id"]),
+            ("https://github.com/example/fleet", 12, "no-pdb", "no-pdb.prod.shop.Deployment/checkout", "acme-prod",
+             "us-central1", "prod", "shop", "Deployment/checkout", "audit", "2026-11-10T10:00:00+00:00", "t_1", "slack",
+             "C1", "17.1"),
+        )
+        for column in ("environment", "merged_at", "merge_commit", "closed_at", "merge_checked_at", "applied_at",
+                       "sync_state", "health_baseline", "health_result", "health_detail", "health_at", "health_checked_at", "human_edited",
+                       "reverted_at", "outcome", "outcome_at", "outcome_detail", "reported_at",
+                       "followup_state", "followup_attempts", "followup_detail"):
+            self.assertIn(column, row)
+        self.assertIsNone(row["outcome"])
+        self.assertIsNone(row["environment"])
+
+    def test_post_merge_record_leaves_project_empty_for_an_unknown_or_ambiguous_cluster(self):
+        import sqlite3
+
+        profiles = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, profiles)
+        for name, project in (("a", "p1"), ("b", "p2")):
+            (profiles / name).mkdir()
+            (profiles / name / "config.yaml").write_text(
+                f"cluster_identity: {{project: {project}, cluster: dup, location: l}}\n"
+            )
+        body = {"finding_id": "no-pdb.dup.ns.Deployment/x", "cluster": "dup", "object": "Deployment/x", "origin": "audit"}
+        with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
+            for n, cluster in ((14, "dup"), (15, "nowhere")):
+                url = f"https://github.com/example/fleet/pull/{n}"
+                self.assertEqual(self.client.post("/v1/post-merge/records", json=dict(body, url=url, cluster=cluster)).status_code, 200)
+        with sqlite3.connect(temp_db_path) as conn:
+            got = conn.execute("SELECT project, location FROM post_merge_records WHERE number IN (14, 15)").fetchall()
+        self.assertEqual(got, [("", ""), ("", "")])
+
+    def test_post_merge_record_resolves_the_audits_qualified_cluster_name(self):
+        import sqlite3
+
+        profiles = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, profiles)
+        for name, project in (("a", "acme-prod"), ("b", "acme-dev")):
+            (profiles / name).mkdir()
+            (profiles / name / "config.yaml").write_text(
+                f"cluster_identity: {{project: {project}, cluster: shared, location: us-east1}}\n"
+            )
+        body = {"finding_id": "no-pdb.x", "object": "Deployment/x", "origin": "audit"}
+        cases = ((16, "acme-prod/us-east1/shared", ("acme-prod", "us-east1")),
+                 (17, "acme-prod/europe-west1/shared", ("", "")),
+                 (18, "acme-prod//shared", ("", "")))
+        with patch.object(session_kv_server.board_snapshot, "PROFILES_DIR", profiles):
+            for n, cluster, _ in cases:
+                url = f"https://github.com/example/fleet/pull/{n}"
+                response = self.client.post("/v1/post-merge/records", json=dict(body, url=url, cluster=cluster))
+                self.assertEqual(response.status_code, 200, response.text)
+        with sqlite3.connect(temp_db_path) as conn:
+            got = dict((n, (p, l)) for n, p, l in conn.execute(
+                "SELECT number, project, location FROM post_merge_records WHERE number IN (16, 17, 18)"))
+        self.assertEqual(got, {n: want for n, _, want in cases})
+
+    def test_proposal_url_parts_agrees_with_the_pattern(self):
+        urls = [
+            "https://github.com/o/r/pull/12", "https://github.com/o/r/pull/12/files", "https://github.com/o/r/pull/12?x=1#y",
+            "https://gitlab.example/g/sub/p/-/merge_requests/7", "https://gitea.example/o/r/pulls/3",
+            "https://bitbucket.org/o/r/pull-requests/9/overview", "https://github.com/o/r/pull/1/pull/2",
+            "https://github.com/o/r/pull/1/issues/2", "https://github.com/o/r/pull/x", "https://github.com/o/r/pull/12x",
+            "https://github.com/pull/5", "https://github.com//pull/5", "http://h/a/pull/0", "https://h/a b/pull/1",
+            "ftp://h/a/pull/1", "https://h/a/pull/", "https://h/a/pulls/4/-/x", "https://h/a/pull/4#/pull/5",
+            "https://h/-/merge_requests/3/pull/4", "https://h/a/pull-requests/2/merge_requests/3",
+            # \\d is a Unicode decimal: Arabic-Indic digits match, a superscript does not.
+            "https://h/a/pull/\u0663", "https://h/a/pull/1\u00b9", "https://h/a/pull/\u00b9",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                match = session_kv_server.PROPOSAL_URL_RE.match(url)
+                self.assertEqual(session_kv_server.proposal_url_parts(url), (match.group(1), int(match.group(2))) if match else None)
+
+    def test_proposal_url_parts_is_linear_on_a_crafted_url(self):
+        import time
+
+        crafted = "https://h/" + "/pull/1" * 300 + "/pull/" * 2000 + "!"
+        started = time.monotonic()
+        self.assertIsNone(session_kv_server.proposal_url_parts(crafted))
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_post_merge_kinds_match_the_pr_opened_plugin(self):
+        spec = importlib.util.spec_from_file_location(
+            "pr_opened_for_kinds", Path(__file__).resolve().parents[1] / "plugins" / "pr_opened" / "__init__.py"
+        )
+        plugin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin)
+        self.assertEqual(plugin.post_merge_kinds(), frozenset(session_kv_server.POST_MERGE_KINDS))
+        self.assertIn("no-pdb", session_kv_server.POST_MERGE_KINDS)
+        self.assertEqual(plugin.POST_MERGE_PATH, "/v1/post-merge/records")
+
+    def test_post_merge_record_refuses_what_is_not_a_known_fix_pull_request(self):
+        good = {"url": "https://github.com/example/fleet/pull/13", "finding_id": "no-pdb.c.ns.Deployment/x",
+                "cluster": "c", "object": "Deployment/x", "origin": "audit"}
+        for change in (
+            {"url": "https://github.com/example/fleet/issues/13"},
+            {"url": "https://github.com/example/fleet/pull/\u00b9"},
+            {"url": ""},
+            {"finding_id": "no-hpa.c.ns.Deployment/x"},
+            {"finding_id": None, "kind": "no-pdb"},
+            {"cluster": ""},
+            {"object": ""},
+            {"origin": "eval"},
+            {"number": 0},
+            {"number": "13"},
+            {"number": 14},
+            {"thread_id": "x" * 300},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(self.client.post("/v1/post-merge/records", json={**good, **change}).status_code, 400)
+
+    def test_post_merge_record_accepts_track_risk_and_ignores_opener_self_report(self):
+        import sqlite3
+
+        url = "https://github.com/example/fleet/pull/777"
+        body = {
+            "url": url,
+            "track_risk": True,
+            "kind": "risk:SPOOFED",
+            "cluster": "spoofed-cluster",
+            "namespace": "spoofed-ns",
+            "object": "Deployment/spoofed",
+            "environment": "dev",
+            "risk_level": "low",
+            "reason_codes": '["SPOOFED"]',
+            "origin": "chat",
+        }
+        res = self.client.post("/v1/post-merge/records", json=body)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"recorded": True})
+        with sqlite3.connect(temp_db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(conn.execute("SELECT * FROM post_merge_records WHERE url = ?", (url,)).fetchone())
+        self.assertEqual(row["kind"], session_kv_server.POST_MERGE_RISK_PENDING_KIND)
+        self.assertEqual(row["finding_id"], "")
+        self.assertEqual(row["cluster"], "")
+        self.assertEqual(row["namespace"], "")
+        self.assertEqual(row["object"], "")
+        self.assertIsNone(row["environment"])
+        self.assertIsNone(row["risk_level"])
+        self.assertIsNone(row["reason_codes"])
+
     def test_proposals_opened_counts_zero_fill_every_origin(self):
         for n, (origin, platform) in enumerate((("chat", "slack"), ("chat", "slack"), ("chat", "googlechat"), ("drift", ""))):
             body = {"url": f"https://github.com/example/fleet/pull/{n}", "origin": origin, "platform": platform}
@@ -14165,6 +15844,64 @@ class TestKeptRefusals(unittest.TestCase):
                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=False), \
                 patch.object(session_kv_server, "_post_initial_alert", return_value=session_kv_server.ALERT_KEPT_FOR_DIGEST):
             self.assertTrue(session_kv_server._post_data_volume_warning("data volume at 90%"))
+
+
+class TestCleanMergesRoute(unittest.TestCase):
+    """GET /v1/post-merge/clean-merges serves clean_merges.track_record over the Session KV database."""
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+
+        os.environ["SESSION_KV_API_KEY"] = API_KEY
+        self.addCleanup(lambda: os.environ.pop("SESSION_KV_API_KEY", None))
+        self.client = TestClient(session_kv_server.app, headers=AUTH_HEADERS)
+        self.addCleanup(self._drop_table)
+
+    def _drop_table(self):
+        with closing_db() as conn, conn:
+            conn.execute("DROP TABLE IF EXISTS post_merge_records")
+        # Put the server's own table back for the tests that write records.
+        session_kv_server.init_db()
+
+    def test_no_records_table_yet_is_an_empty_list(self):
+        resp = self.client.get("/v1/post-merge/clean-merges")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["counts"], [])
+        self.assertEqual(resp.json()["clean_merges_needed"], 5)
+
+    def test_counts_the_clean_merges_per_repository_and_narrows_to_one(self):
+        with closing_db() as conn, conn:
+            conn.execute("DROP TABLE IF EXISTS post_merge_records")
+            conn.execute(
+                "CREATE TABLE post_merge_records (url TEXT PRIMARY KEY, repo TEXT, kind TEXT, environment TEXT, "
+                "outcome TEXT, outcome_at TEXT, merged_at TEXT, human_edited INTEGER, reverted_at TEXT)"
+            )
+            for url, repo in (("https://github.com/a/b/pull/1", "https://github.com/a/b"),
+                              ("https://github.com/a/c/pull/2", "https://github.com/a/c"),
+                              ("https://github.com/a/c/pull/3", "https://github.com/a/c")):
+                conn.execute(
+                    "INSERT INTO post_merge_records VALUES (?, ?, 'no-pdb', 'dev', 'verified_fixed', "
+                    "'2026-11-01T10:30:00+00:00', '2026-11-01T10:00:00+00:00', 0, NULL)",
+                    (url, repo),
+                )
+        resp = self.client.get("/v1/post-merge/clean-merges")
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(
+            [(c["repo"], c["kind"], c["environment"], c["clean"]) for c in resp.json()["counts"]],
+            [("https://github.com/a/b", "no-pdb", "dev", 1), ("https://github.com/a/c", "no-pdb", "dev", 2)],
+        )
+        resp = self.client.get("/v1/post-merge/clean-merges", params={"repo": "https://github.com/a/c.git"})
+        self.assertEqual([c["clean"] for c in resp.json()["counts"]], [2])
+
+    def test_a_table_missing_a_counted_column_is_a_503(self):
+        with closing_db() as conn, conn:
+            # The server creates the full table at start; replace it with one
+            # missing the counted columns, as an older schema would be.
+            conn.execute("DROP TABLE IF EXISTS post_merge_records")
+            conn.execute("CREATE TABLE post_merge_records (url TEXT PRIMARY KEY, outcome TEXT, outcome_at TEXT)")
+        resp = self.client.get("/v1/post-merge/clean-merges")
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertIn("human_edited", resp.json()["detail"])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,41 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
+const (
+	serverReadyTimeout    = 30 * time.Second
+	jetStreamOpTimeout    = 15 * time.Second
+	pollUntilTimeout      = 30 * time.Second
+	pollUntilInterval     = 20 * time.Millisecond
+	envPollUntilTimeout   = "A2A_TEST_POLL_TIMEOUT"
+	connectTestAttempts   = 3
+	connectTestRetryDelay = 100 * time.Millisecond
+)
+
+// pollUntilTimeoutFor returns the polling deadline for pollUntil, reading an
+// optional positive duration from A2A_TEST_POLL_TIMEOUT so heavily loaded
+// parallel runs can widen the wait without changing the 30s default.
+func pollUntilTimeoutFor() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv(envPollUntilTimeout)); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return pollUntilTimeout
+}
+
+// isTransientDialTimeout reports whether err is a transient loopback dial or
+// handshake timeout when hundreds of embedded NATS servers start in parallel.
+func isTransientDialTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, nats.ErrTimeout) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "operation timed out") || strings.Contains(msg, "i/o timeout")
+}
+
 // ---- harness ----------------------------------------------------------
 
 func startServer(t *testing.T) *natsserver.Server {
@@ -42,18 +77,61 @@ func startServer(t *testing.T) *natsserver.Server {
 		t.Fatalf("NewServer: %v", err)
 	}
 	go s.Start()
-	if !s.ReadyForConnections(10 * time.Second) {
+	if !s.ReadyForConnections(serverReadyTimeout) {
 		t.Fatal("nats-server not ready")
 	}
 	t.Cleanup(s.Shutdown)
 	return s
 }
 
+// retryTransientDial calls dial up to connectTestAttempts times, sleeping
+// connectTestRetryDelay between attempts when dial fails with a transient
+// loopback timeout.
+func retryTransientDial[T any](dial func() (T, error)) (T, error) {
+	var zero T
+	var lastErr error
+	for attempt := 0; attempt < connectTestAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(connectTestRetryDelay)
+		}
+		conn, err := dial()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if !isTransientDialTimeout(err) {
+			return zero, err
+		}
+	}
+	return zero, lastErr
+}
+
+// connectTest dials a test's own nats-server with the product's dial bound
+// (lib.DialTimeout) rather than nats.go's 2s default, and retries transient
+// loopback dial timeouts: the package's tests run in parallel under -race,
+// where a loopback dial can time out transiently when hundreds of servers
+// start at once, and a test that fails on a slow dial is a flake, not a
+// finding.
+func connectTest(url string, opts ...nats.Option) (*nats.Conn, error) {
+	dialOpts := append([]nats.Option{nats.Timeout(lib.DialTimeout)}, opts...)
+	return retryTransientDial(func() (*nats.Conn, error) {
+		return nats.Connect(url, dialOpts...)
+	})
+}
+
+// connectClientTest wraps lib.Connect with the same transient dial-timeout
+// retry as connectTest for test rig setup.
+func connectClientTest(ctx context.Context, url string, opts ...lib.ClientOption) (*lib.Client, error) {
+	return retryTransientDial(func() (*lib.Client, error) {
+		return lib.Connect(ctx, url, opts...)
+	})
+}
+
 // provision creates the TASKS stream and the session-state and cap buckets
 // the way the W6 operator's provision Job does.
 func provision(t *testing.T, url string) {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	nc, err := connectTest(url)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -62,7 +140,7 @@ func provision(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("jetstream: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
 	if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      lib.TasksStream,
@@ -98,6 +176,10 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1}); err != nil {
 		t.Fatalf("create cap: %v", err)
 	}
+	// `nats kv add SCHEDULED_REPORTS`: a schedule trigger's runs.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduledReportsBucket, History: 1}); err != nil {
+		t.Fatalf("create %s: %v", lib.ScheduledReportsBucket, err)
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
@@ -114,7 +196,7 @@ func provision(t *testing.T, url string) {
 // `go test ./...` the goroutine can lose that race.
 func deleteTasksStream(t *testing.T, url string) {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	nc, err := connectTest(url)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -124,12 +206,12 @@ func deleteTasksStream(t *testing.T, url string) {
 		t.Fatalf("jetstream: %v", err)
 	}
 	waitFor(t, "the relay durable to bind", func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 		defer cancel()
 		_, err := js.Consumer(ctx, lib.TasksStream, relayDurable)
 		return err == nil
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), jetStreamOpTimeout)
 	defer cancel()
 	if err := js.DeleteStream(ctx, lib.TasksStream); err != nil {
 		t.Fatalf("delete TASKS: %v", err)
@@ -141,9 +223,10 @@ func deleteTasksStream(t *testing.T, url string) {
 // the wait gone the stream is deleted at once and the late create fails
 // "stream not found", which is the race #2696 hit from the gateway's side.
 func TestDeleteTasksStreamWaitsForTheRelayDurable(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	provision(t, s.ClientURL())
-	nc, err := nats.Connect(s.ClientURL())
+	nc, err := connectTest(s.ClientURL())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -221,8 +304,11 @@ type fakeAdapter struct {
 	verified []string
 	// feedbacks records every PostMessage's feedback mark, when it has one,
 	// and markedTexts the text each marked post carried.
-	feedbacks   []string
-	markedTexts []string
+	feedbacks []string
+	// editFeedbacks records every EditMessage's feedback mark, when it has
+	// one: a whole answer taken on the task's line.
+	editFeedbacks []string
+	markedTexts   []string
 	// takesTerminals makes PostTerminal record the terminal in terminals, as
 	// the console adapter publishes a terminal frame; without it the fake
 	// answers errNoTerminalFrames, as a chat backend would.
@@ -234,6 +320,18 @@ type fakeAdapter struct {
 	// nil, and a text edit of a text line is not.
 	stopLines []fakePost
 	laidOut   map[string]bool
+	// stopPosts records every text PostMessage that carried Stop, whole,
+	// so a test can read the fields a backend may put on the line.
+	stopPosts []OutMessage
+	// privates records every PostPrivate (privatePosts), the posts one
+	// viewer alone sees; they are not in posts.
+	privates []fakePrivatePost
+}
+
+type fakePrivatePost struct {
+	Conversation string
+	Viewer       string
+	Text         string
 }
 
 type fakeTerminal struct {
@@ -295,6 +393,7 @@ func (a *fakeAdapter) PostMessage(conversation string, m OutMessage) (string, er
 		if err == nil && m.Stop != "" {
 			a.mu.Lock()
 			a.stopLines = append(a.stopLines, fakePost{conversation, id, m.Text})
+			a.stopPosts = append(a.stopPosts, m)
 			a.mu.Unlock()
 		}
 		return id, err
@@ -324,6 +423,12 @@ func (a *fakeAdapter) setLaidOutLocked(messageID string, laidOut bool) {
 		a.laidOut = map[string]bool{}
 	}
 	a.laidOut[messageID] = laidOut
+}
+
+func (a *fakeAdapter) stopPostsCopy() []OutMessage {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]OutMessage(nil), a.stopPosts...)
 }
 
 func (a *fakeAdapter) stopLinesCopy() []fakePost {
@@ -359,6 +464,9 @@ func (a *fakeAdapter) EditMessage(conversation, messageID string, m OutMessage) 
 	a.setLaidOutLocked(messageID, m.Chat != nil)
 	if m.Stop != "" {
 		a.stopLines = append(a.stopLines, fakePost{conversation, messageID, m.Text})
+	}
+	if m.Feedback != "" {
+		a.editFeedbacks = append(a.editFeedbacks, m.Feedback)
 	}
 	a.mu.Unlock()
 	return nil
@@ -396,6 +504,19 @@ func (a *fakeAdapter) InboundVerified(_, messageID string, verified bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.verified = append(a.verified, fmt.Sprintf("%s:%t", messageID, verified))
+}
+
+func (a *fakeAdapter) PostPrivate(conversation, viewer, text string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.privates = append(a.privates, fakePrivatePost{conversation, viewer, text})
+	return nil
+}
+
+func (a *fakeAdapter) privatePosts() []fakePrivatePost {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakePrivatePost(nil), a.privates...)
 }
 
 func (a *fakeAdapter) verifiedCalls() []string {
@@ -501,12 +622,12 @@ func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -528,18 +649,19 @@ func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) 
 		t.Fatalf("New: %v", err)
 	}
 	go func() { _ = g.Run(ctx) }()
+	waitFor(t, "the relay to bind", g.relayBound.Load)
 
 	return &rig{g: g, adapter: adapter, client: client, bus: bus, url: url}
 }
 
-// pollUntil retries cond for up to ten seconds and reports whether it held.
+// pollUntil retries cond for up to pollUntilTimeoutFor() and reports whether it held.
 func pollUntil(cond func() bool) bool {
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(pollUntilTimeoutFor())
 	for time.Now().Before(deadline) {
 		if cond() {
 			return true
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(pollUntilInterval)
 	}
 	return false
 }
@@ -573,7 +695,7 @@ func waitForRecord(t *testing.T, r *rig, conv, what string, cond func(*SessionRe
 // inSubjectEnvelopes replays everything on a task's in subject.
 func inSubjectEnvelopes(t *testing.T, url, addressee string) []*lib.Envelope {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	nc, err := connectTest(url)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -657,6 +779,7 @@ func (r *rig) execFor(t *testing.T, origin *lib.Envelope, addressee string) *lib
 // ---- tests -------------------------------------------------------------
 
 func TestNewTaskRoutesToPlatformWithMintedIdsAndAuthority(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	r.adapter.inbox <- InboundMessage{
 		Conversation: "discord:g1/thread1", Kind: "group",
@@ -706,6 +829,7 @@ func TestNewTaskRoutesToPlatformWithMintedIdsAndAuthority(t *testing.T) {
 // purpose: a channel mention mints a fresh conversation every time, so a
 // conversation-scoped dedupe would be no bound at all.
 func TestUnmappedSenderIsDropped(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	for i := 0; i < 2; i++ {
 		r.adapter.inbox <- InboundMessage{
@@ -745,6 +869,7 @@ func TestVerifiedByNamesTheMechanism(t *testing.T) {
 }
 
 func TestReplyRelayAndRollingProgressLine(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread2"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "do the thing"}
@@ -808,6 +933,7 @@ func TestReplyRelayAndRollingProgressLine(t *testing.T) {
 }
 
 func TestMessageDuringWorkingIsSteeringOnSameTask(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread3"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -872,6 +998,7 @@ func TestMessageDuringWorkingIsSteeringOnSameTask(t *testing.T) {
 }
 
 func TestStatusQueryAnsweredByReplayNotForwarded(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread4"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -917,6 +1044,7 @@ func TestStatusQueryAnsweredByReplayNotForwarded(t *testing.T) {
 }
 
 func TestStopPublishesCancelAndDetaches(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread5"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -946,6 +1074,7 @@ func TestStopPublishesCancelAndDetaches(t *testing.T) {
 }
 
 func TestRegistrySurvivesRestartShapedReload(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread6"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -1019,6 +1148,7 @@ func TestNormalizePhrases(t *testing.T) {
 }
 
 func TestStaleActiveTaskHealsInsteadOfSteering(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread7"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -1042,6 +1172,7 @@ func TestStaleActiveTaskHealsInsteadOfSteering(t *testing.T) {
 		}
 		return false
 	})
+	waitIdle(t, r, conv)
 
 	// Fake the relay having missed the terminal: restore ActiveTask in KV,
 	// the exact state a transient KV failure on the final event leaves.
@@ -1094,6 +1225,7 @@ func seedTasklessDelegate(t *testing.T, r *rig, conv string, age time.Duration) 
 // session, a spawn), not a steer into the task that never started, and the
 // conversation is told why.
 func TestTasklessActiveTaskPastGraceHealsIntoNewDelegation(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-taskless-old"
 	seedTasklessDelegate(t, r, conv, defaultFirstEventGrace+time.Minute)
@@ -1129,6 +1261,7 @@ func TestTasklessActiveTaskPastGraceHealsIntoNewDelegation(t *testing.T) {
 // The message steers, as before, and nothing is released. A record with no
 // SubmittedAt at all has no age to judge and is left alone the same way.
 func TestTasklessActiveTaskInsideGraceStillSteers(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	for name, age := range map[string]time.Duration{"discord:g1/thread-taskless-young": time.Minute, "discord:g1/thread-taskless-unaged": 0} {
 		conv := name
@@ -1165,8 +1298,9 @@ func TestTasklessActiveTaskInsideGraceStillSteers(t *testing.T) {
 }
 
 // TestTasklessHealPersistsAcrossCapRefusal: the release is written when the
-// heal fires, not at the end of the turn — a Delegate refused at the session
-// cap returns before the end-of-turn write, and the conversation must not be
+// heal fires, not at the end of the turn — a Delegate parked at the session
+// cap returns before the end-of-turn write, as a refused one does, and the
+// conversation must not be
 // told it is released while the record still says otherwise.
 func TestTasklessHealPersistsAcrossCapRefusal(t *testing.T) {
 	r, spawn := startRigWithSpawnerCap(t, "platform", 1, nil)
@@ -1176,14 +1310,7 @@ func TestTasklessHealPersistsAcrossCapRefusal(t *testing.T) {
 
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group",
 		AuthorID: "1001", MessageID: "t-3", Text: "Delegate: write a haiku about otters"}
-	waitFor(t, "cap refusal posted", func() bool {
-		for _, p := range r.adapter.postTexts() {
-			if strings.Contains(p, "cap 1") {
-				return true
-			}
-		}
-		return false
-	})
+	waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 	rec, err := r.g.reg.Get(context.Background(), conv)
 	if err != nil || rec == nil {
 		t.Fatal(err)
@@ -1201,6 +1328,7 @@ func TestTasklessHealPersistsAcrossCapRefusal(t *testing.T) {
 // verifier outage produces, not on any refusal, because that is the one the
 // bare line was actively misleading about.
 func TestARejectedTaskPostsTheReasonTheExecutorGave(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-rejected"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -1211,7 +1339,10 @@ func TestARejectedTaskPostsTheReasonTheExecutorGave(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const reason = "reason: capability-refused - the verifier could not be reached"
+	// The notice carries the detail and never the token or the prefix
+	// (.agents/rules/chat_ux.md, "No plumbing in user text").
+	const detail = "the verifier could not be reached"
+	const reason = "reason: capability-refused - " + detail
 	payload, err := json.Marshal(lib.StatusUpdate{
 		TaskID: origin.TaskID, ContextID: origin.ContextID,
 		Status: lib.TaskStatus{State: lib.StateRejected, Message: &lib.Message{
@@ -1233,15 +1364,21 @@ func TestARejectedTaskPostsTheReasonTheExecutorGave(t *testing.T) {
 
 	waitFor(t, "the refusal posts with its reason", func() bool {
 		for _, p := range r.adapter.postTexts() {
-			if strings.Contains(p, reason) {
+			if strings.Contains(p, detail) {
 				return true
 			}
 		}
 		return false
 	})
+	for _, p := range r.adapter.postTexts() {
+		if strings.Contains(p, reasonPrefix) || strings.Contains(p, "capability-refused") {
+			t.Fatalf("the notice carries the executor's plumbing: %q", p)
+		}
+	}
 }
 
 func TestLongFailureReasonIsChunkedUnderTheCap(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread8"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "d-1", Text: "start"}
@@ -1319,6 +1456,18 @@ type fakeSpawner struct {
 	// started is each pod's start time for PodStarted; startedErr fails it.
 	started    map[string]time.Time
 	startedErr error
+	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
+	// each added to warm as a pod not yet Ready; warmSpawnErr fails
+	// SpawnWarm and warmErr fails WarmPods.
+	warm         []warmPod
+	warmSpawns   []string
+	warmSpawnErr error
+	warmErr      error
+	// liveSpawns makes each spawn count in live, as the pod it creates
+	// would in the cluster, and maxLive the most live has been since; the
+	// session-cap line's tests free a slot by lowering live.
+	liveSpawns bool
+	maxLive    int
 }
 
 func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) {
@@ -1358,10 +1507,20 @@ func (s *fakeSpawner) setReusable(pods ...string) {
 	}
 }
 
+// SessionPods pads its list with keyless pods up to live, so a test that
+// sets only a count still drives the cap, whose count is the list's length.
+// A keyless pod is never an eviction candidate.
 func (s *fakeSpawner) SessionPods(context.Context) ([]sessionPod, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]sessionPod(nil), s.sessionPods...), nil
+	if s.liveErr != nil {
+		return nil, s.liveErr
+	}
+	out := append([]sessionPod(nil), s.sessionPods...)
+	for i := len(out); i < s.live; i++ {
+		out = append(out, sessionPod{PodName: fmt.Sprintf("fake-live-%d", i)})
+	}
+	return out, nil
 }
 
 func (s *fakeSpawner) setSessionPods(p ...sessionPod) {
@@ -1383,6 +1542,10 @@ func (s *fakeSpawner) Spawn(_ context.Context, rec *SessionRecord, taskID, _ str
 		return "", s.spawnErr
 	}
 	s.spawns = append(s.spawns, fakeSpawn{Session: rec.BusSession, TaskID: taskID, OriginSeq: originSeq})
+	if s.liveSpawns {
+		s.live++
+		s.maxLive = max(s.maxLive, s.live)
+	}
 	return rec.BusSession, nil
 }
 
@@ -1477,12 +1640,12 @@ func startRigWithSpawnerAdapter(t *testing.T, defaultAddressee string, maxSessio
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, url, lib.WithName("gateway-test"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -1515,6 +1678,7 @@ func startRigWithSpawnerAdapter(t *testing.T, defaultAddressee string, maxSessio
 	}
 	ran := make(chan struct{})
 	go func() { _ = g.Run(ctx); close(ran) }()
+	waitFor(t, "the relay to bind", g.relayBound.Load)
 
 	return &rig{g: g, adapter: adapter, client: client, bus: bus, url: url, logs: logs, stop: cancel, ran: ran}, spawn
 }
@@ -1556,7 +1720,7 @@ func restartRigWith(t *testing.T, r *rig, wrap func(*fakeAdapter) Adapter, opts 
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	client, err := lib.Connect(ctx, r.url, lib.WithName("gateway-test-2"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
+	client, err := connectClientTest(ctx, r.url, lib.WithName("gateway-test-2"), lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
@@ -1584,6 +1748,7 @@ func restartRigWith(t *testing.T, r *rig, wrap func(*fakeAdapter) Adapter, opts 
 // prefix stripped, and spawns the pod; steers follow the delegated task; the
 // next plain ask re-homes to the default addressee.
 func TestDelegatePrefixSpawnsSessionWorker(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	r.adapter.inbox <- InboundMessage{
 		Conversation: "discord:g1/thread-d1", Kind: "group",
@@ -1672,6 +1837,7 @@ func TestDelegatePrefixSpawnsSessionWorker(t *testing.T) {
 // is not an affordance - the turn routes to the default addressee with its
 // text intact (stripping the prefix without an executor would lie).
 func TestDelegateWithoutSpawnerRoutesDefault(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	r.adapter.inbox <- InboundMessage{
 		Conversation: "discord:g1/thread-d2", Kind: "group",
@@ -1693,6 +1859,7 @@ func TestDelegateWithoutSpawnerRoutesDefault(t *testing.T) {
 // reach the worker as a steer - only the exact phrases stay status
 // affordances, or a correction is stolen and answered by replay.
 func TestDelegatedTaskStatusShapeSteers(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-d3"
 	r.adapter.inbox <- InboundMessage{
@@ -1752,6 +1919,7 @@ func TestDelegatedTaskStatusShapeSteers(t *testing.T) {
 // it rather than write the literal RouteSession sentinel into Addressee -
 // that would publish the task to an addressee no executor owns.
 func TestPreFlipRecordUpgradesToSessionRoute(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	conv := "discord:g1/thread-preflip"
 	rec := &SessionRecord{Key: conv, ContextID: "ctx-preflip", Addressee: "platform", Kind: "group"}
@@ -1778,6 +1946,7 @@ func TestPreFlipRecordUpgradesToSessionRoute(t *testing.T) {
 // the previous incarnation's pod - once PodName is cleared, reap can never
 // find it again, so the gateway deletes it instead.
 func TestDelegateDeletesPreviousIncarnationPod(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-d4"
 	r.adapter.inbox <- InboundMessage{
@@ -1838,6 +2007,7 @@ func TestAddresseeForStragglerTask(t *testing.T) {
 // right after the result — the most ordinary message a session carries —
 // was dropped. The relay stamps LastActivity when it clears the task.
 func TestTaskEndCountsAsActivity(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-activity"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "a-1", Text: "take your time"}
@@ -1887,6 +2057,7 @@ func TestTaskEndCountsAsActivity(t *testing.T) {
 // not re-open the window the reap just closed. Only an executor's end of a
 // live task is activity.
 func TestSupervisorTerminalIsNotActivity(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-sup-terminal"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "s-1", Text: "long one"}
@@ -1943,6 +2114,7 @@ func TestSupervisorTerminalIsNotActivity(t *testing.T) {
 // one "@bot stop" in a thread whose task ended hours ago re-admits it for a
 // whole idle TTL.
 func TestNoTaskTurnDoesNotReadmitAThread(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-no-task-turn"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "n-1", Text: "first ask"}
@@ -1990,6 +2162,7 @@ func TestNoTaskTurnDoesNotReadmitAThread(t *testing.T) {
 // the task's clock like any executor terminal; only the supervisor's (the
 // reap's own) does not.
 func TestExecutorCanceledOnAStoppedTaskCountsAsActivity(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-exec-canceled"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "x-1", Text: "long one"}
@@ -2032,6 +2205,7 @@ func TestExecutorCanceledOnAStoppedTaskCountsAsActivity(t *testing.T) {
 // thread goes quiet the moment its lost answer is posted. Driven with a
 // "stop" after the heal, which starts nothing, so nothing else restamps.
 func TestHealedExecutorTerminalCountsAsActivity(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-heal-activity"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "ha-1", Text: "summarize the fleet"}
@@ -2112,6 +2286,7 @@ func postedContaining(r *rig, needle string) func() bool {
 // pod would be retired by the first message); it marks the record and the
 // next plain message opens the pod with its text as the task.
 func TestSessionCommandMarksTheRouteAndTheNextMessageSpawns(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s1"
 	sessionRigTurn(r, conv, "s-100", "/session")
@@ -2148,6 +2323,7 @@ func TestSessionCommandMarksTheRouteAndTheNextMessageSpawns(t *testing.T) {
 // TestSessionCommandWithTextRunsItAsTheFirstTurn: "/session <text>" marks the
 // route and spawns once, with <text> as the task.
 func TestSessionCommandWithTextRunsItAsTheFirstTurn(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s2"
 	sessionRigTurn(r, conv, "s-110", "/session list the pods in ns x")
@@ -2170,6 +2346,7 @@ func TestSessionCommandWithTextRunsItAsTheFirstTurn(t *testing.T) {
 // /session off deletes the incarnation, clears the route, and the next plain
 // message is a platform task.
 func TestSessionOffReleasesThePodAndRehomes(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s3"
 	sessionRigTurn(r, conv, "s-120", "/session first task")
@@ -2210,6 +2387,7 @@ func TestSessionOffReleasesThePodAndRehomes(t *testing.T) {
 // TestSessionOffRefusesWhileASessionTaskRuns: the way back never kills a
 // running task silently; the user stops it first.
 func TestSessionOffRefusesWhileASessionTaskRuns(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s4"
 	sessionRigTurn(r, conv, "s-130", "/session long task")
@@ -2237,6 +2415,7 @@ func TestSessionOffRefusesWhileASessionTaskRuns(t *testing.T) {
 // platform task running, "/session off" is answered, not forwarded as a
 // stop and not steered into the task.
 func TestSessionOffOffTheRouteIsNotAStop(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s5"
 	sessionRigTurn(r, conv, "s-140", "check the fleet")
@@ -2266,6 +2445,7 @@ func TestSessionOffOffTheRouteIsNotAStop(t *testing.T) {
 // TestSessionCommandWithoutSpawnerIsNotAnAffordance: with the spawner dark,
 // /session answers that sessions are off and routes nothing.
 func TestSessionCommandWithoutSpawnerIsNotAnAffordance(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-s6"
 	sessionRigTurn(r, conv, "s-150", "/session")
@@ -2293,8 +2473,8 @@ func TestSessionCommandOnSessionDefaultChangesNothing(t *testing.T) {
 	}
 }
 
-// TestSessionCommandWithTextHonoursTheCap: a refused first turn leaves no
-// half-written record - the cap post is the only reply.
+// TestSessionCommandWithTextHonoursTheCap: a first turn parked at the cap
+// leaves no half-written record - the queued notice is the only reply.
 func TestSessionCommandWithTextHonoursTheCap(t *testing.T) {
 	r, spawn := startRigWithSpawnerCap(t, "platform", 1, nil)
 	spawn.mu.Lock()
@@ -2302,7 +2482,7 @@ func TestSessionCommandWithTextHonoursTheCap(t *testing.T) {
 	spawn.mu.Unlock()
 	conv := "discord:g1/thread-s8"
 	sessionRigTurn(r, conv, "s-170", "/session first task")
-	waitFor(t, "cap refusal", postedContaining(r, "not started: 1 session worker is already running (cap 1)"))
+	waitFor(t, "the turn queued at the cap", postedContaining(r, "**queued**"))
 	if got := len(spawn.calls()); got != 0 {
 		t.Fatalf("spawned %d past the cap", got)
 	}
@@ -2315,6 +2495,7 @@ func TestSessionCommandWithTextHonoursTheCap(t *testing.T) {
 // TestSessionCommandIgnoredOnAnExplicitCancel: a programmatic cancel is a
 // cancel whatever its text says.
 func TestSessionCommandIgnoredOnAnExplicitCancel(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s9"
 	sessionRigTurn(r, conv, "s-180", "check the fleet")
@@ -2342,6 +2523,7 @@ func TestSessionCommandIgnoredOnAnExplicitCancel(t *testing.T) {
 // opens a pod - that message steers the running task. The reply says the
 // task finishes first, and the message after it is the one that spawns.
 func TestSessionCommandWhileAPlatformTaskRunsSaysSo(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s10"
 	sessionRigTurn(r, conv, "s-190", "check the fleet")
@@ -2370,6 +2552,7 @@ func TestSessionCommandWhileAPlatformTaskRunsSaysSo(t *testing.T) {
 // TestSessionCommandWithTextWhileATaskRunsHoldsTheText: the route turns on,
 // the text is not sent, and the reply says so.
 func TestSessionCommandWithTextWhileATaskRunsHoldsTheText(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s11"
 	sessionRigTurn(r, conv, "s-200", "check the fleet")
@@ -2445,6 +2628,7 @@ func TestSessionInfoRepliesStillCountAsActivity(t *testing.T) {
 // TestSessionStatusIsAFirstTurn: the spec's sentence - "/session status" is
 // /session with the text "status", a first turn, not a status ask.
 func TestSessionStatusIsAFirstTurn(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s15"
 	sessionRigTurn(r, conv, "s-240", "/session status")
@@ -2464,6 +2648,7 @@ func TestSessionStatusIsAFirstTurn(t *testing.T) {
 // or every message in that conversation publishes to an addressee nothing
 // serves until the operator re-arms.
 func TestSessionOffWorksWithoutASpawner(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-s16"
 	rec := &SessionRecord{Key: conv, ContextID: "ctx-s16", Kind: "group", SessionRouted: true, Profile: "chat",
@@ -2508,6 +2693,7 @@ func TestHasSessionDoesNotCountATaskLessRoutedRecord(t *testing.T) {
 // is a session already, "/session <text>" is <text>, an ordinary turn - not a
 // confirmation that silently drops the ask.
 func TestSessionWithTextOnSessionDefaultRunsTheText(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	conv := "discord:g1/thread-s17"
 	sessionRigTurn(r, conv, "s-260", "/session list the pods in ns x")
@@ -2531,6 +2717,7 @@ func TestSessionWithTextOnSessionDefaultRunsTheText(t *testing.T) {
 // protects a running SESSION task's pod; a platform task has no pod to lose,
 // so the way back goes through and leaves that task running.
 func TestSessionOffDuringAPlatformTaskRehomesWithoutStopping(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s18"
 	sessionRigTurn(r, conv, "s-270", "check the fleet")
@@ -2562,6 +2749,7 @@ func TestSessionOffDuringAPlatformTaskRehomesWithoutStopping(t *testing.T) {
 // "/session stop" must be the stop it unwraps to - a cancel on the running
 // task, never a steer whose text reads "stop" and never a new task.
 func TestPostFlipSessionStopIsAStop(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	conv := "discord:g1/thread-s19"
 	sessionRigTurn(r, conv, "s-280", "check the fleet")
@@ -2595,6 +2783,7 @@ func TestPostFlipSessionStopIsAStop(t *testing.T) {
 // own task running, "/session <text>" is what a plain message would be - a
 // steer into that task - not an ack that drops the text.
 func TestSessionWithTextOnARunningSessionSteers(t *testing.T) {
+	t.Parallel()
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/thread-s20"
 	sessionRigTurn(r, conv, "s-290", "/session long task")
@@ -2691,6 +2880,10 @@ func TestConversationIsOwnThreadReadsTheKeyShape(t *testing.T) {
 		{slackBackend, "slack:dm/D1", false},
 		{slackBackend, "not-a-key", false},
 		{discordBackend, "discord:g1/thread-s1", false},
+		{teamsBackend, "teams:19:abc@thread.tacv2;messageid=1794603936403", true},
+		{teamsBackend, "teams:a:1UxxASmI", false},
+		{teamsBackend, "teams:19:abc@thread.tacv2", false},
+		{teamsBackend, "teams:19:group@thread.v2", false},
 	} {
 		if got := conversationIsOwnThread(c.backend, c.key); got != c.want {
 			t.Errorf("conversationIsOwnThread(%s, %s) = %v, want %v", c.backend, c.key, got, c.want)
@@ -2784,7 +2977,7 @@ func assertRootCapability(t *testing.T, r *rig, auth Authority, taskID, delegate
 // bucket, or a gateway whose $KV.cap.root.* grant is missing, looks from here.
 func deleteCapBucket(t *testing.T, url string) {
 	t.Helper()
-	nc, err := nats.Connect(url)
+	nc, err := connectTest(url)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -2811,6 +3004,7 @@ func deleteCapBucket(t *testing.T, url string) {
 // later, with the reason surfacing in a different component's log than the
 // one the operator is reading.
 func TestAMintFailureRefusesTheTurn(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	deleteCapBucket(t, r.url)
 	conv := "discord:g1/thread-mint-refuses"
@@ -2837,6 +3031,7 @@ func TestAMintFailureRefusesTheTurn(t *testing.T) {
 // accident (the return dropped, the condition inverted) would otherwise look
 // exactly like correct behaviour.
 func TestAMintFailureUnderCapabilityOptionalSendsGrantsNull(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, func(c *Config) { c.CapabilityOptional = true })
 	deleteCapBucket(t, r.url)
 	conv := "discord:g1/thread-mint-relaxed"
@@ -2865,6 +3060,7 @@ func TestAMintFailureUnderCapabilityOptionalSendsGrantsNull(t *testing.T) {
 // turn asks the gateway to mint a child task) and the pseudonymized
 // attribution, never the plaintext principal.
 func TestStartTaskRecordsTheRequester(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-req"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "how is the fleet?"}
@@ -2921,6 +3117,7 @@ func TestStartTaskRecordsTheRequester(t *testing.T) {
 // requester it is handed verbatim (already hashed), and writes the chain
 // fields onto the history entry.
 func TestStartTaskWithCarriesTheChain(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	if r.g.cfg.DelegationDepthMax != 3 {
 		t.Fatalf("New left DelegationDepthMax = %d on a hand-built Config, want 3", r.g.cfg.DelegationDepthMax)
@@ -2965,6 +3162,7 @@ func TestStartTaskWithCarriesTheChain(t *testing.T) {
 // backend plus the normalized id hashed under the install salt; the email
 // appears nowhere in the record, in any case.
 func TestStartTaskHashesAGchatRequester(t *testing.T) {
+	t.Parallel()
 	r := startGchatRig(t, []string{"alice@example.com"}, false)
 	conv := "gchat:spaces/S1/threads/T-req"
 	r.adapter.inbox <- InboundMessage{
@@ -3017,6 +3215,7 @@ func rawSessionRecord(t *testing.T, reg *Registry, sessionKey string) string {
 // TTL (>=), for the history entry's requester exactly as for the active
 // task's ask, and a nanosecond younger is not, for either.
 func TestAskTTLBoundaryClearsBothCopies(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, func(c *Config) { c.AskTTL = time.Minute })
 	conv := "discord:g1/thread-ttl-edge"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "x"}
@@ -3067,6 +3266,7 @@ func TestTaskRefOmitsAZeroStartedAt(t *testing.T) {
 // requester and attribution the way ActiveTask drops its Ask; the entry itself
 // stays, as do entries written before the fields existed.
 func TestAskTTLClearsTheRequesterToo(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, func(c *Config) { c.AskTTL = time.Minute })
 	conv := "discord:g1/thread-ttl"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "x"}
@@ -3096,6 +3296,7 @@ func TestAskTTLClearsTheRequesterToo(t *testing.T) {
 // session-state KV as the requester does, the normalized email hashed, the
 // email nowhere in the record.
 func TestAGchatSteerAuthorIsStoredHashed(t *testing.T) {
+	t.Parallel()
 	r := startGchatRig(t, []string{"alice@example.com", "bob@example.com"}, false)
 	conv := "gchat:spaces/S1/threads/T-steer"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "alice@example.com", MessageID: "spaces/S1/messages/M1", Text: "how is the fleet?"}
@@ -3124,6 +3325,7 @@ func TestAGchatSteerAuthorIsStoredHashed(t *testing.T) {
 // requester, the overflow mark with them; an entry holding only steer
 // authors (its requester already cleared) is found and cleared too.
 func TestAskTTLClearsTheSteerAuthors(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, func(c *Config) { c.AskTTL = time.Minute })
 	conv := "discord:g1/thread-ttl-steer"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "x"}
@@ -3153,6 +3355,7 @@ func TestAskTTLClearsTheSteerAuthors(t *testing.T) {
 // it is marked incomplete, so the incarnation's delegations fail closed as a
 // cleared requester's do.
 func TestAskTTLBoundsTheIncarnationSet(t *testing.T) {
+	t.Parallel()
 	r := startRigWith(t, func(c *Config) { c.AskTTL = time.Minute })
 	conv := "discord:g1/thread-ttl-incarnation"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "m-1", Text: "x"}
@@ -3232,6 +3435,7 @@ func lastInSubject(t *testing.T, r *rig, origin *lib.Envelope) *lib.Envelope {
 }
 
 func TestRelayPostsEachTurnAnswerThenTheDeliverable(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-turns"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "tu-1", Text: "check the fleet"}
@@ -3257,6 +3461,7 @@ func TestRelayPostsEachTurnAnswerThenTheDeliverable(t *testing.T) {
 }
 
 func TestRelayRendersARefusedFollowUp(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-refused"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "rf-1", Text: "check the fleet"}
@@ -3273,6 +3478,7 @@ func TestRelayRendersARefusedFollowUp(t *testing.T) {
 // says none was given; quoting the empty token would post "the executor said
 // ." to the room.
 func TestRelayWordsARefusalWithNoReason(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-refused-bare"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "rb-1", Text: "check the fleet"}
@@ -3304,6 +3510,7 @@ func TestRelayWordsARefusalWithNoReason(t *testing.T) {
 // shown it answers follow-ups: on an earlier follow-up of the same task, or
 // on an earlier task to the same addressee since the gateway started.
 func TestRelayReportsAFollowUpNoExecutorAnswered(t *testing.T) {
+	t.Parallel()
 	t.Run("a notice earlier in the task", func(t *testing.T) {
 		r := startRig(t)
 		conv := "discord:g1/thread-missed"
@@ -3388,6 +3595,7 @@ func TestRelayReportsAFollowUpNoExecutorAnswered(t *testing.T) {
 // follow-up was missed and posts no missed line: the ack and the old
 // "steering received" text are all the room sees.
 func TestRelayPostsNoMissedLineForAnExecutorThatSendsNoNotices(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-oldbridge"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "ob-1", Text: "check the fleet"}
@@ -3424,6 +3632,7 @@ func terminalEdited(r *rig, state lib.TaskState) func() bool {
 // "did not run" line: the cancel landed between the turn answer and the
 // spawn.
 func TestRelayCountsAFollowUpStoppedBeforeItsTurnRan(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-gap"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "gp-1", Text: "check the fleet"}
@@ -3445,6 +3654,7 @@ func TestRelayCountsAFollowUpStoppedBeforeItsTurnRan(t *testing.T) {
 // Two queued follow-ups that both ran: two turn answers post in order, then
 // the deliverable, and no shortfall line.
 func TestRelayPostsTwoTurnAnswersInOrder(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-two-turns"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "tt-1", Text: "check the fleet"}
@@ -3475,6 +3685,7 @@ func TestRelayPostsTwoTurnAnswersInOrder(t *testing.T) {
 // A turn answer whose last chunk never came is posted, whole, when the next
 // turn's first (non-append) chunk arrives, ahead of that turn.
 func TestRelayFlushesAChunkedTurnAtTheNextNonAppendChunk(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-chunked"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "ch-1", Text: "check the fleet"}
@@ -3500,6 +3711,7 @@ func TestRelayFlushesAChunkedTurnAtTheNextNonAppendChunk(t *testing.T) {
 // once, one line per follow-up, while the task still runs: not the ack and
 // then silence until the terminal. Nothing more is said at the terminal.
 func TestRelayPostsANoResumeRefusalAtOnce(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-noresume"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "nr-1", Text: "check the fleet"}
@@ -3541,6 +3753,7 @@ func TestRelayPostsANoResumeRefusalAtOnce(t *testing.T) {
 // later (its executor now continues sessions) puts it back on the exact
 // phrases, so the same ask steers again.
 func TestNoResumeAddresseeGetsTheWideStatusMatcher(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-noresume-status"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "ns-1", Text: "check the fleet"}
@@ -3581,6 +3794,7 @@ func TestNoResumeAddresseeGetsTheWideStatusMatcher(t *testing.T) {
 // lost to a crash with only a failed terminal) are one line at the
 // terminal, not one per follow-up.
 func TestRelayReportsQueuedFollowUpsThatNeverRan(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name        string
 		refuseAtEnd bool
@@ -3631,6 +3845,7 @@ func TestRelayReportsQueuedFollowUpsThatNeverRan(t *testing.T) {
 // conversation ran a task and holds none now. A conversation that never ran
 // one gets the plain reply (TestStopWithNothingToStopStartsNoTask).
 func TestStopAfterTheTurnEndedSaysACardKeepsWorking(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-card-stop"
 	ctx := context.Background()
@@ -3658,6 +3873,7 @@ func TestStopAfterTheTurnEndedSaysACardKeepsWorking(t *testing.T) {
 // gateway's second slash command (docs/designs/chat-feedback-command.md). It
 // posts the two reporting links and submits nothing to the bus.
 func TestBareFeedbackAnswersWithTheLinksAndStartsNoTask(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-fb1"
 	sessionRigTurn(r, conv, "fb-100", "/feedback")
@@ -3677,6 +3893,7 @@ func TestBareFeedbackAnswersWithTheLinksAndStartsNoTask(t *testing.T) {
 // the agent's to answer, so it becomes a task whose text is what the person
 // typed, prefix included, and no links notice is posted.
 func TestFeedbackWithTextIsAnOrdinaryTurnWithThePrefixKept(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-fb2"
 	sessionRigTurn(r, conv, "fb-110", "/feedback the status line stuck on working")
@@ -3697,6 +3914,7 @@ func TestFeedbackWithTextIsAnOrdinaryTurnWithThePrefixKept(t *testing.T) {
 // "/feedback <text>" is a follow-up like any other message, not swallowed by
 // the command branch.
 func TestFeedbackWithTextWhileATaskRunsIsASteer(t *testing.T) {
+	t.Parallel()
 	r := startRig(t)
 	conv := "discord:g1/thread-fb3"
 	sessionRigTurn(r, conv, "fb-120", "start")
@@ -3713,5 +3931,46 @@ func TestFeedbackWithTextWhileATaskRunsIsASteer(t *testing.T) {
 	}
 	if postedContaining(r, chattext.FeedbackFormURL)() {
 		t.Fatal("the links notice was posted for a /feedback follow-up")
+	}
+}
+
+func TestPollUntilTimeoutForReadsEnvOverride(t *testing.T) {
+	t.Setenv(envPollUntilTimeout, "")
+	if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
+		t.Fatalf("default pollUntilTimeoutFor() = %v, want %v", got, pollUntilTimeout)
+	}
+
+	t.Setenv(envPollUntilTimeout, "45s")
+	if got := pollUntilTimeoutFor(); got != 45*time.Second {
+		t.Fatalf("override pollUntilTimeoutFor() = %v, want 45s", got)
+	}
+
+	for _, bad := range []string{"not-a-duration", "0s", "-5s"} {
+		t.Setenv(envPollUntilTimeout, bad)
+		if got := pollUntilTimeoutFor(); got != pollUntilTimeout {
+			t.Fatalf("pollUntilTimeoutFor() with %q = %v, want default %v", bad, got, pollUntilTimeout)
+		}
+	}
+}
+
+// The authority block the gateway writes today carries its own top-level
+// requester (AuthorityRequester), another shape from the run claims, which
+// live under runClaims (#5624, Track 7 piece 2a). The dispatcher's reader
+// must read today's blocks as carrying no run claims, not refuse them.
+func TestTodaysAuthorityBlockReadsAsNoRunClaims(t *testing.T) {
+	ps := NewPseudonymizer([]byte("salt"))
+	pm := &PrincipalMap{m: map[string]string{"1001": "test:bnaylor"}}
+	auth := BuildAuthority(ps, pm.Resolve, "test:bnaylor", "discord", "1001", "principal-map",
+		"discord:g/x", "group", []string{"1001"}, true)
+	raw := auth.Render(&capability.Ref{Key: "root.t", Revision: 1})
+	if !strings.Contains(string(raw), `"requester"`) {
+		t.Fatalf("the block carries no top-level requester, so this test no longer pins the clash: %s", raw)
+	}
+	claims, err := capability.RunClaimsFromAuthority(raw)
+	if err != nil {
+		t.Fatalf("today's authority block was refused as run claims: %v", err)
+	}
+	if claims.Requester != nil || claims.Interactive || claims.ScheduledRun != nil {
+		t.Fatalf("today's authority block read as run claims %+v, want none", claims)
 	}
 }

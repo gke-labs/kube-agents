@@ -57,8 +57,8 @@ metadata:
   {{- end }}
   {{- /*
     The chart's pods in this namespace, with the surge pods each one's
-    rollout can add (kube-agents.chartQuotaPods), which share the next-mode
-    namespace pod quota with the session pods; the operator sizes that quota's
+    rollout can add (kube-agents.chartQuotaPods), which share the namespace
+    pod quota with the session pods; the operator sizes that quota's
     headroom from it (#3848). Stamped on the CR rather than the operator, because
     the CR is in the namespace those pods run in and the chart renders it even
     when an operator installed elsewhere reconciles it. Chart-derived like the
@@ -69,11 +69,8 @@ metadata:
   {{- /* The operator discards a count past its cap (a2aMaxChartPods) for its
          default (a2aDefaultChartPods), which would size the session quota
          below what the namespace runs; refuse to stamp one rather than let it
-         be dropped. The quota renders only in next mode, so only a next-mode
-         render is refused; as for the quota preflight, the mode is read from
-         the values, and the operator's A2AQuotaChartPodsDiscarded Warning
-         covers a mode set on the PlatformAgent by hand. */}}
-  {{- if and (eq (toString .Values.platformAgent.mode) "next") (gt (int $chartPods) 64) }}
+         be dropped. */}}
+  {{- if gt (int $chartPods) 64 }}
   {{- fail (printf "the chart would run %s pods at once in this namespace, counting each workload's rollout surge pods, past the operator's cap of 64 for the session quota's chart count (a2aMaxChartPods); the quota would fall back to the default of 5 and refuse pods the release needs. Lower the replica counts or a workload's rollingUpdate.maxSurge, or run some of these components in another namespace." $chartPods) }}
   {{- end }}
   {{- with get $annotations $chartPodsKey }}
@@ -88,18 +85,7 @@ metadata:
   {{- end }}
 spec:
   {{- /*
-    `with`, so the null default renders no field at all: the operator reads an
-    absent mode as "today", and leaving it out keeps the CR of an install that
-    never set the value what it was before the chart knew the key. Helm patches a
-    custom resource from the difference between its renders, so a mode set on the
-    CR by hand survives an upgrade that leaves this null, and a value set here
-    and later cleared removes the field again, which is "today".
-  */}}
-  {{- with .Values.platformAgent.mode }}
-  mode: {{ . | quote }}
-  {{- end }}
-  {{- /*
-    `with`, as for mode: the null default renders no field, and the operator
+    `with`, so the null default renders no field, and the operator
     sizes both data claims from its own default. The schema checks the
     quantity's grammar only, so the range fails here, as the webhook (off by
     default) would refuse it. Zero passes the grammar, and the operator would
@@ -112,15 +98,21 @@ spec:
     serving a CRD from before spec.storage prunes the block, and the claims
     stay at the default while the release record carries the size. `lookup`
     is empty under `helm template`, so the guard fires only against a live
-    install.
+    install. expectedClusterProfiles renders the same way, as an integer, and
+    has its own guard, since a CRD can have spec.storage without it.
   */}}
-  {{- with (.Values.platformAgent.storage | default dict).size }}
+  {{- $storageValues := .Values.platformAgent.storage | default dict }}
+  {{- $storageSize := $storageValues.size }}
+  {{- $expectedProfiles := $storageValues.expectedClusterProfiles }}
+  {{- with $storageSize }}
   {{- if le (include "kube-agents.parseBytes" . | int64) 0 }}
   {{- fail (printf "platformAgent.storage.size is %s, which reads as zero whole bytes; the data volume size must be at least one byte. Leave it null to keep the operator default" .) }}
   {{- end }}
   {{- if gt (include "kube-agents.parseBytes" . | int64) 70368744177664 }}
   {{- fail (printf "platformAgent.storage.size is %s; the data volume size must be at most 64Ti, the largest persistent disk size" .) }}
   {{- end }}
+  {{- end }}
+  {{- if or $storageSize $expectedProfiles }}
   {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
   {{- if $crd }}
   {{- $specProps := dict }}
@@ -130,16 +122,28 @@ spec:
   {{- end }}
   {{- end }}
   {{- if not (hasKey $specProps "storage") }}
-  {{- fail "platformAgent.storage.size needs a PlatformAgent CRD that has spec.storage, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+  {{- fail "platformAgent.storage.size or platformAgent.storage.expectedClusterProfiles needs a PlatformAgent CRD that has spec.storage, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+  {{- end }}
+  {{- if and $expectedProfiles (not (hasKey (dig "storage" "properties" (dict) $specProps) "expectedClusterProfiles")) }}
+  {{- fail "platformAgent.storage.expectedClusterProfiles needs a PlatformAgent CRD that has spec.storage.expectedClusterProfiles, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
   {{- end }}
   {{- end }}
   storage:
+    {{- with $storageSize }}
     size: {{ . | quote }}
+    {{- end }}
+    {{- with $expectedProfiles }}
+    expectedClusterProfiles: {{ . | int }}
+    {{- end }}
   {{- end }}
   harness:
     clusterName: {{ required "platformAgent.harness.clusterName is required" .Values.platformAgent.harness.clusterName | quote }}
     location: {{ required "platformAgent.harness.location is required" .Values.platformAgent.harness.location | quote }}
     projectId: {{ required "platformAgent.harness.projectId is required" .Values.platformAgent.harness.projectId | quote }}
+    {{- with .Values.platformAgent.harness.universeDomain }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.universeDomain" "path" (list "harness") "field" "universeDomain") }}
+    universeDomain: {{ . | quote }}
+    {{- end }}
     {{- /*
       Every optional field below goes through kube-agents.compactFields, which
       drops null and "" but keeps `false` and `0`, and which renders nothing at
@@ -216,9 +220,9 @@ spec:
     {{- end }}
     {{- $alertExcludeValues := .Values.platformAgent.harness.eventWatcher | default dict }}
     {{- /*
-      Rendered only when an install sets a rule: with none the operator writes
-      no WATCHER_ALERT_EXCLUDE, so an absent block and an empty list are the
-      same. The same CRD guard as stallWatch's above, one level down:
+      Rendered only when an install sets a rule: with none the operator
+      renders an empty rules file, so an absent block and an empty list are
+      the same. The same CRD guard as stallWatch's above, one level down:
       spec.harness.eventWatcher is older than its alertExclude field.
     */}}
     {{- if $alertExcludeValues.alertExclude }}
@@ -266,13 +270,123 @@ spec:
     {{- $defaultStockoutTuning := dict "maxInProgress" 3 "platform" (dict "apiMaxRetries" 8 "maxTurns" 200) "cluster" (dict "apiMaxRetries" 8 "maxTurns" 150) }}
     {{- $tuning = merge $tuning $defaultStockoutTuning }}
     {{- end }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles }}
+    {{- /* The session pods' requests and limits go through the sizing overrides' helpers, so a
+      values file's `cpu: 0.5` reaches the CRD as a quoted quantity and a null or empty leaf is
+      dropped (kube-agents.resourcesOverrideQuantities). */}}
+    {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
+    {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
       {{- end }}
       {{- if hasKey $tuning "maxSessions" }}
       maxSessions: {{ $tuning.maxSessions }}
+      {{- end }}
+      {{- if $sessionQuantities }}
+      {{- /*
+        A CRD that predates the field prunes it on write, and the release
+        record keeps it, so Helm never re-sends it: the session pods would
+        keep the default requests while the release says otherwise.
+      */}}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "sessionResources") }}
+      {{- fail "platformAgent.harness.tuning.sessionResources is set, but the installed PlatformAgent CRD predates spec.harness.tuning.sessionResources and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      sessionResources:
+        {{- include "kube-agents.resourcesOverrideBlock" $sessionQuantities | nindent 8 }}
+      {{- end }}
+      {{- if hasKey $tuning "busReplicas" }}
+      {{- /*
+        A CRD that predates the field prunes it on write, and the release
+        record keeps it, so Helm never re-sends it. Pruned, a bus created
+        afterwards takes the default of three, and an existing bus's count
+        cannot change once it runs, so the value would never apply.
+      */}}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "busReplicas") }}
+      {{- fail "platformAgent.harness.tuning.busReplicas is set, but the installed PlatformAgent CRD predates spec.harness.tuning.busReplicas and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      busReplicas: {{ $tuning.busReplicas }}
+      {{- end }}
+      {{- if $tuning.defaultRoute }}
+      {{- /*
+        A CRD that predates the field prunes it on write, and the release
+        record keeps it, so Helm never re-sends it: the gateway would keep
+        routing to platform while the release says otherwise.
+      */}}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "defaultRoute") }}
+      {{- fail "platformAgent.harness.tuning.defaultRoute is set, but the installed PlatformAgent CRD predates spec.harness.tuning.defaultRoute and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      defaultRoute: {{ $tuning.defaultRoute | quote }}
+      {{- end }}
+      {{- if hasKey $tuning "warmSessions" }}
+      {{- /*
+        A CRD that predates the field prunes it on write, and the release
+        record keeps it, so Helm never re-sends it: a warmSessions: 0 meant
+        to turn the warm pool off would leave the operator's default of one
+        warm session pod running while the release says otherwise.
+      */}}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "warmSessions") }}
+      {{- fail "platformAgent.harness.tuning.warmSessions is set, but the installed PlatformAgent CRD predates spec.harness.tuning.warmSessions and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      warmSessions: {{ $tuning.warmSessions }}
+      {{- end }}
+      {{- /*
+        The session idle times (#2371). A CRD that predates them prunes them on
+        write and the release record keeps them, so the gateway would keep its
+        defaults while the release says otherwise.
+      */}}
+      {{- range $key := list "sessionIdleMinutes" "dmSessionIdleMinutes" }}
+      {{- if hasKey $tuning $key }}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps $key) }}
+      {{- fail (printf "platformAgent.harness.tuning.%s is set, but the installed PlatformAgent CRD predates spec.harness.tuning.%s and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" $key $key) }}
+      {{- end }}
+      {{- end }}
+      {{ $key }}: {{ index $tuning $key | int }}
+      {{- end }}
       {{- end }}
       {{- with $tuning.default }}
       default:
@@ -288,6 +402,41 @@ spec:
       {{- end }}
       {{- with $tuning.profiles }}
       profiles:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $tuning.admission }}
+      {{- $defaultBudgetMiB := 4096 -}}
+      {{- $defaultRssCapMiB := 1536 -}}
+      {{- $budgetMiB := $defaultBudgetMiB -}}
+      {{- if and (hasKey . "memoryBudgetMiB") (not (kindIs "invalid" .memoryBudgetMiB)) -}}
+      {{- $budgetMiB = int .memoryBudgetMiB -}}
+      {{- end -}}
+      {{- $rssCapMiB := $defaultRssCapMiB -}}
+      {{- if and (hasKey . "workerRssCapMiB") (not (kindIs "invalid" .workerRssCapMiB)) -}}
+      {{- $rssCapMiB = int .workerRssCapMiB -}}
+      {{- end -}}
+      {{- if lt $budgetMiB $rssCapMiB -}}
+      {{- fail (printf "platformAgent.harness.tuning.admission sets effective memoryBudgetMiB (%d) below workerRssCapMiB (%d), so a single worker's RSS cap exceeds the pod's admission budget; raise memoryBudgetMiB to at least %d or lower workerRssCapMiB" $budgetMiB $rssCapMiB $rssCapMiB) -}}
+      {{- end -}}
+      {{- /*
+        The same CRD guard as retention's above, one level down: an installed CRD
+        that predates spec.harness.tuning.admission prunes the block silently while
+        the release record keeps it, and the dispatcher runs on the operator's
+        defaults as if nothing had been set.
+      */}}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "admission") }}
+      {{- fail "platformAgent.harness.tuning.admission is set, but the installed PlatformAgent CRD predates spec.harness.tuning.admission and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      admission:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     {{- end }}
@@ -434,6 +583,19 @@ spec:
     {{- end }}
     {{- end }}
     {{- /*
+      deployment.evalRunTags renders KUBEAGENTS_EVAL_RUN_TAGS=1 when true, and
+      nothing when false, so a default render is unchanged. A name that
+      deployment.env also lists is skipped, and a valueFrom entry with the key
+      true fails the render, as for the keys above.
+    */}}
+    {{- $evalRunTagsName := "KUBEAGENTS_EVAL_RUN_TAGS" }}
+    {{- if and .Values.platformAgent.deployment.evalRunTags (hasKey $userValueFromNames $evalRunTagsName) }}
+    {{- fail (printf "platformAgent.deployment.evalRunTags is true, and platformAgent.deployment.env gives %s through valueFrom. The operator forwards only literal values, so it drops that entry and tagging stays off. Remove the valueFrom entry or the key." $evalRunTagsName) }}
+    {{- end }}
+    {{- if and .Values.platformAgent.deployment.evalRunTags (not (hasKey $userEnvNames $evalRunTagsName)) }}
+    {{- $env = append $env (dict "name" $evalRunTagsName "value" "1") }}
+    {{- end }}
+    {{- /*
       The event watcher's settings in deployment.eventWatcher come next, as
       WATCHER_<NAME>. A name that deployment.env also lists is skipped, so the
       explicit entry wins, a valueFrom entry included: the operator forwards
@@ -462,6 +624,108 @@ spec:
     {{- $setValue = $setValue | int64 }}
     {{- end }}
     {{- $env = append $env (dict "name" $name "value" ($setValue | toString)) }}
+    {{- end }}
+    {{- end }}
+    {{- /*
+      deployment.autonomyPilot expands into the Earned Autonomy pilot's
+      KUBEAGENTS_* entries in spec.deployment.env when enabled is true, and
+      renders nothing when false (the default). Values are also validated here
+      (in addition to values.schema.json) so invalid entries fail closed even
+      under --skip-schema-validation:
+      - mode must be "practice" or "on";
+      - maxRisk must be "", "off", "low", or "medium";
+      - every admins entry must match slackMemberID in
+        k8s-operator/internal/controller/platformagent_manifests.go
+        (^[UW][A-Z0-9]{2,20}$).
+
+      An empty admins list omits KUBEAGENTS_DIAL_ADMINS; the operator pins it
+      empty in the agent pod's managed .env, keeping the Slack Home tab dial
+      panel read-only for everyone. An empty maxRisk omits
+      KUBEAGENTS_AUTOMERGE_MAX_RISK; "off", "low", and "medium" are emitted
+      literally (the credential broker treats unset and "off" identically).
+      Multi-project fleets set GKE_PROJECTS directly in deployment.env.
+
+      An entry with the same name in deployment.env wins over the preset, so
+      the rendered CR never contains duplicate env names. For KUBEAGENTS_DIAL,
+      KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+      non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+      while enabled is true: the operator forwards only literal values for
+      those four into the agent pod's managed .env (and, for the three
+      switches, the shell sandbox), so dropping the preset entry would leave
+      those pods off or read-only while the credential broker still received
+      valueFrom. For KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides
+      the preset because only the credential broker reads it and
+      mergeCredentialProxyEnv forwards valueFrom entries.
+    */}}
+    {{- $autonomyPilotRaw := index .Values.platformAgent.deployment "autonomyPilot" }}
+    {{- if and (not (kindIs "invalid" $autonomyPilotRaw)) (not (kindIs "map" $autonomyPilotRaw)) }}
+    {{- fail "platformAgent.deployment.autonomyPilot must be a mapping." }}
+    {{- end }}
+    {{- $autonomyPilot := $autonomyPilotRaw | default dict }}
+    {{- $autonomyEnabled := false }}
+    {{- if hasKey $autonomyPilot "enabled" }}
+    {{- $rawEnabled := index $autonomyPilot "enabled" }}
+    {{- if not (kindIs "bool" $rawEnabled) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.enabled must be a boolean, got %q (type %s)." (toString $rawEnabled) (kindOf $rawEnabled)) }}
+    {{- end }}
+    {{- $autonomyEnabled = $rawEnabled }}
+    {{- end }}
+    {{- $autonomyMode := "practice" }}
+    {{- if hasKey $autonomyPilot "mode" }}
+    {{- $rawMode := index $autonomyPilot "mode" }}
+    {{- if not (kindIs "string" $rawMode) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q (type %s); quote the value, e.g. mode: \"on\"." (toString $rawMode) (kindOf $rawMode)) }}
+    {{- else if not (has $rawMode (list "practice" "on")) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q." $rawMode) }}
+    {{- end }}
+    {{- $autonomyMode = $rawMode }}
+    {{- end }}
+    {{- $autonomyMaxRisk := "" }}
+    {{- if hasKey $autonomyPilot "maxRisk" }}
+    {{- $rawMaxRisk := index $autonomyPilot "maxRisk" }}
+    {{- if not (kindIs "string" $rawMaxRisk) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q (type %s); quote the value, e.g. maxRisk: \"off\"." (toString $rawMaxRisk) (kindOf $rawMaxRisk)) }}
+    {{- else if not (has $rawMaxRisk (list "" "off" "low" "medium")) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q." $rawMaxRisk) }}
+    {{- end }}
+    {{- $autonomyMaxRisk = $rawMaxRisk }}
+    {{- end }}
+    {{- $autonomyAdmins := list }}
+    {{- if hasKey $autonomyPilot "admins" }}
+    {{- $rawAdmins := index $autonomyPilot "admins" }}
+    {{- if not (kindIs "slice" $rawAdmins) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins must be a list of Slack member IDs (^[UW][A-Z0-9]{2,20}$), got %s." (kindOf $rawAdmins)) }}
+    {{- end }}
+    {{- range $idx, $admin := $rawAdmins }}
+    {{- if not (kindIs "string" $admin) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins[%d] must be a Slack member ID string matching ^[UW][A-Z0-9]{2,20}$, got %q (type %s)." $idx (toString $admin) (kindOf $admin)) }}
+    {{- else if not (regexMatch "^[UW][A-Z0-9]{2,20}$" $admin) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins[%d] must be a Slack member ID matching ^[UW][A-Z0-9]{2,20}$ (U... or W..., no whitespace or commas), got %q." $idx $admin) }}
+    {{- end }}
+    {{- $autonomyAdmins = append $autonomyAdmins $admin }}
+    {{- end }}
+    {{- end }}
+    {{- if $autonomyEnabled }}
+    {{- $autonomyLiteralEntries := list
+          (list "KUBEAGENTS_DIAL" "on")
+          (list "KUBEAGENTS_POST_MERGE_CHECK" "report")
+          (list "KUBEAGENTS_AUTOMERGE" $autonomyMode) }}
+    {{- if gt (len $autonomyAdmins) 0 }}
+    {{- $autonomyLiteralEntries = append $autonomyLiteralEntries (list "KUBEAGENTS_DIAL_ADMINS" (join "," $autonomyAdmins)) }}
+    {{- end }}
+    {{- range $entry := $autonomyLiteralEntries }}
+    {{- $name := index $entry 0 }}
+    {{- $val := index $entry 1 }}
+    {{- if hasKey $userValueFromNames $name }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot is enabled, and platformAgent.deployment.env gives %s through valueFrom. The operator forwards only literal values for this variable to the agent pod (and shell sandbox for switches), so it drops that entry. Remove the valueFrom entry, clear autonomyPilot.admins (for KUBEAGENTS_DIAL_ADMINS), or disable autonomyPilot." $name) }}
+    {{- end }}
+    {{- if not (hasKey $userEnvNames $name) }}
+    {{- $env = append $env (dict "name" $name "value" $val) }}
+    {{- end }}
+    {{- end }}
+    {{- $maxRiskName := "KUBEAGENTS_AUTOMERGE_MAX_RISK" }}
+    {{- if and (ne $autonomyMaxRisk "") (not (hasKey $userEnvNames $maxRiskName)) }}
+    {{- $env = append $env (dict "name" $maxRiskName "value" $autonomyMaxRisk) }}
     {{- end }}
     {{- end }}
     {{- /*
@@ -561,9 +825,9 @@ spec:
            small one, as the operator admits it. A request set without its limit
            is checked against the ceiling row's limit
            (kube-agents.credentialProxyCeilingRow): the same row, and under auto
-           the fleet row, since the operator renders the latched tier, which the
+           the fleet row, since the operator renders `status.effectiveSizingTier`, which the
            chart cannot read, and a request under the fleet row's limit is one
-           the webhook admits at a latch that has reached it. */}}
+           the webhook admits when the agent reaches it. */}}
     {{- $proxyDefaults := include "kube-agents.credentialProxyRow" . | fromJson }}
     {{- $proxyCeiling := include "kube-agents.credentialProxyCeilingRow" . | fromJson }}
     {{- $proxyAuto := eq (((.Values.platformAgent.deployment | default dict).sizingProfile) | default "") "auto" }}
@@ -647,7 +911,7 @@ spec:
       then, for the reason the resources block is: 0 is the operator's default,
       and an empty block on every CR is noise a reader takes for a setting.
     */}}
-    {{- $execReplicas := dig "exec" "replicas" 0 (.Values.platformAgent.deployment.credentialProxy | default dict) | int }}
+    {{- $execReplicas := include "kube-agents.credentialProxyExecReplicas" . | int }}
     {{- if $proxyQuantities }}
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.deployment.credentialProxy.resources" "path" (list "deployment" "credentialProxy") "field" "resources") }}
     {{- end }}
@@ -690,9 +954,10 @@ spec:
     {{- end }}
   security:
     serviceAccountName: {{ .Values.platformAgent.security.serviceAccountName | quote }}
-    {{- with .Values.platformAgent.security.serviceAccountAnnotations }}
+    {{- $saAnnotations := include "kube-agents.nonEmptyStringMap" .Values.platformAgent.security.serviceAccountAnnotations }}
+    {{- if $saAnnotations }}
     serviceAccountAnnotations:
-      {{- toYaml . | nindent 6 }}
+      {{- $saAnnotations | nindent 6 }}
     {{- end }}
     {{- /*
       Rendered when the pool is armed or carries members, and omitted otherwise, so
@@ -753,6 +1018,10 @@ spec:
     workloadIdentityFederation:
       audience: {{ $wif.audience | quote }}
       serviceAccountEmail: {{ $wif.serviceAccountEmail | quote }}
+    {{- end }}
+    {{- if kindIs "bool" .Values.platformAgent.security.disallowSecretsRead }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
+    disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
@@ -816,6 +1085,39 @@ spec:
   {{- end }}
   {{- with .Values.platformAgent.networkPolicy }}
   networkPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- /* spec.proxy, less the keys left empty: an override file blanks one
+         proxy URL with "", which the CRD's pattern would refuse. */}}
+  {{- $proxy := dict }}
+  {{- range $key, $value := (.Values.platformAgent.proxy | default dict) }}
+  {{- if $value }}
+  {{- $_ := set $proxy $key $value }}
+  {{- end }}
+  {{- end }}
+  {{- if and $proxy (not (or $proxy.httpProxy $proxy.httpsProxy)) }}
+  {{- fail "platformAgent.proxy sets noProxy or egress but names no proxy: set httpsProxy, httpProxy or both, or remove the block" }}
+  {{- end }}
+  {{- if $proxy.caBundleRef }}
+  {{- if not $proxy.httpsProxy }}
+  {{- fail "platformAgent.proxy.caBundleRef is set but platformAgent.proxy.httpsProxy is not: the CA bundle is for a proxy that re-signs HTTPS. Set httpsProxy, or remove caBundleRef" }}
+  {{- end }}
+  {{- if not $proxy.caBundleRef.name }}
+  {{- fail "platformAgent.proxy.caBundleRef names no Secret: set caBundleRef.name, or remove caBundleRef" }}
+  {{- end }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy.caBundleRef" "path" (list "proxy") "field" "caBundleRef") }}
+  {{- end }}
+  {{- with $proxy }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.proxy" "path" (list) "field" "proxy") }}
+  proxy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.platformAgent.schedules }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules" "path" (list) "field" "schedules") }}
+  {{- if hasKey . "suspendAll" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
+  {{- end }}
+  schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
@@ -924,6 +1226,19 @@ spec:
   {{- if and (has "gitea" (splitList "," $providers)) (not (has "gitea" $enum)) }}
   {{- fail "platformAgent.integration.forges declares a gitea forge, but the installed PlatformAgent CRD does not accept provider gitea, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
   {{- end }}
+  {{- range (list "bitbucket" "bitbucket-datacenter") }}
+  {{- if and (has . (splitList "," $providers)) (not (has . $enum)) }}
+  {{- fail (printf "platformAgent.integration.forges declares a %s forge, but the installed PlatformAgent CRD does not accept provider %s, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" . .) }}
+  {{- end }}
+  {{- end }}
+  {{- /* The same for identity: a CRD that prunes it leaves a Bitbucket access token unable to name its own pull requests, with nothing to say why. */}}
+  {{- $identified := false }}
+  {{- range $forges }}
+  {{- if .identity }}{{ $identified = true }}{{ end }}
+  {{- end }}
+  {{- if and $identified (not (hasKey (dig "forges" "items" "properties" (dict) $props) "identity")) }}
+  {{- fail "platformAgent.integration.forges[].identity needs a PlatformAgent CRD that has the field, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/)" }}
+  {{- end }}
   {{- /* The same for caBundleRef: a CRD that prunes it leaves the forge's certificate untrusted, with nothing to say why. */}}
   {{- $caBundled := false }}
   {{- range $forges }}
@@ -981,6 +1296,9 @@ spec:
         credentialsRef:
           name: {{ . | quote }}
         {{- end }}
+        {{- with .identity }}
+        identity: {{ . | toString | quote }}
+        {{- end }}
         {{- with (.caBundleRef | default dict) }}
         {{- if .name }}
         caBundleRef:
@@ -1018,7 +1336,11 @@ spec:
     {{- if $integ.googleChat.enabled }}
     googleChat:
       enabled: true
-      projectId: {{ .Values.platformAgent.harness.projectId | quote }}
+      projectId: {{ ($integ.googleChat.projectId | default .Values.platformAgent.harness.projectId) | quote }}
+      {{- with $integ.googleChat.serviceAccountEmail }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.googleChat.serviceAccountEmail" "path" (list "integration" "googleChat") "field" "serviceAccountEmail") }}
+      serviceAccountEmail: {{ . | quote }}
+      {{- end }}
       topicName: {{ required "platformAgent.integration.googleChat.topicName is required when googleChat is enabled" $integ.googleChat.topicName | quote }}
       subscriptionName: {{ required "platformAgent.integration.googleChat.subscriptionName is required when googleChat is enabled" $integ.googleChat.subscriptionName | quote }}
       {{- with $integ.googleChat.allowedUsers }}
@@ -1030,6 +1352,21 @@ spec:
       {{- end }}
       {{- if eq (toString $integ.googleChat.answerFeedback) "false" }}
       answerFeedback: false
+      {{- end }}
+      {{- with $integ.googleChat.homeChannelPolicy }}
+      {{- $policyCRD := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $policyCRD }}
+      {{- $googleChatProps := dict }}
+      {{- range $policyCRD.spec.versions }}
+      {{- if eq .name "v1alpha1" }}
+      {{- $googleChatProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "integration" "properties" "googleChat" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $googleChatProps "homeChannelPolicy") }}
+      {{- fail "platformAgent.integration.googleChat.homeChannelPolicy needs a PlatformAgent CRD that has spec.integration.googleChat.homeChannelPolicy, and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      homeChannelPolicy: {{ . | quote }}
       {{- end }}
       mode: {{ $integ.googleChat.mode | default "default" | quote }}
     {{- end }}
@@ -1097,6 +1434,19 @@ spec:
       {{- end }}
       {{- if hasKey $integ.teams "adaptiveCards" }}
       adaptiveCards: {{ $integ.teams.adaptiveCards }}
+      {{- end }}
+      {{- with $integ.teams.backend }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.backend" "path" (list "integration" "teams") "field" "backend") }}
+      backend: {{ . | quote }}
+      {{- end }}
+      {{- if eq (toString $integ.teams.answerFeedback) "false" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.answerFeedback" "path" (list "integration" "teams") "field" "answerFeedback") }}
+      answerFeedback: false
+      {{- end }}
+      {{- if dig "inbound" "enabled" false $integ.teams }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
+      inbound:
+        enabled: true
       {{- end }}
     {{- end }}
   {{- end }}

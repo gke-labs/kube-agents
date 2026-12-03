@@ -38,7 +38,10 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
+	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
+	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
 )
 
 const (
@@ -70,6 +73,15 @@ const (
 	// dump the cap dropped.
 	stderrTailBytes = 2048
 	stdoutTailBytes = 2048
+	// failureScrubWindowBytes is how much of each stream's end the cli
+	// executor keeps for a failed run's terminal: the window is scrubbed
+	// as an answer is (scrubAnswer) and only then cut to the tail sizes
+	// above, as the api executor scrubs a body before its tail, so a
+	// private key whose armour header is further from the end than the
+	// tail, or a value or label the cut would split, is still read whole.
+	// A secret a byte of which reaches the quoted tail is read whole when
+	// it starts within the window: up to 62 KiB before the tail.
+	failureScrubWindowBytes = 64 << 10
 	// cliStdoutCap bounds what the cli executor keeps of a child's stdout,
 	// which is the answer it publishes as the result artifact: the api
 	// executor's apiResponseCap, so the two executors refuse the same size.
@@ -103,9 +115,16 @@ const (
 	submissionLookupBackoff  = 200 * time.Millisecond
 	cancelLookupAttempts     = 4
 	cancelLookupBackoff      = time.Second
-	// finalizePublishTimeout bounds the result+terminal publishes of one
-	// finalize; it must outlast a NATS reconnect, not a task.
+	// finalizePublishTimeout bounds the result publish of one finalize (and
+	// the hand-off artifact after it), and the turn and usage artifacts'
+	// own publishes; it must outlast a NATS reconnect, not a task.
 	finalizePublishTimeout = 20 * time.Second
+	// terminalPublishTimeout bounds a terminal publish, a finalize's and the
+	// panic path's. A finalize opens it as a window of its own, so a result
+	// that used all of finalizePublishTimeout leaves the terminal its full
+	// time; it too must outlast a NATS reconnect. A finalize on a stalled bus therefore holds the run for up
+	// to the two together.
+	terminalPublishTimeout = 20 * time.Second
 	// registryClearTimeout bounds the KV delete after a terminal publish.
 	registryClearTimeout = 10 * time.Second
 	// lookAheadTimeout bounds the worker's pre-spawn read of the task's in
@@ -159,9 +178,10 @@ type Config struct {
 	// (cardstop.go); zero is DefaultCardStopTimeout. The wait for the
 	// session's turn before it is bounded apart (cardStopTurnWait).
 	CardStopTimeout time.Duration
-	// APIConnectRetry is how long a refused connection to the API server is
-	// retried before the task ends hermes-api-unreachable; zero is
-	// DefaultAPIConnectRetry.
+	// APIConnectRetry is how long a refused connection is retried: to the
+	// API server, before the task ends hermes-api-unreachable, and to the
+	// session-kv store, before a route, origin or pushed-report request
+	// fails (storeDo); zero is DefaultAPIConnectRetry.
 	APIConnectRetry time.Duration
 	// ActivitySecret signs the API executor's hook deliveries: the pod's
 	// managed config carries one hooks.outbound entry for the whole
@@ -179,15 +199,28 @@ type Config struct {
 	// requests (default 2, the platform profile's concurrency in the
 	// profiles spec).
 	Concurrency int
-	// TaskDeadline is the task's wall-clock ceiling, counted from its first
-	// turn and spanning every follow-up turn after it (default 7200s,
-	// matching the platform profile's activeDeadlineSeconds).
+	// TaskDeadline is the task's wall-clock ceiling, spanning every
+	// follow-up turn (default 7200s, matching the platform profile's
+	// activeDeadlineSeconds). The cli executor counts it from the
+	// subprocess's spawn; the API executor from when a worker takes the
+	// task, before its wait for the session's previous turn.
 	TaskDeadline time.Duration
 	// KillGrace is SIGTERM-to-SIGKILL grace on cancel/deadline (default 10s).
 	KillGrace time.Duration
 	// KVBucket holds the in-flight registry the sweep reads (default
 	// "runtime-state", the provisioned bucket).
 	KVBucket string
+	// DurablePrecreated binds the intake to the durable the provision Job
+	// created rather than creating it (#4173): the operator sets
+	// BRIDGE_DURABLE_PRECREATED=true beside a grant that denies this
+	// principal the create on that name. Off, the bridge creates it as before.
+	DurablePrecreated bool
+	// BusWaitMax caps the backoff between attempts to reach the bus and the
+	// runtime-state bucket in New (default DefaultBusWaitMax). A bus that is
+	// not there yet (an install whose provisioning Job has not run) is waited
+	// for rather than exited on, so the operator can render the bridge from
+	// its first pass and the agent pod rolls once (#5962).
+	BusWaitMax time.Duration
 	// ResultChunkSize bounds one result artifact-update's text part so a
 	// large answer never trips the client-side max-message-size gate
 	// (default 256KiB).
@@ -259,6 +292,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.BusWaitMax <= 0 {
+		c.BusWaitMax = DefaultBusWaitMax
 	}
 	if c.APIModel == "" {
 		c.APIModel = DefaultAPIModel
@@ -364,9 +400,25 @@ type taskRun struct {
 	// which publishes the answer before any terminal (the capability check
 	// and the turn artifact between two turns take time).
 	answerHeld bool
+	// terminalTried is set, under mu, once a terminal publish for this run
+	// has been made, whether or not it went out (one that did not is the
+	// sweep's). A recovered panic (panic.go) reads it to tell a finalize
+	// that panicked after stateDone, with no terminal written, from one
+	// that finished.
+	terminalTried bool
+
+	// panicked is set when a recovered panic touched this run (panic.go):
+	// every later finalize ends it failed with taskguard.Reason and
+	// publishes no answer, and no further turn artifact goes out.
+	panicked atomic.Bool
 
 	canceled    atomic.Bool
 	deadlineHit atomic.Bool
+	// cardStopSent is set by whichever path first asks session-kv to stop
+	// this run's cards on a cancel: the in-turn wait's held terminal
+	// (finalizeWaitCanceled) or a deferred markRunCanceled. One POST per
+	// canceled run, and one on every canceled run that filed cards.
+	cardStopSent atomic.Bool
 
 	// act is the task's side of the activity door (activity.go): its
 	// signing key, the calls seen, the heartbeat's lifecycle. Stored before
@@ -442,11 +494,31 @@ type Bridge struct {
 	// part the last chunk carries: the kube-agents.chat/v1 DataPart (chat.go)
 	// for a turn, or the cardStop result part (cardstop.go) for a control.
 	resultPublish func(ctx context.Context, run *taskRun, output string, chat []byte) error
+	// resultWindow bounds a finalize's result publish, finalizePublishTimeout
+	// by default; a field so a test can have the result spend all of it
+	// without waiting the default out.
+	resultWindow time.Duration
 	// chatPart folds a completed task's answer into the chat message its
 	// result carries, resultChatPart by default; a field so a test can see
 	// when the fold returns against the publish window finalizeResult opens
 	// after it, without an answer whose fold is slow enough to time.
 	chatPart func(answer string) (lib.Part, bool)
+	// observe reads one activity-door delivery into the task's trace under
+	// run.mu, (*activityState).observe when nil; progressLine is the
+	// heartbeat's line, (*activityState).progressLine when nil. Fields so a
+	// test can make either panic with the lock held (panic.go).
+	observe      func(a *activityState, d hookDelivery) (ActivityEntry, bool, []stepmsg.Step)
+	progressLine func(a *activityState, now time.Time) string
+	// collectResult reads a tool result into the task's seen set for the
+	// answer's scrub, (*activityState).secrets.CollectToolResult when nil;
+	// a field so a test can make it panic (panic.go).
+	collectResult func(a *activityState, result json.RawMessage)
+	// routeHook, when a test sets it, is called at each stage of the door's
+	// routing ("in-flight", "session"), so a test can panic there.
+	routeHook func(stage string)
+	// usagePart builds a turn's usage part, lib.UsagePart when nil; a field
+	// so a test can make a usage publish panic with run.mu held (panic.go).
+	usagePart func(u lib.Usage) (lib.Part, error)
 	// responseCap bounds the API executor's answer read, apiResponseCap by
 	// default; a field so a test can put an answer exactly at the cap
 	// without reading, folding and publishing 8 MiB under the race detector.
@@ -463,6 +535,13 @@ type Bridge struct {
 	apiClient *http.Client
 	// routeClient records conversation routes (route.go).
 	routeClient *http.Client
+	// storeDown is set once a session-kv request has been refused for a
+	// whole APIConnectRetry window while the API server answers (the store
+	// is gone, the container is not), and cleared by the next request that
+	// reaches the store. While it is set, storeDo tries once instead of
+	// retrying, so a store that has died costs one window, not one per task,
+	// unless the API server has started refusing too (a restarting container).
+	storeDown atomic.Bool
 	// routesMu guards routes, the route each session last recorded
 	// (route.go), so a failed PUT that would have written the same route
 	// is not reported as a lost one.
@@ -514,6 +593,7 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	b.holdReplaySlot = func(release func()) { time.AfterFunc(lib.EphemeralConsumerInactiveThreshold, release) }
 	b.deliver = b.handle
 	b.resultPublish = b.publishResult
+	b.resultWindow = finalizePublishTimeout
 	b.chatPart = resultChatPart
 	b.responseCap = apiResponseCap
 	b.stdoutCap = cliStdoutCap
@@ -521,13 +601,97 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	b.publishTurn = func(ctx context.Context, run *taskRun, artifactID, text string) error {
 		return b.publishTextArtifact(ctx, run, artifactID, lib.ArtifactTurn, text)
 	}
+	if err := b.waitForBus(ctx); err != nil {
+		return nil, err
+	}
+	if err := b.listenActivity(); err != nil {
+		b.close()
+		return nil, err
+	}
+	return b, nil
+}
+
+func (b *Bridge) close() {
+	b.c.Close()
+	b.nc.Close()
+	b.closeActivity()
+}
+
+// DefaultBusWaitMax is the longest wait between attempts to reach the bus.
+const DefaultBusWaitMax = 30 * time.Second
+
+// busWaitStart is the first wait between attempts; each failure doubles it
+// up to Config.BusWaitMax.
+const busWaitStart = time.Second
+
+// busWaitWarnAfter is how long the bridge waits for the bus before it says so
+// at Warn: past a fresh install's provisioning, which takes a few minutes.
+const busWaitWarnAfter = 5 * time.Minute
+
+// busRefused reports whether err is the bus refusing this bridge's
+// credentials or grants, as opposed to the bus or its bucket not being there.
+func busRefused(err error) bool {
+	return errors.Is(err, nats.ErrAuthorization) || errors.Is(err, nats.ErrAuthExpired) ||
+		errors.Is(err, nats.ErrAuthRevoked) || errors.Is(err, nats.ErrPermissionViolation) ||
+		errors.Is(err, nats.ErrAccountAuthExpired)
+}
+
+// waitForBus connects to the bus and opens the runtime-state bucket,
+// retrying with a capped backoff until both succeed or ctx ends. On a fresh
+// install the bridge starts before the provisioning Job has created the
+// bucket, or before the bus serves at all; exiting then would crash-loop the
+// agent pod, which is why the operator used to withhold the bridge until
+// the bus was provisioned and so rolled the pod a second time (#5962). Each
+// failed attempt is logged with its cause. The pod is not held unready
+// meanwhile: the agent's own API serves without the bus, and the
+// PlatformAgent's BusProvisioned condition says the bus is not there yet.
+func (b *Bridge) waitForBus(ctx context.Context) error {
+	wait := busWaitStart
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		err := b.connectBus(ctx)
+		if err == nil {
+			if attempt > 1 {
+				b.cfg.Logger.Info("reached the bus", "attempts", attempt, "waited", time.Since(start).Round(time.Second))
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch {
+		case busRefused(err):
+			// A wrong password or a missing user or grant: the bus is up and
+			// says no, which waiting alone won't fix. Said at Error, in the
+			// words the troubleshooting guide keys on, every attempt.
+			b.cfg.Logger.Error("the bus refused this bridge; waiting for its credentials or grants to be fixed",
+				"attempt", attempt, "retryIn", wait, "err", err, "profile", b.cfg.Profile, "session", b.from.Session)
+		case time.Since(start) >= busWaitWarnAfter:
+			b.cfg.Logger.Warn("the bus is still not ready; waiting", "attempt", attempt, "waited", time.Since(start).Round(time.Second), "retryIn", wait, "err", err)
+		default:
+			b.cfg.Logger.Info("the bus is not ready yet; waiting", "attempt", attempt, "retryIn", wait, "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, b.cfg.BusWaitMax)
+	}
+}
+
+// connectBus is one attempt at the bus connection, the KV connection and the
+// runtime-state bucket. On failure it closes whatever it opened, so the next
+// attempt starts clean.
+func (b *Bridge) connectBus(ctx context.Context) error {
+	cfg := b.cfg
 	var err error
 	b.c, err = lib.Connect(ctx, cfg.NATSURL,
 		lib.WithName(b.from.Session),
 		lib.WithLogger(cfg.Logger),
 		lib.WithNATSOptions(cfg.NATSOptions...))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// An async error handler, for the same reason the session executor has one
 	// (worker-adapter/adapter.go) and one this connection made sharper.
@@ -565,29 +729,21 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	b.nc, err = nats.Connect(cfg.NATSURL, append(natsOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		b.c.Close()
-		return nil, fmt.Errorf("kv connection: %w", err)
+		return fmt.Errorf("kv connection: %w", err)
 	}
 	b.js, err = jetstream.New(b.nc)
 	if err != nil {
-		b.close()
-		return nil, fmt.Errorf("kv jetstream: %w", err)
+		b.c.Close()
+		b.nc.Close()
+		return fmt.Errorf("kv jetstream: %w", err)
 	}
 	b.kv, err = b.js.KeyValue(ctx, cfg.KVBucket)
 	if err != nil {
-		b.close()
-		return nil, fmt.Errorf("kv bucket %s: %w", cfg.KVBucket, err)
+		b.c.Close()
+		b.nc.Close()
+		return fmt.Errorf("kv bucket %s: %w", cfg.KVBucket, err)
 	}
-	if err := b.listenActivity(); err != nil {
-		b.close()
-		return nil, err
-	}
-	return b, nil
-}
-
-func (b *Bridge) close() {
-	b.c.Close()
-	b.nc.Close()
-	b.closeActivity()
+	return nil
 }
 
 // Run sweeps orphans from a prior incarnation, then consumes the profile's
@@ -609,6 +765,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 		Subject: fmt.Sprintf("a2a.tasks.%s.*.in", b.cfg.Profile),
 		Durable: "bridge-" + b.cfg.Profile,
 		Session: b.cfg.Profile,
+		// The provision Job creates it on a deployed install; the bind then
+		// waits for the operator rather than creating it.
+		Precreated: b.cfg.DurablePrecreated,
 	}, func(env *lib.Envelope) { b.deliver(ctx, env) })
 	if err != nil {
 		return fmt.Errorf("subscribe: %w", err)
@@ -661,7 +820,10 @@ func (b *Bridge) shutdownTasks() {
 		r.mu.Lock()
 		if r.state == stateRunning && r.answerHeld {
 			// A finished answer is in the worker's hands; it sees closing
-			// and ends the task with that answer, and Run waits for it.
+			// and ends the task itself, and Run waits for it: completed
+			// with that answer or, once the answer is out as a turn
+			// artifact, failed bridge-shutdown with a copy of it as the
+			// result (finalizeTurnNotSent).
 			r.mu.Unlock()
 			continue
 		}
@@ -782,7 +944,7 @@ func (b *Bridge) accept(ctx context.Context, env *lib.Envelope) {
 			b.finalize(run, lib.StateFailed, shutdownReason, nil)
 			return
 		}
-		go b.runCardStop(ctx, run)
+		go b.runCardStop(ctx, run) // #nosec G118 -- runCardStop detaches its stop context on purpose; cancel and shutdown end it through cancelReq, the way they end a turn
 		return
 	}
 	select {
@@ -939,12 +1101,12 @@ func rememberSteerLocked(run *taskRun, id string, queued bool) {
 }
 
 // refuseQueued closes the run's turns and refuses every follow-up still
-// queued, for reason, oldest first. The caller holds run.noticeMu and NOT
+// queued task-ended, oldest first. The caller holds run.noticeMu and NOT
 // run.mu: the queue is taken under mu and the refusals publish without it.
 // After it returns nothing more can be queued on the run (turnsClosed); a
 // later follow-up is refused task-ending by queueSteer, unless the run is
 // done by the time it gets noticeMu, when it is dropped.
-func (b *Bridge) refuseQueued(ctx context.Context, run *taskRun, reason string) {
+func (b *Bridge) refuseQueued(ctx context.Context, run *taskRun) {
 	run.mu.Lock()
 	run.turnsClosed = true
 	queued := run.steers
@@ -952,7 +1114,7 @@ func (b *Bridge) refuseQueued(ctx context.Context, run *taskRun, reason string) 
 	run.mu.Unlock()
 	ns := make([]lib.SteerNotice, 0, len(queued))
 	for _, s := range queued {
-		ns = append(ns, lib.SteerNotice{Steer: lib.SteerRefused, EnvelopeID: s.EnvelopeID, Reason: reason})
+		ns = append(ns, lib.SteerNotice{Steer: lib.SteerRefused, EnvelopeID: s.EnvelopeID, Reason: lib.SteerReasonTaskEnded})
 	}
 	b.publishSteerNotices(ctx, run, ns)
 }
@@ -1031,19 +1193,27 @@ func (b *Bridge) runnableSteer(ctx context.Context, run *taskRun) (*lib.Envelope
 			// task-ended.
 			return nil, ""
 		}
-		run.noticeMu.Lock()
-		run.mu.Lock()
-		took := run.state == stateRunning && takeSteerLocked(run, steer)
-		run.mu.Unlock()
-		if took {
-			b.publishSteerNotices(ctx, run, []lib.SteerNotice{
-				{Steer: lib.SteerRefused, EnvelopeID: steer.EnvelopeID, Reason: lib.SteerReasonCapability}})
-		}
-		run.noticeMu.Unlock()
-		if !took {
+		if !b.refuseSteerCapability(ctx, run, steer) {
 			return nil, "" // finalized meanwhile; it refused this one with the rest
 		}
 	}
+}
+
+// refuseSteerCapability takes a follow-up its capability check refused off
+// the queue and publishes its refusal notice, under noticeMu, released by
+// defer. false means the run was finalized meanwhile, and that finalize
+// refused it with the rest.
+func (b *Bridge) refuseSteerCapability(ctx context.Context, run *taskRun, steer *lib.Envelope) bool {
+	run.noticeMu.Lock()
+	defer run.noticeMu.Unlock()
+	run.mu.Lock()
+	took := run.state == stateRunning && takeSteerLocked(run, steer)
+	run.mu.Unlock()
+	if took {
+		b.publishSteerNotices(ctx, run, []lib.SteerNotice{
+			{Steer: lib.SteerRefused, EnvelopeID: steer.EnvelopeID, Reason: lib.SteerReasonCapability}})
+	}
+	return took
 }
 
 // boundaryVerdicts is one turn boundary's capability verdicts, by the
@@ -1065,39 +1235,27 @@ func (v boundaryVerdicts) refusal(ctx context.Context, b *Bridge, env *lib.Envel
 	return reason
 }
 
-// closeTurns closes the queue and refuses what it holds, for reason. A no-op
-// once the task is final: its finalize refused the queue already.
-func (b *Bridge) closeTurns(run *taskRun, reason string) {
-	run.noticeMu.Lock()
-	defer run.noticeMu.Unlock()
-	run.mu.Lock()
-	done := run.state == stateDone
-	run.mu.Unlock()
-	if !done {
-		b.refuseQueued(context.Background(), run, reason)
-	}
-}
-
 // publishTurnAnswer ships a finished turn's answer as a turn artifact,
 // because a follow-up is about to run after it. Under noticeMu with the run
 // still running, so it lands before the final event finalize writes behind
 // noticeMu. false means the task is final: it already was, or the publish
 // failed and this finalized it with the answer as the result, so the answer
 // is not lost with the turn artifact. Either way the follow-up is still at
-// the head of the queue, and that finalize refused it task-ended.
+// the head of the queue, and that finalize refused it task-ended. A run a
+// recovered panic marked (taskRun.panicked) publishes no turn artifact:
+// this finalizes it failed with taskguard.Reason and no result, and
+// answers false.
 func (b *Bridge) publishTurnAnswer(run *taskRun, turn int, text string) bool {
-	run.noticeMu.Lock()
-	run.mu.Lock()
-	running := run.state == stateRunning
-	run.mu.Unlock()
-	if !running {
-		run.noticeMu.Unlock()
+	running, err := b.publishTurnArtifact(run, turn, text)
+	if run.panicked.Load() {
+		// A recovered panic touched the run (the activity door's, say):
+		// no answer of it goes out, and it ends failed here.
+		b.finalize(run, lib.StateFailed, taskguard.Reason, nil)
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
-	err := b.publishTurn(ctx, run, fmt.Sprintf("artifact-%s-turn-%d", run.origin.TaskID, turn), visibleOr(text))
-	cancel()
-	run.noticeMu.Unlock()
+	if !running {
+		return false
+	}
 	if err != nil {
 		// The answer is still the task's: it goes out as the result, and
 		// the follow-up that was to run after it is refused task-ended. A
@@ -1108,6 +1266,32 @@ func (b *Bridge) publishTurnAnswer(run *taskRun, turn int, text string) bool {
 		return false
 	}
 	return true
+}
+
+// publishTurnArtifact is publishTurnAnswer's critical section: under
+// noticeMu, released by defer, it publishes the scrubbed answer as a turn
+// artifact if the run is still running and not marked panicked. running
+// false means it published nothing. The mark is read again after the
+// scrub, just before the publish, but the activity door sets it under
+// run.mu, not noticeMu, so a mark that lands in the moment between that
+// read and the publish still lets this turn's artifact out: scrubbed, as
+// every turn artifact is; unscrubbed text never reaches it.
+func (b *Bridge) publishTurnArtifact(run *taskRun, turn int, text string) (running bool, err error) {
+	run.noticeMu.Lock()
+	defer run.noticeMu.Unlock()
+	run.mu.Lock()
+	running = run.state == stateRunning
+	run.mu.Unlock()
+	if !running || run.panicked.Load() {
+		return false, nil
+	}
+	visible := chatanswer.VisibleOr(scrubAnswer(run, text))
+	if run.panicked.Load() {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
+	defer cancel()
+	return true, b.publishTurn(ctx, run, fmt.Sprintf("artifact-%s-turn-%d", run.origin.TaskID, turn), visible)
 }
 
 // turnNote names the turn in a failed terminal's reason after the first.
@@ -1249,7 +1433,9 @@ func (b *Bridge) worker(ctx context.Context) {
 		}
 		run.state = stateRunning
 		run.mu.Unlock()
-		b.runTask(ctx, run)
+		// One task's panic ends that task, failed closed, and the worker
+		// goes on to the next (panic.go).
+		b.guardTask("task", run, func() { b.runTask(ctx, run) })
 	}
 }
 
@@ -1488,14 +1674,15 @@ func (b *Bridge) runTask(ctx context.Context, run *taskRun) {
 	}
 
 	argv := promptArgv(b.cfg.Command, prompt)
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 -- Command is the bridge's configured executor; argv goes to exec without a shell
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// stdout is the answer, kept to the cap; stdoutTail is the last
-	// stdoutTailBytes of the same stream for a failed run's terminal, which
-	// the cap cannot cut (the two writers' comments at the constants).
+	// failureScrubWindowBytes of the same stream for a failed run's
+	// terminal, which the cap cannot cut (the writers' comments at the
+	// constants).
 	stdout := newBoundedBuffer(b.stdoutCap)
-	stdoutTail := newTailBuffer(stdoutTailBytes)
-	stderr := newTailBuffer(stderrTailBytes)
+	stdoutTail := newTailBuffer(failureScrubWindowBytes)
+	stderr := newTailBuffer(failureScrubWindowBytes)
 	cmd.Stdout = io.MultiWriter(stdout, stdoutTail)
 	cmd.Stderr = stderr
 	// WaitDelay bounds the reap. Neither stream is an *os.File, so os/exec
@@ -1526,29 +1713,15 @@ func (b *Bridge) runTask(ctx context.Context, run *taskRun) {
 		cmd.Env = append(os.Environ(), act.childEnv(b.ActivityURL(), scope)...)
 	}
 
-	run.mu.Lock()
-	if run.state != stateRunning {
+	started, spawned, startErr := b.startChild(run, act, cmd)
+	if startErr != nil {
+		b.finalize(run, lib.StateFailed, fmt.Sprintf("reason: spawn-failed - %v", startErr), nil)
+		return
+	}
+	if !spawned {
 		// Shutdown or cancel finalized first.
-		run.mu.Unlock()
 		return
 	}
-	run.act.Store(act)
-	started := time.Now()
-	if err := cmd.Start(); err != nil {
-		// No child, so no publisher to join and nothing to drain.
-		run.act.Store(nil)
-		run.mu.Unlock()
-		b.finalize(run, lib.StateFailed, fmt.Sprintf("reason: spawn-failed - %v", err), nil)
-		return
-	}
-	run.proc = cmd
-	go b.runActivity(run)
-	// Cancel may have raced the spawn: its kill saw no process, so re-check
-	// under the same lock its kill path takes.
-	if run.canceled.Load() {
-		b.killGroup(run, cmd.Process.Pid)
-	}
-	run.mu.Unlock()
 
 	deadline := b.afterDeadline(b.cfg.TaskDeadline, func() {
 		run.deadlineHit.Store(true)
@@ -1561,15 +1734,7 @@ func (b *Bridge) runTask(ctx context.Context, run *taskRun) {
 	err := cmd.Wait()
 	reaped := time.Now()
 	deadline.Stop()
-	// The group is gone; stop any armed grace-period SIGKILLs before the
-	// pgid can be recycled onto an innocent process.
-	run.mu.Lock()
-	for _, t := range run.killTimers {
-		t.Stop()
-	}
-	run.killTimers = nil
-	note := reapCutNote(run.killedAt, reaped, cmd.WaitDelay)
-	run.mu.Unlock()
+	note := stopKillTimers(run, reaped, cmd.WaitDelay)
 
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// Hermes exited 0, and only the copy of output a process it started
@@ -1588,11 +1753,7 @@ func (b *Bridge) runTask(ctx context.Context, run *taskRun) {
 		// per the payload spec's cancel mapping, unless its answer is
 		// withheld below, which ends it failed. The CLI reports no tokens,
 		// so the turn's usage is its wall time alone.
-		run.mu.Lock()
-		if run.state == stateRunning {
-			b.publishUsageLocked(run, lib.Usage{DurationMs: turnMillis(reaped.Sub(started))})
-		}
-		run.mu.Unlock()
+		b.publishUsage(run, lib.Usage{DurationMs: turnMillis(reaped.Sub(started))})
 		if dropped := stdout.Dropped(); dropped > 0 {
 			// Refused, not truncated, as on the API executor: a cut answer
 			// published as complete would read as the whole one.
@@ -1622,12 +1783,62 @@ func (b *Bridge) runTask(ctx context.Context, run *taskRun) {
 	default:
 		// A run that failed on its own still took its time; a killed one
 		// (the arms above) has no turn to account for.
-		run.mu.Lock()
-		if run.state == stateRunning {
-			b.publishUsageLocked(run, lib.Usage{DurationMs: turnMillis(reaped.Sub(started))})
-		}
-		run.mu.Unlock()
-		b.finalize(run, lib.StateFailed, failureReason(err, stdoutTail.String(), stderr.String())+cliStdoutCutNote(b.stdoutCap, stdout.Dropped()), nil)
+		b.publishUsage(run, lib.Usage{DurationMs: turnMillis(reaped.Sub(started))})
+		// The tails can carry what the answer would (stdout is the answer
+		// stream): each window scrubbed as an answer is (scrubAnswer),
+		// then cut to its tail (failureReason).
+		b.finalize(run, lib.StateFailed, failureReason(err, scrubAnswer(run, stdoutTail.String()), scrubAnswer(run, stderr.String()))+cliStdoutCutNote(b.stdoutCap, stdout.Dropped()), nil)
+	}
+}
+
+// startChild starts the cli executor's child under run.mu, released by
+// defer, with the task's activity state stored first. spawned false with a
+// nil error means shutdown or cancel finalized the run first; an error is
+// cmd.Start's, with no child and so no publisher to join and nothing to
+// drain.
+func (b *Bridge) startChild(run *taskRun, act *activityState, cmd *exec.Cmd) (started time.Time, spawned bool, err error) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.state != stateRunning {
+		return time.Time{}, false, nil
+	}
+	run.act.Store(act)
+	started = time.Now()
+	if err := cmd.Start(); err != nil {
+		run.act.Store(nil)
+		return started, false, err
+	}
+	run.proc = cmd
+	go b.runActivity(run)
+	// Cancel may have raced the spawn: its kill saw no process, so re-check
+	// under the same lock its kill path takes.
+	if run.canceled.Load() {
+		b.killGroup(run, cmd.Process.Pid)
+	}
+	return started, true, nil
+}
+
+// stopKillTimers runs once the child's group is gone: under run.mu,
+// released by defer, it stops any armed grace-period SIGKILLs before the
+// pgid can be recycled onto an innocent process, and returns the reap note
+// (reapCutNote).
+func stopKillTimers(run *taskRun, reaped time.Time, bound time.Duration) string {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	for _, t := range run.killTimers {
+		t.Stop()
+	}
+	run.killTimers = nil
+	return reapCutNote(run.killedAt, reaped, bound)
+}
+
+// publishUsage publishes one finished turn's usage (publishUsageLocked) if
+// the run is still running, under run.mu, released by defer.
+func (b *Bridge) publishUsage(run *taskRun, u lib.Usage) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	if run.state == stateRunning {
+		b.publishUsageLocked(run, u)
 	}
 }
 
@@ -1698,7 +1909,8 @@ func argvText(prompt string) string {
 
 // failureReason is the terminal message for a subprocess that exited
 // non-zero: the reason token, the exit error, the session id if hermes
-// printed one, and a bounded tail of each stream. Exit 75 (EX_TEMPFAIL) is
+// printed one, and a bounded tail of each stream (each cut here, after
+// the caller scrubbed the window it passes). Exit 75 (EX_TEMPFAIL) is
 // the rate-limit exit and gets its own token; everything else is
 // hermes-exited-nonzero. Newlines are kept: the message is a text part, and
 // the tails are read by a person.
@@ -1713,7 +1925,7 @@ func failureReason(err error, stdout, stderr string) string {
 	if session := hermesSessionID(stderr); session != "" {
 		fmt.Fprintf(&sb, "; session: %s", session)
 	}
-	fmt.Fprintf(&sb, "; stdout tail: %s; stderr tail: %s", tail(stdout, stdoutTailBytes), stderr)
+	fmt.Fprintf(&sb, "; stdout tail: %s; stderr tail: %s", tail(stdout, stdoutTailBytes), tail(stderr, stderrTailBytes))
 	return sb.String()
 }
 
@@ -1832,7 +2044,26 @@ func (b *Bridge) finalizeCopy(run *taskRun, state lib.TaskState, msg string, res
 	b.finalizeResult(run, state, msg, &resultCopy, nil, true)
 }
 
+// clearSeenSecrets empties and closes the task's seen-values set, and
+// says at debug how many values the set refused because a pool was full of
+// earlier results' entries: a count only, never a value.
+func (b *Bridge) clearSeenSecrets(run *taskRun) {
+	a := run.act.Load()
+	if a == nil {
+		return
+	}
+	if n := a.secrets.Clear(); n > 0 {
+		b.cfg.Logger.Debug(fmt.Sprintf("seen-set refused %d values", n), "task", run.origin.TaskID, "refused", n)
+	}
+}
+
 func (b *Bridge) finalizeResult(run *taskRun, state lib.TaskState, msg string, resultOutput *string, data []byte, copyOnly bool) {
+	// The answer as it goes on TASKS, the chat message folded from it
+	// included: scrubbed (scrubAnswer), before any lock, as the fold is.
+	if resultOutput != nil {
+		scrubbed := scrubAnswer(run, *resultOutput)
+		resultOutput = &scrubbed
+	}
 	// noticeMu first and for the whole of it: no steer notice can be in
 	// flight past this, and a second finalizer waits here, then leaves on
 	// stateDone, as it always waited on mu.
@@ -1849,45 +2080,16 @@ func (b *Bridge) finalizeResult(run *taskRun, state lib.TaskState, msg string, r
 	// stalled bus cannot hold a cancel's kill. turnsClosed keeps the queue
 	// empty from here; nothing but finalize sets stateDone, and finalize is
 	// serialized on noticeMu, so the state is still not done below.
-	b.refuseQueued(context.Background(), run, lib.SteerReasonTaskEnded)
-	run.mu.Lock()
-	// The trace first, while the state still admits it: any call still
-	// open, and the budget marker if calls were cut, go out ahead of the
-	// result inside this critical section, so the activity artifact is
-	// complete and nothing of it can follow the final event.
-	b.drainActivity(run)
-	run.state = stateDone
-	// The answer folded for a chat renderer, on a completed task only: any
-	// other state's result is a copy beside the terminal's reason. A
-	// caller's own data part (finalizeData) takes its place. Folded before
-	// the publish window opens: the fold is CPU only, and scanning an answer
-	// at the read cap under load would otherwise spend the window the
-	// result and terminal publishes need.
-	var chat []byte
-	if resultOutput != nil {
-		chat = data
-		if chat == nil && state == lib.StateCompleted {
-			if part, ok := b.chatPart(*resultOutput); ok {
-				chat = part.Data
-			}
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
-	if resultOutput != nil {
-		// The chat message is read from the answer as the agent wrote it; the text a
-		// person sees carries no step line (visibleText).
-		if err := b.resultPublish(ctx, run, visibleOr(*resultOutput), chat); err != nil && copyOnly {
-			b.cfg.Logger.Error("result publish failed; the answer is on the stream as a turn, so the terminal keeps its state",
-				"task", run.origin.TaskID, "state", state, "err", err)
-		} else if err != nil {
-			b.cfg.Logger.Error("result publish failed", "task", run.origin.TaskID, "err", err)
-			state, msg = lib.StateFailed, resultPublishFailedReason(err)
-		}
-	}
-	b.publishHandoff(ctx, run, state)
-	err := b.publishTerminal(ctx, run, state, msg)
-	cancel()
-	run.mu.Unlock()
+	b.refuseQueued(context.Background(), run)
+	state, err := b.finalizeLocked(run, state, msg, resultOutput, data, copyOnly)
+	b.afterTerminal(run, state, err)
+}
+
+// afterTerminal is what follows a run's terminal publish, with run.mu
+// released: the heartbeat joined, then, if the terminal went out, the run
+// cleared from the KV registry and the task table. One that did not go out
+// stays registered for the sweep.
+func (b *Bridge) afterTerminal(run *taskRun, state lib.TaskState, err error) {
 	b.waitActivity(run)
 	if err != nil {
 		// The task stays in the KV registry, so a restart's sweep writes the
@@ -1903,6 +2105,71 @@ func (b *Bridge) finalizeResult(run *taskRun, state lib.TaskState, msg string, r
 	delete(b.tasks, run.origin.TaskID)
 	b.mu.Unlock()
 	b.cfg.Logger.Info("task finished", "task", run.origin.TaskID, "state", state)
+}
+
+// finalizeLocked is finalizeResult's critical section under run.mu,
+// released by defer: the activity drain, the result and the terminal. It
+// returns the state the terminal carried (a result that failed to publish
+// turns it failed) and the terminal publish's error.
+func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, resultOutput *string, data []byte, copyOnly bool) (lib.TaskState, error) {
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	// The trace first, while the state still admits it: any call still
+	// open, and the budget marker if calls were cut, go out ahead of the
+	// result inside this critical section, so the activity artifact is
+	// complete and nothing of it can follow the final event.
+	b.drainActivity(run)
+	run.state = stateDone
+	if run.panicked.Load() {
+		// Fail closed: a recovered panic touched this run, so whatever
+		// answer the caller had is not published, and the terminal says
+		// why. Read under mu, which the activity door holds when it marks
+		// the run (observeDelivery).
+		state, msg, resultOutput, data = lib.StateFailed, taskguard.Reason, nil, nil
+	}
+	// The answer folded for a chat renderer, on a completed task only: any
+	// other state's result is a copy beside the terminal's reason. A
+	// caller's own data part (finalizeData) takes its place. Folded before
+	// the publish window opens: the fold is CPU only, and scanning an answer
+	// at the read cap under load would otherwise spend the window the
+	// result publish needs.
+	var chat []byte
+	if resultOutput != nil {
+		chat = data
+		if chat == nil && state == lib.StateCompleted {
+			if part, ok := b.chatPart(*resultOutput); ok {
+				chat = part.Data
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), b.resultWindow)
+	defer cancel()
+	if resultOutput != nil {
+		// The chat message is read from the scrubbed answer (resultOutput was
+		// replaced with scrubAnswer's copy above); the text a person sees
+		// carries no step line (chatanswer.VisibleText).
+		if err := b.resultPublish(ctx, run, chatanswer.VisibleOr(*resultOutput), chat); err != nil && copyOnly {
+			b.cfg.Logger.Error("result publish failed; the answer is on the stream as a turn, so the terminal keeps its state",
+				"task", run.origin.TaskID, "state", state, "err", err)
+		} else if err != nil {
+			b.cfg.Logger.Error("result publish failed", "task", run.origin.TaskID, "err", err)
+			state, msg = lib.StateFailed, resultPublishFailedReason(err)
+		}
+	}
+	b.publishHandoff(ctx, run, state)
+	cancel()
+	// The terminal on a window of its own: a result that spent the one above
+	// (an answer near the cap on a slow pod, a bus that stalled mid-result)
+	// would otherwise hand the terminal an expired context, and the task
+	// would have no terminal until a restart's sweep.
+	tctx, tcancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
+	defer tcancel()
+	err := b.publishTerminal(tctx, run, state, msg)
+	run.terminalTried = true
+	tcancel()
+	// The task's answers are out: the values seen for their scrub go.
+	b.clearSeenSecrets(run)
+	return state, err
 }
 
 func (b *Bridge) publishTerminal(ctx context.Context, run *taskRun, state lib.TaskState, msg string) error {
@@ -1943,9 +2210,9 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
-// Best-effort, like every artifact but the result, and on finalizeResult's
-// ctx, so a stalled bus can't spend time the terminal's publish budget
-// doesn't see.
+// Best-effort, like every artifact but the result, and on the result's
+// window, not the terminal's, so a stalled bus can't spend the terminal's
+// publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
 	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() {
@@ -1961,7 +2228,11 @@ func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.Tas
 // after it. Best-effort, like every artifact but the result; a usage with no
 // figure publishes nothing, so a reader sees absence rather than zeroes.
 func (b *Bridge) publishUsageLocked(run *taskRun, u lib.Usage) {
-	part, err := lib.UsagePart(u)
+	usagePart := b.usagePart
+	if usagePart == nil {
+		usagePart = lib.UsagePart
+	}
+	part, err := usagePart(u)
 	if err != nil {
 		if u != (lib.Usage{Model: u.Model}) {
 			// A figure was there and the part was refused (a negative
@@ -2166,12 +2437,23 @@ func chunkString(s string, size int) []string {
 // follow-up's. ok is false when there is nothing textual to ask: no text
 // part holds anything but blankRune's runes.
 func promptFromMessage(payload json.RawMessage) (string, bool) {
+	return promptFromParts(messageParts(payload))
+}
+
+// messageParts are the payload's message parts, or nil when it is not a
+// message.
+func messageParts(payload json.RawMessage) []lib.Part {
 	var m lib.Message
 	if err := json.Unmarshal(payload, &m); err != nil {
-		return "", false
+		return nil
 	}
+	return m.Parts
+}
+
+// promptFromParts is promptFromMessage on parts already decoded.
+func promptFromParts(parts []lib.Part) (string, bool) {
 	var texts []string
-	for _, p := range m.Parts {
+	for _, p := range parts {
 		if p.Kind == "text" && strings.TrimFunc(p.Text, blankRune) != "" {
 			texts = append(texts, p.Text)
 		}

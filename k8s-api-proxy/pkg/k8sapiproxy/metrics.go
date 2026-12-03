@@ -33,6 +33,7 @@ const (
 	requestDurationSecondsName  = "request_duration_seconds"
 	inFlightRequestsName        = "in_flight_requests"
 	processStartTimeSecondsName = "process_start_time_seconds"
+	certReloadFailuresTotalName = "certificate_reload_failures_total"
 
 	labelVerb        = "verb"
 	labelResource    = "resource"
@@ -175,6 +176,17 @@ var (
 		ReasonSubresourceBlocked:       {},
 		ReasonDryRunRequired:           {},
 		ReasonVerbBlocked:              {},
+		ReasonStreamingBlocked:         {},
+		ReasonExcludedCluster:          {},
+		ReasonExcludeUnreadable:        {},
+		ReasonHeldCluster:              {},
+		ReasonHoldUnreadable:           {},
+		ReasonAuthorizeRefused:         {},
+		ReasonCallerInFlightLimit:      {},
+		ReasonCallerLongRunningLimit:   {},
+
+		ReasonCallerGroupInFlightLimit:    {},
+		ReasonCallerGroupLongRunningLimit: {},
 	}
 
 	knownOutcomes = map[string]struct{}{
@@ -185,6 +197,7 @@ var (
 		string(OutcomeUpstreamError):   {},
 		string(OutcomeAuthUnavailable): {},
 		string(OutcomeCanceled):        {},
+		string(OutcomeThrottled):       {},
 	}
 
 	durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
@@ -203,6 +216,7 @@ type Metrics struct {
 	requestDuration  *prometheus.HistogramVec
 	inFlightRequests prometheus.Gauge
 	processStart     prometheus.Gauge
+	certReloadFails  prometheus.Counter
 }
 
 // NewMetrics creates a new Metrics instance with an isolated Prometheus registry.
@@ -269,6 +283,12 @@ func NewMetrics() *Metrics {
 			Name: processStartTimeSecondsName,
 			Help: "Start time of the process since unix epoch in seconds, captured once at start.",
 		}),
+		certReloadFails: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      certReloadFailuresTotalName,
+			Help:      "Total changed TLS server certificate or key files, static upstream CA bundles, or client CA bundles, kube-proxy could not load, each time keeping the previous one.",
+		}),
 	}
 	m.processStart.Set(float64(time.Now().UnixNano()) / float64(time.Second))
 	reg.MustRegister(
@@ -282,6 +302,7 @@ func NewMetrics() *Metrics {
 		m.requestDuration,
 		m.inFlightRequests,
 		m.processStart,
+		m.certReloadFails,
 	)
 	m.secretsRedacted.WithLabelValues(SecretActionAcceptHeaderRewritten)
 	m.secretsRedacted.WithLabelValues(SecretActionPayloadScrubbed)
@@ -294,6 +315,15 @@ func (m *Metrics) Handler() http.Handler {
 		MaxRequestsInFlight: metricsMaxRequestsInFlight,
 		Timeout:             metricsScrapeTimeout,
 	})
+}
+
+// RecordCertificateReloadFailure counts a changed server certificate or key, or a changed
+// upstream or client CA bundle, that could not be loaded, so the previous one is still in use.
+func (m *Metrics) RecordCertificateReloadFailure() {
+	if m == nil {
+		return
+	}
+	m.certReloadFails.Inc()
 }
 
 func (m *Metrics) incInFlight() {

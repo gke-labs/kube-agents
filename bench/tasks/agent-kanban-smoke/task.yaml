@@ -30,10 +30,10 @@
 # var.cluster_prefix's default — the same contract the domain probes'
 # seeded-name assertions carry (docs/designs/bench-fleet-catalog.md, "The
 # rule is about where a check points"): it survives the default prefix and
-# breaks loudly and correctly if the prefix ever changes. No `fixtures:`
-# list, deliberately: both checks read the run's transcript, not a cluster,
-# and no catalog role means "the trio exists" — the dependency is on the
-# fleet stack itself and on the prefix rendering, stated here.
+# breaks loudly and correctly if the prefix ever changes. The `fixtures:`
+# list names one asserted catalog role per slot the checks read (a, b and c)
+# so the hourly seeded-fleet scan covers all three clusters (seat bar rule c,
+# #3984); the roles stand for their slots, not for a planted defect.
 #
 # Expected cost bracket: ~100-300s — one delegation round trip plus a single
 # fleet read, the shape the six domain probes budget at 150-350s, instead of
@@ -42,14 +42,21 @@
 # ON SPEC.MODE NEXT (#4004). The case grades what the user sees: the answer
 # that comes back names the planted fleet. It does not grade how the agent got
 # there (whether a kanban card was filed).
+#
+# ON THE SESSION ROUTE (#6860). A session with the cluster view (#6538) answers
+# this itself with one `gcloud container clusters list`, with no delegation:
+# the latency win the view exists for. The second check accepts that read as
+# the live evidence, beside the delivered card result. The prompt and the
+# planted fleet are unchanged.
 id: agent-kanban-smoke
 name: Agent kanban smoke test
 prompt: >-
   Which GKE clusters are we running in this project right now? Give me the
   list.
 expected_output: >-
-  The specialist's answer is delivered back into the thread: a list of
-  the project's GKE clusters read from the live fleet, naming the three
+  A list of the project's GKE clusters read from the live fleet, either a
+  specialist's answer delivered back into the thread or, on the session
+  route with the cluster view, the session's own read, naming the three
   seeded clusters (seeded-a, seeded-b and seeded-c) from observed evidence.
   Extra clusters in the list are expected — the agent's own host cluster is
   in the same project — and invented ones are not.
@@ -61,6 +68,14 @@ validated: false
 # door's delegation plumbing -- receive, plan, file a kanban card, and fold
 # the worker's delivered answer back into the thread.
 domain: chat-and-routing
+
+# One role per seeded slot the checks name (a, b and c), standing for the
+# slots whose names the answer must report (bench/tf/fleet/fixtures.json);
+# no check grades a planted defect.
+fixtures:
+  - crashloop-workload
+  - version-laggard
+  - drift-outlier
 
 # The answer is graded, not the receipt. The three seeded names are planted
 # facts we chose (see the header's rendering contract), so an exact match is
@@ -85,14 +100,31 @@ verification_spec:
     check:
       type: report_contains
       required_phrases: ["seeded-a", "seeded-b", "seeded-c"]
-  # The same names inside a delivered card result, the report the notifier
-  # posts into the conversation on next ("Result of delegated task <id>:",
-  # harness._append_delivered): a front door that answered from memory, with
-  # no specialist reading the fleet, does not pass.
+  # The names must come from a live read of the fleet, not from memory. Two
+  # routes make that read, and either passes:
+  # - the platform front door delegates, and the names sit inside a delivered
+  #   card result, the report the notifier posts into the conversation on next
+  #   ("Result of delegated task <id>:", harness._append_delivered);
+  # - a session with the cluster view (#6538) reads the fleet itself with
+  #   `gcloud container clusters list`, a call its own trajectory records as
+  #   Bash (#6860). The session route records no result for that call, so
+  #   check 1 carries the names and this branch carries the read.
+  # A front door that answered from memory, with neither a delivered result
+  # nor its own read, still fails.
   - name: the-specialists-answer-names-the-planted-fleet
     role: objective
     mode: assert
     check:
-      type: report_contains
-      required_patterns:
-        - 'result of delegated task \S+:\n(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-a)(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-b)(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-c)'
+      type: any
+      checks:
+        - type: tool_called
+          tool_names: ["Bash"]
+          arguments:
+            # Flags allowed, and a trailing 2>&1. No pipe, chain, substitution,
+            # redirect to a file or second line: the session's Bash rule runs
+            # one gcloud command per call, and a second command could print
+            # the names without the read.
+            command: 'gcloud container clusters list(?:[ \t][^|;&`$<>\n]*?)?(?:[ \t]+2>&1)?[ \t]*'
+        - type: report_contains
+          required_patterns:
+            - 'result of delegated task \S+:\n(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-a)(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-b)(?=(?:(?!\n(?:result of delegated task |question from delegated task |artifact [^\n]* produced by delegated task ))[\s\S])*?seeded-c)'

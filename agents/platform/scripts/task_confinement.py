@@ -67,7 +67,8 @@ to it before the broker runs anything:
     ``--kubeconfig`` (each checked to name the target) are dropped from the
     argv; the one ``--context`` the broker runs is the injected one.
   * **No target** (no ``proxyToken``): local-only commands and nothing
-    else, run against no kubeconfig at all.
+    else, run against no kubeconfig at all. A report credential, which has
+    no target either, is refused before this module runs (#5619).
 
 This is a confinement layer over IAM, not a sandbox. What it cannot parse it
 lists as a known limit rather than pretending to cover:
@@ -87,7 +88,11 @@ lists as a known limit rather than pretending to cover:
     exactly;
   * what a permitted read returns is bounded by the broker identity's IAM, as
     it always was; this narrows which project and cluster a profile names, and
-    the IAM grant is still the outer bound.
+    the IAM grant is still the outer bound;
+  * one read is narrowed below the cluster: ``kubectl logs`` in the profile
+    namespace or the platform namespace is refused (check_log_namespaces), as
+    a ``logging read`` leaves those container logs out
+    (cluster_metadata_scope.without_namespace_logs).
 
 ``storage`` is refused outright for the same reason ``projects list`` is: a
 bucket name is global, so a ``gs://`` path names no project to hold it to.
@@ -112,6 +117,28 @@ from credential_proxy_client import (
 # carries the policy's rule instead, and the broker answers it with the
 # credential denylist's rule when one matches.
 RULE_TASK_TARGET = "caller.task-target"
+# A profile task's log read leaves out the container logs of the profile
+# namespace and of the platform namespace (check_log_namespaces here, and
+# cluster_metadata_scope.without_namespace_logs for a `logging read`).
+RULE_PROFILE_LOG_READ = "caller.profile-log-read"
+KUBECTL_LOGS_VERB = "logs"
+KUBECTL_NAMESPACE_FLAG = "--namespace"
+KUBECTL_ALL_NAMESPACES_FLAG = "--all-namespaces"
+# The namespace kubectl reads when a call names none. A confined call runs on
+# the managed kubeconfig of its target, which `gcloud` writes with no default
+# namespace. The broker's base kubeconfig has one (the platform namespace); a
+# confined call never runs on it.
+KUBECTL_DEFAULT_NAMESPACE = "default"
+LOG_NAMESPACES_UNKNOWN = (
+    "a profile task's kubectl logs leaves out the profile namespace and the platform namespace, "
+    "and the broker can't name those namespaces on this install"
+)
+LOG_ALL_NAMESPACES_REFUSED = (
+    f"{KUBECTL_ALL_NAMESPACES_FLAG} is refused on kubectl logs for a profile task: name one namespace"
+)
+LOG_NAMESPACE_REFUSED = (
+    "kubectl logs in the profile namespace or the platform namespace is refused for a profile task"
+)
 
 # kubectl flags that redirect the credential (to another server or cluster
 # entry) or supply one. All are already outside the session flag allowlist,
@@ -279,6 +306,8 @@ GCLOUD_CONFINED_COMMANDS: dict[tuple[str, ...], str] = {
     ("monitoring", "policies", "list"): NAMES_BY_FLAG,
     ("projects", "describe"): NAMES_BY_POSITIONAL,
     ("projects", "get-iam-policy"): NAMES_BY_POSITIONAL,
+    ("recommender", "insights", "list"): NAMES_BY_FLAG,
+    ("recommender", "recommendations", "list"): NAMES_BY_FLAG,
 }
 _LONGEST_CONFINED_COMMAND = max(len(key) for key in GCLOUD_CONFINED_COMMANDS)
 
@@ -306,7 +335,9 @@ class ConfinementRefusal(Exception):
 
     The message is for the caller and the log: it names the flag or the rule,
     and the target where saying it helps the model correct the call. It never
-    quotes the task credential. ``rule`` is RULE_TASK_TARGET, except for a
+    quotes the task credential. ``rule`` is RULE_TASK_TARGET, or
+    RULE_PROFILE_LOG_READ for the log read rule (check_log_namespaces,
+    credential_proxy.withhold_own_logs), except for a
     local-only-shaped command the read-only policy refuses (_is_local_only):
     then it is the policy's rule, the message is the policy's, and
     ``policy_argv`` is the canonical argv the policy judged, so the broker can
@@ -857,6 +888,34 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
         argv=confined, kubeconfig_context=None, isolated=False, executable="gcloud", words=tuple(words),
         flags=tuple(flags), target=target, get_credentials=get_credentials,
     )
+
+
+def check_log_namespaces(argv: list[str], namespaces: frozenset[str] | None) -> None:
+    """Refuse a profile caller's ``kubectl logs`` in one of ``namespaces``.
+
+    ``namespaces`` are the profile namespace and the platform namespace; None
+    or empty means the broker can't name them, and then each ``kubectl logs``
+    is refused. The namespace of a call is each value of ``--namespace`` (``-n``
+    is reported by that name), or kubectl's default when the call names none.
+    ``--all-namespaces`` is refused in each form. A ``--help`` query reads
+    nothing and passes; so does each other verb: ``describe`` and ``get`` return
+    no container log, and the raw-path rule admits no ``/log`` subresource.
+    """
+    if not argv or argv[0] != "kubectl":
+        return
+    flags, words, _ = _kubectl_walk(argv)
+    if words[:1] != [KUBECTL_LOGS_VERB]:
+        return
+    if any(name in KUBECTL_HELP_FLAGS and value in TRUE_VALUES for name, value in flags):
+        return
+    if not namespaces:
+        raise ConfinementRefusal(LOG_NAMESPACES_UNKNOWN, rule=RULE_PROFILE_LOG_READ)
+    if any(name == KUBECTL_ALL_NAMESPACES_FLAG for name, _ in flags):
+        raise ConfinementRefusal(LOG_ALL_NAMESPACES_REFUSED, rule=RULE_PROFILE_LOG_READ)
+    named = [value for name, value in flags if name == KUBECTL_NAMESPACE_FLAG and value]
+    for namespace in named or [KUBECTL_DEFAULT_NAMESPACE]:
+        if namespace in namespaces:
+            raise ConfinementRefusal(LOG_NAMESPACE_REFUSED, rule=RULE_PROFILE_LOG_READ)
 
 
 def confine(argv: list[str], kubeconfig_context: str | None, target: ClusterTarget | None) -> Confined:

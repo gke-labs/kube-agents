@@ -147,9 +147,9 @@ a different constant rather than a different path.
 The Go event watcher marshals an `InjectPayload`, wraps it as `{"message": "<escaped JSON>"}`, and
 `POST`s it to `/sessions/{id}/inject` (`k8s-operator/cmd/k8s-event-watcher/injector.go`). The watcher
 sends **no prompt** — it sends facts. Noise control lives here too: namespace allow/deny rules, a
-flapping guard, a two-minute settle period for the crash-loop family and kubelet's `host IP unknown`
-config error (a back-off that clears sooner, or a DaemonSet pod's `host IP unknown` as its node is
-deleted, is not forwarded), and a 24h dedup window keyed on `EventKey{UID, Reason}`, so a crashlooping pod
+flapping guard, a two-minute settle period for the crash-loop family, kubelet's `host IP unknown`
+and missing-`etc-hosts` config errors and Config Connector's `DependencyNotReady` and `Unmanaged` (a back-off that clears sooner, or a DaemonSet pod's `host IP unknown` as its node is
+deleted, or the `etc-hosts` error of a pod deleted as it starts, is not forwarded), and a 24h dedup window keyed on `EventKey{UID, Reason}`, so a crashlooping pod
 is one incident rather than forty. Once an alerted object has been quiet for fifteen minutes the
 watcher sends a `k8s-event-followup` on the same session, which lands in the alert's thread and on its triage card (the card alone on an install without chat).
 
@@ -360,17 +360,22 @@ the prompt is _what to decide and how to say it_.
 The agent can only connect domains its tools can read. Every tool added widens the set of answerable
 questions, with no pipeline change.
 
-| Surface                                                      | Reaches                                                | Status    |
-| ------------------------------------------------------------ | ------------------------------------------------------ | --------- |
-| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP | k8s events, pod state, logs, RBAC, networking, storage | **Wired** |
-| Prometheus / PromQL MCP                                      | Metric values, saturation, scale-up pressure           | Future    |
-| Quota inspection                                             | Compute, IP space, `SSD_TOTAL_GB` and friends          | Future    |
-| Runbook / knowledge retrieval                                | Team-specific procedure and history                    | Future    |
+| Surface                                                                           | Reaches                                                                       | Status    |
+| --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------- |
+| `kubectl` / `gcloud` via `platform_control` + hosted GKE MCP                      | k8s events, pod state, logs, RBAC, networking, storage                        | **Wired** |
+| Prometheus / PromQL MCP                                                           | Metric values, saturation, scale-up pressure                                  | Future    |
+| Quota inspection                                                                  | Compute, IP space, `SSD_TOTAL_GB` and friends                                 | Future    |
+| Runbook / knowledge retrieval (`runbook_lookup.py`, `decision_memory.py runbook`) | Curated OKF v0.2 team runbooks in `knowledge/` across registered repositories | **Wired** |
 
 Two MCP servers are configured in `agents/platform/config.yaml`: `platform_control` (local) and the
-hosted `gke` endpoint. Adding a tool is additive and requires no pipeline change — but until a tool
-exists, the journeys that depend on it are out of reach, and saying otherwise on a slide is how
-architectures lose credibility.
+hosted `gke` endpoint. Platform and Cluster Agents also run `agents/platform/scripts/runbook_lookup.py`
+(exposed on the Platform Agent as `decision_memory.py runbook`) to search curated OKF v0.2 runbooks
+under `knowledge/` and `.kube-agents/intent.yaml` paths across registered managed and context
+repositories via read-only broker snapshots; matching bodies are framed as untrusted data within each
+agent's existing permissions and approval gates, while non-active (`deprecated`, `draft`, `superseded`,
+`retired`, or unrecognized) or past-`stale_after` entries are reported as stale without being followed. Adding a tool is additive and requires no pipeline change —
+but until a tool exists, the journeys that depend on it are out of reach, and saying otherwise on a
+slide is how architectures lose credibility.
 
 **A new domain supplies:** whatever tools its judgment needs that are not already wired.
 
@@ -398,10 +403,15 @@ than a live write, a new domain inherits reviewability and rollback for free.
 The GKE-events path is live end to end:
 
 - **Detection** — `k8s-event-watcher` streams warning events in real time, with namespace deny/allow
-  rules, a flapping guard and a settle period. The deployed watcher forwards eight reasons, which
-  `deploy/shared/start-services.sh` passes as `--reason` and no environment variable overrides:
-  `Failed`, `FailedToDrainNode`, `CrashLoopBackOff`, `BackOff`, `ImagePullBackOff`, `ErrImagePull`,
-  `OOMKilled`, `FailedScheduling`. The same list admits two more, cluster-autoscaler's
+  rules, a flapping guard and a settle period. The deployed watcher forwards seventeen reasons, which
+  `deploy/shared/start-services.sh` passes as `--reason` (`EVENT_WATCHER_REASONS`) and no environment
+  variable overrides: `Failed`, `FailedToDrainNode`, `CrashLoopBackOff`, `BackOff`,
+  `ImagePullBackOff`, `ErrImagePull`, `OOMKilled`, `FailedScheduling`, and the nine reasons Config
+  Connector records on a managed resource it cannot apply (`UpdateFailed`, `DeleteFailed`,
+  `DependencyNotReady`, `DependencyNotFound`, `DependencyInvalid`, `ManagementConflict`,
+  `Unmanaged`, `PreActuationTransformFailed`, `PostActuationTransformFailed`; the watcher's
+  [README](../../../k8s-operator/cmd/k8s-event-watcher/README.md) rule 1 is canonical for the
+  list). The same list admits two more, cluster-autoscaler's
   `TriggeredScaleUp` and `NotTriggerScaleUp`, which the watcher records against the pod and never
   forwards: a `FailedScheduling` is held while a scale-up for its pod is in progress, passed at any
   count once the autoscaler has declined to help, and otherwise held until its fifth repeat and
@@ -415,7 +425,7 @@ The GKE-events path is live end to end:
   Standard cluster is a fault and still opens a card, and a real workload draws a node-auto-provisioning
   verdict within seconds, which takes it out of the hold.
   `WATCHER_AUTOPILOT_SCALE_TO_ZERO_HOLD=false` reports them.
-  The eleven-entry `defaultReasons` in the watcher's `filter.go` — which does include
+  The twenty-entry `defaultReasons` in the watcher's `filter.go` — which does include
   `Evicted` — applies only when `--reason` is left unset, so it does not describe an install.
   `Decide` matches the wire reason exactly and before canonicalization, so a reason absent from
   that list produces nothing at all: no session, no card, no report.
@@ -432,8 +442,9 @@ The GKE-events path is live end to end:
 
 The controller-stall path is live on the same spine. `stall-watch`, a cron script on the Platform
 Agent's roster, finds controllers that stopped making progress without erroring — a state that
-raises no event on the watcher's list — and sends a `controller-stall` inject per namespace with a
-new stall. From the session onward it is the path above: the alert, the card to that cluster's
+mostly raises no event on the watcher's list; a Config Connector resource that cannot apply can
+reach both paths, the event watcher through the Warning it records and the stall watch through
+its `Ready` condition — and sends a `controller-stall` inject per namespace with a new stall. From the session onward it is the path above: the alert, the card to that cluster's
 Cluster Agent (which runs `gke-stall-detection`), the triage in the alert's thread, the approval and
 the PR ([design](../../../docs/designs/stall-watch-inject.md)).
 

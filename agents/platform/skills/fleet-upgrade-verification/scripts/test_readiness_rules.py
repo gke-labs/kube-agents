@@ -714,6 +714,7 @@ def project_reads(**overrides):
         shared.LOCATION_READ_SERVER_CONFIG: "server_config_us_central1_a.json",
     }
     reads = {name: {shared.PROJECT_READ_DATA_KEY: recorded(path), shared.PROJECT_READ_ERROR_KEY: None} for name, path in files.items()}
+    reads[shared.LOCATION_READ_REGION_QUOTAS] = {shared.PROJECT_READ_DATA_KEY: [], shared.PROJECT_READ_ERROR_KEY: None}
     for name, value in overrides.items():
         reads[name] = value if isinstance(value, dict) and set(value) == {shared.PROJECT_READ_DATA_KEY, shared.PROJECT_READ_ERROR_KEY} else {shared.PROJECT_READ_DATA_KEY: value, shared.PROJECT_READ_ERROR_KEY: None}
     return reads

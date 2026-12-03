@@ -635,10 +635,12 @@ class HandlePollTest(ResolverTest):
     def test_the_forge_is_asked_to_skip_the_ledgers_other_jobs_own(self):
         """The exclusion is a filter the forge applies, not a page this filters.
 
-        `agent:audit` is the fleet-audit ledger and `agent:delivery-watch` is
+        `agent:audit` is the fleet-audit ledger, `agent:delivery-watch` is
         `chat_delivery_watch.py`'s ledger of scheduled reports that stopped
-        reaching chat; both are edited and closed by their owner alone, and a
-        resolver turn on either corrupts a report that is not its own.
+        reaching chat, and `agent:onboarding` is the first-run inventory report
+        `bootstrap_delivery.py` filed when no chat thread took it; each is a
+        record its owner keeps, and a resolver turn on any of them corrupts a
+        report that is not its own.
 
         Asserted twice on purpose: once on the payload, because a page-side
         filter would read a repository with a full page of claimed issues as a
@@ -655,12 +657,14 @@ class HandlePollTest(ResolverTest):
                     issue(5, labels=["status:resolved"]),
                     issue(6, labels=["status:escalation-needed"]),
                     issue(7, labels=["bug"]),
+                    issue(8, labels=["agent:onboarding"]),
                 ]
             }
         )
         payload, _ = self.poll(forge=forge)
         asked = forge.payloads("issue-list")[-1]
         self.assertEqual(asked["excludeLabels"], resolver.SKIP_LABELS)
+        self.assertIn("agent:onboarding", asked["excludeLabels"])
         self.assertEqual(payload["issue_number"], 7)
 
     def test_the_poll_ranks_over_a_window_wider_than_one_page(self):
@@ -891,6 +895,24 @@ class NoIssueTrackerForge(FakeForge):
         return dict(self.answer) if repo in self.untracked else {"verbs": ["issue-list", "issue-view", "issue-comment", "issue-update"], "labels": True}
 
 
+class SkipLabelsTest(unittest.TestCase):
+    def test_the_onboarding_report_label_is_skipped(self):
+        """bootstrap_delivery.py files the first-run report under REPORT_ISSUE_LABEL; the poll
+        must not take that issue. Read from the source: the two scripts share no import path."""
+        import ast
+
+        source = Path(resolver.__file__).resolve().parents[4] / "chat" / "scripts" / "bootstrap_delivery.py"
+        self.assertTrue(source.is_file(), f"expected the delivery stage at {source}")
+        label = None
+        for node in ast.parse(source.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "REPORT_ISSUE_LABEL" for t in node.targets
+            ):
+                label = ast.literal_eval(node.value)
+        self.assertIsInstance(label, str, f"no REPORT_ISSUE_LABEL assignment in {source}")
+        self.assertIn(label, resolver.SKIP_LABELS)
+
+
 class UntrackedRepositoryTest(ResolverTest):
     """A forge with no issue tracker has nothing to poll, and that is not a fault."""
 
@@ -912,6 +934,17 @@ class UntrackedRepositoryTest(ResolverTest):
         self.assertEqual(code, 1)
         self.assertEqual(payload["untracked_repos"], ["ws/infra"])
         self.assertIn("with an issue tracker", payload["error"])
+
+    def test_a_refusal_code_that_is_not_a_text_reads_as_no_code_and_ends_in_no_traceback(self):
+        """The sweep and the poll look the refusal's code up in a set, and a list cannot enter
+        one: the lookup raised TypeError. `vcs_client.VcsError` keeps a code only when it is a
+        text, so the refusal reads as one with no code, which is this side's BROKER_UNREACHABLE."""
+        for code in (["FORGE_UNSUPPORTED"], {"name": "LABELS_UNSUPPORTED"}):
+            with self.subTest(code=code):
+                payload, exit_code = self.poll(forge=FakeForge(refuse={"a/one": code}), repos=("a/one",))
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(payload["unreachable_repos"], ["a/one"])
+                self.assertIn(f"resolver: a/one: {resolver.BROKER_UNREACHABLE}:", self.stderr)
 
     def test_a_repository_with_no_tracker_is_named_and_not_refused(self):
         forge = NoIssueTrackerForge(

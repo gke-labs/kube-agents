@@ -4,15 +4,19 @@ Run: python3 -m unittest agents/platform/plugins/pr_opened/test_pr_opened.py
 """
 
 import contextlib
+import http.server
 import importlib.util
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -33,9 +37,23 @@ REPOSITORY = "https://github.com/acme/fleet-config"
 REPO_NAME = "acme/fleet-config"
 TASK = "t_9f2a"
 TITLE = "Raise the checkout memory limit"
+TARGET = {"finding_id": "no-pdb.prod.shop.Deployment/checkout", "cluster": "prod", "namespace": "shop", "object": "Deployment/checkout"}
+PROXY = "http://egress.invalid:3128"
+# Loads the plugin by its path, as the gateway does. Prints the http proxy of
+# its opener, then that of a default opener of the same process, which shows
+# that the variable reached the process.
+OPENER_PROBE = (
+    "import importlib.util, sys, urllib.request\n"
+    "spec = importlib.util.spec_from_file_location('plugin', sys.argv[1])\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(module)\n"
+    "def http_proxies(opener):\n"
+    "    return [h.proxies.get('http') for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]\n"
+    "print(http_proxies(module._SESSION_KV_OPENER), http_proxies(urllib.request.build_opener()))\n"
+)
 
 
-def _vcs_record(url=URL, number=99, title=TITLE, claim=None, repo=None):
+def _vcs_record(url=URL, number=99, title=TITLE, claim=None, repo=None, target=None):
     """The stderr line ``vcs_client.call`` writes for a proposal it opened, with ``claim`` as its token.
 
     ``repo`` is the answer's top-level repository; None writes the line an older client wrote.
@@ -47,7 +65,7 @@ def _vcs_record(url=URL, number=99, title=TITLE, claim=None, repo=None):
     if repo is not None:
         answer["repo"] = repo
     with mock.patch.object(vcs_client, "_call", lambda verb, payload: answer), mock.patch("sys.stderr", stderr):
-        vcs_client.call("proposal-create", {})
+        vcs_client.call("proposal-create", {}, target=target)
     return stderr.getvalue()
 
 
@@ -97,8 +115,8 @@ class _Broker:
     Each token :meth:`mint` hands out is accepted once, for the url it was minted for.
     """
 
-    def __init__(self, title=TITLE, fail=None, refuse=None):
-        self.title, self.fail, self.refuse = title, fail, refuse
+    def __init__(self, title=TITLE, fail=None, refuse=None, state=None):
+        self.title, self.fail, self.refuse, self.state = title, fail, refuse, state
         self.live = {}
         self.asked = []
         self.timeouts = []
@@ -108,8 +126,8 @@ class _Broker:
         self.live[token] = url
         return token
 
-    def line(self, url=URL, number=99, title=TITLE, repo=REPO_NAME):
-        return _vcs_record(url=url, number=number, title=title, claim=self.mint(url), repo=repo)
+    def line(self, url=URL, number=99, title=TITLE, repo=REPO_NAME, target=None):
+        return _vcs_record(url=url, number=number, title=title, claim=self.mint(url), repo=repo, target=target)
 
     def module(self):
         forge = types.ModuleType("forge")
@@ -125,7 +143,10 @@ class _Broker:
                 raise _Refusal(test.refuse)
             if url is None or url != payload.get("url"):
                 raise _Refusal("CLAIM_UNKNOWN")
-            return {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            answer = {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
+            if test.state is not None:
+                answer["state"] = test.state
+            return answer
 
         forge.call = call
         return forge
@@ -144,12 +165,22 @@ def _tokens(text):
 class PrOpenedTest(unittest.TestCase):
     def setUp(self):
         self.ledger = []
+        # The switch's root-owned files win over the variable; on a pod or in
+        # the sandbox the host's own files would decide these tests.
+        plugin._on_scripts_path()
+        import kubeagents_switches
+
+        missing = Path(tempfile.mkdtemp()) / "absent"
+        for name in ("MANAGED_DOTENV_PATH", "SWITCH_DIR"):
+            patcher = mock.patch.object(kubeagents_switches, name, missing)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def run_hook(self, output, kanban, task=TASK, broker=None, origins=None):
         env = {plugin.TASK_ENV: task} if task else {}
         modules = {**kanban.modules(), "forge": (broker or _Broker()).module(), "kanban_origin": origins}
 
-        def post(path, payload):
+        def post(path, payload, **_):
             self.ledger.append((path, payload))
             return {"recorded": True}
 
@@ -175,6 +206,115 @@ class PrOpenedTest(unittest.TestCase):
         self.run_hook(broker.line(), _Kanban(), task="", broker=broker, origins=origins)
         self.assertEqual(self.ledger, [("/v1/proposals/opened", {"url": URL, "origin": "chat", "platform": "slack"})])
 
+    def test_a_no_pdb_fix_is_recorded_for_the_post_merge_check_only_with_the_switch_on(self):
+        thread = ("slack", "C123", "1700000000.1")
+        with mock.patch.object(plugin, "card_thread", return_value=thread):
+            broker = _Broker()
+            self.run_hook(broker.line(target=TARGET), _Kanban(), broker=broker)
+            self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+            self.ledger.clear()
+            with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
+                self.run_hook(broker.line(target=TARGET), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened", "/v1/post-merge/records"])
+        self.assertEqual(
+            self.ledger[1][1],
+            {"url": URL, "number": 99, **TARGET, "origin": "other", "platform": "", "task_id": TASK,
+             "thread_platform": "slack", "thread_chat_id": "C123", "thread_id": "1700000000.1"},
+        )
+
+    def test_unreadable_fix_recipes_record_nothing_and_still_claim(self):
+        from fix_recipes import registry
+
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD), \
+                mock.patch.object(registry, "recipes", side_effect=registry.RecipeError("unreadable")), \
+                self.assertLogs(plugin.logger, "WARNING"):
+            broker = _Broker()
+            self.run_hook(broker.line(target=TARGET), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+
+    def test_a_proposal_with_no_known_finding_is_not_recorded_for_the_post_merge_check(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD):
+            for target in (dict(TARGET, finding_id="no-hpa.prod.shop.Deployment/checkout"),
+                           dict(TARGET, object=""), {"finding_id": "no-pdb.x"}):
+                with self.subTest(target=target):
+                    self.ledger.clear()
+                    broker = _Broker()
+                    self.run_hook(broker.line(target=target), _Kanban(), broker=broker)
+                    self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+
+    def test_non_recipe_proposal_records_track_risk_when_post_merge_check_enabled(self):
+        # KUBEAGENTS_AUTOMERGE_MAX_RISK is stripped in the agent pod by the operator;
+        # risk tracking must activate from KUBEAGENTS_POST_MERGE_CHECK alone.
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KUBEAGENTS_AUTOMERGE_MAX_RISK", None)
+            self.ledger.clear()
+            broker = _Broker()
+            self.run_hook(broker.line(target=None), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened", "/v1/post-merge/records"])
+        pm_payload = self.ledger[1][1]
+        self.assertTrue(pm_payload.get("track_risk"))
+        self.assertNotIn("finding_id", pm_payload)
+        self.assertNotIn("risk_level", pm_payload)
+
+    def test_non_recipe_proposal_not_recorded_when_post_merge_check_off(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=False), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD):
+            self.ledger.clear()
+            broker = _Broker()
+            self.run_hook(broker.line(target=None), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+
+    def test_no_post_merge_record_when_the_claim_left_too_little_time(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "card_thread", return_value=plugin.NO_THREAD), \
+                mock.patch.object(plugin, "POST_MERGE_COST_SECONDS", plugin.HOOK_CALLBACK_SECONDS):
+            broker = _Broker()
+            self.run_hook(broker.line(target=TARGET), _Kanban(), broker=broker)
+        self.assertEqual([path for path, _ in self.ledger], ["/v1/proposals/opened"])
+
+    def test_a_target_that_is_not_a_finding_is_ignored_not_raised(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True), \
+                mock.patch.object(plugin, "_session_kv_post", side_effect=AssertionError("posted")):
+            for target in (["no-pdb"], "no-pdb", 7, dict(TARGET, cluster=["x"])):
+                with self.subTest(target=target):
+                    plugin.write_post_merge_record({"url": URL, "number": 99}, target, ("audit", ""), TASK)
+
+    def test_a_scheduled_run_records_with_no_thread(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
+            broker = _Broker()
+            self.run_hook(broker.line(target=TARGET), _Kanban(), task="", broker=broker)
+        [(path, payload)] = [entry for entry in self.ledger if entry[0] == "/v1/post-merge/records"]
+        self.assertEqual((payload["task_id"], payload["thread_platform"], payload["thread_chat_id"], payload["thread_id"]),
+                         ("", "", "", ""))
+
+    def test_an_unclaimed_record_is_never_recorded_for_the_post_merge_check(self):
+        with mock.patch.object(plugin, "post_merge_check_on", return_value=True):
+            self.run_hook(_vcs_record(claim="forged", repo=REPO_NAME, target=TARGET), _Kanban())
+        self.assertEqual(self.ledger, [])
+
+    def test_the_switch_is_read_through_kubeagents_switches(self):
+        for value, on in (("", False), ("off", False), ("silent", True), ("report", True), ("bogus", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"KUBEAGENTS_POST_MERGE_CHECK": value}):
+                self.assertEqual(plugin.post_merge_check_on(), on)
+
+    def test_card_thread_reads_the_card_s_first_subscription(self):
+        import sqlite3
+
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE kanban_notify_subs (task_id TEXT, platform TEXT, chat_id TEXT, thread_id TEXT)")
+        db.execute("INSERT INTO kanban_notify_subs VALUES (?, 'slack', 'C1', NULL)", (TASK,))
+        connect = types.ModuleType("hermes_cli.kanban_db_connect")
+        connect.connect_closing = contextlib.contextmanager(lambda: (yield db))
+        with mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"),
+                                           "hermes_cli.kanban_db_connect": connect}):
+            self.assertEqual(plugin.card_thread(TASK), ("slack", "C1", ""))
+            self.assertEqual(plugin.card_thread("t_other"), plugin.NO_THREAD)
+            self.assertEqual(plugin.card_thread(""), plugin.NO_THREAD)
+
     def test_a_non_worker_process_claims_and_keeps_the_line_without_its_token(self):
         kanban, broker = _Kanban(), _Broker()
         line = broker.line()
@@ -193,6 +333,24 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(out, stdout)
         self.assertEqual(kanban.events, [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)])
         self.assertEqual([payload["url"] for _, payload in self.ledger], [URL])
+
+    def test_a_claimed_state_is_carried_onto_the_pr_opened_event(self):
+        for state in ("open", "merged"):
+            with self.subTest(state=state):
+                kanban, broker = _Kanban(), _Broker(state=state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": state}, 7)],
+                )
+        for bad_state in ("", "   ", 123):
+            with self.subTest(bad_state=bad_state):
+                kanban, broker = _Kanban(), _Broker(state=bad_state)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)],
+                )
 
     def test_records_past_the_cap_lose_their_token_unclaimed(self):
         cap = plugin.RECORDS_CHECKED_MAX
@@ -794,7 +952,7 @@ class SandboxClaimTimeoutTest(unittest.TestCase):
         broker, kanban, ledger = _Broker(), _Kanban(), []
         output = "".join(broker.line(url=f"{REPOSITORY}/pull/{n}", number=n) for n in (1, 2))
 
-        def post(path, payload):
+        def post(path, payload, **_):
             ledger.append((path, payload))
             return {"recorded": True}
 
@@ -921,6 +1079,72 @@ class RealBoardTest(unittest.TestCase):
             )
         self.assertEqual(out, stdout)
         self.assertEqual([event[1] for event in kanban.events], ["pr_opened"])
+
+
+class _LiveSessionKv:
+    """A local HTTP server that records the method, the path and the `Authorization`
+    header of each request and answers `{}`; and a proxy environment whose proxy is
+    a closed port, for a test that the call does not take the proxy."""
+
+    def __init__(self, case):
+        seen = self.seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _answer(self):
+                seen.append((self.command, self.path, self.headers.get("Authorization")))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = do_POST = _answer  # noqa: N815
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        case.addCleanup(server.server_close)
+        case.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            proxy = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        # A plain `urlopen` builds its opener at the first call and keeps it. The
+        # test drops the kept one, so that a call that went back to `urlopen`
+        # reads this environment and goes to the closed port.
+        for patcher in (
+            mock.patch.dict(os.environ, {"http_proxy": proxy, "HTTP_PROXY": proxy, "SESSION_KV_API_KEY": "kv-token"}),
+            mock.patch.object(urllib.request, "_opener", None),
+        ):
+            patcher.start()
+            case.addCleanup(patcher.stop)
+        for name in ("no_proxy", "NO_PROXY"):
+            os.environ.pop(name, None)
+
+
+class ProxyTest(unittest.TestCase):
+    """Session KV is on the pod's loopback. With a proxy variable and no NO_PROXY
+    entry for 127.0.0.1, urllib hands a request and its bearer token to the proxy."""
+
+    def test_the_opener_takes_no_proxy_when_the_plugin_is_loaded_under_a_proxy_variable(self):
+        # The plugin builds its opener when it is loaded. A pod that has a proxy
+        # variable has it at that time, so the plugin is loaded in a new process.
+        environment = {key: value for key, value in os.environ.items() if key.lower() not in ("no_proxy", "http_proxy")}
+        environment["http_proxy"] = PROXY
+        done = subprocess.run(
+            [sys.executable, "-c", OPENER_PROBE, str(HERE / "__init__.py")],
+            env=environment, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(0, done.returncode, done.stderr)
+        self.assertEqual(f"[] [{PROXY!r}]", done.stdout.strip())
+
+    def test_a_proxy_in_the_environment_is_not_used_to_reach_session_kv(self):
+        server = _LiveSessionKv(self)
+        with mock.patch.object(plugin, "SESSION_KV_URL", server.url):
+            plugin._session_kv_post(plugin.LEDGER_PATH, {})
+        self.assertEqual([("POST", plugin.LEDGER_PATH, "Bearer kv-token")], server.seen)
 
 
 if __name__ == "__main__":

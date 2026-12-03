@@ -21,7 +21,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/url"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +42,11 @@ const (
 	// scrapeTestStallTimeout is the client timeout the stalled-body case
 	// shortens the scrape to, so the test does not wait the real one.
 	scrapeTestStallTimeout = 300 * time.Millisecond
+	// scrapeTestIdleCloseWait bounds how long the closed-idle case holds the
+	// request back waiting for the transport to close the connection on its
+	// own; the peer closes on accept, so the wait is a scheduler's, and the
+	// bound only keeps a transport that never closes from hanging the test.
+	scrapeTestIdleCloseWait = 5 * time.Second
 )
 
 var scrapeTestReasons = []string{"BackOff", "Failed", "Unhealthy", "FailedScheduling", "OOMKilling"}
@@ -93,6 +102,40 @@ func serveBody(t *testing.T, status int, body string) string {
 	return strings.TrimPrefix(srv.URL, "http://")
 }
 
+// acceptThenClose returns the address of a listener that accepts one
+// connection and closes it without writing a byte.
+func acceptThenClose(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		conn.Close()
+	}()
+	return ln.Addr().String()
+}
+
+// closeSignallingConn is a net.Conn whose Close also sends on closed, so a
+// test can tell when the transport closed the connection itself.
+type closeSignallingConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *closeSignallingConn) Close() error {
+	select {
+	case c.closed <- struct{}{}:
+	default:
+	}
+	return c.Conn.Close()
+}
+
 func scrapeKind(t *testing.T, err error) string {
 	t.Helper()
 	var scrape *usageScrapeError
@@ -108,7 +151,7 @@ func scrapeKind(t *testing.T, err error) string {
 func TestPodUsageSource_FoldsAFleetSizedBody(t *testing.T) {
 	body, injected := fleetBody(t)
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -140,7 +183,7 @@ func TestPodUsageSource_SumsTheBrokersCountedStatuses(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterToolExecutions}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterToolExecutions}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -170,7 +213,7 @@ func TestPodUsageSource_CountsTheWatchersClusterGauge(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -180,9 +223,15 @@ func TestPodUsageSource_CountsTheWatchersClusterGauge(t *testing.T) {
 	if reading.Clusters == nil || reading.Clusters.Registered != 3 || reading.Clusters.Monitored != 2 {
 		t.Fatalf("clusters = %+v, want 3 registered and 2 monitored", reading.Clusters)
 	}
+	// The series' labels ride along as the triples, in body order, for the
+	// ScopeUndeclared condition.
+	wantRefs := []usageClusterRef{{Name: "a", Project: "p", Location: "l"}, {Name: "b", Project: "p", Location: "l"}, {Name: "c", Project: "p", Location: "l2"}}
+	if !slices.Equal(reading.Clusters.Refs, wantRefs) {
+		t.Fatalf("cluster refs = %+v, want %+v", reading.Clusters.Refs, wantRefs)
+	}
 
 	empty := serveBody(t, http.StatusOK, "# TYPE k8s_event_watcher_events_injected_total counter\n")
-	reading, err = newPodUsageSource().Scrape(context.Background(), empty, []string{usageCounterEventsIngested}, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), empty, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape of a watcher body without the gauge: %v", err)
 	}
@@ -191,7 +240,7 @@ func TestPodUsageSource_CountsTheWatchersClusterGauge(t *testing.T) {
 	}
 
 	broker := serveBody(t, http.StatusOK, "# TYPE kubeagents_tool_invocations_total counter\nkubeagents_tool_invocations_total{status=\"success\"} 1\n")
-	reading, err = newPodUsageSource().Scrape(context.Background(), broker, []string{usageCounterToolExecutions}, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), broker, usageMetricsPath, []string{usageCounterToolExecutions}, nil)
 	if err != nil {
 		t.Fatalf("Scrape of the broker: %v", err)
 	}
@@ -200,8 +249,62 @@ func TestPodUsageSource_CountsTheWatchersClusterGauge(t *testing.T) {
 	}
 
 	bad := serveBody(t, http.StatusOK, "# TYPE k8s_event_watcher_cluster_up gauge\nk8s_event_watcher_cluster_up{cluster=\"a\"} NaN\n")
-	if _, err := newPodUsageSource().Scrape(context.Background(), bad, []string{usageCounterEventsIngested}, nil); scrapeKind(t, err) != usageScrapeKindSample {
+	if _, err := newPodUsageSource().Scrape(context.Background(), bad, usageMetricsPath, []string{usageCounterEventsIngested}, nil); scrapeKind(t, err) != usageScrapeKindSample {
 		t.Errorf("a NaN cluster_up sample: %v, want kind %q", err, usageScrapeKindSample)
+	}
+}
+
+// A watcher body serving watch_set_ready=0 is still building its watch set, so
+// Clusters and DataVolume read as nil (missing reading) while counters and start
+// time still parse. At watch_set_ready=1, 0 cluster_up series reads as a
+// genuine empty fleet.
+func TestPodUsageSource_WatchSetReadyGatesClusterAndDataVolumeReadings(t *testing.T) {
+	starting := strings.Join([]string{
+		"# TYPE k8s_event_watcher_events_injected_total counter",
+		`k8s_event_watcher_events_injected_total{cluster="a",location="l",namespace="n",project="p",reason="BackOff"} 7`,
+		"# TYPE process_start_time_seconds gauge",
+		"process_start_time_seconds 100",
+		"# TYPE k8s_event_watcher_watch_set_ready gauge",
+		"k8s_event_watcher_watch_set_ready 0",
+		"# TYPE kubeagents_data_volume_bytes gauge",
+		`kubeagents_data_volume_bytes{kind="free"} 100`,
+		`kubeagents_data_volume_bytes{kind="total"} 1000`,
+		"",
+	}, "\n")
+	addr := serveBody(t, http.StatusOK, starting)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
+	if err != nil {
+		t.Fatalf("Scrape starting watcher: %v", err)
+	}
+	if reading.Clusters != nil {
+		t.Errorf("watch_set_ready=0 yielded Clusters = %+v, want nil (no reading)", reading.Clusters)
+	}
+	if reading.DataVolume != nil {
+		t.Errorf("watch_set_ready=0 yielded DataVolume = %+v, want nil (no reading)", reading.DataVolume)
+	}
+	if reading.sample() != 7 || reading.StartTime == nil || *reading.StartTime != 100 {
+		t.Errorf("watch_set_ready=0 lost sample or start time: sample=%d, start=%v", reading.sample(), reading.StartTime)
+	}
+
+	emptyReady := strings.Join([]string{
+		"# TYPE k8s_event_watcher_events_injected_total counter",
+		"# TYPE k8s_event_watcher_watch_set_ready gauge",
+		"k8s_event_watcher_watch_set_ready 1",
+		"# TYPE kubeagents_data_volume_bytes gauge",
+		`kubeagents_data_volume_bytes{kind="free"} 100`,
+		`kubeagents_data_volume_bytes{kind="total"} 1000`,
+		"",
+	}, "\n")
+	addr = serveBody(t, http.StatusOK, emptyReady)
+	reading, err = newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
+	if err != nil {
+		t.Fatalf("Scrape ready empty watcher: %v", err)
+	}
+	if reading.Clusters == nil || reading.Clusters.Registered != 0 || reading.Clusters.Monitored != 0 {
+		t.Fatalf("watch_set_ready=1 with 0 clusters = %+v, want known zero fleet", reading.Clusters)
+	}
+	if reading.DataVolume == nil || reading.DataVolume.Free != 100 || reading.DataVolume.Total != 1000 {
+		t.Fatalf("watch_set_ready=1 DataVolume = %+v, want 100/1000", reading.DataVolume)
 	}
 }
 
@@ -214,12 +317,12 @@ func TestPodUsageSource_RefusesAClusterGaugePastTheCeiling(t *testing.T) {
 		fmt.Fprintf(&b, "k8s_event_watcher_cluster_up{cluster=\"c%d\",location=\"l\",project=\"p\"} 1\n", i)
 	}
 	addr := serveBody(t, http.StatusOK, b.String())
-	if _, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil); scrapeKind(t, err) != usageScrapeKindSample {
+	if _, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil); scrapeKind(t, err) != usageScrapeKindSample {
 		t.Errorf("a body past the gauge ceiling: %v, want kind %q", err, usageScrapeKindSample)
 	}
 	at := strings.TrimSuffix(b.String(), fmt.Sprintf("k8s_event_watcher_cluster_up{cluster=\"c%d\",location=\"l\",project=\"p\"} 1\n", usageClusterGaugeCeiling))
 	addr = serveBody(t, http.StatusOK, at)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil || reading.Clusters == nil || reading.Clusters.Registered != usageClusterGaugeCeiling {
 		t.Fatalf("a body at the ceiling: %+v, %v; want %d registered", reading.Clusters, err, usageClusterGaugeCeiling)
 	}
@@ -254,7 +357,7 @@ func TestPodUsageSource_CountsTheBrokersProposals(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -302,12 +405,16 @@ func TestPodUsageSource_ReadsTheBrokersReadings(t *testing.T) {
 		`kubeagents_vcs_readings_age_seconds{reading="details"} 340.000`,
 		"# TYPE kubeagents_vcs_readings_failures_total counter",
 		`kubeagents_vcs_readings_failures_total{reason="forge"} 3`,
+		// The chat plugin's ledger age, stale, which the broker's readings
+		// do not read.
+		"# TYPE kubeagents_proposals_opened_read_age_seconds gauge",
+		"kubeagents_proposals_opened_read_age_seconds 99999",
 		"# TYPE process_start_time_seconds gauge",
 		"process_start_time_seconds 1759400000.25",
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -353,7 +460,7 @@ func TestPodUsageSource_ADetailsLessBodyMarksOnlyOutcomesPresent(t *testing.T) {
 		`kubeagents_vcs_readings_age_seconds{reading="details"} 4000.000`,
 	}
 	addr := serveBody(t, http.StatusOK, strings.Join(append(append(outcomes, ages...), ""), "\n"))
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -371,7 +478,7 @@ func TestPodUsageSource_ADetailsLessBodyMarksOnlyOutcomesPresent(t *testing.T) {
 	}
 
 	addr = serveBody(t, http.StatusOK, strings.Join(append(outcomes, ""), "\n"))
-	reading, err = newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	reading, err = newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -380,7 +487,7 @@ func TestPodUsageSource_ADetailsLessBodyMarksOnlyOutcomesPresent(t *testing.T) {
 	}
 
 	addr = serveBody(t, http.StatusOK, strings.Join(append(append(outcomes, ages...), ""), "\n"))
-	reading, err = newPodUsageSource().Scrape(context.Background(), addr, usageGatewayCounters, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageGatewayCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -405,7 +512,7 @@ func TestPodUsageSource_ReadsTheA2AGatewaysInboundFamilyAsTheChatCounter(t *test
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageA2AChatCounters, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageA2AChatCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -416,7 +523,7 @@ func TestPodUsageSource_ReadsTheA2AGatewaysInboundFamilyAsTheChatCounter(t *test
 		t.Fatalf("start time = %v, want the gateway's", reading.StartTime)
 	}
 	empty := serveBody(t, http.StatusOK, "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1\n")
-	reading, err = newPodUsageSource().Scrape(context.Background(), empty, usageA2AChatCounters, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), empty, usageMetricsPath, usageA2AChatCounters, nil)
 	if err != nil || reading.Samples[usageCounterChatMessagesInbound] != 0 {
 		t.Fatalf("a body with neither family: %v, %v; want 0 and no error", reading.Samples, err)
 	}
@@ -467,7 +574,7 @@ func TestPodUsageSource_ReadsThePeopleReadingFromTheA2AGateway(t *testing.T) {
 		`kubeagents_a2a_gateway_people_seen{window="7d"} 3`,
 		`kubeagents_a2a_gateway_people_seen{window="30d"} 11`,
 	))
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -495,7 +602,7 @@ func TestPodUsageSource_ReadsThePeopleReadingFromTheA2AGateway(t *testing.T) {
 // that predates it, is a scrape that read the counters and no people reading.
 func TestPodUsageSource_APeopleBodyWithoutASampleIsNotPresent(t *testing.T) {
 	addr := serveBody(t, http.StatusOK, usagePeopleBody())
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -522,7 +629,7 @@ func TestPodUsageSource_OneWindowAloneIsNotPresent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := serveBody(t, http.StatusOK, usagePeopleBody(tc.lines...))
-			reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+			reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
 			if err != nil {
 				t.Fatalf("Scrape: %v", err)
 			}
@@ -556,7 +663,7 @@ func TestPodUsageSource_SumsTheWatchersTriageSessions(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageGatewayCounters, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageGatewayCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -590,12 +697,23 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 		"process_start_time_seconds 1759400000.25",
 		"",
 	}, "\n")
-	reading, err := newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, chat), usageChatCounters, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, chat), usageMetricsPath, usageChatCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape of the chat listener: %v", err)
 	}
 	if reading.Samples[usageCounterChatMessagesInbound] != 9 || reading.Samples[usageCounterSessionsChat] != 3 || reading.Samples[usageCounterChatTurnsErrored] != 3 || reading.Samples[usageCounterBackgroundTasksGaveUp] != 2 || reading.Samples[usageCounterNegativeFeedback] != 2 {
 		t.Fatalf("chat samples = %v, want 9 messages, 3 sessions, 3 turns errored, 2 cards given up and 2 thumbs-downs", reading.Samples)
+	}
+	// The reaction hook counts no thumbs-up, so the chat listener is not
+	// asked for the positive counter.
+	if _, asked := reading.Samples[usageCounterPositiveFeedback]; asked {
+		t.Fatalf("the chat listener was asked for the thumbs-ups it never serves: %v", reading.Samples)
+	}
+	// Nor for the post ratings, which only the A2A gateway counts.
+	for _, counter := range []string{usageCounterAutonomousNegativeFeedback, usageCounterAutonomousPositiveFeedback} {
+		if _, asked := reading.Samples[counter]; asked {
+			t.Fatalf("the chat listener was asked for %s, which it never serves: %v", counter, reading.Samples)
+		}
 	}
 	a2a := strings.Join([]string{
 		"# TYPE kubeagents_a2a_gateway_messages_inbound_total counter",
@@ -610,9 +728,20 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 		`kubeagents_a2a_gateway_task_terminals_total{state="failed",source="supervisor"} 1`,
 		`kubeagents_a2a_gateway_task_terminals_total{state="rejected",source="gateway"} 1`,
 		`kubeagents_a2a_gateway_task_terminals_total{state="canceled",source="gateway"} 4`,
+		"# TYPE kubeagents_a2a_gateway_answer_feedback_total counter",
+		`kubeagents_a2a_gateway_answer_feedback_total{platform="slack",rating="up"} 6`,
+		`kubeagents_a2a_gateway_answer_feedback_total{platform="slack",rating="down"} 2`,
+		`kubeagents_a2a_gateway_answer_feedback_total{platform="other",rating="down"} 1`,
+		`kubeagents_a2a_gateway_answer_feedback_total{platform="slack",rating="other"} 3`,
+		"# TYPE kubeagents_a2a_gateway_post_feedback_total counter",
+		`kubeagents_a2a_gateway_post_feedback_total{platform="slack",rating="up",kind="alert"} 4`,
+		`kubeagents_a2a_gateway_post_feedback_total{platform="slack",rating="up",kind="report"} 1`,
+		`kubeagents_a2a_gateway_post_feedback_total{platform="slack",rating="down",kind="alert"} 7`,
+		`kubeagents_a2a_gateway_post_feedback_total{platform="googlechat",rating="down",kind="other"} 2`,
+		`kubeagents_a2a_gateway_post_feedback_total{platform="slack",rating="other",kind="alert"} 5`,
 		"",
 	}, "\n")
-	reading, err = newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, a2a), usageA2AChatCounters, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, a2a), usageMetricsPath, usageA2AChatCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape of the A2A gateway: %v", err)
 	}
@@ -625,10 +754,17 @@ func TestPodUsageSource_ReadsTheSessionsFamiliesIntoTheChatSessions(t *testing.T
 	if _, asked := reading.Samples[usageCounterBackgroundTasksGaveUp]; asked {
 		t.Fatalf("the A2A gateway was asked for the board's counter it never serves: %v", reading.Samples)
 	}
-	// The A2A gateway carries no reactions, so its target is not asked for the
-	// feedback counter: no sample, no idle baseline entry, no field in its Warning.
-	if _, asked := reading.Samples[usageCounterNegativeFeedback]; asked {
-		t.Fatalf("the A2A gateway was asked for the feedback counter it never serves: %v", reading.Samples)
+	// The answer ratings are the feedback counters' family on this pod: down
+	// into the thumbs-downs, up into the thumbs-ups, each over every
+	// platform; a rating outside the two counts into neither.
+	if reading.Samples[usageCounterNegativeFeedback] != 3 || reading.Samples[usageCounterPositiveFeedback] != 6 {
+		t.Fatalf("a2a samples = %v, want 3 thumbs-downs (2 + 1) and 6 thumbs-ups", reading.Samples)
+	}
+	// The post ratings are their own family: down and up into the autonomous
+	// pair, each over every platform and kind, and never into the answer
+	// counters above; a rating outside the two counts into neither.
+	if reading.Samples[usageCounterAutonomousNegativeFeedback] != 9 || reading.Samples[usageCounterAutonomousPositiveFeedback] != 5 {
+		t.Fatalf("a2a samples = %v, want 9 thumbs-downs on posts (7 + 2) and 5 thumbs-ups (4 + 1)", reading.Samples)
 	}
 	if reading.Samples[usageCounterChatMessagesInbound] != 5 || reading.Samples[usageCounterSessionsChat] != 5 {
 		t.Fatalf("A2A samples = %v, want 5 messages and 5 sessions", reading.Samples)
@@ -652,7 +788,7 @@ func TestPodUsageSource_SumsTheChatListenerOverPlatforms(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageChatCounters, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageChatCounters, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -688,7 +824,7 @@ func TestPodUsageSource_FailedScrapes(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := serveBody(t, tc.status, tc.body)
-			_, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+			_, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 			if err == nil {
 				t.Fatal("Scrape succeeded")
 			}
@@ -700,7 +836,7 @@ func TestPodUsageSource_FailedScrapes(t *testing.T) {
 	t.Run("a connection that failed", func(t *testing.T) {
 		// Port 1 has no listener, so the connection is refused, and the kind
 		// says so without quoting anything a peer sent.
-		_, err := newPodUsageSource().Scrape(context.Background(), "127.0.0.1:1", []string{usageCounterEventsIngested}, nil)
+		_, err := newPodUsageSource().Scrape(context.Background(), "127.0.0.1:1", usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 		if err == nil || scrapeKind(t, err) != usageScrapeKindRefused {
 			t.Errorf("a refused connection: %v, want kind %q", err, usageScrapeKindRefused)
 		}
@@ -724,7 +860,7 @@ func TestPodUsageSource_FailedScrapes(t *testing.T) {
 			_, _ = conn.Write([]byte("JUNK SECRET-STATUS-LINE\r\n\r\n"))
 			conn.Close()
 		}()
-		_, err = newPodUsageSource().Scrape(context.Background(), ln.Addr().String(), []string{usageCounterEventsIngested}, nil)
+		_, err = newPodUsageSource().Scrape(context.Background(), ln.Addr().String(), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 		if err == nil {
 			t.Fatal("a non-HTTP peer scraped successfully")
 		}
@@ -740,24 +876,52 @@ func TestPodUsageSource_FailedScrapes(t *testing.T) {
 		// pipe, or a clean EOF, never a status line. Nothing answered, so the
 		// kind is connect (the NetworkPolicy/listener guidance), not the
 		// malformed-response kind that says the listener answered.
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-		go func() {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			conn.Close()
-		}()
-		_, err = newPodUsageSource().Scrape(context.Background(), ln.Addr().String(), []string{usageCounterEventsIngested}, nil)
+		_, err := newPodUsageSource().Scrape(context.Background(), acceptThenClose(t), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 		if err == nil {
 			t.Fatal("a peer that answered nothing scraped successfully")
 		}
 		if got := scrapeKind(t, err); got != usageScrapeKindConnect {
 			t.Errorf("kind = %q, want %q: the peer accepted and closed without answering", got, usageScrapeKindConnect)
+		}
+	})
+	t.Run("a peer that accepts then closes before the request is registered", func(t *testing.T) {
+		// The same close, reported the transport's other way. The transport
+		// starts its read loop as soon as the connection is dialled, and
+		// fires the request trace's GotConn in the caller before it registers
+		// the request with that loop; a close the loop sees with no request
+		// registered makes it close the connection itself with the closed-idle
+		// sentinel, neither an EOF nor a net error. The case above reaches
+		// that shape about once in 150 scrapes; holding GotConn until the
+		// transport has closed the dialled connection reaches it every time,
+		// so a classifier that handles only the common shape -- or a Go
+		// release that rewords the sentinel -- fails here rather than once in
+		// a hundred runs. Still nothing answered, still connect.
+		source := newPodUsageSource()
+		transport := source.client.Transport.(*http.Transport)
+		dial := transport.DialContext
+		closed := make(chan struct{}, 1)
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dial(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &closeSignallingConn{Conn: conn, closed: closed}, nil
+		}
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				select {
+				case <-closed:
+				case <-time.After(scrapeTestIdleCloseWait):
+					t.Error("the transport did not close the connection the peer dropped")
+				}
+			},
+		})
+		_, err := source.Scrape(ctx, acceptThenClose(t), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
+		if err == nil {
+			t.Fatal("a peer that answered nothing scraped successfully")
+		}
+		if got := scrapeKind(t, err); got != usageScrapeKindConnect {
+			t.Errorf("kind = %q, want %q: the peer accepted and closed before the request was registered", got, usageScrapeKindConnect)
 		}
 	})
 	t.Run("a listener that stalls mid-body", func(t *testing.T) {
@@ -775,11 +939,44 @@ func TestPodUsageSource_FailedScrapes(t *testing.T) {
 		defer close(release)
 		source := newPodUsageSource()
 		source.client.Timeout = scrapeTestStallTimeout
-		_, err := source.Scrape(context.Background(), strings.TrimPrefix(srv.URL, "http://"), []string{usageCounterEventsIngested}, nil)
+		_, err := source.Scrape(context.Background(), strings.TrimPrefix(srv.URL, "http://"), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 		if err == nil || scrapeKind(t, err) != usageScrapeKindBodyTimeout {
 			t.Errorf("a stalled body: %v, want kind %q", err, usageScrapeKindBodyTimeout)
 		}
 	})
+}
+
+// The accept-then-close case above reaches the classifier two ways, by a race
+// inside the transport: as an EOF wrapped in a net error, or -- when the close
+// reaches the transport's read loop before the request is registered with it
+// -- as the plain closed-idle sentinel. The second is matched on the innermost
+// cause's text, by equality: a wrapper's text that quotes the sentinel around
+// bytes a peer chose is a malformed response, not a connection the peer never
+// answered on.
+func TestUsageConnectKind_TheClosedIdleSentinelIsConnect(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		kind string
+	}{
+		{
+			"the transport's closed-idle sentinel, as client.Do wraps it",
+			&url.Error{Op: "Get", URL: "http://10.0.0.1:9090" + usageMetricsPath, Err: errors.New(usageClosedIdleErrorText)},
+			usageScrapeKindConnect,
+		},
+		{
+			"a malformed status line whose quoted bytes are the sentinel's text",
+			&url.Error{Op: "Get", URL: "http://10.0.0.1:9090" + usageMetricsPath, Err: fmt.Errorf("malformed HTTP response %q", usageClosedIdleErrorText)},
+			usageScrapeKindMalformed,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usageConnectKind(tc.err); got != tc.kind {
+				t.Errorf("usageConnectKind(%v) = %q, want %q", tc.err, got, tc.kind)
+			}
+		})
+	}
 }
 
 // A line past the bound in a family the poller does not read is skipped, not a
@@ -797,7 +994,7 @@ func TestPodUsageSource_SkipsAnOverLongLineOfAnotherFamily(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -826,7 +1023,7 @@ func TestPodUsageSource_SkipsAnOverLongLineWhoseLabelNamesAWantedSeries(t *testi
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v (an over-long line of another family must be skipped, not fail, however its labels read)", err)
 	}
@@ -851,7 +1048,7 @@ func TestPodUsageSource_DoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, target.URL+usageMetricsPath, http.StatusFound)
 	}))
 	t.Cleanup(redirecting.Close)
-	_, err := newPodUsageSource().Scrape(context.Background(), strings.TrimPrefix(redirecting.URL, "http://"), []string{usageCounterEventsIngested}, nil)
+	_, err := newPodUsageSource().Scrape(context.Background(), strings.TrimPrefix(redirecting.URL, "http://"), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err == nil || scrapeKind(t, err) != usageScrapeKindStatus {
 		t.Fatalf("redirect: err=%v, want kind %q", err, usageScrapeKindStatus)
 	}
@@ -875,7 +1072,7 @@ func TestPodUsageSource_SkipsOtherLinesUnread(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -894,7 +1091,7 @@ func TestPodUsageSource_CountsAUTF8NamedLine(t *testing.T) {
 		eventsInjectedSeries + " 5",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, []string{usageCounterEventsIngested}, nil)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -945,7 +1142,7 @@ func TestPodUsageSource_ReadsTheWatchersDataVolume(t *testing.T) {
 		}, append(volume, "")...), "\n")
 	}
 	scrape := func(body string) (usageReading, error) {
-		return newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, body), []string{usageCounterEventsIngested}, nil)
+		return newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, body), usageMetricsPath, []string{usageCounterEventsIngested}, nil)
 	}
 
 	reading, err := scrape(watcher(`kubeagents_data_volume_bytes{kind="free"} 1.073741824e+09`, `kubeagents_data_volume_bytes{kind="total"} 1.073741824e+10`))
@@ -982,7 +1179,7 @@ func TestPodUsageSource_ReadsTheWatchersDataVolume(t *testing.T) {
 	}
 
 	broker := serveBody(t, http.StatusOK, "kubeagents_tool_invocations_total{status=\"success\"} 1\nkubeagents_data_volume_bytes{kind=\"free\"} 1\nkubeagents_data_volume_bytes{kind=\"total\"} 2\n")
-	reading, err = newPodUsageSource().Scrape(context.Background(), broker, []string{usageCounterToolExecutions}, nil)
+	reading, err = newPodUsageSource().Scrape(context.Background(), broker, usageMetricsPath, []string{usageCounterToolExecutions}, nil)
 	if err != nil {
 		t.Fatalf("Scrape of the broker: %v", err)
 	}
@@ -1018,7 +1215,7 @@ func TestPodUsageSource_ASingleSampleReadingTakesTheLargestOfARepeatedLabelSet(t
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -1056,7 +1253,7 @@ func TestPodUsageSource_ReadsTheBrokersToolPairs(t *testing.T) {
 		"",
 	}, "\n")
 	addr := serveBody(t, http.StatusOK, body)
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingTopTools})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails, usageReadingTopTools})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -1098,7 +1295,7 @@ func TestPodUsageSource_ReadsTheBrokersToolPairs(t *testing.T) {
 		t.Errorf("toolExecutionsBlockedTotal = %d, want 15", got)
 	}
 
-	plain, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
+	plain, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingOutcomes, usageReadingDetails})
 	if err != nil {
 		t.Fatalf("Scrape without the reading: %v", err)
 	}
@@ -1112,7 +1309,7 @@ func TestPodUsageSource_ReadsTheBrokersToolPairs(t *testing.T) {
 // an absent field, not as a miss.
 func TestPodUsageSource_AnIdleBrokerCarriesAnEmptyToolTable(t *testing.T) {
 	addr := serveBody(t, http.StatusOK, "# TYPE kubeagents_tool_invocations_total counter\n# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1759400000.25\n")
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageBrokerCounters, []usageReadingKind{usageReadingTopTools})
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageBrokerCounters, []usageReadingKind{usageReadingTopTools})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -1155,6 +1352,20 @@ func TestToolInvocationsVocabularyIsClosed(t *testing.T) {
 	}
 }
 
+// usageOriginsAge is the ledger read age line the chat plugin serves beside
+// its rows, at age seconds.
+func usageOriginsAge(age string) []string {
+	return []string{
+		"# TYPE kubeagents_proposals_opened_read_age_seconds gauge",
+		"kubeagents_proposals_opened_read_age_seconds " + age,
+	}
+}
+
+// usageOriginsFresh is the nine origins' rows with a fresh read age.
+func usageOriginsFresh(rows ...string) []string {
+	return append(slices.Clone(rows), usageOriginsAge("0.000")...)
+}
+
 // usageOriginsBody is the chat metrics listener's text exposition: the chat
 // counters' families and the start time, with the proposals ledger's rows
 // appended.
@@ -1193,11 +1404,11 @@ var usageOriginsRows = []string{
 
 // The chat listener's ledger series lands in the nine origin fields, chat
 // summed over its platforms, a zero as a zero, an unknown origin ignored, and
-// marks the origins reading present, with no age series. The chat counters
-// read beside it are the body's, as without it.
+// marks the origins reading present beside a read age of 0. The chat
+// counters read beside it are the body's, as without it.
 func TestPodUsageSource_ReadsTheNineOriginReadingsFromTheChatBody(t *testing.T) {
-	addr := serveBody(t, http.StatusOK, usageOriginsBody(usageOriginsRows...))
-	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageChatCounters, []usageReadingKind{usageReadingOrigins})
+	addr := serveBody(t, http.StatusOK, usageOriginsBody(usageOriginsFresh(usageOriginsRows...)...))
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageChatCounters, []usageReadingKind{usageReadingOrigins})
 	if err != nil {
 		t.Fatalf("Scrape: %v", err)
 	}
@@ -1227,20 +1438,21 @@ func TestPodUsageSource_ReadsTheNineOriginReadingsFromTheChatBody(t *testing.T) 
 
 // The listener serves no ledger family before its first ledger read, and a
 // row per origin after; a body missing an origin, or without the family, is
-// no origins reading, and an origin outside the nine resolves no field.
+// no origins reading, and an origin outside the nine resolves no field. Each
+// body but the first carries a fresh read age, so the origins alone decide.
 func TestPodUsageSource_AMissingOriginIsNotPresent(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rows []string
 	}{
 		{"no ledger family", nil},
-		{"the other origin missing", usageOriginsRows[:len(usageOriginsRows)-1]},
-		{"the chat origin missing", usageOriginsRows[2:]},
-		{"an unknown origin in place of other", append(slices.Clone(usageOriginsRows[:len(usageOriginsRows)-1]), `kubeagents_proposals_opened{origin="robot",platform=""} 10`)},
+		{"the other origin missing", usageOriginsFresh(usageOriginsRows[:len(usageOriginsRows)-1]...)},
+		{"the chat origin missing", usageOriginsFresh(usageOriginsRows[2:]...)},
+		{"an unknown origin in place of other", usageOriginsFresh(append(slices.Clone(usageOriginsRows[:len(usageOriginsRows)-1]), `kubeagents_proposals_opened{origin="robot",platform=""} 10`)...)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := serveBody(t, http.StatusOK, usageOriginsBody(tc.rows...))
-			reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageChatCounters, []usageReadingKind{usageReadingOrigins})
+			reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageChatCounters, []usageReadingKind{usageReadingOrigins})
 			if err != nil {
 				t.Fatalf("Scrape: %v", err)
 			}
@@ -1251,5 +1463,328 @@ func TestPodUsageSource_AMissingOriginIsNotPresent(t *testing.T) {
 				t.Errorf("chat samples = %v, want the counters read beside it", reading.Samples)
 			}
 		})
+	}
+}
+
+// The origins reading is present only beside a read age at or below
+// proposalsReadAgeLimit: the plugin keeps serving its last counts while its
+// ledger reads fail, and a plugin from before the age serves the counts with
+// no age at all. The age alone, with no counts, is no reading either.
+func TestPodUsageSource_TheOriginsReadingNeedsAFreshReadAge(t *testing.T) {
+	limit := strconv.FormatFloat(proposalsReadAgeLimit.Seconds(), 'f', 3, 64)
+	if limit != "600.000" {
+		t.Fatalf("the limit is %s seconds, want two five-minute poll intervals", limit)
+	}
+	for _, tc := range []struct {
+		name    string
+		rows    []string
+		present bool
+	}{
+		{"an age at the limit", append(slices.Clone(usageOriginsRows), usageOriginsAge(limit)...), true},
+		{"an age past the limit", append(slices.Clone(usageOriginsRows), usageOriginsAge("600.001")...), false},
+		{"a repeated age, one sample past the limit", append(append(slices.Clone(usageOriginsRows), usageOriginsAge("600.001")...), usageOriginsAge("0.000")[1]), false},
+		{"the counts with no age series keep the old rule", usageOriginsRows, true},
+		{"the age series with no counts", usageOriginsAge("0.000"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := serveBody(t, http.StatusOK, usageOriginsBody(tc.rows...))
+			reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageChatCounters, []usageReadingKind{usageReadingOrigins})
+			if err != nil {
+				t.Fatalf("Scrape: %v", err)
+			}
+			if got := reading.ReadingsPresent[usageReadingOrigins]; got != tc.present {
+				t.Fatalf("present = %v, want %v (readings %v)", got, tc.present, reading.Readings)
+			}
+			if tc.present && (len(reading.Readings) != 9 || reading.Readings[usageExportProposalsFromChat] != 7) {
+				t.Errorf("readings = %v, want the nine origins, chat 7", reading.Readings)
+			}
+			if !tc.present && len(reading.Readings) != 0 {
+				t.Errorf("readings = %v, want none", reading.Readings)
+			}
+			if reading.Samples[usageCounterChatMessagesInbound] != 9 {
+				t.Errorf("chat samples = %v, want the counters read beside it", reading.Samples)
+			}
+		})
+	}
+}
+
+// The chat listener's body carries the kanban dispatcher's failing boards; the
+// reading is empty, not nil, for a chat body with none, and nil for every
+// other body. A body past the board ceiling fails the scrape.
+func TestPodUsageSource_ReadsTheDispatchersFailingBoards(t *testing.T) {
+	chat := func(series ...string) string {
+		return strings.Join(append([]string{
+			"# TYPE kubeagents_chat_messages_inbound_total counter",
+			`kubeagents_chat_messages_inbound_total{platform="slack"} 4`,
+			"# TYPE kubeagents_kanban_tasks_gave_up_total counter",
+			"kubeagents_kanban_tasks_gave_up_total 0",
+			"# TYPE kubeagents_kanban_dispatcher_failed_ticks gauge",
+		}, append(series, "")...), "\n")
+	}
+	scrape := func(body string, counters []string) (usageReading, error) {
+		return newPodUsageSource().Scrape(context.Background(), serveBody(t, http.StatusOK, body), usageMetricsPath, counters, nil)
+	}
+
+	reading, err := scrape(chat(
+		`kubeagents_kanban_dispatcher_failed_ticks{board="default",error="OperationalError"} 61`,
+		`kubeagents_kanban_dispatcher_failed_ticks{board="o\"ps",error="DatabaseError"} 3`,
+	), usageChatCounters)
+	if err != nil {
+		t.Fatalf("Scrape: %v", err)
+	}
+	want := []usageDispatcherFailure{{Board: "default", Error: "OperationalError", Ticks: 61}, {Board: `o"ps`, Error: "DatabaseError", Ticks: 3}}
+	if reading.Dispatcher == nil || !reflect.DeepEqual(reading.Dispatcher.Failing, want) {
+		t.Fatalf("dispatcher = %+v, want %+v", reading.Dispatcher, want)
+	}
+	if reading.Samples[usageCounterChatMessagesInbound] != 4 {
+		t.Errorf("samples = %v, want the messages counted from the same body", reading.Samples)
+	}
+
+	reading, err = scrape(chat(), usageChatCounters)
+	if err != nil || reading.Dispatcher == nil || len(reading.Dispatcher.Failing) != 0 {
+		t.Fatalf("idle dispatcher: reading %+v, err %v; want an empty reading", reading.Dispatcher, err)
+	}
+
+	reading, err = scrape(chat(`kubeagents_kanban_dispatcher_failed_ticks{board="default",error="OSError"} 9`), usageA2AChatCounters)
+	if err != nil || reading.Dispatcher != nil {
+		t.Fatalf("A2A gateway body: reading %+v, err %v; want none", reading.Dispatcher, err)
+	}
+
+	_, err = scrape(chat(`kubeagents_kanban_dispatcher_failed_ticks{board="default",error="OSError"} 1e20`), usageChatCounters)
+	var hugeErr *usageScrapeError
+	if !errors.As(err, &hugeErr) || hugeErr.Kind != usageScrapeKindSample {
+		t.Fatalf("a streak past int64: err %v, want a sample error", err)
+	}
+
+	reading, err = scrape(chat(
+		`kubeagents_kanban_dispatcher_failed_ticks{board="default",error="OperationalError"} 3`,
+		"# TYPE kubeagents_kanban_dispatcher_failing_seconds gauge",
+		`kubeagents_kanban_dispatcher_failing_seconds{board="default",error="OperationalError"} 375`,
+		`kubeagents_kanban_dispatcher_failing_seconds{board="gone",error="OSError"} 900`,
+	), usageChatCounters)
+	if err != nil {
+		t.Fatalf("Scrape with ages: %v", err)
+	}
+	wantAged := []usageDispatcherFailure{{Board: "default", Error: "OperationalError", Ticks: 3, Seconds: 375, HasAge: true}}
+	if !reflect.DeepEqual(reading.Dispatcher.Failing, wantAged) {
+		t.Fatalf("aged dispatcher = %+v, want %+v (an age with no ticks ignored)", reading.Dispatcher.Failing, wantAged)
+	}
+	_, err = scrape(chat(`kubeagents_kanban_dispatcher_failing_seconds{board="default",error="OSError"} 1e20`), usageChatCounters)
+	var ageErr *usageScrapeError
+	if !errors.As(err, &ageErr) || ageErr.Kind != usageScrapeKindSample {
+		t.Fatalf("an age past int64: err %v, want a sample error", err)
+	}
+
+	// A stuck board needs no failed tick.
+	reading, err = scrape(chat(
+		"# TYPE kubeagents_kanban_dispatcher_stuck_seconds gauge",
+		`kubeagents_kanban_dispatcher_stuck_seconds{board="default"} 250`,
+	), usageChatCounters)
+	if err != nil {
+		t.Fatalf("Scrape with a stuck board: %v", err)
+	}
+	wantStuck := []usageDispatcherStuck{{Board: "default", Seconds: 250}}
+	if reading.Dispatcher == nil || len(reading.Dispatcher.Failing) != 0 || !reflect.DeepEqual(reading.Dispatcher.Stuck, wantStuck) {
+		t.Fatalf("stuck dispatcher = %+v, want %+v and no failing boards", reading.Dispatcher, wantStuck)
+	}
+	// More stuck boards than the ceiling is a broken body, as it is for streaks.
+	manyStuck := make([]string, 0, usageDispatcherBoardCeiling+1)
+	for i := 0; i <= usageDispatcherBoardCeiling; i++ {
+		manyStuck = append(manyStuck, fmt.Sprintf(`kubeagents_kanban_dispatcher_stuck_seconds{board="b%d"} 400`, i))
+	}
+	_, err = scrape(chat(manyStuck...), usageChatCounters)
+	var stuckCeilingErr *usageScrapeError
+	if !errors.As(err, &stuckCeilingErr) || stuckCeilingErr.Kind != usageScrapeKindSample {
+		t.Fatalf("past the stuck-board ceiling: err %v, want a sample error", err)
+	}
+	_, err = scrape(chat(`kubeagents_kanban_dispatcher_stuck_seconds{board="default"} 1e20`), usageChatCounters)
+	var stuckErr *usageScrapeError
+	if !errors.As(err, &stuckErr) || stuckErr.Kind != usageScrapeKindSample {
+		t.Fatalf("a stuck age past a time.Duration: err %v, want a sample error", err)
+	}
+
+	many := make([]string, 0, usageDispatcherBoardCeiling+1)
+	for i := 0; i <= usageDispatcherBoardCeiling; i++ {
+		many = append(many, fmt.Sprintf(`kubeagents_kanban_dispatcher_failed_ticks{board="b%d",error="OSError"} 1`, i))
+	}
+	_, err = scrape(chat(many...), usageChatCounters)
+	var scrapeErr *usageScrapeError
+	if !errors.As(err, &scrapeErr) || scrapeErr.Kind != usageScrapeKindSample {
+		t.Fatalf("past the board ceiling: err %v, want a sample error", err)
+	}
+}
+
+// usageLiteLLMBody is LiteLLM's text exposition as the chart's pods serve
+// it: the three families over several label sets, the _created gauges the
+// Python client emits beside each counter, a latency histogram the poller
+// never asks for, and the start time.
+func usageLiteLLMBody() string {
+	return strings.Join([]string{
+		"# HELP litellm_spend_metric_total Total spend on LLM requests",
+		"# TYPE litellm_spend_metric_total counter",
+		`litellm_spend_metric_total{api_provider="vertex_ai",model="claude-opus-5",requested_model="model-default",team="",user="agent"} 2.907`,
+		`litellm_spend_metric_total{api_provider="vertex_ai",model="gemini-3-flash",requested_model="model-fast",team="",user="agent"} 0.1234567`,
+		`litellm_spend_metric_created{api_provider="vertex_ai",model="claude-opus-5",requested_model="model-default",team="",user="agent"} 1.7594e+09`,
+		"# TYPE litellm_input_tokens_metric_total counter",
+		`litellm_input_tokens_metric_total{api_provider="vertex_ai",model="claude-opus-5",requested_model="model-default"} 1200000`,
+		`litellm_input_tokens_metric_total{api_provider="vertex_ai",model="gemini-3-flash",requested_model="model-fast"} 100`,
+		`litellm_input_tokens_metric_created{api_provider="vertex_ai",model="claude-opus-5",requested_model="model-default"} 1.7594e+09`,
+		"# TYPE litellm_output_tokens_metric_total counter",
+		`litellm_output_tokens_metric_total{api_provider="vertex_ai",model="claude-opus-5",requested_model="model-default"} 34000`,
+		"# TYPE litellm_request_total_latency_metric histogram",
+		`litellm_request_total_latency_metric_bucket{le="1.0",model="claude-opus-5"} 3`,
+		`litellm_request_total_latency_metric_bucket{le="+Inf",model="claude-opus-5"} 10`,
+		"# TYPE process_start_time_seconds gauge",
+		"process_start_time_seconds 1759400200.5",
+		"",
+	}, "\n")
+}
+
+// usageServeLiteLLM serves body as LiteLLM's router does: the exposition at
+// /metrics/, and a 307 to it from the bare path.
+func usageServeLiteLLM(t *testing.T, body string) (addr string, bareHits *int) {
+	t.Helper()
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case usageLiteLLMMetricsPath:
+			_, _ = w.Write([]byte(body))
+		case usageMetricsPath:
+			hits++
+			http.Redirect(w, r, usageLiteLLMMetricsPath, http.StatusTemporaryRedirect)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return strings.TrimPrefix(srv.URL, "http://"), &hits
+}
+
+// The three inference totals are each family summed over every label set,
+// the spend scaled to micro-dollars and rounded once over the body, the
+// _created gauges and the histogram left unread, and the start time read.
+func TestPodUsageSource_SumsTheLiteLLMFamiliesIntoTheInferenceTotals(t *testing.T) {
+	addr, _ := usageServeLiteLLM(t, usageLiteLLMBody())
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageLiteLLMMetricsPath, usageLiteLLMCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape: %v", err)
+	}
+	want := map[string]int64{usageCounterInputTokens: 1200100, usageCounterOutputTokens: 34000, usageCounterSpendMicros: 3030457}
+	for counter, value := range want {
+		if got := reading.Samples[counter]; got != value {
+			t.Errorf("sample %s = %d, want %d", counter, got, value)
+		}
+	}
+	if reading.StartTime == nil || *reading.StartTime != 1759400200.5 {
+		t.Errorf("start time = %v, want LiteLLM's", reading.StartTime)
+	}
+	if reading.Clusters != nil || reading.Readings != nil || reading.DataVolume != nil {
+		t.Errorf("a LiteLLM body yielded a watcher's or broker's reading: %+v", reading)
+	}
+}
+
+// A LiteLLM release that names the families without the counter suffix feeds
+// the same three totals through each counter's sibling; a body with neither
+// spelling reads zero, not an error.
+func TestPodUsageSource_ReadsTheBareLiteLLMFamiliesAsSiblings(t *testing.T) {
+	bare := strings.Join([]string{
+		`litellm_input_tokens_metric{model="a"} 7`,
+		`litellm_input_tokens_metric{model="b"} 3`,
+		`litellm_output_tokens_metric{model="a"} 5`,
+		`litellm_spend_metric{model="a"} 0.5`,
+		`litellm_spend_metric{model="b"} 0.0000004`,
+		"",
+	}, "\n")
+	addr, _ := usageServeLiteLLM(t, bare)
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageLiteLLMMetricsPath, usageLiteLLMCounters, nil)
+	if err != nil {
+		t.Fatalf("Scrape: %v", err)
+	}
+	// Half a dollar is 500000 micros; four tenths of a micro rounds away.
+	want := map[string]int64{usageCounterInputTokens: 10, usageCounterOutputTokens: 5, usageCounterSpendMicros: 500000}
+	for counter, value := range want {
+		if got := reading.Samples[counter]; got != value {
+			t.Errorf("sample %s = %d, want %d", counter, got, value)
+		}
+	}
+	empty, _ := usageServeLiteLLM(t, "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1\n")
+	reading, err = newPodUsageSource().Scrape(context.Background(), empty, usageLiteLLMMetricsPath, usageLiteLLMCounters, nil)
+	if err != nil || reading.Samples[usageCounterInputTokens] != 0 || reading.Samples[usageCounterSpendMicros] != 0 {
+		t.Fatalf("a body with neither spelling: %v, %v; want zeros and no error", reading.Samples, err)
+	}
+}
+
+// LiteLLM answers the bare path with a 307 to the slashed one. The target
+// names the slashed path, so the scrape reads the body without touching the
+// bare path; a scrape of the bare path is the status failure it always was,
+// since the client follows no redirect.
+func TestPodUsageSource_ReadsLiteLLMAtTheSlashedPathAndFollowsNoRedirect(t *testing.T) {
+	addr, bareHits := usageServeLiteLLM(t, usageLiteLLMBody())
+	reading, err := newPodUsageSource().Scrape(context.Background(), addr, usageLiteLLMMetricsPath, usageLiteLLMCounters, nil)
+	if err != nil || reading.Samples[usageCounterOutputTokens] != 34000 {
+		t.Fatalf("the slashed path: %v, %v; want the body's samples", reading.Samples, err)
+	}
+	if *bareHits != 0 {
+		t.Fatalf("the bare path was requested %d times reading the slashed one", *bareHits)
+	}
+	_, err = newPodUsageSource().Scrape(context.Background(), addr, usageMetricsPath, usageLiteLLMCounters, nil)
+	if err == nil || scrapeKind(t, err) != usageScrapeKindStatus || err.Error() != "status: HTTP 307" {
+		t.Fatalf("the bare path: err=%v, want the 307 as a status failure", err)
+	}
+	if *bareHits != 1 {
+		t.Fatalf("the bare path was requested %d times, want once: the redirect was followed or retried", *bareHits)
+	}
+}
+
+func TestFoldUsageBody_ParsesA2ASlackConnectedGauge(t *testing.T) {
+	body := func(extra string) string {
+		return "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 10\n" + extra
+	}
+
+	reading, err := foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected 0\n")), usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+	if err != nil {
+		t.Fatalf("scrape with gauge 0: %v", err)
+	}
+	if reading.SlackConnected == nil || *reading.SlackConnected {
+		t.Fatalf("SlackConnected = %v, want false", reading.SlackConnected)
+	}
+
+	reading, err = foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected 1\n")), usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+	if err != nil {
+		t.Fatalf("scrape with gauge 1: %v", err)
+	}
+	if reading.SlackConnected == nil || !*reading.SlackConnected {
+		t.Fatalf("SlackConnected = %v, want true", reading.SlackConnected)
+	}
+
+	// Standby replica or Slack unarmed: gauge absent -> nil.
+	reading, err = foldUsageBody(strings.NewReader(body("")), usageA2AChatCounters, []usageReadingKind{usageReadingPeople})
+	if err != nil {
+		t.Fatalf("scrape without gauge: %v", err)
+	}
+	if reading.SlackConnected != nil {
+		t.Fatalf("SlackConnected = %v, want nil when gauge is absent", *reading.SlackConnected)
+	}
+
+	// Non-A2A targets (broker and Hermes chat_metrics) ignore the gauge even
+	// though usageChatCounters pulls a2aAnswerFeedbackSeries in as a sibling.
+	reading, err = foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected 0\n")), usageBrokerCounters, []usageReadingKind{usageReadingOutcomes})
+	if err != nil {
+		t.Fatalf("broker scrape: %v", err)
+	}
+	if reading.SlackConnected != nil {
+		t.Fatalf("broker scrape parsed SlackConnected = %v, want nil", *reading.SlackConnected)
+	}
+	reading, err = foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected 1\n")), usageChatCounters, []usageReadingKind{usageReadingOrigins})
+	if err != nil {
+		t.Fatalf("chat_metrics scrape: %v", err)
+	}
+	if reading.SlackConnected != nil {
+		t.Fatalf("chat_metrics scrape parsed SlackConnected = %v, want nil", *reading.SlackConnected)
+	}
+
+	// Negative sample fails the scrape as any wanted metric does.
+	if _, err := foldUsageBody(strings.NewReader(body("kubeagents_a2a_gateway_slack_connected -1\n")), usageA2AChatCounters, []usageReadingKind{usageReadingPeople}); err == nil {
+		t.Fatal("negative slack_connected sample succeeded, want scrape error")
 	}
 }

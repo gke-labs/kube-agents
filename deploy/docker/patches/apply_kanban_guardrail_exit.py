@@ -21,6 +21,11 @@ phase:
    the provider's text instead of being charged a ``timed_out``. Either write
    is conditioned on the worker's own run inside its transaction: the block
    through ``block_task(expected_run_id=...)``, the charge through edit 6.
+   The same insert opens with the budget hand-off: when the exit is the
+   exhausted iteration budget the backstop excludes, the closing summary
+   ``_resolve_budget_fallback`` just obtained becomes the run's ``summary``
+   and a card comment (``persist_budget_handoff``), so the retry worker's
+   prompt and ``hermes kanban show`` carry what the run found.
 3. ``agent/turn_api_error.py`` — the retry loop's error handler stashes its last
    classified failure ``(reason, summary)`` on the agent, which is how edit 2
    tells a 429 exhaustion from the other retries-exhausted exits.
@@ -49,8 +54,8 @@ phase:
    neither anchor overlaps it.
 7. ``cli.py`` — ``_run_single_query_mode``'s non-quiet branch, after
    ``chat()`` and the resume summary: exit with the code edit 5 left on the
-   CLI object. A kanban worker whose ``chat()`` returned before any turn ran
-   leaves no code and keeps exit 0 (gke-labs/kube-agents#3505). Without it the chat path exits 0 for every failed turn, and a failure edit
+   CLI object, or when no turn ran (credentials or agent init failed), charge
+   the failure and exit 1 (gke-labs/kube-agents#3505). Without it the chat path exits 0 for every failed turn, and a failure edit
    5 could not record is booked as a protocol violation.
 
 The inserts mirror code that is already in the tree: edit 1 copies the shape of
@@ -172,6 +177,105 @@ FINALIZER_INSERT = '''    # kube-agents patch: the guardrail-halt exit and six s
     # already recorded as timed_out (same predicate as its budget_exhausted).
     # See hermes_cli/kanban_guardrail_exit.py.
     _kanban_task_id = os.environ.get("HERMES_KANBAN_TASK")
+
+    # kube-agents patch: an exhausted iteration budget is charged timed_out
+    # by _resolve_budget_fallback above, but the closing summary it asked the
+    # model for (final_response here) went nowhere: the run closed with no
+    # summary, no comment went on the card, and the retry started cold
+    # (gke-labs/kube-agents#4902). Save it as the run's hand-off summary and a
+    # card comment. Same predicate as upstream's budget_exhausted; same
+    # exclusions as the backstop below. See hermes_cli/kanban_guardrail_exit.py.
+    try:
+        from hermes_cli.kanban_guardrail_exit import (
+            should_persist_budget_handoff as _kanban_should_persist_handoff,
+        )
+
+        _kanban_budget_handoff = _kanban_should_persist_handoff(
+            task_id=_kanban_task_id,
+            interrupted=interrupted,
+            failed=failed,
+            iteration_limit_fallback=(
+                api_call_count >= agent.max_iterations
+                or agent.iteration_budget.remaining <= 0
+            ),
+        )
+    except Exception:
+        logger.debug("kanban budget hand-off check failed", exc_info=True)
+        _kanban_budget_handoff = False
+
+    if _kanban_budget_handoff:
+        try:
+            from agent.context_compressor import (
+                MAX_ITERATIONS_SUMMARY_REQUEST as _kube_summary_request,
+            )
+            from hermes_cli import kanban_db as _kb
+            from hermes_cli.kanban_db_connect import connect as _kube_kanban_connect
+            from hermes_cli.kanban_db_dispatch import (
+                _RESPAWN_GUARD_PR_URL_RE as _kube_respawn_guard_pr_url_re,
+            )
+            from hermes_cli.kanban_guardrail_exit import (
+                budget_handoff as _kanban_budget_handoff_of,
+                persist_budget_handoff as _kanban_persist_budget_handoff,
+                worker_run_id as _kube_worker_run_id,
+            )
+
+            # The board redactor every other kanban writer goes through
+            # (apply_credential_redaction's prologue); the run summary is a
+            # writer too. Its module is installed by a later build step, so
+            # the import is guarded for the build gate that runs before it.
+            try:
+                from agent.credential_redaction import (
+                    redact_store_text as _kube_redact_store_text,
+                )
+            except ImportError:
+                _kube_redact_store_text = None
+
+            # The summary request text tells a failed summary call from a
+            # summary (handle_max_iterations never returns an empty string);
+            # the respawn-guard pattern keeps a comment naming a pull request
+            # URL off the card, where check_respawn_guard would hold it a day.
+            _kanban_handoff_text, _kanban_handoff_source = _kanban_budget_handoff_of(
+                final_response, messages, _kube_summary_request
+            )
+            if _kanban_persist_budget_handoff(
+                task_id=_kanban_task_id,
+                run_id=_kube_worker_run_id(),
+                api_call_count=api_call_count,
+                max_iterations=agent.max_iterations,
+                text=_kanban_handoff_text,
+                source=_kanban_handoff_source,
+                withhold_comment=lambda _t: bool(_kube_respawn_guard_pr_url_re.search(_t)),
+                redact=_kube_redact_store_text,
+                connect=_kube_kanban_connect,
+                add_comment=_kb.add_comment,
+            ):
+                logger.info(
+                    "saved the budget hand-off for task %s run %s (%s/%s iterations, from the %s)",
+                    _kanban_task_id,
+                    _kube_worker_run_id(),
+                    api_call_count,
+                    agent.max_iterations,
+                    _kanban_handoff_source,
+                )
+            else:
+                # Also the ordinary case of a worker that completed or blocked
+                # its card on its last permitted iteration: its run was closed
+                # by that call, not by the budget charge, and nothing retries.
+                logger.info(
+                    "kanban task %s run %s: budget hand-off not saved: this worker's "
+                    "run was not closed by the budget charge (it ended by its own "
+                    "terminal call, or under a newer run), already carries a summary, "
+                    "or has no run id",
+                    _kanban_task_id,
+                    _kube_worker_run_id(),
+                )
+        except Exception:
+            logger.warning(
+                "Failed to save the budget hand-off for task %s",
+                _kanban_task_id,
+                exc_info=True,
+            )
+
     try:
         from hermes_cli.kanban_guardrail_exit import (
             should_record_missing_terminal as _kanban_should_record_missing,
@@ -310,6 +414,8 @@ CHAT_INSERT = '''        # kube-agents patch: the non-quiet single-query path ev
         # have used (billing aside); _run_single_query_mode exits with it
         # after the summary.
         # See hermes_cli/kanban_guardrail_exit.py.
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            self._kube_kanban_turn_seen = True
         if turn.result and os.environ.get("HERMES_KANBAN_TASK"):
             try:
                 from hermes_cli.kanban_guardrail_exit import (
@@ -354,16 +460,29 @@ SINGLE_QUERY_ANCHOR = (
     "        cli._print_exit_summary(clear_screen=False)\n"
 )
 
-SINGLE_QUERY_INSERT = '''        # kube-agents patch: a kanban worker whose turn failed exits the way
-        # the -Q path does (exit 1; 75 for a rate limit) instead of 0.
-        # _chat_render_turn set the code after recording the failure; if that
-        # record was refused, this exit is what the reaper counts instead of
-        # booking a protocol violation. A worker whose chat() returned before
-        # any turn keeps exit 0 (see the module docstring for why).
+SINGLE_QUERY_INSERT = '''        # kube-agents patch: a kanban worker whose turn failed or whose chat()
+        # ran no turn exits the way the -Q path does (exit 1; 75 for a rate
+        # limit) instead of 0.
+        # _chat_render_turn set the code after recording a failed turn. When no
+        # turn ran (credentials or agent init failed), charge the failure here
+        # before exiting 1 so the reaper's burst breaker does not trip.
         # See hermes_cli/kanban_guardrail_exit.py.
         _kube_kanban_exit_code = getattr(cli, "_kube_kanban_exit_code", None)
         if _kube_kanban_exit_code:
             sys.exit(_kube_kanban_exit_code)
+        if os.environ.get("HERMES_KANBAN_TASK") and not getattr(cli, "_kube_kanban_turn_seen", False):
+            try:
+                from hermes_cli.kanban_guardrail_exit import (
+                    close_no_turn_chat as _kube_close_no_turn_chat,
+                )
+
+                _kube_no_turn_code = _kube_close_no_turn_chat()
+                if _kube_no_turn_code is not None:
+                    sys.exit(_kube_no_turn_code)
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "kanban no-turn exit failed", exc_info=True
+                )
 '''
 
 # The end of ``_record_task_failure``'s signature. The keyword goes last so no

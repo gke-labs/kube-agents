@@ -60,13 +60,24 @@ a Kubernetes Secret in the agent's namespace. Nothing else ever holds it.
   [Cloud Router custom advertisements](https://cloud.google.com/network-connectivity/docs/router/how-to/advertising-overview),
   or masquerade it with
   [the IP masquerade agent](https://cloud.google.com/kubernetes-engine/docs/how-to/ip-masquerade-agent).
-- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set `HTTPS_PROXY`,
+- **An HTTPS proxy.** If the cluster reaches GitLab through an HTTPS proxy, set the chart value
+  `platformAgent.proxy` ([`spec.proxy`](/kube-agents/operator/platformagent-crd/#specproxy)). It
+  gives the proxy to the credential broker, which makes the GitLab calls, and keeps the
+  cluster's own addresses off it.
+- **An HTTPS proxy, by environment variable.** An install can instead set `HTTPS_PROXY`,
   and `NO_PROXY` with the cluster's own addresses (for example `.svc,.cluster.local` and the
   Kubernetes API address), in the chart value `platformAgent.deployment.env`. On the Terraform
   install, set that value through `extra_helm_values`, as [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) shows for `install.sh`. Do not edit the
   PlatformAgent's `spec.deployment.env` directly, because a chart apply can replace it. These
   variables reach the credential broker container: its GitLab API client and the git commands that
   it runs use them.
+
+  Literal proxy entries there also forward to `<name>-a2a-gateway` ([Guarantee and
+  limitation](/kube-agents/reference/credential-isolation/#guarantee-and-limitation)); `valueFrom`
+  entries are ignored. The gateway's in-cluster Kubernetes API and Google Chat/Teams relay clients
+  bypass proxy variables; admit the proxy host and port with a NetworkPolicy selecting
+  `app: <name>-a2a-gateway` where the CNI enforces egress policies.
+
 - **The installer host.** `install.sh` never connects to GitLab. The machine that runs it needs
   no route to the GitLab host and no trust for its certificate.
 - **The certificate.** On a self-managed instance, the broker must trust the certificate. A
@@ -184,7 +195,7 @@ For an instance behind a private CA, add `--gitops-ca-file`, as
 
 | Flag                    | `install.env` key                      | Meaning                                                                                                                                                                                                                                |
 | ----------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--gitops-forge`        | `GITOPS_FORGE`                         | `github` (default) or `gitlab`.                                                                                                                                                                                                        |
+| `--gitops-forge`        | `GITOPS_FORGE`                         | `github` (default) or `gitlab`. For Bitbucket, see [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/).                                                                                                                   |
 | `--gitops-host`         | `GITOPS_HOST`                          | The GitLab hostname, with no scheme, port or path. Omit it for gitlab.com. The installer refuses a GitHub host.                                                                                                                        |
 | `--gitops-repo`         | `GITOPS_REPO`                          | The project's full path, `group/project` or `group/subgroup/project`, or its `https://` URL on that host. `--gitops-org` is not used.                                                                                                  |
 | `--gitlab-token-file`   | _never recorded_                       | A file, `/dev/stdin` (not under `curl … \| bash`) or `<(command)` that holds the token. The installer checks a regular file before the apply, reads the token once after the apply, and writes it only into the Secret.                |
@@ -580,6 +591,22 @@ projects:
 ```bash
 kubectl get platformagent platform-agent -n kubeagents-system -o jsonpath='{.spec.integration.repositories}'
 ```
+
+## Auto-merge pipeline
+
+kube-agents never merges a merge request itself. On GitLab, a `/label` quick action in a comment or description can set any label, so kube-agents never applies `kube-agents:auto-merge`, `kube-agents:would-auto-merge`, or `risk:*` labels there. Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and therefore stay human-reviewed on GitLab.
+
+For risk-gated `max_risk` rules under `KUBEAGENTS_AUTOMERGE=on` and `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`), the credential broker posts a SHA-bound `kube-agents/auto-merge` commit status alongside `kube-agents/risk` on the merge request head commit. Your GitLab CI pipeline can merge on that commit status in a dedicated zero-approval `dev` or `test` project.
+
+The repository includes a reference pipeline at [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml). Host it in a separate protected CI repository via GitLab's external CI/CD configuration file setting (or a Pipeline Execution Policy) so merge request branches cannot edit the pipeline definition. Set the project's merge method to **Fast-forward merge** or **Merge commit with semi-linear history** (or enable Merge Trains) so GitLab enforces an up-to-date target branch at merge time. The sample checks the live merge request head SHA and target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also verifies commit authorship, refuses `.kube-agents/`, `.gitlab-ci.yml`, `.gitlab-ci.yaml`, and `.gitlab/` changes, and triggers GitLab auto-merge pinned to `sha`.
+
+Configure three CI/CD variables on that dedicated non-production project:
+
+- `GITLAB_AUTOMERGE_TOKEN` (Masked, Environment scope: `automerge`): a Project Access Token scoped only to that project, with the Maintainer role and `api` scope. Keep it separate from kube-agents' Developer token. Do not mark it Protected because `platform-agent/*` branches must stay unprotected for kube-agents to push. Scope it to environment `automerge` (not `All`) so validation jobs running merge-request code or plugins cannot read the token; only `kube-agents-automerge` declares `environment: automerge`.
+- `KUBE_AGENTS_BOT_USERNAME`: the GitLab username returned by `GET /api/v4/user` for kube-agents' token.
+- `KUBE_AGENTS_GIT_EMAILS`: optional comma-separated override if you changed `CREDENTIAL_PROXY_GIT_AUTHOR_EMAIL` (`platform-agent@kube-agents.invalid`) or `KUBE_AGENTS_VCS_AUTHOR_EMAIL` (`kube-agents@users.noreply.invalid`).
+
+GitLab 17.11 and later accept `"auto_merge": true` on the merge endpoint; on GitLab 16.11 through 17.10, use `"merge_when_pipeline_succeeds": true` instead. See [Automation rules file](/kube-agents/reference/automation-rules/) for the `.kube-agents/automation.yaml` format and switch settings.
 
 ## Limits
 

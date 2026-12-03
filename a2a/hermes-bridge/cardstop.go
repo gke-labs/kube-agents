@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 )
 
 // The card stop (#3263): `stop` in a gateway conversation cancels the front
@@ -41,8 +43,10 @@ import (
 // capability check (capability.DefaultTimeout, 5 s), the wait for the
 // session's turn (cardStopTurnWait, 20 s), and the POST
 // (DefaultCardStopTimeout, 35 s), about 60 s at worst. session-kv answers
-// inside its CARD_STOP_WORST_CASE_S (24 s), so the POST's bound is that plus
-// room; the gateway's wait for the control (A2A_CARD_STOP_TIMEOUT) sits
+// inside its CARD_STOP_WORST_CASE_S (24 s), or CARD_STOP_JOIN_WORST_CASE_S
+// (28 s) for a stop that joined one already running (its card stop is
+// single-flight per conversation), so the POST's bound is that plus room;
+// the gateway's wait for the control (A2A_CARD_STOP_TIMEOUT) sits
 // above the whole, at 75 s. Raise them together.
 //
 // A cancel ends the bridge's wait, not session-kv's work: the route is a
@@ -56,8 +60,8 @@ const (
 	// cardStopPathFormat is the stop endpoint under Config.RouteURL.
 	cardStopPathFormat = "/v1/sessions/%s/cards/stop"
 	// DefaultCardStopTimeout is Config.CardStopTimeout's default, the bound
-	// on the POST: session-kv's CARD_STOP_WORST_CASE_S (24 s) plus room (the
-	// budget above). The daemon reads BRIDGE_CARD_STOP_TIMEOUT_SECONDS, and
+	// on the POST: session-kv's CARD_STOP_JOIN_WORST_CASE_S (28 s) plus room
+	// (the budget above). The daemon reads BRIDGE_CARD_STOP_TIMEOUT_SECONDS, and
 	// its defaultCardStopTimeoutSeconds must equal this.
 	DefaultCardStopTimeout = 35 * time.Second
 	// cardStopResponseCap bounds the answer read. A conversation's cards
@@ -141,6 +145,12 @@ type cardStopCardRef struct {
 // through cancelReq, as they end an API turn's.
 func (b *Bridge) runCardStop(ctx context.Context, run *taskRun) {
 	defer b.wg.Done()
+	// A panic ends this control failed closed, as a task's does (panic.go).
+	b.guardTask("card stop", run, func() { b.cardStop(ctx, run) })
+}
+
+// cardStop is runCardStop's work, under its guard.
+func (b *Bridge) cardStop(ctx context.Context, run *taskRun) {
 	if !b.capabilityPermits(ctx, run) {
 		return
 	}
@@ -192,38 +202,57 @@ func (b *Bridge) runCardStop(ctx context.Context, run *taskRun) {
 		b.finalizeCardStopError(run, fmt.Errorf("the session's turn did not end within %s; no card was stopped", cardStopTurnWait))
 		return
 	}
-	resp, err := b.postCardStop(stopCtx, sessionID, run.origin)
-	release()
+	resp, err := func() (*cardStopResponse, error) {
+		defer release()
+		return b.postCardStop(stopCtx, sessionID, run.origin)
+	}()
 	if err != nil {
 		b.finalizeCardStopError(run, err)
 		return
 	}
-	result := cardStopResult(resp)
+	result := cardStopResult(resp, run.act.Load())
 	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: result})
 	if err != nil {
 		b.finalizeCardStopError(run, err)
 		return
 	}
-	b.cfg.Logger.Info("cards stopped", "task", taskID, "session", sessionID, "stopped", len(resp.Stopped),
-		"settled", len(resp.Settled), "failed", len(resp.Failed), "pending", len(resp.Pending),
-		"unresolved", len(resp.Unresolved), "truncated", resp.Truncated, "deadline", resp.Deadline)
-	for _, f := range resp.Failed {
-		b.cfg.Logger.Warn("card not stopped", "task", taskID, "session", sessionID, "card", f.ID, "err", f.Error)
-	}
-	for _, c := range resp.Pending {
-		b.cfg.Logger.Warn("card's archive still running at session-kv's deadline", "task", taskID, "session", sessionID, "card", c.ID)
-	}
-	for _, c := range resp.Unresolved {
-		b.cfg.Logger.Warn("card stopped mid-claim; a worker may still start for it", "task", taskID, "session", sessionID, "card", c.ID)
-	}
-	for _, e := range resp.Errors {
-		b.cfg.Logger.Warn("session-kv board error during the card stop", "task", taskID, "session", sessionID, "err", e)
-	}
+	b.logCardStopAnswer("cards stopped", taskID, sessionID, resp)
 	// The result rides the last result chunk beside the text. A bus that
 	// refuses the two together gets the text alone (publishChunks), so a
 	// completed control can arrive with no cardStop part; the gateway must
 	// read that as a stop whose details are lost, not as nothing stopped.
 	b.finalizeData(run, lib.StateCompleted, "", cardStopText(resp), part.Data)
+}
+
+// logCardStopAnswer logs session-kv's answer to a card stop: the counts,
+// and each card it could not stop, or stopped with a caveat. The card-stop
+// control (runCardStop) and a cancel's own archive (stopSessionCards) log the
+// same way, so a stopped card a worker may still start for is in the log
+// whichever path stopped it.
+func (b *Bridge) logCardStopAnswer(msg, taskID, sessionID string, resp *cardStopResponse) {
+	logger := b.cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	// A cancel's own archive runs per session, with no task id to name.
+	if taskID != "" {
+		logger = logger.With("task", taskID)
+	}
+	logger.Info(msg, "session", sessionID, "stopped", len(resp.Stopped),
+		"settled", len(resp.Settled), "failed", len(resp.Failed), "pending", len(resp.Pending),
+		"unresolved", len(resp.Unresolved), "truncated", resp.Truncated, "deadline", resp.Deadline)
+	for _, f := range resp.Failed {
+		logger.Warn("card not stopped", "session", sessionID, "card", f.ID, "err", f.Error)
+	}
+	for _, c := range resp.Pending {
+		logger.Warn("card's archive still running at session-kv's deadline", "session", sessionID, "card", c.ID)
+	}
+	for _, c := range resp.Unresolved {
+		logger.Warn("card stopped mid-claim; a worker may still start for it", "session", sessionID, "card", c.ID)
+	}
+	for _, e := range resp.Errors {
+		logger.Warn("session-kv board error during the card stop", "session", sessionID, "err", e)
+	}
 }
 
 // finalizeCardStopError ends a card stop that did not get its answer: the
@@ -284,8 +313,10 @@ func (b *Bridge) postCardStop(ctx context.Context, sessionID string, origin *lib
 }
 
 // cardStopResult is session-kv's answer as the result part's fields, each
-// list and title bounded (cardStopListMax, cardStopTitleMax).
-func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
+// list and title bounded (cardStopListMax, cardStopTitleMax), each title
+// cleaned and given the run's full scrub first (cardStopTitle).
+func cardStopResult(r *cardStopResponse, act *activityState) *lib.CardStopResult {
+	seen := runSeen(act)
 	out := &lib.CardStopResult{
 		Stopped:    []lib.CardStopCard{},
 		Settled:    []lib.CardStopCard{},
@@ -300,14 +331,14 @@ func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
 			out.ListsCut = true
 			break
 		}
-		out.Stopped = append(out.Stopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title), PriorStatus: c.PriorStatus})
+		out.Stopped = append(out.Stopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen), PriorStatus: c.PriorStatus})
 	}
 	for _, c := range r.Settled {
 		if len(out.Settled) == cardStopListMax {
 			out.ListsCut = true
 			break
 		}
-		out.Settled = append(out.Settled, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title)})
+		out.Settled = append(out.Settled, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen)})
 	}
 	var notStopped []cardStopCardRef
 	for _, c := range r.Failed {
@@ -319,14 +350,16 @@ func cardStopResult(r *cardStopResponse) *lib.CardStopResult {
 			out.ListsCut = true
 			break
 		}
-		out.NotStopped = append(out.NotStopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title)})
+		out.NotStopped = append(out.NotStopped, lib.CardStopCard{ID: c.ID, Title: cardStopTitle(c.Title, seen)})
 	}
 	return out
 }
 
-// cardStopTitle is a card's title in at most cardStopTitleMax runes, the
-// "…" that marks a cut one included.
-func cardStopTitle(s string) string {
+// cardStopTitle is a card's title as a step title carries it (titleText:
+// cleaned, then the task's full scrub), in at most cardStopTitleMax runes,
+// the "…" that marks a cut one included.
+func cardStopTitle(s string, seen *answerscrub.Seen) string {
+	s = titleText(s, seen)
 	if utf8.RuneCountInString(s) <= cardStopTitleMax {
 		return s
 	}

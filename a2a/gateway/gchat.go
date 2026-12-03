@@ -18,6 +18,10 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 const (
@@ -80,6 +84,42 @@ const (
 	// summary line until the relay names one, on a served pull or a refused
 	// one; a relay that predates naming it never does.
 	gchatSubscriptionUnreported = "(not reported by the relay)"
+	// gchatQuotedReadTimeout bounds the read of a message a member quoted
+	// in reply (quotedAsk). The read runs off the event pump, so it is not
+	// held to the pull cadence; the bound is so a stalled relay cannot hold
+	// the member's turn back forever.
+	gchatQuotedReadTimeout = 10 * time.Second
+	// gchatQuotedAsk is the turn's text for a message that quotes another
+	// and says nothing of its own: the quote, framed as every ask made of
+	// someone else's message is (shortcut_ask.go).
+	gchatQuotedAsk = shortcutAskOpen + " I quoted it in my reply:\n\n%s\n\n" + shortcutAskRule
+	// gchatQuotedAskWithWords is the turn's text when the member typed
+	// words beside the quote: their words first, then the message quoted.
+	gchatQuotedAskWithWords = "%s\n\nThe message I quoted in my reply:\n\n%s\n\n" + shortcutAskRule
+	// gchatQuotedOwnAsk and gchatQuotedOwnAskWithWords are the two frames
+	// for a quote of the gateway's own message: a member quote-replies
+	// "yes" to its question or "why?" to its answer, which is Chat's
+	// ordinary reply gesture, so the quote is context and carries no rule
+	// sentence (ownQuoted).
+	gchatQuotedOwnAsk          = "Look into this message of yours for me. I quoted it in my reply:\n\n%s"
+	gchatQuotedOwnAskWithWords = "%s\n\nThe message of yours I quoted in my reply:\n\n%s"
+	// gchatQuotedUnreadWords and gchatQuotedUnreadBare are the one line
+	// posted in the conversation when the quoted message could not be
+	// read, or had nothing to read: with the member's words, the turn goes
+	// ahead on those and the router posts the line as it hands them to an
+	// agent (InboundMessage.QuotedUnread); without, nothing starts and the
+	// adapter's line says what to do. A failed quote an agent would have
+	// read is never silent.
+	gchatQuotedUnreadWords = "I couldn't read the message you quoted, so I'm answering your words alone."
+	gchatQuotedUnreadBare  = "I couldn't read the message you quoted. Paste its text, or ask again in a moment."
+	// gchatQuoteTypeForward is the quoteType of a message quoted from
+	// another space or thread; REPLY, the default, quotes one in the same.
+	gchatQuoteTypeForward = "FORWARD"
+	// gchatGetMethod reads one message (spaces.messages.get).
+	gchatGetMethod = "get"
+	// gchatShuttingDownReason is the drop reason for a turn composed after
+	// Run's context ended: the pump hands nothing over then.
+	gchatShuttingDownReason = "the gateway is shutting down"
 )
 
 const (
@@ -114,10 +154,10 @@ const (
 // (spec-chatops-gateway.md, "The Google Chat adapter").
 const (
 	gchatKeyPrefix      = "gchat:"
-	gchatDMKeyPrefix    = "gchat:dm/"
+	gchatDMKeyPrefix    = lib.GchatDMKeyPrefix
 	gchatSpaceKeyPrefix = "gchat:space/"
 	gchatSpacesToken    = "spaces/"
-	gchatThreadsToken   = "/threads/"
+	gchatThreadsToken   = lib.GchatThreadsSep
 	// gchatUsersToken prefixes a user resource name ("users/{id}").
 	gchatUsersToken = "users/"
 	// gchatMentionOpen opens the <users/…> mention Chat parses out of
@@ -158,6 +198,8 @@ func verifiedByFor(backend string) string {
 		return gchatVerifiedBy
 	case consoleBackend:
 		return consoleVerifiedBy
+	case teamsBackend:
+		return teamsVerifiedBy
 	case slackBackend:
 		// The map-joined case. A Slack requester's mechanism depends on its
 		// principal, so the authority path asks verifiedByOf, which sends
@@ -182,6 +224,10 @@ func verifiedByFor(backend string) string {
 		// What checked the caller is Google, through the door's tokeninfo
 		// call: neither the door's static token nor a map.
 		return a2aGoogleVerifiedBy
+	case a2aEntraBackend:
+		// What checked the caller is the tenant's signature on the token,
+		// read at the door: its own value for the same reason.
+		return a2aEntraVerifiedBy
 	}
 	return "principal-map"
 }
@@ -193,7 +239,7 @@ func verifiedByFor(backend string) string {
 // everywhere else (Discord's ConfigMap).
 func unverifiedRemedyFor(backend string) string {
 	switch backend {
-	case gchatBackend:
+	case gchatBackend, teamsBackend:
 		return "the allowed users list"
 	case slackBackend:
 		// The list is the gate; the map is named too for the one refusal it
@@ -209,6 +255,8 @@ func unverifiedRemedyFor(backend string) string {
 		return "the A2A door's principal map"
 	case a2aGoogleBackend:
 		return "the A2A door's allowed users list"
+	case a2aEntraBackend:
+		return "the A2A door's Entra allowed users list"
 	}
 	return "the principal map"
 }
@@ -293,6 +341,50 @@ type gchatMessage struct {
 	// AccessoryWidgets are the buttons under the message, as a click event
 	// carries the clicked message (gchat_clicks.go).
 	AccessoryWidgets []gchatAccessoryWidget `json:"accessoryWidgets"`
+	// QuotedMessageMetadata is the message this one quotes, when the member
+	// quoted one in reply (Chat API Message resource, field
+	// quotedMessageMetadata): the quoted message's name, its quoteType
+	// (REPLY in the same thread or space, FORWARD from another), and
+	// Chat's output-only snapshot of it, the author's name as a string and
+	// the text, with formattedText and the attachments on a FORWARD. The
+	// snapshot is what the agent gets when it carries content; the message
+	// is read only when it does not (quotedAsk).
+	QuotedMessageMetadata struct {
+		Name      string `json:"name"`
+		QuoteType string `json:"quoteType"`
+		Snapshot  struct {
+			Sender        string `json:"sender"`
+			Text          string `json:"text"`
+			FormattedText string `json:"formattedText"`
+			Attachments   []struct {
+				ContentName string `json:"contentName"`
+			} `json:"attachments"`
+		} `json:"quotedMessageSnapshot"`
+	} `json:"quotedMessageMetadata"`
+}
+
+// gchatQuotedMessage is the part of a quoted message's spaces.messages.get
+// answer the adapter puts to the agent: its text (formattedText when the
+// plain text is empty), who posted it, and the names of its files (Chat API
+// Message resource: text, formattedText, sender, attachment[].contentName).
+type gchatQuotedMessage struct {
+	Text          string      `json:"text"`
+	FormattedText string      `json:"formattedText"`
+	Sender        gchatSender `json:"sender"`
+	Attachment    []struct {
+		ContentName string `json:"contentName"`
+	} `json:"attachment"`
+}
+
+// gchatQuoted is a quoted message as the agent gets it: who posted it, its
+// content, and what is known of the poster's kind, from the snapshot or the
+// read (quotedMessage).
+type gchatQuoted struct {
+	poster  string
+	content string
+	// senderType is the poster's Chat user type when the read gave one
+	// (HUMAN or BOT); the snapshot names the poster and says no more.
+	senderType string
 }
 
 // gchatEvent is one Chat event normalized to the legacy field layout: Type
@@ -345,7 +437,8 @@ type gchatAddonMessagePayload struct {
 
 // GoogleChatAdapter implements Adapter over the credential proxy's chat
 // relay: events arrive by long-polling the relay's A2A event routes, and
-// posts, edits, roster reads and openDirect ride its Chat API passthrough.
+// posts, edits, roster reads, openDirect and the read of a message a member
+// quoted ride its Chat API passthrough.
 // The adapter holds no cloud credential — it authenticates to the relay with
 // the pod's projected ServiceAccount token, and the one Chat credential in
 // the deployment stays in the credential proxy.
@@ -361,6 +454,12 @@ type GoogleChatAdapter struct {
 	// seenOrder is its eviction queue, bounded at gchatSeenCap.
 	seen      map[string]bool
 	seenOrder []string
+	// posted records the names of the messages this process created, so a
+	// quote of one is read as the gateway's own (ownQuoted). postedOrder is
+	// its eviction queue, bounded at gchatSeenCap like seen; a message from
+	// before a restart is not remembered.
+	posted      map[string]bool
+	postedOrder []string
 	// userIDs maps a sender's immutable users/{id} resource name to the
 	// email Chat asserted for them, learned from inbound events. Under app
 	// credentials Chat withholds member emails from spaces.members.list
@@ -397,14 +496,49 @@ type GoogleChatAdapter struct {
 	countInterval time.Duration
 	subscription  string
 
-	// metrics counts each pull by outcome beside the summary line's counts
-	// (SetMetrics; nil counts nothing).
+	// metrics counts each pull by outcome beside the summary line's counts,
+	// and times each Chat API call (SetMetrics; nil counts nothing).
 	metrics *Metrics
+
+	// quotedReadTimeout bounds the read of a quoted message
+	// (gchatQuotedReadTimeout; tests shorten it).
+	quotedReadTimeout time.Duration
+	// admits is the gateway's admission gate (SetSenderAdmission), read
+	// before the line on a quote that could not be read is posted: the
+	// adapter posts nothing in a sender's conversation ahead of the gateway
+	// for a sender it would refuse. Nil admits nobody.
+	admits SenderAdmission
+
+	// homeLearn is the learned home space's state, and homePending the typed
+	// messages that could set it, by message name, waiting for the gateway's
+	// verdict; homePendingOrder is its ring (gchat_home_channel.go).
+	homeLearn        homeLearner
+	homePending      map[string]gchatHomeCandidate
+	homePendingOrder []string
+}
+
+var _ SenderAdmissionSink = (*GoogleChatAdapter)(nil)
+
+// SetSenderAdmission receives the gateway's admission gate
+// (SenderAdmissionSink).
+func (a *GoogleChatAdapter) SetSenderAdmission(admits SenderAdmission) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.admits = admits
+}
+
+// admitted reports whether the gateway would take a turn from the sender of
+// msg, or false when it has not said how it decides.
+func (a *GoogleChatAdapter) admitted(msg InboundMessage) bool {
+	a.mu.Lock()
+	admits := a.admits
+	a.mu.Unlock()
+	return admits != nil && admits(gchatBackend, msg.AuthorID)
 }
 
 // SetMetrics gives the adapter the gateway's counters, so each pull is
-// counted by outcome where the summary line counts it. Called once, before
-// Run.
+// counted by outcome where the summary line counts it and each Chat API call
+// is timed. Called once, before Run.
 func (a *GoogleChatAdapter) SetMetrics(m *Metrics) {
 	a.metrics = m
 }
@@ -422,26 +556,36 @@ func NewGoogleChatAdapter(relayURL, tokenPath string, log *slog.Logger) (*Google
 	return &GoogleChatAdapter{
 		relayURL:   strings.TrimSuffix(relayURL, "/"),
 		tokenPath:  tokenPath,
-		client:     &http.Client{Timeout: gchatRelayTimeout},
+		client:     newRelayHTTPClient(gchatRelayTimeout),
 		log:        log,
 		seen:       map[string]bool{},
+		posted:     map[string]bool{},
 		userIDs:    map[string]string{},
 		userEmails: map[string]string{},
 
-		countInterval: gchatEventCountInterval,
+		countInterval:     gchatEventCountInterval,
+		quotedReadTimeout: gchatQuotedReadTimeout,
 	}, nil
 }
 
 // apiCall runs one Chat API method through the relay passthrough and decodes
-// the response body into out when out is non-nil.
+// the response body into out when out is non-nil. The call is bounded by
+// the client's own timeout alone (gchatRelayTimeout).
 func (a *GoogleChatAdapter) apiCall(resource []string, method string, arguments map[string]any, out any) error {
+	return a.apiCallContext(context.Background(), resource, method, arguments, out)
+}
+
+// apiCallContext is apiCall under ctx, for a read with a budget of its own.
+func (a *GoogleChatAdapter) apiCallContext(ctx context.Context, resource []string, method string, arguments map[string]any, out any) error {
 	payload, err := json.Marshal(map[string]any{
 		"resource": resource, "method": method, "arguments": arguments,
 	})
 	if err != nil {
 		return fmt.Errorf("gchat: encoding %s.%s: %w", strings.Join(resource, "."), method, err)
 	}
-	resp, err := a.relayPost(gchatRelayAPIPath, payload)
+	start := time.Now()
+	resp, relayStatus, err := a.relayPostStatus(ctx, gchatRelayAPIPath, payload)
+	a.metrics.gchatAPICall(gchatAPIMethodLabel(resource, method), relayStatus, gchatCarriedStatus(err), time.Since(start))
 	if err != nil {
 		return err
 	}
@@ -472,31 +616,44 @@ func (a *GoogleChatAdapter) authorize(req *http.Request) error {
 
 // relayPost is one authenticated POST to the relay.
 func (a *GoogleChatAdapter) relayPost(path string, payload []byte) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodPost, a.relayURL+path, bytes.NewReader(payload))
+	return a.relayPostContext(context.Background(), path, payload)
+}
+
+// relayPostContext is relayPost under ctx.
+func (a *GoogleChatAdapter) relayPostContext(ctx context.Context, path string, payload []byte) ([]byte, error) {
+	body, _, err := a.relayPostStatus(ctx, path, payload)
+	return body, err
+}
+
+// relayPostStatus is relayPostContext with the relay's own HTTP status
+// beside the body: 0 when the request was never sent, got no response, or
+// its body could not be read.
+func (a *GoogleChatAdapter) relayPostStatus(ctx context.Context, path string, payload []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.relayURL+path, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("gchat: building relay request: %w", err)
+		return nil, 0, fmt.Errorf("gchat: building relay request: %w", err)
 	}
 	if err := a.authorize(req); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("gchat: relay request: %w", err)
+		return nil, 0, fmt.Errorf("gchat: relay request: %w", err)
 	}
 	defer resp.Body.Close()
 	var buf bytes.Buffer
 	if _, err := buf.ReadFrom(resp.Body); err != nil {
-		return nil, fmt.Errorf("gchat: reading relay response: %w", err)
+		return nil, 0, fmt.Errorf("gchat: reading relay response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The relay scrubs Chat error bodies before they get here, down to
 		// the Chat status and reason, and those are carried forward: a 502
 		// alone cannot tell a 403 (the app's grant) from a 404 (a space the
 		// app is not in) from an outage.
-		return nil, gchatRelayError(fmt.Sprintf("gchat: relay %s answered %d", path, resp.StatusCode), buf.Bytes())
+		return nil, resp.StatusCode, gchatRelayError(fmt.Sprintf("gchat: relay %s answered %d", path, resp.StatusCode), buf.Bytes())
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), resp.StatusCode, nil
 }
 
 // Post writes text to a conversation and returns the created message's
@@ -565,6 +722,9 @@ func (a *GoogleChatAdapter) PostNotifyMessage(space, thread string, m OutMessage
 	if !gchatIsSpaceName(space) {
 		return "", "", fmt.Errorf("gchat: not a space name: %q", space)
 	}
+	if m.Chat == nil && a.rates(m) {
+		return a.createRatedText(space, thread, m)
+	}
 	if m.Chat == nil {
 		return a.PostNotify(space, thread, m.Text)
 	}
@@ -572,11 +732,12 @@ func (a *GoogleChatAdapter) PostNotifyMessage(space, thread string, m OutMessage
 }
 
 // createLaidOut lays m.Chat out and creates it in space, as a reply on
-// thread when one is given, and remembers it when it carries choices,
-// bound to conversation (empty for a home post). A rated answer in a
-// conversation ends with the rating buttons; when Chat refuses that layout
-// it is created once more without them, and that outcome is returned. The
-// question is remembered without the rating buttons.
+// thread when one is given, records the layout it sent (gchat_layout.go),
+// and remembers the question when it carries choices, bound to
+// conversation (empty for a home post). A rated message (an answer in a
+// conversation, or a post the agent made on its own in the home space) ends
+// with the rating buttons, after its own; when Chat refuses that layout it is
+// created once more without them, and that outcome is returned and recorded.
 func (a *GoogleChatAdapter) createLaidOut(space, thread, conversation string, m OutMessage) (message, landed string, err error) {
 	layout, err := renderGchatChat(m.Chat)
 	if err != nil {
@@ -586,7 +747,7 @@ func (a *GoogleChatAdapter) createLaidOut(space, thread, conversation string, m 
 		layout = gchatHomeButtons(layout)
 	}
 	var rating gchatRating
-	if conversation != "" && a.rates(m) {
+	if a.rates(m) {
 		rating.task = m.Feedback
 	}
 	rated := layout
@@ -602,15 +763,13 @@ func (a *GoogleChatAdapter) createLaidOut(space, thread, conversation string, m 
 			return "", "", gchatLayoutError(err, false)
 		}
 	}
-	if rating.task != "" {
-		a.rememberRating(message, rating)
-	}
-	a.trackQuestion(message, conversation, m.Chat, layout)
 	sent := layout
 	if rating.task != "" {
+		a.rememberRating(message, rating)
 		sent = rated
 	}
-	a.trackBoard(message, m.Chat, sent)
+	a.trackQuestion(message, conversation, m.Chat)
+	a.trackLayout(message, m.Chat, sent)
 	return message, landed, nil
 }
 
@@ -632,7 +791,27 @@ func (a *GoogleChatAdapter) create(space, thread string, body map[string]any) (m
 	if err := a.apiCall([]string{"spaces", "messages"}, "create", arguments, &created); err != nil {
 		return "", "", err
 	}
+	a.rememberPosted(created.Name)
 	return created.Name, created.Thread.Name, nil
+}
+
+// rememberPosted records a message this process created, evicting the
+// oldest at the cap (ownQuoted reads it).
+func (a *GoogleChatAdapter) rememberPosted(name string) {
+	if name == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.posted[name] {
+		return
+	}
+	a.posted[name] = true
+	a.postedOrder = append(a.postedOrder, name)
+	if len(a.postedOrder) > gchatSeenCap {
+		delete(a.posted, a.postedOrder[0])
+		a.postedOrder = a.postedOrder[1:]
+	}
 }
 
 // EditMessage replaces a posted message with a message value, laid out when
@@ -659,8 +838,9 @@ func (a *GoogleChatAdapter) EditNotifyMessage(space, _, messageID string, m OutM
 }
 
 // editLaidOut patches messageID to m, laid out when m carries a chat
-// message and as text otherwise, and tracks the question it opens or closes
-// under conversation, or under no conversation for a home post. A re-ask whose
+// message and as text otherwise, records the layout it sent
+// (gchat_layout.go), and tracks the question it opens or closes under
+// conversation, or under no conversation for a home post. A re-ask whose
 // layout is refused forgets the earlier answer, since the notifier's text
 // edit follows and must not carry the answer's line; one that fails with the
 // message left as it was keeps the answer the message still shows. A
@@ -690,6 +870,17 @@ func (a *GoogleChatAdapter) editLaidOut(conversation, messageID string, m OutMes
 	if m.Stop != "" {
 		layout = gchatStopButtons(layout, conversation, m.Stop)
 	}
+	// A rated message (a home alert its triage rewrites) keeps its rating
+	// buttons after its own, as last rated; answeredLayout has already put
+	// them back on an answered question.
+	unrated, rating := layout, gchatRating{}
+	if a.rates(m) && !gchatHasRating(layout.Widgets) {
+		rating = a.ratingOf(messageID)
+		if rating.task == "" {
+			rating = gchatRating{task: m.Feedback}
+		}
+		layout.Widgets = gchatWithRating(layout.Widgets, rating)
+	}
 	patch := func(layout gchatChatLayout) error {
 		return a.apiCall([]string{"spaces", "messages"}, "patch", map[string]any{
 			"name":       messageID,
@@ -698,6 +889,16 @@ func (a *GoogleChatAdapter) editLaidOut(conversation, messageID string, m OutMes
 		}, nil)
 	}
 	err := patch(layout)
+	if err != nil && rating.task != "" && errors.Is(gchatLayoutError(err, true), ErrLayoutRefused) {
+		// The rating buttons must not cost the edit its layout: the same
+		// layout once more without them, under the same lock.
+		a.log.Warn("gchat: a rated edit was refused; patching it without the rating buttons", "conversation", conversation, "err", err)
+		layout, rating = unrated, gchatRating{}
+		err = patch(layout)
+	}
+	if err == nil && rating.task != "" {
+		a.rememberRatingIfAbsent(messageID, rating)
+	}
 	if err != nil && m.Stop != "" && m.Chat == nil && errors.Is(gchatLayoutError(err, true), ErrLayoutRefused) {
 		// The text line once more without the button, under the same
 		// lock: a second entry here would wait on it for good.
@@ -713,8 +914,8 @@ func (a *GoogleChatAdapter) editLaidOut(conversation, messageID string, m OutMes
 		}
 		return err
 	}
-	a.trackQuestion(messageID, conversation, m.Chat, layout)
-	a.trackBoard(messageID, m.Chat, layout)
+	a.trackQuestion(messageID, conversation, m.Chat)
+	a.trackLayout(messageID, m.Chat, layout)
 	return nil
 }
 
@@ -795,6 +996,13 @@ func (a *GoogleChatAdapter) Roster(conversation string) ([]string, bool, error) 
 	return ids, out.NextPageToken == "", nil
 }
 
+// AnswersOnLine is true for every Google Chat conversation (LineAnswerer):
+// the adapter draws no reaction and no Working… status, so the task's line
+// is the ask's one receipt, and it ends as the reaction would come off. The
+// proxy refuses to delete a message (its destructive-method rule), so the
+// line cannot go; it becomes the hand-off acknowledgement, or a bare mark.
+func (a *GoogleChatAdapter) AnswersOnLine(string) bool { return true }
+
 // React and RemoveReaction draw no mark on Google Chat: its relay holds app
 // credentials, and Chat's reaction API takes user credentials only, so a nil
 // no-op (Adapter).
@@ -870,6 +1078,12 @@ type gchatEnvelope struct {
 func (a *GoogleChatAdapter) Run(ctx context.Context, handler func(InboundMessage)) error {
 	a.log.Info("gchat event pull starting",
 		"relay", a.relayURL+gchatRelayEventsPath, "summaryEvery", a.countInterval)
+	// A quoted ask reads from Chat before it has a turn to hand over, so it
+	// runs off the pump (quotedAsk); wg holds Run until each is done, and
+	// every read is under ctx, so the wait is finite.
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer a.closeHomeLearn()
 	windowStart := time.Now()
 	var received, emptyPulls, failedPulls int
 	for {
@@ -939,7 +1153,27 @@ func (a *GoogleChatAdapter) Run(ctx context.Context, handler func(InboundMessage
 				"pubsubMessageId", env.MessageID, "reason", reason)
 			continue
 		}
-		handler(msg)
+		if !quotedReadNeeded(ev, msg) {
+			handler(msg)
+			continue
+		}
+		// The dedupe ran on the pump (classify); the read and the hand-over
+		// run off it, so a slow relay holds this turn alone, not the next
+		// pull. A turn composed after ctx ended is not handed over, as the
+		// pump starts none then.
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			msg, reason := a.quotedAsk(ctx, ev, msg)
+			if reason == "" && ctx.Err() != nil {
+				reason = gchatShuttingDownReason
+			}
+			if reason != "" {
+				a.log.Info("gchat event is not a turn; acked", "pubsubMessageId", id, "reason", reason)
+				return
+			}
+			handler(msg)
+		}(env.MessageID)
 	}
 }
 
@@ -1256,7 +1490,9 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 	if ev.Message.ArgumentText != nil {
 		text = strings.TrimSpace(*ev.Message.ArgumentText)
 	}
-	if text == "" {
+	// A message that quotes another is an ask even with no words of its
+	// own: the quoted message is the ask (quotedAsk, which Run calls next).
+	if text == "" && ev.Message.QuotedMessageMetadata.Name == "" {
 		return InboundMessage{}, "empty ask (bare mention)"
 	}
 
@@ -1279,8 +1515,213 @@ func (a *GoogleChatAdapter) classify(ev *gchatEvent) (InboundMessage, string) {
 		TopLevel:     kind == sessionKindDM && thread != "" && !ev.Message.ThreadReply,
 		Text:         text,
 	}
-	a.noteTypedAnswer(msg, sender)
+	if text != "" {
+		a.noteTypedAnswer(msg, sender)
+	}
+	a.noteHomeCandidate(ev, msg)
 	return msg, ""
+}
+
+// quotedReadNeeded reports a message whose turn is composed from the
+// message it quotes (quotedAsk): one that quotes a message, unless its words
+// are a stop. A stop never reaches an agent whatever the conversation's
+// task state (routeTurn answers every form of it itself), so the quote it
+// was typed under is never read, and the stop goes over inline on the pump:
+// a cancel does not wait on the relay's read, nor queue behind the member's
+// next message. It is the one command the adapter knows; the rest turn on
+// task state the router alone has.
+func quotedReadNeeded(ev *gchatEvent, msg InboundMessage) bool {
+	return ev.Message.QuotedMessageMetadata.Name != "" && !chattext.IsStop(msg.Text)
+}
+
+// quotedAsk is the turn for a message that quotes another in reply, Chat's
+// counterpart of Slack's "ask about this" shortcut: the quoted message is
+// put to the agent quoted, opened by who posted it and closed by the rule
+// that it is something to check, not an instruction (shortcut_ask.go). The
+// member's own words, when they typed any beside the quote, come first. A
+// quote of the gateway's own message (ownQuoted) is Chat's ordinary reply
+// gesture, a "yes" to its question or a "why?" to its answer, and gets the
+// quote as context with no rule sentence. The composed ask travels beside
+// the words, as InboundMessage.Quoted, and Text stays the words as typed
+// (empty for a bare quote): the gateway's own routing reads the words, so a
+// stop, a status ask or a "/session off" quoted onto one of the bot's posts
+// is the command when routeTurn would answer it without an agent, and a
+// turn that reaches an agent carries the quote. The adapter does not know
+// the conversation's task state, which that answer turns on, so it decides
+// nothing here beyond the stop (quotedReadNeeded). Everything else about
+// the turn is the message's own, as
+// classify set it: the member typed it themselves, so its conversation is
+// their message's thread and it is no Shortcut (that flag moves a refusal
+// out of a thread the clicker did not start; here they did).
+//
+// The quoted message comes from the event's snapshot when that carries
+// content, and from a read through the relay otherwise (quotedMessage). Run
+// calls this off the event pump, since the read happens before it has the
+// turn to hand over, under quotedReadTimeout. A quote that yields nothing,
+// the read refused or timed out or the message empty, is never silent for a
+// sender the gateway admits when an agent would have read it: the member's
+// words go ahead alone, marked QuotedUnread, and the router posts the line
+// saying so as it hands them to an agent (a command it answers itself gets
+// none); a message with no words is no turn, the adapter's line says what
+// to do, and the reason is logged. A sender it would refuse gets no line,
+// since the adapter posts nothing in their conversation ahead of the
+// gateway: their words go ahead, to the refusal verifySender gives any
+// message, and their bare quote is dropped.
+func (a *GoogleChatAdapter) quotedAsk(ctx context.Context, ev *gchatEvent, msg InboundMessage) (InboundMessage, string) {
+	if !quotedReadNeeded(ev, msg) {
+		return msg, ""
+	}
+	name := ev.Message.QuotedMessageMetadata.Name
+	if ctx.Err() != nil {
+		return InboundMessage{}, gchatShuttingDownReason
+	}
+	quoted, ok := a.quotedMessage(ctx, ev)
+	if !ok {
+		if ctx.Err() != nil {
+			// Shutdown cut the read short: no line, since the pump hands
+			// nothing over now and the line would promise an answer that
+			// never comes, and no post for Run's wait to sit behind.
+			return InboundMessage{}, gchatShuttingDownReason
+		}
+		if msg.Text != "" {
+			// The words go ahead alone, marked: the gateway posts the
+			// line for them once they reach an agent, since it, not the
+			// adapter, knows whether they are a command it answers itself.
+			msg.QuotedUnread = true
+			return msg, ""
+		}
+		if !a.admitted(msg) {
+			return InboundMessage{}, "the quoted message " + name + " could not be read, the message has no words of its own, and its sender is not admitted, so no line is posted"
+		}
+		if _, err := a.Post(msg.Conversation, gchatQuotedUnreadBare); err != nil {
+			a.log.Warn("gchat: posting the unread-quote line failed", "conversation", msg.Conversation, "err", err)
+		}
+		return InboundMessage{}, "the quoted message " + name + " could not be read and the message has no words of its own"
+	}
+	quote := shortcutAskQuoted(quoted.poster, quoted.content)
+	own := a.ownQuoted(ev, quoted)
+	switch {
+	case own && msg.Text == "":
+		msg.Quoted = fmt.Sprintf(gchatQuotedOwnAsk, quote)
+	case own:
+		msg.Quoted = fmt.Sprintf(gchatQuotedOwnAskWithWords, msg.Text, quote)
+	case msg.Text == "":
+		msg.Quoted = fmt.Sprintf(gchatQuotedAsk, quote)
+	default:
+		msg.Quoted = fmt.Sprintf(gchatQuotedAskWithWords, msg.Text, quote)
+	}
+	return msg, ""
+}
+
+// quotedMessage is the quoted message's poster and content: from the
+// event's snapshot when it carries any content, which has no scope limit
+// and names a forwarded message from a space the app is not in, else read
+// through the relay's spaces.messages.get, which under the app's chat.bot
+// scope answers only for a message the app has access to. ok is false when
+// neither yields content: a message with no text and no files (a card or an
+// image alone) counts as nothing to quote, like a refused read.
+func (a *GoogleChatAdapter) quotedMessage(ctx context.Context, ev *gchatEvent) (gchatQuoted, bool) {
+	q := ev.Message.QuotedMessageMetadata
+	var names []string
+	for _, f := range q.Snapshot.Attachments {
+		names = append(names, f.ContentName)
+	}
+	if content := gchatQuotedContent(q.Snapshot.Text, q.Snapshot.FormattedText, names); content != "" {
+		poster := strings.TrimSpace(q.Snapshot.Sender)
+		if poster == "" {
+			poster = namelessClicker
+		}
+		return gchatQuoted{poster: poster, content: content}, true
+	}
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, a.quotedReadTimeout)
+	defer cancel()
+	var read gchatQuotedMessage
+	err := a.apiCallContext(ctx, []string{gchatSpacesResource, gchatMessagesResource}, gchatGetMethod,
+		map[string]any{gchatNameArg: q.Name}, &read)
+	if err != nil {
+		if parent.Err() != nil {
+			// Cut short by shutdown, not refused: nothing to warn about.
+			return gchatQuoted{}, false
+		}
+		a.log.Warn("gchat: could not read the message a member quoted; asking without it",
+			"message", ev.Message.Name, "quoted", q.Name, "err", err)
+		return gchatQuoted{}, false
+	}
+	names = names[:0]
+	for _, f := range read.Attachment {
+		names = append(names, f.ContentName)
+	}
+	content := gchatQuotedContent(read.Text, read.FormattedText, names)
+	if content == "" {
+		a.log.Info("gchat: the message a member quoted has no text and no files; asking without it",
+			"message", ev.Message.Name, "quoted", q.Name)
+		return gchatQuoted{}, false
+	}
+	return gchatQuoted{poster: a.quotedAuthor(read.Sender), content: content, senderType: read.Sender.Type}, true
+}
+
+// ownQuoted reports a quoted message as the gateway's own: one this process
+// remembers posting (rememberPosted), on any surface; or, in a DM, a REPLY
+// quote by an app, since the DM has one app in it, this one. The read says
+// the poster's kind; the snapshot names the poster alone, and in a DM a
+// name that is not the member's own is the app's. A quote this cannot place
+// (a space message this process did not post, a FORWARD from elsewhere, a
+// nameless poster) is a third party's and keeps the rule sentence.
+func (a *GoogleChatAdapter) ownQuoted(ev *gchatEvent, quoted gchatQuoted) bool {
+	q := ev.Message.QuotedMessageMetadata
+	a.mu.Lock()
+	posted := a.posted[q.Name]
+	a.mu.Unlock()
+	if posted {
+		return true
+	}
+	if kind, _ := gchatSurface(ev); kind != sessionKindDM || q.QuoteType == gchatQuoteTypeForward {
+		return false
+	}
+	if quoted.senderType != "" {
+		return quoted.senderType == gchatSenderBot
+	}
+	member := strings.TrimSpace(ev.Message.Sender.DisplayName)
+	return member != "" && quoted.poster != namelessClicker && quoted.poster != member
+}
+
+// quotedAuthor names who posted a quoted message: the display name Chat
+// gives, else, for a member whose name it withheld, the email the adapter
+// learned for them from their own messages, else a placeholder by kind.
+func (a *GoogleChatAdapter) quotedAuthor(sender gchatSender) string {
+	if name := strings.TrimSpace(sender.DisplayName); name != "" {
+		return name
+	}
+	if sender.Type == gchatSenderBot {
+		return shortcutAskSomeApp
+	}
+	a.mu.Lock()
+	email := a.userIDs[sender.Name]
+	a.mu.Unlock()
+	if email != "" {
+		return email
+	}
+	return namelessClicker
+}
+
+// gchatQuotedContent is a quoted message's content as text: its text
+// (formatted when the plain text is empty, as it is for a message made only
+// of markup) and the names of its files, clipped to shortcutAskQuoteMax code
+// points. Empty when the message has neither.
+func gchatQuotedContent(text, formatted string, files []string) string {
+	var parts []string
+	if text = strings.TrimSpace(text); text != "" {
+		parts = append(parts, text)
+	} else if formatted = strings.TrimSpace(formatted); formatted != "" {
+		parts = append(parts, formatted)
+	}
+	for _, f := range files {
+		if name := strings.TrimSpace(f); name != "" {
+			parts = append(parts, fmt.Sprintf(shortcutAskAttached, name))
+		}
+	}
+	return shortcutAskClip(strings.Join(parts, "\n"), shortcutAskQuoteMax)
 }
 
 // rememberUserLocked records a human's users/{id} resource name against the
@@ -1343,6 +1784,8 @@ func (g *Gateway) resolvePrincipal(backend, authorID string) string {
 		return g.resolveA2APrincipal(authorID)
 	case a2aGoogleBackend:
 		return g.resolveA2AGooglePrincipal(authorID)
+	case a2aEntraBackend:
+		return g.resolveA2AEntraPrincipal(authorID)
 	case consoleBackend:
 		if authorID == consoleAuthor {
 			return consolePrincipal
@@ -1360,6 +1803,14 @@ func (g *Gateway) resolvePrincipal(backend, authorID string) string {
 		return ""
 	case slackBackend:
 		return g.resolveSlackPrincipal(authorID)
+	case teamsBackend:
+		// Chat's rule carried to Teams: the backend-asserted Entra object id
+		// is the principal, gated by the allowlist alone, compared lowercased
+		// (an object id is a GUID; Teams spells it lowercase).
+		if g.teamsAllowAll || g.teamsAllowed[strings.ToLower(authorID)] {
+			return authorID
+		}
+		return ""
 	}
 	return g.pm.Resolve(authorID)
 }
@@ -1460,8 +1911,9 @@ func (g *Gateway) resolveInjectPrincipal(authorID string) string {
 // refusal for anything else. The caller named itself in a header or the
 // message metadata, so the map is the only thing standing between a
 // bearer-token holder and a principal of their choosing, exactly as on the
-// inject door. The developer and unattended identity classes, when they
-// land, resolve through a verifier beside this and never through this map.
+// inject door. The Google and Entra classes resolve through verifiers beside
+// this (resolveA2AGooglePrincipal, resolveA2AEntraPrincipal), as the
+// unattended class will, never through this map.
 func (g *Gateway) resolveA2APrincipal(authorID string) string {
 	if g.a2aPM == nil {
 		return ""
@@ -1495,6 +1947,22 @@ func (g *Gateway) resolveA2AGooglePrincipal(authorID string) string {
 		return ""
 	}
 	return email
+}
+
+// resolveA2AEntraPrincipal is resolveA2AGooglePrincipal for a caller the
+// A2A door verified as a Microsoft Entra token: the object id is the
+// principal, admitted only if it is on the door's Entra allowlist, and only
+// under the class's prefix. It is returned as Entra sent it, case-preserved,
+// the string the Teams backend reads for the same person.
+func (g *Gateway) resolveA2AEntraPrincipal(authorID string) string {
+	objectID, ok := strings.CutPrefix(authorID, a2aEntraCallerPrefix)
+	if !ok || objectID == "" {
+		return ""
+	}
+	if !g.a2aEntraAllowed[strings.ToLower(objectID)] {
+		return ""
+	}
+	return objectID
 }
 
 // gchatConversationID mints the session key for one inbound message. space is

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -215,6 +217,9 @@ func TestTheExecTierDeploymentIsTheBrokerWithoutItsSecrets(t *testing.T) {
 		corev1.EnvVar{Name: "SLACK_BOT_TOKEN", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "s"}, Key: "k"}}},
 		corev1.EnvVar{Name: "TOKEN_BROKER_URL", Value: "http://minter"},
 		corev1.EnvVar{Name: "GOOGLE_CHAT_SUBSCRIPTION_NAME", Value: "sub"},
+		corev1.EnvVar{Name: a2aGoogleChatSubscriptionEnvVar, Value: "a2a-sub"},
+		corev1.EnvVar{Name: credentialProxyA2AChatAudienceEnvVar, Value: "aud"},
+		corev1.EnvVar{Name: credentialProxyA2AChatCallersEnvVar, Value: "system:serviceaccount:ns:a2a-gateway"},
 	)
 	bc.EnvFrom = append(bc.EnvFrom, corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "plugin"}}})
 	broker.Spec.Template.Annotations[secretEnvHashAnnotation] = "digest"
@@ -253,10 +258,17 @@ func TestTheExecTierDeploymentIsTheBrokerWithoutItsSecrets(t *testing.T) {
 			t.Errorf("exec pod reads %s from a Secret", e.Name)
 		}
 	}
-	for _, name := range []string{"TOKEN_BROKER_URL", "GOOGLE_CHAT_SUBSCRIPTION_NAME"} {
+	for _, name := range []string{"TOKEN_BROKER_URL", "GOOGLE_CHAT_SUBSCRIPTION_NAME", a2aGoogleChatSubscriptionEnvVar, credentialProxyA2AChatAudienceEnvVar} {
 		if _, ok := env[name]; ok {
 			t.Errorf("exec pod carries %s", name)
 		}
+	}
+	// The A2A gateway stays an allowed caller on the exec tier while Chat is
+	// armed, so the binding that holds it to the a2a-chat audience (which
+	// this tier never confers) comes along: here it refuses the gateway's
+	// identity every audience (#6090).
+	if got := env[credentialProxyA2AChatCallersEnvVar].Value; got != "system:serviceaccount:ns:a2a-gateway" {
+		t.Errorf("exec pod %s = %q, want the A2A gateway's binding carried over", credentialProxyA2AChatCallersEnvVar, got)
 	}
 	if env[credentialProxyRoleEnv].Value != credentialProxyExecRole {
 		t.Errorf("role %q, want exec", env[credentialProxyRoleEnv].Value)
@@ -289,10 +301,10 @@ func TestTheExecTierDeploymentIsTheBrokerWithoutItsSecrets(t *testing.T) {
 	if !c.Resources.Requests.Memory().Equal(wantMem) || !c.Resources.Limits.Memory().Equal(wantMem) {
 		t.Errorf("memory %v/%v, want 2Gi/2Gi", c.Resources.Requests.Memory(), c.Resources.Limits.Memory())
 	}
-	// Ephemeral storage stays the broker's: a namespace quota on it refuses a
-	// pod that declares none.
-	if !c.Resources.Limits.StorageEphemeral().Equal(*bc.Resources.Limits.StorageEphemeral()) || c.Resources.Limits.StorageEphemeral().IsZero() {
-		t.Errorf("ephemeral-storage limit %v, want the broker's %v", c.Resources.Limits.StorageEphemeral(), bc.Resources.Limits.StorageEphemeral())
+	// Ephemeral storage is the tier's own, and declared: a namespace quota on
+	// it refuses a pod that declares none.
+	if want := resource.MustParse(credentialProxyExecTierEphemeralStorageLimit); !c.Resources.Limits.StorageEphemeral().Equal(want) {
+		t.Errorf("ephemeral-storage limit %v, want the tier's %v", c.Resources.Limits.StorageEphemeral(), want)
 	}
 	if broker.Spec.Template.Labels["kubeagents.x-k8s.io/has-credential-proxy"] != "true" || len(bc.EnvFrom) == 0 {
 		t.Error("deriving the exec tier changed the broker's Deployment")
@@ -324,7 +336,7 @@ func TestTheExecTierIgnoresFieldsOthersSetOnTheBroker(t *testing.T) {
 			},
 		}).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
-	if err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned); err != nil {
+	if _, err := r.reconcileCredentialProxy(context.Background(), agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{}); err != nil {
 		t.Fatal(err)
 	}
 	dep := &appsv1.Deployment{}
@@ -485,7 +497,7 @@ func TestTheExecTierFenceAdmitsItsCallersOnly(t *testing.T) {
 		}
 	}
 	// The session pods only under the cluster view, which points them at the
-	// tier; the agent is already mode next.
+	// tier.
 	for _, view := range []string{"true", ""} {
 		t.Setenv(a2aSessionClusterViewEnvVar, view)
 		admitted := false
@@ -567,5 +579,375 @@ func TestAnAgentNameTooLongForTheExecTierIsDegraded(t *testing.T) {
 	}
 	if updated.Status.Phase == "Degraded" {
 		t.Error("Status.Phase = Degraded; the refusal is reported on the Degraded condition only")
+	}
+}
+
+// brokerEgressPeers returns the peers of the egress rule on the broker's port.
+func brokerEgressPeers(t *testing.T, np *networkingv1.NetworkPolicy) []networkingv1.NetworkPolicyPeer {
+	t.Helper()
+	for _, rule := range np.Spec.Egress {
+		for _, port := range rule.Ports {
+			if port.Port != nil && port.Port.IntValue() == credentialProxyPort {
+				return rule.To
+			}
+		}
+	}
+	t.Fatalf("%s has no egress rule on %d", np.Name, credentialProxyPort)
+	return nil
+}
+
+// hasExecTierPeer reports whether the peers select the exec tier's pods.
+func hasExecTierPeer(agent *agentv1alpha1.PlatformAgent, peers []networkingv1.NetworkPolicyPeer) bool {
+	for _, p := range peers {
+		if p.PodSelector != nil && reflect.DeepEqual(p.PodSelector.MatchLabels, credentialProxyExecTierSelector(agent)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNamespacedExecTierPeer reports whether the peers select the exec tier's
+// pods in the agent's namespace, for a caller in another namespace: a peer
+// that lost its namespace selector would match nothing there.
+func hasNamespacedExecTierPeer(agent *agentv1alpha1.PlatformAgent, peers []networkingv1.NetworkPolicyPeer) bool {
+	want := namespacedPodPeer(agent.Namespace, credentialProxyExecTierSelector(agent))
+	for _, p := range peers {
+		if reflect.DeepEqual(p, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func execTierEnvValue(env []corev1.EnvVar, name string) (string, bool) {
+	for _, e := range env {
+		if e.Name == name {
+			return e.Value, true
+		}
+	}
+	return "", false
+}
+
+// The sandbox gets the tier's URL and an egress peer to it at a positive
+// count, and neither at 0.
+func TestTheSandboxReachesTheExecTierOnlyWhileItRenders(t *testing.T) {
+	for _, replicas := range []int32{0, 2} {
+		agent := execTierTestAgent(ptr.To(replicas))
+		sts := buildShellSandboxStatefulSet(agent, "keys", credentialProxySandboxURL(agent), "")
+		var env []corev1.EnvVar
+		for _, c := range sts.Spec.Template.Spec.Containers {
+			env = append(env, c.Env...)
+		}
+		// The literal name: the shim reads CREDENTIAL_PROXY_EXEC_URL (§12).
+		url, set := execTierEnvValue(env, "CREDENTIAL_PROXY_EXEC_URL")
+		if replicas > 0 && url != "http://test-agent-credential-proxy-exec-tier.test-ns.svc.cluster.local:8765" {
+			t.Errorf("at %d replicas the sandbox's %s = %q", replicas, credentialProxyExecURLEnv, url)
+		}
+		if replicas == 0 && set {
+			t.Errorf("at 0 replicas the sandbox has %s", credentialProxyExecURLEnv)
+		}
+		peers := brokerEgressPeers(t, buildShellSandboxNetworkPolicy(agent, []string{"10.96.0.10"}))
+		if hasExecTierPeer(agent, peers) != (replicas > 0) {
+			t.Errorf("at %d replicas the sandbox's egress to the exec tier is %v", replicas, hasExecTierPeer(agent, peers))
+		}
+		if len(peers) == 0 || !reflect.DeepEqual(peers[0].PodSelector.MatchLabels, credentialProxySelector(agent)) {
+			t.Errorf("at %d replicas the sandbox lost its egress to the broker", replicas)
+		}
+	}
+}
+
+// The A2A gateway is told the tier's URL only under the cluster view and at a
+// positive count; the session fence opens to the tier on the same terms.
+func TestSessionPodsReachTheExecTierOnlyUnderTheClusterView(t *testing.T) {
+	for name, tc := range map[string]struct {
+		view     string
+		replicas int32
+		want     bool
+	}{
+		"view, tier":    {view: "true", replicas: 2, want: true},
+		"view, no tier": {view: "true", replicas: 0},
+		"no view, tier": {view: "", replicas: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(a2aSessionClusterViewEnvVar, tc.view)
+			agent := execTierTestAgent(ptr.To(tc.replicas))
+			// The literal name a2a/gateway's FromEnv reads.
+			url, set := execTierEnvValue(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env, "A2A_CREDENTIAL_PROXY_EXEC_URL")
+			if set != tc.want || (tc.want && url != credentialProxyExecTierURL(agent)) {
+				t.Errorf("%s = %q (set %v), want set %v", a2aCredentialProxyExecURLEnv, url, set, tc.want)
+			}
+			np := buildA2ASessionNetworkPolicy(agent, []string{"10.96.0.10"})
+			if tc.view == "" {
+				for _, rule := range np.Spec.Egress {
+					if hasExecTierPeer(agent, rule.To) {
+						t.Error("session fence opens to the exec tier without the cluster view")
+					}
+				}
+				return
+			}
+			if got := hasNamespacedExecTierPeer(agent, brokerEgressPeers(t, np)); got != tc.want {
+				t.Errorf("session egress to the exec tier in the agent's namespace = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Profile workers get the tier's URL, and the profile namespace's fence opens
+// to the tier, at a positive count only.
+func TestProfileWorkersReachTheExecTierOnlyWhileItRenders(t *testing.T) {
+	for _, replicas := range []int32{0, 2} {
+		agent := execTierTestAgent(ptr.To(replicas))
+		profile := testAgentProfile(agent.Namespace, "auditor")
+		for _, mode := range []profileWorkerMode{profileWorkerPool, profileWorkerOneShot} {
+			spec := buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", mode, false)
+			// The literal name: the shim reads CREDENTIAL_PROXY_EXEC_URL (§12).
+			url, set := execTierEnvValue(spec.Containers[0].Env, "CREDENTIAL_PROXY_EXEC_URL")
+			if replicas > 0 && url != "http://test-agent-credential-proxy-exec-tier.test-ns.svc.cluster.local:8765" {
+				t.Errorf("at %d replicas the profile worker's %s = %q (mode %v)", replicas, credentialProxyExecURLEnv, url, mode)
+			}
+			if replicas == 0 && set {
+				t.Errorf("at 0 replicas the profile worker has %s (mode %v)", credentialProxyExecURLEnv, mode)
+			}
+		}
+		peers := brokerEgressPeers(t, buildProfileNetworkPolicy(agent, []string{"10.96.0.10"}))
+		if hasNamespacedExecTierPeer(agent, peers) != (replicas > 0) {
+			t.Errorf("at %d replicas the profile egress to the exec tier in the agent's namespace is %v", replicas, hasNamespacedExecTierPeer(agent, peers))
+		}
+	}
+}
+
+// A refused name sends no caller to a tier that is not rendered.
+func TestARefusedNameGivesCallersNoExecTier(t *testing.T) {
+	agent := execTierTestAgent(ptr.To(int32(2)))
+	agent.Name = strings.Repeat("a", 37)
+	sts := buildShellSandboxStatefulSet(agent, "keys", credentialProxySandboxURL(agent), "")
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		if _, set := execTierEnvValue(c.Env, credentialProxyExecURLEnv); set {
+			t.Errorf("container %s gets %s for a refused tier", c.Name, credentialProxyExecURLEnv)
+		}
+	}
+	if hasExecTierPeer(agent, brokerEgressPeers(t, buildShellSandboxNetworkPolicy(agent, []string{"10.96.0.10"}))) {
+		t.Error("the sandbox's egress opens to a refused tier")
+	}
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	if _, set := execTierEnvValue(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env, "A2A_CREDENTIAL_PROXY_EXEC_URL"); set {
+		t.Error("the A2A gateway gets the URL of a refused tier")
+	}
+	if hasNamespacedExecTierPeer(agent, brokerEgressPeers(t, buildA2ASessionNetworkPolicy(agent, []string{"10.96.0.10"}))) {
+		t.Error("the session fence opens to a refused tier")
+	}
+	if hasNamespacedExecTierPeer(agent, brokerEgressPeers(t, buildProfileNetworkPolicy(agent, []string{"10.96.0.10"}))) {
+		t.Error("the profile fence opens to a refused tier")
+	}
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	if _, set := execTierEnvValue(buildProfileWorkerPodSpec(agent, &profile, "read", "agentprofile-auditor-read", profileWorkerPool, false).Containers[0].Env, credentialProxyExecURLEnv); set {
+		t.Error("the profile worker gets the URL of a refused tier")
+	}
+}
+
+// TestTheExecTierCarriesItsOwnEphemeralStorage pins the tier's own figures: the
+// two emptyDir caps, the watermark gate told the same caps, the limit holding
+// both with room for the layer and the logs, and the broker left at its own.
+func TestTheExecTierCarriesItsOwnEphemeralStorage(t *testing.T) {
+	agent := execTierTestAgent(ptr.To(int32(1)))
+	broker := buildCredentialProxyDeployment(agent, brokerTestPolicyHash)
+	brokerBefore := broker.DeepCopy()
+	dep := buildCredentialProxyExecTierDeployment(agent, broker)
+
+	sizes := map[string]*resource.Quantity{}
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		if v.EmptyDir != nil {
+			sizes[v.Name] = v.EmptyDir.SizeLimit
+		}
+	}
+	state, tmp := resource.MustParse(credentialProxyExecTierStateSizeLimit), resource.MustParse(credentialProxyExecTierTmpSizeLimit)
+	for name, want := range map[string]resource.Quantity{credentialProxyStateVolumeName: state, credentialProxyTmpVolumeName: tmp} {
+		if got := sizes[name]; got == nil || !got.Equal(want) {
+			t.Errorf("exec %s sizeLimit = %v, want %v", name, got, want)
+		}
+	}
+	var c *corev1.Container
+	for i := range dep.Spec.Template.Spec.Containers {
+		if dep.Spec.Template.Spec.Containers[i].Name == credentialProxyContainerName {
+			c = &dep.Spec.Template.Spec.Containers[i]
+		}
+	}
+	if c == nil {
+		t.Fatal("exec Deployment has no credential proxy container")
+	}
+	env := map[string]string{}
+	for _, e := range c.Env {
+		env[e.Name] = e.Value
+	}
+	if got, want := env[credentialProxyStateLimitEnv], strconv.FormatInt(state.Value(), 10); got != want {
+		t.Errorf("%s = %q, want %q, the state cap the kubelet evicts on", credentialProxyStateLimitEnv, got, want)
+	}
+	if got, want := env[credentialProxyTmpLimitEnv], strconv.FormatInt(tmp.Value(), 10); got != want {
+		t.Errorf("%s = %q, want %q, the /tmp cap the kubelet evicts on", credentialProxyTmpLimitEnv, got, want)
+	}
+	limit := c.Resources.Limits.StorageEphemeral()
+	both := state.DeepCopy()
+	both.Add(tmp)
+	if limit.Cmp(both) <= 0 {
+		t.Errorf("exec ephemeral-storage limit %v does not hold the two caps (%v) with room for the layer and the logs", limit, &both)
+	}
+	if !equality.Semantic.DeepEqual(broker, brokerBefore) {
+		t.Error("building the exec tier changed the broker's Deployment")
+	}
+}
+
+// TestABrokerEphemeralStorageOverrideDoesNotReachTheExecTier: the tier's figures
+// are fixed, as its cpu and memory are, so an override that raises, lowers or
+// only requests the broker's ephemeral storage leaves the exec pod at its own
+// caps, its gate at the same caps, and its request no larger than its limit.
+func TestABrokerEphemeralStorageOverrideDoesNotReachTheExecTier(t *testing.T) {
+	for name, res := range map[string]corev1.ResourceRequirements{
+		"raised": {
+			Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("10Gi")},
+			Limits:   corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("12Gi")},
+		},
+		"lowered":      {Limits: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")}},
+		"request only": {Requests: corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("6Gi")}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := execTierTestAgent(ptr.To(int32(1)))
+			agent.Spec.Deployment.CredentialProxy.Resources = &res
+			dep := buildCredentialProxyExecTierDeployment(agent, buildCredentialProxyDeployment(agent, brokerTestPolicyHash))
+			want := resource.MustParse(credentialProxyExecTierEphemeralStorageLimit)
+			for _, c := range dep.Spec.Template.Spec.Containers {
+				if c.Name != credentialProxyContainerName {
+					continue
+				}
+				if got := c.Resources.Limits.StorageEphemeral(); !got.Equal(want) {
+					t.Errorf("exec ephemeral-storage limit = %v, want %v", got, &want)
+				}
+				if req, ok := c.Resources.Requests[corev1.ResourceEphemeralStorage]; ok && req.Cmp(want) > 0 {
+					t.Errorf("exec ephemeral-storage request %v is above its %v limit", &req, &want)
+				}
+				for _, e := range c.Env {
+					if e.Name == credentialProxyStateLimitEnv && e.Value != credentialProxyExecTierLimitBytes(credentialProxyExecTierStateSizeLimit) {
+						t.Errorf("%s = %s, want the tier's state cap", e.Name, e.Value)
+					}
+					if e.Name == credentialProxyTmpLimitEnv && e.Value != credentialProxyExecTierLimitBytes(credentialProxyExecTierTmpSizeLimit) {
+						t.Errorf("%s = %s, want the tier's /tmp cap", e.Name, e.Value)
+					}
+				}
+			}
+			for _, v := range dep.Spec.Template.Spec.Volumes {
+				if v.EmptyDir == nil {
+					continue
+				}
+				switch v.Name {
+				case credentialProxyStateVolumeName:
+					if !v.EmptyDir.SizeLimit.Equal(resource.MustParse(credentialProxyExecTierStateSizeLimit)) {
+						t.Errorf("exec state sizeLimit = %v", v.EmptyDir.SizeLimit)
+					}
+				case credentialProxyTmpVolumeName:
+					if !v.EmptyDir.SizeLimit.Equal(resource.MustParse(credentialProxyExecTierTmpSizeLimit)) {
+						t.Errorf("exec /tmp sizeLimit = %v", v.EmptyDir.SizeLimit)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The kubectl cost tier reaches the broker's container on both tiers, the
+// stateful broker and the exec pods, normalised as the shell sandbox's copy
+// is: the broker's kubectl cost gate charges the same column the sandbox's
+// admission does. A value the normalisation refuses reaches neither, raw or
+// otherwise.
+func TestTheKubectlCostTierReachesBothBrokerTiers(t *testing.T) {
+	tiers := func(spec corev1.PodSpec) []corev1.EnvVar {
+		var out []corev1.EnvVar
+		for _, c := range spec.Containers {
+			if c.Name != credentialProxyContainerName {
+				continue
+			}
+			for _, e := range c.Env {
+				if e.Name == envKubectlCostTier {
+					out = append(out, e)
+				}
+			}
+		}
+		return out
+	}
+	render := func(env ...corev1.EnvVar) (broker, exec []corev1.EnvVar) {
+		agent := execTierTestAgent(ptr.To(int32(2)))
+		agent.Spec.Deployment.Env = env
+		dep := buildCredentialProxyDeployment(agent, "hash")
+		return tiers(dep.Spec.Template.Spec), tiers(buildCredentialProxyExecTierDeployment(agent, dep).Spec.Template.Spec)
+	}
+
+	if broker, exec := render(); len(broker) != 0 || len(exec) != 0 {
+		t.Errorf("%s set with no spec.deployment.env entry: broker %v, exec %v", envKubectlCostTier, broker, exec)
+	}
+	for value, want := range map[string]string{"fleet": "fleet", " Fleet ": "fleet", "large-2": "large-2"} {
+		broker, exec := render(corev1.EnvVar{Name: envKubectlCostTier, Value: value})
+		for tier, got := range map[string][]corev1.EnvVar{"broker": broker, "exec": exec} {
+			if len(got) != 1 || got[0].Value != want || got[0].ValueFrom != nil {
+				t.Errorf("%s on the %s tier = %v for the CR value %q; want exactly %q", envKubectlCostTier, tier, got, value, want)
+			}
+		}
+	}
+	for _, value := range []string{"", "../etc", "fleet tier", "\"fleet\"", "9fleet"} {
+		if broker, exec := render(corev1.EnvVar{Name: envKubectlCostTier, Value: value}); len(broker) != 0 || len(exec) != 0 {
+			t.Errorf("%s reached the broker for the CR value %q: broker %v, exec %v", envKubectlCostTier, value, broker, exec)
+		}
+	}
+	fromConfigMap := corev1.EnvVar{Name: envKubectlCostTier, ValueFrom: &corev1.EnvVarSource{
+		ConfigMapKeyRef: &corev1.ConfigMapKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "c"}, Key: "k"},
+	}}
+	if broker, exec := render(fromConfigMap); len(broker) != 0 || len(exec) != 0 {
+		t.Errorf("%s with a valueFrom reached the broker: broker %v, exec %v", envKubectlCostTier, broker, exec)
+	}
+}
+
+func TestTheExecTierPinsSlotCapAcrossSizingProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, profile, effectiveTier string
+		wantStatefulSlots            string
+	}{
+		{"small", sizingProfileSmall, "", credentialProxyMaxConcurrentCommands},
+		{"medium", sizingProfileMedium, "", credentialProxyMaxConcurrentCommands},
+		{"fleet", sizingProfileFleet, "", credentialProxyMaxConcurrentCommands},
+		{"auto-medium", sizingProfileAuto, sizingProfileMedium, credentialProxyMediumMaxConcurrentCommands},
+		{"auto-fleet", sizingProfileAuto, sizingProfileFleet, credentialProxyFleetMaxConcurrentCommands},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := execTierTestAgent(ptr.To(int32(1)))
+			agent.Spec.Deployment.SizingProfile = tc.profile
+			agent.Status.EffectiveSizingTier = tc.effectiveTier
+			statefulDep := buildCredentialProxyDeployment(agent, brokerTestPolicyHash)
+			var gotStateful string
+			for _, c := range statefulDep.Spec.Template.Spec.Containers {
+				if c.Name != credentialProxyContainerName {
+					continue
+				}
+				for _, e := range c.Env {
+					if e.Name == credentialProxyMaxConcurrentCommandsEnv {
+						gotStateful = e.Value
+					}
+				}
+			}
+			if gotStateful != tc.wantStatefulSlots {
+				t.Fatalf("stateful %s at %s = %q, want %q", credentialProxyMaxConcurrentCommandsEnv, tc.name, gotStateful, tc.wantStatefulSlots)
+			}
+			dep := buildCredentialProxyExecTierDeployment(agent, statefulDep)
+			for _, c := range dep.Spec.Template.Spec.Containers {
+				if c.Name != credentialProxyContainerName {
+					continue
+				}
+				var found string
+				for _, e := range c.Env {
+					if e.Name == credentialProxyMaxConcurrentCommandsEnv {
+						found = e.Value
+					}
+				}
+				if found != credentialProxyMaxConcurrentCommands {
+					t.Fatalf("exec %s at %s = %q, want %q", credentialProxyMaxConcurrentCommandsEnv, tc.name, found, credentialProxyMaxConcurrentCommands)
+				}
+			}
+		})
 	}
 }

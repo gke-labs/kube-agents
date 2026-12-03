@@ -1,0 +1,820 @@
+"""Tests for the reserved auto-merge labels and the broker's proposal-practice-label verb."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import automation_rules
+from fix_recipes import registry
+import automerge_eligibility as ae
+import vcs_broker
+from fix_recipes import registry
+from workspace_paths import WorkspaceError
+
+ac = registry.checks_module("no-pdb")
+
+CLUSTER = "acme-prod-1/us-central1/fleet-1"
+CONTEXT = "gke_acme-prod-1_us-central1_fleet-1"
+NS = "shop"
+LABELS = {"app": "checkout"}
+FID = "no-pdb.acme-prod-1-us-central1-fleet-1.shop.deployment-checkout"
+FIX = registry.generator("no-pdb")
+NAME, TEXT = FIX.generate({"cluster": CLUSTER, "object": "Deployment/checkout", "namespace": NS, "pod_selector": {"matchLabels": LABELS}}, FID)
+PATH = "clusters/fleet-1/shop/checkout-pdb.yaml"
+
+
+def diff_adding(path: str, text: str) -> str:
+    lines = text.split("\n")[:-1]
+    return (
+        f"diff --git a/{path} b/{path}\n"
+        "new file mode 100644\n"
+        "index 0000000..653b552\n"
+        "--- /dev/null\n"
+        f"+++ b/{path}\n"
+        f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+    )
+
+
+def deployment(name="checkout", replicas=3, ready=None, labels=None, **meta):
+    labels = labels or LABELS
+    return {
+        "kind": "Deployment",
+        "metadata": {"name": name, "namespace": NS, **meta},
+        "spec": {
+            "replicas": replicas,
+            "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels}},
+        },
+        "status": {"readyReplicas": replicas if ready is None else ready},
+    }
+
+
+def pdb(name="legacy", labels=None, **spec):
+    return {
+        "kind": "PodDisruptionBudget",
+        "metadata": {"name": name, "namespace": NS},
+        "spec": {"selector": {"matchLabels": labels or LABELS}, **spec},
+    }
+
+
+class ReservedLabelTest(unittest.TestCase):
+    def test_every_label_write_naming_it_is_refused(self):
+        for verb, payload in (
+            ("proposal-update", {"labelsAdd": [ae.PRACTICE_LABEL]}),
+            ("proposal-update", {"labelsRemove": ["  KUBE-AGENTS:Would-Auto-Merge "]}),
+            ("proposal-create", {"labels": ["agent:audit", ae.PRACTICE_LABEL]}),
+            ("issue-update", {"labelsAdd": ae.PRACTICE_LABEL}),
+            ("label-ensure", {"name": ae.PRACTICE_LABEL}),
+            ("proposal-update", {"labelsAdd": [ae.AUTOMERGE_LABEL]}),
+            ("label-ensure", {"name": " Kube-Agents:Auto-Merge"}),
+            # GitLab joins a label list with commas and splits it again.
+            ("proposal-update", {"labelsAdd": ["x," + ae.PRACTICE_LABEL]}),
+            ("issue-create", {"labels": ["a, kube-agents:would-auto-merge ,b"]}),
+        ):
+            with self.subTest(verb=verb, payload=payload):
+                self.assertIn("reserved", ae.reserved_label_refusal(verb, payload))
+
+    def test_the_on_label_is_the_one_the_rules_and_the_step_down_name(self):
+        self.assertEqual(ae.AUTOMERGE_LABEL, automation_rules.AUTOMERGE_LABEL)
+
+    def test_other_labels_and_filters_pass(self):
+        for verb, payload in (
+            ("proposal-update", {"labelsAdd": ["agent:audit"]}),
+            ("proposal-list", {"excludeLabels": [ae.PRACTICE_LABEL]}),
+            ("proposal-list", {"labels": [ae.AUTOMERGE_LABEL]}),
+            ("issue-list", {"labels": [ae.PRACTICE_LABEL]}),
+            ("proposal-view", {"name": ae.PRACTICE_LABEL}),
+            ("label-ensure", {"name": "agent:audit"}),
+        ):
+            with self.subTest(verb=verb, payload=payload):
+                self.assertIsNone(ae.reserved_label_refusal(verb, payload))
+
+
+
+class FakeForge:
+    name = "github"
+    text_sets_labels = False
+
+    labels = True
+
+    def __init__(self, view, moved=False, later=None):
+        self.view = view
+        self.moved = moved
+        self.later = later or {}
+        self.calls = []
+
+    def proposal_view(self, api, repo, payload):
+        self.calls.append(("proposal-view", payload))
+        if len([c for c in self.calls if c[0] == "proposal-view"]) > 1:
+            later = {**self.view["proposal"], **self.later}
+            return {"proposal": {**later, "sourceRevision": "b" * 40} if self.moved else later}
+        return self.view
+
+    def proposal_list(self, api, repo, payload):
+        self.calls.append(("proposal-list", payload))
+        return {"proposals": [{"number": 7, "labels": ["agent:audit", ae.AUTOMERGE_LABEL]}, {"number": 8, "labels": []}]}
+
+    def label_ensure(self, api, repo, payload):
+        self.calls.append(("label-ensure", payload))
+        return {}
+
+    def proposal_update(self, api, repo, payload):
+        self.calls.append(("proposal-update", payload))
+        return {}
+
+
+ALLOW_DEV = automation_rules.parse("version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n")
+
+
+class PracticeLabelTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.reads = []
+
+    def run_verb(self, *, switch="practice", state="open", author="kube-agents[bot]", diff=None, labels=(),
+                 rules=ALLOW_DEV, env="dev", items=None, read_code=0, target="main", moved=False,
+                 later=None, read_raises=None, dm_refusal=None):
+        view = {
+            "proposal": {
+                "state": state, "author": author, "labels": list(labels), "target": target, "sourceRevision": "a" * 40,
+                "source": "platform-agent/raise-pdb",
+            },
+            "diff": diff_adding(PATH, TEXT) if diff is None else diff,
+        }
+        forge = FakeForge(view, moved=moved, later=later)
+        items = [deployment()] if items is None else items
+
+        def cluster_read(argv, context):
+            self.reads.append((argv, context))
+            if read_raises is not None and argv[0] == "kubectl":
+                raise read_raises
+            if argv[0] == "gcloud":
+                return read_code, json.dumps({"resourceLabels": {"environment": env}}), "denied"
+            return read_code, json.dumps({"items": items}), "denied"
+
+        broker = vcs_broker.VcsBroker(
+            Path(self.tmp.name) / "scratch",
+            git_runner=mock.Mock(),
+            cluster_read=cluster_read,
+            automerge_switch=lambda: switch,
+        )
+        bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None, stamp=lambda r: r, whoami=lambda: "kube-agents[bot]")
+        with (
+            mock.patch.object(broker, "_bind", return_value=bound),
+            mock.patch.object(broker, "_practice_rules", return_value=rules),
+            mock.patch.object(broker, "_practice_base", return_value="main"),
+            mock.patch.object(broker, "_practice_decision_memory_refusal", return_value=dm_refusal),
+        ):
+            answer = broker.proposal_practice_label({"repository": "acme/infra", "number": 7})
+        return answer, forge.calls
+
+    def writes(self, calls):
+        return [c for c in calls if c[0] != "proposal-view"]
+
+    def edit_verb(self, *, recipes=(), base_file=None, head_file=None, labels=()):
+        """An edit to one existing manifest, judged with `recipes` opted in;
+        `base_file` and `head_file` override what the two reads return."""
+        import test_automerge_edit as te
+
+        head = te.BASE.replace("minAvailable: 1  #", "minAvailable: 2  #")
+        reads = []
+
+        def read_file(payload, ref, path):
+            reads.append((ref, path))
+            if ref == "main":
+                return base_file or (te.BASE, "", "c" * 40)
+            return head_file or (head, "", "a" * 40)
+
+        fixes = {"raise-pdb": te.FIX}
+        with (
+            mock.patch.object(vcs_broker.fix_recipes_registry, "recipes", return_value=tuple(recipes)),
+            mock.patch.object(vcs_broker.fix_recipes_registry, "generator", side_effect=lambda kind: fixes[kind]),
+            mock.patch.object(vcs_broker.VcsBroker, "_base_file", lambda self, payload, ref, path: read_file(payload, ref, path)),
+        ):
+            answer, calls = self.run_verb(diff=te.git_diff(te.BASE, head), labels=labels)
+        return answer, calls, reads
+
+    def test_an_edit_with_no_recipe_opted_in_reads_nothing(self):
+        answer, calls, reads = self.edit_verb()
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(answer["reason"], "the proposal edits an existing file, and no fix recipe verifies edits")
+        self.assertEqual((reads, self.reads, self.writes(calls)), ([], [], []))
+
+    def test_a_verified_edit_is_still_not_labelled(self):
+        import test_automerge_edit as te
+
+        answer, calls, reads = self.edit_verb(recipes=[te.RECIPE], labels=[ae.PRACTICE_LABEL])
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(answer["reason"], "the edit is the raise-pdb recipe's, but edited manifests are not labelled yet")
+        self.assertEqual(reads, [("main", te.PATH), ("platform-agent/raise-pdb", te.PATH)])
+        self.assertEqual(self.reads, [], "no cluster is read for an edit yet")
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
+
+    def test_an_edit_whose_base_cannot_be_read_is_refused(self):
+        import test_automerge_edit as te
+
+        answer, _, _ = self.edit_verb(recipes=[te.RECIPE], base_file=(None, "not one regular file", ""))
+        self.assertIn("could not be read as the edit's base (not one regular file)", answer["reason"])
+
+    def test_an_edit_that_is_not_the_declared_one_is_refused(self):
+        import test_automerge_edit as te
+
+        answer, _, _ = self.edit_verb(recipes=[te.RECIPE], base_file=(te.BASE.replace("keep one up", "moved"), "", "c" * 40))
+        self.assertEqual(answer["reason"], "the proposal's edit is not exactly one recipe's declared edit")
+
+    def test_the_head_is_read_at_the_proposals_own_revision(self):
+        import test_automerge_edit as te
+
+        head = te.BASE.replace("minAvailable: 1  #", "minAvailable: 2  #")
+        answer, _, _ = self.edit_verb(recipes=[te.RECIPE], head_file=(head, "", "b" * 40))
+        self.assertEqual(answer["reason"], "the proposal's branch moved while its head was read")
+        answer, _, _ = self.edit_verb(recipes=[te.RECIPE], head_file=(None, "executable", ""))
+        self.assertIn("could not be read as the edit's head (executable)", answer["reason"])
+        # A head that is not the diff applied to the base: the base moved, or the diff lies.
+        answer, _, _ = self.edit_verb(recipes=[te.RECIPE], head_file=(head.replace("replicas: 3", "replicas: 4"), "", "a" * 40))
+        self.assertEqual(answer["reason"], "the proposal's edit is not exactly one recipe's declared edit")
+
+    def test_switch_off_reads_no_cluster_and_writes_nothing(self):
+        answer, calls = self.run_verb(switch="off")
+        self.assertFalse(answer["labelled"])
+        self.assertEqual((calls, self.reads), ([("proposal-view", {"number": 7, "diff": False})], []))
+
+    def test_switch_off_takes_back_a_label_an_earlier_run_left(self):
+        answer, calls = self.run_verb(switch="off", labels=[ae.PRACTICE_LABEL])
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
+        self.assertEqual(self.reads, [])
+
+    def test_a_push_while_judging_labels_nothing(self):
+        answer, calls = self.run_verb(moved=True)
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [])
+
+    def test_a_push_while_judging_takes_a_carried_label_off(self):
+        answer, calls = self.run_verb(moved=True, labels=[ae.PRACTICE_LABEL])
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
+
+    def test_a_merge_while_judging_labels_nothing(self):
+        answer, calls = self.run_verb(switch="on", later={"state": "merged"})
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [])
+
+    def test_no_rules_file_reads_no_cluster(self):
+        answer, _ = self.run_verb(rules=automation_rules.Rules(status=automation_rules.ABSENT))
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.reads, [])
+
+    def test_the_answer_names_checks_but_not_what_the_cluster_said(self):
+        answer, _ = self.run_verb()
+        self.assertEqual(answer["checks"], [{"name": n, "passed": True} for n in ac.CHECK_NAMES])
+
+    def test_an_eligible_fix_is_labelled_from_the_brokers_own_reads(self):
+        for switch in ("practice", "on"):
+            with self.subTest(switch=switch):
+                self.reads = []
+                answer, calls = self.run_verb(switch=switch)
+                self.assertTrue(answer["labelled"], answer)
+                self.assertEqual(answer["label"], ae.LABEL_FOR_SWITCH[switch])
+                self.assertEqual(
+                    self.writes(calls),
+                    [
+                        ("label-ensure", mock.ANY),
+                        ("proposal-update", {"number": 7, "labelsAdd": [ae.LABEL_FOR_SWITCH[switch]]}),
+                    ],
+                )
+                self.assertEqual(calls[0], ("proposal-view", {"number": 7, "diff": True}))
+                self.assertEqual(self.reads[1], (["kubectl", "get", ac.READ_KINDS, "-n", NS, "-o", "json"], CONTEXT))
+
+    def test_each_refusal_labels_nothing(self):
+        for name, kwargs in (
+            ("closed", {"state": "closed"}),
+            ("someone else's", {"author": "mallory"}),
+            ("an edited file", {"diff": diff_adding(PATH, TEXT.replace("maxUnavailable: 1", "minAvailable: 3"))}),
+            ("two files", {"diff": diff_adding(PATH, TEXT) + diff_adding("x.yaml", "a: 1\n")}),
+            ("no rules file", {"rules": automation_rules.Rules(status=automation_rules.ABSENT)}),
+            ("prod", {"env": "prod"}),
+            ("an unready workload", {"items": [deployment(ready=1)]}),
+            ("an unreadable cluster", {"read_code": 1}),
+            ("another target", {"target": "rules-of-my-own"}),
+            ("another cluster's tree", {"diff": diff_adding("clusters/prod-1/shop/checkout-pdb.yaml", TEXT)}),
+        ):
+            with self.subTest(name):
+                answer, calls = self.run_verb(**kwargs)
+                self.assertFalse(answer["labelled"], answer)
+                self.assertEqual(self.writes(calls), [])
+
+    def test_a_labelled_fix_that_stops_qualifying_loses_the_label(self):
+        answer, calls = self.run_verb(labels=[ae.PRACTICE_LABEL], items=[deployment(), pdb()])
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.PRACTICE_LABEL]})])
+
+    def test_a_switch_change_swaps_the_label(self):
+        answer, calls = self.run_verb(switch="practice", labels=[ae.AUTOMERGE_LABEL])
+        self.assertEqual(answer["label"], ae.PRACTICE_LABEL)
+        self.assertEqual(
+            [c[1] for c in self.writes(calls) if c[0] == "proposal-update"],
+            [{"number": 7, "labelsAdd": [ae.PRACTICE_LABEL]}, {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]}],
+        )
+
+    def test_an_already_labelled_eligible_fix_is_left_alone(self):
+        answer, calls = self.run_verb(labels=[ae.PRACTICE_LABEL])
+        self.assertTrue(answer["labelled"])
+        self.assertEqual(self.writes(calls), [])
+
+    def test_a_file_whose_selector_is_not_the_live_one_is_refused(self):
+        # Valid for the generator, so it passes the file check, but the live
+        # workload's selector has no such expression: regenerating from the
+        # broker's own read gives other bytes.
+        selector = {"matchLabels": LABELS, "matchExpressions": [{"key": "app", "operator": "Exists", "extra": "x"}]}
+        _, text = FIX.generate(
+            {"cluster": CLUSTER, "object": "Deployment/checkout", "namespace": NS, "pod_selector": selector}, FID
+        )
+        answer, calls = self.run_verb(diff=diff_adding(PATH, text))
+        self.assertFalse(answer["labelled"])
+        self.assertIn("what the recipe generates from the workload's live selector", answer["reason"])
+        self.assertEqual(self.writes(calls), [])
+
+    def test_the_fixture_fix_regenerates_from_the_live_selector(self):
+        fix = ae.verify_added_manifest("no-pdb", diff_adding(PATH, TEXT))
+        self.assertTrue(ae.regenerates_from(fix, {"pod_selector": deployment()["spec"]["selector"]}))
+        self.assertFalse(ae.regenerates_from(fix, {"pod_selector": {"matchLabels": {"app": "other"}}}))
+
+    def test_a_misplaced_budget_says_so_and_reads_nothing(self):
+        answer, _ = self.run_verb(diff=diff_adding("apps/shop/checkout-pdb.yaml", TEXT))
+        self.assertFalse(answer["labelled"])
+        self.assertIn("is not where the budget for", answer["reason"])
+        self.assertEqual(self.reads, [])
+
+    def test_a_cluster_name_that_could_be_a_flag_is_not_read(self):
+        _, text = FIX.generate(
+            {"cluster": "--project=x/us-central1/c", "object": "Deployment/checkout", "namespace": NS, "pod_selector": {"matchLabels": LABELS}},
+            FID,
+        )
+        answer, _ = self.run_verb(diff=diff_adding(PATH, text))
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.reads, [])
+
+    def test_a_forge_whose_comments_set_labels_is_never_labelled(self):
+        with mock.patch.object(FakeForge, "text_sets_labels", True, create=True):
+            answer, calls = self.run_verb()
+        self.assertFalse(answer["labelled"])
+        self.assertEqual((self.writes(calls), self.reads), ([], []))
+
+    def test_a_forge_without_labels_reads_no_cluster(self):
+        with mock.patch.object(FakeForge, "labels", False):
+            answer, calls = self.run_verb()
+        self.assertFalse(answer["labelled"])
+        self.assertEqual((self.writes(calls), self.reads), ([], []))
+
+    def test_a_read_that_raises_refuses_and_still_takes_the_label_off(self):
+        class ExcludedCluster(Exception):
+            pass
+
+        answer, calls = self.run_verb(labels=[ae.AUTOMERGE_LABEL], switch="on", read_raises=ExcludedCluster("excluded"))
+        self.assertFalse(answer["labelled"])
+        self.assertNotIn("excluded", answer["reason"])
+        self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]})])
+
+    def test_a_pull_request_that_merged_while_judged_keeps_its_label(self):
+        answer, calls = self.run_verb(labels=[ae.AUTOMERGE_LABEL], switch="on", items=[deployment(ready=1)],
+                                      later={"state": "merged"})
+        self.assertFalse(answer["labelled"])
+        self.assertEqual(self.writes(calls), [])
+
+    def test_two_digit_regions_and_long_zone_suffixes_are_read(self):
+        for cluster in ("acme-prod-1/europe-west10/fleet-1", "acme-prod-1/us-central1-ai1a/fleet-1"):
+            with self.subTest(cluster=cluster):
+                self.assertIsNotNone(vcs_broker._gke_cluster(cluster))
+        self.assertIsNone(vcs_broker._gke_cluster("acme-prod-1/--zone=x/fleet-1"))
+
+    def test_the_dial_below_auto_merge_holds_back_the_on_label(self):
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=False):
+            answer, calls = self.run_verb(switch="on", labels=[ae.AUTOMERGE_LABEL])
+            self.assertFalse(answer["labelled"])
+            self.assertIn("dial", answer["reason"])
+            self.assertEqual(self.writes(calls), [("proposal-update", {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]})])
+            answer, _ = self.run_verb(switch="practice")
+            self.assertTrue(answer["labelled"])
+
+    def test_a_failed_read_says_nothing_of_what_it_read(self):
+        answer, _ = self.run_verb(read_code=1)
+        self.assertNotIn("denied", answer["reason"])
+
+    def test_the_verb_is_a_routed_write(self):
+        self.assertIn("proposal-practice-label", vcs_broker.VCS_VERBS)
+        self.assertIn("proposal-practice-label", vcs_broker.WRITE_VERBS)
+
+
+class PracticeRulesTest(unittest.TestCase):
+    def rules(self, members=None, error=None):
+        import base64
+        import io
+        import tarfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w") as tar:
+                for info, data in members or []:
+                    tar.addfile(info, io.BytesIO(data) if data is not None else None)
+            answer = {"archiveBase64": base64.b64encode(buffer.getvalue()).decode()}
+            with mock.patch.object(broker, "snapshot", side_effect=error, return_value=answer) as snap:
+                rules = broker._practice_rules({"repository": "acme/infra"}, "main")
+            snap.assert_called_once_with(
+                {"repository": "acme/infra", "ref": "main", "paths": [automation_rules.RULES_FILE]}
+            )
+            return rules
+
+    def file(self, data: bytes, name=automation_rules.RULES_FILE, kind=None):
+        import tarfile
+
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        if kind is not None:
+            info.type, info.size, data = kind, 0, None
+            info.linkname = "elsewhere"
+        return info, data
+
+    def test_the_target_branchs_file_is_parsed(self):
+        text = b"version: 1\nautomerge:\n  allow:\n    - fix: no-pdb\n      environments: [dev]\n"
+        self.assertEqual(self.rules([self.file(text)]).status, automation_rules.LOADED)
+
+    def test_no_file_on_the_branch_is_absent(self):
+        refused = WorkspaceError("no such path", code="PATH_NOT_FOUND")
+        self.assertEqual(self.rules(error=refused).status, automation_rules.ABSENT)
+
+    def test_a_link_or_an_unreadable_branch_is_refused(self):
+        import tarfile
+
+        for members, error in (
+            ([self.file(b"", kind=tarfile.SYMTYPE)], None),
+            ([self.file(b"\xff\xfe")], None),
+            (None, WorkspaceError("boom", status=502)),
+        ):
+            with self.subTest(members=members, error=error):
+                self.assertEqual(self.rules(members, error).status, automation_rules.INVALID)
+
+
+class PublishDropsLabelTest(unittest.TestCase):
+    def test_a_push_to_a_proposal_branch_takes_the_label_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            forge = FakeForge({})
+            bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None)
+            broker._drop_practice_label(bound, "platform-agent/x")
+        self.assertEqual(
+            forge.calls,
+            [
+                ("proposal-list", {"source": "platform-agent/x", "state": "open"}),
+                ("proposal-update", {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]}),
+            ],
+        )
+
+    def test_a_forge_that_fails_leaves_the_push_standing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            forge = mock.Mock(labels=True)
+            forge.proposal_list.side_effect = WorkspaceError("down", status=502)
+            broker._drop_practice_label(types.SimpleNamespace(forge=forge, repo="acme/infra", api=None), "b")
+
+
+class ReservedLabelBrokerTest(unittest.TestCase):
+    def test_the_forge_verbs_refuse_it_before_any_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            forge = mock.Mock()
+            bound = types.SimpleNamespace(forge=forge, repo="acme/infra", api=None, stamp=lambda r: r)
+            with mock.patch.object(broker, "_bind", return_value=bound):
+                for verb, payload in (
+                    (broker.proposal_update, {"number": 7, "labelsAdd": [ae.PRACTICE_LABEL]}),
+                    (broker.proposal_create, {"labels": [ae.PRACTICE_LABEL]}),
+                    (broker.label_ensure, {"name": ae.PRACTICE_LABEL}),
+                ):
+                    with self.subTest(payload=payload), self.assertRaises(WorkspaceError) as caught:
+                        verb({"repository": "acme/infra", **payload})
+                    self.assertEqual(caught.exception.fields.get("code"), "RESERVED_LABEL")
+            forge.assert_not_called()
+            self.assertEqual(forge.method_calls, [])
+
+
+
+class BaseFileTest(unittest.TestCase):
+    """`_base_file` takes the edit's base only as one small regular file."""
+
+    PATH = "clusters/fleet-1/shop/budgets.yaml"
+
+    def read(self, members):
+        import base64
+        import io
+        import tarfile
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            for info, data in members:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        snap = {"archiveBase64": base64.b64encode(buf.getvalue()).decode(), "revision": "d" * 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            with mock.patch.object(broker, "snapshot", return_value=snap):
+                return broker._base_file({"repository": "acme/infra"}, "main", self.PATH)
+
+    def info(self, name=None, data=b"a: 1\n", mode=0o644, kind=None):
+        import tarfile
+
+        info = tarfile.TarInfo(name or self.PATH)
+        info.size, info.mode = len(data), mode
+        if kind is not None:
+            info.type, info.size, info.linkname = kind, 0, "elsewhere.yaml"
+        return info, (data if kind is None else None)
+
+    def test_one_regular_file(self):
+        self.assertEqual(self.read([self.info()]), ("a: 1\n", "", "d" * 40))
+
+    def test_everything_else_is_refused(self):
+        import tarfile
+
+        for members, why in (
+            ([self.info(kind=tarfile.SYMTYPE)], "not one regular file"),
+            ([self.info(kind=tarfile.LNKTYPE)], "not one regular file"),
+            ([self.info(mode=0o755)], "executable"),
+            ([self.info(), self.info(name="clusters/fleet-1/other.yaml")], "not one regular file"),
+            ([self.info(name="clusters/fleet-1/other.yaml")], "not one regular file"),
+            ([self.info(data=b"a: 1\n" + b"#" * (64 * 1024))], "larger than"),
+            ([self.info(data=b"a: \xff\n")], "not UTF-8"),
+        ):
+            with self.subTest(why=why):
+                text, said, _ = self.read(members)
+                self.assertIsNone(text)
+                self.assertIn(why, said)
+
+    def test_a_failed_read_is_a_refusal_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broker = vcs_broker.VcsBroker(Path(tmp) / "scratch", git_runner=mock.Mock())
+            with mock.patch.object(broker, "snapshot", side_effect=WorkspaceError("PATH_NOT_FOUND")):
+                self.assertEqual(broker._base_file({}, "main", self.PATH), (None, "not read (WorkspaceError)", ""))
+            failed = subprocess.CalledProcessError(128, ["git", "clone"])
+            with mock.patch.object(broker, "snapshot", side_effect=failed):
+                self.assertEqual(broker._base_file({}, "x", self.PATH), (None, "not read (CalledProcessError)", ""))
+
+
+class PracticeDecisionMemoryHoldbackTest(unittest.TestCase):
+    """Decision Memory `severity: warn` findings hold back recipe auto-merge labelling."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.remote = self.root / "remote.git"
+        self.work = self.root / "work"
+        self.remote.mkdir()
+        self.work.mkdir()
+        self._git_env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_0": "explicit",
+        }
+        subprocess.run(["git", "init", "--bare", "-q", str(self.remote)], env=self._git_env, check=True)
+        subprocess.run(
+            ["git", "--git-dir=.", "symbolic-ref", "HEAD", "refs/heads/main"],
+            cwd=self.remote,
+            env=self._git_env,
+            check=True,
+        )
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=self.work, env=self._git_env, check=True)
+        subprocess.run(["git", "config", "user.email", "bot@example.com"], cwd=self.work, env=self._git_env, check=True)
+        subprocess.run(["git", "config", "user.name", "Bot"], cwd=self.work, env=self._git_env, check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(self.remote)], cwd=self.work, env=self._git_env, check=True)
+
+    def _push_main(self, files: dict[str, str], msg: str) -> None:
+        for rel, content in files.items():
+            p = self.work / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.work, env=self._git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=self.work, env=self._git_env, check=True)
+        subprocess.run(["git", "push", "-q", "-u", "origin", "main"], cwd=self.work, env=self._git_env, check=True)
+
+    def _run_real_git_practice(
+        self,
+        *,
+        switch: str = "on",
+        carried_labels: tuple[str, ...] = (),
+        git_override=None,
+    ) -> tuple[dict, list]:
+        view = {
+            "proposal": {
+                "state": "open",
+                "author": "kube-agents[bot]",
+                "labels": list(carried_labels),
+                "target": "main",
+                "sourceRevision": "a" * 40,
+                "source": "platform-agent/no-pdb-checkout",
+            },
+            "diff": diff_adding(PATH, TEXT),
+        }
+        forge = FakeForge(view)
+        forge.clone_url = lambda _repo: str(self.remote)
+
+        def cluster_read(argv, _context):
+            if argv[0] == "gcloud":
+                return 0, json.dumps({"resourceLabels": {"environment": "dev"}}), ""
+            return 0, json.dumps({"items": [deployment()]}), ""
+
+        def local_git(argv, cwd, check=True, config=(), **_kw):
+            if git_override is not None:
+                override = git_override(argv, cwd)
+                if override is not None:
+                    return override
+            flags = [flag for k, v in config for flag in ("-c", f"{k}={v}")]
+            cmd = [argv[0], *flags, *argv[1:]] if flags else argv
+            return subprocess.run(cmd, cwd=str(cwd), env=self._git_env, capture_output=True, text=True, check=check)
+
+        broker = vcs_broker.VcsBroker(
+            self.root / "scratch",
+            git_runner=local_git,
+            cluster_read=cluster_read,
+            automerge_switch=lambda: switch,
+        )
+        bound = types.SimpleNamespace(
+            forge=forge,
+            repo="acme/infra",
+            api=None,
+            stamp=lambda r: r,
+            whoami=lambda: "kube-agents[bot]",
+            ensure=lambda: None,
+            git=lambda cwd, *args, check=True, bare=False, **_kw: local_git(
+                ["git", "--git-dir=.", *args] if bare else ["git", *args], cwd, check=check
+            ),
+        )
+        with (
+            mock.patch.object(broker, "_bind", return_value=bound),
+            mock.patch.object(broker, "_practice_rules", return_value=ALLOW_DEV),
+            mock.patch.object(broker, "_practice_base", return_value="main"),
+            mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+        ):
+            return broker.proposal_practice_label({"repository": "acme/infra", "number": 7}), forge.calls
+
+    def test_warn_finding_holds_back_recipe_automerge_and_strips_carried_label(self) -> None:
+        self._push_main(
+            {
+                "knowledge/decisions/DEC-2026-041-pdb-warn.md": (
+                    "---\n"
+                    "type: decision\n"
+                    "id: DEC-2026-041\n"
+                    "title: Review new PDBs in shop namespace\n"
+                    "status: active\n"
+                    "date: 2026-11-15\n"
+                    "scope:\n"
+                    "  paths:\n"
+                    "    - clusters/fleet-1/shop/*-pdb.yaml\n"
+                    "guard:\n"
+                    "  rule: Require maxUnavailable == 0 on checkout PDBs.\n"
+                    "  severity: warn\n"
+                    "  expect:\n"
+                    "    file: \"clusters/fleet-1/shop/*-pdb.yaml\"\n"
+                    "    path: spec.maxUnavailable\n"
+                    "    op: \"==\"\n"
+                    "    value: 0\n"
+                    "---\n\nVerify PDB disruption budget manually.\n"
+                ),
+            },
+            "add warn okf guard for shop pdbs",
+        )
+        answer, calls = self._run_real_git_practice(switch="on", carried_labels=(ae.AUTOMERGE_LABEL,))
+        self.assertFalse(answer["labelled"])
+        self.assertIsNone(answer["label"])
+        self.assertIn("DEC-2026-041", answer["reason"])
+        self.assertIn("Decision Memory warn finding", answer["reason"])
+        self.assertIn(("proposal-update", {"number": 7, "labelsRemove": [ae.AUTOMERGE_LABEL]}), calls)
+        self.assertFalse(any(c[0] == "label-ensure" for c in calls))
+
+    def test_consistent_okf_guard_does_not_hold_back_recipe_automerge(self) -> None:
+        self._push_main(
+            {
+                "knowledge/decisions/DEC-2026-042-pdb-ok.md": (
+                    "---\n"
+                    "type: decision\n"
+                    "id: DEC-2026-042\n"
+                    "title: PDBs must set minAvailable >= 1\n"
+                    "status: active\n"
+                    "date: 2026-11-15\n"
+                    "scope:\n"
+                    "  paths:\n"
+                    "    - clusters/fleet-1/shop/*-pdb.yaml\n"
+                    "guard:\n"
+                    "  rule: maxUnavailable must be <= 1 on checkout PDBs.\n"
+                    "  severity: warn\n"
+                    "  expect:\n"
+                    "    file: \"clusters/fleet-1/shop/*-pdb.yaml\"\n"
+                    "    path: spec.maxUnavailable\n"
+                    "    op: \"<=\"\n"
+                    "    value: 1\n"
+                    "---\n\nSafe when >= 1.\n"
+                ),
+            },
+            "add consistent okf guard",
+        )
+        answer, calls = self._run_real_git_practice(switch="on")
+        self.assertTrue(answer["labelled"])
+        self.assertEqual(answer["label"], ae.AUTOMERGE_LABEL)
+        self.assertIn(("proposal-update", {"number": 7, "labelsAdd": [ae.AUTOMERGE_LABEL]}), calls)
+
+    def test_malformed_active_okf_record_fails_closed_for_recipe_automerge(self) -> None:
+        self._push_main(
+            {
+                "knowledge/decisions/DEC-2026-043-broken.md": (
+                    "---\n"
+                    "type: decision\n"
+                    "id: DEC-2026-043\n"
+                    "title: Malformed active guard\n"
+                    "status: active\n"
+                    "scope:\n"
+                    "  paths:\n"
+                    "    - clusters/fleet-1/shop/*-pdb.yaml\n"
+                    "guard:\n"
+                    "  severity: bogus-severity\n"
+                    "---\n\nBroken.\n"
+                ),
+            },
+            "add malformed active okf record",
+        )
+        answer, _ = self._run_real_git_practice(switch="on")
+        self.assertFalse(answer["labelled"])
+        self.assertIsNone(answer["label"])
+        self.assertEqual(answer["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+
+    def test_block_finding_holds_back_recipe_automerge(self) -> None:
+        self._push_main(
+            {
+                "knowledge/decisions/DEC-2026-044-pdb-block.md": (
+                    "---\n"
+                    "type: decision\n"
+                    "id: DEC-2026-044\n"
+                    "title: Block maxUnavailable != 0 on shop PDBs\n"
+                    "status: active\n"
+                    "date: 2026-11-15\n"
+                    "scope:\n"
+                    "  paths:\n"
+                    "    - clusters/fleet-1/shop/*-pdb.yaml\n"
+                    "guard:\n"
+                    "  rule: Require maxUnavailable == 0 on checkout PDBs.\n"
+                    "  severity: block\n"
+                    "  expect:\n"
+                    "    file: \"clusters/fleet-1/shop/*-pdb.yaml\"\n"
+                    "    path: spec.maxUnavailable\n"
+                    "    op: \"==\"\n"
+                    "    value: 0\n"
+                    "---\n\nBlock non-zero maxUnavailable.\n"
+                ),
+            },
+            "add block okf guard for shop pdbs",
+        )
+        answer, calls = self._run_real_git_practice(switch="on")
+        self.assertFalse(answer["labelled"])
+        self.assertIsNone(answer["label"])
+        self.assertIn("Decision Memory block finding", answer["reason"])
+        self.assertIn("DEC-2026-044", answer["reason"])
+        self.assertFalse(any(c[0] == "label-ensure" for c in calls))
+
+    def test_clone_failure_and_empty_head_fail_closed_for_recipe_automerge(self) -> None:
+        cases = (
+            (
+                "clone_failed",
+                lambda argv, _cwd: (
+                    subprocess.CompletedProcess(argv, 128, "", "fatal: clone failed")
+                    if "clone" in argv
+                    else None
+                ),
+            ),
+            (
+                "empty_head",
+                lambda argv, _cwd: (
+                    subprocess.CompletedProcess(argv, 0, "", "")
+                    if "rev-parse" in argv and "HEAD" in argv
+                    else None
+                ),
+            ),
+        )
+        for label, override in cases:
+            with self.subTest(case=label):
+                answer, calls = self._run_real_git_practice(switch="on", git_override=override)
+                self.assertFalse(answer["labelled"])
+                self.assertIsNone(answer["label"])
+                self.assertEqual(answer["reason"], vcs_broker.DECISION_MEMORY_HOLDBACK_ERROR_REASON)
+                self.assertFalse(any(c[0] == "label-ensure" for c in calls))
+
+if __name__ == "__main__":
+    unittest.main()

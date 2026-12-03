@@ -118,6 +118,25 @@ class TranscriptSnapshot:
     # so a check can read the turn budget a worker ran out of. ``None`` when
     # the read did not run.
     worker_runs: list[dict[str, Any]] | None = None
+    # Whom the delegating turn's chain delegated to, as the inject door's
+    # read route reported it: each child task's addressee once, in order, a
+    # profile's name or ``platform``. ``None`` when the run could not say --
+    # the api transport, or a door older than the field -- which
+    # ``delegated_to`` reports as ``status="error"``; empty when the chain
+    # delegated nothing.
+    child_addressees: list[str] | None = None
+    # How many child tasks that chain minted, every delegation counted, so
+    # two to ``platform`` count 2 where ``child_addressees`` names it once.
+    # ``None`` when the run could not say, for the same reasons, which
+    # ``delegated_to``'s count bounds report as ``status="error"``; ``0`` when
+    # the chain delegated nothing.
+    child_count: int | None = None
+    # The chat message the answer was laid out with (kube-agents.chat/v1), as
+    # the inject door recorded it (``inject_transport.Fold.answer_chat``):
+    # ``{}`` when the answer had none, ``None`` when the run could not say --
+    # the api transport, or an answer the door rebuilt after a restart --
+    # which ``reply_chat`` reports as ``status="error"``.
+    answer_chat: dict[str, Any] | None = None
 
 
 _current: TranscriptSnapshot | None = None
@@ -134,6 +153,9 @@ def set(  # noqa: A001 - deliberate, matches get/clear
     worker_capture_gaps: list[str] | None = None,
     worker_card_parents: dict[str, str] | None = None,
     worker_runs: list[dict[str, Any]] | None = None,
+    child_addressees: list[str] | None = None,
+    child_count: int | None = None,
+    answer_chat: dict[str, Any] | None = None,
 ) -> None:
     """Stash the just-finished run's transcript for the verifiers.
 
@@ -154,6 +176,9 @@ def set(  # noqa: A001 - deliberate, matches get/clear
         worker_capture_gaps=None if worker_capture_gaps is None else list(worker_capture_gaps),
         worker_card_parents=None if worker_card_parents is None else dict(worker_card_parents),
         worker_runs=None if worker_runs is None else [dict(r) for r in worker_runs],
+        child_addressees=None if child_addressees is None else list(child_addressees),
+        child_count=child_count,
+        answer_chat=None if answer_chat is None else dict(answer_chat),
     )
 
 

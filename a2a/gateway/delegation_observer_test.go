@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -127,6 +129,7 @@ func doorDelegation(t *testing.T) func(*Config) {
 // raw result), then one completed terminal, in that order, and nothing at
 // all under the child's or the wake's id.
 func TestADelegatingTurnIsOneTaskToTheObserver(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, backend, conv string
 		tweak               func(t *testing.T) func(*Config)
@@ -134,11 +137,11 @@ func TestADelegatingTurnIsOneTaskToTheObserver(t *testing.T) {
 		// result, so its wake gives the whole answer; a chat room did.
 		guide string
 	}{
-		{"the A2A door", a2aBackend, "a2a:agent-1001/ctx-one", doorDelegation, wakeReplyGuideFull},
+		{"the A2A door", a2aBackend, "a2a:agent-1001/ctx-one", doorDelegation, wakeReplyGuideFor(true, true)},
 		{"the inject door", injectBackend, injectKeyPrefix + "case-one", func(t *testing.T) func(*Config) {
 			return func(c *Config) { armInjectMap(t, c) }
-		}, wakeReplyGuideFull},
-		{"a chat backend", "", "discord:g1/t-one", func(*testing.T) func(*Config) { return nil }, wakeReplyGuide},
+		}, wakeReplyGuideFor(true, true)},
+		{"a chat backend", "", "discord:g1/t-one", func(*testing.T) func(*Config) { return nil }, wakeReplyGuideFor(false, true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, spawn, obs := startObservedRig(t, tc.tweak(t))
@@ -181,6 +184,7 @@ func TestADelegatingTurnIsOneTaskToTheObserver(t *testing.T) {
 // reports the same end once the chain settles. The room still gets the
 // turn's line and the notice.
 func TestARefusedDelegationEndsTheRootFailed(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, rule, backend, conv string
 		tweak                     func(t *testing.T) func(*Config)
@@ -280,6 +284,7 @@ func assertHandOffNotDelivered(t *testing.T, r *rig, obs *recordingObserver, con
 // `completed` is only the hand-off line: the root ends failed with a
 // delegation-not-started reason naming why, and nothing is delivered.
 func TestAnIgnoredDelegationEndsTheRootFailed(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	conv := injectKeyPrefix + "case-ignored"
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, injectBackend, "do a thing")
@@ -296,6 +301,7 @@ func TestAnIgnoredDelegationEndsTheRootFailed(t *testing.T) {
 // `completed` on the hand-off line, which is not an answer: the root ends
 // failed, the child could not reach the bus, and nothing is delivered.
 func TestAChildThatCannotReachTheBusEndsTheRootFailed(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	conv := injectKeyPrefix + "case-child-off-bus"
 	exec, origin, session := sessionTurnVia(t, r, spawn, conv, injectBackend, "how is the fleet?")
@@ -313,6 +319,7 @@ func TestAChildThatCannotReachTheBusEndsTheRootFailed(t *testing.T) {
 // called the tool `completed` with the hand-off line. That is not an answer:
 // the root ends failed, the turn was stopped, and nothing is delivered.
 func TestAStoppedTurnsIgnoredDelegationEndsTheRootFailed(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	conv := injectKeyPrefix + "case-stopped"
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, injectBackend, "how is the fleet?")
@@ -334,6 +341,7 @@ func TestAStoppedTurnsIgnoredDelegationEndsTheRootFailed(t *testing.T) {
 // root ends failed, the request could not be read, and nothing is delivered.
 // The probe, reading the stream fine later, reports the same recorded end.
 func TestATerminalWhoseReplayFailsDoesNotDeliverTheHandOff(t *testing.T) {
+	t.Parallel()
 	r, spawn, _ := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	conv := injectKeyPrefix + "case-replay-fails"
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, injectBackend, "how is the fleet?")
@@ -369,6 +377,7 @@ func TestATerminalWhoseReplayFailsDoesNotDeliverTheHandOff(t *testing.T) {
 // a turn whose stream carries a delegate request; any other session turn's
 // answer and terminal reach the observer as before, and the probe agrees.
 func TestATurnThatNeverDelegatedKeepsItsOwnEnd(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	conv := injectKeyPrefix + "case-plain"
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, injectBackend, "hello")
@@ -396,6 +405,7 @@ func TestATurnThatNeverDelegatedKeepsItsOwnEnd(t *testing.T) {
 // root canceled; a wake that cannot run (here, the requester aged out) is
 // the root failed, with a reason token naming it. Neither delivers.
 func TestAChainThatEndsWithoutAWakeEndsTheRoot(t *testing.T) {
+	t.Parallel()
 	t.Run("a human stop", func(t *testing.T) {
 		r, spawn, obs := startObservedRig(t, doorDelegation(t))
 		conv := "a2a:agent-1001/ctx-stop"
@@ -409,6 +419,10 @@ func TestAChainThatEndsWithoutAWakeEndsTheRoot(t *testing.T) {
 		if end.state != lib.StateCanceled {
 			t.Fatalf("root terminal = %+v, want canceled", end)
 		}
+		// Only a wake-not-started end logs the chain's line under the root.
+		holdsAt(t, "chain-end task terminal lines for a stopped chain", 0, func() int {
+			return len(textLogLines(r.logs, "task terminal", "source="+string(terminalLogChainEnd)))
+		})
 		assertOnlyRoot(t, obs, origin.TaskID)
 		assertNoDelivery(t, obs)
 	})
@@ -464,6 +478,7 @@ func assertNoDelivery(t *testing.T, obs *recordingObserver) {
 // observer nothing for the child; the wake it starts delivers under the
 // root, as the relay's wake does.
 func TestAHealedChildsResultIsNotTheRootsDeliverable(t *testing.T) {
+	t.Parallel()
 	r, spawn, _ := startObservedRig(t, doorDelegation(t))
 	conv := "a2a:agent-1001/ctx-heal"
 	origin, _, child := delegated(t, r, spawn, conv, a2aBackend)
@@ -514,6 +529,7 @@ func TestAHealedChildsResultIsNotTheRootsDeliverable(t *testing.T) {
 // wake's result. The heal runs here as routeTurn runs it, under the session
 // lock that holds the relay's batch back.
 func TestTheHealLeavesAnUnrelayedDelegationToTheRelay(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
 	ctx := context.Background()
 	conv := injectKeyPrefix + "case-heal-unrelayed"
@@ -581,6 +597,7 @@ func TestTheHealLeavesAnUnrelayedDelegationToTheRelay(t *testing.T) {
 // nothing delivered. Either way nothing announces the hand-off line as the
 // root's end.
 func TestTheHealDoesTheRelaysWorkForALostDelegation(t *testing.T) {
+	t.Parallel()
 	const grace = time.Second
 	lost := func(t *testing.T, tweak func(*Config), conv string, forgeTS bool) (*rig, *fakeSpawner, *recordingObserver, *lib.Envelope) {
 		t.Helper()
@@ -764,6 +781,7 @@ func offTheList(c *Config) {
 // wake's result, or it refuses, and the root ends failed. Never is the
 // hand-off line the root's deliverable.
 func TestALostDelegateArtifactIsRunFromTheStreamAtTheTerminal(t *testing.T) {
+	t.Parallel()
 	lost := func(t *testing.T, tweak func(*Config), conv string) (*rig, *fakeSpawner, *recordingObserver, *lib.Envelope) {
 		t.Helper()
 		r, spawn, _ := startObservedRig(t, func(c *Config) {
@@ -848,6 +866,7 @@ func TestALostDelegateArtifactIsRunFromTheStreamAtTheTerminal(t *testing.T) {
 // the relay runs it, and the batch's in-memory record is then dropped
 // unwritten, which is what a failed end-of-batch write leaves behind.
 func TestARefusalIsOnTheStoreWhenItIsMade(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, func(c *Config) {
 		armInjectMap(t, c)
 		offTheList(c)
@@ -894,6 +913,7 @@ func TestARefusalIsOnTheStoreWhenItIsMade(t *testing.T) {
 // sees the request handled and heals the turn as any lost terminal, rather
 // than running the refusal and the hand-off line a second time.
 func TestTheHealDoesNotRerunARefusalTheRelayMade(t *testing.T) {
+	t.Parallel()
 	const grace = time.Second
 	r, spawn, _ := startObservedRig(t, func(c *Config) {
 		armInjectMap(t, c)
@@ -946,6 +966,7 @@ func TestTheHealDoesNotRerunARefusalTheRelayMade(t *testing.T) {
 // root's id, so tasks/cancel names it while the child runs. The cancel goes
 // to the child, the task that is running, and is announced under the root.
 func TestACancelNamingTheRootStopsTheActiveChild(t *testing.T) {
+	t.Parallel()
 	r, spawn, obs := startObservedRig(t, doorDelegation(t))
 	conv := "a2a:agent-1001/ctx-cancel"
 	origin, _, child := delegated(t, r, spawn, conv, a2aBackend)
@@ -981,6 +1002,7 @@ func TestACancelNamingTheRootStopsTheActiveChild(t *testing.T) {
 // parent's turn, which ended when it delegated, and is announced under the
 // root.
 func TestACancelNamingTheRootAfterTheHealStopsTheChild(t *testing.T) {
+	t.Parallel()
 	const grace = 500 * time.Millisecond
 	r, spawn, obs := startObservedRig(t, func(c *Config) {
 		armInjectMap(t, c)
@@ -1025,6 +1047,7 @@ func TestACancelNamingTheRootAfterTheHealStopsTheChild(t *testing.T) {
 // reads the chain's running task through the probe, not the parent's own
 // finished stream, until the chain ends.
 func TestTheProbeReadsTheRootAsTheChainsActiveTask(t *testing.T) {
+	t.Parallel()
 	r, spawn, _ := startObservedRig(t, doorDelegation(t))
 	conv := "a2a:agent-1001/ctx-probe"
 	origin, _, child := delegated(t, r, spawn, conv, a2aBackend)
@@ -1048,6 +1071,7 @@ func TestTheProbeReadsTheRootAsTheChainsActiveTask(t *testing.T) {
 // stays live through the chain and ends completed with the wake's result as
 // its artifact, and the door never learns the child's or the wake's id.
 func TestTheA2ADoorShowsADelegatingTurnAsOneTask(t *testing.T) {
+	t.Parallel()
 	spawn := &fakeSpawner{}
 	r := startA2ARigOpts(t, func(d *A2ADoor) Adapter { return d }, spawn, func(c *Config) {
 		c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {a2aBackend: {a2aTestCaller}}}
@@ -1092,6 +1116,13 @@ func TestTheA2ADoorShowsADelegatingTurnAsOneTask(t *testing.T) {
 		if resp := r.rpc(t, a2aTestCaller, a2aMethodGet, map[string]any{"id": id}); resp.Error == nil {
 			t.Fatalf("the door knows the chain's inner task %s", id)
 		}
+		// Nor does the door task index: only the root gets an entry.
+		if doorKeyExists(t, r.g, id) {
+			t.Errorf("the chain's inner task %s has a door entry", id)
+		}
+	}
+	if !doorKeyExists(t, r.g, root.ID) {
+		t.Errorf("the chain's root %s has no door entry", root.ID)
 	}
 }
 
@@ -1105,6 +1136,7 @@ func TestTheA2ADoorShowsADelegatingTurnAsOneTask(t *testing.T) {
 // terminal on the stream before the record names the child it minted. The
 // probe reports the root running, with no result to adopt.
 func TestTheProbeNeverReportsTheRootFinalFromAChainTask(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		stale func(rec *SessionRecord, root, child string, parentActive, childActive ActiveTask)
@@ -1174,6 +1206,7 @@ func TestTheProbeNeverReportsTheRootFinalFromAChainTask(t *testing.T) {
 // terminal and result, or, with no wake, the end the observer was told. A
 // turn that never delegated reads its own stream, as before.
 func TestASettledChainProbesAsItsLastTask(t *testing.T) {
+	t.Parallel()
 	settled := func(t *testing.T, r *rig, obs *recordingObserver, conv, root string) (ConversationState, observed) {
 		t.Helper()
 		waitFor(t, "the root's terminal", func() bool { _, ok := obs.terminalFor(root); return ok })
@@ -1278,7 +1311,15 @@ func TestASettledChainProbesAsItsLastTask(t *testing.T) {
 // addressee's work. A probe that did not ask reads no extra streams and
 // carries none.
 func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
-	r, spawn, obs := startObservedRig(t, doorDelegation(t))
+	t.Parallel()
+	r, spawn, obs := startObservedRig(t, func(c *Config) {
+		doorDelegation(t)(c)
+		// The door delegates only to a listed target, and a wake only to an
+		// agent profile (delegateEntryCheck), so triage is listed too.
+		c.TargetAllowedUsers["triage"] = map[string][]string{a2aBackend: {"1001"}}
+	})
+	// The wake's child is triage's.
+	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
 	ctx := context.Background()
 	conv := "a2a:agent-1001/ctx-usage-chain"
 	publishUsage := func(exec *lib.TaskExecution, in, out int64) {
@@ -1294,13 +1335,15 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 	// delegate has the turn exec publish its usage and delegate, then ends
 	// it, and returns the child once the record names it.
-	delegate := func(exec *lib.TaskExecution, turnID string, n int, in, out int64) *lib.Envelope {
+	triageSeen := 0
+	delegate := func(exec *lib.TaskExecution, turnID, addressee string, in, out int64) *lib.Envelope {
 		t.Helper()
 		publishUsage(exec, in, out)
-		if err := exec.PublishArtifact(ctx, delegateArtifact(t, "platform", "report fleet health")); err != nil {
+		if err := exec.PublishArtifact(ctx, delegateArtifact(t, addressee, "report fleet health")); err != nil {
 			t.Fatal(err)
 		}
-		child := awaitSubmission(t, r, targetPlatform, n)
+		child := awaitProfileChildN(t, r, addressee, triageSeen)
+		triageSeen++
 		waitFor(t, "the child on the record", func() bool {
 			rec, _ := r.g.reg.Get(ctx, conv)
 			ref, _ := rec.TaskRefFor(turnID)
@@ -1311,9 +1354,9 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 	// wakeAfter ends the child, whose usage counts apart from the front
 	// door's, and returns the wake its end started.
-	wakeAfter := func(child *lib.Envelope, spawns int) (*lib.TaskExecution, *lib.Envelope) {
+	wakeAfter := func(child *lib.Envelope, addressee string, spawns int) (*lib.TaskExecution, *lib.Envelope) {
 		t.Helper()
-		cexec := r.execFor(t, child, targetPlatform)
+		cexec := r.execFor(t, child, addressee)
 		publishUsage(cexec, 100000, 10000)
 		completeTask(t, cexec, "fleet is green")
 		waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) >= spawns })
@@ -1333,10 +1376,12 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	}
 
 	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, a2aBackend, "how is the fleet?")
-	child := delegate(exec, origin.TaskID, 0, 1000, 100)
-	wexec, wake := wakeAfter(child, 2)
-	child2 := delegate(wexec, wake.TaskID, 1, 200, 20)
-	wexec2, _ := wakeAfter(child2, 3)
+	// Both turns delegate to triage (a wake may only delegate to a profile),
+	// so the read names it once and counts two.
+	child := delegate(exec, origin.TaskID, "triage", 1000, 100)
+	wexec, wake := wakeAfter(child, "triage", 2)
+	child2 := delegate(wexec, wake.TaskID, "triage", 200, 20)
+	wexec2, _ := wakeAfter(child2, "triage", 3)
 	publishUsage(wexec2, 30, 3)
 	completeTask(t, wexec2, "the fleet is healthy")
 
@@ -1345,7 +1390,8 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 		rec, _ := r.g.reg.Get(ctx, conv)
 		return rec.ActiveTask == nil
 	})
-	if plain, err := r.g.probeConversation(ctx, conv, origin.TaskID); err != nil || plain.Usage != nil || plain.ChildUsage != nil {
+	plain, err := r.g.probeConversation(ctx, conv, origin.TaskID)
+	if err != nil || plain.Usage != nil || plain.ChildUsage != nil {
 		t.Fatalf("a probe that did not ask carries usage %+v / %+v (err %v); want none", plain.Usage, plain.ChildUsage, err)
 	}
 	st, err := r.g.probeConversation(withChainUsage(ctx), conv, origin.TaskID)
@@ -1362,11 +1408,91 @@ func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 		t.Fatalf("child usage = %+v (partial %v), want %+v: both children, apart from the front door",
 			st.ChildUsage, st.UsagePartial, wantChildren)
 	}
+	// Both children went to triage: named once, on any read.
+	if want := []string{"triage"}; !slices.Equal(st.ChildAddressees, want) || !slices.Equal(plain.ChildAddressees, want) {
+		t.Fatalf("child addressees = %v / %v, want %v on both reads", st.ChildAddressees, plain.ChildAddressees, want)
+	}
+	// ...and counted twice: the count is the delegations, not the names.
+	if st.ChildCount == nil || *st.ChildCount != 2 || plain.ChildCount == nil || *plain.ChildCount != 2 {
+		t.Fatalf("child count = %s / %s, want 2 on both reads", childCountString(st.ChildCount), childCountString(plain.ChildCount))
+	}
+}
+
+// chainChildAddressees names each child of the read's chain once, in the
+// order delegated, as the addressee it was minted for; a child of another
+// chain on the same record isn't this chain's.
+func TestChainChildAddresseesNameTheChainsChildrenOnce(t *testing.T) {
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "root", Addressee: "chat-otter"},
+		{ID: "c1", Addressee: "tse", Role: taskRoleChild, ParentTaskID: "root", RootTaskID: "root"},
+		{ID: "w1", Addressee: "chat-otter", Role: taskRoleWake, RootTaskID: "root"},
+		{ID: "c2", Addressee: targetPlatform, Role: taskRoleChild, ParentTaskID: "w1", RootTaskID: "root"},
+		{ID: "c3", Addressee: "tse", Role: taskRoleChild, ParentTaskID: "w1", RootTaskID: "root"},
+		{ID: "other", Addressee: "chat-otter"},
+		{ID: "c4", Addressee: "elsewhere", Role: taskRoleChild, ParentTaskID: "other", RootTaskID: "other"},
+	}}
+	want := []string{"tse", targetPlatform}
+	for _, read := range []string{"root", "w1", "c3"} {
+		if got := chainChildAddressees(rec, read); !slices.Equal(got, want) {
+			t.Errorf("read on %s: %v, want %v", read, got, want)
+		}
+	}
+	if got := chainChildAddressees(rec, "other"); !slices.Equal(got, []string{"elsewhere"}) {
+		t.Errorf("the other chain: %v", got)
+	}
+	if got := chainChildAddressees(rec, "missing"); got != nil {
+		t.Errorf("an unknown task: %v, want nil", got)
+	}
+	if got := chainChildAddressees(&SessionRecord{Tasks: []TaskRef{{ID: "solo"}}}, "solo"); got == nil || len(got) != 0 {
+		t.Errorf("no delegation: %#v, want an empty, non-nil list", got)
+	}
+}
+
+// chainChildCount counts every child of the read's chain, a repeated
+// addressee and an addressee-less child included, where chainChildAddressees
+// names each addressee once; a child of another chain on the same record
+// isn't this chain's.
+func TestChainChildCountCountsEveryDelegation(t *testing.T) {
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "root", Addressee: "chat-otter"},
+		{ID: "c1", Addressee: targetPlatform, Role: taskRoleChild, ParentTaskID: "root", RootTaskID: "root"},
+		{ID: "w1", Addressee: "chat-otter", Role: taskRoleWake, RootTaskID: "root"},
+		{ID: "c2", Addressee: targetPlatform, Role: taskRoleChild, ParentTaskID: "w1", RootTaskID: "root"},
+		{ID: "c3", Role: taskRoleChild, ParentTaskID: "w1", RootTaskID: "root"},
+		{ID: "other", Addressee: "chat-otter"},
+		{ID: "c4", Addressee: "elsewhere", Role: taskRoleChild, ParentTaskID: "other", RootTaskID: "other"},
+	}}
+	for _, read := range []string{"root", "w1", "c2"} {
+		if got := chainChildCount(rec, read); got == nil || *got != 3 {
+			t.Errorf("read on %s: %s, want 3", read, childCountString(got))
+		}
+	}
+	if got := chainChildAddressees(rec, "root"); !slices.Equal(got, []string{targetPlatform}) {
+		t.Errorf("addressees beside the count: %v, want platform once", got)
+	}
+	if got := chainChildCount(rec, "other"); got == nil || *got != 1 {
+		t.Errorf("the other chain: %s, want 1", childCountString(got))
+	}
+	if got := chainChildCount(rec, "missing"); got != nil {
+		t.Errorf("an unknown task: %s, want nil", childCountString(got))
+	}
+	if got := chainChildCount(&SessionRecord{Tasks: []TaskRef{{ID: "solo"}}}, "solo"); got == nil || *got != 0 {
+		t.Errorf("no delegation: %s, want 0", childCountString(got))
+	}
+}
+
+// childCountString is a child count as a failure message prints it.
+func childCountString(n *int) string {
+	if n == nil {
+		return "nil"
+	}
+	return strconv.Itoa(*n)
 }
 
 // The door's one deliverable is the last turn's answer; earlier turns are
 // history posts.
 func TestTurnAnswersPostAndOnlyTheLastIsDelivered(t *testing.T) {
+	t.Parallel()
 	r, _, obs := startObservedRig(t, nil)
 	conv := "discord:g1/obs-turns"
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "ot-1", Text: "check the fleet"}
@@ -1385,5 +1511,82 @@ func TestTurnAnswersPostAndOnlyTheLastIsDelivered(t *testing.T) {
 	}
 	if len(delivered) != 1 || delivered[0] != "last answer" {
 		t.Fatalf("deliverables %q, want the last turn's answer once", delivered)
+	}
+}
+
+// turnSessionPod names the pod that ran a task this conversation owns: the
+// record's pod when the task was published to it, "" when it went elsewhere
+// (the platform, or an earlier pod), and nil for a task the record doesn't
+// own, so another conversation's task never yields this one's pod (#7653).
+func TestTurnSessionPodNamesOnlyTheConversationsOwnPod(t *testing.T) {
+	rec := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-heron-1a2b",
+		Tasks: []TaskRef{
+			{ID: "task-now", Addressee: "chat-heron-1a2b"},
+			{ID: "task-before", Addressee: "chat-otter-9z"},
+			{ID: "task-platform", Addressee: "platform"},
+		},
+	}
+	for _, tc := range []struct {
+		task string
+		want *string
+	}{
+		{"task-now", podName("chat-heron-1a2b")},
+		{"task-before", podName("")},
+		{"task-platform", podName("")},
+		{"task-of-another-conversation", nil},
+	} {
+		got := turnSessionPod(rec, tc.task)
+		if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+			t.Errorf("turnSessionPod(%s) = %v, want %v", tc.task, podDeref(got), podDeref(tc.want))
+		}
+	}
+	if got := turnSessionPod(&SessionRecord{Key: "inject:platform", Tasks: []TaskRef{{ID: "t", Addressee: "platform"}}}, "t"); got == nil || *got != "" {
+		t.Errorf("a record with no pod = %v, want \"\"", podDeref(got))
+	}
+}
+
+func podName(s string) *string { return &s }
+
+func podDeref(p *string) string {
+	if p == nil {
+		return "<nil>"
+	}
+	return *p
+}
+
+// A delegating turn's wake can move the conversation to a fresh pod when it
+// can't reuse the live one (startWake → freshIncarnation): the root task stays
+// addressed to the old pod, and the wake to the new one, which finished the
+// turn. turnSessionPod follows the chain to its latest front-door task, the
+// root or its last wake, as the probe's own stream read does (#7656 review).
+func TestTurnSessionPodFollowsTheChainToTheWakesPod(t *testing.T) {
+	moved := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-fresh-2",
+		Tasks: []TaskRef{
+			{ID: "root", Addressee: "chat-old-1"},
+			{ID: "child", Addressee: "platform", Role: taskRoleChild, RootTaskID: "root"},
+			{ID: "wake", Addressee: "chat-fresh-2", Role: taskRoleWake, RootTaskID: "root"},
+		},
+	}
+	if got := turnSessionPod(moved, "root"); got == nil || *got != "chat-fresh-2" {
+		t.Errorf("root read after a wake on a fresh pod = %v, want chat-fresh-2", podDeref(got))
+	}
+	running := &SessionRecord{
+		Key:     "inject:mine",
+		PodName: "chat-old-1",
+		Tasks: []TaskRef{
+			{ID: "root", Addressee: "chat-old-1"},
+			{ID: "child", Addressee: "platform", Role: taskRoleChild, RootTaskID: "root"},
+		},
+	}
+	if got := turnSessionPod(running, "root"); got == nil || *got != "chat-old-1" {
+		t.Errorf("root read while its child runs = %v, want chat-old-1 (the child's platform is not a session pod)", podDeref(got))
+	}
+	// Another conversation's chain still yields nothing.
+	if got := turnSessionPod(moved, "someone-elses-root"); got != nil {
+		t.Errorf("an unowned task = %v, want nil", podDeref(got))
 	}
 }

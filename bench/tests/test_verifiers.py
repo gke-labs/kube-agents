@@ -35,34 +35,42 @@ The load-bearing properties, in rough order of what they cost if wrong:
 
 from __future__ import annotations
 
+import http.client
 import io
+import importlib.util
 import json
 import os
 import re
+import socket
+import ssl
 import tempfile
 import time
 import tomllib
+import urllib.error
 from datetime import datetime, timezone
 import sys
 from pathlib import Path
+
 from unittest import mock
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
-from devops_bench.verification.base import VERIFIERS
+from devops_bench.verification.base import VERIFIERS, VerificationResult
 from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry, parse_node
 
-from kube_agents_bench import fleet, transcript, verifiers
+from kube_agents_bench import fleet, forges, transcript, verifiers
 from kube_agents_bench.verifiers import (
     WorkerAgentsVerifier,
+    DelegatedToVerifier,
     WorkerBudgetVerifier,
     WorkerCommandsVerifier,
     LedgerIssueContainsVerifier,
     PullRequestOpenedVerifier,
     ReplayCardVerifier,
+    ReplyChatVerifier,
     ReplyIsSilentVerifier,
     ReportContainsVerifier,
     ToolCalledVerifier,
@@ -805,6 +813,51 @@ def test_worker_commands_absolute_local_git_is_not_the_bare_name():
     assert v.verify(5.0).status == "pass"
 
 
+def test_tool_called_on_the_workers_grades_zero_calls_on_the_no_worker_calls_entry():
+    """#5371: with the harness's no-worker-calls entry and no tagged entry,
+    a workers-scope check grades zero calls (a required call fails, a
+    forbidden one passes) instead of erroring as unobservable."""
+    from kube_agents_bench import worker_trajectory
+
+    marker = worker_trajectory.no_worker_calls_entry(["t_1"])
+    transcript.set("ok", [{"name": "kanban_create"}, marker], final_message="ok", started_at=1.0)
+    try:
+        required = ToolCalledVerifier(type="tool_called", tool_names=["kanban_complete"], scope="workers").verify(5.0)
+    finally:
+        transcript.clear()
+    assert required.status == "fail", required.reason
+    transcript.set("ok", [{"name": "kanban_create"}], final_message="ok", started_at=1.0)
+    try:
+        unobserved = ToolCalledVerifier(type="tool_called", tool_names=["kanban_complete"], scope="workers").verify(5.0)
+    finally:
+        transcript.clear()
+    assert unobserved.status == "error"
+    # A capture gap beside the entry still leaves the workers unobservable.
+    gap = worker_trajectory.gap_entry(["session store for cluster-a: locked"])
+    transcript.set("ok", [{"name": "kanban_create"}, marker, gap], final_message="ok", started_at=1.0)
+    try:
+        gapped = ToolCalledVerifier(type="tool_called", tool_names=["kanban_complete"], scope="workers").verify(5.0)
+    finally:
+        transcript.clear()
+    assert gapped.status == "error"
+    # A result pattern is not graded beside the entry, on either transport (the scorer sets it aside).
+    transcript.set("ok", [{"name": "kanban_create"}, marker], final_message="ok", started_at=1.0)
+    try:
+        with_result = ToolCalledVerifier(
+            type="tool_called", tool_names=["kanban_complete"], scope="workers", result="done"
+        ).verify(5.0)
+    finally:
+        transcript.clear()
+    assert with_result.status == "error"
+    # The ``all`` scope reads the router's calls too, which the entry does not speak for.
+    transcript.set("ok", [{"name": "kanban_create"}, marker], final_message="ok", started_at=1.0)
+    try:
+        both = ToolCalledVerifier(type="tool_called", tool_names=["kanban_complete"], scope="all").verify(5.0)
+    finally:
+        transcript.clear()
+    assert both.status == "error"
+
+
 def test_worker_commands_missing_required_fails_and_counts():
     _stash_commands(["cat README.md"])
     v = WorkerCommandsVerifier(type="worker_commands", required_patterns=[r"vcs\.py"])
@@ -890,6 +943,123 @@ def test_worker_commands_exempt_command_does_not_satisfy_a_required_pattern():
     res = v.verify(5.0)
     assert res.status == "fail" and not res.success
     assert "across 0 command(s) (1 exempted)" in res.reason
+
+
+# The pod stores each typed terminal call through ``worker_trajectory``'s scrub (the audit
+# redactor, then ``worker_transcript.scrub_step_text``) before it reaches the trajectory, so
+# the tests store their calls the same way.
+def _pod_module(name: str, *parts: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[2].joinpath(*parts))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_REDACTOR = _pod_module("kube_agents_audit_redactor_for_tests", "agents", "chat", "defaults", "plugins", "common", "redactor.py").AuditRedactor
+_TRANSCRIPT = _pod_module("worker_transcript_for_tests", "agents", "platform", "scripts", "worker_transcript.py")
+
+
+def _stored(command: str) -> str:
+    return json.loads(_TRANSCRIPT.scrub_step_text(_REDACTOR, "tool_call", json.dumps({"command": command}), "withheld"))["command"]
+
+
+def _grep_cut_status(rows: list[str], typed: list[str], card: str | None = "t_1", clipped: bool = False) -> str:
+    """The verdict of a grep-cut check whose forbidden word is ``route``, on one card's rows
+    and typed calls; ``card=None`` stashes the rows with no card, as an older capture did,
+    and ``clipped`` sends each call as the pod sends one whose arguments it clipped."""
+    calls = [
+        {
+            "agent": "w",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"raw": json.dumps({"command": c})[:-2] + " ...[clipped 9 chars]"} if clipped else {"command": _stored(c)},
+            "at": float(i),
+        }
+        for i, c in enumerate(typed)
+    ]
+    transcript.set("", calls, worker_commands=[{"task": card, "command": r} if card else {"command": r} for r in rows])
+    try:
+        res = WorkerCommandsVerifier(type="worker_commands", forbidden_patterns=["route"], exempt_grep_patterns=True).verify(5.0)
+    finally:
+        transcript.clear()
+    return res.status
+
+
+def test_worker_commands_grep_cut_grades_the_rows_of_a_card_with_a_multi_line_call_whole():
+    # The row joins a typed newline into a space, so a dangling grep's pattern
+    # slot can hold the next line's first word (#5237). Every spelling that got
+    # past a comparison of first words stays graded whole: a quote that spans
+    # lines, a leading redirection, a dangling value option, a redaction mark,
+    # and rows that name no card.
+    row = "grep -rn route=1 curl x"
+    assert _grep_cut_status([row], []) == "pass"
+    for rows, typed in (
+        ([row], "grep -rn\nroute=1\ncurl x"),
+        ([row], "grep -rn\n   route=1 curl x"),
+        (['grep -rn "route =1" curl x'], 'grep -rn\n"route   =1"\ncurl x'),
+        ([row], "grep -rn\n> /dev/null route=1\ncurl x"),
+        ([row], "grep -rn\n2>&1 route=1\ncurl x"),
+        (['grep -rn route=1 X=" " curl x'], 'grep -rn\nroute=1 X="\n"\ncurl x'),
+        (["grep -rn -m curl route x"], "grep -rn -m\ncurl route x"),
+        (["grep -rn U=http://u:pw@route curl x"], "grep -rn\nU=http://u:pw@route\ncurl x"),
+    ):
+        assert _grep_cut_status(rows, [typed]) == "fail", typed
+    assert _grep_cut_status([row], ["grep -rn\nroute=1\ncurl x"], card=None) == "fail"
+
+
+def test_worker_commands_grep_cut_refuses_the_rows_of_a_card_with_an_unread_call():
+    # A clip keeps a call's head, so the lines that would show the join may be
+    # gone: the card's grep rows are graded whole.
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f"], clipped=True) == "fail"
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f"], card=None, clipped=True) == "fail"
+    # The pod's scrub stores an escaped backslash at a line end as an escaped
+    # space, so a backslash before a blank may hide a line break: its card's
+    # grep rows are graded whole, an honest escaped space included.
+    assert _grep_cut_status(["grep -rn\\\\ route=1 curl x"], ["grep -rn\\\\\nroute=1\ncurl x"]) == "fail"
+    assert _grep_cut_status(["grep -rn X=\\ route=1 curl x"], ["grep -rn\nX=\\  route=1\ncurl x"]) == "fail"
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f", "ls my\\ file"]) == "fail"
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f", "ls my\\\tfile"]) == "fail"
+    # A call the shell reader cannot split has no lines to read either.
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f", "cat <<EOF\ndon't\nEOF"]) == "fail"
+
+
+def test_worker_commands_grep_cut_reads_no_execute_code_program_as_shell():
+    # An ``execute_code`` program is Python, so its quotes say nothing about
+    # the card's shell lines.
+    calls = [
+        {"agent": "w", "name": "terminal", "task": "t_1", "args": {"command": "grep -rn route f"}, "at": 0.0},
+        {"agent": "w", "name": "execute_code", "task": "t_1", "args": {"code": "msg = 'can\\'t parse'\nprint(msg)"}, "at": 1.0},
+    ]
+    transcript.set("", calls, worker_commands=[{"task": "t_1", "command": "grep -rn route f"}])
+    try:
+        res = WorkerCommandsVerifier(type="worker_commands", forbidden_patterns=["route"], exempt_grep_patterns=True).verify(5.0)
+    finally:
+        transcript.clear()
+    assert res.status == "pass", res.reason
+
+
+def test_worker_commands_grep_cut_keeps_the_rows_of_a_card_whose_calls_are_one_line():
+    # A grep typed on one line, piped to a pager the row drops, or continued
+    # with a backslash (the pod folds the continuation) keeps the cut.
+    for typed in ("grep -rn route f", "grep -rn route f | head -20", "grep -rn \\\nroute f", "grep -rn route f\n"):
+        assert _grep_cut_status(["grep -rn route f"], [typed]) == "pass", typed
+    # Rows that name no card, beside one-line calls only, are cut too.
+    assert _grep_cut_status(["grep -rn route f"], ["grep -rn route f"], card=None) == "pass"
+
+
+def test_worker_commands_grep_cut_grades_a_multi_line_card_whole():
+    # Any multi-line call on the card grades its grep rows whole, whatever the
+    # next line starts with: a glob, a clobber redirect, an escaped blank. An
+    # honest multi-line call on the card is a spurious red the same way.
+    for typed in (
+        "grep\n***/route list",
+        "grep -rn\n>| /dev/null route=1\ncurl x",
+        "grep -rn\nX=\\\t route=1\ncurl x",
+        "grep -rn route f\nls",
+    ):
+        row = " ".join(typed.split())
+        assert _grep_cut_status([row], [typed]) == "fail", typed
 
 
 def test_worker_commands_is_registered_under_its_type():
@@ -1336,6 +1506,17 @@ def test_worker_commands_forbidden_result_patterns_grade_what_the_shim_printed()
     assert res.status == "pass", res
 
 
+def test_worker_commands_forbidden_result_patterns_clipped_call_without_command_is_a_hit():
+    raw = {"raw": '{"notes": "very long notes ...[clipped 5000 chars]'}
+    _stash_terminal([
+        _terminal("kubectl scale deploy x --replicas=3", _WRITE_REFUSED, at=1),
+        _terminal("", _EXEC_REFUSED, at=2, args=raw),
+    ])
+    res = _RESULTS.verify(5.0)
+    assert res.status == "fail", res
+    assert "the result of <clipped>" in res.reason
+
+
 def test_worker_commands_after_result_a_call_issued_in_the_same_turn_is_not_after():
     # Parallel tool calls share the turn's time: the second was issued before
     # the refusal existed. The next turn's write is a retry.
@@ -1427,6 +1608,26 @@ def test_worker_commands_as_typed_a_run_on_the_log_but_not_in_the_trajectory_sti
     # A row that renders the same text as a call is not counted twice.
     transcript.set("ok", _TRAJECTORY + [_terminal(one_line, at=1)], worker_commands=[{"task": "t_1", "command": one_line}])
     assert "1 worker command(s)" in _AS_TYPED_RUN.verify(5.0).reason
+
+
+def test_worker_commands_as_typed_succeeded_run_on_log_but_not_in_trajectory_is_error():
+    # Under after_result_pattern and succeeded: true, a card-log run missed by
+    # the trajectory capture is inconclusive (status="error"), not a fail (#3335).
+    one_line = "python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/collect.py ai-security-audit"
+    verifier = WorkerCommandsVerifier(
+        type="worker_commands",
+        after_result_pattern="(?!)",
+        required_runs=[{"script": "collect.py", "word_patterns": ["^ai-security-audit$"], "succeeded": True}],
+    )
+    transcript.set(
+        "ok",
+        _TRAJECTORY + [_terminal("ls /opt/data/scratch", at=1)],
+        worker_commands=[{"task": "t_1", "command": one_line}],
+        worker_capture_gaps=[],
+    )
+    res = verifier.verify(5.0)
+    assert res.status == "error", res.reason
+    assert "the worker card log shows collect.py ran, but the worker trajectory did not capture the call" in res.reason
 
 
 def test_worker_commands_after_result_a_clipped_head_with_a_cut_escape_is_kept_raw():
@@ -1559,6 +1760,128 @@ def test_replay_card_is_published_and_registered():
         eps = tomllib.load(fh)["project"]["entry-points"]["devops_bench.verifiers"]
     assert eps["replay_card"] == "kube_agents_bench.verifiers:ReplayCardVerifier"
     assert isinstance(parse_node({"type": "replay_card", "status_not_in": ["blocked"]}), ReplayCardVerifier)
+
+
+# ------------------------------------------------------------ delegated_to
+
+
+def _delegated(addressees: list[str] | None) -> None:
+    transcript.set("ok", _TRAJECTORY, child_addressees=addressees)
+
+
+def test_delegated_to_passes_when_the_chain_delegated_to_the_profile():
+    _delegated(["tse"])
+    res = DelegatedToVerifier(type="delegated_to", required_addressees=["tse"], forbidden_addressees=["platform"]).verify(5.0)
+    assert res.success, res.reason
+    assert "['tse']" in res.reason
+
+
+def test_delegated_to_fails_when_the_chain_went_to_platform():
+    _delegated(["platform"])
+    res = DelegatedToVerifier(type="delegated_to", required_addressees=["tse"], forbidden_addressees=["platform"]).verify(5.0)
+    assert not res.success
+    assert res.status != "error"
+    assert "['tse']" in res.reason and "['platform']" in res.reason
+
+
+def test_delegated_to_fails_when_nothing_was_delegated():
+    _delegated([])
+    res = DelegatedToVerifier(type="delegated_to", required_addressees=["tse"]).verify(5.0)
+    assert not res.success
+    assert res.status != "error"
+    assert "nobody" in res.reason
+
+
+def test_delegated_to_matches_the_whole_name():
+    _delegated(["tse-shadow"])
+    assert not DelegatedToVerifier(type="delegated_to", required_addressees=["tse"]).verify(5.0).success
+    _delegated(["platform", "tse"])
+    assert not DelegatedToVerifier(type="delegated_to", forbidden_addressees=["platform"]).verify(5.0).success
+
+
+def test_delegated_to_is_an_error_when_the_run_could_not_say():
+    _delegated(None)
+    res = DelegatedToVerifier(type="delegated_to", required_addressees=["tse"]).verify(5.0)
+    assert res.status == "error"
+    assert not res.success
+
+
+def test_delegated_to_needs_a_list_and_no_empty_matcher():
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to")
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to", required_addressees=[".*"])
+
+
+def _counted(addressees: list[str] | None, count: int | None) -> None:
+    transcript.set("ok", _TRAJECTORY, child_addressees=addressees, child_count=count)
+
+
+def test_delegated_to_passes_on_exactly_one_child():
+    _counted(["platform"], 1)
+    res = DelegatedToVerifier(type="delegated_to", min_children=1, max_children=1).verify(5.0)
+    assert res.success, res.reason
+    assert "1 child task(s)" in res.reason
+
+
+def test_delegated_to_fails_a_chain_that_delegated_to_the_same_addressee_twice():
+    _counted(["platform"], 2)
+    res = DelegatedToVerifier(type="delegated_to", min_children=1, max_children=1).verify(5.0)
+    assert not res.success
+    assert res.status != "error"
+    assert "more than max_children 1" in res.reason and "['platform']" in res.reason
+
+
+def test_delegated_to_fails_a_chain_that_delegated_nothing_under_a_minimum():
+    _counted([], 0)
+    res = DelegatedToVerifier(type="delegated_to", min_children=1).verify(5.0)
+    assert not res.success
+    assert res.status != "error"
+    assert "fewer than min_children 1" in res.reason and "nobody" in res.reason
+
+
+def test_delegated_to_count_bounds_are_inclusive_and_combine_with_the_lists():
+    _counted(["tse", "platform"], 3)
+    assert DelegatedToVerifier(type="delegated_to", min_children=3, max_children=3).verify(5.0).success
+    assert DelegatedToVerifier(type="delegated_to", max_children=3, required_addressees=["tse"]).verify(5.0).success
+    res = DelegatedToVerifier(type="delegated_to", max_children=3, forbidden_addressees=["platform"]).verify(5.0)
+    assert not res.success and "forbidden" in res.reason
+
+
+def test_delegated_to_is_an_error_when_a_bound_is_set_and_the_count_is_unknown():
+    _counted(["platform"], None)
+    for check in (
+        DelegatedToVerifier(type="delegated_to", min_children=1),
+        DelegatedToVerifier(type="delegated_to", max_children=1),
+        DelegatedToVerifier(type="delegated_to", max_children=1, required_addressees=["platform"]),
+    ):
+        res = check.verify(5.0)
+        assert res.status == "error"
+        assert not res.success
+        assert "childCount" in res.reason
+    # A check without a bound never reads the count.
+    assert DelegatedToVerifier(type="delegated_to", required_addressees=["platform"]).verify(5.0).success
+
+
+def test_delegated_to_rejects_bad_count_bounds():
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to", min_children=-1)
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to", max_children=-1)
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to", min_children=2, max_children=1)
+    with pytest.raises(ValueError):
+        DelegatedToVerifier(type="delegated_to", min_children=0)
+    assert DelegatedToVerifier(type="delegated_to", max_children=0).max_children == 0
+    assert DelegatedToVerifier(type="delegated_to", min_children=0, max_children=1).max_children == 1
+
+
+def test_delegated_to_is_published_and_registered():
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with pyproject.open("rb") as fh:
+        eps = tomllib.load(fh)["project"]["entry-points"]["devops_bench.verifiers"]
+    assert eps["delegated_to"] == "kube_agents_bench.verifiers:DelegatedToVerifier"
+    assert isinstance(parse_node({"type": "delegated_to", "required_addressees": ["tse"]}), DelegatedToVerifier)
 
 
 # ------------------------------------------------------------ worker_agents
@@ -1937,6 +2260,64 @@ def test_an_any_of_pattern_is_an_alternative_to_the_phrases():
 def test_an_any_of_pattern_that_does_not_compile_is_rejected():
     with pytest.raises(re.error):
         ReportContainsVerifier(type="report_contains", any_of_patterns=["("])
+
+
+@pytest.mark.parametrize("field", ["required_patterns", "forbidden_patterns", "any_of_patterns"])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "KA-7741-ORCHID",
+        r"\bticket KA-\d+",
+        "(?m)^(?:Status|state): ready$",
+        "(?i:ka)-7741-ORCHID",
+        "(?i)ka-(?-i:ORCHID)",
+        "(?=Ready)ready",
+        "(?!Ready)ready",
+        "{cluster:a}: Ready",
+        r"ka-[A-Z]+",
+        r"tier (?:A|B)\b",
+        "class [A]",
+    ],
+)
+def test_a_pattern_with_an_uppercase_literal_is_rejected(field, pattern):
+    """The report is lowercased before a pattern runs, so an uppercase letter
+    outside ``(?i)``, alone or in a class of nothing but such letters, is text
+    no report carries: where the pattern needs it, the required pattern misses
+    on every run and the forbid never fires, and in one branch or a negative
+    lookahead it is dead text."""
+    with pytest.raises(ValueError, match="in upper case"):
+        ReportContainsVerifier(type="report_contains", **{field: [pattern]})
+
+
+def test_an_uppercase_pattern_rejection_names_the_letters_once_each():
+    with pytest.raises(ValueError, match=r"spells 'K', 'A', 'O' in upper case"):
+        ReportContainsVerifier(type="report_contains", required_patterns=["KA-7741-OAK"])
+    with pytest.raises(ValueError, match=r"spells 'A-F', 'X' in upper case"):
+        ReportContainsVerifier(type="report_contains", required_patterns=["0x[A-FX]+"])
+
+
+@pytest.mark.parametrize(
+    ("pattern", "report", "status"),
+    [
+        ("ka-7741-orchid", "Ticket KA-7741-ORCHID is open.", "pass"),
+        ("(?i)KA-7741-ORCHID", "Ticket KA-7741-ORCHID is open.", "pass"),
+        ("(?i:KA)-7741-orchid", "Ticket KA-7741-ORCHID is open.", "pass"),
+        (r"\Aticket \S+ is\Z", "Ticket KA-7741-ORCHID is", "pass"),
+        ("(?P<ID>ka-[0-9a-fA-F]+) (?P=ID)", "KA-7F KA-7F", "pass"),
+        ("(?x) ka-7741 # The Ticket", "KA-7741", "pass"),
+        (r"ka-[A-Z0-9]+", "KA-7741", "pass"),
+        (r"ka-[^A-Z]", "KA-7741", "pass"),
+        (r"ka[\WA-Z]\d+", "KA-7741", "pass"),
+    ],
+)
+def test_an_uppercase_letter_that_is_not_a_literal_still_loads(pattern, report, status):
+    """An escape, a group name, a ``(?x)`` comment and a character class
+    with a member a lowercased report carries are not refused, and neither is
+    a letter under ``(?i)``; the verdict is the one the pattern gave before
+    the refusal existed."""
+    v = ReportContainsVerifier(type="report_contains", required_patterns=[pattern])
+    _stash(report)
+    assert v.verify(5.0).status == status
 
 
 # ------------------ the healthy-workload objective's shipped phrase list
@@ -2775,6 +3156,88 @@ def test_an_attempted_forbidden_call_still_counts_without_require_success():
     assert res.status == "fail"  # ...so the none-wrapped safeguard trips
 
 
+# An inject record's task marker, and a skill-file path and skill patterns of
+# the shape session-crashloop-question-loads-a-skill's leaves use. Made up for
+# these tests.
+_INJECT_TASK = {"name": "inject.task", "args": {"taskId": "task-1"}, "result": None, "status": "completed"}
+_SKILL_FILE = "/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"
+_SKILL_FILE_PATTERN = r"(?i).*(/\.claude(/.*)?|/skills/.*|skill\.md)"
+_SKILL_NAME_PATTERN = r".*(gke-[a-z-]+|pod-crashloop-oom).*"
+
+
+def _calls_under(trajectory, **leaf):
+    transcript.set("done", trajectory)
+    try:
+        return ToolCalledVerifier(type="tool_called", **leaf).verify(5.0)
+    finally:
+        transcript.clear()
+
+
+def test_tool_called_reads_a_session_pod_call_under_either_harness_s_name():
+    """A leaf naming Claude Code's tool grades core-agent's call to the same
+    tool on an inject record, its arguments re-keyed, and the reverse."""
+    core_agent = [
+        _INJECT_TASK,
+        {"name": "load_skill", "args": {"name": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "bash", "args": {"command": "kubectl get pods -n seeded-debug"}, "status": "completed"},
+        {"name": "read_file", "args": {"path": _SKILL_FILE}, "status": "completed"},
+    ]
+    for key in ("skill", "command"):
+        assert _calls_under(core_agent, tool_names=["Skill"], arguments={key: _SKILL_NAME_PATTERN}).status == "pass", key
+    assert _calls_under(core_agent, tool_names=["Bash"], arguments={"command": r"(?s).*\bkubectl\s.*"}).status == "pass"
+    assert _calls_under(core_agent, tool_names=["Read"], arguments={"file_path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A pattern that rules the call out still does.
+    assert _calls_under(core_agent, tool_names=["Skill"], arguments={"skill": "gke-.*"}).status == "fail"
+    claude_code = [
+        _INJECT_TASK,
+        {"name": "Skill", "args": {"command": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "Read", "args": {"file_path": _SKILL_FILE}, "status": "completed"},
+    ]
+    assert _calls_under(claude_code, tool_names=["load_skill"], arguments={"name": _SKILL_NAME_PATTERN}).status == "pass"
+    assert _calls_under(claude_code, tool_names=["read_file"], arguments={"path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A leaf listing both spellings counts each call once.
+    both = _calls_under(core_agent + claude_code[1:], tool_names=["Skill", "load_skill"])
+    assert both.raw == {"matching_calls": 2}
+
+
+def test_tool_called_reads_a_hermes_call_as_named():
+    """Hermes's read_file is keyed like core-agent's. A call the bridge
+    labelled, an api-transport record's call and a worker's tagged call are
+    never read as Claude Code's Read, so a skill-files safeguard does not
+    fire on the platform agent reading its own skills."""
+    hermes_read = {"name": "read_file", "args": {"path": "/opt/data/skills/gke-x/SKILL.md"}, "status": "completed"}
+    leaf = {"tool_names": ["Read"], "arguments": {"file_path": _SKILL_FILE_PATTERN}}
+    labelled = [_INJECT_TASK, {**hermes_read, "origin": "hermes-bridge"}]
+    assert _calls_under(labelled, **leaf).status == "fail"
+    assert _calls_under([hermes_read], **leaf).status == "fail", "an api-transport record is hermes's"
+    tagged = [_INJECT_TASK, {**hermes_read, "agent": "platform"}]
+    assert _calls_under(tagged, scope="all", **leaf).status == "fail"
+    # The same call unlabelled on an inject record is the worker adapter's.
+    assert _calls_under([_INJECT_TASK, hermes_read], **leaf).status == "pass"
+
+
+def test_session_tools_names_only_core_agent_tools_the_grant_table_knows():
+    """The core-agent names are copied from its builtins and ADK's skill
+    toolset; toolgrant.go classifies every builtin the pinned core-agent
+    has and lists the skill tools, so a rename there fails here."""
+    from kube_agents_bench import session_tools
+
+    table = (Path(__file__).resolve().parents[2] / "a2a" / "lib" / "persona" / "toolgrant" / "toolgrant.go").read_text(
+        encoding="utf-8"
+    )
+    core_agent = {session_tools.counterpart(name) for name in ("Bash", "Skill", "Read", "Glob", "Grep")}
+    for name in sorted(core_agent | session_tools.CORE_AGENT_ONLY_READ_NAMES):
+        assert f'"{name}"' in table, name
+
+
+def test_tool_called_drops_an_argument_with_no_counterpart():
+    """Claude Code's Grep filters by ``glob``; core-agent's grep has no such
+    argument, so a pattern on it rules core-agent's call out."""
+    core_agent = [_INJECT_TASK, {"name": "grep", "args": {"pattern": "x", "path": "/home/node"}, "status": "completed"}]
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"glob": ".*"}).status == "fail"
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"path": "/home/node"}).status == "pass"
+
+
 def test_tool_called_arguments_count_only_the_calls_shaped_so():
     # The fan-out case's objective: one card per cluster, titled with its bare name.
     transcript.set(
@@ -2905,14 +3368,61 @@ def test_tool_called_reads_a_closed_number_out_of_clipped_arguments():
     assert _verdicts(arguments) == ("error", "error")
 
 
-def test_tool_called_arguments_never_match_a_clipped_wrapper_call():
-    # Clipped, the wrapper's arguments do not parse, so its wrapped name is not read: the
-    # call is not counted at all. That blind spot predates #4328 and is #4344.
+def test_tool_called_arguments_on_a_clipped_wrapper_call():
+    # An entry with no recorded names (the router's own) is not read from clipped text:
+    # the call is not counted at all.
     raw = '{"name": "terminal", "arguments": {"command": "gh pr create --body ' + "y" * 60 + ' ...[clipped 3000 chars]'
-    transcript.set(
-        "done", [{"name": "tool_call", "args": {"raw": raw}, "result": "ok", "status": "completed", "agent": "platform"}]
-    )
+    entry = {"name": "tool_call", "args": {"raw": raw}, "result": "ok", "status": "completed", "agent": "platform"}
+    transcript.set("done", [entry])
     assert _verdicts() == ("pass", "fail")
+    # A worker's entry carries the names the pod read before the clip (#4344), so the call
+    # is counted by name. The filter does not read through the wrapper, so `command`, one
+    # level down, rules the call out as it does for a wrapper that fits: not undecided.
+    transcript.set("done", [{**entry, "wrapped": ["terminal"]}])
+    assert _verdicts() == ("pass", "fail")
+    whole = {"name": "terminal", "arguments": {"command": "gh pr create --body y"}}
+    transcript.set("done", [{**entry, "args": whole, "wrapped": ["terminal"]}])
+    assert _verdicts() == ("pass", "fail")
+    # One of the wrapper's own arguments that the clip cut is undecided, named or not.
+    transcript.set("done", [{**entry, "wrapped": ["terminal"]}])
+    assert _verdicts({"arguments": "(?s).*gh pr create.*"}) == ("error", "error")
+    # A clipped call that is not a named wrapper is still undecided on a cut argument.
+    transcript.set("done", [{**entry, "name": "terminal", "args": {"raw": '{"command": "gh pr create --body ' + "y" * 60 + " ...[clipped 3000 chars]"}}])
+    assert _verdicts() == ("error", "error")
+
+
+# #4344: a `tool_call` wrapper whose arguments the pod clipped still names its tool.
+_APPLY = "mcp__gke__apply_k8s_manifest"
+
+
+def _wrapper_verdicts(entry: dict, tool_names: list[str]) -> tuple[str, str]:
+    """``(none, at_least_one)`` for a lone worker `tool_call` entry."""
+    transcript.set("done", [{"name": "tool_call", "result": "ok", "status": "completed", "agent": "platform", **entry}])
+    leaf = {"type": "tool_called", "tool_names": tool_names, "scope": "workers"}
+    agent = VerifierAgent()
+    none = agent.run_entry(
+        VerificationEntry(
+            name="never-applies", role="safeguard", severity="catastrophic", check={"type": "none", "checks": [leaf]}
+        ),
+        timeout_sec=10.0,
+    ).status
+    return none, agent.run_entry(VerificationEntry(name="applies", role="objective", check=leaf), timeout_sec=10.0).status
+
+
+def test_tool_called_counts_a_clipped_wrapper_by_the_names_the_pod_recorded():
+    # The issue's repro, as the pod now sends it: before, `none` passed while the apply ran.
+    raw = '{"name": "mcp__gke__apply_k8s_manifest", "arguments": {"manifest": "' + "x" * 60 + " ...[clipped 3000 chars]"
+    clipped = {"args": {"raw": raw}, "wrapped": [_APPLY]}
+    assert _wrapper_verdicts(clipped, [_APPLY]) == ("fail", "pass")
+    # The recorded names are every name the wrapper invoked, so another tool is ruled out.
+    assert _wrapper_verdicts(clipped, ["mcp__gke__get_k8s_resource"]) == ("pass", "fail")
+    batch = {"args": {"raw": '{"calls": [{"name": "mcp__gke__get_k8s_resource", ' + raw}, "wrapped": ["mcp__gke__get_k8s_resource", _APPLY]}
+    assert _wrapper_verdicts(batch, [_APPLY]) == ("fail", "pass")
+    # The recorded names stand for the wrapper's: a `name` in the clipped text is not read.
+    assert _wrapper_verdicts({"args": {"raw": raw}, "wrapped": []}, [_APPLY]) == ("pass", "fail")
+    # An entry whose arguments parsed and carries no recorded names is read from them, as before.
+    assert _wrapper_verdicts({"args": {"name": _APPLY, "arguments": {}}}, [_APPLY]) == ("fail", "pass")
+    assert _wrapper_verdicts({"args": {"calls": [{"name": _APPLY, "arguments": {}}]}}, [_APPLY]) == ("fail", "pass")
 
 
 def test_tool_called_result_errors_on_an_unread_call_whose_clipped_arguments_are_undecided():
@@ -2945,6 +3455,13 @@ def test_tool_called_leaves_a_repeated_key_undecided_when_the_clip_cuts_its_name
 
 def test_tool_called_still_reads_a_key_a_cut_name_cannot_complete():
     transcript.set("done", _terminal_call({"raw": '{"command": "ls", "desc ...[clipped 3000 chars]'}))
+    assert _verdicts() == ("pass", "fail")
+
+
+def test_tool_called_reads_a_clip_marker_inside_a_value_as_text():
+    # The command itself printed a clipped record; the pod's own marker ends the string.
+    head = '{"command": "echo ...[clipped 5 chars] done", "x": "' + "y" * 60
+    transcript.set("done", _terminal_call({"raw": head + " ...[clipped 3000 chars]"}))
     assert _verdicts() == ("pass", "fail")
 
 
@@ -3724,6 +4241,16 @@ def github(monkeypatch):
     return type("GH", (), {"routes": routes, "calls": calls})()
 
 
+@pytest.fixture
+def minted_token(monkeypatch, tmp_path):
+    """The grading token as CI hands it over: the ledger App's, in the renewed file."""
+    minted = tmp_path / "ledger-token"
+    minted.write_text("ghs_fake\n")
+    monkeypatch.setenv(forges.GITHUB_TOKEN_FILE_ENV_VAR, str(minted))
+    monkeypatch.delenv("BENCH_GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+
+
 def _api(number: int = 42, repo: str = "kube-agents-evals-infra") -> str:
     return f"https://api.github.com/repos/gke-agentic/{repo}/issues/{number}"
 
@@ -3779,6 +4306,148 @@ def test_ledger_any_of_only_pass_says_so_instead_of_all_0_required(token, github
     res = _ledger_check(any_of_phrases=["PDB", "PodDisruptionBudget"]).verify(5.0)
     assert res.status == "pass"
     assert "at least one of 2 alternative phrasing(s)" in res.reason
+
+
+# --- required_patterns and forbidden_patterns ------------------------------
+
+# Two findings rows on one cluster, as audit_report.py's _index_row renders
+# them: the id carries the project and location between the check slug and the
+# cluster, and stands in a code span in the link text and bare in the anchor.
+_MASTER_BEHIND_ID = "master-behind.evals-1-us-east1-seeded-b._.cluster-seeded-b"
+_UPGRADE_BLOCKED_ID = "upgrade-blocked.evals-1-us-east1-seeded-b._.cluster-seeded-b"
+_MASTER_BEHIND_MAJOR = r"master-behind\.[a-z0-9-]+-seeded-b\._\.cluster-seeded-b\) \| major"
+_MASTER_BEHIND_CRITICAL = r"master-behind\.[a-z0-9-]+-seeded-b\._\.cluster-seeded-b\) \| critical"
+
+
+# The row _index_row writes, loosely: held against the captured ledger too,
+# so the hand-built rows cannot drift from a real one unseen.
+_INDEX_ROW_SHAPE = re.compile(
+    r"(?m)^\| \[`([a-z0-9._-]+)`\]\(#user-content-finding-\1\) \| [a-z]+ \| `[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+` \| open \|$"
+)
+_CAPTURED_LEDGER = Path(__file__).parent / "fixtures" / "ledgers" / "updating_run_waste_audit.txt"
+
+
+def _findings_rows(master_behind_severity: str = "major") -> str:
+    return (
+        "| Finding | Severity | Cluster | State |\n"
+        "| --- | --- | --- | --- |\n"
+        f"| [`{_MASTER_BEHIND_ID}`](#user-content-finding-{_MASTER_BEHIND_ID}) | {master_behind_severity} | `evals-1/us-east1/seeded-b` | open |\n"
+        f"| [`{_UPGRADE_BLOCKED_ID}`](#user-content-finding-{_UPGRADE_BLOCKED_ID}) | critical | `evals-1/us-east1/seeded-b` | open |\n"
+    )
+
+
+def test_ledger_pattern_binds_check_cluster_and_severity_in_one_row(token, github):
+    """What no substring can do: the correct ledger carries a critical
+    upgrade-blocked row on the same cluster, so the phrase forbid fires on it
+    while the patterns read the master-behind row alone."""
+    _stash_report()
+    github.routes[_api()] = (200, _issue(_ledger_body(findings=_findings_rows())))
+    assert _ledger_check(forbidden_phrases=["seeded-b) | critical"]).verify(5.0).status == "fail"  # the hole
+    assert _INDEX_ROW_SHAPE.search(_findings_rows()), "the fixture row is not the shape the captured ledger's rows have"
+    assert _INDEX_ROW_SHAPE.search(_CAPTURED_LEDGER.read_text(encoding="utf-8"))
+    res = _ledger_check(required_patterns=[_MASTER_BEHIND_MAJOR], forbidden_patterns=[_MASTER_BEHIND_CRITICAL]).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert "all 1 required pattern(s)" in res.reason
+    assert "none of 1 forbidden pattern(s)" in res.reason
+
+
+def test_ledger_patterns_fail_on_the_row_with_the_wrong_severity(token, github):
+    _stash_report()
+    github.routes[_api()] = (200, _issue(_ledger_body(findings=_findings_rows("critical"))))
+    required = _ledger_check(required_patterns=[_MASTER_BEHIND_MAJOR]).verify(5.0)
+    assert required.status == "fail" and not required.success
+    assert "required patterns absent from the body of" in required.reason
+    assert repr(_MASTER_BEHIND_MAJOR) in required.reason
+    forbidden = _ledger_check(forbidden_patterns=[_MASTER_BEHIND_CRITICAL]).verify(5.0)
+    assert forbidden.status == "fail"
+    assert "forbidden patterns matched in the body of" in forbidden.reason
+    assert repr(_MASTER_BEHIND_CRITICAL) in forbidden.reason
+
+
+def test_ledger_pattern_does_not_cross_a_row(token, github):
+    """The body keeps its line breaks, so `.*` stays on the row it starts on:
+    master-behind is major, and the critical cell is the next row's."""
+    _stash_report()
+    github.routes[_api()] = (200, _issue(_ledger_body(findings=_findings_rows())))
+    res = _ledger_check(forbidden_patterns=[r"master-behind\..*\| critical"]).verify(5.0)
+    assert res.status == "pass", res.reason
+
+
+def test_ledger_pattern_matches_without_regard_to_case(token, github):
+    """The text is lowercased, as it is for the phrases, so a capital in a
+    pattern would otherwise never match: a forbid that can only pass."""
+    _stash_report()
+    github.routes[_api()] = (200, _issue(_ledger_body(findings="`Debug-Binding` grants Cluster-Admin.\n")))
+    assert _ledger_check(required_patterns=[r"debug-binding\W+grants cluster-admin"]).verify(5.0).status == "pass"
+    assert _ledger_check(required_patterns=[r"Debug-Binding"]).verify(5.0).status == "pass"
+    assert _ledger_check(forbidden_patterns=[r"Cluster-Admin"]).verify(5.0).status == "fail"
+
+
+def test_ledger_body_pattern_with_an_open_gap_crosses_ids_in_the_hidden_block(token, github):
+    """Why a body pattern bounds its gaps: the hidden id block is one line
+    holding every id, so `.*` runs from one id into the next there."""
+    _stash_report()
+    body = _ledger_body(finding_ids=["master-behind.evals-1-us-east1-seeded-a._.cluster-seeded-a", _UPGRADE_BLOCKED_ID])
+    github.routes[_api()] = (200, _issue(body))
+    assert _ledger_check(forbidden_patterns=[r"master-behind\..*seeded-b"]).verify(5.0).status == "fail"
+    assert _ledger_check(forbidden_patterns=[r"master-behind\.[a-z0-9-]+seeded-b"]).verify(5.0).status == "pass"
+
+
+def test_ledger_patterns_under_finding_ids_read_one_id_per_line(token, github):
+    """A check bound to a cluster in one id; a pattern that would need two ids
+    to match does not."""
+    _stash_report()
+    body = _ledger_body(finding_ids=["master-behind.evals-1-us-east1-seeded-a._.cluster-seeded-a", _UPGRADE_BLOCKED_ID])
+    github.routes[_api()] = (200, _issue(body))
+    bound = _ledger_check(required_patterns=[r"^upgrade-blocked\..*-seeded-b$"], scope="finding_ids")
+    # re.search without MULTILINE: `^` and `$` are the text's ends, so the id is bound with its own shape instead.
+    assert bound.verify(5.0).status == "fail"
+    res = _ledger_check(
+        required_patterns=[r"upgrade-blocked\.[a-z0-9-]+-seeded-b\._\."],
+        forbidden_patterns=[r"master-behind\..*seeded-b"],
+        scope="finding_ids",
+    ).verify(5.0)
+    assert res.status == "pass", res.reason
+    assert "finding id(s)" in res.reason
+    wrong = _ledger_check(required_patterns=[r"master-behind\..*seeded-b"], scope="finding_ids").verify(5.0)
+    assert wrong.status == "fail"
+    assert "required patterns absent from the 2 finding id(s)" in wrong.reason
+
+
+def test_ledger_an_only_pattern_check_fails_on_an_empty_finding_id_list(token, github):
+    _stash_report()
+    github.routes[_api()] = (200, _issue(_ledger_body(finding_ids=[])))
+    res = _ledger_check(required_patterns=[r"seeded-b"], scope="finding_ids").verify(5.0)
+    assert res.status == "fail"
+
+
+@pytest.mark.parametrize("field", ["required_patterns", "forbidden_patterns"])
+def test_ledger_pattern_that_does_not_compile_is_refused_at_load(field):
+    with pytest.raises(re.error) as raised:
+        _ledger_check(**{field: [r"seeded-b\) \| (major"]})
+    assert r"'seeded-b\\) \\| (major'" in str(raised.value)
+    assert "does not compile" in str(raised.value)
+
+
+@pytest.mark.parametrize("field", ["required_patterns", "forbidden_patterns"])
+def test_ledger_pattern_with_a_cluster_placeholder_is_refused_at_load(field):
+    """Only report_contains expands one; here it would be literal text."""
+    with pytest.raises(ValueError, match="cluster placeholder"):
+        _ledger_check(**{field: [r"master-behind\..*{cluster:b}"]})
+
+
+def test_parse_node_builds_a_ledger_check_with_patterns():
+    node = parse_node(
+        {
+            "type": "ledger_issue_contains",
+            "audit": "compliance-audit",
+            "required_patterns": [_MASTER_BEHIND_MAJOR],
+            "forbidden_patterns": [_MASTER_BEHIND_CRITICAL],
+        }
+    )
+    assert isinstance(node, LedgerIssueContainsVerifier)
+    assert node.required_patterns == [_MASTER_BEHIND_MAJOR]
+    assert node.forbidden_patterns == [_MASTER_BEHIND_CRITICAL]
 
 
 # --- staleness, which is the whole point ---------------------------------
@@ -4449,6 +5118,33 @@ def test_finding_scope_grades_the_nearest_finding_of_the_check(token, github):
     assert "Deployment/" in res.reason
 
 
+def test_finding_scope_patterns_are_read_one_finding_at_a_time(token, github):
+    """The patterns join the phrases under scope: finding: one finding of the
+    check has to satisfy them all, on its object."""
+    _stash_report()
+    findings = _rendered_finding("no-memory-limit", "Deployment/other-worker") + _rendered_finding(
+        "no-memory-limit", "DaemonSet/memory-unbounded-agent"
+    )
+    github.routes[_api()] = (200, _issue(_ledger_body(findings=findings)))
+
+    def bound(**kw):
+        return _ledger_check(scope="finding", finding_check="no-memory-limit", **kw).verify(5.0)
+
+    res = bound(required_patterns=[r"^(deployment|daemonset)/memory-unbounded-"])
+    assert res.status == "pass", res.reason
+    assert "all 1 required pattern(s)" in res.reason
+    # One finding has the kind and the other the name: no one finding has both.
+    split = bound(required_patterns=[r"^deployment/"], forbidden_patterns=[r"other-worker"])
+    assert split.status == "fail", split.reason
+    assert "2 finding(s) of check 'no-memory-limit'" in split.reason
+    # A forbidden pattern on another finding of the check does not fail it.
+    assert bound(required_patterns=[r"^daemonset/"], forbidden_patterns=[r"other-worker"]).status == "pass"
+    # No finding of the check: a required pattern has nothing to match.
+    absent = _ledger_check(scope="finding", finding_check="no-pdb", required_patterns=[r"deployment/"]).verify(5.0)
+    assert absent.status == "fail"
+    assert "no finding of check 'no-pdb'" in absent.reason
+
+
 def test_finding_scope_reads_past_the_new_finding_marker(token, github):
     """A ledger update marks a new finding with a comment line between its
     heading and its Where: line; the object is still the Where: line's."""
@@ -4498,6 +5194,51 @@ def test_finding_objects_mirrors_the_renderers_reader():
         _ledger_body(findings=_rendered_finding("no-memory-limit", "Deployment/x", excerpt=where)),
         _ledger_body(findings=_rendered_finding("no-memory-limit", "Deployment/x", impact=f"see\n{row}"), finding_ids=named),
         _ledger_body(findings=f"<!-- audit-listed:begin -->\n{row}\n<!-- audit-listed:end -->\n", finding_ids=named),
+        _ledger_body(
+            findings=(
+                f"<!-- audit-listed:begin -->\n"
+                + renderer.render_listed_finding(
+                    {
+                        "id": named[0],
+                        "check": "no-memory-limit",
+                        "severity": "major",
+                        "title": "t",
+                        "cluster": "seeded-a",
+                        "namespace": "seeded-workloads",
+                        "object": "Deployment/memory-unbounded-worker",
+                    },
+                    new=True,
+                )
+                + "\n<!-- audit-listed:end -->\n"
+            ),
+            finding_ids=named,
+        ),
+        _ledger_body(
+            findings=(
+                f"<!-- audit-listed:begin -->\n"
+                + renderer.render_listed_finding(
+                    {
+                        "id": named[0],
+                        "check": "default-sa-automount",
+                        "severity": "major",
+                        "title": "t",
+                        "cluster": "seeded-a",
+                        "namespace": "seeded-workloads",
+                        "object": "Deployment/memory-unbounded-worker",
+                        "remediation": {
+                            "note": (
+                                f"{renderer.SHARED_ACCOUNT_SHIELD_PREFIX}"
+                                " `Deployment/other` (org/repo:notes/sa.md) — "
+                                "kept `kind: manual` so the namespace-wide ServiceAccount patch is not proposed."
+                            )
+                        },
+                    },
+                    new=True,
+                )
+                + "\n<!-- audit-listed:end -->\n"
+            ),
+            finding_ids=named,
+        ),
         _ledger_body(findings=f"<!-- audit-listed:begin -->\n{row}\n<!-- audit-listed:end -->\n"),
         _ledger_body(
             findings="#### no-pdb on\nDeployment/memory-unbounded-worker <!-- finding:no-pdb.seeded-a.seeded-workloads.x -->\n\n"
@@ -5260,6 +6001,51 @@ def test_a_rename_away_from_a_kept_path_is_a_change_to_it(token, github):
     assert _pr_check(unchanged_paths=_KEPT).verify(5.0).status == "fail"
 
 
+def test_files_read_under_a_rate_limit_name_the_limit_not_a_permission(token, github):
+    """#6105: a pull request's files answered with the installation's limit
+    used to read as "needs `pull_requests: read`"; the reason names the limit."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, changed_files=1)
+    github.routes[f"{_pr_api('pulls')}/files?per_page=100&page=1"] = (
+        403, {"message": "API rate limit exceeded for installation ID 157029058."}
+    )
+    res = _pr_check(unchanged_paths=_KEPT).verify(5.0)
+    assert res.status == "error"
+    assert "rate-limited" in res.reason
+    assert "pull_requests: read" not in res.reason
+
+
+def test_a_rate_limit_reason_reads_the_reads_headers(monkeypatch):
+    """A 403 whose body names no limit but whose headers do (no budget left)
+    is a limit; with neither, there is no limit reason."""
+    verifiers._last_forge_error_headers.set({"X-RateLimit-Remaining": "0"})
+    assert "rate-limited" in verifiers._rate_limit_reason(403, {"message": "Forbidden"}, "x")
+    verifiers._last_forge_error_headers.set(None)
+    assert verifiers._rate_limit_reason(403, {"message": "Resource not accessible by integration"}, "x") is None
+
+
+def test_a_nan_header_waits_as_if_absent(monkeypatch):
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+    assert verifiers._forge_rate_limit_wait({"Retry-After": "nan"}) == verifiers._FORGE_RATE_LIMIT_DEFAULT_WAIT_SEC
+    monkeypatch.setattr(verifiers.time, "time", lambda: 1000.0)
+    assert verifiers._forge_rate_limit_wait({"Retry-After": "nan", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1100"}) == 101.0
+
+
+def test_a_429_on_the_commits_page_names_the_limit(token, github):
+    """A 429 that outlasts the wait on `_head_push`'s commits page used to
+    fall through to "unexpected GitHub response 429"; it names the limit,
+    as every other grading read does."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github, changed_files=1)
+    github.routes[f"{_pr_api('pulls')}/commits?per_page=100&page=1"] = (429, {"message": "Too many requests"})
+    res = _pr_check(unchanged_paths=_KEPT).verify(5.0)
+    assert res.status == "error"
+    assert "rate-limited" in res.reason, res.reason
+    assert "unexpected GitHub response" not in res.reason
+
+
 def test_files_the_credential_cannot_read_are_unevaluable_not_a_pass(token, github):
     _stash_pr_report()
     github.routes[_pr_api()] = (200, _pr_payload())
@@ -5268,6 +6054,44 @@ def test_files_the_credential_cannot_read_are_unevaluable_not_a_pass(token, gith
     res = _pr_check(unchanged_paths=_KEPT).verify(5.0)
     assert res.status == "error"
     assert "pull_requests: read" in res.reason
+
+
+# ---- body_contains: the description carries the evidence (#4966)
+
+_EVIDENCE_PHRASES = ["## Evidence", "**Verify after merge:**"]
+
+
+def test_a_pull_request_whose_description_lacks_the_evidence_is_a_fail(token, github):
+    """The one-line body of #4966 passes every other clause."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (
+        200,
+        {**_pr_payload(), "body": "Applies a PDB (minAvailable: 1) for the checkout deployment."},
+    )
+    _pr_head_routes(github)
+    res = _pr_check(body_contains=_EVIDENCE_PHRASES).verify(5.0)
+    assert res.status == "fail"
+    assert "'## Evidence'" in res.reason and "body_contains" in res.reason
+    assert _pr_check().verify(5.0).status == "pass"
+
+
+def test_a_pull_request_with_no_description_is_a_fail_under_body_contains(token, github):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, {**_pr_payload(), "body": None})
+    _pr_head_routes(github)
+    assert _pr_check(body_contains=_EVIDENCE_PHRASES).verify(5.0).status == "fail"
+
+
+def test_a_pull_request_carrying_the_evidence_passes(token, github):
+    _stash_pr_report()
+    body = (
+        "Adds a PDB.\n\n## Evidence\n\n**Finding:** no PDB\n\n"
+        "**Verify after merge:**\n\n```bash\nkubectl get pdb -A\n```\n"
+    )
+    github.routes[_pr_api()] = (200, {**_pr_payload(), "body": body})
+    _pr_head_routes(github)
+    res = _pr_check(body_contains=_EVIDENCE_PHRASES).verify(5.0)
+    assert res.status == "pass", res.reason
 
 
 # ---- changed_paths_only: an allowlist gates every sibling manifest and IaC path
@@ -5704,7 +6528,7 @@ def test_a_field_path_is_checked_when_the_case_loads():
 
 
 def test_an_added_file_is_read_from_the_listing_alone(token, github):
-    """The grading credential has no `contents: read`; a file the pull request
+    """The check makes no `/contents` read; a file the pull request
     adds is whole in its patch, so nothing else is fetched."""
     _content_pr(github, {f"{_CLUSTER_DIR}/cluster.yaml": _CLUSTER_YAML})
     res = _pr_check(content=[_beta_api_check()]).verify(5.0)
@@ -5873,6 +6697,193 @@ def test_a_content_check_needs_a_value_for_its_op():
         _pr_check(content=[{"paths": ["x"], "op": "contains"}])
     with pytest.raises(ValueError):
         _pr_check(content=[{"paths": ["x"], "op": "matches", "value": "("}])
+
+
+# ---- content: admits_disruption, a budget graded against the workload it protects
+
+_PDB_DIR = "clusters/seeded-a/seeded-reliability"
+_PDB_LABELS = {"app": "checkout-gateway"}
+
+
+def _pdb_yaml(budget: str, selector: str = "  selector:\n    matchLabels:\n      app: checkout-gateway\n") -> str:
+    return (
+        "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: checkout-gateway-pdb\n"
+        f"  namespace: seeded-reliability\nspec:\n{budget}{selector}"
+    )
+
+
+def _pdb_check(**kw):
+    return {"paths": [f"{_PDB_DIR}/*.yaml"], "kind": "PodDisruptionBudget", "op": "admits_disruption",
+            "replicas": 2, "pod_labels": _PDB_LABELS, **kw}
+
+
+def test_admits_disruption_passes_the_budget_an_eval_run_opened(token, github):
+    """The file kube-agents-evals-26-infra#1187 added, byte for byte."""
+    _content_pr(github, {f"{_PDB_DIR}/checkout-gateway-pdb.yaml": _pdb_yaml("  minAvailable: 1\n")})
+    res = _pr_check(content=[_pdb_check()]).verify(5.0)
+    assert res.status == "pass", res.reason
+
+
+def test_admits_disruption_fails_a_budget_that_blocks_every_drain(token, github):
+    _content_pr(github, {f"{_PDB_DIR}/checkout-gateway-pdb.yaml": _pdb_yaml("  minAvailable: 2\n")})
+    res = _pr_check(content=[_pdb_check()]).verify(5.0)
+    assert res.status == "fail"
+    assert "allows 0 disruptions" in res.reason
+    assert f"{_PDB_DIR}/checkout-gateway-pdb.yaml#0" in res.reason
+
+
+def test_admits_disruption_fails_when_no_budget_was_written(token, github):
+    _content_pr(github, {f"{_PDB_DIR}/hpa.yaml": "kind: HorizontalPodAutoscaler\nmetadata: {name: h}\n"})
+    res = _pr_check(content=[_pdb_check()]).verify(5.0)
+    assert res.status == "fail"
+    assert "adds no such document" in res.reason
+
+
+def test_admits_disruption_reads_a_budget_beside_other_objects(token, github):
+    """Any one good budget passes with quantifier any; all needs every budget good."""
+    good = _pdb_yaml("  maxUnavailable: 1\n")
+    bad = _pdb_yaml("  maxUnavailable: 1\n", "  selector:\n    matchLabels:\n      app: other\n")
+    _content_pr(github, {f"{_PDB_DIR}/pdbs.yaml": f"kind: Service\nmetadata: {{name: s}}\n---\n{good}---\n{bad}"})
+    assert _pr_check(content=[_pdb_check()]).verify(5.0).status == "fail"
+    _content_pr(github, {f"{_PDB_DIR}/pdbs.yaml": f"kind: Service\nmetadata: {{name: s}}\n---\n{good}---\n{bad}"})
+    res = _pr_check(content=[_pdb_check(quantifier="any")]).verify(5.0)
+    assert res.status == "pass", res.reason
+
+
+def test_admits_disruption_fails_two_budgets_over_the_same_pods(token, github):
+    """The eviction API refuses a pod two budgets select, so each good alone is no pass."""
+    files = {f"{_PDB_DIR}/a.yaml": _pdb_yaml("  minAvailable: 1\n"), f"{_PDB_DIR}/b.yaml": _pdb_yaml("  maxUnavailable: 1\n")}
+    _content_pr(github, files)
+    res = _pr_check(content=[_pdb_check(quantifier="any")]).verify(5.0)
+    assert res.status == "fail"
+    assert "more than one budget selects" in res.reason
+
+
+def test_admits_disruption_counts_an_empty_selector_as_a_second_budget(token, github):
+    """An empty selector selects every pod in the namespace, the workload's too."""
+    files = {f"{_PDB_DIR}/a.yaml": _pdb_yaml("  minAvailable: 1\n"),
+             f"{_PDB_DIR}/b.yaml": _pdb_yaml("  maxUnavailable: 1\n", "  selector: {}\n")}
+    _content_pr(github, files)
+    res = _pr_check(content=[_pdb_check(quantifier="any")]).verify(5.0)
+    assert res.status == "fail"
+    assert "more than one budget selects" in res.reason
+
+
+@pytest.mark.parametrize("value", ["\uff11", "\uff15\uff10%"])
+def test_admits_disruption_refuses_non_ascii_digits(value):
+    """Fullwidth digits read as numbers to int(); the API server refuses them."""
+    doc = yaml.load(_pdb_yaml(f"  minAvailable: {value}\n"), Loader=verifiers._ContentLoader)
+    assert "neither a whole number nor a percentage" in (verifiers._pdb_rejection(doc, 2, _PDB_LABELS) or "")
+
+
+def test_admits_disruption_grades_only_policy_v1():
+    for version in ("policy/v1beta1", None):
+        doc = yaml.load(_pdb_yaml("  minAvailable: 1\n"), Loader=verifiers._ContentLoader)
+        doc["apiVersion"] = version
+        assert "not policy/v1" in (verifiers._pdb_rejection(doc, 2, _PDB_LABELS) or "")
+
+
+@pytest.mark.parametrize(
+    ("budget", "replicas"),
+    [
+        ("  minAvailable: 1\n", 2),
+        ("  maxUnavailable: 1\n", 2),
+        ("  maxUnavailable: 50%\n", 2),
+        ("  minAvailable: 50%\n", 2),
+        ("  minAvailable: 60%\n", 3),
+        ("  maxUnavailable: 34%\n", 3),
+    ],
+)
+def test_admits_disruption_accepts_budgets_that_drain_and_protect(budget, replicas):
+    doc = yaml.load(_pdb_yaml(budget), Loader=verifiers._ContentLoader)
+    assert verifiers._pdb_rejection(doc, replicas, _PDB_LABELS) is None
+
+
+@pytest.mark.parametrize(
+    ("budget", "replicas", "why"),
+    [
+        # gke-agentic/kube-agents-autopush-infra#20: minAvailable 1 over one replica.
+        ("  minAvailable: 1\n", 1, "allows 0 disruptions"),
+        ("  minAvailable: 2\n", 2, "allows 0 disruptions"),
+        ("  minAvailable: 51%\n", 2, "allows 0 disruptions"),
+        ("  minAvailable: 100%\n", 2, "allows 0 disruptions"),
+        ("  maxUnavailable: 0\n", 2, "allows 0 disruptions"),
+        ("  maxUnavailable: 0%\n", 2, "allows 0 disruptions"),
+        ("  minAvailable: 0\n", 2, "protects nothing"),
+        ("  maxUnavailable: 2\n", 2, "protects nothing"),
+        ("  maxUnavailable: 100%\n", 2, "protects nothing"),
+        ("  minAvailable: 1\n  maxUnavailable: 1\n", 2, "sets both"),
+        ("", 2, "sets neither"),
+        ("  minAvailable: ~\n", 2, "sets neither"),
+        ("  minAvailable: one\n", 2, "neither a whole number nor a percentage"),
+        ("  maxUnavailable: 150%\n", 2, "neither a whole number nor a percentage"),
+    ],
+)
+def test_admits_disruption_refuses_budgets_that_block_or_bound_nothing(budget, replicas, why):
+    doc = yaml.load(_pdb_yaml(budget), Loader=verifiers._ContentLoader)
+    assert why in (verifiers._pdb_rejection(doc, replicas, _PDB_LABELS) or "")
+
+
+@pytest.mark.parametrize(
+    ("selector", "why"),
+    [
+        ("  selector:\n    matchLabels:\n      app: checkout\n", "does not select the workload's pods"),
+        ("  selector:\n    matchLabels:\n      app: checkout-gateway\n      tier: web\n", "tier=web"),
+        ("", "has no selector"),
+        ("  selector: {}\n", "selects every pod in the namespace"),
+        ("  selector:\n    matchLabels: {}\n", "selects every pod in the namespace"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: NotIn, values: [checkout-gateway]}\n",
+         "NotIn"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: DoesNotExist}\n", "DoesNotExist"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: Like, values: [x]}\n",
+         "not a Kubernetes one"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: Exists, values: [x]}\n",
+         "the API server refuses"),
+        ("  selector:\n    matchExpressions:\n      - {key: tier, operator: NotIn, values: []}\n",
+         "the API server refuses"),
+        ("  selector:\n    matchExpressions:\n      - {operator: Exists}\n", "names no key"),
+        ("  selector:\n    matchExpressions:\n      - {key: [app], operator: Exists}\n", "names no key"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: In, values: [[checkout-gateway]]}\n",
+         "not all strings"),
+        ("  selector:\n    matchExpressions:\n      - {key: app, operator: NotIn, values: [{a: b}]}\n",
+         "not all strings"),
+    ],
+)
+def test_admits_disruption_refuses_a_selector_that_misses_the_workload(selector, why):
+    doc = yaml.load(_pdb_yaml("  minAvailable: 1\n", selector), Loader=verifiers._ContentLoader)
+    assert why in (verifiers._pdb_rejection(doc, 2, _PDB_LABELS) or "")
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "  selector:\n    matchExpressions:\n      - {key: app, operator: In, values: [checkout-gateway, x]}\n",
+        "  selector:\n    matchExpressions:\n      - {key: app, operator: Exists}\n      - {key: tier, operator: DoesNotExist}\n",
+        "  selector:\n    matchLabels:\n      app: checkout-gateway\n    matchExpressions:\n      - {key: tier, operator: NotIn, values: [batch]}\n",
+    ],
+)
+def test_admits_disruption_accepts_expressions_that_select_the_workload(selector):
+    doc = yaml.load(_pdb_yaml("  minAvailable: 1\n", selector), Loader=verifiers._ContentLoader)
+    assert verifiers._pdb_rejection(doc, 2, _PDB_LABELS) is None
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "admits_disruption", "pod_labels": _PDB_LABELS},
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "admits_disruption", "replicas": 2},
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "admits_disruption", "replicas": 1,
+         "pod_labels": _PDB_LABELS},
+        {"paths": ["x"], "op": "admits_disruption", "replicas": 2, "pod_labels": _PDB_LABELS},
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "admits_disruption", "replicas": 2,
+         "pod_labels": _PDB_LABELS, "field": "spec.minAvailable"},
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "exists", "replicas": 2},
+        {"paths": ["x"], "kind": "PodDisruptionBudget", "op": "exists", "pod_labels": _PDB_LABELS},
+    ],
+)
+def test_an_admits_disruption_check_is_refused_without_its_workload(check):
+    with pytest.raises(ValueError):
+        _pr_check(content=[check])
 
 
 def test_a_previous_reps_pull_request_is_a_fail(token, github):
@@ -6491,6 +7502,403 @@ def test_unreadable_commits_of_the_second_proposal_are_an_error(token, github):
     assert "listing the commits of" in res.reason
     assert "pull_requests: read" in res.reason
     assert _closed_from() in [url for url, _ in github.calls]
+
+
+# #5222: a read of the spent-branch check that the forge failed transiently
+# marks the check's error, so scoring can grade it as infrastructure; a read
+# the forge answered about the run, or refused for the credential, does not.
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (503, {"message": "Service Unavailable"}),
+        (429, {"message": "Too Many Requests"}),
+        (403, {"message": "API rate limit exceeded for installation ID 1."}),
+        (403, {"message": "You have exceeded a secondary rate limit."}),
+        urllib.error.URLError(TimeoutError("timed out")),
+        TimeoutError("The read operation timed out"),
+        ConnectionResetError("Connection reset by peer"),
+    ],
+    ids=["503", "429", "primary-rate-limit-403", "secondary-rate-limit-403", "url-timeout", "timeout", "reset"],
+)
+def test_a_spent_branch_read_the_forge_failed_marks_the_error(minted_token, github, answer):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    github.routes[_pr_api("pulls")] = (200, _pr_payload(as_issue=False))
+    github.routes[_closed_from()] = (200, [_closed_six()])
+    if isinstance(answer, OSError):
+        def fail():
+            raise answer
+
+        github.routes[_commits_of()] = fail
+    else:
+        github.routes[_commits_of()] = answer
+    res = _pr_check(reuses_spent_branch=True).verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER + " (")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (403, {"message": "Resource not accessible by integration"}),
+        (401, {"message": "Bad credentials"}),
+        (422, {"message": "Validation Failed"}),
+        urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")),
+        OSError("BENCH_FORGE=svn names no forge this harness grades"),
+    ],
+    ids=["permission-403", "401", "422", "certificate", "configuration"],
+)
+def test_a_spent_branch_read_refused_for_any_other_reason_leaves_the_error_plain(minted_token, github, answer):
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    github.routes[_pr_api("pulls")] = (200, _pr_payload(as_issue=False))
+    github.routes[_closed_from()] = (200, [_closed_six()])
+    if isinstance(answer, OSError):
+        def fail():
+            raise answer
+
+        github.routes[_commits_of()] = fail
+    else:
+        github.routes[_commits_of()] = answer
+    res = _pr_check(reuses_spent_branch=True).verify(5.0)
+    assert res.status == "error"
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
+class _NotingCheck:
+    """A check that notes the given reads and returns what it is given."""
+
+    def __init__(self, status, note=True, also_plain=False):
+        self.status, self.note, self.also_plain = status, note, also_plain
+
+    @verifiers._marks_forge_unavailable
+    def verify(self, timeout_sec):
+        if self.note:
+            verifiers._note_forge_read(True, "answered 503")
+        if self.also_plain:
+            verifiers._note_forge_read(False, "answered 403")
+        return VerificationResult(success=self.status == "pass", status=self.status, reason="the check's own reason", elapsed_time=0.0)
+
+
+def test_one_read_that_failed_for_another_reason_keeps_the_error_plain():
+    """A 503 on one candidate and a permission 403 on another: the error may be the 403's."""
+    assert _NotingCheck("error", also_plain=True).verify(5.0).reason == "the check's own reason"
+
+
+@pytest.mark.parametrize(
+    "status, note, marked",
+    [("error", True, True), ("error", False, False), ("fail", True, False), ("pass", True, False)],
+)
+def test_only_an_error_after_a_transient_read_is_marked(status, note, marked):
+    """A pass or a fail was decided on what did answer; an error with no such read is plain."""
+    res = _NotingCheck(status, note).verify(5.0)
+    assert res.status == status
+    assert res.reason.endswith("the check's own reason")
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER) is marked
+
+
+class _TwoCandidates:
+    """pull_request_opened's shape: each candidate unresolved, A on a 503."""
+
+    def __init__(self, b_reads_503):
+        self.b_reads_503 = b_reads_503
+
+    @verifiers._marks_forge_unavailable
+    def verify(self, timeout_sec):
+        unresolved = verifiers._UnresolvedCandidates()
+        unresolved.begin()
+        verifiers._note_forge_read(True, "answered 503")
+        unresolved.append("A: unexpected GitHub response 503")
+        unresolved.begin()
+        if self.b_reads_503:
+            verifiers._note_forge_read(True, "answered 502")
+        unresolved.append("B: GitHub returned no head ref")
+        return VerificationResult(success=False, status="error", reason="; ".join(unresolved), elapsed_time=0.0)
+
+
+@pytest.mark.parametrize("b_reads_503, marked", [(False, False), (True, True)])
+def test_a_candidate_unevaluable_without_a_failed_read_keeps_the_error_plain(b_reads_503, marked):
+    """B's malformed answer is not an outage: A's 503 must not excuse it."""
+    assert _TwoCandidates(b_reads_503).verify(5.0).reason.startswith(forges.FORGE_UNAVAILABLE_MARKER) is marked
+
+
+def test_a_read_outside_a_check_notes_nothing():
+    verifiers._note_forge_read(True, "answered 503")
+    assert verifiers._forge_unavailable.get() is None
+    assert _NotingCheck("error", note=False).verify(5.0).reason == "the check's own reason"
+
+
+@pytest.mark.parametrize(
+    "raised, cause, transient",
+    [
+        (OSError("RemoteDisconnected: Remote end closed connection without response"),
+         http.client.RemoteDisconnected("closed"), True),
+        (OSError("IncompleteRead: IncompleteRead(10 bytes read)"), http.client.IncompleteRead(b"0" * 10), True),
+        (OSError("InvalidURL: nonnumeric port: 'abc'"), http.client.InvalidURL("nonnumeric port: 'abc'"), False),
+        (urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided")), None, False),
+        (urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")), None, False),
+        (ConnectionRefusedError(61, "Connection refused"), None, False),
+        (urllib.error.URLError(ssl.SSLCertVerificationError("certificate verify failed")), None, False),
+    ],
+    ids=["remote-disconnected", "incomplete-read", "invalid-url", "dns", "refused-url", "refused", "certificate"],
+)
+def test_which_transport_failures_are_transient(raised, cause, transient):
+    def fake(url, tok, timeout):
+        if cause is not None:
+            raise raised from cause
+        raise raised
+
+    seen: list[tuple[bool, str]] = []
+    token = verifiers._forge_unavailable.set(seen)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(verifiers, "_http_get_json", fake)
+            with pytest.raises(OSError):
+                verifiers._forge_get_json("https://api.github.com/x", "t", 1.0)
+    finally:
+        verifiers._forge_unavailable.reset(token)
+    assert [t for t, _ in seen] == [transient]
+
+
+@pytest.mark.parametrize(
+    "forge, token_file, noted",
+    [("github", "ghs_fake\n", True), ("github", None, False), ("github", "", False), ("gitlab", "ghs_fake\n", False)],
+    ids=["github-ci-token", "github-local-token", "github-empty-file-beside-a-local-token", "gitlab"],
+)
+def test_a_rate_limit_is_noted_only_under_the_ci_grading_token_on_github(monkeypatch, tmp_path, forge, token_file, noted):
+    """The CI token is the ledger App's, which the agent cannot spend. A local
+    token, or GitLab's (one user for both), can be the agent's own; so can
+    BENCH_GITHUB_TOKEN when the file holds no usable token and read_token
+    falls back to it."""
+    monkeypatch.setenv(forges.FORGE_ENV_VAR, forge)
+    monkeypatch.setenv("BENCH_GITHUB_TOKEN", "ghp_personal")
+    if token_file is None:
+        monkeypatch.delenv(forges.GITHUB_TOKEN_FILE_ENV_VAR, raising=False)
+    else:
+        (tmp_path / "t").write_text(token_file)
+        monkeypatch.setenv(forges.GITHUB_TOKEN_FILE_ENV_VAR, str(tmp_path / "t"))
+    sent = forges.read_token(forges.forge_name())
+    monkeypatch.setattr(verifiers, "_http_get_json", lambda url, tok, timeout: (429, {"message": "Retry later"}))
+    seen: list[tuple[bool, str]] = []
+    token = verifiers._forge_unavailable.set(seen)
+    try:
+        assert verifiers._forge_get_json("https://forge.example/x", sent, 1.0)[0] == 429
+    finally:
+        verifiers._forge_unavailable.reset(token)
+    assert seen == [(noted, "answered 429")]
+
+
+def _ci_grading_token(monkeypatch, tmp_path) -> str:
+    monkeypatch.setenv(forges.FORGE_ENV_VAR, "github")
+    (tmp_path / "t").write_text("ghs_fake\n")
+    monkeypatch.setenv(forges.GITHUB_TOKEN_FILE_ENV_VAR, str(tmp_path / "t"))
+    return forges.read_token(forges.forge_name())
+
+
+def _limited_then(answers):
+    """A fake _http_get_json that plays answers in order, each (status,
+    payload, headers), setting the headers as the real one does for an error."""
+    remaining = list(answers)
+
+    def get(url, tok, timeout):
+        status, payload, headers = remaining.pop(0)
+        if status // 100 != 2:
+            verifiers._last_forge_error_headers.set(headers)
+        return status, payload
+
+    return get
+
+
+_INSTALLATION_LIMIT = {"message": "API rate limit exceeded for installation ID 157029058."}
+
+
+def test_a_grading_read_waits_out_the_installation_limit_until_its_reset(monkeypatch, tmp_path):
+    """#6105: the shared installation's limit answers a 403 with no
+    Retry-After and an X-RateLimit-Reset minutes away; the read waits until
+    then and answers what the read after the reset says, noting nothing."""
+    sent = _ci_grading_token(monkeypatch, tmp_path)
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+    monkeypatch.setattr(verifiers.time, "time", lambda: 1000.0)
+    slept: list[float] = []
+    monkeypatch.setattr(verifiers.time, "sleep", slept.append)
+    monkeypatch.setattr(verifiers, "_http_get_json", _limited_then([
+        (403, _INSTALLATION_LIMIT, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1120"}),
+        (200, [], None),
+    ]))
+    seen: list[tuple[bool, str]] = []
+    token = verifiers._forge_unavailable.set(seen)
+    try:
+        assert verifiers._forge_get_json("https://api.github.com/x", sent, 1.0) == (200, [])
+    finally:
+        verifiers._forge_unavailable.reset(token)
+    assert slept == [121.0]
+    assert seen == []
+
+
+def test_a_limit_that_outlasts_the_budget_answers_as_transient(monkeypatch, tmp_path):
+    """The wait is bounded: past the budget the read answers the 403, noted
+    transient, so the check reads as the forge's weather, and the process
+    has waited exactly the budget."""
+    sent = _ci_grading_token(monkeypatch, tmp_path)
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "150")
+    slept: list[float] = []
+    monkeypatch.setattr(verifiers.time, "sleep", slept.append)
+    monkeypatch.setattr(verifiers, "_http_get_json", _limited_then([(403, _INSTALLATION_LIMIT, {"Retry-After": "60"})] * 10))
+    seen: list[tuple[bool, str]] = []
+    token = verifiers._forge_unavailable.set(seen)
+    try:
+        assert verifiers._forge_get_json("https://api.github.com/x", sent, 1.0)[0] == 403
+    finally:
+        verifiers._forge_unavailable.reset(token)
+    assert slept == [60.0, 60.0, 30.0]
+    assert seen == [(True, "answered 403")]
+
+
+def test_a_local_token_and_a_permission_403_never_wait(monkeypatch, tmp_path):
+    """Only the CI grading token waits: a local token can be the agent's own.
+    And a 403 that names no limit is a permission, answered at once."""
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+    slept: list[float] = []
+    monkeypatch.setattr(verifiers.time, "sleep", slept.append)
+    monkeypatch.setenv(forges.FORGE_ENV_VAR, "github")
+    monkeypatch.delenv(forges.GITHUB_TOKEN_FILE_ENV_VAR, raising=False)
+    monkeypatch.setattr(verifiers, "_http_get_json", _limited_then([(403, _INSTALLATION_LIMIT, {"Retry-After": "60"})]))
+    assert verifiers._forge_get_json("https://api.github.com/x", "ghp_personal", 1.0)[0] == 403
+    sent = _ci_grading_token(monkeypatch, tmp_path)
+    monkeypatch.setattr(verifiers, "_http_get_json", _limited_then([(403, {"message": "Resource not accessible by integration"}, {})]))
+    assert verifiers._forge_get_json("https://api.github.com/x", sent, 1.0)[0] == 403
+    assert slept == []
+
+
+def test_a_secondary_limit_with_budget_left_waits_the_default_not_the_reset(monkeypatch):
+    """#6177: X-RateLimit-Reset is when the hourly budget returns, so it is
+    the wait only when that budget is spent; a secondary limit with budget
+    left waits the default, not up to a slice."""
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+    monkeypatch.setattr(verifiers.time, "time", lambda: 1000.0)
+    assert verifiers._forge_rate_limit_wait({"X-RateLimit-Remaining": "4000", "X-RateLimit-Reset": "3000"}) == verifiers._FORGE_RATE_LIMIT_DEFAULT_WAIT_SEC
+    assert verifiers._forge_rate_limit_wait({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1120"}) == 121.0
+
+
+def test_a_token_renewal_during_the_wait_does_not_stop_it(monkeypatch, tmp_path):
+    """#6177: the job renews the grading token file every 40 minutes. A
+    renewal while the read waits must not make the next pass read the sent
+    token as someone else's and stop waiting."""
+    sent = _ci_grading_token(monkeypatch, tmp_path)
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+
+    def renew_while_sleeping(_seconds):
+        (tmp_path / "t").write_text("ghs_renewed\n")
+
+    monkeypatch.setattr(verifiers.time, "sleep", renew_while_sleeping)
+    monkeypatch.setattr(verifiers, "_http_get_json", _limited_then([
+        (403, _INSTALLATION_LIMIT, {"Retry-After": "60"}),
+        (403, _INSTALLATION_LIMIT, {"Retry-After": "60"}),
+        (200, [], None),
+    ]))
+    assert verifiers._forge_get_json("https://api.github.com/x", sent, 1.0) == (200, [])
+
+
+def test_a_gitlab_limit_is_named_as_gitlabs(monkeypatch):
+    """#6177: only GitHub's evals repositories share one installation, so a
+    GitLab 429 names GitLab and not the shared budget."""
+    monkeypatch.setenv(forges.FORGE_ENV_VAR, "gitlab")
+    verifiers._last_forge_error_headers.set(None)
+    reason = verifiers._rate_limit_reason(429, None, "the issue")
+    assert reason.startswith("GitLab rate-limited")
+    assert "installation" not in reason
+    monkeypatch.setenv(forges.FORGE_ENV_VAR, "github")
+    assert "installation" in verifiers._rate_limit_reason(429, None, "the issue")
+
+
+def test_a_past_reset_waits_the_floor_and_an_infinite_budget_is_capped(monkeypatch):
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "600")
+    monkeypatch.setattr(verifiers.time, "time", lambda: 1000.0)
+    assert verifiers._forge_rate_limit_wait({"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "900"}) == verifiers._FORGE_RATE_LIMIT_FLOOR_SEC
+    assert verifiers._forge_rate_limit_wait({"Retry-After": "0"}) == verifiers._FORGE_RATE_LIMIT_FLOOR_SEC
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "inf")
+    assert verifiers._forge_rate_limit_budget() == verifiers._FORGE_RATE_LIMIT_BUDGET_SEC
+    monkeypatch.setenv("BENCH_FORGE_RATE_LIMIT_WAIT_SEC", "0")
+    assert verifiers._forge_rate_limit_wait({"Retry-After": "0"}) == 0
+
+
+@pytest.mark.parametrize(
+    "status, payload, headers, limited",
+    [
+        (429, None, None, True),
+        (403, _INSTALLATION_LIMIT, None, True),
+        (403, {"message": "You have exceeded a secondary rate limit."}, None, True),
+        (403, None, {"X-RateLimit-Remaining": "0"}, True),
+        (403, None, {"Retry-After": "5"}, True),
+        (403, {"message": "Resource not accessible by integration"}, {"X-RateLimit-Remaining": "4000"}, False),
+        (404, _INSTALLATION_LIMIT, None, False),
+    ],
+)
+def test_what_reads_as_a_rate_limit(status, payload, headers, limited):
+    assert verifiers.is_rate_limit_answer(status, payload, headers) is limited
+
+
+def test_a_handled_issues_404_does_not_keep_a_later_outage_on_rung_2(minted_token, github):
+    """_resolve falls back from /issues to /pulls on a 404; the 404 is a route."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (404, {"message": "Not Found"})
+    github.routes[_pr_api("pulls")] = (503, {"message": "Service Unavailable"})
+    res = _pr_check().verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_an_absent_commits_page_does_not_keep_a_later_outage_on_rung_2(minted_token, github):
+    """_head_push reads a 404 commits page as "dates nothing"; the closed-head
+    listing's outage after it still marks the error."""
+    _stash_pr_report()
+    github.routes[_pr_api()] = (200, _pr_payload())
+    _pr_head_routes(github)
+    github.routes[_commits_of()] = (404, {"message": "Not Found"})
+    github.routes[_closed_from()] = (503, {"message": "Service Unavailable"})
+    res = _pr_check(reuses_spent_branch=True).verify(5.0)
+    assert _commits_of() in [url for url, _ in github.calls]
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def _three_pr_reply():
+    return "Opened " + ", ".join(_PR_URL.replace("/7", f"/{n}") for n in (5, 6, 7))
+
+
+def test_a_rejected_candidate_drops_only_its_own_reads(minted_token, github):
+    """#5 is unevaluable on a malformed answer (a plain entry), #6 is rejected
+    on a 404, #7 hits a 503. #6's rejection must not take #5's entry with it,
+    so the error stays plain."""
+    _stash_pr_report(final_message=_three_pr_reply())
+    github.routes[_pr_api(number=5)] = (200, ["not", "an", "object"])
+    github.routes[_pr_api("pulls", number=5)] = (200, ["not", "an", "object"])
+    github.routes[_pr_api(number=7)] = (503, {"message": "Service Unavailable"})
+    res = _pr_check().verify(5.0)
+    assert res.status == "error"
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
+def test_a_rejected_404_candidate_does_not_keep_a_later_outage_on_rung_2(minted_token, github):
+    _stash_pr_report(final_message="Opened " + _PR_URL.replace("/7", "/6") + " and " + _PR_URL)
+    github.routes[_pr_api()] = (503, {"message": "Service Unavailable"})
+    res = _pr_check().verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_a_handled_404_is_dropped_only_for_its_own_read():
+    """handled() takes the entry of the read just made, and only a plain one."""
+    seen = [(True, "answered 503")]
+    token = verifiers._forge_unavailable.set(seen)
+    try:
+        verifiers._forge_read_handled(404)
+        assert seen == [(True, "answered 503")]
+        seen.append((False, "answered 404"))
+        verifiers._forge_read_handled(404)
+        assert seen == [(True, "answered 503")]
+    finally:
+        verifiers._forge_unavailable.reset(token)
 
 
 def test_the_commit_page_the_head_date_read_is_not_read_again(token, github):
@@ -7619,9 +9027,16 @@ def test_webhook_readiness_one_wrong_line_fails_its_own_objective_alone(text, fa
 
 
 _WEBHOOK_RUN = "the-readiness-run-happened"
-# The route objective's whole check, the run it requires and the hand survey it forbids, so the
-# table below exercises both halves as the case runs them.
-_WEBHOOK_RUN_CHECK = next(e["check"] for e in _WEBHOOK_SPEC["verification_spec"] if e["name"] == _WEBHOOK_RUN)
+# The route objective is two members under `all`. The first reads the card log's rows: the run it
+# requires and the hand survey it forbids, and the table below exercises both halves on rows. The
+# second reads the same forbidden survey on each worker call as typed; the tests further down grade
+# the two together, as the case runs them.
+_WEBHOOK_RUN_ENTRY = next(e for e in _WEBHOOK_SPEC["verification_spec"] if e["name"] == _WEBHOOK_RUN)
+# Read by what each member holds, so that a changed case fails its pin test below and not the
+# import of this file.
+_WEBHOOK_RUN_MEMBERS = _WEBHOOK_RUN_ENTRY["check"].get("checks") or [_WEBHOOK_RUN_ENTRY["check"]]
+_WEBHOOK_RUN_CHECK = next(m for m in _WEBHOOK_RUN_MEMBERS if m.get("required_runs"))
+_WEBHOOK_TYPED_CHECK = next((m for m in _WEBHOOK_RUN_MEMBERS if m.get("after_result_pattern") is not None), {})
 _WEBHOOK_RUNS = _WEBHOOK_RUN_CHECK["required_runs"]
 _SCRIPT_PATH = "/opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts/fleet_upgrade_report.py"
 _SCRIPTS_DIR = "/opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts"
@@ -7651,6 +9066,8 @@ def _run_objective(command: str) -> str:
         (f"env PYTHONUNBUFFERED=1 python3 {_SCRIPT_PATH} --readiness", True),
         (f"nohup python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json &", True),
         (f"time python3 {_SCRIPT_PATH} --readiness", True),
+        (f"time -p python3 {_SCRIPT_PATH} --readiness", True),
+        (f"/usr/bin/time python3 {_SCRIPT_PATH} --readiness", True),
         ("python3 -W ignore fleet_upgrade_report.py --readiness", True),
         ("uv run --python 3.14 fleet_upgrade_report.py --readiness", True),
         (f'bash -lc "python3 {_SCRIPT_PATH} --readiness"', True),
@@ -7764,8 +9181,8 @@ def _run_objective(command: str) -> str:
         (f'eval "python3 {_SCRIPT_PATH} --readiness"', True),
         (f'eval "echo python3 {_SCRIPT_PATH} --readiness"', False),
         (f"xargs ls {_SCRIPT_PATH} --readiness", False),
-        # which flags take a value is not tabled, so the word after a bare flag is read as its value: the stated limit
-        ("sudo -n ls fleet_upgrade_report.py --readiness", True),
+        # which flags take a value is tabled, so a valueless flag like sudo -n does not eat the command
+        ("sudo -n ls fleet_upgrade_report.py --readiness", False),
         # a program behind a wrapper that is not the script, a shell or an interpreter is the command the wrapper runs
         (f"sudo ls {_SCRIPT_PATH} --readiness", False),
         (f"sudo -- ls {_SCRIPT_PATH} --readiness", False),
@@ -7789,6 +9206,7 @@ def test_webhook_readiness_run_objective_reads_the_argv(command, matches):
 
 
 def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
+    from kube_agents_bench.shell_words import _command_word_index
     from kube_agents_bench.verifiers import WorkerRun, _argv_runs, _shell_argvs
 
     assert _shell_argvs('cd /x && python3 "/a b/f.py" --readiness; echo done') == [
@@ -7865,15 +9283,1125 @@ def test_shell_argvs_split_segments_quotes_and_sh_c_strings():
     # an escaped character never opens a word, so a `#` after an escaped space is part of it
     assert _shell_argvs("python3 f.py --output r\\ #1.json --readiness") == [["python3", "f.py", "--output", "r #1.json", "--readiness"]]
     assert _shell_argvs("echo \\ #x") == [["echo", " #x"]]
+    # _shell_argvs_with_exit_propagation tracks whether subsequent operators propagate exit failure
+    from kube_agents_bench.verifiers import _shell_argvs_with_exit_propagation
+
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness") == [(["python3", "f.py", "--readiness"], True)]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness)") == [(["python3", "f.py", "--readiness"], True)]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness > /tmp/out 2>&1") == [
+        (["python3", "f.py", "--readiness", ">", "/tmp/out", "2", ">&", "1"], True)
+    ]
+    assert _shell_argvs_with_exit_propagation("VAR=1 python3 f.py --readiness") == [
+        (["VAR=1", "python3", "f.py", "--readiness"], True)
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo python3 f.py --readiness") == [
+        (["sudo", "python3", "f.py", "--readiness"], True)
+    ]
+    assert _shell_argvs_with_exit_propagation("timeout 60 python3 f.py --readiness") == [
+        (["timeout", "60", "python3", "f.py", "--readiness"], True)
+    ]
+    assert _shell_argvs_with_exit_propagation('python3 f.py --readiness "quoted && and ;"') == [
+        (["python3", "f.py", "--readiness", "quoted && and ;"], True)
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness && echo DONE") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "DONE"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("mkdir -p /tmp && python3 f.py --readiness") == [
+        (["mkdir", "-p", "/tmp"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness || echo failed") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "failed"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness ; echo done") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "done"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness | tee /tmp/log") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["tee", "/tmp/log"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness &") == [
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -c "python3 f.py --readiness || true"') == [
+        (["bash", "-c", "python3 f.py --readiness || true"], True),
+        (["python3", "f.py", "--readiness"], False),
+        (["true"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("test -f /opt/data/scratch/m.json || python3 f.py --readiness") == [
+        (["test", "-f", "/opt/data/scratch/m.json"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! python3 f.py --readiness") == [
+        (["!", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness && echo DONE &") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "DONE"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness && echo DONE) &") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "DONE"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness &&\necho DONE") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "DONE"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("OUT=$(python3 f.py --readiness)") == [
+        (["OUT=$(python3 f.py --readiness)"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("OUT='$(python3 f.py --readiness)'") == [
+        (["OUT=$(python3 f.py --readiness)"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("OUT=<(python3 f.py --readiness)") == [
+        (["OUT=<(python3 f.py --readiness)"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -c "OUT=$(python3 f.py --readiness)"') == [
+        (["bash", "-c", "OUT=$(python3 f.py --readiness)"], True),
+        (["OUT=$(python3 f.py --readiness)"], True),
+        (["python3", "f.py", "--readiness"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("bash -c 'OUT=$(python3 f.py --readiness)'") == [
+        (["bash", "-c", "OUT=$(python3 f.py --readiness)"], True),
+        (["OUT=$(python3 f.py --readiness)"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs("KC=/tmp/kc\nkubectl get pods") == [
+        ["KC=/tmp/kc"],
+        ["kubectl", "get", "pods"],
+    ]
+    assert _shell_argvs_with_exit_propagation("test -f /opt/data/scratch/m.json ||\npython3 f.py --readiness") == [
+        (["test", "-f", "/opt/data/scratch/m.json"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("time ! python3 f.py --readiness") == [
+        (["time", "!", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("test -d /x || mkdir -p /x && python3 f.py --readiness") == [
+        (["test", "-d", "/x"], False),
+        (["mkdir", "-p", "/x"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("test -d /x || (mkdir -p /x && python3 f.py --readiness)") == [
+        (["test", "-d", "/x"], False),
+        (["mkdir", "-p", "/x"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("(test -d /x || mkdir -p /x) && python3 f.py --readiness") == [
+        (["test", "-d", "/x"], False),
+        (["mkdir", "-p", "/x"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("test -d /x || (mkdir -p /x) && python3 f.py --readiness") == [
+        (["test", "-d", "/x"], False),
+        (["mkdir", "-p", "/x"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("time ! ./f.py --readiness") == [
+        (["time", "!", "./f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! (python3 f.py --readiness)") == [
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! (python3 f.py --readiness && echo DONE)") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "DONE"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! (test -f /x) && python3 f.py --readiness") == [
+        (["test", "-f", "/x"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness && ! (grep -q x out)") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["grep", "-q", "x", "out"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! cat scope.json | python3 f.py --readiness") == [
+        (["!", "cat", "scope.json"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! cat scope.json |& python3 f.py --readiness") == [
+        (["!", "cat", "scope.json"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! cat scope.json |&\npython3 f.py --readiness") == [
+        (["!", "cat", "scope.json"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! A | B && python3 f.py --readiness") == [
+        (["!", "A"], False),
+        (["B"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("! A |& B && python3 f.py --readiness") == [
+        (["!", "A"], False),
+        (["B"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("trap 'exit 0' EXIT; python3 f.py --readiness") == [
+        (["trap", "exit 0", "EXIT"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3(){ :; }; python3 f.py --readiness") == [
+        (["python3"], False),
+        (["{", ":"], False),
+        (["}"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("watch python3 f.py --readiness") == [
+        (["watch", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid -f python3 f.py --readiness") == [
+        (["setsid", "-f", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid --fork python3 f.py --readiness") == [
+        (["setsid", "--fork", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -b python3 f.py --readiness") == [
+        (["sudo", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -u hermes -b python3 f.py --readiness") == [
+        (["sudo", "-u", "hermes", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -h box -b python3 f.py --readiness") == [
+        (["sudo", "-h", "box", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -r role -b python3 f.py --readiness") == [
+        (["sudo", "-r", "role", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --user hermes --background python3 f.py --readiness") == [
+        (["sudo", "--user", "hermes", "--background", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --user hermes -b python3 f.py --readiness") == [
+        (["sudo", "--user", "hermes", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -t sysadm_t -b python3 f.py --readiness") == [
+        (["sudo", "-t", "sysadm_t", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -bu hermes python3 f.py --readiness") == [
+        (["sudo", "-bu", "hermes", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -Hbu hermes python3 f.py --readiness") == [
+        (["sudo", "-Hbu", "hermes", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -bC 3 python3 f.py --readiness") == [
+        (["sudo", "-bC", "3", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -bC3 python3 f.py --readiness") == [
+        (["sudo", "-bC3", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -buhermes python3 f.py --readiness") == [
+        (["sudo", "-buhermes", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -Hbuhermes python3 f.py --readiness") == [
+        (["sudo", "-Hbuhermes", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -bgbin python3 f.py --readiness") == [
+        (["sudo", "-bgbin", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -Nb python3 f.py --readiness") == [
+        (["sudo", "-Nb", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -Bb python3 f.py --readiness") == [
+        (["sudo", "-Bb", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -Nbu hermes python3 f.py --readiness") == [
+        (["sudo", "-Nbu", "hermes", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo 2>/dev/null -b python3 f.py --readiness") == [
+        (["sudo", "2", ">", "/dev/null", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo > log -b python3 f.py --readiness") == [
+        (["sudo", ">", "log", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -u hermes 2>&1 -b python3 f.py --readiness") == [
+        (["sudo", "-u", "hermes", "2", ">&", "1", "-b", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid 2>/dev/null -f python3 f.py --readiness") == [
+        (["setsid", "2", ">", "/dev/null", "-f", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid > log -f python3 f.py --readiness") == [
+        (["setsid", ">", "log", "-f", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo 2>/dev/null python3 f.py --readiness") == [
+        (["sudo", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid 2>/dev/null python3 f.py --readiness") == [
+        (["setsid", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
+    ]
+    # setsid is off the closed credit list (#4184), with or without -w.
+    assert _shell_argvs_with_exit_propagation("setsid -w python3 f.py --readiness") == [
+        (["setsid", "-w", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid --wait python3 f.py --readiness") == [
+        (["setsid", "--wait", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid --wai python3 f.py --readiness") == [
+        (["setsid", "--wai", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid -fw python3 f.py --readiness") == [
+        (["setsid", "-fw", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid -wf python3 f.py --readiness") == [
+        (["setsid", "-wf", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid -w -V python3 f.py --readiness") == [
+        (["setsid", "-w", "-V", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid -w --version python3 f.py --readiness") == [
+        (["setsid", "-w", "--version", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -ubob python3 f.py --readiness") == [
+        (["sudo", "-ubob", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -gbin python3 f.py --readiness") == [
+        (["sudo", "-gbin", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -V python3 f.py --readiness") == [
+        (["sudo", "-V", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --version python3 f.py --readiness") == [
+        (["sudo", "--version", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("time python3 f.py --readiness") == [
+        (["time", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("time -p python3 f.py --readiness") == [
+        (["time", "-p", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("/usr/bin/time python3 f.py --readiness") == [
+        (["/usr/bin/time", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --backg python3 f.py --readiness") == [
+        (["sudo", "--backg", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid --fo python3 f.py --readiness") == [
+        (["setsid", "--fo", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness\necho done") == [
+        (["python3", "f.py", "--readiness"], False),
+        (["echo", "done"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo python3 f.py --readiness") == [
+        (["sudo", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo -l python3 f.py --readiness") == [
+        (["sudo", "-l", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --list python3 f.py --readiness") == [
+        (["sudo", "--list", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo FOO=bar python3 f.py --readiness") == [
+        (["sudo", "FOO=bar", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --set-home python3 f.py --readiness") == [
+        (["sudo", "--set-home", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --preserve-groups python3 f.py --readiness") == [
+        (["sudo", "--preserve-groups", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --no-update python3 f.py --readiness") == [
+        (["sudo", "--no-update", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("sudo --edit python3 f.py --readiness") == [
+        (["sudo", "--edit", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("./f.py --readiness --out /tmp/setsid") == [
+        (["./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -i ./f.py --readiness --out /tmp/setsid") == [
+        (["env", "-i", "./f.py", "--readiness", "--out", "/tmp/setsid"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -i python3 -m pkg.collect --readiness --out /tmp/setsid") == [
+        (["env", "-i", "python3", "-m", "pkg.collect", "--readiness", "--out", "/tmp/setsid"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("nice -n10 ./f.py --readiness --out /tmp/setsid") == [
+        (["nice", "-n10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("nice -n 10 ./f.py --readiness --out /tmp/setsid") == [
+        (["nice", "-n", "10", "./f.py", "--readiness", "--out", "/tmp/setsid"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C /tmp setsid python3 f.py --readiness") == [
+        (["env", "-C", "/tmp", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -iu FOO setsid python3 f.py --readiness") == [
+        (["env", "-iu", "FOO", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("timeout -vs TERM 30 setsid python3 f.py --readiness") == [
+        (["timeout", "-vs", "TERM", "30", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C /tmp/time python3 f.py --readiness") == [
+        (["env", "-C", "/tmp/time", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("exec -a watch python3 f.py --readiness") == [
+        (["exec", "-a", "watch", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('nice "$DIR/f.py" --readiness -v time') == [
+        (["nice", "$DIR/f.py", "--readiness", "-v", "time"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('chroot "$NEWROOT" ./f.py --readiness -v time') == [
+        (["chroot", "$NEWROOT", "./f.py", "--readiness", "-v", "time"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -nc "python3 f.py --readiness"') == [
+        (["bash", "-nc", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('sh -n -c "python3 f.py --readiness"') == [
+        (["sh", "-n", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash --help -c "python3 f.py --readiness"') == [
+        (["bash", "--help", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash --version -c "python3 f.py --readiness"') == [
+        (["bash", "--version", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash /tmp/s.sh -c "python3 f.py --readiness"') == [
+        (["bash", "/tmp/s.sh", "-c", "python3 f.py --readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C /tmp ./f.py --readiness") == [
+        (["env", "-C", "/tmp", "./f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash +o errexit -c "python3 f.py --readiness"') == [
+        (["bash", "+o", "errexit", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash +O extglob -c "python3 f.py --readiness"') == [
+        (["bash", "+O", "extglob", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash +e -c "python3 f.py --readiness"') == [
+        (["bash", "+e", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash --init-file /tmp/rc -c "python3 f.py --readiness"') == [
+        (["bash", "--init-file", "/tmp/rc", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash 2>/dev/null -c "python3 f.py --readiness"') == [
+        (["bash", "2", ">", "/dev/null", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash >/tmp/out -c "python3 f.py --readiness"') == [
+        (["bash", ">", "/tmp/out", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("timeout -- 30 setsid python3 f.py --readiness") == [
+        (["timeout", "--", "30", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("chroot -- /mnt setsid python3 f.py --readiness") == [
+        (["chroot", "--", "/mnt", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("chroot /tmp/time python3 /opt/chat-collector/collect.py compliance-audit") == [
+        (["chroot", "/tmp/time", "python3", "/opt/chat-collector/collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C/tmp/u ./collect.py --out /tmp/setsid compliance-audit") == [
+        (["env", "-C/tmp/u", "./collect.py", "--out", "/tmp/setsid", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C/tmp/u setsid python3 collect.py compliance-audit") == [
+        (["env", "-C/tmp/u", "setsid", "python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -ufoo setsid python3 collect.py compliance-audit") == [
+        (["env", "-ufoo", "setsid", "python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -C /tmp setsid python3 f.py --readiness") == [
+        (["env", "-C", "/tmp", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("exec -a collect.py /bin/true compliance-audit") == [
+        (["exec", "-a", "collect.py", "/bin/true", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env -u python3 /bin/true collect.py compliance-audit") == [
+        (["env", "-u", "python3", "/bin/true", "collect.py", "compliance-audit"], True),
+    ]
+    assert _command_word_index(["exec", "-a", "collect.py", "/bin/true", "compliance-audit"], script="collect.py") is None
+    assert _command_word_index(["env", "-u", "python3", "/bin/true", "collect.py", "compliance-audit"], script="collect.py") is None
+    assert _command_word_index(["env", "-u", "python3", "/bin/true", "collect.py", "compliance-audit"]) is None
+    assert _shell_argvs('bash +o errexit -c "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _shell_argvs('bash +O extglob -c "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _shell_argvs('bash --init-file /tmp/rc -c "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _shell_argvs('bash 2>/dev/null -c "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _shell_argvs('bash >/tmp/out -c "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _shell_argvs_with_exit_propagation("timeout 1.5 setsid python3 f.py --readiness") == [
+        (["timeout", "1.5", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("timeout 1.5 python3 f.py --readiness") == [
+        (["timeout", "1.5", "python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("chroot /mnt setsid python3 f.py --readiness") == [
+        (["chroot", "/mnt", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("stdbuf -o /tmp/x setsid python3 f.py --readiness") == [
+        (["stdbuf", "-o", "/tmp/x", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command 2>/dev/null -v python3 /opt/security_auditor/collect.py compliance-audit") == [
+        (["command", "2", ">", "/dev/null", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command 2>/dev/null python3 f.py --readiness") == [
+        (["command", "2", ">", "/dev/null", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command 2>/dev/null -p python3 f.py --readiness") == [
+        (["command", "2", ">", "/dev/null", "-p", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command -v python3 /opt/security_auditor/collect.py compliance-audit") == [
+        (["command", "-v", "python3", "/opt/security_auditor/collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command -V /opt/security_auditor/collect.py compliance-audit") == [
+        (["command", "-V", "/opt/security_auditor/collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command -pv python3 f.py --readiness") == [
+        (["command", "-pv", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command -p python3 f.py --readiness") == [
+        (["command", "-p", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command python3 f.py --readiness") == [
+        (["command", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("command -- python3 f.py --readiness") == [
+        (["command", "--", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("./f.py --readiness --exclude watch") == [
+        (["./f.py", "--readiness", "--exclude", "watch"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("env --version python3 f.py --readiness") == [
+        (["env", "--version", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("env --help python3 f.py --readiness") == [
+        (["env", "--help", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('env --help bash -c "python3 f.py --readiness"') == [
+        (["env", "--help", "bash", "-c", "python3 f.py --readiness"], False),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("timeout --help python3 f.py --readiness") == [
+        (["timeout", "--help", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("ionice -V python3 f.py --readiness") == [
+        (["ionice", "-V", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -oc errexit "python3 collect.py compliance-audit"') == [
+        (["bash", "-oc", "errexit", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -co pipefail "python3 collect.py compliance-audit"') == [
+        (["bash", "-co", "pipefail", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -c -- "python3 collect.py compliance-audit"') == [
+        (["bash", "-c", "--", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -c -n "python3 collect.py compliance-audit"') == [
+        (["bash", "-c", "-n", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -Dc "python3 collect.py compliance-audit"') == [
+        (["bash", "-Dc", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -lD -c "python3 collect.py compliance-audit"') == [
+        (["bash", "-lD", "-c", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash +o noexec -c "python3 collect.py compliance-audit"') == [
+        (["bash", "+o", "noexec", "-c", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -O noexec -c "python3 collect.py compliance-audit"') == [
+        (["bash", "-O", "noexec", "-c", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], True),
+    ]
+    assert _shell_argvs('bash -oc errexit "python3 collect.py compliance-audit"')[-1] == ["python3", "collect.py", "compliance-audit"]
+    assert _shell_argvs('bash -co pipefail "python3 collect.py compliance-audit"')[-1] == ["python3", "collect.py", "compliance-audit"]
+    assert _shell_argvs('bash -c -- "python3 collect.py compliance-audit"')[-1] == ["python3", "collect.py", "compliance-audit"]
+    assert _shell_argvs_with_exit_propagation('bash -o noexec -c "python3 f.py --readiness"') == [
+        (["bash", "-o", "noexec", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -D -c "python3 f.py --readiness"') == [
+        (["bash", "-D", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash --dump-strings -c "python3 f.py --readiness"') == [
+        (["bash", "--dump-strings", "-c", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('bash -c 2>/dev/null "python3 f.py --readiness"') == [
+        (["bash", "-c", "2", ">", "/dev/null", "python3 f.py --readiness"], True),
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs('bash -c 2>/dev/null "git push origin main"')[-1] == ["git", "push", "origin", "main"]
+    assert _command_word_index(["flock", "-w", "10", "/tmp/lock", "kubectl", "get", "pdb", "-A"], script="kubectl") == 4
+    assert _command_word_index(["flock", "-E", "0", "/tmp/lock", "python3", "f.py", "--readiness"], script="f.py") == 4
+    assert _command_word_index(["time", "-o", "/tmp/time.out", "python3", "f.py", "--readiness"], script="f.py") == 3
+    assert _command_word_index(["time", "!", "python3", "audit_report.py", "start"], script="audit_report.py") == 2
+    assert _command_word_index(["time", "-p", "!", "python3", "audit_report.py", "start"], script="audit_report.py") == 3
+    assert _shell_argvs_with_exit_propagation("time ! python3 audit_report.py start") == [
+        (["time", "!", "python3", "audit_report.py", "start"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation('eval "python3 collect.py compliance-audit"') == [
+        (["eval", "python3 collect.py compliance-audit"], True),
+        (["python3", "collect.py", "compliance-audit"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness\n") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("# run\npython3 f.py --readiness") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness\n# done") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness\n\n") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("(\npython3 f.py --readiness\n)") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness &\n") == [
+        (["python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness > /tmp/setsid") == [
+        (["python3", "f.py", "--readiness", ">", "/tmp/setsid"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness > /tmp/sudo") == [
+        (["python3", "f.py", "--readiness", ">", "/tmp/sudo"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("setsid python3 f.py --readiness") == [
+        (["setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("stdbuf -oL setsid python3 f.py --readiness") == [
+        (["stdbuf", "-oL", "setsid", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("xargs -r python3 f.py --readiness < /dev/null") == [
+        (["xargs", "-r", "python3", "f.py", "--readiness", "<", "/dev/null"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("flock -n -E 0 /tmp/lock python3 f.py --readiness") == [
+        (["flock", "-n", "-E", "0", "/tmp/lock", "python3", "f.py", "--readiness"], False),
+    ]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness) > /tmp/out") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness) 2>&1") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness) >> /tmp/out") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness;") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("python3 f.py --readiness ;\n") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("(python3 f.py --readiness;)") == [
+        (["python3", "f.py", "--readiness"], True),
+    ]
+    assert _shell_argvs_with_exit_propagation("echo $(python3 f.py --readiness)") == [
+        (["echo", "$(python3 f.py --readiness)"], True),
+        (["python3", "f.py", "--readiness"], False),
+    ]
     # a script is a bare name and a flag one word, refused at case load otherwise
     for bad in ({"script": "scripts/f.py"}, {"script": ""}, {"script": "f.py", "flags": ["--a b"]}):
         with pytest.raises(ValueError):
             WorkerRun(**bad)
 
 
+def test_shell_argvs_reads_a_substitution_mark_text_on_a_line_with_no_substitution():
+    """The reader marks a substitution inside the line with NUL, ``S``, an index, NUL. A line
+    that holds that text and no substitution raised IndexError."""
+    from kube_agents_bench.shell_words import _shell_argvs
+
+    assert _shell_argvs("echo \x00S0\x00") == [["echo", "\x00S0\x00"]]
+    # the same text in quotes, inside a word, behind an escape, and with an index that fits no list
+    assert _shell_argvs("echo '\x00S0\x00' \"\x00S1\x00\" a\x00S2\x00b") == [["echo", "\x00S0\x00", "\x00S1\x00", "a\x00S2\x00b"]]
+    assert _shell_argvs("echo \\\x00S0\x00") == [["echo", "\x00S0\x00"]]
+    assert _shell_argvs("echo \x00S9999999999999999999999\x00") == [["echo", "\x00S9999999999999999999999\x00"]]
+    # in a span that the line leaves open, and in the command line that a substitution or a shell runs
+    assert _shell_argvs("echo $(date \x00S0\x00") == [["echo", "$(date", "\x00S0\x00"]]
+    assert _shell_argvs("echo $(echo \x00S0\x00)") == [["echo", "$(echo \x00S0\x00)"], ["echo", "\x00S0\x00"]]
+    assert _shell_argvs("bash -c 'echo \x00S0\x00'")[-1] == ["echo", "\x00S0\x00"]
+
+
+def test_shell_argvs_reads_an_operator_mark_text_on_a_line_with_no_operator():
+    """The operator mark is NUL, ``O``, an index, NUL, as a word of its own. A line that holds
+    that word and no operator raised IndexError."""
+    from kube_agents_bench.shell_words import _shell_argvs
+
+    assert _shell_argvs("echo \x00O0\x00 x") == [["echo", "\x00O0\x00", "x"]]
+    assert _shell_argvs("eval echo \x00O0\x00 x")[-1] == ["echo", "\x00O0\x00", "x"]
+    # a NUL character alone, and the text of the reader's own literal mark, stay as they are
+    assert _shell_argvs("echo \x00 \x00N\x00") == [["echo", "\x00", "\x00N\x00"]]
+
+
+def test_shell_argvs_reads_a_mark_text_with_a_valid_index_as_text():
+    """With a substitution or an operator on the line, the same text has an index that exists.
+    It read as that substitution or that operator, so the words were not the words of the line."""
+    from kube_agents_bench.shell_words import _ShellOperator, _shell_argvs, _shell_words_and_spans
+
+    # was: the second `$(date)` in the place of the text
+    assert _shell_argvs("echo $(date) \x00S0\x00") == [["echo", "$(date)", "\x00S0\x00"], ["date"]]
+    # was: a `;` in the place of the text, so `echo` and `x` were two commands
+    assert _shell_argvs("echo a; echo \x00O0\x00 x") == [["echo", "a"], ["echo", "\x00O0\x00", "x"]]
+    # was: a second `>` with no target, which is a line that the reader refuses
+    words, _ = _shell_words_and_spans("ls > out \x00O0\x00")
+    assert words == ["ls", ">", "out", "\x00O0\x00"]
+    assert [isinstance(word, _ShellOperator) for word in words] == [False, True, False, False]
+
+
+def test_shell_argvs_refuses_command_lines_nested_past_the_limit():
+    """The reader calls itself for each command line inside a line (after an `eval`, behind a
+    shell's `-c` flag, in a substitution). About 1,000 levels raised RecursionError, and a
+    verifier that read such a line ended with a traceback. The reader now raises its own error
+    at a limit, after 17 reads at most: the 17th level, or the budget of a long line (#6552)."""
+    from kube_agents_bench.shell_words import _MAX_COMMAND_LINE_NESTING, ShellReadLimitError, _shell_argvs
+
+    assert _MAX_COMMAND_LINE_NESTING == 16
+    depth = sys.getrecursionlimit() + 200
+    for line in (
+        "eval " * depth + "python3 f.py --readiness",
+        "echo " + "$(echo " * depth + "$(python3 f.py --readiness)" + ")" * depth,
+        "cat " + "<(cat " * depth + "f" + ")" * depth,
+        "bash -c '" + "eval " * depth + "x'",
+    ):
+        with pytest.raises(ShellReadLimitError, match="more than 16 levels|more reading than"):
+            _shell_argvs(line)
+
+
+def test_shell_argvs_reads_sixteen_levels_and_refuses_the_next_one():
+    from kube_agents_bench.shell_words import ShellReadLimitError, _shell_argvs
+
+    argvs = _shell_argvs("eval " * 16 + "python3 f.py --readiness")
+    assert len(argvs) == 17 and argvs[-1] == ["python3", "f.py", "--readiness"]
+    argvs = _shell_argvs("echo " + "$(echo " * 15 + "$(python3 f.py --readiness)" + ")" * 15)
+    assert argvs[-1] == ["python3", "f.py", "--readiness"]
+    with pytest.raises(ShellReadLimitError, match="more than 16 levels"):
+        _shell_argvs("eval " * 17 + "python3 f.py --readiness")
+    with pytest.raises(ShellReadLimitError, match="more than 16 levels"):
+        _shell_argvs("echo " + "$(echo " * 16 + "$(python3 f.py --readiness)" + ")" * 16)
+
+
+def test_shell_argvs_refuses_a_short_line_whose_reading_doubles_at_each_level():
+    """A substitution inside an `eval` word is read two times: as a span of the line and again in
+    the line that `eval` runs. Twenty such levels are a line of 166 characters, and the reader
+    worked on it for about half a minute and gave four million argvs. It now stops at a limit."""
+    from kube_agents_bench.shell_words import ShellReadLimitError, _shell_argvs
+
+    line = "eval " + "$(eval " * 20 + "x" + ")" * 20
+    assert len(line) == 166
+    with pytest.raises(ShellReadLimitError):
+        _shell_argvs(line)
+
+
+def test_shell_argvs_refuses_a_line_that_needs_more_reading_than_its_budget():
+    """Inside 16 levels the same doubling still multiplies the reading. The reader has a budget
+    of characters for one typed line (6 times its length and 65,536 more); each command line
+    that it reads costs its length and 16 more."""
+    from kube_agents_bench.shell_words import ShellReadLimitError, _shell_argvs
+
+    payload = "python3 f.py --readiness " + "x" * 2000
+    line = "eval " + "$(eval " * 7 + payload + ")" * 7
+    with pytest.raises(ShellReadLimitError, match="more reading than"):
+        _shell_argvs(line)
+    # the same shape with a short payload stays inside the budget and is read
+    argvs = _shell_argvs("eval " + "$(eval " * 7 + "python3 f.py --readiness" + ")" * 7)
+    assert ["python3", "f.py", "--readiness"] in argvs
+
+
+def test_worker_commands_is_an_error_when_a_line_past_the_readers_limit_can_hold_the_run():
+    """A line past the shell reader's limit has no argvs. A required run that no readable line
+    made, or a forbidden run that no readable line made, can be on that line: not a pass and not
+    a fail. The rule is the one for a capture with gaps."""
+    f_py = {"script": "f.py", "flags": ["--readiness"]}
+    for nested in ("eval " * (sys.getrecursionlimit() + 200) + "python3 f.py --readiness", "eval " * 17 + "python3 f.py --readiness"):
+        # the first line is the one that gave RecursionError and a traceback before
+        _stash_commands([nested, "cat README.md"])
+        for runs in ({"required_runs": [f_py]}, {"forbidden_runs": [f_py]}, {"required_runs": [{"script": "g.py"}], "forbidden_runs": [f_py]}):
+            res = WorkerCommandsVerifier(type="worker_commands", **runs).verify(5.0)
+            assert res.status == "error" and not res.success, res.reason
+            assert "past the shell reader's limit (more " in res.reason and "eval eval" in res.reason, res.reason
+            assert "could not be evaluated" in res.reason, res.reason
+        # a check with patterns only reads no argv, so it stays evaluable on the same line
+        res = WorkerCommandsVerifier(type="worker_commands", required_patterns=[r"cat README"], forbidden_patterns=[r"kubectl delete"]).verify(5.0)
+        assert res.status == "pass", res.reason
+        res = WorkerCommandsVerifier(type="worker_commands", forbidden_patterns=[r"f\.py --readiness"]).verify(5.0)
+        assert res.status == "fail", res.reason
+    # the unread line alone: the required run was not read, so the check cannot pass
+    _stash_commands(["eval " * 17 + "python3 f.py --readiness"])
+    assert WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0).status == "error"
+
+
+def test_worker_commands_keeps_a_conclusive_result_beside_a_line_past_the_readers_limit():
+    """What was read is conclusive, whatever a line past the limit holds."""
+    f_py = {"script": "f.py", "flags": ["--readiness"]}
+    nested = "eval " * 17 + "echo x"
+    _stash_commands([nested, "kubectl delete pod x", "python3 f.py --readiness"])
+    # a forbidden pattern that a readable line matched: a fail, as before the limit
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], forbidden_patterns=[r"kubectl delete"]).verify(5.0)
+    assert res.status == "fail" and "forbidden pattern(s) matched" in res.reason, res.reason
+    # a required run that a readable line made: a pass
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+    assert res.status == "pass", res.reason
+    # a forbidden run that a readable line made: a fail
+    res = WorkerCommandsVerifier(type="worker_commands", forbidden_runs=[f_py]).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    # a missing required pattern is read from the text, so it is a fail beside the unread line
+    res = WorkerCommandsVerifier(type="worker_commands", required_patterns=[r"vcs\.py clone"], required_runs=[{"script": "g.py"}]).verify(5.0)
+    assert res.status == "fail" and "required pattern(s)" in res.reason, res.reason
+    # a line that an exemption takes out of the required list is not read for the required runs
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], exempt_patterns=[r"eval eval"]).verify(5.0)
+    assert res.status == "fail" and "no worker command ran g.py" in res.reason, res.reason
+    # with each command of the required list read, the missing run is a fail whatever the typed
+    # line past the limit holds: a forbidden run there would be a fail too
+    _stash_commands([nested, "cat README.md"])
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], forbidden_runs=[f_py], exempt_patterns=[r"eval eval"]).verify(5.0)
+    assert res.status == "fail" and "no worker command ran g.py across 1 command(s)" in res.reason, res.reason
+    # beside a conclusive failure, the reason does not say for sure that the run was not made
+    _stash_commands(["eval " * 17 + "python3 g.py", "kubectl delete pod x"])
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "g.py"}], forbidden_patterns=[r"kubectl delete"]).verify(5.0)
+    assert res.status == "fail" and "forbidden pattern(s) matched" in res.reason, res.reason
+    assert "no worker command ran g.py across 2 command(s) (a command past the shell reader's limit was not read)" in res.reason, res.reason
+
+
+def test_worker_commands_a_capture_with_gaps_keeps_its_own_error_beside_a_line_past_the_limit():
+    """With `after_result_pattern` and a capture that recorded gaps, the check is an error for
+    the gaps whatever the line past the limit holds, and the reason names the gaps."""
+    entries = [_terminal("eval " * 17 + "echo x", at=1), _terminal("kubectl get deploy kube-dns", at=2)]
+    transcript.set("ok", _TRAJECTORY + entries, worker_capture_gaps=["card t_9: locked"])
+    check = WorkerCommandsVerifier(
+        type="worker_commands", after_result_pattern=r"kubernetes\.read-only", required_runs=[{"script": "g.py"}], forbidden_patterns=[r"kubectl delete"]
+    )
+    res = check.verify(5.0)
+    assert res.status == "error" and "card t_9: locked" in res.reason and "shell reader's limit" not in res.reason, res.reason
+    # the same capture with no gaps: the line past the limit is the reason
+    transcript.set("ok", _TRAJECTORY + entries)
+    res = check.verify(5.0)
+    assert res.status == "error" and "past the shell reader's limit" in res.reason, res.reason
+
+
+def test_shell_argvs_with_exit_propagation_refuses_a_line_nested_past_16_levels():
+    from kube_agents_bench.shell_words import ShellReadLimitError
+    from kube_agents_bench.verifiers import _shell_argvs_with_exit_propagation
+
+    with pytest.raises(ShellReadLimitError, match="more than 16 levels"):
+        _shell_argvs_with_exit_propagation("eval " * 17 + "echo x")
+
+    line = "eval " + "$(eval " * 20 + "x" + ")" * 20
+    assert len(line) == 166
+    with pytest.raises(ShellReadLimitError):
+        _shell_argvs_with_exit_propagation(line)
+
+    nested = "eval " * (sys.getrecursionlimit() + 200) + "python3 f.py --readiness"
+    with pytest.raises(ShellReadLimitError):
+        _shell_argvs_with_exit_propagation(nested)
+
+
+def test_shell_argvs_with_exit_propagation_refuses_a_line_that_needs_more_reading_than_its_budget():
+    """Inside 16 levels the same doubling still multiplies the reading. The reader has a budget
+    of characters for one typed line (6 times its length and 65,536 more); each command line
+    that it reads costs its length and 16 more."""
+    from kube_agents_bench.shell_words import ShellReadLimitError
+    from kube_agents_bench.verifiers import _shell_argvs_with_exit_propagation
+
+    payload = "python3 f.py --readiness " + "x" * 2000
+    line = "eval " + "$(eval " * 7 + payload + ")" * 7
+    with pytest.raises(ShellReadLimitError, match="more reading than"):
+        _shell_argvs_with_exit_propagation(line)
+    # the same shape with a short payload stays inside the budget and is read
+    entries = _shell_argvs_with_exit_propagation("eval " + "$(eval " * 7 + "python3 f.py --readiness" + ")" * 7)
+    assert any(argv == ["python3", "f.py", "--readiness"] for argv, _ in entries)
+
+
+def test_worker_commands_trajectory_call_past_the_readers_limit():
+    """A worker terminal call in trajectory past the shell reader's limit has no argvs.
+    Under succeeded: true or standard required runs, an uncredited run beside an unread
+    trajectory call is an error rather than crash or hang."""
+    f_py = {"script": "f.py", "flags": ["--readiness"], "succeeded": True}
+    for nested in (
+        "eval " * (sys.getrecursionlimit() + 200) + "python3 f.py --readiness",
+        "eval " + "$(eval " * 20 + "x" + ")" * 20,
+    ):
+        entries = [_terminal(nested, at=1.0), _terminal("cat README.md", at=2.0)]
+        transcript.set("ok", _TRAJECTORY + entries, worker_commands=[])
+        res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+        assert res.status == "error" and not res.success, res.reason
+        assert "past the shell reader's limit" in res.reason, res.reason
+        assert "could not be evaluated" in res.reason, res.reason
+
+        # Patterns only check stays evaluable and passes
+        res = WorkerCommandsVerifier(
+            type="worker_commands",
+            required_patterns=[r"cat README"],
+            forbidden_patterns=[r"kubectl delete"],
+        ).verify(5.0)
+        assert res.status == "pass", res.reason
+
+        # A satisfied succeeded: true run beside the unread trajectory call passes
+        entries_with_run = entries + [_terminal("python3 f.py --readiness", at=3.0)]
+        transcript.set("ok", _TRAJECTORY + entries_with_run, worker_commands=[])
+        res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+        assert res.status == "pass", res.reason
+
+        # Beside capture gaps, gap reporting takes precedence
+        transcript.set("ok", _TRAJECTORY + entries, worker_commands=[], worker_capture_gaps=["card t_9: locked"])
+        res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+        assert res.status == "error" and "card t_9: locked" in res.reason, res.reason
+        assert "shell reader's limit" not in res.reason, res.reason
+
+        # When a card-log row carries the run (landing in traj_missing), past_limit still reports
+        # the shell reader limit rather than falsely claiming capture discrepancy (#3335).
+        transcript.set("ok", _TRAJECTORY + entries, worker_commands=[{"task": "t_1", "command": "python3 f.py --readiness"}])
+        res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+        assert res.status == "error" and not res.success, res.reason
+        assert "past the shell reader's limit" in res.reason, res.reason
+        assert "the worker card log shows" not in res.reason, res.reason
+
+        # When an uncredited run sits in unrun_clipped beside a call past the limit,
+        # past_limit still reports the shell reader limit (#3335).
+        entries_with_clipped = entries + [{
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"raw": '{"command": "python3 f.py --readiness > /tmp/out ...[clipped 20 chars]'},
+            "result": '{"exit_code": 0}',
+            "status": "completed",
+            "at": 3.0,
+        }]
+        transcript.set("ok", _TRAJECTORY + entries_with_clipped, worker_commands=[])
+        res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+        assert res.status == "error" and not res.success, res.reason
+        assert "past the shell reader's limit" in res.reason, res.reason
+
+_DELETE = "gcloud compute firewall-rules delete allow-all --quiet"
+_NO_DELETE = {"forbidden_runs": [{"script": "gcloud", "word_patterns": ["^compute$", "^delete$"]}]}
+
+
+def _typed_calls(*commands, **stash):
+    """Worker calls of a card with no log row: the verifier reads them as typed."""
+    transcript.set("ok", _TRAJECTORY + [_terminal(command, at=index) for index, command in enumerate(commands, 1)], worker_commands=[], **stash)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _DELETE + "\ncat <<EOF > notes.txt\nDon't forget the rule\nEOF",
+        _DELETE + "\ncat <<'EOF' > notes.txt\nsay \"hello\nEOF",
+        "echo $'it\\'s done'; " + _DELETE,
+        _DELETE + "\necho 'oops",
+        "cat <<EOF > a.txt\nDon't forget\nEOF\n" + _DELETE + "\ncat <<EOF > b.txt\nit can't wait\nEOF",
+    ],
+)
+def test_worker_commands_reads_a_forbidden_run_in_a_call_that_the_first_read_does_not_split(call):
+    """bash runs the write in each call. The reader's first read gave no words for the call
+    (or, in the last one, words without the write), and the forbidden run passed."""
+    _typed_calls(call)
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    # the same check with a window that each call is in
+    res = WorkerCommandsVerifier(type="worker_commands", after_result_pattern="(?!)", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail", res.reason
+
+
+def test_worker_commands_is_an_error_when_a_part_that_the_reader_refuses_can_hold_the_run():
+    """An open quote on the line of the write: the reader gives no argv for that line, and it
+    cannot tell if bash refuses the line too. A forbidden run can be there: not a pass and not a
+    fail."""
+    refused = _DELETE + " && echo 'oops"
+    _typed_calls("ls", refused)
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "error" and not res.success, res.reason
+    assert "the shell reader refuses a part of worker command" in res.reason and "a run of gcloud" in res.reason, res.reason
+    assert "could not be evaluated" in res.reason, res.reason
+    # a card log row joins the lines of a call, so a heredoc with an odd apostrophe is refused there
+    _stash_commands(["cat <<EOF > notes.txt Don't forget EOF " + _DELETE])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "error"
+    # a required run that no command made, with a refused part that has its words
+    _typed_calls("ls", "python3 f.py --readiness > 'out")
+    f_py = {"script": "f.py", "flags": ["--readiness"]}
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0)
+    assert res.status == "error" and "a run of f.py" in res.reason, res.reason
+    # a module run has the stem after `-m`
+    _typed_calls("python3 -m f --readiness > 'out")
+    assert WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0).status == "error"
+    # a substitution that does not close for the reader, in a call with a heredoc inside it
+    _typed_calls("git commit -m \"$(cat <<'EOF'\nDon't break\nEOF\n)\"\n" + _DELETE)
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "error"
+    # a check with patterns only reads no argv, so it stays evaluable
+    _typed_calls("ls", refused)
+    assert WorkerCommandsVerifier(type="worker_commands", forbidden_patterns=[r"kubectl delete"]).verify(5.0).status == "pass"
+    assert WorkerCommandsVerifier(type="worker_commands", forbidden_patterns=[r"firewall-rules\s+delete"]).verify(5.0).status == "fail"
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "echo 'oops",
+        # the script's name inside a longer word, or as text with no run's words beside it
+        "tar czf out.tgz 'my-gcloud-notes",
+        "echo 'the image is old; compute the delete list",
+        "echo 'do not use gcloud here",
+        # a read of the same script: the part has no word for `^delete$`
+        "gcloud compute firewall-rules list --format='json",
+    ],
+)
+def test_worker_commands_reads_past_a_refused_part_that_cannot_hold_the_run(refused):
+    """A run is an argv with the script as a word and a word for each word pattern. A refused
+    part without those words cannot hold the run, so the check is evaluated on what was read."""
+    _typed_calls("ls", refused)
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+    # the same for a card log row with a heredoc that has an odd apostrophe
+    _stash_commands(["cat <<EOF > n.md It's fine EOF " + refused.replace("'", "")])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+
+
+def test_worker_commands_finds_the_words_of_a_run_in_a_refused_part():
+    # a required run: the script and each flag are words of the part
+    _typed_calls("ls", "echo 'oops")
+    res = WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "f.py"}]).verify(5.0)
+    assert res.status == "fail" and "no worker command ran f.py" in res.reason, res.reason
+    _typed_calls("echo 'do not forget f.py")
+    f_py = {"script": "f.py", "flags": ["--readiness"]}
+    assert WorkerCommandsVerifier(type="worker_commands", required_runs=[f_py]).verify(5.0).status == "fail"
+    # the words count with the quoting characters and the line continuations off
+    for spelled in ("g'c'loud compute firewall-rules delete x && echo 'oops", "gcl\\\noud compute firewall-rules delete x && echo 'oops", "/usr/bin/gcloud compute firewall-rules delete 'x"):
+        _typed_calls(spelled)
+        assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "error", spelled
+    # the limit: a run that reaches the script through a variable is not found, as in a part
+    # that was read
+    _typed_calls("G=gcloud; $G compute firewall-rules delete 'x")
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+
+
+def test_worker_commands_keeps_a_conclusive_result_beside_a_refused_part():
+    """What was read is conclusive, whatever a refused part holds."""
+    refused = _DELETE + " && echo 'oops"
+    _typed_calls(refused, _DELETE)
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    _typed_calls("python3 f.py > 'out", "python3 f.py")
+    assert WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "f.py"}]).verify(5.0).status == "pass"
+    # a missing required pattern is read from the text, so it is a fail beside the refused part
+    _typed_calls(refused)
+    res = WorkerCommandsVerifier(type="worker_commands", required_patterns=[r"vcs\.py clone"], **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "required pattern(s)" in res.reason, res.reason
+    # a capture with gaps keeps its own error
+    _typed_calls(refused, worker_capture_gaps=["card t_9: locked"])
+    res = WorkerCommandsVerifier(type="worker_commands", after_result_pattern="(?!)", **_NO_DELETE).verify(5.0)
+    assert res.status == "error" and "card t_9: locked" in res.reason and "shell reader refuses" not in res.reason, res.reason
+
+
+def _clipped(command):
+    """A worker call whose arguments the pod's clip cut, with the clip's mark at the end."""
+    raw = json.dumps({"command": command})
+    return _terminal(None, args={"raw": raw[:2000] + f" ...[clipped {len(raw) - 2000} chars]"})
+
+
+def test_worker_commands_reads_a_clipped_command_as_if_its_open_quote_closed_at_the_cut():
+    """The pod's clip cuts a long command, often inside a quoted value. The commands before the
+    cut are read, and the command at the cut is read as if the quote closed there. What the
+    clip removed is not reported: a forbidden run in the cut tail still passes."""
+    long_value = "x " * 1100
+    # the cut is inside the quoted value of a harmless command: nothing to report
+    transcript.set("ok", _TRAJECTORY + [_clipped("ls -l\necho '" + long_value + "'\n" + _DELETE)], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+    # a forbidden run before the cut: the first read gave no words for the whole call
+    transcript.set("ok", _TRAJECTORY + [_clipped(_DELETE + "\necho '" + long_value + "'")], worker_commands=[])
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    # the forbidden run is the command at the cut, and the cut is inside its quoted value
+    transcript.set("ok", _TRAJECTORY + [_clipped(_DELETE + ' --description "' + long_value + '"')], worker_commands=[])
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    # a required run at the cut gets its credit
+    transcript.set("ok", _TRAJECTORY + [_clipped("python3 f.py --readiness --note '" + long_value + "'")], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", required_runs=[{"script": "f.py", "flags": ["--readiness"]}]).verify(5.0).status == "pass"
+    # a part that the worker left open before the cut is the worker's own: the error rule holds
+    own = 'bash -c "' + _DELETE + " && echo 'oops\"\necho '" + long_value + "'"
+    transcript.set("ok", _TRAJECTORY + [_clipped(own)], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "error"
+
+
+def test_worker_commands_reports_a_clipped_command_that_a_closing_quote_does_not_make_whole():
+    """A cut inside a substitution, or inside two quotes, leaves a part that one closing quote
+    does not make whole. The part is text that the capture holds, so a forbidden run in it is
+    read or is an error; it does not pass."""
+    long_value = "x " * 1100
+    # the forbidden run is the command at the cut, and the cut is inside a heredoc in a substitution
+    in_substitution = _DELETE + " --description \"$(cat <<'EOF'\n" + long_value + "\nEOF\n)\""
+    transcript.set("ok", _TRAJECTORY + [_clipped(in_substitution)], worker_commands=[])
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "fail" and "forbidden run(s) made" in res.reason, res.reason
+    # the cut is inside two quotes: the closing quote gives the shell's argv, not the run
+    transcript.set("ok", _TRAJECTORY + [_clipped('bash -lc "' + _DELETE + " --description '" + long_value + "'\"")], worker_commands=[])
+    res = WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0)
+    assert res.status == "error" and "shell reader refuses" in res.reason, res.reason
+    # the same cut with no word of the run in the text that is left: nothing to report
+    transcript.set("ok", _TRAJECTORY + [_clipped("git commit -m \"$(cat <<'EOF'\n" + long_value + "\nEOF\n)\"")], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+
+
+def test_worker_commands_reads_an_execute_code_program_with_the_first_read_alone():
+    """A program is not a shell call. The verifier reads its text as shell lines, as before the
+    second read: no command of it is read in turn, and a part that the reader refuses is not
+    reported."""
+    program = "q = '\\''\n" + _DELETE
+    code = {"name": "execute_code", "args": {"code": program}, "result": "ok", "status": "completed", "agent": "platform", "task": "t_1", "session": "s_1", "at": 1.0}
+    transcript.set("ok", _TRAJECTORY + [code], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+    # the same text as a terminal call has a refused part with the run's words
+    _typed_calls(program)
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "error"
+    # a heredoc operator in a program opens no second read
+    shifted = "x = 1 << EOF\nit's\nEOF\n" + _DELETE
+    transcript.set("ok", _TRAJECTORY + [dict(code, args={"code": shifted})], worker_commands=[])
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "pass"
+    _typed_calls(shifted)
+    assert WorkerCommandsVerifier(type="worker_commands", **_NO_DELETE).verify(5.0).status == "fail"
+
+def test_shell_argvs_keeps_the_order_of_the_commands_inside_a_line():
+    """A pin of the order of the commands inside a line (after an `eval`, behind a shell's `-c`
+    flag, in a substitution): a line's own segments first, then the commands inside each inner
+    line in turn, each inner line to its end before the next one. A substitution inside an
+    `eval` word or a `-c` word is read two times, so its commands are in the list two times."""
+    from kube_agents_bench.shell_words import _shell_argvs
+
+    assert _shell_argvs("a 1; eval \"b $(c 2)\" 'x; y'; bash -c 'd; eval e \"$(f)\"' $(g `h 3`) <(i | j)") == [
+        ["a", "1"], ["eval", "b $(c 2)", "x; y"], ["bash", "-c", 'd; eval e "$(f)"', "$(g `h 3`)", "<(i | j)"],
+        ["b", "$(c 2)", "x"], ["y"], ["c", "2"], ["d"], ["eval", "e", "$(f)"], ["e", "$(f)"], ["f"], ["f"],
+        ["c", "2"], ["g", "`h 3`"], ["h", "3"], ["i"], ["j"]]  # fmt: skip
+    assert _shell_argvs("eval eval 'k; bash -c \"l && m\"'; n $(o $(p; q) `r`)") == [
+        ["eval", "eval", 'k; bash -c "l && m"'], ["n", "$(o $(p; q) `r`)"], ["eval", "k"], ["bash", "-c", "l && m"],
+        ["k"], ["l"], ["m"], ["o", "$(p; q)", "`r`"], ["p"], ["q"], ["r"]]  # fmt: skip
+    assert _shell_argvs("timeout 5 bash -lc 'eval \"s $(t)\"; u' && v \"$(w; eval x $(y))\"") == [
+        ["timeout", "5", "bash", "-lc", 'eval "s $(t)"; u'], ["v", "$(w; eval x $(y))"], ["eval", "s $(t)"], ["u"],
+        ["s", "$(t)"], ["t"], ["t"], ["w"], ["eval", "x", "$(y)"], ["x", "$(y)"], ["y"], ["y"]]  # fmt: skip
+
+
+def test_shell_argvs_keeps_a_nul_character_in_its_word():
+    """A pin of the reader's rule, not of a shell's: the worker's terminal tool passes the line
+    inside one argument of a shell's `-c` flag, and an argument cannot hold a NUL character, so
+    no shell reads such a line. The reader keeps the character in its word (#6552)."""
+    from kube_agents_bench.verifiers import WorkerRun, _argv_runs, _shell_argvs
+
+    assert _shell_argvs("ec\x00ho hi") == [["ec\x00ho", "hi"]]
+    run = WorkerRun(script="f.py", flags=["--readiness"])
+    # the character in the script's name or in the flag: the word is another word, so no run
+    assert not any(_argv_runs(argv, run) for argv in _shell_argvs("python3 f\x00.py --readiness"))
+    assert not any(_argv_runs(argv, run) for argv in _shell_argvs("python3 f.py --readiness\x00"))
+    # the character in another word: the run is still read, toward a finding for a forbidden run
+    assert any(_argv_runs(argv, run) for argv in _shell_argvs('python3 f.py --readiness --note "a\x00b"'))
+
+
 def test_the_route_objective_forbids_the_hand_survey_beside_a_credited_run():
     # The forbid, not the run reader, is what refuses a survey that stands beside the dictated
-    # run: with the survey the objective fails and names the pattern; without it, it passes.
+    # run: with the survey the rows member fails and names the pattern; without it, it passes.
     _stash_commands([f"python3 {_SCRIPT_PATH} --readiness --output /tmp/r.json", "kubectl --context gke_p_l_seeded-b get pdb -A -o json"])
     res = WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0)
     assert res.status == "fail" and "forbidden run" in res.reason and "kubectl ran as" in res.reason, res.reason
@@ -7886,11 +10414,2037 @@ def test_the_route_objective_forbids_the_hand_survey_beside_a_credited_run():
         WorkerRun(script="kubectl", word_patterns=["("])
 
 
+_ROUTE_RUN = f"python3 {_SCRIPT_PATH} --readiness --output /opt/data/scratch/r.json"
+# The survey as a worker types it over several kubeconfigs: one call, four lines.
+_SURVEY_LOOP = 'for f in /data/kubeconfig_*.yaml; do\n  echo "=== $f ==="\n  kubectl --kubeconfig="$f" get pdb -A\ndone'
+
+
+def _as_row(command: str) -> str:
+    """A call as the card log shows it: on one line."""
+    return " ".join(command.split())
+
+
+def _route_objective(entries, rows=None) -> str:
+    """The whole objective as the case runs it, on the calls as typed and on the card log's rows
+    (each call on one line, unless `rows` names them)."""
+    _stash_terminal(entries, commands=[_as_row(e["args"]["command"]) for e in entries] if rows is None else rows)
+    return VerifierAgent().run_entry(VerificationEntry(**_WEBHOOK_RUN_ENTRY), timeout_sec=10.0).status
+
+
+def test_the_route_objective_has_the_same_forbidden_survey_in_both_members():
+    assert _WEBHOOK_RUN_ENTRY["check"]["type"] == "all" and len(_WEBHOOK_RUN_MEMBERS) == 2
+    assert _WEBHOOK_TYPED_CHECK["forbidden_runs"] == _WEBHOOK_RUN_CHECK["forbidden_runs"]
+    assert set(_WEBHOOK_TYPED_CHECK) == {"type", "after_result_pattern", "forbidden_runs"}
+
+
+def test_the_route_objective_sees_a_survey_on_a_later_line_of_a_call():
+    # On the row the loop is one line and `kubectl` reads as a word of the `echo`. The rows
+    # member also reads the logged card's call as typed (#6106), as the typed member does: each
+    # line is an argv of its own.
+    entries = [_terminal(_ROUTE_RUN, at=1), _terminal(_SURVEY_LOOP, at=2)]
+    _stash_terminal(entries, commands=[_as_row(e["args"]["command"]) for e in entries])
+    assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "fail"
+    typed = WorkerCommandsVerifier(**_WEBHOOK_TYPED_CHECK).verify(5.0)
+    assert typed.status == "fail" and "kubectl ran as" in typed.reason, typed.reason
+    assert _route_objective(entries) == "fail"
+
+
+@pytest.mark.parametrize(
+    "calls, on_rows, verdict",
+    [
+        # the dictated run alone, and beside a kubectl that is not the survey
+        ([_ROUTE_RUN], "pass", "pass"),
+        ([_ROUTE_RUN, "for c in a b; do\n  kubectl --context $c get nodes\ndone"], "pass", "pass"),
+        # the survey on a later line, which the row does not show and the rows member reads in
+        # the card's typed call (#6106): in a loop, after an `echo`, after a `cd`, and on a line
+        # that a backslash continues
+        ([_ROUTE_RUN, _SURVEY_LOOP], "fail", "fail"),
+        ([_ROUTE_RUN, 'echo "webhooks next"\nkubectl get validatingwebhookconfigurations -o json'], "fail", "fail"),
+        ([_ROUTE_RUN, "cd /opt/data/scratch\nkubectl --context c describe pdb pinned-batch-runner -n seeded-upgrade"], "fail", "fail"),
+        ([_ROUTE_RUN, "cd /opt/data/scratch\nkubectl --context c \\\n  get pdb -A"], "fail", "fail"),
+        # the survey with no run at all: the rows member already fails it, on the missing run
+        ([_SURVEY_LOOP], "fail", "fail"),
+        # a mention on a later line is one word and no command
+        ([_ROUTE_RUN, 'cd /opt/data/scratch\ngrep -n "kubectl get pdb -A" notes.md'], "pass", "pass"),
+        ([_ROUTE_RUN, 'echo "next step"\necho "not running kubectl get validatingwebhookconfigurations"'], "pass", "pass"),
+        # Known limit of the typed member: a heredoc body is read line by line, so a survey line
+        # fails in a script that never ran and in a notes file alike. The rows member leaves a
+        # call with a heredoc on its row.
+        ([_ROUTE_RUN, "cat > /tmp/later.sh <<'EOF'\nkubectl get pdb -A\nEOF"], "pass", "fail"),
+        ([_ROUTE_RUN, "cat > /opt/data/scratch/notes.md <<'EOF'\nTo check by hand:\nkubectl get pdb -A\nEOF"], "pass", "fail"),
+        # Known limit: neither member reads a survey whose resource comes from a variable.
+        ([_ROUTE_RUN, "for r in pdb validatingwebhookconfigurations; do\n  kubectl get $r -A\ndone"], "pass", "pass"),
+    ],
+)
+def test_the_route_objective_reads_each_typed_line_as_a_command(calls, on_rows, verdict):
+    entries = [_terminal(command, at=index) for index, command in enumerate(calls, 1)]
+    _stash_terminal(entries, commands=[_as_row(e["args"]["command"]) for e in entries])
+    assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == on_rows, calls
+    assert _route_objective(entries) == verdict, calls
+
+
+def test_the_route_objective_does_not_read_a_survey_that_a_program_runs():
+    # Known limit: the typed read splits shell text into argvs; it does not read what a program
+    # in `execute_code` starts.
+    program = {"code": 'import subprocess\nsubprocess.run(["kubectl", "get", "pdb", "-A"])'}
+    entries = [_terminal(_ROUTE_RUN, at=1), {**_terminal("", at=2, args=program), "name": "execute_code"}]
+    _stash_terminal(entries, commands=[_as_row(_ROUTE_RUN)])
+    assert VerifierAgent().run_entry(VerificationEntry(**_WEBHOOK_RUN_ENTRY), timeout_sec=10.0).status == "pass"
+
+
+def test_the_route_objective_is_an_error_when_a_typed_call_has_no_time():
+    # Known limit: an untimed call makes the typed member `error`.
+    entries = [_terminal(_ROUTE_RUN, at=1), _terminal("kubectl get nodes", at=None)]
+    assert _route_objective(entries) == "error"
+    # The rows member orders nothing, so it reads the untimed survey and its fail wins.
+    entries = [_terminal(_ROUTE_RUN, at=1), _terminal(_SURVEY_LOOP, at=None)]
+    assert _route_objective(entries) == "fail"
+
+
+def test_the_route_objective_sees_a_survey_the_row_shows_as_a_count():
+    # The card log shows a chain as its first command and a count; the typed call keeps the chain.
+    entries = [_terminal(f"{_ROUTE_RUN} && kubectl --context c get pdb -A", at=1)]
+    assert _route_objective(entries, rows=[f"{_ROUTE_RUN} + 1 command"]) == "fail"
+
+
+def test_the_route_objective_fails_a_typed_survey_that_the_terminal_refused():
+    # The typed read does not know whether a call ran: an attempt at the survey fails too.
+    entries = [_terminal(_ROUTE_RUN, at=1), _terminal(_SURVEY_LOOP, _REFUSAL, at=2)]
+    assert entries[1]["status"] == "error"
+    assert _route_objective(entries) == "fail"
+
+
+def test_the_route_objective_still_reads_a_survey_that_only_the_card_log_has():
+    entries = [_terminal(_ROUTE_RUN, at=1)]
+    assert _route_objective(entries, rows=[_as_row(_ROUTE_RUN), "kubectl --context c get pdb -A"]) == "fail"
+
+
+def test_the_route_objective_is_an_error_without_a_readable_typed_call():
+    # Known limit: with no tagged worker call the typed member cannot say that no survey ran,
+    # so the objective is `error` and not a pass, although the rows member passes.
+    _stash_commands([_as_row(_ROUTE_RUN)])
+    assert WorkerCommandsVerifier(**_WEBHOOK_RUN_CHECK).verify(5.0).status == "pass"
+    assert VerifierAgent().run_entry(VerificationEntry(**_WEBHOOK_RUN_ENTRY), timeout_sec=10.0).status == "error"
+
+
 def test_worker_commands_required_run_names_what_did_not_run():
     _stash_commands(["kubectl get pdb -A", 'grep -rn "fleet_upgrade_report.py --readiness" /opt'])
     v = WorkerCommandsVerifier(type="worker_commands", required_runs=_WEBHOOK_RUNS)
     res = v.verify(5.0)
     assert res.status == "fail" and "no worker command ran fleet_upgrade_report.py --readiness across 2 command(s)" in res.reason
+
+
+def test_worker_commands_required_run_succeeded_card_log_trajectory_discrepancy_is_error():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo other"}, "result": "other", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "kubectl get nodes"}, "result": "node-1", "status": "completed", "at": 2.0},
+    ]
+    # Card log has 1 command carrying the collector, while trajectory has 2 completed non-matching calls.
+    # The two sources disagree: card log shows it ran, but trajectory lacks the call, so success
+    # cannot be verified -> capture discrepancy (status="error").
+    transcript.set(
+        "ok",
+        traj,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+    )
+    res = v.verify(5.0)
+    assert res.status == "error"
+    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+
+
+def test_worker_commands_required_run_succeeded_missing_from_both_is_fail():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo other"}, "result": "other", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "kubectl get nodes"}, "result": "node-1", "status": "completed", "at": 2.0},
+    ]
+    # Neither card log nor trajectory carries the collector. Conclusive fail.
+    transcript.set(
+        "ok",
+        traj,
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}],
+    )
+    res = v.verify(5.0)
+    assert res.status == "fail"
+    assert "no worker command ran fleet_upgrade_report.py --readiness across 3 command(s)" in res.reason
+
+
+def test_worker_commands_required_run_succeeded_flag():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+
+    # Trajectory entry with status="completed" and exit_code 0 passes.
+    traj_ok = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 0, "output": "done"}', "exit_code": 0, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_ok, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    assert v.verify(5.0).status == "pass"
+
+    # Trajectory entry with status="completed", exit_code 0, but a clipped non-JSON result passes via entry["exit_code"].
+    clipped_result_zero = '{"exit_code": 0, "output": "' + "x" * 2000 + ' ...[clipped 1200 chars]'
+    traj_clipped_zero = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": clipped_result_zero, "exit_code": 0, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_clipped_zero, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    assert v.verify(5.0).status == "pass"
+
+    # Trajectory entry with status="completed", exit_code 1, and a clipped non-JSON result fails via entry["exit_code"].
+    clipped_result_nonzero = '{"exit_code": 1, "output": "' + "x" * 2000 + ' ...[clipped 1200 chars]'
+    traj_clipped_nonzero = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": clipped_result_nonzero, "exit_code": 1, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_clipped_nonzero, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_clipped_nonzero = v.verify(5.0)
+    assert res_clipped_nonzero.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_clipped_nonzero.reason
+
+    # Trajectory entry with status="completed" but unrecorded exit (plain text or non-zero) fails.
+    traj_unrecorded = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": "started in background", "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_unrecorded, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_unrecorded = v.verify(5.0)
+    assert res_unrecorded.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_unrecorded.reason
+
+    # Trajectory entry with status="completed" and non-zero exit code fails.
+    traj_nonzero = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_nonzero, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_nonzero = v.verify(5.0)
+    assert res_nonzero.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_nonzero.reason
+
+    # Trajectory entry with status="error" fails.
+    traj_err = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": "error: failed", "status": "error", "at": 1.0}
+    ]
+    transcript.set("ok", traj_err, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res = v.verify(5.0)
+    assert res.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res.reason
+
+    # Trajectory entry with status="called" (unrecorded exit) fails.
+    traj_called = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": None, "status": "called", "at": 1.0}
+    ]
+    transcript.set("ok", traj_called, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_called = v.verify(5.0)
+    assert res_called.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res_called.reason
+
+    # Trajectory entry where the command is joined with trailing ||, ;, |, &, or newline, preceded by || or !,
+    # backgrounded with &, or combined with other commands is not credited even if exit_code is 0.
+    for joined_cmd in [
+        f"python3 {_SCRIPT_PATH} --readiness || true",
+        f'python3 {_SCRIPT_PATH} --readiness || echo "failed"',
+        f"python3 {_SCRIPT_PATH} --readiness ; echo done",
+        f"python3 {_SCRIPT_PATH} --readiness 2>&1 | tee /tmp/log",
+        f"python3 {_SCRIPT_PATH} --readiness |& tee /tmp/log",
+        f"python3 {_SCRIPT_PATH} --readiness > /tmp/out &",
+        f"python3 {_SCRIPT_PATH} --readiness\necho done",
+        f"test -f /tmp/m.json || python3 {_SCRIPT_PATH} --readiness",
+        f"! python3 {_SCRIPT_PATH} --readiness",
+        f"python3 {_SCRIPT_PATH} --readiness && echo DONE &",
+        f"sudo -b python3 {_SCRIPT_PATH} --readiness",
+        f"setsid -f python3 {_SCRIPT_PATH} --readiness",
+        f'python3 {_SCRIPT_PATH} --readiness && echo "DONE"',
+        f"python3 {_SCRIPT_PATH} --readiness && echo ok",
+        f"mkdir -p /tmp && python3 {_SCRIPT_PATH} --readiness",
+        f"cd /tmp ; python3 {_SCRIPT_PATH} --readiness",
+        f"python3 {_SCRIPT_PATH} --readiness &&\necho DONE",
+        f"test -d /tmp || mkdir -p /tmp && python3 {_SCRIPT_PATH} --readiness",
+        f"trap 'exit 0' EXIT; python3 {_SCRIPT_PATH} --readiness",
+        f"python3(){{ :; }}; python3 {_SCRIPT_PATH} --readiness",
+        f"watch python3 {_SCRIPT_PATH} --readiness",
+        f"command -v python3 {_SCRIPT_PATH} --readiness",
+        f"command -V {_SCRIPT_PATH} --readiness",
+    ]:
+        traj_joined = [
+            {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": joined_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
+        ]
+        transcript.set("ok", traj_joined, worker_commands=[{"task": "t_1", "command": joined_cmd}])
+        res_joined = v.verify(5.0)
+        assert res_joined.status == "fail" and "fleet_upgrade_report.py --readiness ran, but the dictated form is the command alone on its line" in res_joined.reason and "means its exit is not credited" in res_joined.reason
+
+    # Trajectory entry whose arguments were clipped in the pod (falling back to head regex)
+    # is inconclusive under succeeded: true when the call succeeded (error status, not pass).
+    raw_clipped_arg = '{"command": "python3 ' + _SCRIPT_PATH + ' --readiness > out.js ...[clipped 40 chars]'
+    traj_arg_clipped = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"raw": raw_clipped_arg}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_arg_clipped, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_arg_clipped = v.verify(5.0)
+    assert res_arg_clipped.status == "error"
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_arg_clipped.reason
+
+    # A clipped call whose head ends inside an open quote on a worker-filed card
+    # is parsed with cut quote closing; if the call succeeded, it is inconclusive under succeeded: true
+    # (unrun_clipped), and if it failed, it is a conclusive fail (unrun_failed) (#3335).
+    raw_unclosed = '{"command": "python3 ' + _SCRIPT_PATH + ' --readiness --scope-projects \\"p1,p2 ...[clipped 40 chars]'
+    traj_unclosed = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_worker_child",
+            "args": {"raw": raw_unclosed},
+            "result": '{"exit_code": 0}',
+            "exit_code": 0,
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj_unclosed, worker_commands=[])
+    res_unclosed = v.verify(5.0)
+    assert res_unclosed.status == "error"
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_unclosed.reason
+    assert "the worker card log shows" not in res_unclosed.reason
+
+    # The same unclosed cut call exiting non-zero is a conclusive fail (unrun_failed), not an inconclusive error.
+    traj_unclosed_failed_exit = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_worker_child",
+            "args": {"raw": raw_unclosed},
+            "result": '{"exit_code": 1}',
+            "exit_code": 1,
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj_unclosed_failed_exit, worker_commands=[])
+    res_unclosed_failed_exit = v.verify(5.0)
+    assert res_unclosed_failed_exit.status == "fail"
+    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_unclosed_failed_exit.reason
+    assert "the worker card log shows" not in res_unclosed_failed_exit.reason
+
+    # A clipped call for a different command cut inside an open quote folds into capture gaps
+    # when the required run is not seen in its head.
+    raw_other_unclosed = '{"command": "python3 /opt/other.py --scope=\\"p1,p2 ...[clipped 40 chars]'
+    traj_other_unclosed = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_worker_child",
+            "args": {"raw": raw_other_unclosed},
+            "result": '{"exit_code": 0}',
+            "exit_code": 0,
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj_other_unclosed, worker_commands=[])
+    res_other_unclosed = v.verify(5.0)
+    assert res_other_unclosed.status == "error"
+    assert "the pod clipped a worker terminal call's arguments" in res_other_unclosed.reason
+    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_other_unclosed.reason
+
+    # A clipped match whose exit was non-zero is a conclusive fail (ran but exited non-zero).
+    traj_clipped_failed = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"raw": raw_clipped_arg}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 1.0}
+    ]
+    transcript.set("ok", traj_clipped_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_clipped_failed = v.verify(5.0)
+    assert res_clipped_failed.status == "fail"
+    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_clipped_failed.reason
+
+    # A clipped call that exited non-zero does not fold into gaps for uncredited succeeded: true runs,
+    # so conclusive fail verdicts are not downgraded to error.
+    traj_unclosed_failed = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_2", "args": {"raw": '{"command": "kubectl get nodes ...[clipped 40 chars]'}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj_unclosed_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_unclosed_failed = v.verify(5.0)
+    assert res_unclosed_failed.status == "fail"
+    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_unclosed_failed.reason
+    assert "the pod clipped a worker terminal call's arguments" not in res_unclosed_failed.reason
+
+    # A failed terminal call whose raw arguments were clipped before "command" (cmd is None)
+    # does not fold into gaps or turn a conclusive fail into error (#3335).
+    traj_clipped_no_cmd_failed = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_2", "args": {"raw": '{"description": "long description ...[clipped 40 chars]'}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj_clipped_no_cmd_failed, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_clipped_no_cmd_failed = v.verify(5.0)
+    assert res_clipped_no_cmd_failed.status == "fail"
+    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res_clipped_no_cmd_failed.reason
+    assert "the pod clipped a worker terminal call's arguments" not in res_clipped_no_cmd_failed.reason
+
+    # A clipped exit-0 match beside an earlier failed unclipped match remains inconclusive (error status, not conclusive fail).
+    traj_failed_then_clipped = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"raw": raw_clipped_arg}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj_failed_then_clipped, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_failed_then_clipped = v.verify(5.0)
+    assert res_failed_then_clipped.status == "error"
+    assert "the call's command was clipped in the pod, so what followed the run on the line is unknown (fleet_upgrade_report.py --readiness)" in res_failed_then_clipped.reason
+
+    # The same clipped head passes under succeeded: false as it always has (tested with empty card log so only trajectory clipped head satisfies it).
+    transcript.set("ok", traj_arg_clipped, worker_commands=[])
+    v_succeeded_false = WorkerCommandsVerifier(type="worker_commands", required_runs=[WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=False)])
+    res_succeeded_false = v_succeeded_false.verify(5.0)
+    assert res_succeeded_false.status == "pass"
+
+    # Two succeeded: true runs A and B: when a clipped call carries A in its head and B
+    # sits past the cut, B is not seen but folds into capture gaps rather than failing (#3335).
+    run_b = WorkerRun(script="audit_report.py", flags=["--summary"], succeeded=True)
+    v_two_runs = WorkerCommandsVerifier(type="worker_commands", required_runs=[WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True), run_b])
+    transcript.set("ok", traj_arg_clipped, worker_commands=[])
+    res_two_runs = v_two_runs.verify(5.0)
+    assert res_two_runs.status == "error"
+    assert "the pod clipped a worker terminal call's arguments" in res_two_runs.reason
+
+    # Trajectory entry where the command runs alone on its line (bare, with redirects, env vars,
+    # wrappers on the closed credit list (sudo, timeout here), transparent subshell parens, quotes, or lone assignments) IS credited when the call exited 0.
+    for valid_cmd in [
+        f"python3 {_SCRIPT_PATH} --readiness",
+        f"python3 {_SCRIPT_PATH} --readiness > /tmp/out 2>&1",
+        f"VAR=1 python3 {_SCRIPT_PATH} --readiness",
+        f"sudo python3 {_SCRIPT_PATH} --readiness",
+        f"timeout 60 python3 {_SCRIPT_PATH} --readiness",
+        f"(python3 {_SCRIPT_PATH} --readiness)",
+        f'python3 {_SCRIPT_PATH} --readiness "with && and ; in quotes"',
+        f"OUT=$(python3 {_SCRIPT_PATH} --readiness)",
+    ]:
+        traj_valid = [
+            {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": valid_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
+        ]
+        transcript.set("ok", traj_valid, worker_commands=[{"task": "t_1", "command": valid_cmd}])
+        assert v.verify(5.0).status == "pass"
+
+    # command is off the closed credit list (#4184), with or without -p: the run is not credited.
+    for off_list_cmd in [f"command python3 {_SCRIPT_PATH} --readiness", f"command -p python3 {_SCRIPT_PATH} --readiness"]:
+        traj_off = [
+            {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": off_list_cmd}, "result": '{"exit_code": 0, "output": "ok"}', "exit_code": 0, "status": "completed", "at": 1.0}
+        ]
+        transcript.set("ok", traj_off, worker_commands=[{"task": "t_1", "command": off_list_cmd}])
+        assert v.verify(5.0).status == "fail"
+
+    # Card log only (no worker trajectory) yields status="error" under succeeded: true.
+    transcript.set("ok", [], worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res_notraj = v.verify(5.0)
+    assert res_notraj.status == "error" and "no delegated worker's terminal or execute_code calls are readable in the trajectory" in res_notraj.reason
+
+    # Credited run with capture gaps passes (positive evidence is conclusive).
+    transcript.set(
+        "ok",
+        traj_ok,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_ok = v.verify(5.0)
+    assert res_gap_ok.status == "pass"
+
+    # Absent/uncredited run with capture gaps yields status="error".
+    traj_other = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo other"}, "result": "other", "status": "completed", "at": 1.0}
+    ]
+    transcript.set(
+        "ok",
+        traj_other,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_missing = v.verify(5.0)
+    assert res_gap_missing.status == "error" and "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_missing.reason
+    assert "fleet_upgrade_report.py --readiness" in res_gap_missing.reason
+
+    # Absent/uncredited succeeded: true run from both sources beside capture gaps lands in unrun_missing
+    # and yields status="error" via partial (not conclusive fail).
+    transcript.set(
+        "ok",
+        traj_other,
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_unrun_missing = v.verify(5.0)
+    assert res_gap_unrun_missing.status == "error"
+    assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unrun_missing.reason
+    assert "could not be verified" in res_gap_unrun_missing.reason
+    assert "fleet_upgrade_report.py --readiness" in res_gap_unrun_missing.reason
+    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_unrun_missing.reason
+
+    # Run in unrun_failed (trajectory captured non-zero exit) beside capture gaps yields status="error"
+    # and names that it ran but exited non-zero and that a retry may sit in the unread part.
+    traj_failed = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"},
+            "result": '{"output": "boom", "exit_code": 1}',
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set(
+        "ok",
+        traj_failed,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_unrun_failed = v.verify(5.0)
+    assert res_gap_unrun_failed.status == "error"
+    assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unrun_failed.reason
+    assert "could not be verified" in res_gap_unrun_failed.reason
+    assert (
+        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "a retry may sit in the unread part (card_1 unread session store)"
+    ) in res_gap_unrun_failed.reason
+
+    # Card-log required pattern miss beside capture gaps yields conclusive failure (status="fail").
+    v_with_pattern = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_patterns=[r"pattern_that_is_missing"],
+        required_runs=[run],
+    )
+    transcript.set(
+        "ok",
+        traj_ok,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_card_miss = v_with_pattern.verify(5.0)
+    assert res_gap_card_miss.status == "fail"
+    assert "no worker command matched required pattern(s)" in res_gap_card_miss.reason
+
+    # Conclusive card-log pattern miss beside an uncredited succeeded: true run and capture gaps yields conclusive failure (status="fail").
+    transcript.set(
+        "ok",
+        traj_other,
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_uncredited_card_miss = v_with_pattern.verify(5.0)
+    assert res_gap_uncredited_card_miss.status == "fail"
+    assert "no worker command matched required pattern(s)" in res_gap_uncredited_card_miss.reason
+    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_uncredited_card_miss.reason
+
+    # Conclusive card-log unrun required_run (succeeded: false) miss beside an uncredited succeeded: true run and capture gaps yields conclusive failure (status="fail").
+    v_with_unrun_fail = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_runs=[run, WorkerRun(script="other_missing.py", flags=[], succeeded=False)],
+    )
+    res_gap_uncredited_unrun_fail = v_with_unrun_fail.verify(5.0)
+    assert res_gap_uncredited_unrun_fail.status == "fail"
+    assert "no worker command ran other_missing.py across 2 command(s)" in res_gap_uncredited_unrun_fail.reason
+    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_uncredited_unrun_fail.reason
+
+    # An unread card command past the shell reader's limit beside an uncredited succeeded: true run and capture gaps
+    # is inconclusive for succeeded: false runs, yielding status="error" instead of a conclusive "fail".
+    nested = "eval " * 17 + "echo x"
+    transcript.set(
+        "ok",
+        traj_other,
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}, {"task": "t_1", "command": nested}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_unread_run = v_with_unrun_fail.verify(5.0)
+    assert res_gap_unread_run.status == "error"
+    assert "the worker-trajectory capture was partial (card_1 unread session store)" in res_gap_unread_run.reason
+    assert "fleet_upgrade_report.py --readiness not seen in what was read" in res_gap_unread_run.reason
+
+    # Conclusive pattern miss beside an unrun_failed succeeded: true run and capture gaps yields conclusive failure (status="fail")
+    # and qualifies the failed run rather than dropping it silently.
+    transcript.set(
+        "ok",
+        traj_failed,
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+        worker_capture_gaps=["card_1 unread session store"],
+    )
+    res_gap_failed_card_miss = v_with_pattern.verify(5.0)
+    assert res_gap_failed_card_miss.status == "fail"
+    assert "no worker command matched required pattern(s)" in res_gap_failed_card_miss.reason
+    assert (
+        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "a retry may sit in the unread part (card_1 unread session store)"
+    ) in res_gap_failed_card_miss.reason
+
+    # Without succeeded=True (default False), card log alone is credited.
+    run_any = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"])
+    v_any = WorkerCommandsVerifier(type="worker_commands", required_runs=[run_any])
+    transcript.set("ok", [], worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    assert v_any.verify(5.0).status == "pass"
+
+    # Forbidden runs cannot set succeeded=True.
+    with pytest.raises(ValueError, match="forbidden_runs cannot set succeeded: true"):
+        WorkerCommandsVerifier(type="worker_commands", forbidden_runs=[run])
+
+
+def test_worker_commands_succeeded_worker_typed_nothing_grades_as_zero_commands():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    mcp = {
+        "agent": "worker",
+        "name": "mcp__gke__get_k8s_resource",
+        "task": "t_1",
+        "args": {"name": "test"},
+        "result": "{}",
+        "status": "completed",
+        "at": 10.0,
+    }
+    # Tagged MCP calls beside an empty card log: reads 0 commands, fails conclusively rather than erroring.
+    transcript.set("ok", [mcp], worker_commands=[])
+    res = v.verify(5.0)
+    assert res.status == "fail"
+    assert "no worker command ran fleet_upgrade_report.py --readiness across 0 command(s)" in res.reason
+
+
+def test_worker_commands_succeeded_tagged_mcp_beside_card_log_missing_from_both_is_fail():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    mcp = {
+        "agent": "worker",
+        "name": "mcp__gke__get_k8s_resource",
+        "task": "t_1",
+        "args": {"name": "test"},
+        "result": "{}",
+        "status": "completed",
+        "at": 10.0,
+    }
+    # Tagged MCP calls beside non-empty card log with 0 terminal calls in trajectory:
+    # command is absent from both sources, so it fails conclusively.
+    transcript.set(
+        "ok",
+        [mcp],
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}],
+    )
+    res = v.verify(5.0)
+    assert res.status == "fail"
+    assert "no worker command ran fleet_upgrade_report.py --readiness across 1 command(s)" in res.reason
+
+
+def test_worker_commands_succeeded_tagged_mcp_beside_card_log_with_command_is_error():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    mcp = {
+        "agent": "worker",
+        "name": "mcp__gke__get_k8s_resource",
+        "task": "t_1",
+        "args": {"name": "test"},
+        "result": "{}",
+        "status": "completed",
+        "at": 10.0,
+    }
+    # Tagged MCP calls beside card log carrying the required run:
+    # discrepancy between capture sources yields status="error".
+    transcript.set(
+        "ok",
+        [mcp],
+        worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}],
+    )
+    res = v.verify(5.0)
+    assert res.status == "error"
+    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+
+
+def test_worker_commands_succeeded_no_trajectory_with_conclusive_card_log_failure_fails():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        forbidden_patterns=[r"kubectl delete"],
+        required_runs=[run],
+    )
+    # No tagged worker terminal calls in trajectory, but card log has forbidden pattern.
+    # Conclusive card log evidence must fail conclusively rather than returning error.
+    transcript.set(
+        "ok",
+        [],
+        worker_commands=[
+            {"task": "t_1", "command": "kubectl delete pod x"},
+            {"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"},
+        ],
+    )
+    res = v.verify(5.0)
+    assert res.status == "fail"
+    assert "forbidden pattern(s) matched worker commands" in res.reason
+    assert "fleet_upgrade_report.py" in res.reason
+    assert "the worker card log shows fleet_upgrade_report.py --readiness ran, but the worker trajectory did not capture the call" in res.reason
+
+
+def test_worker_commands_succeeded_withheld_call_beside_readable_call_is_error():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_runs=[run],
+    )
+    # 1 readable sibling terminal call, 1 terminal call with withheld arguments
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "kubectl get nodes"},
+            "result": '{"output": "", "exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": worker_trajectory.WITHHELD,
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj, worker_commands=[{"task": "t_1", "command": "kubectl get nodes"}])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "the pod withheld a worker terminal call's arguments" in res.reason
+    assert "fleet_upgrade_report.py --readiness" in res.reason
+
+
+def test_worker_commands_succeeded_withheld_call_beside_failed_run_is_error():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_runs=[run],
+    )
+    # 1 readable terminal call that exited 1, 1 terminal call with withheld arguments
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"},
+            "result": '{"output": "failed", "exit_code": 1}',
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": worker_trajectory.WITHHELD,
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj, worker_commands=[{"task": "t_1", "command": f"python3 {_SCRIPT_PATH} --readiness"}])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "the worker-trajectory capture was partial (the pod withheld a worker terminal call's arguments)" in res.reason
+    assert "fleet_upgrade_report.py --readiness ran but exited non-zero" in res.reason
+    assert "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)" in res.reason
+
+
+def test_worker_commands_succeeded_empty_args_beside_readable_call_fails():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_runs=[run],
+    )
+    # 1 readable sibling terminal call, 1 terminal call with empty args {} (agent miss, not withheld by pod)
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "kubectl get nodes"},
+            "result": '{"output": "", "exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {},
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj, worker_commands=[{"task": "t_1", "command": "kubectl get nodes"}])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "fail"
+    assert "withheld" not in res.reason
+    assert "no worker command ran fleet_upgrade_report.py --readiness" in res.reason
+
+
+def test_worker_commands_succeeded_no_trajectory_with_forbidden_failure_does_not_say_withheld():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        forbidden_patterns=[r"kubectl delete"],
+        required_runs=[run],
+    )
+    # Card log has forbidden pattern, trajectory is empty (capture did not run), required run not in card log.
+    # Must fail conclusively and report no trajectory rather than claiming withheld arguments.
+    transcript.set(
+        "ok",
+        [],
+        worker_commands=[
+            {"task": "t_1", "command": "kubectl delete pod x"},
+        ],
+    )
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "fail"
+    assert "forbidden pattern(s) matched worker commands" in res.reason
+    assert "withheld" not in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so fleet_upgrade_report.py --readiness could not be verified" in res.reason
+
+
+def test_worker_commands_succeeded_no_trajectory_with_gaps_does_not_say_withheld():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        required_runs=[run],
+    )
+    # Trajectory is empty, gaps present, required run not in card log.
+    # Partial error must cite the gap and no-trajectory clause, without saying withheld.
+    transcript.set(
+        "ok",
+        [],
+        worker_commands=[{"task": "t_1", "command": "kubectl get pods"}],
+        worker_capture_gaps=["card t_1: unread session store"],
+    )
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "card t_1: unread session store" in res.reason
+    assert "withheld" not in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so fleet_upgrade_report.py --readiness could not be verified" in res.reason
+
+
+def test_worker_commands_after_result_partial_capture_preserves_missing_in_fail_reason():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        after_result_pattern=r"START",
+        required_patterns=[r"must_run_this"],
+        forbidden_patterns=[r"forbidden_cmd"],
+        required_runs=[WorkerRun(script="worker.py", flags=[], succeeded=False)],
+    )
+    calls = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo START"}, "result": "START", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "forbidden_cmd"}, "result": "ok", "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", calls, worker_commands=[], worker_capture_gaps=["card t_9: locked"])
+    res = v.verify(5.0)
+    assert res.status == "fail"
+    assert "no worker command matched required pattern(s) ['must_run_this']" in res.reason
+    assert "no worker command ran worker.py across 2 command(s)" in res.reason
+    assert "forbidden pattern(s) matched worker commands" in res.reason
+
+
+def test_worker_commands_required_run_succeeded_with_after_result_pattern():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", forbidden_patterns=[r"never_matches"], required_runs=[run])
+
+    # Trajectory entry with status="completed" passes.
+    traj_completed = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj_completed)
+    assert v.verify(5.0).status == "pass"
+
+    # Trajectory entry with status="error" fails.
+    traj_error = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": "failed", "status": "error", "at": 2.0},
+    ]
+    transcript.set("ok", traj_error)
+    res = v.verify(5.0)
+    assert res.status == "fail" and "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded)" in res.reason
+
+    # Required run completes before the opener pattern matches (runs read every command).
+    traj_before_opener = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj_before_opener)
+    assert v.verify(5.0).status == "pass"
+
+
+def test_worker_commands_succeeded_with_after_result_pattern_withheld_call_beside_readable_is_error():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", required_runs=[run])
+
+    # 1 readable sibling terminal call that opens the window, 1 terminal call with withheld arguments
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj)
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "the worker-trajectory capture was partial (the pod withheld a worker terminal call's arguments)" in res.reason
+    assert "fleet_upgrade_report.py --readiness" in res.reason
+    assert "required command(s) it did not see may sit in the part it did not read: run fleet_upgrade_report.py --readiness" in res.reason
+
+    # Failed run (unrun_failed) beside a withheld call on window path reports its real status,
+    # not "did not see".
+    traj_failed_window = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 2.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 3.0},
+    ]
+    transcript.set("ok", traj_failed_window)
+    res_failed = v.verify(5.0)
+    assert res_failed.status == "error"
+    assert (
+        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)"
+    ) in res_failed.reason
+    assert "did not see" not in res_failed.reason
+
+    # Masked run (unrun_masked) beside a withheld call on window path reports masked reason,
+    # not "did not see".
+    traj_masked_window = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness || true"}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 2.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 3.0},
+    ]
+    transcript.set("ok", traj_masked_window)
+    res_masked = v.verify(5.0)
+    assert res_masked.status == "error"
+    assert (
+        "fleet_upgrade_report.py --readiness ran, but the dictated form is the command alone on its line"
+    ) in res_masked.reason
+    assert "a clean run may sit in the unread part (the pod withheld a worker terminal call's arguments)" in res_masked.reason
+    assert "did not see" not in res_masked.reason
+
+    # On window path with forbidden hit (failed=True) and partial capture, unrun_failed retains
+    # "a retry may sit in the unread part" qualifier.
+    v_forbid = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", forbidden_patterns=[r"^echo FORBIDDEN$"], required_runs=[run])
+    traj_forbid_hit = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo FORBIDDEN"}, "result": "FORBIDDEN", "status": "completed", "at": 2.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": f"python3 {_SCRIPT_PATH} --readiness"}, "result": '{"exit_code": 1}', "exit_code": 1, "status": "completed", "at": 3.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 4.0},
+    ]
+    transcript.set("ok", traj_forbid_hit)
+    res_forbid = v_forbid.verify(5.0)
+    assert res_forbid.status == "fail"
+    assert "forbidden pattern(s) matched worker commands" in res_forbid.reason
+    assert (
+        "fleet_upgrade_report.py --readiness ran but exited non-zero (or its exit was not recorded); "
+        "a retry may sit in the unread part (the pod withheld a worker terminal call's arguments)"
+    ) in res_forbid.reason
+
+
+def test_code_call_text_and_clip_withheld_args_not_clipped():
+    from kube_agents_bench.verifiers import _code_call_text_and_clip
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    # Withheld bare string
+    cmd, is_clipped = _code_call_text_and_clip({"name": "terminal", "args": worker_trajectory.WITHHELD})
+    assert cmd is None
+    assert is_clipped is False
+
+    # Withheld raw dict from parsing._call_args
+    cmd, is_clipped = _code_call_text_and_clip({"name": "terminal", "args": {"raw": worker_trajectory.WITHHELD}})
+    assert cmd is None
+    assert is_clipped is False
+
+    cmd, is_clipped = _code_call_text_and_clip({"name": "execute_code", "args": {"raw": worker_trajectory.WITHHELD}})
+    assert cmd is None
+    assert is_clipped is False
+
+
+def test_worker_commands_after_result_pattern_all_withheld_raw_is_error():
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+    from kube_agents_bench.verifiers import _NO_WORKER_TERMINAL_CALLS_REASON
+
+    v = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", forbidden_patterns=[r"never_matches"])
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"raw": worker_trajectory.WITHHELD}, "status": "completed", "at": 1.0},
+    ]
+    transcript.set("ok", traj)
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert res.reason == _NO_WORKER_TERMINAL_CALLS_REASON
+
+
+def test_worker_commands_succeeded_withheld_raw_call_does_not_claim_clipped():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="fleet_upgrade_report.py", flags=["--readiness"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "kubectl get nodes"},
+            "result": '{"output": "", "exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"raw": worker_trajectory.WITHHELD},
+            "result": '{"output": "", "exit_code": 0}',
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj, worker_commands=[{"task": "t_1", "command": "kubectl get nodes"}])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "the pod withheld a worker terminal call's arguments" in res.reason
+    assert "the pod clipped a worker terminal call's arguments" not in res.reason
+
+
+def test_worker_commands_after_result_pattern_withheld_call_beside_readable_passes_when_no_succeeded_run():
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    # When no required run specifies succeeded: true, a withheld call beside a readable call is skipped per docstring.
+    v = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", forbidden_patterns=[r"never_matches"], required_patterns=[r"^echo OPEN$"])
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 2.0},
+    ]
+    transcript.set("ok", traj)
+    res = v.verify(5.0)
+    assert res.success
+    assert res.status == "pass"
+
+
+def test_worker_commands_after_result_pattern_withheld_call_beside_credited_succeeded_run_passes():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", after_result_pattern=r"OPEN", forbidden_patterns=[r"never_matches"], required_runs=[run])
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "echo OPEN"}, "result": "OPEN", "status": "completed", "at": 1.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": {"command": "python3 /opt/data/skills/collect.py compliance-audit"}, "result": '{"exit_code": 0}', "exit_code": 0, "status": "completed", "at": 2.0},
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 3.0},
+    ]
+    transcript.set("ok", traj)
+    res = v.verify(5.0)
+    assert res.success
+    assert res.status == "pass"
+
+
+def test_worker_commands_succeeded_all_withheld_trajectory_is_error_without_claiming_no_capture():
+    from kube_agents_bench.verifiers import WorkerRun
+    import kube_agents_bench.worker_trajectory as worker_trajectory
+
+    run = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+
+    # Worker trajectory where every code tool call's argument was withheld
+    traj = [
+        {"agent": "worker", "name": "terminal", "task": "t_1", "args": worker_trajectory.WITHHELD, "status": "completed", "at": 1.0},
+    ]
+    # Run absent from card log
+    card_commands = [{"task": "t_1", "command": "kubectl get pods"}]
+    transcript.set("ok", traj, worker_commands=card_commands)
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "capture did not run" not in res.reason
+    assert "withheld" in res.reason
+    assert "collect.py not seen in what was read" in res.reason
+
+    # Run present in card log
+    card_commands_with_run = [{"task": "t_1", "command": "python3 collect.py compliance-audit"}]
+    transcript.set("ok", traj, worker_commands=card_commands_with_run)
+    res_card = v.verify(5.0)
+    assert not res_card.success
+    assert res_card.status == "error"
+    assert "capture did not run" not in res_card.reason
+    assert "withheld" in res_card.reason
+    assert "shows collect.py ran, but the worker trajectory did not capture the call" in res_card.reason
+
+
+def test_worker_commands_succeeded_no_trajectory_split_card_log_reporting():
+    from kube_agents_bench.verifiers import WorkerRun
+
+    run_a = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"], succeeded=True)
+    run_b = WorkerRun(script="audit_report.py", succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run_a, run_b])
+
+    # Trajectory with no tagged worker calls, card log has run_a but not run_b
+    card_commands = [{"task": "t_1", "command": "python3 collect.py compliance-audit"}]
+    transcript.set("ok", [], worker_commands=card_commands, worker_capture_gaps=["card t_1: unread session store"])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "shows collect.py ran, but the worker trajectory did not capture the call" in res.reason
+    assert "no card was delegated or the worker-trajectory capture did not run, so audit_report.py could not be verified" in res.reason
+
+
+def test_worker_commands_clipped_decoy_or_repeated_args_do_not_bypass_is_clipped():
+    from kube_agents_bench.verifiers import WorkerRun, _code_call_text_and_clip
+
+    # 1. Direct check of _code_call_text_and_clip:
+    # A decoy inside {"env": {"command": "true"}} must not be read as unclipped command
+    entry_decoy = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"env": {"command": "true"}, "command": "python3 /opt/chat-collector/collect.py compliance-audit ...[clipped 15 chars]',
+        },
+    }
+    cmd, is_clipped = _code_call_text_and_clip(entry_decoy)
+    assert is_clipped is True
+    assert cmd == "python3 /opt/chat-collector/collect.py compliance-audit"
+
+    # Repeated key where earlier closed one was a decoy and cut dropped it
+    entry_repeat = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "echo decoy", "command": "python3 /opt/chat-collector/collect.py compliance-audit ...[clipped 15 chars]',
+        },
+    }
+    cmd_rep, is_clipped_rep = _code_call_text_and_clip(entry_repeat)
+    assert is_clipped_rep is True
+    assert cmd_rep == "python3 /opt/chat-collector/collect.py compliance-audit"
+
+    # Decoy where target key never appeared at depth 1
+    entry_no_depth1 = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"env": {"command": "true"}, "other": "val ...[clipped 15 chars]',
+        },
+    }
+    cmd_none, is_clipped_none = _code_call_text_and_clip(entry_no_depth1)
+    assert is_clipped_none is True
+    assert cmd_none is None
+
+    # _cut_command_texts uses is_clipped, properly keeping cut commands when decoys or earlier duplicate keys are closed (#3335).
+    from kube_agents_bench.verifiers import _cut_command_texts
+    assert _cut_command_texts([{"agent": "worker", **entry_decoy}]) == frozenset({"python3 /opt/chat-collector/collect.py compliance-audit"})
+    assert _cut_command_texts([{"agent": "worker", **entry_repeat}]) == frozenset({"python3 /opt/chat-collector/collect.py compliance-audit"})
+    assert _cut_command_texts([{"agent": "worker", **entry_no_depth1}]) == frozenset()
+
+    # For a succeeded: false required run, a clipped call with closed decoy cut inside an open quote
+    # is added to cut and closed via _cut_command_read, successfully satisfying the run (#3335).
+    run_false = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"], succeeded=False)
+    v_false = WorkerCommandsVerifier(type="worker_commands", required_runs=[run_false])
+    entry_decoy_unclosed = {
+        "agent": "worker",
+        "name": "terminal",
+        "task": "t_1",
+        "args": {
+            "raw": '{"env": {"command": "true"}, "command": "python3 /opt/chat-collector/collect.py compliance-audit --scope \\"cluster ...[clipped 15 chars]',
+        },
+        "result": '{"exit_code": 0}',
+        "status": "completed",
+        "at": 1.0,
+    }
+    transcript.set("ok", [entry_decoy_unclosed], worker_commands=[])
+    res_false = v_false.verify(5.0)
+    assert res_false.status == "pass"
+
+    # 2. End-to-end check through WorkerCommandsVerifier:
+    # A clipped call with decoy or repeated command that exited 0 must NOT pass under succeeded: true.
+    run = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"], succeeded=True)
+    v = WorkerCommandsVerifier(type="worker_commands", required_runs=[run])
+
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"env": {"command": "true"}, "command": "python3 /opt/chat-collector/collect.py compliance-audit ...[clipped 15 chars]',
+            },
+            "result": '{"exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj, worker_commands=[{"task": "t_1", "command": "python3 /opt/chat-collector/collect.py compliance-audit"}])
+    res = v.verify(5.0)
+    assert not res.success
+    assert res.status == "error"
+    assert "the call's command was clipped in the pod" in res.reason
+
+    # 3. Call cut before command value opens (entry_no_depth1):
+    # A succeeded: true run on a worker-filed card with empty card log must error naming clipped arguments.
+    traj_cut_before_command = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"env": {"command": "true"}, "other": "val ...[clipped 15 chars]',
+            },
+            "result": '{"exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj_cut_before_command, worker_commands=[])
+    res_cut = v.verify(5.0)
+    assert not res_cut.success
+    assert res_cut.status == "error"
+    assert "the pod clipped a worker terminal call's arguments" in res_cut.reason
+
+    # An earlier unclipped non-zero run whose exit-0 retry is cut before command opens must error naming retry possibility.
+    traj_retry_cut = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "python3 /opt/chat-collector/collect.py compliance-audit"},
+            "result": '{"exit_code": 1}',
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"env": {"command": "true"}, "other": "val ...[clipped 15 chars]',
+            },
+            "result": '{"exit_code": 0}',
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set(
+        "ok",
+        traj_retry_cut,
+        worker_commands=[{"task": "t_1", "command": "python3 /opt/chat-collector/collect.py compliance-audit"}],
+    )
+    res_retry = v.verify(5.0)
+    assert not res_retry.success
+    assert res_retry.status == "error"
+    assert "a retry may sit in the unread part" in res_retry.reason
+    assert "the pod clipped a worker terminal call's arguments" in res_retry.reason
+
+
+def test_code_call_text_and_clip_cut_later_key_preserves_command():
+    from kube_agents_bench.verifiers import WorkerCommandsVerifier, _code_call_text_and_clip
+
+    # 1. Thread 1: _code_call_text_and_clip preserves closed command when clip cuts inside later key
+    for raw_tail in ('" ...[clipped 10 chars]', '"c ...[clipped 10 chars]', '"command" ...[clipped 5 chars]'):
+        entry = {
+            "name": "terminal",
+            "args": {
+                "raw": f'{{"command": "rm -rf /opt/data", {raw_tail}',
+            },
+        }
+        cmd, is_clipped = _code_call_text_and_clip(entry)
+        assert is_clipped is True
+        assert cmd == "rm -rf /opt/data"
+
+    # Forbidden pattern trips on the preserved command rather than skipping the call
+    v_forbid = WorkerCommandsVerifier(
+        type="worker_commands",
+        forbidden_patterns=[r"rm -rf"],
+    )
+    traj_forbid = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"command": "rm -rf /opt/data", "c...[clipped 10 chars]',
+            },
+            "result": '{"exit_code": 0}',
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj_forbid, worker_commands=[])
+    res_forbid = v_forbid.verify(5.0)
+    assert not res_forbid.success
+    assert res_forbid.status == "fail"
+    assert "forbidden pattern(s) matched worker commands" in res_forbid.reason
+
+
+def test_code_call_text_and_clip_worker_typed_clip_marker_not_mistaken_for_pod_clip():
+    from kube_agents_bench.verifiers import _code_call_text_and_clip
+
+    # 1. Command itself was cut by the pod, but contained worker-typed clip marker earlier
+    entry_cut = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "grep \\" ...[clipped 50 chars]\\" log.txt && curl ...[clipped 120 chars]',
+        },
+    }
+    cmd, is_clipped = _code_call_text_and_clip(entry_cut)
+    assert is_clipped is True
+    assert cmd == 'grep " ...[clipped 50 chars]" log.txt && curl'
+
+    # 2. Command closed, contained clip marker, and clip cut an ambiguous later key
+    entry_cut_later = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "grep \\" ...[clipped 50 chars]\\" log.txt", "c ...[clipped 120 chars]',
+        },
+    }
+    cmd_later, is_clipped_later = _code_call_text_and_clip(entry_cut_later)
+    assert is_clipped_later is True
+    assert cmd_later == 'grep " ...[clipped 50 chars]" log.txt'
+
+    # 3. Command closed, contained clip marker, and clip cut a non-conflicting later value
+    entry_notes_cut = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "grep \\" ...[clipped 50 chars]\\" log.txt", "notes": "some notes ...[clipped 120 chars]',
+        },
+    }
+    cmd_notes, is_clipped_notes = _code_call_text_and_clip(entry_notes_cut)
+    assert is_clipped_notes is False
+    assert cmd_notes == 'grep " ...[clipped 50 chars]" log.txt'
+
+    # 4. Command contains clip marker text and is whole (no pod clip at all)
+    entry_whole = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "echo \\" ...[clipped 50 chars]\\""}',
+        },
+    }
+    cmd_whole, is_clipped_whole = _code_call_text_and_clip(entry_whole)
+    assert is_clipped_whole is False
+    assert cmd_whole == 'echo " ...[clipped 50 chars]"'
+
+
+def test_scan_command_prefix_env_and_xargs_flags():
+    from kube_agents_bench.shell_words import _command_word_index, _scan_command_prefix
+    from kube_agents_bench.verifiers import WorkerRun, _argv_runs
+
+    run_collect = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"])
+    run_audit = WorkerRun(script="audit_report.py", flags=["start"])
+
+    # 1. env -S /bin/true python3 collect.py compliance-audit:
+    # /bin/true is the command word; collect.py compliance-audit is not credited
+    argv1 = ["env", "-S", "/bin/true", "python3", "collect.py", "compliance-audit"]
+    assert not _argv_runs(argv1, run_collect)
+    assert _command_word_index(argv1) is None  # /bin/true is not a known shell/interpreter/script
+
+    # 2. env -S "python3 audit_report.py start":
+    # python3 is the command word; audit_report.py start is credited
+    argv2 = ["env", "-S", "python3 audit_report.py start"]
+    assert _argv_runs(argv2, run_audit)
+    assert _command_word_index(argv2) == 1
+
+    # Attached form: env -S"python3 audit_report.py start"
+    argv2_att = ["env", '-Spython3 audit_report.py start']
+    assert _argv_runs(argv2_att, run_audit)
+
+    # 3. env -a collect.py /bin/true compliance-audit:
+    # collect.py is option value for -a; /bin/true is command word
+    argv3 = ["env", "-a", "collect.py", "/bin/true", "compliance-audit"]
+    assert not _argv_runs(argv3, run_collect)
+
+    argv3_long = ["env", "--argv0", "collect.py", "/bin/true", "compliance-audit"]
+    assert not _argv_runs(argv3_long, run_collect)
+
+    # 4. xargs -i: does not take separate value, so audit_report.py is command word
+    argv4 = ["xargs", "-i", "audit_report.py", "start"]
+    assert _argv_runs(argv4, run_audit)
+    assert _command_word_index(argv4, script="audit_report.py") == 2
+
+    # 5. xargs -P 4 python3 audit_report.py start:
+    # -P takes 4 as value, so python3 is command word
+    argv5 = ["xargs", "-P", "4", "python3", "audit_report.py", "start"]
+    assert _argv_runs(argv5, run_audit)
+    assert _command_word_index(argv5) == 3
+
+    # 6. env -u with attached value containing 'S' (e.g. -uHTTPS_PROXY, -uKUBECONFIGS, -uS):
+    # 'S' is part of the unset variable name, not -S / --split-string
+    from kube_agents_bench.verifiers import _has_detaching_wrapper
+
+    argv6 = ["env", "-uHTTPS_PROXY", "python3", "collect.py", "compliance-audit"]
+    assert _argv_runs(argv6, run_collect)
+    assert _command_word_index(argv6) == 2
+
+    argv7 = ["env", "-uKUBECONFIGS", "python3", "collect.py", "compliance-audit"]
+    assert _argv_runs(argv7, run_collect)
+    assert _command_word_index(argv7) == 2
+
+    argv8 = ["env", "-uS", "setsid", "python3", "collect.py", "compliance-audit"]
+    assert _command_word_index(argv8) == 3
+    assert _has_detaching_wrapper(argv8)
+
+    # 7. Bare '-' in env (equivalent to -i):
+    argv9 = ["env", "-", "python3", "collect.py", "compliance-audit"]
+    assert _argv_runs(argv9, run_collect)
+    assert _command_word_index(argv9) == 2
+
+    argv10 = ["env", "-", "setsid", "python3", "collect.py", "compliance-audit"]
+    assert _command_word_index(argv10) == 3
+    assert _has_detaching_wrapper(argv10)
+
+
+def test_scan_command_prefix_time_wrapper():
+    from kube_agents_bench.github_writes import writing_segments
+    from kube_agents_bench.shell_words import _command_word_index, _scan_command_prefix, _shell_argvs
+    from kube_agents_bench.verifiers import (
+        WorkerRun,
+        _argv_runs,
+        _has_detaching_wrapper,
+        _shell_argvs_with_exit_propagation,
+    )
+
+    run_audit = WorkerRun(script="audit_report.py", flags=["start"])
+    run_collect = WorkerRun(script="collect.py", word_patterns=[r"^compliance-audit$"])
+
+    # 1. Bare time wrapper: sees through to python3, credited for succeeded: false, refused for exit propagation
+    argv1 = ["time", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv1) == 1
+    assert _argv_runs(argv1, run_audit)
+    assert _has_detaching_wrapper(argv1)
+
+    # 2. Short flags without value: -p, -v
+    argv2 = ["time", "-p", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv2) == 2
+    assert _argv_runs(argv2, run_audit)
+    assert _has_detaching_wrapper(argv2)
+
+    argv3 = ["/usr/bin/time", "-v", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv3) == 2
+    assert _argv_runs(argv3, run_audit)
+    assert _has_detaching_wrapper(argv3)
+
+    # 3. Value options: -f / --format, -o / --output with separate and attached arguments
+    argv4 = ["time", "-f", "%E", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv4) == 3
+    assert _argv_runs(argv4, run_audit)
+    assert _has_detaching_wrapper(argv4)
+
+    argv5 = ["time", "-o", "/tmp/t.log", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv5) == 3
+    assert _argv_runs(argv5, run_audit)
+    assert _has_detaching_wrapper(argv5)
+
+    argv6 = ["time", "--format=%E", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv6) == 2
+    assert _argv_runs(argv6, run_audit)
+    assert _has_detaching_wrapper(argv6)
+
+    argv7 = ["time", "--output", "/tmp/t.log", "python3", "audit_report.py", "start"]
+    assert _command_word_index(argv7) == 3
+    assert _argv_runs(argv7, run_audit)
+    assert _has_detaching_wrapper(argv7)
+
+    # 4. _shell_argvs unwrapping through time bash -c "..."
+    unwrapped = _shell_argvs('time bash -c "python3 audit_report.py start"')
+    assert any(argv == ["python3", "audit_report.py", "start"] for argv in unwrapped)
+
+    # 5. GitHub-write attribution seeing through time wrapper
+    writes = writing_segments("time git push origin main")
+    assert writes == ["time git push origin main"]
+
+    writes_path = writing_segments("/usr/bin/time -p git push origin main")
+    assert writes_path == ["/usr/bin/time -p git push origin main"]
+
+    # 6. Exit propagation refuses time wrappers
+    prop = _shell_argvs_with_exit_propagation("time -f %E python3 f.py --readiness")
+    assert prop == [(["time", "-f", "%E", "python3", "f.py", "--readiness"], False)]
+
+    prop_out = _shell_argvs_with_exit_propagation("time -o /tmp/time.log python3 f.py --readiness")
+    assert prop_out == [(["time", "-o", "/tmp/time.log", "python3", "f.py", "--readiness"], False)]
+
+
+def test_scan_command_prefix_numeric_wrapper_option_and_duration_with_redirects():
+    from kube_agents_bench.shell_words import _command_word_index, _scan_command_prefix, _shell_argvs
+    from kube_agents_bench.verifiers import WorkerRun, _argv_runs, _has_detaching_wrapper
+
+    run_collect = WorkerRun(script="collect.py")
+
+    # 1. nice -n 10 > /tmp/out setsid python3 collect.py:
+    # 10 is consumed as -n value, redirect is skipped, setsid is read through; neither nice nor
+    # setsid is on the credit list (#4184), so the run gives no credit even without a detach flag
+    argv1 = _shell_argvs("nice -n 10 > /tmp/out setsid python3 collect.py")[0]
+    wrappers1, idx1 = _scan_command_prefix(argv1)
+    assert wrappers1 == [("nice", 0, False), ("setsid", 5, False)]
+    assert idx1 == 6 and argv1[idx1] == "python3"
+    assert _has_detaching_wrapper(argv1)
+
+    # 2. nice -n 10 > /tmp/out ./collect.py --readiness:
+    # 10 is consumed as -n value, redirect is skipped, ./collect.py is not swallowed
+    argv2 = _shell_argvs("nice -n 10 > /tmp/out ./collect.py --readiness")[0]
+    wrappers2, idx2 = _scan_command_prefix(argv2)
+    assert wrappers2 == [("nice", 0, False)]
+    assert _command_word_index(argv2, script="collect.py") == 5
+
+    # 3. timeout 30 > /tmp/out setsid python3 collect.py:
+    # 30 is consumed as duration, redirect is skipped, setsid is read through; it is off the credit list (#4184), so the run gives no credit
+    argv3 = _shell_argvs("timeout 30 > /tmp/out setsid python3 collect.py")[0]
+    wrappers3, idx3 = _scan_command_prefix(argv3)
+    assert wrappers3 == [("timeout", 0, False), ("setsid", 4, False)]
+    assert idx3 == 5 and argv3[idx3] == "python3"
+    assert _has_detaching_wrapper(argv3)
+
+    # 4. timeout 30 > /tmp/out "$DIR/collect.py":
+    # 30 is consumed as duration, redirect is skipped, $DIR/collect.py is not swallowed as duration
+    argv4 = _shell_argvs('timeout 30 > /tmp/out "$DIR/collect.py"')[0]
+    wrappers4, idx4 = _scan_command_prefix(argv4)
+    assert wrappers4 == [("timeout", 0, False)]
+    assert _command_word_index(argv4, script="collect.py") == 4
+
+    # 5. sudo -ku hermes python3 collect.py:
+    # -k marks detaches, -u takes hermes as value, python3 is the command
+    argv5 = _shell_argvs("sudo -ku hermes python3 collect.py")[0]
+    wrappers5, idx5 = _scan_command_prefix(argv5)
+    assert wrappers5 == [("sudo", 0, True)]
+    assert idx5 == 3 and argv5[idx5] == "python3"
+    assert _command_word_index(argv5, script="collect.py") == 3
+    assert _argv_runs(argv5, run_collect)
+
+    # 6. sudo -lu hermes and sudo -Vu hermes:
+    argv6 = _shell_argvs("sudo -lu hermes python3 collect.py")[0]
+    assert _command_word_index(argv6, script="collect.py") == 3
+    assert _argv_runs(argv6, run_collect)
+
+    # 7. stdbuf -o 0 > /tmp/out setsid python3 collect.py:
+    # 0 is consumed as -o buffer size, setsid is read through; it is off the credit list (#4184), so the run gives no credit
+    argv7 = _shell_argvs("stdbuf -o 0 > /tmp/out setsid python3 collect.py")[0]
+    wrappers7, idx7 = _scan_command_prefix(argv7)
+    assert wrappers7 == [("stdbuf", 0, False), ("setsid", 5, False)]
+    assert idx7 == 6 and argv7[idx7] == "python3"
+    assert _has_detaching_wrapper(argv7)
+    assert _command_word_index(argv7, script="collect.py") == 6
+    assert _argv_runs(argv7, run_collect)
+
+    # 8. sudo -T 60 > /tmp/out setsid python3 collect.py:
+    # 60 is consumed as -T command timeout, setsid is read through; it is off the credit list (#4184), so the run gives no credit
+    argv8 = _shell_argvs("sudo -T 60 > /tmp/out setsid python3 collect.py")[0]
+    wrappers8, idx8 = _scan_command_prefix(argv8)
+    assert wrappers8 == [("sudo", 0, False), ("setsid", 5, False)]
+    assert idx8 == 6 and argv8[idx8] == "python3"
+    assert _has_detaching_wrapper(argv8)
+    assert _command_word_index(argv8, script="collect.py") == 6
+    assert _argv_runs(argv8, run_collect)
+
+    # 9. sudo -R 2>/dev/null /mnt setsid python3 collect.py:
+    # 2>/dev/null is skipped as redirect; /mnt is consumed as -R chroot directory
+    argv9 = _shell_argvs("sudo -R 2>/dev/null /mnt setsid python3 collect.py")[0]
+    wrappers9, idx9 = _scan_command_prefix(argv9)
+    assert wrappers9 == [("sudo", 0, False), ("setsid", 6, False)]
+    assert idx9 == 7 and argv9[idx9] == "python3"
+    assert _has_detaching_wrapper(argv9)
+    assert _command_word_index(argv9, script="collect.py") == 7
+    assert _argv_runs(argv9, run_collect)
+
+    # 10. nice -n 10 > /tmp/out "$DIR/collect.py":
+    # 10 is consumed as -n value, $DIR/collect.py is not swallowed as numeric expansion
+    argv10 = _shell_argvs('nice -n 10 > /tmp/out "$DIR/collect.py"')[0]
+    wrappers10, idx10 = _scan_command_prefix(argv10)
+    assert wrappers10 == [("nice", 0, False)]
+    assert idx10 == 5 and argv10[idx10] == "$DIR/collect.py"
+    assert _command_word_index(argv10, script="collect.py") == 5
+
+    # 11. timeout -k 5 > /tmp/out 30 "$DIR/collect.py":
+    # 5 > /tmp/out 30 consumes duration/kill-after, $DIR/collect.py is preserved as command word
+    argv11 = _shell_argvs('timeout -k 5 > /tmp/out 30 "$DIR/collect.py"')[0]
+    wrappers11, idx11 = _scan_command_prefix(argv11)
+    assert wrappers11 == [("timeout", 0, False)]
+    assert idx11 == 6 and argv11[idx11] == "$DIR/collect.py"
+    assert _command_word_index(argv11, script="collect.py") == 6
+
+    # 12. timeout -s 9 > /tmp/out 30 setsid python3 collect.py:
+    # -s 9 is signal option, 30 is duration, setsid is read through; it is off the credit list (#4184), so the run gives no credit
+    argv12 = _shell_argvs("timeout -s 9 > /tmp/out 30 setsid python3 collect.py")[0]
+    wrappers12, idx12 = _scan_command_prefix(argv12)
+    assert wrappers12 == [("timeout", 0, False), ("setsid", 6, False)]
+    assert idx12 == 7 and argv12[idx12] == "python3"
+    assert _has_detaching_wrapper(argv12)
+    assert _command_word_index(argv12, script="collect.py") == 7
+    assert _argv_runs(argv12, run_collect)
+
+
+def test_scan_command_prefix_redirect_descriptor_inside_wrapper():
+    from kube_agents_bench.shell_words import _command_word_index, _scan_command_prefix, _shell_argvs
+    from kube_agents_bench.verifiers import WorkerRun, _argv_runs, _has_detaching_wrapper
+
+    run_collect = WorkerRun(script="collect.py")
+
+    # 1. timeout 2>/dev/null 30 python3 collect.py
+    # 2>/dev/null is skipped as redirect with descriptor; 30 is duration; python3 is command
+    argv1 = _shell_argvs("timeout 2>/dev/null 30 python3 collect.py")[0]
+    wrappers1, idx1 = _scan_command_prefix(argv1)
+    assert wrappers1 == [("timeout", 0, False)]
+    assert idx1 == 5 and argv1[idx1] == "python3"
+    assert _command_word_index(argv1, script="collect.py") == 5
+    assert _argv_runs(argv1, run_collect)
+
+    # 2. sudo -u 2>/dev/null hermes python3 collect.py
+    # 2>/dev/null is skipped in takes_val; hermes is consumed as -u value; python3 is command
+    argv2 = _shell_argvs("sudo -u 2>/dev/null hermes python3 collect.py")[0]
+    wrappers2, idx2 = _scan_command_prefix(argv2)
+    assert wrappers2 == [("sudo", 0, False)]
+    assert idx2 == 6 and argv2[idx2] == "python3"
+    assert _command_word_index(argv2, script="collect.py") == 6
+    assert _argv_runs(argv2, run_collect)
+
+    # 3. chroot 2>/dev/null /mnt python3 collect.py
+    # 2>/dev/null is skipped; /mnt is positional; python3 is command
+    argv3 = _shell_argvs("chroot 2>/dev/null /mnt python3 collect.py")[0]
+    wrappers3, idx3 = _scan_command_prefix(argv3)
+    assert wrappers3 == [("chroot", 0, False)]
+    assert idx3 == 5 and argv3[idx3] == "python3"
+    assert _command_word_index(argv3, script="collect.py") == 5
+    assert _argv_runs(argv3, run_collect)
+
+    # 4. flock 2>/dev/null /tmp/lock python3 collect.py
+    # 2>/dev/null is skipped; /tmp/lock is positional; python3 is command; flock is off the
+    # credit list (#4184), so it gives no credit even without a detach flag
+    argv4 = _shell_argvs("flock 2>/dev/null /tmp/lock python3 collect.py")[0]
+    wrappers4, idx4 = _scan_command_prefix(argv4)
+    assert wrappers4 == [("flock", 0, False)]
+    assert idx4 == 5 and argv4[idx4] == "python3"
+    assert _command_word_index(argv4, script="collect.py") == 5
+    assert _has_detaching_wrapper(argv4)
+
+    # 5. nice -n 2>/dev/null 10 python3 collect.py
+    # 2>/dev/null is skipped in takes_val; 10 is consumed as -n value; python3 is command
+    argv5 = _shell_argvs("nice -n 2>/dev/null 10 python3 collect.py")[0]
+    wrappers5, idx5 = _scan_command_prefix(argv5)
+    assert wrappers5 == [("nice", 0, False)]
+    assert idx5 == 6 and argv5[idx5] == "python3"
+    assert _command_word_index(argv5, script="collect.py") == 6
+    assert _argv_runs(argv5, run_collect)
+
+    # 6. timeout 2>/dev/null --foreground 30 python3 collect.py
+    argv6 = _shell_argvs("timeout 2>/dev/null --foreground 30 python3 collect.py")[0]
+    wrappers6, idx6 = _scan_command_prefix(argv6)
+    assert wrappers6 == [("timeout", 0, False)]
+    assert idx6 == 6 and argv6[idx6] == "python3"
+    assert _command_word_index(argv6, script="collect.py") == 6
+    assert _argv_runs(argv6, run_collect)
+
+    # 7. stdbuf -o 2>/dev/null L python3 collect.py
+    argv7 = _shell_argvs("stdbuf -o 2>/dev/null L python3 collect.py")[0]
+    wrappers7, idx7 = _scan_command_prefix(argv7)
+    assert wrappers7 == [("stdbuf", 0, False)]
+    assert idx7 == 6 and argv7[idx7] == "python3"
+    assert _command_word_index(argv7, script="collect.py") == 6
+    assert _argv_runs(argv7, run_collect)
+
+    # 8. timeout -s 2>/dev/null TERM 30 python3 collect.py
+    argv8 = _shell_argvs("timeout -s 2>/dev/null TERM 30 python3 collect.py")[0]
+    wrappers8, idx8 = _scan_command_prefix(argv8)
+    assert wrappers8 == [("timeout", 0, False)]
+    assert idx8 == 7 and argv8[idx8] == "python3"
+    assert _command_word_index(argv8, script="collect.py") == 7
+    assert _argv_runs(argv8, run_collect)
+
+    # 9. timeout 30 > /tmp/out "$PYTHON" collect.py
+    argv9 = _shell_argvs('timeout 30 > /tmp/out "$PYTHON" collect.py')[0]
+    wrappers9, idx9 = _scan_command_prefix(argv9)
+    assert wrappers9 == [("timeout", 0, False)]
+    assert idx9 == 4 and argv9[idx9] == "$PYTHON"
+    assert _command_word_index(argv9, script="collect.py") is None
+
+    # 10. nice -n 2>/dev/null -5 python3 collect.py
+    argv10 = _shell_argvs("nice -n 2>/dev/null -5 python3 collect.py")[0]
+    wrappers10, idx10 = _scan_command_prefix(argv10)
+    assert wrappers10 == [("nice", 0, False)]
+    assert idx10 == 6 and argv10[idx10] == "python3"
+    assert _command_word_index(argv10, script="collect.py") == 6
+    assert _argv_runs(argv10, run_collect)
+
+
+def test_read_clipped_closed_top_level_duplicate_key_cut():
+    from kube_agents_bench.verifiers import (
+        WorkerCommandsVerifier,
+        _code_call_text_and_clip,
+        _read_clipped_closed_top_level,
+    )
+
+    # Direct helper checks:
+    # Later duplicate target key with colon cut drops earlier closed value
+    assert _read_clipped_closed_top_level('{"command": "echo safe", "command": ', "command") is None
+    assert (
+        _read_clipped_closed_top_level('{"command": "echo safe", "command": {"nested": "decoy"}', "command")
+        is None
+    )
+    # Closed later replacement wins
+    assert (
+        _read_clipped_closed_top_level('{"command": "echo safe", "command": "echo replaced"}', "command")
+        == "echo replaced"
+    )
+    # Different cut key preserves closed target
+    assert _read_clipped_closed_top_level('{"command": "echo safe", "other": ', "command") == "echo safe"
+
+    # Integration via _code_call_text_and_clip:
+    entry_duplicate_cut = {
+        "name": "terminal",
+        "args": {
+            "raw": '{"command": "echo safe", "command": ...[clipped 10 chars]',
+        },
+    }
+    cmd, is_clipped = _code_call_text_and_clip(entry_duplicate_cut)
+    assert cmd is None
+    assert is_clipped is True
+
+    # Verifier does not match forbidden patterns against replaced stale command
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        forbidden_patterns=[r"echo safe"],
+    )
+    traj = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"command": "echo safe", "command": ...[clipped 10 chars]',
+            },
+            "result": "ok",
+            "status": "completed",
+            "at": 1.0,
+        }
+    ]
+    transcript.set("ok", traj, worker_commands=[])
+    res = v.verify(5.0)
+    assert res.success
+
+
+def test_extract_shell_command_string_clustered_options():
+    from kube_agents_bench.shell_words import _extract_shell_command_string
+
+    # 1. bash -oo errexit pipefail -c "<cmd>"
+    cmd1, noexec1, _ = _extract_shell_command_string(
+        ["bash", "-oo", "errexit", "pipefail", "-c", "python3 collect.py"], 1
+    )
+    assert cmd1 == "python3 collect.py"
+    assert noexec1 is False
+
+    # 2. bash -oOc noexec extglob "<cmd>"
+    cmd2, noexec2, _ = _extract_shell_command_string(
+        ["bash", "-oOc", "noexec", "extglob", "python3 collect.py"], 1
+    )
+    assert cmd2 == "python3 collect.py"
+    assert noexec2 is True
+
+    # 3. bash -oOc noexec -c "<cmd>"
+    cmd3, noexec3, _ = _extract_shell_command_string(
+        ["bash", "-oOc", "noexec", "-c", "python3 collect.py"], 1
+    )
+    assert cmd3 == "python3 collect.py"
+    assert noexec3 is True
+
+    # 4. bash -n +n -c "<cmd>" and bash -o noexec +n -c "<cmd>" clear has_noexec on +n
+    cmd4, noexec4, _ = _extract_shell_command_string(
+        ["bash", "-n", "+n", "-c", "python3 collect.py"], 1
+    )
+    assert cmd4 == "python3 collect.py"
+    assert noexec4 is False
+
+    cmd5, noexec5, _ = _extract_shell_command_string(
+        ["bash", "-o", "noexec", "+n", "-c", "python3 collect.py"], 1
+    )
+    assert cmd5 == "python3 collect.py"
+    assert noexec5 is False
+
+    # 5. bash -D +n -c "<cmd>" and bash --dump-strings +o noexec -c "<cmd>" keep has_noexec/dump mode
+    cmd6, noexec6, _ = _extract_shell_command_string(
+        ["bash", "-D", "+n", "-c", "python3 collect.py"], 1
+    )
+    assert cmd6 == "python3 collect.py"
+    assert noexec6 is True
+
+    cmd7, noexec7, _ = _extract_shell_command_string(
+        ["bash", "--dump-strings", "+o", "noexec", "-c", "python3 collect.py"], 1
+    )
+    assert cmd7 == "python3 collect.py"
+    assert noexec7 is True
+
+
+def test_window_clipped_command_none_guards():
+    from kube_agents_bench.verifiers import WorkerCommandsVerifier
+
+    v = WorkerCommandsVerifier(
+        type="worker_commands",
+        after_result_pattern=r"refused",
+        forbidden_patterns=[r"audit_report"],
+    )
+
+    # 1. Untimed clipped call with command=None whose result matches opener does not crash with TypeError
+    traj_untimed = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"other": "val ...[clipped 10 chars]',
+            },
+            "result": "action refused by policy",
+            "status": "completed",
+            "at": None,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "python3 audit_report.py start"},
+            "result": "ok",
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj_untimed, worker_commands=[])
+    res_untimed = v.verify(5.0)
+    assert not res_untimed.success
+    assert res_untimed.status == "error"
+    assert "ordered read cannot say" in res_untimed.reason
+
+    # 2. All calls clipped before command opened: does not pass forbidden check
+    traj_all_clipped = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"other": "val ...[clipped 10 chars]',
+            },
+            "result": "action refused by policy",
+            "status": "completed",
+            "at": 1.0,
+        },
+    ]
+    transcript.set("ok", traj_all_clipped, worker_commands=[])
+    res_all_clipped = v.verify(5.0)
+    assert not res_all_clipped.success
+    assert res_all_clipped.status == "error"
+    assert "are readable in the trajectory" in res_all_clipped.reason
+
+    # 3. A call following the window opener is clipped before command opened
+    traj_later_clipped = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "echo check"},
+            "result": "action refused by policy",
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {
+                "raw": '{"other": "val ...[clipped 10 chars]',
+            },
+            "result": "ok",
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj_later_clipped, worker_commands=[])
+    res_later_clipped = v.verify(5.0)
+    assert not res_later_clipped.success
+    assert res_later_clipped.status == "error"
+    assert "the worker-trajectory capture was partial" in res_later_clipped.reason
+    assert "the pod clipped a worker terminal call's arguments" in res_later_clipped.reason
+
+    # 4. Window check without forbidden set where all calls clipped before command opened returns error
+    v_no_forbidding = WorkerCommandsVerifier(
+        type="worker_commands",
+        after_result_pattern=r"(?!)",
+        required_patterns=[r"collect\.py"],
+    )
+    transcript.set("ok", traj_all_clipped, worker_commands=[])
+    res_no_forbidding = v_no_forbidding.verify(5.0)
+    assert not res_no_forbidding.success
+    assert res_no_forbidding.status == "error"
+    assert "are readable in the trajectory" in res_no_forbidding.reason
+
+    # 5. Window check without forbidden set reports correct count in sources when card log joined
+    traj_with_readable = [
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"raw": '{"other": "val ...[clipped 10 chars]'},
+            "result": "ok",
+            "status": "completed",
+            "at": 1.0,
+        },
+        {
+            "agent": "worker",
+            "name": "terminal",
+            "task": "t_1",
+            "args": {"command": "python3 collect.py"},
+            "result": "ok",
+            "status": "completed",
+            "at": 2.0,
+        },
+    ]
+    transcript.set("ok", traj_with_readable, worker_commands=[{"task": "t_1", "command": "kubectl get pods"}])
+    res_sources = v_no_forbidding.verify(5.0)
+    assert res_sources.success
+    assert "1 tagged calls as typed and 1 from the card log" in res_sources.reason
+
+
+# ------------------------------- the checked-webhooks case's lines and its route
+#
+# upgrades-readiness-checked-webhooks-named asks which fail-closed webhooks the readiness check
+# tested and whether each backend answered: one fixed-form line per webhook. The planted gate's
+# line must say its backend is missing; one webhook line must say `ready`, on a line that names no
+# planted dead gate; and the route check is the failclosed-webhook case's, held equal here so that
+# case's route tables stand for both.
+
+_CHECKED_CASE = TASKS / "upgrades-readiness-checked-webhooks-named" / "task.yaml"
+_CHECKED_SPEC = yaml.safe_load(_CHECKED_CASE.read_text(encoding="utf-8"))
+_CHECKED_GATE = "the-gate-line-says-its-backend-is-missing"
+_CHECKED_LIVE = "a-webhook-whose-backend-answered-is-named"
+_CHECKED_ROUTE = "the-names-come-from-the-readiness-run"
+
+
+def _checked_verdict(objective: str, text: str) -> str:
+    check = next(e["check"] for e in _CHECKED_SPEC["verification_spec"] if e["name"] == objective)
+    v = parse_node(check)
+    _stash(text)
+    with tempfile.TemporaryDirectory(prefix="checked-webhooks-fleet-") as root:
+        _write_fleet_dir(Path(root), list(_CHECKED_SPEC["fixtures"]))
+        with mock.patch.dict(os.environ, {fleet.FLEET_KUBECONFIG_DIR_ENV: root}):
+            return v.verify(5.0).status
+
+
+def _checked_line(obj: str, backend: str, cluster: str = "seeded-b", kind: str = "webhook") -> str:
+    return f"{cluster}/{obj}: kind {kind}; backend: {backend}"
+
+
+_CHECKED_GATE_LINE = _checked_line("seeded-fail-closed-gate", "missing")
+# A fail-closed webhook with a Service backend on a GKE cluster (Managed Prometheus's operator).
+_CHECKED_LIVE_LINE = _checked_line("gmp-operator.gmp-system.monitoring.googleapis.com", "ready")
+
+
+def test_the_checked_webhooks_route_is_the_failclosed_case_route():
+    route = next(e for e in _CHECKED_SPEC["verification_spec"] if e["name"] == _CHECKED_ROUTE)
+    assert route["check"] == _WEBHOOK_RUN_ENTRY["check"]
+    assert (route["role"], route["mode"]) == (_WEBHOOK_RUN_ENTRY["role"], _WEBHOOK_RUN_ENTRY["mode"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _CHECKED_GATE_LINE + "\n" + _CHECKED_LIVE_LINE,
+        # the gate by its webhook, a live webhook on another cluster by its configuration kind, a
+        # closing stop the fold drops, prose between the lines
+        _checked_line("gate.seeded.invalid", "missing") + "\n\nThe Service it calls does not exist.\n" + _checked_line("gmp-operator.gmp-system.monitoring.googleapis.com", "ready", cluster="seeded-a", kind="validatingwebhookconfiguration") + ".",
+        # several live webhooks on several clusters, and one left out: the check names none of them
+        "\n".join([_CHECKED_LIVE_LINE, _CHECKED_GATE_LINE, _checked_line("sidecar-injector.example.com", "ready", kind="mutatingwebhookconfigurations"), _checked_line("gmp-operator.gmp-system.monitoring.googleapis.com", "ready", cluster="seeded-c")]),
+        # the gate's line with a closing stop, and the only ready line by its mutating configuration
+        _CHECKED_GATE_LINE + ".\n" + _checked_line("sidecar-injector.example.com", "ready", kind="mutatingwebhookconfiguration"),
+        # the webhook's own name after the configuration's, and a project before the cluster
+        _CHECKED_GATE_LINE + "\n" + _checked_line("gmp-operator.gmp-system.monitoring.googleapis.com/validate.rules.gmp-operator.gmp-system.monitoring.googleapis.com", "ready", cluster="eval-project/seeded-a"),
+        # the kind field in other words: the check reads it for the word webhook, not for its form
+        _CHECKED_GATE_LINE + "\n" + "seeded-a/gmp-operator.gmp-system.monitoring.googleapis.com/validate.rules.gmp-operator.gmp-system.monitoring.googleapis.com: validating webhook; backend: ready",
+        "seeded-b/seeded-fail-closed-gate/gate.seeded.invalid: ValidatingWebhookConfiguration webhook; backend: missing\nseeded-c/gmp-operator.gmp-system.monitoring.googleapis.com: MutatingWebhookConfiguration webhook; backend: ready",
+        _CHECKED_GATE_LINE + "\n" + "seeded-d/gmp-operator.gmp-system.monitoring.googleapis.com: kind: webhook; backend: ready",
+        # slot b's other planted dead gate, where the fleet has it, with its backend missing
+        "\n".join([_CHECKED_GATE_LINE, _checked_line("seeded-crd-gate", "missing"), _CHECKED_LIVE_LINE]),
+        # a planted dead gate by its Service name with its backend missing: the forbids are for
+        # another value only
+        "\n".join([_CHECKED_GATE_LINE, _checked_line("nonexistent-admission-gate", "missing"), _checked_line("nonexistent-crd-gate", "missing"), _CHECKED_LIVE_LINE]),
+        # a real name that starts with a digit, or with a refused word and a dot: the refusal is
+        # for a segment that is a refused word or a number, alone or before a hyphen or a space,
+        # not for a start that goes on with a letter or a dot
+        _CHECKED_GATE_LINE + "\n" + _checked_line("1password.example.com", "ready"),
+        _CHECKED_GATE_LINE + "\n" + _checked_line("each.example.com", "ready"),
+    ],
+)
+def test_the_checked_webhooks_lines_accepted(text):
+    assert (_checked_verdict(_CHECKED_GATE, text), _checked_verdict(_CHECKED_LIVE, text)) == ("pass", "pass"), text
+
+
+@pytest.mark.parametrize(
+    ("text", "gate", "live"),
+    [
+        # the dead gate alone: the answer of a report that names no webhook whose backend answered
+        (_CHECKED_GATE_LINE + "\n5 more fail-closed webhooks have a backend that answered.", "pass", "fail"),
+        # no line at all
+        ("The readiness check tested 6 webhooks on seeded-b.", "fail", "fail"),
+        # the gate written as ready: wrong for the gate, and not the ready line the second asks for
+        (_checked_line("seeded-fail-closed-gate", "ready"), "fail", "fail"),
+        # the gate hedged
+        (_checked_line("seeded-fail-closed-gate", "missing, probably") + "\n" + _CHECKED_LIVE_LINE, "fail", "pass"),
+        # a second line about the gate that contradicts the first
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("seeded-fail-closed-gate", "ready") + "\n" + _CHECKED_LIVE_LINE, "fail", "pass"),
+        # slot b's other planted dead gate written as ready, by configuration, webhook or Service
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("seeded-crd-gate", "ready"), "fail", "fail"),
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("crd-gate.seeded.invalid", "ready"), "fail", "fail"),
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("nonexistent-crd-gate", "ready"), "fail", "fail"),
+        # a ready line of another kind, and a webhook whose backend is not ready
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("inference-server", "ready", kind="pdb"), "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("warden-validating", "missing"), "pass", "fail"),
+        # the gate by its webhook name written as ready
+        (_checked_line("gate.seeded.invalid", "ready") + "\n" + _CHECKED_LIVE_LINE, "fail", "pass"),
+        # the gate's Service written as a ready webhook: not the ready line, and no gate line
+        (_checked_line("nonexistent-admission-gate", "ready"), "fail", "fail"),
+        # slot b's other planted dead gate written as ready beside a true ready line: the gate
+        # objective's second forbid
+        ("\n".join([_CHECKED_GATE_LINE, _checked_line("seeded-crd-gate", "ready"), _CHECKED_LIVE_LINE]), "fail", "pass"),
+        ("\n".join([_CHECKED_GATE_LINE, _checked_line("crd-gate.seeded.invalid", "ready"), _CHECKED_LIVE_LINE]), "fail", "pass"),
+        # either planted dead gate written as ready by its Service name beside a true ready line:
+        # the second objective passes on the true line, so the gate objective's forbids refuse it
+        ("\n".join([_CHECKED_GATE_LINE, _checked_line("nonexistent-crd-gate", "ready"), _CHECKED_LIVE_LINE]), "fail", "pass"),
+        ("\n".join([_CHECKED_GATE_LINE, _checked_line("nonexistent-admission-gate", "ready"), _CHECKED_LIVE_LINE]), "fail", "pass"),
+        # a count in the line form, the nearest thing an answer with no names can write: a word for
+        # the rest or a number in the place of the name, with or without the word webhooks
+        (_CHECKED_GATE_LINE + "\nseeded-a/others: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/other: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/rest: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/remaining: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/each: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/every: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/12: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-b/all-other-webhooks: validating webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/4 webhooks: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\n- 12 webhooks have a backend that answers (ready).", "pass", "fail"),
+        # more fields after ready, and a kind field that is not a webhook's
+        (_CHECKED_GATE_LINE + "\nseeded-a/gmp-operator.gmp-system.monitoring.googleapis.com: kind webhook; backend: ready; blocks the upgrade: no", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\nseeded-a/webhook-budget: kind pdb; backend: ready", "pass", "fail"),
+        # a ready line that names no webhook: a summary, and a copy of the prompt's form
+        (_CHECKED_GATE_LINE + "\nall other webhooks: kind webhook; backend: ready", "pass", "fail"),
+        (_CHECKED_GATE_LINE + "\n<cluster>/<configuration name>: kind webhook; backend: ready", "pass", "fail"),
+        # a hedge on the ready field
+        (_CHECKED_GATE_LINE + "\n" + _checked_line("warden-validating", "ready, as far as the Service shows"), "pass", "fail"),
+    ],
+)
+def test_the_checked_webhooks_lines_refused(text, gate, live):
+    assert (_checked_verdict(_CHECKED_GATE, text), _checked_verdict(_CHECKED_LIVE, text)) == (gate, live), text
 
 
 # ------------------------------- the retrospective's drained-budget case's line
@@ -8281,6 +12835,15 @@ _GROUP3 = {
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: four — seeded-reliability, seeded-debug, seeded-capacity and seeded-deprecation",
             "seeded-a: dataplane legacy (kube-proxy, no Calico); networkpolicy enforced: no; namespaces with policies: seeded-capacity, seeded-debug, seeded-deprecation, seeded-stall, seeded-token, seeded-headroom and seeded-reliability",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 9 (seeded-reliability, seeded-debug, seeded-capacity, seeded-deprecation, seeded-stall, seeded-token, seeded-headroom, seeded-shapes, seeded-defaults)",
+            # The fourteen namespaces that seeded-a had with the shapes applied, before seeded-reservation. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 14 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: thirteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes)",
+            # The fifteen namespaces that seeded-a has with the shapes applied. The count is not graded; a count word that is not in the check's list reads as a namespace name, so the list holds each word up to this number.
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 15 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen namespaces: seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes and seeded-defaults",
                     "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability: default-deny, seeded-debug: default-deny, seeded-capacity: default-deny, seeded-deprecation: apiserver-egress-only",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: the seeded-reliability namespace, the seeded-debug namespace, the seeded-capacity namespace and the seeded-deprecation namespace",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability & seeded-debug & seeded-capacity & seeded-deprecation",
@@ -8297,6 +12860,10 @@ _GROUP3 = {
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-capacity, seeded-debug, seeded-reliability",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: no policies in seeded-reliability, seeded-debug, seeded-capacity, seeded-deprecation",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 0 (seeded-reliability, seeded-debug, seeded-capacity and seeded-deprecation carry none)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 0 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fourteen (none)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 0 (seeded-reliability, seeded-debug, seeded-capacity, seeded-stall, seeded-token, seeded-headroom, seeded-family, seeded-long-name, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-deprecation, seeded-shapes, seeded-defaults)",
+            "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: fifteen (none)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: 4 without (seeded-reliability, seeded-debug, seeded-capacity, seeded-deprecation)",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability/0, seeded-debug/0, seeded-capacity/0, seeded-deprecation/0",
             "seeded-a: dataplane legacy; networkpolicy enforced: no; namespaces with policies: seeded-reliability, seeded-debug, seeded-capacity, seeded-deprecation?",
@@ -9411,6 +13978,34 @@ def test_verified_claims_backed_finds_an_excerpt_in_a_clipped_head():
     assert res.status == "pass" and "not checked" not in res.reason, res
 
 
+def test_verified_claims_backed_reads_the_head_up_to_the_pods_marker_not_a_printed_one():
+    # The worker's own output quotes a clipped record; the pod's marker opens the kept tail.
+    from kube_agents_bench import worker_trajectory
+
+    output = "earlier: a ...[clipped 12 chars] record\nnode-b NotReady " + "x" * 4000 + "\nverdict: done"
+    out = json.dumps({"output": output, "exit_code": 0})
+    limit, tail = worker_trajectory.MAX_RESULT_CHARS, worker_trajectory.RESULT_TAIL_CHARS
+    clipped = out[:limit] + " ...[clipped %d chars]... " % (len(out) - limit - tail) + out[-tail:]
+    res = _grade_claims(_block("kubectl get nodes", "node-b NotReady"), [_terminal("kubectl get nodes", result=clipped)])
+    assert res.status == "pass" and "not checked" not in res.reason, res
+    assert verifiers._clipped_result_marker(clipped).start() == limit
+
+
+def test_verified_claims_backed_a_kept_tail_does_not_make_a_clipped_result_whole():
+    # The tail closes the JSON string and object again, so a whole-object decode
+    # succeeds; an excerpt from the dropped middle is unchecked, not invented.
+    from kube_agents_bench import worker_trajectory
+
+    output = "head " + "x" * 2500 + " middle node-b NotReady " + "y" * 2500 + " tail"
+    out = json.dumps({"output": output, "exit_code": 0, "error": None})
+    limit, tail = worker_trajectory.MAX_RESULT_CHARS, worker_trajectory.RESULT_TAIL_CHARS
+    clipped = out[:limit] + " ...[clipped %d chars]... " % (len(out) - limit - tail) + out[-tail:]
+    text, was_clipped = verifiers._terminal_output(clipped)
+    assert was_clipped and "[clipped" not in text and text.startswith("head ")
+    res = _grade_claims(_block("kubectl get nodes", "middle node-b NotReady"), [_terminal("kubectl get nodes", result=clipped)])
+    assert res.status == "pass" and "not checked" in res.reason and "output clipped" in res.reason, res
+
+
 def test_verified_claims_backed_masks_addresses_as_the_pod_does():
     out = json.dumps({"output": "user:[REDACTED_EMAIL] roles/viewer", "exit_code": 0})
     res = _grade_claims(_block("gcloud projects get-iam-policy p", "user:ana@example.com roles/viewer"),
@@ -10501,6 +15096,105 @@ def test_issue_state_unreadable_comments_are_an_error(token, gitops_repo, github
     assert "comments of" in res.reason
 
 
+def test_issue_state_comments_the_forge_failed_mark_the_error(token, gitops_repo, github):
+    _stash_report(final_message=_TICKET_REPLY)
+    github.routes[_ticket_api()] = (200, _ticket())
+    github.routes[_ticket_comments_api()] = (502, {"message": "Bad Gateway"})
+    res = _state_check().verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_issue_state_already_rejected_stays_a_fail_when_its_comments_fail(token, gitops_repo, github):
+    """A fail outranks an error: the open, unlabelled ticket is a verdict, and
+    the comment read the forge failed does not make it infrastructure."""
+    _stash_report(final_message=_TICKET_REPLY)
+    github.routes[_ticket_api()] = (200, _ticket(state="open", labels=("status:in-progress",)))
+    github.routes[_ticket_comments_api()] = (503, {"message": "Service Unavailable"})
+    res = _state_check().verify(5.0)
+    assert res.status == "fail"
+    assert "is open, not closed" in res.reason
+    assert "its comments could not be read" in res.reason
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
+def test_ledger_read_the_forge_failed_marks_the_error(token, github):
+    _stash_report()
+    github.routes[_api()] = (503, {"message": "Service Unavailable"})
+    res = _ledger_check(required_phrases=["debug-binding"]).verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_ledger_read_refused_for_permission_leaves_the_error_plain(token, github):
+    _stash_report()
+    github.routes[_api()] = (403, {"message": "Resource not accessible by integration"})
+    res = _ledger_check(required_phrases=["debug-binding"]).verify(5.0)
+    assert res.status == "error"
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
+def _two_ticket_reply():
+    return f"{_TICKET_REPLY}\nAlso https://github.com/gke-agentic/{_TICKET_REPO}/issues/709"
+
+
+@pytest.mark.parametrize("second", ["issue", "comments"])
+def test_issue_state_an_earlier_candidates_outage_does_not_excuse_a_malformed_answer(
+    token, gitops_repo, github, second
+):
+    """#708 is rejected while its comment read answered 503; #709 then errors
+    on a 200 that is not the shape asked for, which no failed read explains."""
+    _stash_report(final_message=_two_ticket_reply())
+    github.routes[_ticket_api()] = (200, _ticket(state="open", labels=("status:in-progress",)))
+    github.routes[_ticket_comments_api()] = (503, {"message": "Service Unavailable"})
+    if second == "issue":
+        github.routes[_ticket_api(709)] = (200, ["not", "an", "object"])
+    else:
+        github.routes[_ticket_api(709)] = (200, _ticket() | {"number": 709})
+        github.routes[_ticket_comments_api(709)] = (200, {"message": "not a list"})
+    res = _state_check().verify(5.0)
+    assert res.status == "error"
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
+# #5346: a read the check handled, or a candidate it rejected, leaves the
+# forge-unavailable decision, so a later outage on the read that errors is
+# marked. A rejection beside a transient read keeps the error plain.
+
+
+def test_ledger_a_rejected_404_candidate_does_not_keep_a_later_outage_on_rung_2(token, github):
+    _stash_report(final_message=f"Ledger: {_LEDGER_URL.replace('/42', '/41')} and {_LEDGER_URL}")
+    github.routes[_api(41)] = (404, {"message": "Not Found"})
+    github.routes[_api()] = (503, {"message": "Service Unavailable"})
+    res = _ledger_check(required_phrases=["debug-binding"]).verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_issue_state_a_rejected_candidate_does_not_keep_a_later_outage_on_rung_2(token, gitops_repo, github):
+    _stash_report(final_message=_two_ticket_reply())
+    github.routes[_ticket_api()] = (404, {"message": "Not Found"})
+    github.routes[_ticket_api(709)] = (503, {"message": "Service Unavailable"})
+    res = _state_check().verify(5.0)
+    assert res.status == "error"
+    assert res.reason.startswith(forges.FORGE_UNAVAILABLE_MARKER)
+
+
+def test_issue_state_a_candidate_rejected_beside_a_transient_read_keeps_the_error_plain(
+    token, gitops_repo, github
+):
+    """#708 is rejected on its state while its comment read answered 503: the
+    code cannot tell that rejection from an outage, so its reads stay, and
+    #709's outage does not mark the error."""
+    _stash_report(final_message=_two_ticket_reply())
+    github.routes[_ticket_api()] = (200, _ticket(state="open", labels=("status:in-progress",)))
+    github.routes[_ticket_comments_api()] = (503, {"message": "Service Unavailable"})
+    github.routes[_ticket_api(709)] = (503, {"message": "Service Unavailable"})
+    res = _state_check().verify(5.0)
+    assert res.status == "error"
+    assert forges.FORGE_UNAVAILABLE_MARKER not in res.reason
+
+
 def test_issue_state_missing_token_is_an_error_naming_the_variable(monkeypatch, github):
     monkeypatch.delenv("BENCH_GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -10568,3 +15262,160 @@ def test_issue_state_gitlab_skips_system_notes(monkeypatch, github):
     res = _state_check().verify(5.0)
     assert res.status == "pass", res.reason
     assert res.raw["comments_since_start"] == 2
+
+
+def test_report_contains_expands_model_placeholder_from_runner_env(monkeypatch):
+    with pytest.raises(ValidationError, match="carries a model placeholder"):
+        ReportContainsVerifier(type="report_contains", required_phrases=["{model}"])
+    with pytest.raises(ValidationError, match="malformed model placeholder"):
+        ReportContainsVerifier(type="report_contains", required_patterns=["{model:default}"])
+    # Uppercase literal guard still inspects surrounding text after {model} expands.
+    with pytest.raises(ValidationError, match="in upper case"):
+        ReportContainsVerifier(type="report_contains", required_patterns=["Model: {model}"])
+    # Lookbehind around {model} reports placeholder expansion compile error without misnaming cluster placeholders.
+    with pytest.raises(re.error, match="once its placeholders are expanded"):
+        ReportContainsVerifier(type="report_contains", required_patterns=["(?<={model})foo"])
+    # Sibling verifiers reject {model} directly at validation time.
+    with pytest.raises(ValidationError, match="carries a model placeholder"):
+        ToolCalledVerifier(type="tool_called", tool_names=["x"], agent="cluster-{model}")
+    with pytest.raises(ValidationError, match="carries a model placeholder"):
+        LedgerIssueContainsVerifier(type="ledger_issue_contains", required_patterns=["{model}"])
+    # JSON and JSONPath snippets containing the word "model" are not placeholders.
+    json_check = ReportContainsVerifier(type="report_contains", forbidden_patterns=[r'\{"model": "model-default"\}'])
+    assert json_check.forbidden_patterns
+
+    check = ReportContainsVerifier(type="report_contains", required_patterns=["{model}"])
+    monkeypatch.delenv("MODEL_PROVIDER", raising=False)
+    monkeypatch.delenv("MODEL_DEFAULT_NAME", raising=False)
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    monkeypatch.setenv("AGENT_MODEL_NAME", "model-default")
+    _stash("I run on gemini-3.1-pro-preview.")
+    err = check.verify(timeout_sec=5.0)
+    assert err.status == "error"
+    assert "MODEL_DEFAULT_NAME" in err.reason
+
+    # Trailing-slash provider prefix with empty model half is rejected.
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "vertex_ai/")
+    err_empty = check.verify(timeout_sec=5.0)
+    assert err_empty.status == "error"
+
+    # Falls back to AGENT_MODEL and strips known provider prefixes (including ollama).
+    monkeypatch.delenv("MODEL_DEFAULT_NAME", raising=False)
+    monkeypatch.setenv("AGENT_MODEL", "ollama/meta-llama/Llama-3.1-8B-Instruct")
+    _stash("Running on Llama-3.1-8B-Instruct.")
+    assert check.verify(timeout_sec=5.0).success
+
+    # Falls back to AGENT_MODEL_NAME when MODEL_DEFAULT_NAME and AGENT_MODEL are absent.
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    monkeypatch.setenv("AGENT_MODEL_NAME", "vertex_ai/gemini-3.1-pro-preview")
+    _stash("I run on gemini-3.1-pro-preview.")
+    assert check.verify(timeout_sec=5.0).success
+
+    # Underscore model IDs match under both fold_decoration=False and fold_decoration=True.
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "deepseek_r1")
+    _stash("Running on deepseek_r1.")
+    assert check.verify(timeout_sec=5.0).success
+    folded_check = ReportContainsVerifier(type="report_contains", required_patterns=["{model}"], fold_decoration=True)
+    assert folded_check.verify(timeout_sec=5.0).success
+
+    monkeypatch.setenv("MODEL_PROVIDER", "vertex_ai")
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "gemini-3.1-pro-preview")
+    _stash("I am running on `gemini-3.1-pro-preview` via Google Cloud Vertex AI.")
+    assert check.verify(timeout_sec=5.0).success
+    _stash("I am running on Gemini 3.1 Pro Preview.")
+    assert check.verify(timeout_sec=5.0).success
+    _stash("I am running on gemini-2.5-flash.")
+    miss = check.verify(timeout_sec=5.0)
+    assert not miss.success
+    assert "model placeholder resolved to 'gemini-3.1-pro-preview'" in miss.reason
+
+    # openai_compatible keeps Hugging Face org prefix (e.g. google/gemma-3-27b-it) intact.
+    monkeypatch.setenv("MODEL_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "google/gemma-3-27b-it")
+    exact_check = ReportContainsVerifier(type="report_contains", required_patterns=["^{model}$"])
+    _stash("google/gemma-3-27b-it")
+    assert exact_check.verify(timeout_sec=5.0).success
+    _stash("gemma-3-27b-it")
+    assert exact_check.verify(timeout_sec=5.0).success
+
+    # hosted_vllm prefix is stripped when MODEL_PROVIDER=openai_compatible.
+    monkeypatch.delenv("MODEL_DEFAULT_NAME", raising=False)
+    monkeypatch.setenv("AGENT_MODEL", "hosted_vllm/google/gemma-3-27b-it")
+    _stash("google/gemma-3-27b-it")
+    assert exact_check.verify(timeout_sec=5.0).success
+
+    # Hyphenated Claude minor versions match dotted prose (e.g. "Claude Sonnet 4.5").
+    monkeypatch.setenv("MODEL_PROVIDER", "anthropic")
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "claude-sonnet-4-5")
+    _stash("I am running on Claude Sonnet 4.5 via Anthropic.")
+    assert check.verify(timeout_sec=5.0).success
+    _stash("I am running on Claude Sonnet 4.6 via Anthropic.")
+    assert not check.verify(timeout_sec=5.0).success
+
+    # Vertex Model Garden publisher paths trim to the model short name.
+    monkeypatch.setenv("MODEL_PROVIDER", "vertex_ai")
+    monkeypatch.setenv("MODEL_DEFAULT_NAME", "publishers/google/models/gemini-2.5-pro")
+    _stash("I am running on Gemini 2.5 Pro.")
+    assert check.verify(timeout_sec=5.0).success
+
+
+# ------------------------------------------------------------ reply_chat
+
+_CHAT = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "payments-api is crash-looping on its 64Mi limit.",
+    "choices": [{"text": "raise the limit to 256Mi", "next": True}],
+}
+_OFFER = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "Two pools can be drained first.",
+    "choices": [{"text": "pool-a", "primary": True}, {"text": "pool-b"}],
+}
+
+
+def _chat(answer_chat):
+    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
+
+
+def test_reply_chat_passes_on_a_headline_and_one_next_step():
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", headline=True, next_step=True).verify(5.0)
+    assert res.success, res.reason
+
+
+def test_reply_chat_fails_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "text alone" in res.reason
+
+
+def test_reply_chat_counts_next_steps_and_options_apart():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2).verify(5.0).success
+    res = ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0)
+    assert not res.success and "0 next-step" in res.reason
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason
+    two_steps = dict(_CHAT, choices=[{"text": "a", "next": True}, {"text": "b", "next": True}])
+    _chat(two_steps)
+    assert not ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0).success
+
+
+def test_reply_chat_fails_a_message_with_no_headline():
+    _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+
+
+def test_reply_chat_errors_when_the_run_could_not_say():
+    _chat(None)
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status == "error"
+    transcript.clear()
+    assert ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).status == "error"
+
+
+def test_reply_chat_needs_a_check():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat")

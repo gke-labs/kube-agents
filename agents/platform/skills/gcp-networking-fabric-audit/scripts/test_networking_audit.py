@@ -126,6 +126,7 @@ def project_answers(**overrides):
         "security-policies list": [],
         "backend-services list": [],
         "firewall-rules list": [],
+        "project-info describe": {"xpnProjectStatus": "UNSPECIFIED_XPN_PROJECT_STATUS"},
     }
     answers.update(overrides)
     return answers
@@ -558,7 +559,7 @@ class SubnetCapacityTest(unittest.TestCase):
         self.assertEqual(
             finding["evidence"]["command"],
             "gcloud container clusters list --project=p1 "
-            "'--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot)'",
+            "'--format=json(name,id,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig,nodePoolAutoConfig)'",
         )
         # 1 - 0.9 is 0.0999... in floating point; it reads as the 10% the excerpt implies.
         self.assertEqual(finding["title"], "Pod range pods-a of subnet gke in us-central1 has 10% available")
@@ -916,6 +917,16 @@ class SharedVpcTest(unittest.TestCase):
         self.assertIn("project/svc", by_name)
         self.assertEqual(by_name["svc/UNREAD_SUBNET_USAGE"]["outcome"], "gate-failed")
         self.assertIn("PERMISSION_DENIED", by_name["svc/UNREAD_SUBNET_USAGE"]["error"])
+
+    def test_a_declared_host_subnet_says_it_is_not_swept(self):
+        """A declared Shared VPC host is read for its firewall rules, so its
+        unswept subnet must not read as outside the run's scope."""
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+        _, _, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
+        self.assertIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"), active[0]["limitations"])
+        self.assertNotIn("outside this run's scope", active[0]["limitations"])
 
     def test_pod_range_on_out_of_scope_host_subnet_keeps_its_finding(self):
         findings, skipped, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": self.service_reads()}))
@@ -1637,7 +1648,15 @@ PROJECT_SLUGS = [
     "mtu-packet-fragmentation",
     "cloud-armor-false-positive",
     "firewall-world-open-ingress",
+    "missing-nodelocal-dnscache",
+    "firewall-health-check-shadowed",
+    "firewall-orphaned-cluster-rule",
 ]
+# Every project check but the add-on check, which the clusters read alone
+# feeds.
+NOT_DNS_CACHE_SLUGS = [slug for slug in PROJECT_SLUGS if slug != "missing-nodelocal-dnscache"]
+# Every project check but the two the clusters read feeds.
+NOT_CLUSTER_SLUGS = [slug for slug in NOT_DNS_CACHE_SLUGS if slug != "firewall-orphaned-cluster-rule"]
 
 
 def dynamic_router(name="nat-router", nat="nat-gw"):
@@ -2122,7 +2141,7 @@ class ProjectTargetTest(unittest.TestCase):
                 patch("sys.stderr", new_callable=io.StringIO):
             return networking_audit.collect_project_target("p1")
 
-    def test_a_quiet_project_records_all_five_checks_as_run(self):
+    def test_a_quiet_project_records_all_eight_checks_as_run(self):
         entry = self.collect()
         self.assertEqual(entry["name"], "project/p1")
         self.assertEqual(entry["outcome"], "collected")
@@ -2186,17 +2205,23 @@ class ProjectTargetTest(unittest.TestCase):
         self.assertEqual(
             [c["check"] for c in entry["commands"]],
             ["psc-routing-deadlock", "mtu-packet-fragmentation", "cloud-armor-false-positive",
-             "firewall-world-open-ingress"],
+             "firewall-world-open-ingress", "missing-nodelocal-dnscache", "firewall-health-check-shadowed",
+             "firewall-orphaned-cluster-rule"],
         )
         self.assertEqual(
             sorted(c["check"] for c in entry["candidates"]),
             ["firewall-world-open-ingress", "psc-routing-deadlock"],
         )
 
-    def test_a_firewall_read_failure_lists_only_the_firewall_check(self):
+    def test_a_firewall_read_failure_lists_only_the_three_firewall_checks(self):
+        """The three firewall checks read `firewall-rules list`; a failed read
+        costs them and nothing else."""
         entry = self.collect(**{"firewall-rules list": (1, "PERMISSION_DENIED compute.firewalls.list")})
-        self.assertEqual(unevaluated_slugs(entry), ["firewall-world-open-ingress"])
-        self.assertEqual(len(entry["commands"]), 4)
+        self.assertEqual(
+            unevaluated_slugs(entry),
+            ["firewall-world-open-ingress", "firewall-health-check-shadowed", "firewall-orphaned-cluster-rule"],
+        )
+        self.assertEqual(len(entry["commands"]), 5)
 
     def test_a_get_status_that_is_not_an_object_costs_the_nat_check(self):
         entry = self.collect(**{"routers list": [dynamic_router()], "get-status": []})
@@ -2212,7 +2237,7 @@ class ProjectTargetTest(unittest.TestCase):
     def test_every_read_failing_gates_the_target(self):
         entry = self.collect(**{phrase: (1, "PERMISSION_DENIED") for phrase in (
             "routers list", "forwarding-rules list", "networks list", "security-policies list",
-            "firewall-rules list")})
+            "firewall-rules list", "clusters list")})
         self.assertEqual(entry["outcome"], "gate-failed")
         self.assertIn("cloud-nat-exhaustion", entry["error"])
         self.assertNotIn("commands", entry)
@@ -2237,6 +2262,110 @@ class ProjectTargetTest(unittest.TestCase):
             "'--format=json(name,selfLink,zone,status,networkInterfaces,tags,serviceAccounts)'",
         )
         self.assertEqual(by_check["firewall-world-open-ingress"]["severity"], "critical")
+
+
+class NodeLocalDnsCacheTest(unittest.TestCase):
+    """SOP 2.7: a Standard cluster without the NodeLocal DNSCache add-on."""
+
+    GKE_API_OFF = (
+        "ERROR: (gcloud.container.clusters.list) SERVICE_DISABLED: Kubernetes Engine API has not been "
+        "used in project p1 before or it is disabled."
+    )
+
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+
+    @staticmethod
+    def cluster(name, addons=None, autopilot=False):
+        cluster = {"name": name, "location": "us-central1-a", "autopilot": {"enabled": autopilot}}
+        if addons is not None:
+            cluster["addonsConfig"] = addons
+        return cluster
+
+    def collect(self, calls=None, **answers):
+        with patch.object(networking_audit, "run_cmd",
+                          side_effect=fake_run_cmd({"p1": project_answers(**answers)}, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            return networking_audit.collect_project_target("p1")
+
+    def test_only_a_standard_cluster_without_the_add_on_is_a_hit(self):
+        hits, undecided = networking_audit.check_nodelocal_dnscache([
+            self.cluster("key-absent", {"networkPolicyConfig": {"disabled": True}}),
+            self.cluster("turned-off", {"dnsCacheConfig": {"enabled": False}}),
+            self.cluster("empty-block", {"dnsCacheConfig": {}}),
+            self.cluster("turned-on", {"dnsCacheConfig": {"enabled": True}}),
+            self.cluster("autopilot", {}, autopilot=True),
+            self.cluster("no-add-ons-listed"),
+            {**self.cluster("cloud-dns", {}), "networkConfig": {"dnsConfig": {"clusterDns": "CLOUD_DNS"}}},
+            {**self.cluster("kube-dns", {}), "networkConfig": {"dnsConfig": {"clusterDns": "KUBE_DNS"}}},
+        ])
+        self.assertEqual(
+            [hit["object"] for hit in hits],
+            ["Cluster/us-central1-a/key-absent", "Cluster/us-central1-a/turned-off", "Cluster/us-central1-a/empty-block",
+             "Cluster/us-central1-a/kube-dns"],
+        )
+        self.assertEqual(undecided, ["us-central1-a/no-add-ons-listed"])
+
+    def test_the_project_target_files_the_cluster_and_the_read_that_shows_it(self):
+        entry = self.collect(**{"clusters list": [
+            self.cluster("seeded-c", {"dnsCacheConfig": {"enabled": False}}),
+            self.cluster("seeded-a", {"dnsCacheConfig": {"enabled": True}}),
+        ]})
+        (candidate,) = entry["candidates"]
+        self.assertEqual(candidate["check"], "missing-nodelocal-dnscache")
+        self.assertEqual(candidate["object"], "Cluster/us-central1-a/seeded-c")
+        self.assertEqual(candidate["severity"], "minor")
+        self.assertIn("clusters list --project=p1", candidate["command"])
+        self.assertIn("addonsConfig", candidate["command"])
+        self.assertNotIn("limitations", entry)
+
+    def test_a_project_with_the_kubernetes_engine_api_off_owes_no_add_on_check(self):
+        entry = self.collect(**{"clusters list": (1, self.GKE_API_OFF)})
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertEqual([d["check"] for d in entry["checks_not_applicable"]], ["missing-nodelocal-dnscache"])
+        self.assertEqual([c["check"] for c in entry["commands"]], NOT_DNS_CACHE_SLUGS)
+        self.assertEqual(unevaluated_slugs(entry), [])
+
+    def test_a_failed_clusters_read_costs_the_two_checks_it_feeds(self):
+        entry = self.collect(**{"clusters list": (1, "PERMISSION_DENIED container.clusters.list")})
+        self.assertEqual(unevaluated_slugs(entry), ["missing-nodelocal-dnscache", "firewall-orphaned-cluster-rule"])
+        self.assertEqual([c["check"] for c in entry["commands"]], NOT_CLUSTER_SLUGS)
+        self.assertIn("missing-nodelocal-dnscache could not be evaluated", entry["limitations"])
+
+    def test_a_partial_listing_and_a_cluster_with_no_add_ons_are_limitations(self):
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+        entry = self.collect(**{"clusters list": Warned([self.cluster("bare"), self.cluster("other")], warning)})
+        self.assertEqual(entry["candidates"], [])
+        self.assertIn("Cluster add-ons partially read", entry["limitations"])
+        self.assertIn(
+            "missing-nodelocal-dnscache was not decided for us-central1-a/bare, us-central1-a/other:",
+            entry["limitations"],
+        )
+
+    def test_a_cluster_the_declared_scope_excludes_is_not_judged(self):
+        scope = networking_audit.declared_scope
+        excluded = {("p1", "us-central1-a", "left-out"), ("p1", "us-central1-a", "left-out-bare")}
+        with patch.object(scope, "excluded_clusters", excluded), patch.object(scope, "dropped", {}):
+            entry = self.collect(**{"clusters list": [
+                self.cluster("left-out", {}), self.cluster("left-out-bare"),
+                self.cluster("kept", {}), self.cluster("kept-bare"),
+            ]})
+        # An excluded cluster is neither a finding nor an undecided name.
+        self.assertEqual([c["object"] for c in entry["candidates"]], ["Cluster/us-central1-a/kept"])
+        self.assertIn("us-central1-a/kept-bare", entry["limitations"])
+        self.assertNotIn("left-out", entry["limitations"])
+
+    def test_the_fleet_run_lists_each_projects_clusters_once(self):
+        calls = []
+        answers = project_answers(**{"clusters list": [self.cluster("seeded-c", {})]})
+        with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers}, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        self.assertEqual(len([cmd for cmd in calls if cmd[1:4] == ["container", "clusters", "list"]]), 1)
+        target = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+        self.assertEqual([c["object"] for c in target["candidates"]], ["Cluster/us-central1-a/seeded-c"])
 
 
 def unevaluated_slugs(entry):
@@ -2276,6 +2405,7 @@ class FirewallReadNarrowingTest(unittest.TestCase):
                 "backend_services": "--format=json(name,securityPolicy)",
                 "forwarding_rules": "--format=json",
                 "firewall_rules": "--format=json",
+                "xpn_status": "--format=json(xpnProjectStatus)",
             },
             {role: argv[-1] for role, argv in commands.items() if role != "instances"},
         )
@@ -2413,6 +2543,27 @@ class ManifestComposesWithAuditReportTest(unittest.TestCase):
         audit_report.validate_findings(doc, "gcp-networking-fabric-audit")
         audit_report.cross_check_manifest(doc, manifest)
         self.assertEqual(audit_report.coverage_gaps(doc), [])
+
+    def test_the_add_on_check_validates_as_a_finding_and_as_not_applicable(self):
+        import audit_report
+
+        off = [{"name": "seeded-c", "location": "us-central1-a", "addonsConfig": {}}]
+        for answer, objects, not_applicable in (
+            (off, ["Cluster/us-central1-a/seeded-c"], []),
+            ((1, NodeLocalDnsCacheTest.GKE_API_OFF), [], ["missing-nodelocal-dnscache"]),
+        ):
+            with self.subTest(not_applicable=not_applicable):
+                answers = project_answers(**{"clusters list": answer})
+                with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                        patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                        patch("sys.stderr", new_callable=io.StringIO):
+                    manifest = networking_audit.collect_fleet(check=networking_audit.PROJECT_CHECKS_CHOICE)
+                doc = json.loads(json.dumps(self.document(manifest)))
+                self.assertEqual([f["object"] for f in doc["findings"]], objects)
+                (target,) = doc["scope"]["clusters"]
+                self.assertEqual([d["check"] for d in target["checks_not_applicable"]], not_applicable)
+                audit_report.validate_findings(doc, "gcp-networking-fabric-audit")
+                audit_report.cross_check_manifest(doc, manifest)
 
     def test_the_roster_is_partitioned_by_target_kind(self):
         import audit_report
@@ -2621,11 +2772,11 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         self.assertFalse(any("could not resolve" in n for n in notes), notes)
 
     def test_main_hands_the_flags_to_the_resolver(self):
-        # The wiring the SOP relies on: the three flags main parses reach the
+        # The wiring the SOP relies on: the four flags main parses reach the
         # holder the resolver reads, before anything else runs.
         with mock.patch.object(networking_audit.declared_scope, "set", side_effect=SystemExit(0)) as handed, self.assertRaises(SystemExit):
-            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b"])
-        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b")
+            networking_audit.main(["--scope-projects", "ops-mgmt,payments-prod", "--scope-unread", "payments-staging=denied", "--scope-exclude-clusters", "ops-mgmt/us-central1/lane-b", "--scope-network-hosts", "net-host"])
+        handed.assert_called_once_with("ops-mgmt,payments-prod", "payments-staging=denied", "ops-mgmt/us-central1/lane-b", "net-host")
 
     def test_a_declared_scope_with_nothing_readable_sweeps_nothing_and_lists_nothing(self):
         # `--scope-unread` alone (what collector_args carries when no declared
@@ -2652,6 +2803,1345 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--scope-projects", proc.stdout)
         self.assertIn("--scope-unread", proc.stdout)
+
+HC_RANGES = ["35.191.0.0/16", "130.211.0.0/22"]
+
+
+def hc_allow(name="allow-hc", ports=("80",), priority=1000, **extra):
+    """A health-check allow, the shape GKE and a user write for a backend."""
+    return {
+        "name": name,
+        "network": NETWORK,
+        "direction": "INGRESS",
+        "priority": priority,
+        "sourceRanges": list(HC_RANGES),
+        "allowed": [{"IPProtocol": "tcp", "ports": list(ports)}],
+        **extra,
+    }
+
+
+def blanket_deny(name="deny-web", ports=("80",), priority=900, **extra):
+    """A user DENY from the whole IPv4 internet."""
+    rule = {
+        "name": name,
+        "network": NETWORK,
+        "direction": "INGRESS",
+        "priority": priority,
+        "sourceRanges": ["0.0.0.0/0"],
+        # No `ports` key (ports=None) denies every TCP port.
+        "denied": [{"IPProtocol": "tcp"} if ports is None else {"IPProtocol": "tcp", "ports": list(ports)}],
+    }
+    rule.update(extra)
+    return rule
+
+
+def backend(name="backend-1", **extra):
+    """A live instance on NETWORK: a load balancer backend, internal only."""
+    return {"name": name, "status": "RUNNING", "networkInterfaces": [{"network": NETWORK}], **extra}
+
+
+def node_nic(ip="10.128.0.45", alias="10.45.8.0/24"):
+    """A VPC-native GKE node's nic0: an internal address in the subnet and an
+    alias range of the Pod secondary range, the shape `instances list` returns."""
+    nic = {"network": NETWORK, "networkIP": ip}
+    if alias is not None:
+        nic["aliasIpRanges"] = [{"ipCidrRange": alias, "subnetworkRangeName": "gke-c-pods-1234abcd"}]
+    return nic
+
+
+def shadowed(firewalls, instances=None, **kwargs):
+    return na.health_check_shadowed(firewalls, [backend()] if instances is None else instances, "p1", **kwargs)
+
+
+class HealthCheckShadowedTest(unittest.TestCase):
+    def test_a_higher_priority_deny_over_the_probe_ranges_is_flagged_once(self):
+        hits, undecided = shadowed([hc_allow(), blanket_deny()])
+        self.assertEqual(undecided, [])
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["object"], "FirewallRule/deny-web")
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("allow rule(s) allow-hc admit on tcp:80", excerpt)
+        self.assertIn("backend-1", excerpt)
+        self.assertIn("priority 900", excerpt)
+        self.assertIn(na.HC_SHADOW_BLIND_SPOT, excerpt)
+        # The allow is named without the object prefix, so a phrase graded on
+        # `FirewallRule/` can only match the DENY.
+        self.assertNotIn("FirewallRule/allow-hc", excerpt)
+
+    def test_a_deny_wins_a_tie_and_loses_below(self):
+        self.assertEqual(len(shadowed([hc_allow(priority=1000), blanket_deny(priority=1000)])[0]), 1)
+        self.assertEqual(shadowed([hc_allow(priority=1000), blanket_deny(priority=1001)])[0], [])
+
+    def test_a_missing_priority_is_the_default_on_both_sides(self):
+        allow = hc_allow()
+        allow.pop("priority")
+        deny = blanket_deny()
+        deny.pop("priority")
+        self.assertEqual(len(shadowed([allow, deny])[0]), 1)
+
+    def test_gke_load_balancer_denies_are_never_flagged(self):
+        """GKE 1.35.1+ writes `k8s-fw-<hash>-deny` from 0.0.0.0/0, all
+        protocols, priority 1000, on the node tags, aimed at one load
+        balancer's IP (cloud-provider-gcp `ensureDenyNodeFirewall`; ingress-gce
+        `denyFirewall` for `k8s2-…-deny`): beside an internal LB's node
+        health-check allow at 1000, the tie would otherwise flag every cluster
+        with an internal and an external LoadBalancer. The load balancer's IP
+        is no address of a node, so the rule reaches none."""
+        lb_address = "198.51.100.20"
+        gke_deny = {
+            "name": "k8s-fw-a8f3c2e1d0b94f7e8a6c5b4d3e2f1a0b-deny",
+            "network": NETWORK,
+            "direction": "INGRESS",
+            "priority": 1000,
+            "sourceRanges": ["0.0.0.0/0"],
+            # The controller writes the bare IP; the API may return it as a /32.
+            "destinationRanges": [lb_address],
+            "targetTags": ["gke-c-node"],
+            "denied": [{"IPProtocol": "all"}],
+        }
+        node_hc = hc_allow(name="k8s-1234abcd-node-hc", ports=("10256",), targetTags=["gke-c-node"])
+        node = backend(tags={"items": ["gke-c-node"]}, networkInterfaces=[node_nic()])
+        self.assertEqual(shadowed([node_hc, gke_deny], [node]), ([], []))
+        as_cidr = dict(gke_deny, destinationRanges=[f"{lb_address}/32"])
+        self.assertEqual(shadowed([node_hc, as_cidr], [node]), ([], []))
+        # An internal LB's IP sits in the nodes' subnet, beside their addresses.
+        internal = dict(gke_deny, destinationRanges=["10.128.0.40/32"])
+        self.assertEqual(shadowed([node_hc, internal], [node]), ([], []))
+        # On an Autopilot network, with no node visible, it is not undecided.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(shadowed([node_hc, gke_deny], [], autopilot_networks={network: {"ap-1"}}), ([], []))
+
+    def test_a_deny_whose_destination_ranges_hold_the_internal_address_is_flagged(self):
+        """The narrowing §2.8's remediation names: a DENY narrowed with
+        destination ranges that still hold a backend's internal address blocks
+        the probes proxy load balancers and instance groups send there."""
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["10.128.0.45/32"], ["10.128.0.0/20"], ["10.128.0.45"], ["192.0.2.0/24", "10.128.0.0/9"]):
+            with self.subTest(ranges=ranges):
+                hits, undecided = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertEqual(undecided, [])
+                self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+                excerpt = hits[0]["excerpt"]
+                self.assertIn(f"destinationRanges {', '.join(ranges)};", excerpt)
+                self.assertIn("in both rules' targets and hold an address in the DENY's destination ranges: backend-1;", excerpt)
+                self.assertIn(na.HC_SHADOW_DESTINATION_BLIND_SPOT, excerpt)
+        # Ranges that leave the backend out: the fix the SOP recommends, verified.
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["10.128.1.0/24"])], [node]), ([], []))
+        # A DENY without ranges carries neither the phrase nor the extra blind spot.
+        excerpt = shadowed([hc_allow(), blanket_deny()], [node])[0][0]["excerpt"]
+        self.assertNotIn("destination", excerpt)
+        self.assertNotIn(na.HC_SHADOW_DESTINATION_BLIND_SPOT, excerpt)
+
+    def test_a_deny_whose_destination_ranges_overlap_an_alias_range_is_flagged(self):
+        """`GCE_VM_IP_PORT` NEGs probe Pod IPs, which come from the node's
+        alias range. Which addresses hold a backend is not read, so any
+        overlap counts: the alias range inside the DENY's, or the DENY's
+        inside the alias range."""
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["10.45.0.0/17"], ["10.45.8.7/32"], ["10.45.8.0/24"]):
+            with self.subTest(ranges=ranges):
+                hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+        # A Pod range of another node is not this node's.
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["10.45.9.0/24"])], [node]), ([], []))
+
+    def test_a_partial_alias_overlap_is_named_as_such(self):
+        """A range over part of a node's Pod range reports the whole node, and
+        those Pod IPs may hold no backend: the excerpt says which instances
+        matched only that way."""
+        node = backend(networkInterfaces=[node_nic()])
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["10.45.8.7/32"])], [node])
+        self.assertIn("; " + na.HC_SHADOW_PARTIAL_ALIAS_NOTE.format(names="backend-1") + ";", hits[0]["excerpt"])
+        # The whole alias range inside a destination range, or the internal
+        # address inside one, is a full match: no note.
+        for ranges in (["10.45.0.0/17"], ["10.45.8.0/24"], ["10.128.0.45/32", "10.45.8.7/32"]):
+            with self.subTest(ranges=ranges):
+                hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node])
+                self.assertNotIn("may hold no backend", hits[0]["excerpt"])
+        # Among several instances, only the partial ones are named in the note.
+        full = backend(name="node-a", networkInterfaces=[node_nic("10.128.0.45", "10.45.8.0/24")])
+        partial = backend(name="node-b", networkInterfaces=[node_nic("10.128.0.46", "10.45.9.0/24")])
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["10.128.0.45/32", "10.45.9.3/32"])], [full, partial])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn(": node-a, node-b;", excerpt)
+        self.assertIn("; " + na.HC_SHADOW_PARTIAL_ALIAS_NOTE.format(names="node-b") + ";", excerpt)
+        self.assertEqual(na._destination_match(blanket_deny(destinationRanges=["10.45.9.3/32"]), partial, "p1"), na.DESTINATION_MATCH_PARTIAL_ALIAS)
+
+    def test_a_wide_destination_range_on_an_unseen_network_is_undecided(self):
+        """A DENY narrowed to a range that can hold an unseen Autopilot node is
+        undecided, as the same DENY without ranges is; only one naming single
+        addresses, GKE's per-load-balancer shape, stays quiet."""
+        network = na._network_key(NETWORK, "p1")
+        autopilot = {"autopilot_networks": {network: {"ap-1"}}}
+        wide = blanket_deny(destinationRanges=["10.128.0.0/20"])
+        self.assertEqual(shadowed([hc_allow(), wide], [], **autopilot), ([], ["deny-web (shadowing allow-hc)"]))
+        self.assertEqual(shadowed([hc_allow(), wide], [], clusters_unread=["p1"]), ([], ["deny-web (shadowing allow-hc)"]))
+        hidden = hc_allow(targetTags=["gk3-pool"])
+        self.assertEqual(shadowed([hidden, wide], [backend()]), ([], ["deny-web (shadowing allow-hc)"]))
+        # One wide range among single addresses is wide.
+        mixed = blanket_deny(destinationRanges=["198.51.100.20/32", "10.128.0.0/20"])
+        self.assertEqual(shadowed([hc_allow(), mixed], [], **autopilot), ([], ["deny-web (shadowing allow-hc)"]))
+        for ranges in (["198.51.100.20"], ["198.51.100.20/32"], ["198.51.100.20/32", "203.0.113.9"]):
+            with self.subTest(ranges=ranges):
+                single = blanket_deny(destinationRanges=ranges)
+                self.assertEqual(shadowed([hc_allow(), single], [], **autopilot), ([], []))
+        # Visible instances outside a wide range on a plain network: clear.
+        self.assertEqual(shadowed([hc_allow(), wide], [backend(networkInterfaces=[node_nic("10.130.0.5", None)])]), ([], []))
+
+    def test_an_ipv4_destination_does_not_block_ipv6_probes(self):
+        """IPv6 probes do not reach an IPv4 destination range, so a DENY from
+        both world ranges aimed at an IPv4 address blocks only the IPv4 ones."""
+        node = backend(networkInterfaces=[node_nic()])
+        both_worlds = blanket_deny(sourceRanges=["0.0.0.0/0", "::/0"], destinationRanges=["10.128.0.45/32"])
+        v6_allow = hc_allow(sourceRanges=["2600:2d00:1:b029::/64"])
+        self.assertEqual(shadowed([v6_allow, both_worlds], [node]), ([], []))
+        dual_allow = hc_allow(sourceRanges=["35.191.0.0/16", "2600:2d00:1:b029::/64"])
+        hits, _ = shadowed([dual_allow, both_worlds], [node])
+        self.assertIn("probes from 35.191.0.0/16 that", hits[0]["excerpt"])
+        self.assertNotIn("2600:2d00:1:b029::/64", hits[0]["excerpt"])
+        # An IPv6 destination range beside the IPv4 one is not matched, so it
+        # does not bring the IPv6 probes back.
+        with_v6 = dict(both_worlds, destinationRanges=["10.128.0.45/32", "fd20::/64"])
+        self.assertEqual(shadowed([v6_allow, with_v6], [node]), ([], []))
+        # A DENY without destination ranges still blocks the IPv6 probes.
+        hits, _ = shadowed([v6_allow, blanket_deny(sourceRanges=["::/0"])], [node])
+        self.assertEqual(len(hits), 1)
+
+    def test_a_deny_covering_some_instances_names_only_those(self):
+        """A destination range over one backend's address leaves the others'
+        probes alone: the excerpt names that backend, and the per-instance
+        remediation and blocked ranges are worked out for it alone."""
+        covered = backend(name="node-a", networkInterfaces=[node_nic("10.128.0.45", "10.45.8.0/24")])
+        other = backend(name="node-b", networkInterfaces=[node_nic("10.128.0.46", "10.45.9.0/24")])
+        third = backend(name="node-c", networkInterfaces=[node_nic("10.128.0.47", "10.45.10.0/24")])
+        deny = blanket_deny(destinationRanges=["10.128.0.45/32", "10.45.10.0/24"])
+        hits, _ = shadowed([hc_allow(), deny], [covered, other, third])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("2 instance(s)", excerpt)
+        self.assertIn(": node-a, node-c;", excerpt)
+        self.assertNotIn("node-b", excerpt)
+        # A fix allow on a tag only node-a carries leaves node-c named.
+        tagged = dict(covered, tags={"items": ["web"]})
+        tagged_c = dict(third, tags={"items": ["api"]})
+        fix_a = hc_allow(name="fix", priority=800, targetTags=["web"])
+        hits, _ = shadowed([hc_allow(), deny, fix_a], [tagged, other, tagged_c])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("1 instance(s)", excerpt)
+        self.assertIn(": node-c;", excerpt)
+        self.assertIn("probes from 130.211.0.0/22, 35.191.0.0/16 that", excerpt)
+        # A partial fix at node-c leaves only the range it does not admit named.
+        part_c = dict(hc_allow(name="fix-c", priority=800, targetTags=["api"]), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), deny, fix_a, part_c], [tagged, other, tagged_c])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        # With a full fix on node-c's tag too, the DENY blocks no probe.
+        full_c = hc_allow(name="fix-c", priority=800, targetTags=["api"])
+        self.assertEqual(shadowed([hc_allow(), deny, fix_a, full_c], [tagged, other, tagged_c]), ([], []))
+
+    def test_malformed_or_ipv6_destination_ranges_reach_nothing(self):
+        node = backend(networkInterfaces=[node_nic()])
+        for ranges in (["not-a-range"], ["10.128.0.45/40"], [None], ["2600:1900::/28"], ["::/0"]):
+            with self.subTest(ranges=ranges):
+                self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=ranges)], [node]), ([], []))
+        # An IPv6 range is not matched, even against an IPv6 address it holds.
+        v6_node = backend(networkInterfaces=[{
+            "network": NETWORK, "networkIP": "fd20::5", "aliasIpRanges": [{"ipCidrRange": "fd20::/96"}],
+        }])
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(destinationRanges=["fd20::/64"])], [v6_node]), ([], []))
+        # ...nor beside an IPv4 range that holds no address of the instance.
+        mixed = blanket_deny(destinationRanges=["10.200.0.0/24", "fd20::/64"])
+        self.assertEqual(shadowed([hc_allow(), mixed], [v6_node]), ([], []))
+        # One unreadable entry beside a good one does not hide the good one.
+        hits, _ = shadowed([hc_allow(), blanket_deny(destinationRanges=["junk", "10.128.0.45/32"])], [node])
+        self.assertEqual(len(hits), 1)
+        # An empty list is no destination restriction, as GCP reads it.
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(destinationRanges=[])], [node])[0]), 1)
+
+    def test_an_instance_without_an_address_on_the_denys_network_is_not_reached(self):
+        """No `networkIP`, an unreadable one or an unreadable alias range: the
+        instance holds no address the ranges can name. An address on another
+        network's interface does not count either: that interface's traffic
+        meets the other network's rules."""
+        wide = blanket_deny(destinationRanges=["10.0.0.0/8"])
+        for nic in (
+            {"network": NETWORK},
+            {"network": NETWORK, "networkIP": ""},
+            {"network": NETWORK, "networkIP": "garbage", "aliasIpRanges": [{"ipCidrRange": "/24"}, "x", {}]},
+            {"network": NETWORK, "networkIP": "fd20::5"},
+        ):
+            with self.subTest(nic=nic):
+                self.assertEqual(shadowed([hc_allow(), wide], [backend(networkInterfaces=[nic])]), ([], []))
+        two_nics = backend(networkInterfaces=[
+            {"network": OTHER_NETWORK, "networkIP": "10.1.0.5"},
+            {"network": NETWORK, "networkIP": "192.168.0.5"},
+        ])
+        self.assertEqual(shadowed([hc_allow(), wide], [two_nics]), ([], []))
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(destinationRanges=["192.168.0.0/24"])], [two_nics])[0]), 1)
+        # Alias ranges are read without a `networkIP` too.
+        alias_only = backend(networkInterfaces=[{"network": NETWORK, "aliasIpRanges": [{"ipCidrRange": "10.45.8.0/24"}]}])
+        self.assertEqual(len(shadowed([hc_allow(), wide], [alias_only])[0]), 1)
+
+    def test_a_deny_without_destination_ranges_reaches_instances_without_addresses(self):
+        """Unchanged: a DENY with no destination ranges applies to every
+        address, so an instance whose addresses were not read is still reached."""
+        bare = backend()
+        self.assertNotIn("networkIP", bare["networkInterfaces"][0])
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny()], [bare])[0]), 1)
+        self.assertTrue(na._destination_match(blanket_deny(), bare, "p1") == na.DESTINATION_MATCH_FULL)
+
+    def test_a_deny_covering_part_of_the_ports_is_not_flagged(self):
+        """`gke-<cluster>-exkubelet` denies tcp:10255 from the internet; a
+        common deny of tcp:22 sits under GKE's tcp:1-65535 health-check allows.
+        Neither covers what the allow opens."""
+        wide_allow = hc_allow(name="gkegw1-l7-hc", ports=("1-65535",))
+        self.assertEqual(shadowed([wide_allow, blanket_deny(name="deny-ssh", ports=("22",))])[0], [])
+        exkubelet = blanket_deny(name="gke-c-exkubelet", ports=("10255",), priority=1000, targetTags=["gke-c-node"])
+        allow = hc_allow(ports=("10255-10256",), targetTags=["gke-c-node"])
+        self.assertEqual(shadowed([allow, exkubelet], [backend(tags={"items": ["gke-c-node"]})])[0], [])
+
+    def test_ranges_and_unported_entries_cover_whole_spans(self):
+        self.assertEqual(len(shadowed([hc_allow(ports=("80-90",)), blanket_deny(ports=("1-100",))])[0]), 1)
+        self.assertEqual(len(shadowed([hc_allow(ports=("80", "443")), blanket_deny(ports=None)])[0]), 1)
+        deny_all = blanket_deny(denied=[{"IPProtocol": "all"}])
+        self.assertEqual(len(shadowed([hc_allow(), deny_all])[0]), 1)
+        deny_iana = blanket_deny(denied=[{"IPProtocol": "6", "ports": ["80"]}])
+        self.assertEqual(len(shadowed([hc_allow(), deny_iana])[0]), 1)
+        deny_udp = blanket_deny(denied=[{"IPProtocol": "udp", "ports": ["80"]}])
+        self.assertEqual(shadowed([hc_allow(), deny_udp])[0], [])
+
+    def test_the_deny_blocks_the_probe_ranges_it_covers(self):
+        """A DENY over some of the allow's probe ranges blocks those probes, and
+        the excerpt names them and no others."""
+        narrow = blanket_deny(sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), narrow])
+        self.assertEqual(len(hits), 1)
+        self.assertIn("blocks the health-check probes from 35.191.0.0/16 that allow rule(s) allow-hc", hits[0]["excerpt"])
+        # 130.211.0.0/22 is a probe range like the others.
+        legacy_only = blanket_deny(sourceRanges=["130.211.0.0/22"])
+        hits, _ = shadowed([hc_allow(), legacy_only])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        # Ranges the DENY leaves alone are not named.
+        nlb = dict(hc_allow(), sourceRanges=["35.191.0.0/16", "209.85.152.0/22"])
+        hits, _ = shadowed([nlb, narrow])
+        self.assertIn("probes from 35.191.0.0/16 that", hits[0]["excerpt"])
+        self.assertNotIn("209.85.152.0/22", hits[0]["excerpt"])
+        # A fix must admit every range the DENY blocks: 35.191.0.0/16 alone
+        # leaves 130.211.0.0/22 blocked under a blanket DENY.
+        only_main = dict(hc_allow(name="fix", priority=800), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), blanket_deny(), only_main])
+        self.assertEqual(len(hits), 1)
+        # ...and the excerpt names only the range still blocked, not the one the fix admits.
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
+        # The same where the fix admits per instance, on another tag.
+        tag_main = dict(hc_allow(name="fix", priority=800, targetTags=["web"]), sourceRanges=["35.191.0.0/16"])
+        hits, _ = shadowed([hc_allow(), blanket_deny(), tag_main], [backend(tags={"items": ["web"]})])
+        self.assertIn("probes from 130.211.0.0/22 that", hits[0]["excerpt"])
+        self.assertNotIn("35.191.0.0/16 that", hits[0]["excerpt"])
+        both = blanket_deny(sourceRanges=["35.191.0.0/16", "130.211.0.0/22"])
+        self.assertEqual(len(shadowed([hc_allow(), both])[0]), 1)
+        supernet = blanket_deny(sourceRanges=["35.0.0.0/8", "130.0.0.0/8"])
+        self.assertEqual(len(shadowed([hc_allow(), supernet])[0]), 1)
+        # Only the blocked ranges need admitting first: a fix for 35.191.0.0/16 alone clears it.
+        fix = dict(hc_allow(name="fix", priority=800), sourceRanges=["35.191.0.0/16"])
+        self.assertEqual(shadowed([hc_allow(), narrow, fix]), ([], []))
+        # The same for a fix on another tag, decided per instance.
+        tagged = backend(tags={"items": ["web"]})
+        tag_fix = dict(hc_allow(name="fix", priority=800, targetTags=["web"]), sourceRanges=["35.191.0.0/16"])
+        self.assertEqual(shadowed([hc_allow(), narrow, tag_fix], [tagged]), ([], []))
+        # And where no instance is seen: the fix settles what would be undecided.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(shadowed([hc_allow(), narrow, fix], [], autopilot_networks={network: {"ap-1"}}), ([], []))
+
+    def test_an_ipv4_deny_does_not_cover_an_ipv6_probe_allow(self):
+        v6_allow = hc_allow(sourceRanges=["2600:2d00:1:b029::/64"])
+        self.assertEqual(shadowed([v6_allow, blanket_deny()])[0], [])
+        v6_deny = blanket_deny(sourceRanges=["::/0"])
+        self.assertEqual(len(shadowed([v6_allow, v6_deny])[0]), 1)
+
+    def test_an_allow_naming_no_probe_range_is_not_a_health_check_allow(self):
+        self.assertEqual(shadowed([hc_allow(sourceRanges=["10.0.0.0/8"]), blanket_deny()])[0], [])
+
+    def test_sources_are_a_union_and_tags_alone_match_no_probe(self):
+        with_tag = blanket_deny(sourceTags=["bastion"])
+        self.assertEqual(len(shadowed([hc_allow(), with_tag])[0]), 1)
+        tags_only = blanket_deny(sourceTags=["bastion"])
+        tags_only.pop("sourceRanges")
+        self.assertEqual(shadowed([hc_allow(), tags_only])[0], [])
+        no_source = blanket_deny()
+        no_source.pop("sourceRanges")
+        self.assertEqual(len(shadowed([hc_allow(), no_source])[0]), 1)
+
+    def test_the_deny_reaches_the_instances_in_both_targets(self):
+        """GCP applies a rule to each instance its target holds, so a DENY with a
+        narrower target still blocks the instances that carry both targets."""
+        web = backend(tags={"items": ["web"]})
+        web_api = backend(name="backend-2", tags={"items": ["web", "api"]})
+        allow = hc_allow(targetTags=["web"])
+        self.assertEqual(len(shadowed([allow, blanket_deny(targetTags=["web", "api"])], [web])[0]), 1)
+        # A DENY on another tag reaches only the instances that also carry it.
+        self.assertEqual(shadowed([allow, blanket_deny(targetTags=["api"])], [web])[0], [])
+        hits, _ = shadowed([allow, blanket_deny(targetTags=["api"])], [web, web_api])
+        self.assertIn("1 instance(s)", hits[0]["excerpt"])
+        self.assertIn("backend-2", hits[0]["excerpt"])
+        self.assertNotIn("backend-1", hits[0]["excerpt"])
+        # An allow with no target, or with more tags than the DENY, is still blocked where both apply.
+        self.assertEqual(len(shadowed([hc_allow(), blanket_deny(targetTags=["web"])], [web])[0]), 1)
+        self.assertEqual(len(shadowed([hc_allow(targetTags=["web", "api"]), blanket_deny(targetTags=["web"])], [web])[0]), 1)
+        # Tags against service accounts are decided on the instance.
+        account = "web@p1.iam.gserviceaccount.com"
+        by_account = blanket_deny(targetServiceAccounts=[account])
+        self.assertEqual(shadowed([allow, by_account], [web])[0], [])
+        with_account = dict(web, serviceAccounts=[{"email": account}])
+        self.assertEqual(len(shadowed([allow, by_account], [with_account])[0]), 1)
+        # A narrower DENY reaching no visible instance is undecided, as any DENY
+        # is, when an unseen instance can carry the allow's target.
+        hidden = hc_allow(targetTags=["gk3-pool"])
+        self.assertEqual(shadowed([hidden, blanket_deny(targetTags=["other"])], [web]), ([], ["deny-web (shadowing allow-hc)"]))
+        # A fix allow on the DENY's own target admits first wherever the DENY applies.
+        own_fix = hc_allow(name="fix", priority=800, targetTags=["other"])
+        self.assertEqual(shadowed([hidden, blanket_deny(targetTags=["other"]), own_fix], [web]), ([], []))
+        # The same undecided rule for an allow with no target on an Autopilot network.
+        network = na._network_key(NETWORK, "p1")
+        self.assertEqual(
+            shadowed([hc_allow(), blanket_deny(targetTags=["other"])], [], autopilot_networks={network: {"ap-1"}}),
+            ([], ["deny-web (shadowing allow-hc)"]),
+        )
+
+    def test_disabled_egress_or_other_network_rules_are_never_flagged(self):
+        for label, deny in (
+            ("disabled", blanket_deny(disabled=True)),
+            ("egress", blanket_deny(direction="EGRESS")),
+            ("other network", blanket_deny(network=OTHER_NETWORK)),
+        ):
+            with self.subTest(label):
+                self.assertEqual(shadowed([hc_allow(), deny])[0], [])
+        self.assertEqual(shadowed([hc_allow(disabled=True), blanket_deny()])[0], [])
+
+    def test_no_live_backend_means_no_finding(self):
+        """A DENY over the probe ranges on a network with no live backend blocks
+        nothing anyone uses, the reading §2.6 gives a rule reaching no
+        instance."""
+        self.assertEqual(shadowed([hc_allow(), blanket_deny()], [])[0], [])
+        stopped = backend(status="TERMINATED")
+        self.assertEqual(shadowed([hc_allow(), blanket_deny()], [stopped])[0], [])
+        elsewhere = {"name": "vm", "networkInterfaces": [{"network": OTHER_NETWORK}]}
+        self.assertEqual(shadowed([hc_allow(), blanket_deny()], [elsewhere])[0], [])
+
+    def test_a_target_no_visible_instance_carries_is_undecided(self):
+        hits, undecided = shadowed([hc_allow(targetTags=["gk3-pool"]), blanket_deny()], [backend()])
+        self.assertEqual(hits, [])
+        self.assertEqual(undecided, ["deny-web (shadowing allow-hc)"])
+        self.assertIn("deny-web (shadowing allow-hc)", na.hc_shadow_limitation(undecided))
+        self.assertEqual(na.hc_shadow_limitation([]), "")
+
+    def test_an_untargeted_allow_on_an_autopilot_network_is_undecided(self):
+        network = na._network_key(NETWORK, "p1")
+        hits, undecided = shadowed([hc_allow(), blanket_deny()], [], autopilot_networks={network: {"ap-1"}})
+        self.assertEqual(hits, [])
+        self.assertEqual(undecided, ["deny-web (shadowing allow-hc)"])
+        # With no Autopilot cluster on the network, the same rules are clear.
+        self.assertEqual(shadowed([hc_allow(), blanket_deny()], []), ([], []))
+
+    def test_one_finding_per_deny_names_each_shadowed_allow(self):
+        allows = [hc_allow(name=f"allow-hc-{i}") for i in range(5)]
+        hits, _ = shadowed([*allows, blanket_deny()])
+        self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+        self.assertIn("allow-hc-0, allow-hc-1, allow-hc-2, +2 more", hits[0]["excerpt"])
+
+    def test_an_allow_above_the_deny_that_admits_the_probes_clears_it(self):
+        """The remediation §2.8 names: an allow of the probe ranges at a higher
+        priority than the DENY. Once it is in place the DENY blocks no probe."""
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(), hc_allow(name="allow-hc-fix", priority=800)])[0], [])
+        world = dict(hc_allow(name="allow-web", priority=800), sourceRanges=["0.0.0.0/0"])
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(), world])[0], [])
+
+    def test_an_allow_that_does_not_admit_every_probe_first_leaves_the_deny_flagged(self):
+        both = ("80", "443")
+        allow = hc_allow(ports=both)
+        not_first = [
+            # A tie goes to the DENY. From 0.0.0.0/0, so it is not a health-check
+            # allow the DENY could be flagged through on its own.
+            dict(hc_allow(name="fix", priority=900, ports=both), sourceRanges=["0.0.0.0/0"]),
+            hc_allow(name="fix", priority=800, ports=("80",)),  # not every port
+            dict(hc_allow(name="fix", priority=800, ports=both), sourceRanges=["35.191.0.0/16"]),  # not every range
+            hc_allow(name="fix", priority=800, ports=both, targetTags=["other"]),  # not every target
+            hc_allow(name="fix", priority=800, ports=both, network=OTHER_NETWORK),
+            hc_allow(name="fix", priority=800, ports=both, disabled=True),
+            hc_allow(name="fix", priority=800, ports=both, destinationRanges=["10.0.0.5/32"]),
+        ]
+        for rule in not_first:
+            with self.subTest(rule=rule):
+                hits, _ = shadowed([allow, blanket_deny(ports=None), rule])
+                self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+
+    def test_allows_above_the_deny_that_admit_the_probes_between_them_clear_it(self):
+        """The remediation split across rules: one allow per probe range, or
+        one per port. Together they admit every probe before the DENY."""
+        by_range = [
+            dict(hc_allow(name=f"fix-{i}", priority=800), sourceRanges=[source])
+            for i, source in enumerate(HC_RANGES)
+        ]
+        self.assertEqual(shadowed([hc_allow(), blanket_deny(), *by_range])[0], [])
+        both = ("80", "443")
+        by_port = [hc_allow(name="fix-80", priority=800), hc_allow(name="fix-443", priority=800, ports=("443",))]
+        self.assertEqual(shadowed([hc_allow(ports=both), blanket_deny(ports=None), *by_port])[0], [])
+        # One range left without its port, and the DENY still blocks those probes.
+        partial = [by_range[0], dict(hc_allow(name="fix-1", priority=800, ports=("443",)), sourceRanges=[HC_RANGES[1]])]
+        hits, _ = shadowed([hc_allow(), blanket_deny(), *partial])
+        self.assertEqual([h["object"] for h in hits], ["FirewallRule/deny-web"])
+
+    def test_two_backends_of_one_name_are_told_apart_by_zone(self):
+        pair = [backend(name="web", zone=f"zones/{zone}") for zone in ("us-central1-a", "us-central1-b")]
+        hits, _ = shadowed([hc_allow(), blanket_deny()], pair)
+        self.assertIn("2 instance(s)", hits[0]["excerpt"])
+        self.assertIn("web in us-central1-a, web in us-central1-b", hits[0]["excerpt"])
+
+    def test_an_allow_on_another_tag_every_backend_carries_clears_it(self):
+        """GCP picks the highest-priority rule that matches each instance, so a
+        fix allow on a different tag clears the backends that carry that tag."""
+        both = {"items": ["gke-node", "web"]}
+        backends = [backend(name="web-1", tags=both), backend(name="web-2", tags=both)]
+        allow = hc_allow(targetTags=["gke-node"])
+        fix = hc_allow(name="fix", priority=800, targetTags=["web"])
+        self.assertEqual(shadowed([allow, blanket_deny(), fix], backends), ([], []))
+        # A backend without the fix's tag is still blocked, and only it is named.
+        lone = backend(name="web-3", tags={"items": ["gke-node"]})
+        hits, _ = shadowed([allow, blanket_deny(), fix], [*backends, lone])
+        self.assertIn("1 instance(s)", hits[0]["excerpt"])
+        self.assertIn("web-3", hits[0]["excerpt"])
+        self.assertNotIn("web-1", hits[0]["excerpt"])
+        # Admitted backends settle an untargeted allow even where hidden
+        # Autopilot nodes would otherwise leave it undecided.
+        network = na._network_key(NETWORK, "p1")
+        untargeted_fix = hc_allow(name="fix", priority=800, targetTags=["web"])
+        self.assertEqual(
+            shadowed([hc_allow(), blanket_deny(), untargeted_fix], backends, autopilot_networks={network: {"ap-1"}}),
+            ([], []),
+        )
+
+    def test_port_zero_reads_as_the_whole_tcp_space(self):
+        """GCP accepts `0-65535` for every port; it and a block with no `ports`
+        key must cover each other, on the shadowing side and the remediation side."""
+        everything = hc_allow(ports=("0-65535",))
+        self.assertEqual(len(shadowed([everything, blanket_deny(ports=None)])[0]), 1)
+        fix = dict(hc_allow(name="fix", priority=800), allowed=[{"IPProtocol": "tcp"}])
+        self.assertEqual(shadowed([everything, blanket_deny(ports=None), fix])[0], [])
+        self.assertEqual(na._tcp_port_ranges([{"IPProtocol": "tcp", "ports": ["100-80", "80-", "x"]}]), [])
+
+    def test_an_untargeted_allow_where_the_clusters_were_unread_is_undecided(self):
+        hits, undecided = shadowed([hc_allow(), blanket_deny()], [], clusters_unread=["p1"])
+        self.assertEqual(hits, [])
+        self.assertEqual(undecided, ["deny-web (shadowing allow-hc)"])
+
+    def test_the_excerpt_names_only_the_allows_that_reach_a_backend(self):
+        unreached = hc_allow(name="allow-gk3", ports=("8080",), targetTags=["gk3-pool"])
+        hits, _ = shadowed([hc_allow(), unreached, blanket_deny(ports=None)])
+        excerpt = hits[0]["excerpt"]
+        self.assertIn("allow rule(s) allow-hc admit on tcp:80;", excerpt)
+        self.assertNotIn("allow-gk3", excerpt)
+        self.assertNotIn("8080", excerpt)
+
+
+class HealthCheckShadowedCollectTest(unittest.TestCase):
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+
+    def test_the_project_target_carries_the_candidate_and_its_reads(self):
+        answers = project_answers(**{"firewall-rules list": [hc_allow(), blanket_deny()], "instances list": [backend()]})
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        found = [c for c in entry["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/deny-web"])
+        self.assertEqual(found[0]["severity"], "major")
+        self.assertIn("gcloud compute firewall-rules list --project=p1", found[0]["command"])
+        self.assertIn("gcloud compute instances list --project=p1", found[0]["command"])
+
+    def test_a_host_projects_deny_reaches_a_service_project_backend(self):
+        """The rules live in the Shared VPC host and the backend in a service
+        project: measured against its own project's instances alone, the host
+        never fires."""
+        allow = dict(hc_allow(name="host-allow-hc"), network=HOST_NETWORK)
+        deny = dict(blanket_deny(name="host-deny-web"), network=HOST_NETWORK)
+        vm = {"name": "svc-backend", "status": "RUNNING", "networkInterfaces": [{"network": HOST_NETWORK}]}
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": [allow, deny]}),
+            "svc": project_answers(**{"instances list": [vm]}),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        found = [c for c in by_name["project/host"]["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/host-deny-web"])
+        self.assertIn("svc-backend", found[0]["excerpt"])
+        self.assertIn("gcloud compute instances list --project=svc", found[0]["command"])
+
+    def test_same_named_backends_in_two_service_projects_are_two_instances(self):
+        """`gcloud` gives every instance its selfLink, which names its project."""
+        allow = dict(hc_allow(name="host-allow-hc"), network=HOST_NETWORK)
+        deny = dict(blanket_deny(name="host-deny-web"), network=HOST_NETWORK)
+        vm = {"name": "web", "status": "RUNNING", "networkInterfaces": [{"network": HOST_NETWORK}]}
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": [allow, deny]}),
+            "svc-a": project_answers(**{"instances list": [dict(vm, zone="zones/us-central1-a", selfLink="https://www.googleapis.com/compute/v1/projects/svc-a/zones/us-central1-a/instances/web")]}),
+            "svc-b": project_answers(**{"instances list": [dict(vm, zone="zones/us-central1-a", selfLink="https://www.googleapis.com/compute/v1/projects/svc-b/zones/us-central1-a/instances/web")]}),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc-a", "svc-b"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        found = [c for c in by_name["project/host"]["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertIn("2 instance(s)", found[0]["excerpt"])
+        self.assertIn("web (svc-a), web (svc-b)", found[0]["excerpt"])
+        self.assertIn("gcloud compute instances list --project=svc-a", found[0]["command"])
+        self.assertIn("gcloud compute instances list --project=svc-b", found[0]["command"])
+
+    def test_a_failed_instance_read_costs_the_check_without_a_second_read(self):
+        """A project whose firewall reads failed is left out of the fleet pass,
+        so a verdict from a second read would stand on its own instances alone."""
+        calls = []
+        answers = project_answers(**{
+            "firewall-rules list": [hc_allow(), blanket_deny()],
+            "instances list": (1, "ERROR: PERMISSION_DENIED"),
+        })
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers}, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        unevaluated = {u["check"]: u["reason"] for u in entry["checks_unevaluated"]}
+        self.assertIn("PERMISSION_DENIED", unevaluated["firewall-health-check-shadowed"])
+        self.assertEqual(sum("instances list" in " ".join(c) for c in calls), 1)
+        self.assertEqual([c for c in entry["candidates"] if c["check"] == "firewall-health-check-shadowed"], [])
+
+    def fleet_target(self, **answers):
+        per_project = {"p1": project_answers(**{"firewall-rules list": [hc_allow(), blanket_deny()], **answers})}
+        with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        return {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+
+    def test_the_fleet_pass_keeps_the_undecided_sentence_for_an_autopilot_network(self):
+        cluster = {
+            "name": "ap-1",
+            "location": "us-central1",
+            "autopilot": {"enabled": True},
+            "networkConfig": {"network": "projects/p1/global/networks/default"},
+        }
+        target = self.fleet_target(**{"clusters list": [cluster]})
+        self.assertIn(networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]), target["limitations"])
+
+    def test_the_fleet_pass_keeps_the_undecided_sentence_when_the_clusters_were_unread(self):
+        target = self.fleet_target(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")})
+        self.assertIn(networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]), target["limitations"])
+        # With the clusters read and none on the network, the same rules are clear.
+        self.assertNotIn(
+            networking_audit.hc_shadow_limitation(["deny-web (shadowing allow-hc)"]),
+            self.fleet_target().get("limitations", []),
+        )
+
+
+
+class SharedVpcNetworkHostTest(unittest.TestCase):
+    """A declared Shared VPC host outside the sweep (--scope-network-hosts) is
+    read for its Compute objects; an undeclared one is named, not read."""
+
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+
+    def run_fleet(self, network_hosts, per_project, calls=None):
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, network_hosts)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        return {e["name"]: e for e in manifest["clusters"]}
+
+    def host_fleet(self):
+        allow = dict(hc_allow(name="host-allow-hc"), network=HOST_NETWORK)
+        deny = dict(blanket_deny(name="host-deny-web"), network=HOST_NETWORK)
+        vm = {"name": "svc-backend", "status": "RUNNING", "networkInterfaces": [{"network": HOST_NETWORK}]}
+        return {
+            "host": project_answers(**{"firewall-rules list": [allow, deny]}),
+            "svc": project_answers(**{"instances list": [vm]}),
+        }
+
+    def test_a_declared_host_is_read_and_its_rules_meet_the_service_projects_instances(self):
+        calls = []
+        by_name = self.run_fleet("host", self.host_fleet(), calls)
+        host = by_name["project/host"]
+        found = [c for c in host["candidates"] if c["check"] == "firewall-health-check-shadowed"]
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/host-deny-web"])
+        self.assertIn("svc-backend", found[0]["excerpt"])
+        # The cluster check does not apply, and no cluster read is made there.
+        self.assertIn(
+            {"check": "missing-nodelocal-dnscache", "reason": networking_audit.DNS_CACHE_NETWORK_HOST_REASON},
+            host["checks_not_applicable"],
+        )
+        host_reads = [" ".join(c) for c in calls if networking_audit.project_flag_value(c) == "host"]
+        self.assertFalse([r for r in host_reads if "clusters list" in r], host_reads)
+        self.assertTrue([r for r in host_reads if "firewall-rules list" in r], host_reads)
+
+    def test_a_host_whose_reads_failed_is_named_as_a_gap_on_the_other_targets(self):
+        per_project = self.host_fleet()
+        per_project["host"]["firewall-rules list"] = (1, "ERROR: PERMISSION_DENIED")
+        per_project["host"]["instances list"] = (1, "ERROR: PERMISSION_DENIED")
+        svc = self.run_fleet("host", per_project)["project/svc"]
+        self.assertIn(networking_audit.FLEET_INSTANCES_UNREAD_LIMITATION.format(count=1, names="host"), svc["limitations"])
+
+    def test_nothing_readable_reads_no_host_and_publishes_nothing(self):
+        calls = []
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, "svc=denied", None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(self.host_fleet(), calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        self.assertTrue(manifest.get("error"))
+        self.assertNotIn("project/host", {e["name"] for e in manifest["clusters"]})
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_run_scoped_to_one_project_reads_no_host_and_names_none(self):
+        calls = []
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/host/global/networks/shared"}}
+        per_project = self.host_fleet()
+        per_project["svc"]["clusters list"] = [cluster]
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("svc")
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertNotIn("project/host", by_name)
+        self.assertNotIn("did not read", by_name["project/svc"].get("limitations", ""))
+
+    def test_an_excluded_cluster_is_not_named_in_the_limitation(self):
+        clusters = [
+            {"name": name, "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+            for name in ("pay-1", "secret-excl")
+        ]
+        per_project = {"svc": project_answers(**{"clusters list": clusters})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, "svc/us-central1/secret-excl", None)
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertIn("pay-1", target["limitations"])
+        self.assertNotIn("secret-excl", target["limitations"])
+
+    def test_an_install_with_no_declared_scope_gets_no_undeclared_host_line(self):
+        cluster = {"name": "pay-1", "location": "us-central1", "networkConfig": {"network": "projects/other-host/global/networks/shared"}}
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set(None, None)
+        with patch.object(networking_audit, "get_target_projects", return_value=["svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            target = {e["name"]: e for e in networking_audit.collect_fleet()["clusters"]}["project/svc"]
+        self.assertNotIn("did not read", target.get("limitations", ""))
+
+    def test_without_the_flag_the_host_is_not_read(self):
+        calls = []
+        by_name = self.run_fleet(None, self.host_fleet(), calls)
+        self.assertNotIn("project/host", by_name)
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
+    def test_a_cluster_on_an_undeclared_host_is_named_in_a_limitation(self):
+        cluster = {
+            "name": "pay-1",
+            "location": "us-central1",
+            "networkConfig": {"network": "projects/other-host/global/networks/shared", "subnetwork": "projects/other-host/regions/us-central1/subnetworks/s"},
+        }
+        per_project = {"svc": project_answers(**{"clusters list": [cluster]})}
+        target = self.run_fleet(None, per_project)["project/svc"]
+        self.assertIn(
+            networking_audit.UNDECLARED_NETWORK_HOST_LIMITATION.format(count=1, host="other-host", clusters="pay-1"),
+            target["limitations"],
+        )
+        # Declared, the host is read rather than named.
+        per_project["other-host"] = project_answers()
+        target = self.run_fleet("other-host", per_project)["project/svc"]
+        self.assertNotIn("did not read", target.get("limitations", ""))
+
+
+# A live cluster's id, and the node tag GKE derives from it.
+LIVE_ID = "2e0d684e12c448748d7ab0dbac1d5e6147d533baa72344aaaafdbc3c86738cc1"
+LIVE_TAG = "gke-cluster-1-2e0d684e-node"
+# The node tag of a cluster that no listing returns.
+DEAD_TAG = "gke-gone-cluster-0badf00d-node"
+
+
+def live_cluster(name="cluster-1", cluster_id=LIVE_ID, network=NETWORK, **extra):
+    return {"name": name, "id": cluster_id, "location": "us-central1", "networkConfig": {"network": network},
+            "addonsConfig": {"dnsCacheConfig": {"enabled": True}}, **extra}
+
+
+def gke_rule(name="gke-gone-cluster-0badf00d-all", tags=(DEAD_TAG,), **extra):
+    """A rule shaped like the ones GKE writes for a cluster's nodes."""
+    return {
+        "name": name,
+        "network": NETWORK,
+        "direction": "INGRESS",
+        "sourceRanges": ["10.8.0.0/14"],
+        "allowed": [{"IPProtocol": "tcp"}],
+        "targetTags": list(tags),
+        **extra,
+    }
+
+
+def legacy_fw(service="shop/web", ip="203.0.113.10", tags=(DEAD_TAG,), **extra):
+    """cloud-provider-gcp `makeFirewallDescription`, byte for byte."""
+    return gke_rule(
+        name="k8s-fw-a8f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5",
+        tags=tags,
+        description=f'{{"kubernetes.io/service-name":"{service}", "kubernetes.io/service-ip":"{ip}"}}',
+        **extra,
+    )
+
+
+def l4_fw(service="shop/api", tags=(DEAD_TAG,), **extra):
+    """ingress-gce `MakeL4LBFirewallDescription`: `json.Marshal` of L4LBResourceDescription."""
+    return gke_rule(
+        name="k8s2-7kpr3x1n-shop-api-q2w3e4r5",
+        tags=tags,
+        description=json.dumps({
+            "networking.gke.io/service-name": service,
+            "networking.gke.io/api-version": "ga",
+            "networking.gke.io/service-ip": "10.128.0.9",
+        }, separators=(",", ":")),
+        **extra,
+    )
+
+
+class OwningServiceTest(unittest.TestCase):
+    """SOP 2.9: the Service a GKE per-Service rule was written for, from its description."""
+
+    def test_the_legacy_k8s_fw_description_names_the_service(self):
+        self.assertEqual(na.owning_service(legacy_fw()), "shop/web")
+
+    def test_the_l4_k8s2_description_names_the_service(self):
+        self.assertEqual(na.owning_service(l4_fw()), "shop/api")
+
+    def test_a_missing_or_garbage_description_names_none(self):
+        for description in (None, "", "not json", "[1, 2]", '"shop/web"', "{", '{"kubernetes.io/service-name": 7}',
+                            '{"kubernetes.io/cluster-id":"0123456789abcdef"}'):
+            rule = legacy_fw()
+            if description is None:
+                rule.pop("description")
+            else:
+                rule["description"] = description
+            self.assertEqual(na.owning_service(rule), "", description)
+
+    def test_a_value_that_is_not_a_service_reference_names_none(self):
+        for value in ("web", "shop/web; rm -rf /", "Shop/Web", "shop/web/extra", "/web", "shop/"):
+            self.assertEqual(na.owning_service(legacy_fw(service=value)), "", value)
+
+    def test_l7_and_shared_health_check_rules_name_no_service(self):
+        l7 = gke_rule(name="k8s-fw-l7--0123456789abcdef", description="GCE L7 firewall rule")
+        node_hc = gke_rule(name="k8s-0123456789abcdef-node-http-hc",
+                           description='{"kubernetes.io/cluster-id":"0123456789abcdef"}')
+        shared = gke_rule(name="k8s2-7kpr3x1n-l4-shared-hc-fw", description=json.dumps({
+            "networking.gke.io/api-version": "ga",
+            "networking.gke.io/resource-description": "This resource is shared by all L4  Services using "
+                                                      "ExternalTrafficPolicy: Cluster.",
+        }))
+        for rule in (l7, node_hc, shared):
+            self.assertEqual(na.owning_service(rule), "", rule["name"])
+
+    def test_a_rule_a_person_named_is_not_read_for_a_service(self):
+        rule = legacy_fw()
+        rule["name"] = "allow-web"
+        self.assertEqual(na.owning_service(rule), "")
+
+    def test_world_open_and_health_check_excerpts_name_the_service(self):
+        rule = dict(world_open(name="k8s-fw-a8f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5"),
+                    description='{"kubernetes.io/service-name":"ops/bastion", "kubernetes.io/service-ip":"203.0.113.9"}')
+        hits = na.check_world_open_ingress([rule], [public_node()], "p1")
+        self.assertIn("; the rule written by GKE for Service(s) ops/bastion;", hits[0]["excerpt"])
+        self.assertNotIn("written by GKE", na.check_world_open_ingress([world_open()], [public_node()], "p1")[0]["excerpt"])
+        allow = hc_allow(name="k8s2-7kpr3x1n-shop-api-q2w3e4r5-fw",
+                         description=json.dumps({"networking.gke.io/service-name": "shop/api"}))
+        hits, _ = shadowed([allow, blanket_deny()])
+        self.assertIn("; the shadowed allow(s) written by GKE for Service(s) shop/api;", hits[0]["excerpt"])
+        hits, _ = shadowed([hc_allow(), blanket_deny()])
+        self.assertNotIn("written by GKE", hits[0]["excerpt"])
+
+
+def orphans(firewalls, live=frozenset({LIVE_ID[:8]}), **kwargs):
+    return na.orphaned_cluster_rules(firewalls, "p1", set(live), **kwargs)
+
+
+class ServiceOwnedRulePhrasePinTest(unittest.TestCase):
+    """audit_report.py's carry rule keys on the §2.6 excerpt clause; it holds
+    its own copy, because each script ships standalone."""
+
+    def test_the_carry_rule_phrase_is_the_clause_the_collector_writes(self):
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+
+        clause = na.SERVICE_CLAUSE.format(subject=na.SERVICE_SUBJECT_RULE, services="ns/svc")
+        self.assertEqual(clause, "; " + audit_report.SERVICE_OWNED_RULE_PHRASE + "ns/svc")
+        shadowed = na.SERVICE_CLAUSE.format(subject=na.SERVICE_SUBJECT_SHADOWED, services="ns/svc")
+        self.assertNotIn(audit_report.SERVICE_OWNED_RULE_PHRASE, shadowed)
+        self.assertNotIn(na.ORPHAN_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+        self.assertNotIn(na.HC_SHADOW_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+        self.assertIn(na.FIREWALL_CHECK_SLUG, audit_report.SERVICE_OWNED_RULE_CHECKS)
+
+
+class OrphanedClusterRuleTest(unittest.TestCase):
+    """SOP 2.9: a GKE rule whose every target node tag names a cluster no read returned."""
+
+    def test_a_rule_for_a_deleted_cluster_is_flagged_once(self):
+        hits, undecided = orphans([gke_rule()])
+        self.assertEqual(undecided, [])
+        self.assertEqual([h["object"] for h in hits], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
+        self.assertIn(DEAD_TAG, hits[0]["excerpt"])
+        self.assertIn("gone-cluster (id starting 0badf00d)", hits[0]["excerpt"])
+        self.assertIn(na.ORPHAN_BLIND_SPOT, hits[0]["excerpt"])
+
+    def test_a_live_clusters_rules_are_not_flagged(self):
+        self.assertEqual(orphans([gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,))]), ([], []))
+
+    def test_a_truncated_cluster_name_is_matched_on_the_id(self):
+        """GKE can cut the name short in the tag; the id prefix still matches."""
+        rule = gke_rule(name="gke-a-very-long-cluster-name-th-2e0d684e-vms",
+                        tags=("gke-a-very-long-cluster-name-th-2e0d684e-node",))
+        self.assertEqual(orphans([rule]), ([], []))
+        self.assertEqual(na.cluster_id_prefixes([live_cluster(name="a-very-long-cluster-name-that-gke-cut")]),
+                         ({LIVE_ID[:8]}, True))
+
+    def test_k8s_rules_on_a_deleted_clusters_nodes_are_flagged_with_their_service(self):
+        hits, _ = orphans([legacy_fw(), l4_fw()])
+        by_object = {h["object"]: h["excerpt"] for h in hits}
+        self.assertIn("the rule written by GKE for Service(s) shop/web", by_object["FirewallRule/k8s-fw-a8f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5"])
+        self.assertIn("the rule written by GKE for Service(s) shop/api", by_object["FirewallRule/k8s2-7kpr3x1n-shop-api-q2w3e4r5"])
+
+    def test_the_k8s_cluster_uid_rules_are_judged_by_their_target(self):
+        """`k8s-<clusterID>-node-http-hc` and the k8s2 shared rules carry an id the
+        clusters listing does not give; their node-tag target decides them."""
+        dead = gke_rule(name="k8s-0123456789abcdef-node-http-hc")
+        live = gke_rule(name="k8s2-7kpr3x1n-l4-shared-hc-fw", tags=(LIVE_TAG,))
+        hits, _ = orphans([dead, live])
+        self.assertEqual([h["object"] for h in hits], ["FirewallRule/k8s-0123456789abcdef-node-http-hc"])
+        self.assertNotIn("written by GKE", hits[0]["excerpt"])
+
+    def test_a_rule_with_any_live_or_non_node_target_is_not_flagged(self):
+        for rule in (
+            gke_rule(tags=(DEAD_TAG, LIVE_TAG)),
+            gke_rule(tags=(DEAD_TAG, "web")),
+            gke_rule(tags=()),
+            gke_rule(targetServiceAccounts=["sa@p1.iam.gserviceaccount.com"]),
+            gke_rule(tags=("gke-gone-cluster-0badf00d-nodes",)),
+            gke_rule(tags=("gke-gone-cluster-0BADF00D-node",)),
+        ):
+            self.assertEqual(orphans([rule]), ([], []), rule)
+
+    def test_a_rule_a_person_named_is_never_flagged(self):
+        self.assertEqual(orphans([gke_rule(name="allow-gone-cluster-nodes")]), ([], []))
+        self.assertEqual(orphans([gke_rule(name="hc-shadow-allow-ci1"), world_open(), "junk"]), ([], []))
+
+    def test_a_disabled_orphan_says_so(self):
+        hits, _ = orphans([gke_rule(disabled=True)])
+        self.assertIn("the rule is disabled", hits[0]["excerpt"])
+
+    def test_an_unknown_reason_makes_it_undecided(self):
+        hits, undecided = orphans([gke_rule()], unknown=na.ORPHAN_FLEET_INCOMPLETE)
+        self.assertEqual(hits, [])
+        self.assertEqual(undecided, [f"gke-gone-cluster-0badf00d-all ({na.ORPHAN_FLEET_INCOMPLETE})"])
+
+    def test_a_shared_network_makes_it_undecided(self):
+        shared = {"projects/p1/global/networks/default": {"svc-a"}}
+        hits, undecided = orphans([gke_rule()], shared=shared)
+        self.assertEqual(hits, [])
+        self.assertIn("its network is shared with svc-a", undecided[0])
+
+    def test_cluster_ids_missing_from_the_listing_are_reported(self):
+        self.assertEqual(na.cluster_id_prefixes([{"name": "no-id"}, "junk", live_cluster()]), ({LIVE_ID[:8]}, False))
+
+    def test_shared_networks_come_from_other_projects_clusters_and_instances(self):
+        shared = na.shared_networks(
+            {"svc-a": [live_cluster(network=HOST_NETWORK)], "p1": [live_cluster()]},
+            [{"name": "vm", na.ORIGIN_PROJECT_KEY: "svc-b", "networkInterfaces": [{"network": HOST_NETWORK}]},
+             {"name": "own", na.ORIGIN_PROJECT_KEY: "p1", "networkInterfaces": [{"network": NETWORK}]}],
+        )
+        self.assertEqual(shared, {"projects/host/global/networks/shared": {"svc-a", "svc-b"}})
+
+
+class OrphanedClusterRuleCollectTest(unittest.TestCase):
+    def setUp(self):
+        networking_audit.PROJECT_NUMBERS.clear()
+        self.addCleanup(networking_audit.PROJECT_NUMBERS.clear)
+        self.addCleanup(networking_audit.FIREWALL_READS.clear)
+
+    def fleet(self, per_project, projects=None, notes=()):
+        def resolve(project_id=None, listing_errors=None):
+            if listing_errors is not None:
+                listing_errors.extend(notes)
+            return list(projects or per_project)
+        with patch.object(networking_audit, "get_target_projects", side_effect=resolve), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet()
+        return {e["name"]: e for e in manifest["clusters"]}
+
+    def orphan_candidates(self, entry):
+        return [c for c in entry.get("candidates") or [] if c["check"] == "firewall-orphaned-cluster-rule"]
+
+    def test_the_project_target_carries_the_candidate_and_its_reads(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule(), gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,))],
+            "clusters list": [live_cluster()],
+        })})["project/p1"]
+        found = self.orphan_candidates(target)
+        self.assertEqual([c["object"] for c in found], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
+        self.assertEqual(found[0]["severity"], "minor")
+        self.assertIn("gcloud compute firewall-rules list --project=p1", found[0]["command"])
+        self.assertIn("gcloud container clusters list --project=p1", found[0]["command"])
+        self.assertIn("gcloud compute project-info describe --project=p1", found[0]["command"])
+        self.assertIn("firewall-orphaned-cluster-rule", [c["check"] for c in target["commands"]])
+        orphan_record = [c for c in target["commands"] if c["check"] == "firewall-orphaned-cluster-rule"][0]
+        self.assertIn("project-info describe", orphan_record["command"])
+        self.assertNotIn("limitations", target)
+
+    def test_a_service_projects_cluster_keeps_the_host_rule_alive(self):
+        """The rule lives in the Shared VPC host, the cluster in a service project."""
+        rule = dict(gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,)), network=HOST_NETWORK)
+        by_name = self.fleet({
+            "host": project_answers(**{"firewall-rules list": [rule]}),
+            "svc": project_answers(**{"clusters list": [live_cluster(network=HOST_NETWORK)]}),
+        })
+        self.assertEqual(self.orphan_candidates(by_name["project/host"]), [])
+        self.assertNotIn("firewall-orphaned-cluster-rule", by_name["project/host"].get("limitations", ""))
+
+    def test_a_dead_rule_on_a_shared_network_is_undecided(self):
+        rule = dict(gke_rule(), network=HOST_NETWORK)
+        by_name = self.fleet({
+            "host": project_answers(**{"firewall-rules list": [rule]}),
+            "svc": project_answers(**{"clusters list": [live_cluster(network=HOST_NETWORK)]}),
+        })
+        self.assertEqual(self.orphan_candidates(by_name["project/host"]), [])
+        self.assertIn("could not decide 1 GKE rule(s)", by_name["project/host"]["limitations"])
+        self.assertIn("its network is shared with svc", by_name["project/host"]["limitations"])
+
+    def test_a_failed_clusters_read_elsewhere_does_not_hold_a_non_host(self):
+        """A project that is not a host serves only its own clusters."""
+        by_name = self.fleet({
+            "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]}),
+            "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+        })
+        self.assertEqual([c["object"] for c in self.orphan_candidates(by_name["project/p1"])], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
+        self.assertNotIn("could not decide", by_name["project/p1"].get("limitations", ""))
+
+    def test_a_failed_clusters_read_elsewhere_still_holds_a_host(self):
+        by_name = self.fleet({
+            "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                     "project-info describe": {"xpnProjectStatus": "HOST"}}),
+            "p2": project_answers(**{"clusters list": (1, "ERROR: PERMISSION_DENIED")}),
+        })
+        limitations = by_name["project/p1"]["limitations"]
+        self.assertIn(na.ORPHAN_XPN_HOST + na.LIMITATION_JOINER + na.ORPHAN_CLUSTERS_UNREAD.format(projects="p2"),
+                      limitations)
+
+    def test_a_partial_clusters_read_makes_it_undecided(self):
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": Warned([live_cluster()], warning),
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("the clusters read failed or was partial in p1", target["limitations"])
+
+    def test_a_failed_own_clusters_read_leaves_the_check_unevaluated(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": (1, "ERROR: PERMISSION_DENIED"),
+        })})["project/p1"]
+        self.assertIn("firewall-orphaned-cluster-rule", unevaluated_slugs(target))
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertNotIn("could not decide", target["limitations"])
+
+    def test_a_listing_without_cluster_ids_makes_it_undecided(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [{"name": "cluster-1", "location": "us-central1"}],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("the clusters listing of p1 carries no cluster id", target["limitations"])
+
+    def test_an_incomplete_fleet_holds_a_host_but_not_a_non_host(self):
+        notes = ["`gcloud projects list` rc=1: denied"]
+        target = self.fleet(
+            {"p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})},
+            notes=notes,
+        )["project/p1"]
+        self.assertEqual(len(self.orphan_candidates(target)), 1)
+        host = self.fleet(
+            {"p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                      "project-info describe": {"xpnProjectStatus": "HOST"}})},
+            notes=notes,
+        )["project/p1"]
+        self.assertIn(na.ORPHAN_XPN_HOST + na.LIMITATION_JOINER + na.ORPHAN_FLEET_INCOMPLETE, host["limitations"])
+
+    def test_a_one_project_run_decides_a_non_host(self):
+        """A `--project-id` run narrows the scope; the project's own reads still decide."""
+        with patch.object(networking_audit, "get_target_projects", side_effect=lambda project_id=None, listing_errors=None: (
+                listing_errors.append("scope narrowed to p1 on request") if listing_errors is not None else None) or ["p1"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": project_answers(**{
+                    "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("p1")
+        target = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+        self.assertEqual(len(self.orphan_candidates(target)), 1)
+
+    def test_a_non_host_with_the_kubernetes_engine_api_off_is_decided(self):
+        """It holds no cluster, and as no host it serves none elsewhere."""
+        off = "ERROR: (gcloud.container.clusters.list) SERVICE_DISABLED: Kubernetes Engine API has not been used in project p1"
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": (1, off),
+        })})["project/p1"]
+        self.assertEqual([c["object"] for c in self.orphan_candidates(target)], ["FirewallRule/gke-gone-cluster-0badf00d-all"])
+        self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(target))
+        host = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": (1, off),
+            "project-info describe": {"xpnProjectStatus": "HOST"},
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(host), [])
+        self.assertIn(na.ORPHAN_XPN_HOST, host["limitations"])
+
+    def test_the_project_checks_alone_still_measure_the_fleet(self):
+        """`--check psc-routing-deadlock` skips the subnet sweep; the add-on
+        check's own clusters read feeds the fleet pass instead."""
+        rule = dict(gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,)), network=HOST_NETWORK)
+        per_project = {
+            "host": project_answers(**{"firewall-rules list": [rule]}),
+            "svc": project_answers(**{"clusters list": [live_cluster(network=HOST_NETWORK)]}),
+        }
+        with patch.object(networking_audit, "get_target_projects", return_value=["host", "svc"]), \
+                patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet(check="psc-routing-deadlock")
+        host = {e["name"]: e for e in manifest["clusters"]}["project/host"]
+        self.assertEqual(self.orphan_candidates(host), [])
+        # Decided live, not undecided for want of the service project's clusters.
+        self.assertNotIn("firewall-orphaned-cluster-rule", host.get("limitations", ""))
+
+    def test_a_shared_vpc_host_holds_its_dead_tag_rules_undecided(self):
+        """The host's service projects are not in scope: their live clusters'
+        rules in the host must not read as orphaned."""
+        target = self.fleet({"host": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+            "project-info describe": {"xpnProjectStatus": "HOST"},
+        })})["project/host"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_XPN_HOST, target["limitations"])
+
+    def test_a_failed_host_status_read_holds_the_rules_undecided(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+            "project-info describe": (1, "ERROR: PERMISSION_DENIED compute.projects.get"),
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("whether this project is a Shared VPC host could not be read: ", target["limitations"])
+        self.assertIn("failed (1): ERROR: PERMISSION_DENIED compute.projects.get", target["limitations"])
+        self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(target))
+        # The failed read is not recorded as a read that passed.
+        record = [c for c in target["commands"] if c["check"] == "firewall-orphaned-cluster-rule"][0]
+        self.assertNotIn("project-info", record["command"])
+        for answer in ([], "not an object"):
+            target = self.fleet({"p1": project_answers(**{
+                "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                "project-info describe": answer,
+            })})["project/p1"]
+            self.assertIn("could not be read: `gcloud compute project-info describe", target["limitations"], answer)
+
+    def test_a_service_project_or_a_project_with_no_status_is_decided(self):
+        for status in ({"xpnProjectStatus": "SERVICE"}, {}, None):
+            target = self.fleet({"p1": project_answers(**{
+                "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                "project-info describe": status,
+            })})["project/p1"]
+            self.assertEqual(len(self.orphan_candidates(target)), 1, status)
+
+    def test_the_project_target_alone_reads_and_makes_no_verdict(self):
+        """The verdicts are made in the fleet pass alone, so no copy of the
+        hold logic lives in the project target."""
+        answers = project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]})
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd({"p1": answers})), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            entry = networking_audit.collect_project_target("p1")
+        self.assertEqual(self.orphan_candidates(entry), [])
+        self.assertIn("firewall-orphaned-cluster-rule", [c["check"] for c in entry["commands"]])
+        self.assertEqual(networking_audit.FIREWALL_READS["p1"]["xpn_status"], "UNSPECIFIED_XPN_PROJECT_STATUS")
+
+    def test_a_running_vm_carrying_the_dead_tag_holds_the_rule(self):
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": [DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
+
+    def test_a_live_node_pool_that_kept_the_old_tag_holds_the_rule(self):
+        moved = live_cluster(nodePools=[{"name": "blue", "config": {"tags": [DEAD_TAG]}}])
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [moved],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("node pool p1/us-central1/cluster-1/blue", target["limitations"])
+
+    PARTIAL = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+
+    def test_a_partial_instances_read_holds_the_projects_rules(self):
+        for check in ("all", "psc-routing-deadlock"):
+            per_project = {"p1": project_answers(**{
+                "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                "instances list": Warned([], self.PARTIAL),
+            })}
+            with patch.object(networking_audit, "get_target_projects", return_value=["p1"]), \
+                    patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project)), \
+                    patch("sys.stderr", new_callable=io.StringIO):
+                manifest = networking_audit.collect_fleet(check=check)
+            target = {e["name"]: e for e in manifest["clusters"]}["project/p1"]
+            self.assertEqual(self.orphan_candidates(target), [], check)
+            self.assertIn(na.ORPHAN_INSTANCES_UNREAD.format(projects="p1"), target["limitations"], check)
+
+    def test_another_projects_partial_instances_read_holds_a_host_only(self):
+        def fleet(host):
+            return self.fleet({
+                "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+                                         **({"project-info describe": {"xpnProjectStatus": "HOST"}} if host else {})}),
+                "p2": project_answers(**{"instances list": Warned([], self.PARTIAL)}),
+            })["project/p1"]
+        self.assertEqual(len(self.orphan_candidates(fleet(False))), 1)
+        self.assertIn(na.ORPHAN_INSTANCES_UNREAD.format(projects="p2"), fleet(True)["limitations"])
+
+    def test_the_evidence_names_the_instances_read(self):
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+        })})["project/p1"]
+        found = self.orphan_candidates(target)
+        self.assertIn("gcloud compute instances list --project=p1", found[0]["command"])
+        record = [c for c in target["commands"] if c["check"] == "firewall-orphaned-cluster-rule"][0]
+        self.assertIn("gcloud compute instances list --project=p1", record["command"])
+        self.assertIn("instance templates are not read", found[0]["excerpt"])
+
+    def test_a_partial_listing_still_names_its_node_pools_as_carriers(self):
+        warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
+        moved = live_cluster(name="other", cluster_id="ab5cec81" + "0" * 56,
+                             nodePools=[{"name": "green", "config": {"tags": [DEAD_TAG]}}])
+        by_name = self.fleet({
+            "p1": project_answers(**{"firewall-rules list": [gke_rule()], "clusters list": [live_cluster()]}),
+            "p2": project_answers(**{"clusters list": Warned([moved], warning)}),
+        })
+        self.assertEqual(self.orphan_candidates(by_name["project/p1"]), [])
+        self.assertIn("node pool p2/us-central1/other/green", by_name["project/p1"]["limitations"])
+
+    def test_an_autopilot_cluster_carrying_the_tag_holds_the_rule(self):
+        auto = live_cluster(autopilot={"enabled": True},
+                            nodePoolAutoConfig={"networkTags": {"tags": [DEAD_TAG]}})
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [auto],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("cluster p1/us-central1/cluster-1", target["limitations"])
+
+    def test_a_rule_created_after_the_run_began_is_held(self):
+        new = gke_rule(creationTimestamp="2999-01-01T00:00:00.000-08:00")
+        old = gke_rule(name="gke-gone-cluster-0badf00d-vms", creationTimestamp="2020-01-01T00:00:00.000-08:00")
+        bad = gke_rule(name="gke-gone-cluster-0badf00d-ssh", creationTimestamp="yesterday")
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [new, old, bad], "clusters list": [live_cluster()],
+        })})["project/p1"]
+        self.assertEqual([c["object"] for c in self.orphan_candidates(target)], ["FirewallRule/gke-gone-cluster-0badf00d-vms"])
+        self.assertIn("the rule was created at 2999-01-01T00:00:00.000-08:00, after the run began at",
+                      target["limitations"])
+        self.assertIn("the rule's creationTimestamp 'yesterday' could not be read", target["limitations"])
+
+    def test_a_dead_deny_says_it_denies(self):
+        deny = gke_rule(name="gke-gone-cluster-0badf00d-exkubelet", denied=[{"IPProtocol": "tcp", "ports": ["10255"]}])
+        deny.pop("allowed")
+        hits, _ = orphans([deny, gke_rule()])
+        by_object = {h["object"]: h["excerpt"] for h in hits}
+        self.assertIn(na.ORPHAN_DENY_CLAUSE, by_object["FirewallRule/gke-gone-cluster-0badf00d-exkubelet"])
+        self.assertIn(na.ORPHAN_ALLOW_CLAUSE, by_object["FirewallRule/gke-gone-cluster-0badf00d-all"])
+
+    def test_a_short_or_upper_case_cluster_id_is_read_as_its_tag_reads(self):
+        """An id shorter than the tag's 8 hex says nothing; an upper-case id
+        matches the lower-case tag."""
+        self.assertEqual(na.cluster_id_prefixes([live_cluster(cluster_id="2e0d684")]), (set(), False))
+        self.assertEqual(na.cluster_id_prefixes([live_cluster(cluster_id=LIVE_ID.upper())]), ({LIVE_ID[:8]}, True))
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,))],
+            "clusters list": [live_cluster(cluster_id=LIVE_ID.upper())],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+
+    def test_a_tag_id_that_is_not_eight_hex_is_not_a_node_tag(self):
+        for tag in ("gke-gone-cluster-0badf00-node", "gke-gone-cluster-0badf00dd-node"):
+            self.assertIsNone(na.GKE_NODE_TAG_RE.fullmatch(tag), tag)
+            self.assertEqual(orphans([gke_rule(tags=(tag,))], live=frozenset()), ([], []), tag)
+
+
+class OrphanedRuleDeclaredHostTest(unittest.TestCase):
+    """§2.9 beside a declared Shared VPC host outside the sweep (#7732): the
+    host makes no clusters read, which must cost no other project its verdict."""
+
+    setUp = SharedVpcNetworkHostTest.setUp
+    run_fleet = SharedVpcNetworkHostTest.run_fleet
+
+    def fleet(self, host_rules, svc_rules=(), calls=None):
+        live_on_host = live_cluster(network=HOST_NETWORK)
+        return self.run_fleet("host", {
+            "host": project_answers(**{"firewall-rules list": list(host_rules)}),
+            "svc": project_answers(**{"firewall-rules list": list(svc_rules), "clusters list": [live_on_host]}),
+        }, calls)
+
+    @staticmethod
+    def orphans_of(entry):
+        return [c["object"] for c in entry.get("candidates") or [] if c["check"] == "firewall-orphaned-cluster-rule"]
+
+    def test_a_service_projects_orphan_is_still_flagged(self):
+        svc_rule = dict(gke_rule(name="gke-old-0badf00d-all", tags=("gke-old-0badf00d-node",)),
+                        network="projects/svc/global/networks/own")
+        by_name = self.fleet([], [svc_rule])
+        self.assertEqual(self.orphans_of(by_name["project/svc"]), ["FirewallRule/gke-old-0badf00d-all"])
+        self.assertNotIn("firewall-orphaned-cluster-rule", by_name["project/svc"].get("limitations", ""))
+
+    def test_the_hosts_dead_tag_rules_are_undecided_and_its_live_ones_clear(self):
+        dead = dict(gke_rule(), network=HOST_NETWORK)
+        live = dict(gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,)), network=HOST_NETWORK)
+        calls = []
+        host = self.fleet([dead, live], calls=calls)["project/host"]
+        self.assertEqual(self.orphans_of(host), [])
+        self.assertIn(
+            na.orphan_limitation([f"gke-gone-cluster-0badf00d-all ({na.ORPHAN_DECLARED_HOST})"]), host["limitations"]
+        )
+        self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(host))
+        # The declaration settles the host status: no project-info read for the host.
+        host_reads = [" ".join(c) for c in calls if networking_audit.project_flag_value(c) == "host"]
+        self.assertFalse([r for r in host_reads if "project-info" in r], host_reads)
+
+    def test_a_declared_host_also_names_a_failed_clusters_read(self):
+        view = {"live": set(), "clusters": {}, "unread": ["svc"], "idless": [], "gke_off": []}
+        self.assertEqual(
+            na.orphan_unknown("host", view, True, declared_host=True),
+            na.ORPHAN_DECLARED_HOST + na.LIMITATION_JOINER + na.ORPHAN_CLUSTERS_UNREAD.format(projects="svc"),
+        )
+        clean = {"live": set(), "clusters": {}, "unread": [], "idless": [], "gke_off": []}
+        self.assertEqual(na.orphan_unknown("host", clean, True, declared_host=True), na.ORPHAN_DECLARED_HOST)
+
+    def test_a_declared_host_alone_does_not_make_the_run_partial(self):
+        live = dict(gke_rule(name="gke-cluster-1-2e0d684e-all", tags=(LIVE_TAG,)), network=HOST_NETWORK)
+        by_name = self.fleet([live])
+        for name in ("project/host", "project/svc"):
+            self.assertNotIn("firewall-orphaned-cluster-rule", by_name[name].get("limitations", ""), name)
+            self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(by_name[name]), name)
+
 
 if __name__ == "__main__":
     unittest.main()

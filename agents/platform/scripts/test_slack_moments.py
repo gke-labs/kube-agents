@@ -65,6 +65,12 @@ class OpenedPrTest(unittest.TestCase):
     def test_a_negated_verb_is_not_an_opened_pr(self):
         for lead in ("I have not opened", "Never opened", "I haven't yet opened a PR:", "didn't create"):
             self.assertIsNone(m.opened_pr(f"{lead} {PR}"), lead)
+        # A join word after the negation reads as our own step, so only NEGATED_VERB refuses these.
+        for lead in (
+            "I have not and opened", "I have not tested and opened", "I never tested and opened",
+            "I haven't tested and opened", "I didn't rebase and opened",
+        ):
+            self.assertIsNone(m.opened_pr(f"{lead} {PR}"), lead)
 
     def test_someone_else_as_the_subject_is_not_ours(self):
         for lead in (
@@ -245,6 +251,30 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(_contexts(blocks), ["Opened PR #412 &lt;!channel&gt;"])
         self.assertNotIn("<!channel>", text)
 
+    def test_merged_state_uses_auto_merged_headline_and_open_or_missing_asks_for_review(self):
+        for state in ("merged", " MERGED "):
+            with self.subTest(state=state):
+                blocks, text = m.pr_opened(PR, "fleet-config", "412", f"Opened PR {PR}", state=state)
+                self.assertEqual(blocks[0]["text"]["text"], "*I opened PR #412 in fleet-config and it auto-merged.*")
+                self.assertEqual(text.split("\n")[0], "*I opened PR #412 in fleet-config and it auto-merged.*")
+                self.assertNotIn("yours to review", text)
+
+        mr_blocks, mr_text = m.pr_opened(MR, "infra", "12", f"Opened MR {MR}", state="merged")
+        self.assertEqual(mr_blocks[0]["text"]["text"], "*I opened merge request !12 in infra and it auto-merged.*")
+        self.assertEqual(mr_text.split("\n")[0], "*I opened merge request !12 in infra and it auto-merged.*")
+
+        for state in ("open", "", None):
+            with self.subTest(state=state):
+                open_blocks, open_text = m.pr_opened(PR, "fleet-config", "412", f"Opened PR {PR}", state=state)
+                self.assertEqual(
+                    open_blocks[0]["text"]["text"],
+                    "*I opened PR #412 in fleet-config. It's yours to review.*",
+                )
+                self.assertEqual(
+                    open_text.split("\n")[0],
+                    "*I opened PR #412 in fleet-config. It's yours to review.*",
+                )
+
 
 class ProposalEventTest(unittest.TestCase):
     """:func:`m.proposal_ref` and :func:`m.evidence_line`, which the ``pr_opened`` event path reads."""
@@ -305,6 +335,12 @@ class OpenedMergeRequestTest(unittest.TestCase):
 
     def test_a_negated_verb_is_not_an_opened_merge_request(self):
         for lead in ("I have not opened", "Never opened", "I haven't yet opened an MR:", "didn't create"):
+            self.assertIsNone(m.opened_pr(f"{lead} {MR}"), lead)
+        # A join word after the negation reads as our own step, so only NEGATED_VERB refuses these.
+        for lead in (
+            "I have not and opened", "I have not tested and opened", "I never tested and opened",
+            "I haven't tested and opened", "I didn't rebase and opened",
+        ):
             self.assertIsNone(m.opened_pr(f"{lead} {MR}"), lead)
 
     def test_someone_else_as_the_subject_is_not_ours(self):

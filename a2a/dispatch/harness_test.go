@@ -57,14 +57,8 @@ func testProfile(name string, concurrency int, tiers ...string) lib.DispatchProf
 	if len(tiers) == 0 {
 		tiers = []string{"read"}
 	}
-	p := lib.DispatchProfile{Name: name, Tiers: tiers, Concurrency: concurrency,
+	return lib.DispatchProfile{Name: name, Tiers: tiers, Concurrency: concurrency,
 		QueueTimeoutSeconds: 3600, ActiveDeadlineSeconds: 60}
-	for _, tier := range tiers {
-		for _, kind := range submitKinds {
-			p.Durables = append(p.Durables, lib.DispatchDurable{Tier: tier, Kind: kind, Name: lib.ProfileDurableName(name, tier, kind)})
-		}
-	}
-	return p
 }
 
 // testDispatchConfig is the install at test speed. Lease and renewal ride
@@ -385,23 +379,64 @@ func (b *bus) pending(durable string) (ackPending int, numPending uint64) {
 	return info.NumAckPending, info.NumPending
 }
 
-// fakeVerifier refuses any ref whose key is in refuse.
+// fakeVerifier refuses any ref whose key is in refuse. It permits as a
+// verifier that compares the run claims does (RunClaimsChecked), unless
+// uncheckedClaims, which models one from before the claims.
 type fakeVerifier struct {
 	mu     sync.Mutex
 	refuse map[string]bool
 	// refuseTarget refuses any ref asked about one of these targets.
 	refuseTarget map[capability.Scope]bool
-	calls        []string
+	// grantClaims, for a ref key in it, are the run claims that grant
+	// binds: a request claiming any others is refused, as the verifier
+	// holds each claim equal to the grant's, both ways; a request claiming
+	// none at all is permitted unchecked, as the verifier's downgrade
+	// (capability.PermitsProfile) permits it.
+	grantClaims     map[string]capability.RunClaims
+	uncheckedClaims bool
+	calls           []string
+	triggers        []*capability.Trigger
+	claims          []capability.RunClaims
 }
 
-func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope) error {
+func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.calls = append(v.calls, fmt.Sprintf("%s|%s|%s|%s", ref.Key, profile, tier, target))
+	v.triggers = append(v.triggers, trigger)
+	v.claims = append(v.claims, claims)
 	if v.refuse[ref.Key] || v.refuseTarget[target] {
-		return &capability.Refusal{Rule: "the grant does not reach that target"}
+		return false, &capability.Refusal{Rule: "the grant does not reach that target"}
 	}
-	return nil
+	// Compared field by field here, not with the dispatcher's own
+	// sameRunClaims, so a fault in that is not mirrored in the fake.
+	if want, ok := v.grantClaims[ref.Key]; ok && (!samePtr(want.Requester, claims.Requester) || want.Interactive != claims.Interactive || !samePtr(want.ScheduledRun, claims.ScheduledRun)) {
+		if claims.Requester == nil && !claims.Interactive && claims.ScheduledRun == nil {
+			return false, nil
+		}
+		return false, &capability.Refusal{Rule: "the run claims are not the grant's"}
+	}
+	return !v.uncheckedClaims, nil
+}
+
+// samePtr reports whether a and b point at equal values, nil equal only to nil.
+func samePtr[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func (v *fakeVerifier) claimList() []capability.RunClaims {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]capability.RunClaims(nil), v.claims...)
+}
+
+func (v *fakeVerifier) triggerList() []*capability.Trigger {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]*capability.Trigger(nil), v.triggers...)
 }
 
 func (v *fakeVerifier) callList() []string {

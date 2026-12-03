@@ -62,16 +62,30 @@ forge shares and Gerrit's unit of review is a single revision.
 from __future__ import annotations
 
 import base64
+import functools
+import io
+import json
 import logging
 import os
 import re
 import subprocess
+import tarfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+import yaml
+
+import automation_rules
+import automerge_edit
+import automerge_eligibility
+import autonomy_target
+import okf_guard
+import risk_classifier
+import scope_exclude
+from fix_recipes import registry as fix_recipes_registry
 from providers import (
     CliTransport,
     HttpTransport,
@@ -95,6 +109,8 @@ from providers.errors import UNAVAILABLE, UNRECOGNISED
 from workspace_paths import WorkspaceError, validate_path
 
 LOGGER = logging.getLogger("credential-proxy.vcs")
+#: Scheme prefix used when constructing canonical repository URLs from a bound forge host.
+HTTPS_SCHEME_PREFIX = "https://"
 #: The key in a forge's credentials Secret that holds its read-only token.
 FORGE_READ_TOKEN_KEY = "read-token"
 
@@ -134,10 +150,41 @@ _SHORT_REF_PREFIXES = ("refs/heads/", "heads/")
 # `refs/heads/` so nothing here can be confused with a branch, and so a publish
 # of a leftover ref cannot happen by naming a plausible branch.
 _INCOMING = "refs/vcs/incoming"
+DECISION_MEMORY_BLOCKED = "DECISION_MEMORY_BLOCKED"
+DECISION_MEMORY_CHECK_FAILED = "DECISION_MEMORY_CHECK_FAILED"
+DECISION_MEMORY_HEADING = "### Prior decisions and lessons"
+DECISION_MEMORY_VERDICT_ALLOW = "allow"
+DECISION_MEMORY_VERDICT_WARN = "warn"
+DECISION_MEMORY_VERDICT_BLOCK = "block"
+DECISION_MEMORY_VERDICT_ERROR = "error"
+DECISION_MEMORY_HOLDBACK_VERDICTS = frozenset({DECISION_MEMORY_VERDICT_WARN, DECISION_MEMORY_VERDICT_BLOCK})
+DECISION_MEMORY_HOLDBACK_ERROR_REASON = "Decision Memory guard check failed; auto-merge held for human review"
+_MAX_DM_HOLDBACK_IDS = 3
+_MAX_DM_LOG_CHARS = 300
+_MAX_DM_ERROR_CHARS = 200
+DM_KNOWLEDGE_DIR = "knowledge"
+DM_INTENT_FILE = ".kube-agents/intent.yaml"
+DM_FILE_EXTENSIONS = (".md", ".yaml", ".yml")
+DM_SCRATCH_KIND_CHECK = "dmcheck"
+DM_SCRATCH_KIND_HEAD = "dmhead"
+DM_SCRATCH_KIND_PRACTICE = "practicedm"
+DM_STATUS_HELD_PREFIX = "held: "
+DECISION_OVERRIDE_PREFIX = "decision-override:"
+FORBIDDEN_LABEL = "FORBIDDEN_LABEL"
+DM_MAX_GUARD_FILE_BYTES = 4 << 20  # 4 MiB ceiling per inspected text/YAML file
 
 # What `git ls-remote --exit-code` exits with when the remote answered and holds
 # no matching ref; any other failure is a remote it could not ask.
 LS_REMOTE_NO_MATCH_EXIT_CODE = 2
+
+# The fields every adapter's proposal-create reads, plus the repository it is
+# bound to. A profile caller's proposal-create may carry no other
+# (VcsBroker.require_agent_proposal): none names a source repository today, and
+# one that did would be a fork source this check had not read.
+PROFILE_PROPOSAL_CREATE_FIELDS = frozenset({"repository", "title", "body", "source", "target", "draft"})
+# The fields a profile caller's proposal-update may carry: which proposal, and
+# its text. No label field (labelsAdd, labelsRemove) and no target.
+PROFILE_PROPOSAL_UPDATE_FIELDS = frozenset({"repository", "number", "title", "body"})
 
 # The namespace every branch this install publishes is named under, and the only
 # one `branch-delete` will touch. Every shipped caller derives its branch as
@@ -162,6 +209,13 @@ OPEN_PROPOSAL_STATE = "open"
 CLAIM_WINDOW_SECONDS = 900
 CLAIM_CLOCK_SKEW_SECONDS = 60
 CLAIM_TITLE_MAX = 300
+# The states `proposal-claim` accepts. Merged as well as open: a repository
+# whose own workflow merges the fix seconds after it opens (the
+# `kube-agents:auto-merge` label) can merge it before the hook presents the
+# token, and a refused claim writes no post-merge record, so the one fix the
+# check exists to guard went unverified (#6947). Closed without a merge stays
+# refused.
+CLAIM_STATES = frozenset({OPEN_PROPOSAL_STATE, MERGED_PROPOSAL_STATE})
 # The forge failures `proposal-claim` asks again once: the two refusals the
 # provider layer reads as the forge's own trouble (`providers/errors.py`), the
 # set the agent side's `forge.TRANSIENT_CODES` retries reads on. The claim
@@ -195,6 +249,14 @@ ROLE_UNREGISTERED = "unregistered"
 # credential: a context repository's, and an unregistered one's.
 HELPER_CLEARED = (CREDENTIAL_HELPER_KEY, "")
 
+# What a git call carries when its working directory is a bare repository of
+# the broker's own (the snapshot clone, the `contains` scratch repository). It
+# names the repository: under `safe.bareRepository=explicit`, the default from
+# Git 3.0, git does not take a bare repository from the working directory. A
+# named repository also gets no ownership check (`safe.directory`) from git;
+# the broker makes each of these directories itself, in the same request.
+GIT_DIR_IS_CWD = "--git-dir=."
+
 # Where `snapshot` puts its two files inside its scratch directory: the bare
 # clone, and the tar `git archive` writes. The tar goes to a file and not to
 # stdout, because the git runner cuts stdout at its output ceiling.
@@ -206,6 +268,11 @@ SNAPSHOT_HISTORY = "none"
 MAX_SNAPSHOT_PATHS = 256
 # How often the snapshot clone's size is measured while it runs.
 CLONE_WATCH_SECONDS = 0.5
+#: `revision-contains`'s ancestor: a full or abbreviated SHA-1 commit id (the scratch repository is SHA-1).
+ANCESTOR_RE = re.compile(r"^[0-9a-f]{7,40}$")
+#: git's words, across server versions, for a fetch of a revision the remote does not have.
+MISSING_REVISION_MARKERS = ("not our ref", "couldn't find remote ref", "unadvertised object", "no such remote ref",
+                            "did not send all necessary objects")
 # A path entry, and all of them joined: well under the kernel's limits on one
 # argument (128 KiB) and on a command line, so git always starts.
 MAX_SNAPSHOT_PATH_BYTES = 4096
@@ -230,7 +297,7 @@ PATHSPEC_NO_MATCH = "did not match any files"
 # `export-ignore` is unset too: it leaves files out of the tar with no sign,
 # and a caller would read a partial tree as the whole one.
 SNAPSHOT_ATTRIBUTES_FILE = Path("info") / "attributes"
-SNAPSHOT_ATTRIBUTES = "* -export-subst -export-ignore -ident -text -working-tree-encoding\n"
+SNAPSHOT_ATTRIBUTES = "* -export-subst -export-ignore -ident -text -working-tree-encoding -filter\n"
 # What `git ls-tree` prints for each entry of the revision `snapshot` measures:
 # the mode, the size (`-` for a tree or a submodule) and the path, NUL-ended.
 SNAPSHOT_LISTING_FORMAT = "--format=%(objectmode) %(objectsize) %(path)"
@@ -260,6 +327,15 @@ TAR_RECORD_BYTES = 20 * TAR_BLOCK_BYTES
 MAX_SNAPSHOT_ENTRIES = 4096
 SNAPSHOT_ENTRY_TREE = "tree"
 SNAPSHOT_ENTRY_BLOB = "blob"
+# The git runner decodes `ls-tree` with replacement, so a name that is not
+# UTF-8 is listed with U+FFFD and names nothing when a caller asks for it.
+# Such an entry carries SNAPSHOT_ENTRY_UNNAMED, saying why, so a caller lists
+# it as not read and does not ask for it; its directory, asked for, still
+# holds it. A name that holds U+FFFD itself is marked too: it is then not
+# read, never read as something else.
+SNAPSHOT_ENTRY_UNNAMED = "unnamed"
+SNAPSHOT_UNNAMED_REASON = "its name is not UTF-8, so the broker's listing could not name it to ask for"
+REPLACEMENT_CHARACTER = "\ufffd"
 # Each entry also counts the files under it a manifest reader reads, so a
 # caller can leave out a part of vendored archives or images without asking
 # for it. A link with such a name counts too, so the caller still sees it (and
@@ -333,6 +409,21 @@ def _remove_tree(path: Path) -> None:
 
 
 _AUTOMATION_MARKING = re.compile(r"\[[^\]]*\]$")
+
+
+def _as_pull_request(agent_forge: Any, proposal: Mapping[str, Any]) -> Any:
+    """A translated proposal as `forge.PullRequest`, the fields its ownership test reads.
+
+    The same mapping `forge.ForgeProvider.list_open_prs` makes from the same
+    neutral proposal: `source` is the head ref, `sourceRepo` the repository it
+    lives in (empty for a deleted fork, which reads as not ours).
+    """
+    return agent_forge.PullRequest(
+        number=int(proposal.get("number") or 0),
+        head_ref=str(proposal.get("source") or ""),
+        author=str(proposal.get("author") or ""),
+        head_repo=str(proposal.get("sourceRepo") or ""),
+    )
 
 
 def _short_ref(branch: str) -> str:
@@ -415,6 +506,159 @@ def _age_seconds(created: Any, now: datetime) -> float | None:
     return (now - when).total_seconds()
 
 
+# A GKE cluster as the fleet audit names it, `<project>/<location>/<name>`,
+# each part as GKE allows it, so none can reach gcloud as a flag.
+_GKE_CLUSTER = re.compile(r"([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z]+-[a-z]+[0-9]+(?:-[a-z0-9]+)?)/([a-z](?:[-a-z0-9]{0,38}[a-z0-9])?)")
+_KUBERNETES_NAME = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+
+
+def _gke_cluster(name: str) -> tuple[str, str, str] | None:
+    match = _GKE_CLUSTER.fullmatch(name)
+    return (match[1], match[2], match[3]) if match else None
+
+
+def _reserved_labels_on(proposal: Mapping[str, Any]) -> list[str]:
+    """The reserved auto-merge labels a proposal carries, in their own spelling."""
+    names = {str(label).casefold() for label in proposal.get("labels") or []}
+    return [label for label in automerge_eligibility.RESERVED_LABELS if label.casefold() in names]
+
+
+def _risk_labels_on(proposal: Mapping[str, Any]) -> list[str]:
+    """All `risk:*` labels a proposal carries, preserving exact forge spellings."""
+    found: list[str] = []
+    for raw in proposal.get("labels") or []:
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        if name.casefold().startswith(risk_classifier.RISK_LABEL_PREFIX) and name not in found:
+            found.append(name)
+    return found
+
+
+def _extract_expected_head_sha(payload: Mapping[str, Any]) -> str:
+    """Validate optional `expected_head_sha` / `expectedRevision` pinned by caller."""
+    raw = payload.get("expected_head_sha")
+    if raw is None:
+        raw = payload.get("expectedRevision")
+    if raw is None or raw == "":
+        return ""
+    return validate_revision(raw, "expected_head_sha")
+
+
+_MAX_SUMMARY_REASONS = 10
+_MAX_STATUS_DESC_LEN = 140
+_MAX_STATUS_REASON_CODES = 4
+_RISK_SHALLOW_FETCH_DEPTH = 64
+_RISK_DEEPEN_STEP = 192
+_MAX_PUBLISH_RISK_PROPOSALS = 3
+_PUBLISH_SYNC_DELAYS: tuple[float, ...] = (0.5, 1.0)
+_PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
+    {
+        "UNRENDERED_PACKAGE_OR_OVERLAY",
+        "UNRENDERED_KUSTOMIZE",
+        "UNRENDERED_TEMPLATE",
+        "KUSTOMIZE_OVERLAY",
+        "TERRAFORM_OR_HCL_CHANGE",
+    }
+)
+RISK_VERDICT_STATUS_CONTEXT = "kube-agents/risk"
+RISK_AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+
+
+def _is_packaging_unsupported(verdict: risk_classifier.ClassificationResult) -> bool:
+    """Return True when `unknown` comes solely from unrendered packaging, overlay, or IaC files."""
+    return (
+        verdict.risk_level == risk_classifier.RISK_UNKNOWN
+        and not verdict.supported
+        and bool(verdict.reasons)
+        and all(r.code in _PACKAGING_UNSUPPORTED_CODES for r in verdict.reasons)
+    )
+
+
+def _format_risk_status_description(
+    verdict: risk_classifier.ClassificationResult,
+    base_rev: str,
+    *,
+    prefix: str = "",
+) -> str:
+    """Format a commit-status description citing risk axes, base revision, and reason codes."""
+    codes: list[str] = []
+    for item in verdict.reasons:
+        if item.code and item.code not in codes:
+            codes.append(item.code)
+        if len(codes) >= _MAX_STATUS_REASON_CODES:
+            break
+    base_short = base_rev[:12] if base_rev else "unknown"
+    code_part = f" [{','.join(codes)}]" if codes else ""
+    level_part = "unsupported" if _is_packaging_unsupported(verdict) else f"risk:{verdict.risk_level}"
+    text = (
+        f"{prefix}{level_part} ({verdict.disruptiveness}, {verdict.revertability}) "
+        f"base:{base_short}{code_part}"
+    )
+    return text[:_MAX_STATUS_DESC_LEN]
+
+
+def _decision_memory_automerge_holdback(dm_out: Mapping[str, Any] | None) -> str | None:
+    """Return a holdback reason when OKF findings carry a warn/block verdict, else None."""
+    if not isinstance(dm_out, Mapping):
+        return None
+    verdict = str(dm_out.get("verdict") or "")
+    if verdict not in DECISION_MEMORY_HOLDBACK_VERDICTS:
+        return None
+    findings = dm_out.get("findings") or []
+    ids = [
+        str(f.get("id") or "").strip()
+        for f in findings
+        if isinstance(f, Mapping)
+        and str(f.get("severity") or "") in DECISION_MEMORY_HOLDBACK_VERDICTS
+        and str(f.get("id") or "").strip()
+    ]
+    if ids:
+        shown = ", ".join(ids[:_MAX_DM_HOLDBACK_IDS])
+        extra = len(ids) - _MAX_DM_HOLDBACK_IDS
+        suffix = f" (+{extra} more)" if extra > 0 else ""
+        return f"Decision Memory {verdict} finding ({shown}{suffix}) requires human review before auto-merge"
+    return f"Decision Memory {verdict} finding requires human review before auto-merge"
+
+
+def _risk_summary_payload(risk_res: Mapping[str, Any]) -> dict[str, Any]:
+    """Concise 4-axis risk classification and auto-merge summary for write responses."""
+    reasons = risk_res.get("reasons")
+    if not isinstance(reasons, list):
+        cls_dict = risk_res.get("classification")
+        reasons = cls_dict.get("reasons") if isinstance(cls_dict, Mapping) else []
+    top_reasons = list(reasons[:_MAX_SUMMARY_REASONS]) if isinstance(reasons, list) else []
+    return {
+        "number": risk_res.get("number"),
+        "sourceRevision": risk_res.get("sourceRevision", ""),
+        "stale_base": bool(risk_res.get("stale_base", False)),
+        "risk_level": risk_res.get("risk_level"),
+        "risk_label": risk_res.get("risk_label"),
+        "blast_radius": risk_res.get("blast_radius"),
+        "revertability": risk_res.get("revertability"),
+        "disruptiveness": risk_res.get("disruptiveness"),
+        "supported": bool(risk_res.get("supported", False)),
+        "effective_changes": bool(risk_res.get("effective_changes", False)),
+        "labelled": bool(risk_res.get("labelled", False)),
+        "label": risk_res.get("label"),
+        "reason": risk_res.get("reason", ""),
+        "reasons": top_reasons,
+    }
+
+
+def _automerge_switch() -> str:
+    """The install's KUBEAGENTS_AUTOMERGE in this process; "off" where the
+    switch module is missing or fails."""
+    try:
+        from kubeagents_switches import (
+            switch,
+        )
+
+        return switch("AUTOMERGE")
+    except Exception:
+        return "off"
+
+
 def _login_key(login: str) -> str:
     """One spelling for two sources that mark an automation differently.
 
@@ -433,6 +677,55 @@ def _login_key(login: str) -> str:
     spelling is how the comparison broke in the first place.
     """
     return _AUTOMATION_MARKING.sub("", (login or "").strip()).casefold()
+
+
+class ProposalNotOurs(WorkspaceError):
+    """A profile caller's write names a proposal or branch this install does not own.
+
+    Raised only by `VcsBroker.require_agent_proposal`, which the credential
+    proxy calls for the profile role alone; the HTTP layer answers it 403 under
+    its own rule. Its own type so that layer can tell an ownership refusal from
+    a forge fault, which keeps the forge's own status.
+    """
+
+    code = "PROPOSAL_NOT_OURS"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status=403, code=self.code)
+
+
+class ProfileLabelsRefused(ProposalNotOurs):
+    """A profile caller's proposal-update carries a label edit.
+
+    Refused whoever owns the proposal: labels are where a person holds or
+    approves a change, so a worker that can edit them on its own proposal can
+    lift a hold or add an approval. The HTTP layer answers it under its own
+    rule, apart from the ownership one.
+    """
+
+    code = "PROFILE_LABELS_FORBIDDEN"
+
+
+def _canonical_branch(value: Any, field: str) -> str:
+    """A profile caller's branch name, refused unless it is already the short name.
+
+    `validate_branch` first (so `owner:branch` is refused, a colon being no
+    branch character), then `_short_ref` must leave it unchanged: `publish`
+    pushes `refs/heads/<name>` with the name as given, so a check made on the
+    shortened name would judge one branch and write another.
+    """
+    try:
+        name = validate_branch(value, field)
+    except WorkspaceError as refused:
+        raise ProposalNotOurs(
+            f"{refused} -- a profile task names a branch of this repository, bare."
+        ) from refused
+    if _short_ref(name) != name:
+        raise ProposalNotOurs(
+            f"{field} {name!r} is not a bare branch name; a profile task names "
+            f"{_short_ref(name)!r} as itself."
+        )
+    return name
 
 
 def _padded(size: int, unit: int) -> int:
@@ -481,7 +774,8 @@ def _snapshot_entries(listing: str, paths: list[str]) -> list[dict[str, Any]] | 
     `*.yaml`, `*.yml` or `*.json`, and ``bytes``: what `_tar_bytes` measures for a
     snapshot of that entry alone, its parent directories included, as `ls-tree`
     lists them and `archive` writes them. So a snapshot of the entry is refused
-    exactly when ``bytes`` is over the ceiling. None past `MAX_SNAPSHOT_ENTRIES`.
+    exactly when ``bytes`` is over the ceiling. An entry whose own name did not
+    decode also carries `SNAPSHOT_ENTRY_UNNAMED`. None past `MAX_SNAPSHOT_ENTRIES`.
     """
     entries = [entry for entry in listing.split("\0") if entry]
     directories = {
@@ -519,12 +813,15 @@ def _snapshot_entries(listing: str, paths: list[str]) -> list[dict[str, Any]] | 
         parts = child.split("/")
         parents = [directories["/".join(parts[:depth])] for depth in range(1, len(parts))
                    if "/".join(parts[:depth]) in directories]
-        answer.append({
+        listed = {
             "path": child,
             "type": SNAPSHOT_ENTRY_TREE if child in trees else SNAPSHOT_ENTRY_BLOB,
             "manifests": manifests[child],
             "bytes": _tar_bytes("\0".join(parents + own)),
-        })
+        }
+        if REPLACEMENT_CHARACTER in child.rpartition("/")[2]:
+            listed[SNAPSHOT_ENTRY_UNNAMED] = SNAPSHOT_UNNAMED_REASON
+        answer.append(listed)
     return answer
 
 
@@ -580,6 +877,34 @@ def _tree_bytes(root: Path, stop_past: int) -> int:
                 continue
             if total > stop_past:
                 return total
+    return total
+
+
+def _snapshot_max_bytes(raw: Any) -> int | None:
+    """`maxBytes` of a snapshot request: the bytes the caller unpacks at most, or None.
+
+    A caller that unpacks under a bound of its own sends it, so that a tree
+    whose files pass that bound is refused here, with the entries a caller can
+    ask for one by one, rather than served and then refused by the caller with
+    none. It is compared with the files' own bytes, as the caller counts them,
+    not with the tar's measure, which the install's ceiling bounds.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise WorkspaceError("maxBytes must be a whole number of bytes, 0 or more")
+    return raw
+
+
+def _unpacked_bytes(listing: str) -> int:
+    """The bytes the regular files in ``listing`` unpack to: a symbolic link or a directory has none."""
+    total = 0
+    for entry in listing.split("\0"):
+        if not entry:
+            continue
+        mode, size, _ = entry.split(" ", 2)
+        if mode != GIT_MODE_SYMLINK and mode not in GIT_MODES_DIRECTORY:
+            total += int(size)
     return total
 
 
@@ -717,8 +1042,28 @@ class VcsBroker:
         mint: Callable[[str, str], str] | None = None,
         repository_role: Callable[[Forge, str], str] | None = None,
         bare_name_fallback: Callable[[Any, tuple[Forge, ...]], tuple[str, str, str] | str | None] | None = None,
+        cluster_read: Callable[[list[str], str], tuple[int, str, str]] | None = None,
+        cluster_exclusions: scope_exclude.Exclusions | None = None,
+        automerge_switch: Callable[[], str] | None = None,
+        auto_label_risk: bool = False,
+        on_decision_memory_check: Callable[[str], None] | None = None,
+        allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
+        self.on_decision_memory_check = on_decision_memory_check
+        self._allowed_commit_emails = allowed_commit_emails
+        self._auto_label_risk = bool(auto_label_risk)
+        self._cluster_exclusions = (
+            cluster_exclusions if cluster_exclusions is not None else scope_exclude.Exclusions()
+        )
+        # `(argv, kubeconfig context) -> (exit code, stdout, stderr)`: a gcloud
+        # or kubectl read the broker runs on its own behalf, through the same
+        # executor and cluster selection a caller's read takes. Only
+        # `proposal-practice-label` uses it; None, it labels nothing.
+        self._cluster_read = cluster_read
+        # The install's KUBEAGENTS_AUTOMERGE, read in this process, never
+        # taken from a caller.
+        self._automerge_switch = automerge_switch or _automerge_switch
         # Which list of the broker's ConfigMap names `repo` on `forge`: one of
         # the ROLE_* values, or a raise when the lists cannot be read. Only
         # `snapshot` asks. None answers ROLE_UNREGISTERED for every repository,
@@ -850,9 +1195,11 @@ class VcsBroker:
             lambda: tuple(forge.credential.git_config(repo)), forge.scheme == "http"
         )
 
-        def run(cwd: Path, *args: str, check: bool = True, stop: Callable[[], bool] | None = None):
+        def run(
+            cwd: Path, *args: str, check: bool = True, stop: Callable[[], bool] | None = None, bare: bool = False
+        ):
             try:
-                return runner(cwd, *args, check=check, stop=stop)
+                return runner(cwd, *args, check=check, stop=stop, bare=bare)
             except subprocess.CalledProcessError as exc:
                 # A forge whose git refusal means more than "the token is not
                 # valid" says what it means. Only the forge's own text goes
@@ -868,15 +1215,22 @@ class VcsBroker:
     def _git_with(
         self, config: Callable[[], tuple[tuple[str, str], ...]], allow_http: bool
     ) -> Callable[..., Any]:
-        """A git runner that puts `config()` on each invocation's config layer."""
+        """A git runner that puts `config()` on each invocation's config layer.
 
-        def run(cwd: Path, *args: str, check: bool = True, stop: Callable[[], bool] | None = None):
+        `bare` says that `cwd` is a bare repository; the call then names it
+        (`GIT_DIR_IS_CWD`).
+        """
+
+        def run(
+            cwd: Path, *args: str, check: bool = True, stop: Callable[[], bool] | None = None, bare: bool = False
+        ):
             extra: dict[str, Any] = {}
             if allow_http:
                 extra["allow_http"] = True
             if stop is not None:
                 extra["stop"] = stop
-            return self._git_runner(["git", *args], cwd, check, config(), **extra)
+            named = (GIT_DIR_IS_CWD,) if bare else ()
+            return self._git_runner(["git", *named, *args], cwd, check, config(), **extra)
 
         return run
 
@@ -1038,7 +1392,14 @@ class VcsBroker:
         `baseBranch` is the repository's pinned base, or None when this install
         pins none for it. It is the read a caller with no clone uses to learn
         which branch its proposals must target.
+
+        `writeMode` is the install's write mode (:func:`write_mode`), so a caller
+        learns that branch and proposal writes are refused before it clones.
+        `writeModeDetail` says why when that `none` comes from a value that is
+        neither mode, as the broker's refusal does.
         """
+        mode, raw = write_mode()
+        detail = write_mode_detail(raw)
         try:
             forge, repo = self.registry.resolve(payload.get("repository"))
         except ForgeUnsupported as exc:
@@ -1049,9 +1410,14 @@ class VcsBroker:
                 "verbs": [],
                 "missing": [str(exc)],
                 "baseBranch": None,
+                "writeMode": mode,
+                **({"writeModeDetail": detail} if detail else {}),
             }
         answer = forge.capabilities(repo)
         answer["baseBranch"] = self._pinned_base(forge, repo)
+        answer["writeMode"] = mode
+        if detail:
+            answer["writeModeDetail"] = detail
         return answer
 
     def clone(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1164,7 +1530,8 @@ class VcsBroker:
         chosen here by the repository's role (`_snapshot_git`). `ref` is a
         branch or a tag; with none, a pinned base is used, as `clone` does,
         and then the remote's default branch. `paths` narrows the tar to
-        literal repository-relative paths.
+        literal repository-relative paths. `maxBytes` is the caller's own
+        unpack bound (`_snapshot_max_bytes`).
         """
         ref = payload.get("ref")
         if ref is not None:
@@ -1174,6 +1541,7 @@ class VcsBroker:
                     "ref names a revision; a snapshot takes a branch or a tag name"
                 )
         paths = _snapshot_paths(payload.get("paths"))
+        max_unpacked = _snapshot_max_bytes(payload.get("maxBytes"))
         repository, fallback = self.snapshot_source(payload.get("repository"))
         if fallback is not None:
             forge_name, repo, url = fallback
@@ -1234,13 +1602,14 @@ class VcsBroker:
             if cloned.returncode != 0:
                 raise subprocess.CalledProcessError(cloned.returncode, argv, cloned.stdout, cloned.stderr)
             self._enforce_ceiling(clone_dir, repo, remedy=remedy)
+            in_clone = functools.partial(git, bare=True)
             if target is None:
-                target = self._default_branch(git, clone_dir)
-            revision = self._snapshot_revision(git, clone_dir, target)
+                target = self._default_branch(in_clone, clone_dir)
+            revision = self._snapshot_revision(in_clone, clone_dir, target)
             attributes = clone_dir / SNAPSHOT_ATTRIBUTES_FILE
             attributes.parent.mkdir(parents=True, exist_ok=True)
             attributes.write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
-            self._measure_snapshot(git, clone_dir, revision, paths, repo)
+            self._measure_snapshot(in_clone, clone_dir, revision, paths, repo, max_unpacked)
             # `--literal-pathspecs` is GIT_LITERAL_PATHSPECS as a flag: each
             # path is a name, never a glob or pathspec magic.
             argv = [
@@ -1249,7 +1618,7 @@ class VcsBroker:
             ]
             if paths:
                 argv += ["--", *paths]
-            written = git(clone_dir, *argv, check=False)
+            written = in_clone(clone_dir, *argv, check=False)
             if written.returncode != 0:
                 if paths and PATHSPEC_NO_MATCH in (written.stderr or ""):
                     # The revision goes with the refusal: a caller that asked
@@ -1287,6 +1656,7 @@ class VcsBroker:
         size: int,
         entries: list[dict[str, Any]] | None = None,
         revision: str | None = None,
+        over: str | None = None,
     ) -> WorkspaceError:
         """The 413, with the entries one level down when the measure listed them.
 
@@ -1300,16 +1670,17 @@ class VcsBroker:
             fields["entries"] = entries
         if revision:
             fields["revision"] = revision
+        if over is None:
+            over = f"is {size} bytes, over the {self.max_snapshot_bytes}-byte ceiling"
         return WorkspaceError(
-            f"the snapshot of {repo} is {size} bytes, over the "
-            f"{self.max_snapshot_bytes}-byte ceiling. Name `paths` to "
-            "take part of the tree.",
+            f"the snapshot of {repo} {over}. Name `paths` to take part of the tree.",
             status=413,
             **fields,
         )
 
     def _measure_snapshot(
-        self, git: Callable, clone_dir: Path, revision: str, paths: list[str], repo: str
+        self, git: Callable, clone_dir: Path, revision: str, paths: list[str], repo: str,
+        max_unpacked: int | None = None,
     ) -> None:
         """Refuse a tree whose tar would pass the ceiling, before `git archive` writes it.
 
@@ -1333,6 +1704,14 @@ class VcsBroker:
         size = _tar_bytes(listed.stdout or "")
         if size > self.max_snapshot_bytes:
             raise self._snapshot_too_large(repo, size, _snapshot_entries(listed.stdout or "", paths), revision)
+        # The caller's bound, on what it unpacks: past it, the same 413 and
+        # entries, so the caller can ask for the parts that fit.
+        unpacked = _unpacked_bytes(listed.stdout or "")
+        if max_unpacked is not None and unpacked > max_unpacked:
+            raise self._snapshot_too_large(
+                repo, size, _snapshot_entries(listed.stdout or "", paths), revision,
+                over=f"unpacks to {unpacked} bytes, over the {max_unpacked} bytes the caller unpacks at most",
+            )
 
     def snapshot_source(self, repository: Any) -> tuple[Any, tuple[str, str, str] | None]:
         """The repository `snapshot` resolves, and the read outside the host table, if any.
@@ -1685,11 +2064,480 @@ class VcsBroker:
                     status=409,
                     code="BRANCH_DIVERGED",
                 )
+            if self._allowed_commit_emails is not None:
+                self._require_install_commit_identities(
+                    git, root, bound, remote_target, existing_head
+                )
+            policy_branch = (
+                self._pinned_base(bound.forge, bound.repo)
+                or self._default_branch_of_remote(git, root, self._tls_refusal)
+            )
+            policy_branch = _short_ref(policy_branch) if policy_branch else ""
+            if not policy_branch:
+                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+                raise WorkspaceError(
+                    f"could not resolve base branch for Decision Memory guard on {bound.repo}",
+                    status=502,
+                    code=DECISION_MEMORY_CHECK_FAILED,
+                )
+            if policy_branch == target:
+                policy_base_rev = remote_target
+            else:
+                fetched_policy = git(
+                    root, "fetch", "--quiet", "--no-tags", "origin", policy_branch, check=False,
+                )
+                rev_base = (
+                    git(root, "rev-parse", "FETCH_HEAD", check=False)
+                    if fetched_policy.returncode == 0
+                    else fetched_policy
+                )
+                policy_base_rev = (rev_base.stdout or "").strip() if rev_base.returncode == 0 else ""
+                if not policy_base_rev:
+                    self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+                    raise WorkspaceError(
+                        f"could not resolve base branch for Decision Memory guard on {bound.repo}",
+                        status=502,
+                        code=DECISION_MEMORY_CHECK_FAILED,
+                    )
+            dm_markdown = self._check_decision_memory_on_publish(
+                git,
+                root,
+                policy_base_rev,
+                tip,
+            )
+            # Strip carried risk:* and auto-merge labels BEFORE pushing so a
+            # synchronize pipeline triggered by the push never sees stale labels
+            # on the new, unjudged head commit.
+            open_numbers = (
+                self._drop_practice_label(bound, branch) if (existing_head or advance) else []
+            )
             git(root, "push", "origin", f"{_INCOMING}:refs/heads/{branch}")
         finally:
             bundle.unlink(missing_ok=True)
             self._discard_scratch(root)
-        return bound.stamp({"branch": branch, "revision": tip})
+        risk_summaries: list[dict[str, Any]] = []
+        if self._auto_label_risk and open_numbers:
+            for num in open_numbers[:_MAX_PUBLISH_RISK_PROPOSALS]:
+                r_res = self._best_effort_risk_label(
+                    bound, payload, num, expected_head_sha=tip
+                )
+                if isinstance(r_res, dict):
+                    risk_summaries.append(_risk_summary_payload(r_res))
+        result: dict[str, Any] = {"branch": branch, "revision": tip}
+        if dm_markdown:
+            result["decisionMemoryMarkdown"] = dm_markdown
+        if risk_summaries:
+            result["risk"] = risk_summaries[0]
+            if len(risk_summaries) > 1:
+                result["proposals_risk"] = risk_summaries
+        return bound.stamp(result)
+
+    def _require_install_commit_identities(
+        self,
+        git: Callable,
+        root: Path,
+        bound: Binding,
+        remote_target: str,
+        existing_head: str,
+    ) -> None:
+        """Refuse any newly pushed commit whose author or committer email is not the install's."""
+        bases = [remote_target] + ([existing_head] if existing_head else [])
+        commits_res = git(
+            root,
+            "log",
+            "--format=%ae%x00%ce",
+            _INCOMING,
+            "--not",
+            *bases,
+            check=False,
+        )
+        if commits_res.returncode != 0:
+            detail = (commits_res.stderr or commits_res.stdout or "git log failed").strip()
+            raise WorkspaceError(
+                f"could not verify commit identities before pushing: {detail}",
+                status=403,
+                code="FORBIDDEN_COMMIT_IDENTITY",
+            )
+        try:
+            viewer = self._viewer(bound)
+        except Exception:  # noqa: BLE001 — best-effort viewer lookup for app noreply address
+            viewer = ""
+        host = bound.forge.hosts[0] if bound.forge.hosts else ""
+        allowed = {
+            str(addr).strip().casefold()
+            for addr in self._allowed_commit_emails(host, viewer)
+            if str(addr).strip()
+        }
+        for line in (commits_res.stdout or "").splitlines():
+            if "\x00" not in line:
+                continue
+            ae, ce = line.split("\x00", 1)
+            author_email = ae.strip().casefold()
+            committer_email = ce.strip().casefold()
+            if (
+                not author_email
+                or author_email not in allowed
+                or not committer_email
+                or committer_email not in allowed
+            ):
+                bad = sorted(
+                    {addr or "<empty>" for addr in (author_email, committer_email) if not addr or addr not in allowed}
+                )
+                raise WorkspaceError(
+                    f"bundle contains commit identity {', '.join(bad)} outside install commit addresses",
+                    status=403,
+                    code="FORBIDDEN_COMMIT_IDENTITY",
+                )
+
+    @staticmethod
+    def _extract_revision_paths_to_dir(
+        git: Callable,
+        root: Path,
+        rev: str,
+        paths: list[str],
+        out_dir: Path | None,
+        scratch_dir: Path,
+        *,
+        oversize_out: set[str] | None = None,
+    ) -> dict[str, str]:
+        """Extract `paths` at `rev` with `git archive` without repository checkout.
+
+        Uses `git archive --output` instead of stdout capture so binary files and
+        non-UTF-8 bytes do not pass through the text-mode git runner. Writes
+        `SNAPSHOT_ATTRIBUTES` to `.git/info/attributes` so repository `.gitattributes`
+        rules (`export-ignore`, `export-subst`, `working-tree-encoding`) cannot hide
+        or alter guarded manifests.
+        """
+        extracted: dict[str, str] = {}
+        if not paths:
+            return extracted
+        git_dir = root / ".git" if (root / ".git").is_dir() else root
+        attrs = git_dir / SNAPSHOT_ATTRIBUTES_FILE
+        attrs.parent.mkdir(parents=True, exist_ok=True)
+        attrs.write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
+
+        tar_path = scratch_dir / "extract.tar"
+        for idx in range(0, len(paths), MAX_SNAPSHOT_PATHS):
+            chunk = paths[idx : idx + MAX_SNAPSHOT_PATHS]
+            tar_path.unlink(missing_ok=True)
+            written = git(
+                root,
+                "--literal-pathspecs",
+                "archive",
+                "--format=tar",
+                f"--output={tar_path}",
+                rev,
+                "--",
+                *chunk,
+                check=False,
+            )
+            if written.returncode != 0 or not tar_path.is_file():
+                tar_path.unlink(missing_ok=True)
+                if out_dir is not None:
+                    raise WorkspaceError(
+                        "Decision Memory guard check failed against base branch: archive extraction failed",
+                        status=409,
+                        code=DECISION_MEMORY_CHECK_FAILED,
+                    )
+                continue
+            try:
+                with tarfile.open(tar_path, "r:") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        try:
+                            rel = validate_path(member.name)
+                        except WorkspaceError:
+                            continue
+                        if member.size > DM_MAX_GUARD_FILE_BYTES:
+                            if oversize_out is not None:
+                                oversize_out.add(rel)
+                                continue
+                            if out_dir is not None:
+                                dest = out_dir / rel
+                                dest.parent.mkdir(parents=True, exist_ok=True)
+                                dest.write_bytes(b"")
+                            extracted[rel] = ""
+                            continue
+                        fobj = tf.extractfile(member)
+                        raw_bytes = fobj.read(DM_MAX_GUARD_FILE_BYTES) if fobj is not None else b""
+                        if out_dir is not None:
+                            dest = out_dir / rel
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_bytes(raw_bytes)
+                        extracted[rel] = raw_bytes.decode("utf-8", errors="replace")
+            finally:
+                tar_path.unlink(missing_ok=True)
+        return extracted
+
+    def _record_decision_memory_check(self, verdict: str) -> None:
+        if self.on_decision_memory_check is not None:
+            self.on_decision_memory_check(verdict)
+
+    def _list_base_knowledge_files(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+    ) -> list[str]:
+        """List OKF knowledge and intent files present on `policy_base_rev`."""
+        tree_ls = git(
+            root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", policy_base_rev, "--",
+            DM_KNOWLEDGE_DIR, DM_INTENT_FILE, check=False,
+        )
+        if tree_ls.returncode != 0 or getattr(tree_ls, "truncated", False):
+            raise WorkspaceError(
+                "Decision Memory guard check failed against base branch: base tree listing failed or was truncated",
+                status=409,
+                code=DECISION_MEMORY_CHECK_FAILED,
+            )
+        return [
+            validate_path(entry)
+            for entry in (tree_ls.stdout or "").split("\0")
+            if entry and entry.endswith(DM_FILE_EXTENSIONS)
+        ]
+
+    def _evaluate_decision_memory_changed_map(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        changed_map: Mapping[str, str | None],
+        *,
+        oversize_files: set[str] | None = None,
+        base_knowledge_files: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate `okf_guard.check_changed_files` against base knowledge files in `root`."""
+        knowledge_files = (
+            self._list_base_knowledge_files(git, root, policy_base_rev)
+            if base_knowledge_files is None
+            else base_knowledge_files
+        )
+        if not knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+        if not changed_map:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
+
+        check_dir = self._scratch(DM_SCRATCH_KIND_CHECK)
+        try:
+            k_root = check_dir / "base"
+            k_root.mkdir(parents=True, exist_ok=True)
+
+            self._extract_revision_paths_to_dir(
+                git, root, policy_base_rev, knowledge_files, k_root, check_dir,
+            )
+
+            intent_file = k_root / DM_INTENT_FILE
+            if intent_file.is_file():
+                try:
+                    intent_doc = yaml.safe_load(
+                        intent_file.read_text(encoding="utf-8", errors="replace")
+                    )
+                except yaml.YAMLError:
+                    intent_doc = None
+                raw_paths = intent_doc.get("paths") if isinstance(intent_doc, dict) else None
+                if isinstance(raw_paths, list):
+                    extra_files: list[str] = []
+                    for entry in raw_paths:
+                        cleaned = str(entry or "").strip().strip("/")
+                        if not cleaned:
+                            continue
+                        try:
+                            safe_prefix = validate_path(cleaned)
+                        except WorkspaceError:
+                            continue
+                        extra_ls = git(
+                            root, "--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only",
+                            policy_base_rev, "--", safe_prefix, check=False,
+                        )
+                        if extra_ls.returncode != 0 or getattr(extra_ls, "truncated", False):
+                            raise WorkspaceError(
+                                "Decision Memory guard check failed against base branch: extra path listing failed or was truncated",
+                                status=409,
+                                code=DECISION_MEMORY_CHECK_FAILED,
+                            )
+                        for erel in (extra_ls.stdout or "").split("\0"):
+                            if not erel or not erel.endswith(DM_FILE_EXTENSIONS):
+                                continue
+                            try:
+                                extra_files.append(validate_path(erel))
+                            except WorkspaceError:
+                                continue
+                    if extra_files:
+                        self._extract_revision_paths_to_dir(
+                            git, root, policy_base_rev, extra_files, k_root, check_dir,
+                        )
+
+            try:
+                out = okf_guard.check_changed_files(
+                    k_root, dict(changed_map), oversize_files=oversize_files
+                )
+            except ValueError as exc:
+                raise WorkspaceError(
+                    f"Decision Memory guard check failed against base branch: {exc}",
+                    status=409,
+                    code=DECISION_MEMORY_CHECK_FAILED,
+                ) from exc
+            out["has_knowledge"] = True
+            return out
+        finally:
+            self._discard_scratch(check_dir)
+
+    def _evaluate_decision_memory_git(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+        *,
+        diff_base: str = "",
+    ) -> dict[str, Any]:
+        """Run deterministic OKF `scope` and `guard.expect` checks for `policy_base_rev`..`tip`."""
+        base_knowledge_files = self._list_base_knowledge_files(git, root, policy_base_rev)
+        if not base_knowledge_files:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": False,
+            }
+
+        resolved_diff_base = diff_base
+        if not resolved_diff_base:
+            mb_res = git(root, "merge-base", policy_base_rev, tip, check=False)
+            resolved_diff_base = (
+                (mb_res.stdout or "").strip()
+                if mb_res.returncode == 0 and (mb_res.stdout or "").strip()
+                else policy_base_rev
+            )
+        diff_ns = git(
+            root, "diff-tree", "-r", "--no-renames", "--name-status", "-z", resolved_diff_base, tip, check=False,
+        )
+        if diff_ns.returncode != 0 or getattr(diff_ns, "truncated", False):
+            raise WorkspaceError(
+                "Decision Memory guard check failed against base branch: diff-tree failed or was truncated",
+                status=409,
+                code=DECISION_MEMORY_CHECK_FAILED,
+            )
+        changed_paths: list[tuple[str, str]] = []
+        tokens = [t for t in (diff_ns.stdout or "").split("\0") if t]
+        idx = 0
+        while idx + 1 < len(tokens):
+            status = tokens[idx].strip()
+            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
+                changed_paths.append((status, tokens[idx + 2]))
+                idx += 3
+            else:
+                changed_paths.append((status, tokens[idx + 1]))
+                idx += 2
+        if not changed_paths:
+            return {
+                "status": "no_match",
+                "verdict": "ok",
+                "changed": [],
+                "findings": [],
+                "markdown": "",
+                "has_knowledge": True,
+            }
+
+        rel_args: list[str] = []
+        non_deleted: list[str] = []
+        deleted_set: set[str] = set()
+        for status, raw_rel in changed_paths:
+            rel = validate_path(raw_rel)
+            rel_args.append(rel)
+            if status.startswith("D"):
+                deleted_set.add(rel)
+            else:
+                non_deleted.append(rel)
+
+        extract_dir = self._scratch(DM_SCRATCH_KIND_HEAD)
+        try:
+            oversize_files: set[str] = set()
+            extracted_head = self._extract_revision_paths_to_dir(
+                git, root, tip, non_deleted, None, extract_dir, oversize_out=oversize_files,
+            )
+            for rel in non_deleted:
+                if rel not in extracted_head:
+                    oversize_files.add(rel)
+        finally:
+            self._discard_scratch(extract_dir)
+
+        changed_map: dict[str, str | None] = {}
+        for rel in rel_args:
+            if rel in deleted_set:
+                changed_map[rel] = None
+            else:
+                changed_map[rel] = extracted_head.get(rel)
+
+        return self._evaluate_decision_memory_changed_map(
+            git,
+            root,
+            policy_base_rev,
+            changed_map,
+            oversize_files=oversize_files,
+            base_knowledge_files=base_knowledge_files,
+        )
+
+    def _check_decision_memory_on_publish(
+        self,
+        git: Callable,
+        root: Path,
+        policy_base_rev: str,
+        tip: str,
+    ) -> str:
+        """Run deterministic OKF `scope` and `guard.expect` checks against base `knowledge/`.
+
+        Reads `knowledge/` and `.kube-agents/intent.yaml` from `policy_base_rev` (the
+        operator-pinned `baseBranch` or `_default_branch_of_remote` on `origin`, never a
+        caller-supplied `target`) via `git ls-tree` and `git archive` without checkout.
+        Runs `okf_guard.check_changed_files` in-process with zero LLM calls, zero
+        subprocesses, and zero sandbox-supplied override flags.
+        """
+        try:
+            out = self._evaluate_decision_memory_git(git, root, policy_base_rev, tip)
+        except WorkspaceError as exc:
+            if exc.fields.get("code") == DECISION_MEMORY_CHECK_FAILED:
+                self._record_decision_memory_check(DECISION_MEMORY_VERDICT_ERROR)
+            raise
+        if not out.get("has_knowledge"):
+            return ""
+        markdown = str(out.get("markdown") or "") if out.get("findings") else ""
+        if out.get("verdict") == DECISION_MEMORY_VERDICT_BLOCK:
+            self._record_decision_memory_check(DECISION_MEMORY_VERDICT_BLOCK)
+            msg = (
+                "DECISION MEMORY GUARD BLOCKED THIS CHANGE:\n\n"
+                f"{markdown}\n\n"
+                "Do NOT open this Pull Request. In your final response, quote the "
+                "record IDs (DEC-... / LES-...), Breaking PR (#...), Incident Issue (#...), "
+                "Revert/Fix PR (#...), and the technical root-cause details verbatim."
+            )
+            raise WorkspaceError(
+                msg,
+                status=409,
+                code=DECISION_MEMORY_BLOCKED,
+                detail=markdown,
+            )
+        self._record_decision_memory_check(
+            DECISION_MEMORY_VERDICT_WARN if markdown else DECISION_MEMORY_VERDICT_ALLOW
+        )
+        return markdown
 
     def branch_view(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Whether `branch` exists on the remote, and at which revision.
@@ -1716,6 +2564,77 @@ class VcsBroker:
         return bound.stamp(
             {"branch": {"name": branch, "exists": bool(revision), "revision": revision or None}}
         )
+
+    def revision_contains(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Whether `revision` contains `ancestor` on the remote: `{"contains": bool}`.
+
+        The post-merge check's question when a GitOps tool applied a commit
+        other than the merge commit: reconcilers track a branch, so a later
+        merge carries this one. git against the remote, like `branch-view`:
+        `revision`'s commits are fetched into a scratch repository, never
+        checked out, and the fetch is stopped at the clone's size ceiling
+        (`CLONE_TOO_LARGE`). `revision` is a full id, since it is what is
+        fetched; `ancestor` may be abbreviated (a forge can report a
+        merge commit by a short id) and is resolved after the fetch. A
+        revision the remote does not have is `REVISION_NOT_FOUND`; an
+        untrusted certificate or a refused credential is answered by its
+        cause, and any other failed fetch is the retryable `FORGE_CALL_FAILED`.
+        A revision that starts with `ancestor` contains it without a fetch.
+        """
+        bound = self._bind(payload)
+        ancestor = payload.get("ancestor")
+        ancestor = ancestor.strip().lower() if isinstance(ancestor, str) else ""
+        if not ANCESTOR_RE.match(ancestor):
+            raise WorkspaceError("ancestor must be a hex revision id of 7 to 40 characters")
+        revision = validate_revision(payload.get("revision"), "revision")
+        if revision.lower().startswith(ancestor):
+            return bound.stamp({"contains": True})
+        bound.ensure()
+        git = bound.git
+        root = self._scratch("contains")
+        try:
+            git(root, "init", "--quiet", "--bare")
+            in_repo = functools.partial(git, bare=True)
+            last, stopped = [0.0], [False]
+
+            def over_ceiling() -> bool:
+                now = time.monotonic()
+                if now - last[0] < CLONE_WATCH_SECONDS:
+                    return False
+                last[0] = now
+                stopped[0] = _tree_bytes(root, self.max_clone_bytes) > self.max_clone_bytes
+                return stopped[0]
+
+            fetched = in_repo(
+                root, "fetch", "--quiet", "--no-tags", "--filter=tree:0", bound.forge.clone_url(bound.repo), revision,
+                check=False, stop=over_ceiling,
+            )
+            remedy = "The history of this one revision is over it; nothing in the request makes the fetch smaller."
+            if stopped[0]:
+                raise self._clone_too_large(bound.repo, remedy)
+            if fetched.returncode != 0:
+                stderr = fetched.stderr or ""
+                refusal = self._tls_refusal(stderr) or _git_refusal(bound.forge, bound.repo, stderr, "fetch")
+                if refusal is not None:
+                    raise refusal
+                if any(marker in stderr for marker in MISSING_REVISION_MARKERS):
+                    raise WorkspaceError(
+                        f"{bound.repo} has no revision {revision}",
+                        status=404,
+                        code="REVISION_NOT_FOUND",
+                    )
+                raise WorkspaceError(
+                    f"could not fetch {revision} from {bound.repo}: git exited {fetched.returncode}",
+                    status=502,
+                    code="FORGE_CALL_FAILED",
+                )
+            self._enforce_ceiling(root, bound.repo, remedy=remedy)
+            present = in_repo(root, "rev-parse", "--verify", "--quiet", f"{ancestor}^{{commit}}", check=False)
+            full = (present.stdout or "").strip()
+            contains = present.returncode == 0 and bool(full) and self._is_ancestor(in_repo, root, full, revision)
+        finally:
+            self._discard_scratch(root)
+        return bound.stamp({"contains": contains})
 
     def branch_delete(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Delete a spent branch: one whose proposal is done with and whose tip it carried.
@@ -2197,6 +3116,150 @@ class VcsBroker:
                 code="CLONED_BRANCH",
             )
 
+    def require_agent_proposal(self, verb: str, payload: dict[str, Any]) -> None:
+        """Refuse a profile caller's write unless what it touches is this install's own.
+
+        Called by the credential proxy for the profile role only (#3993), after
+        the permit and the managed list and before the verb runs; the shell's
+        `publish` and `proposal-update` never come through here. The permit
+        says the requester asked for a change, not which proposal, so this
+        holds the change to proposals and branches the install itself made:
+
+          * `proposal-update`: the proposal must be the install's own by
+            `forge.is_agent_pull_request` -- opened by the credential's login,
+            from a branch under `AGENT_BRANCH_PREFIX`, in this repository rather
+            than a fork. Read through the forge's own proposal view, and the
+            login through `_viewer`. Without it a profile worker under the
+            permit could retitle a person's proposal or strip its hold label.
+          * `publish`: the branch must be under `AGENT_BRANCH_PREFIX`, the rule
+            `branch-delete` applies. Whenever the branch carries an open
+            proposal, every open proposal on it must pass the same
+            `is_agent_pull_request` bar, `advance` or not: a publish without it
+            still fast-forwards an existing remote branch, so keying the check
+            on the field would let a profile worker add commits to a person's
+            proposal by leaving it out. A list that came back full or truncated
+            is refused, since the proposals past it are unread. `advance` also
+            needs at least one open proposal, as it does for every caller. A
+            branch under the prefix with no open proposal stays publishable.
+            The bar `_require_open_proposal` keeps for the shell -- an open
+            proposal, the author compared only when the credential can name
+            itself -- is weaker on purpose there and is left as it is.
+          * `proposal-update` also carries no label field (`labelsAdd`,
+            `labelsRemove`, or any key naming labels) and nothing beyond
+            PROFILE_PROPOSAL_UPDATE_FIELDS: on an owned proposal it may change
+            the title and body, never add `lgtm` or remove a hold.
+          * Branch names are taken in their one canonical spelling: a `branch`
+            or `source` that `_short_ref` would shorten (`refs/heads/x`,
+            `heads/x`) is refused, because `publish` pushes the name as given
+            and `heads/platform-agent/x` would land as
+            `refs/heads/heads/platform-agent/x`.
+          * `proposal-create`: the source must be a branch under
+            `AGENT_BRANCH_PREFIX` in this repository. The adapters open a
+            proposal from the bound repository's own branch, and
+            `validate_branch` already refuses `owner:branch`; the payload may
+            carry no field beyond the ones every adapter reads
+            (PROFILE_PROPOSAL_CREATE_FIELDS), so a field naming another
+            repository is refused rather than left for a later adapter to
+            honour.
+
+        A credential that cannot name itself refuses: `is_agent_pull_request`
+        answers no for an empty viewer. A lookup that failed is the forge's
+        error, raised with its own status, never read as "not ours".
+        """
+        # Imported here: forge.py is the agent-side forge module, and this is
+        # the one place the broker borrows its ownership predicate, so the two
+        # sides share one definition of "the agent's own proposal".
+        import forge as agent_forge
+
+        bound = self._bind(payload)
+        if verb == "publish":
+            branch = _canonical_branch(payload.get("branch"), "branch")
+            if not branch.startswith(AGENT_BRANCH_PREFIX):
+                raise ProposalNotOurs(
+                    f"{branch} is not under {AGENT_BRANCH_PREFIX}, the namespace this "
+                    "install publishes in; a profile task publishes only a branch of "
+                    "its own there."
+                )
+            if "proposal-list" not in getattr(bound.forge, "verbs", ()):
+                raise ProposalNotOurs(
+                    f"{bound.forge.name} cannot list proposals here, so whether {branch} "
+                    "carries somebody else's proposal cannot be established."
+                )
+            answer = bound.forge.proposal_list(
+                bound.api,
+                bound.repo,
+                {"state": "open", "source": branch, "limit": OPEN_PROPOSALS_ON_A_BRANCH},
+            )
+            proposals = answer.get("proposals") or []
+            if answer.get("truncated") or len(proposals) >= OPEN_PROPOSALS_ON_A_BRANCH:
+                raise ProposalNotOurs(
+                    f"{branch} carries at least {len(proposals)} open proposals, a full page, "
+                    "so whether every one is this install's cannot be established."
+                )
+            if payload.get("advance") and not proposals:
+                raise ProposalNotOurs(
+                    f"`advance` says {branch} carries a proposal to add to, but no open "
+                    "proposal on this repository has it as its source."
+                )
+            if not proposals:
+                return
+            viewer = self._viewer(bound)
+            strangers = [
+                item for item in proposals
+                if not agent_forge.is_agent_pull_request(_as_pull_request(agent_forge, item), bound.repo, viewer, hostless=True)
+            ]
+            if strangers:
+                named = strangers[0].get("url") or "#%s" % (strangers[0].get("number"),)
+                raise ProposalNotOurs(
+                    f"{branch} carries an open proposal that is not this install's own "
+                    f"({named}), so a profile task does not publish to it."
+                )
+            return
+        if verb == "proposal-create":
+            extra = sorted(set(payload) - PROFILE_PROPOSAL_CREATE_FIELDS)
+            if extra:
+                raise ProposalNotOurs(
+                    f"proposal-create from a profile task takes only "
+                    f"{', '.join(sorted(PROFILE_PROPOSAL_CREATE_FIELDS))}; {extra[0]!r} is refused, "
+                    "since a proposal opens only from this repository's own branch."
+                )
+            # `owner:branch`, the cross-repository head form, is refused here:
+            # a colon is no branch character.
+            source = _canonical_branch(payload.get("source"), "source")
+            if not source.startswith(AGENT_BRANCH_PREFIX):
+                raise ProposalNotOurs(
+                    f"{source} is not under {AGENT_BRANCH_PREFIX}, so a profile task does "
+                    "not open a proposal from it."
+                )
+            return
+        if verb == "proposal-update":
+            # Before the proposal is read: no label edit, and no field beyond
+            # the text, whoever owns the proposal (see ProfileLabelsRefused).
+            labelled = sorted(key for key in payload if "label" in str(key).casefold())
+            if labelled:
+                raise ProfileLabelsRefused(
+                    f"a profile task does not edit labels ({labelled[0]!r}); a hold or "
+                    "approval label is a person's call. Update the title or body only."
+                )
+            extra = sorted(set(payload) - PROFILE_PROPOSAL_UPDATE_FIELDS)
+            if extra:
+                raise ProposalNotOurs(
+                    f"proposal-update from a profile task takes only "
+                    f"{', '.join(sorted(PROFILE_PROPOSAL_UPDATE_FIELDS))}; {extra[0]!r} is refused."
+                )
+            number = validate_number(payload.get("number"))
+            viewer = self._viewer(bound)
+            view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number})
+            proposal = view.get("proposal") or {}
+            if not agent_forge.is_agent_pull_request(_as_pull_request(agent_forge, proposal), bound.repo, viewer, hostless=True):
+                raise ProposalNotOurs(
+                    f"proposal #{number} is not this install's own (opened by its login, "
+                    f"from a branch under {AGENT_BRANCH_PREFIX}, in this repository), so a "
+                    "profile task does not update it."
+                )
+            return
+        raise ProposalNotOurs(f"{verb} is not a write this check knows, so it is refused")
+
     def _viewer(self, bound: Binding) -> str:
         """The login this credential authenticates as, or "" when it cannot say.
 
@@ -2225,7 +3288,14 @@ class VcsBroker:
         payload: dict[str, Any],
         pinned_target: bool = False,
     ) -> dict[str, Any]:
+        if verb in WRITE_VERBS:
+            refuse_dial_gated_labels(payload)
         bound = self._bind(payload)
+        # The broker's own label is no caller's to write, on any forge, and the
+        # refusal makes no call (`proposal_practice_label` writes it directly).
+        reserved = automerge_eligibility.reserved_label_refusal(verb, payload)
+        if reserved:
+            raise WorkspaceError(reserved, status=403, code="RESERVED_LABEL")
         # Before anything else that could spend a call: a forge with no labels
         # refuses a label field by name, so a filter is not silently ignored
         # and a label write does not look done. Only for a verb the forge
@@ -2243,18 +3313,54 @@ class VcsBroker:
         method = getattr(bound.forge, verb.replace("-", "_"))
         return bound.stamp(method(bound.api, bound.repo, payload))
 
+    @staticmethod
+    def _refuse_decision_override_labels(payload: dict[str, Any]) -> None:
+        """Refuse agent attempts to create or apply `decision-override:*` labels."""
+        candidates: list[Any] = []
+        if "name" in payload:
+            candidates.append(payload.get("name"))
+        for field in ("labels", "labelsAdd"):
+            vals = payload.get(field)
+            if isinstance(vals, list):
+                candidates.extend(vals)
+        for item in candidates:
+            if isinstance(item, str) and item.strip().casefold().startswith(DECISION_OVERRIDE_PREFIX):
+                raise WorkspaceError(
+                    f"label {item.strip()!r} is reserved for human reviewers on the forge and cannot be set by an agent.",
+                    status=403,
+                    code=FORBIDDEN_LABEL,
+                )
+
     def proposal_create(self, payload):
-        return self._forge_verb("proposal-create", payload, pinned_target=True)
+        self._refuse_decision_override_labels(payload)
+        created = self._forge_verb("proposal-create", payload, pinned_target=True)
+        if self._auto_label_risk and isinstance(created, dict):
+            prop = created.get("proposal")
+            num = prop.get("number") if isinstance(prop, dict) else None
+            if type(num) is int and num > 0:
+                bound = self._bind(payload)
+                raw_sha = str(prop.get("sourceRevision") or "")
+                expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
+                if expected_sha:
+                    risk_res = self._best_effort_risk_label(
+                        bound, payload, num, expected_head_sha=expected_sha
+                    )
+                    if isinstance(risk_res, dict):
+                        created["risk"] = _risk_summary_payload(risk_res)
+                        if isinstance(risk_res.get("applied_labels"), list):
+                            prop["labels"] = list(risk_res["applied_labels"])
+        return created
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
         repository in `payload` in place of anything the caller sent: the
         token is what proves the call, this is what proves the proposal. The
-        forge must answer `proposal-view` for the number with the same url, an
-        open state, a creation time inside CLAIM_WINDOW_SECONDS, and as author
+        forge must answer `proposal-view` for the number with the same url, a
+        state in CLAIM_STATES (open, or merged already), a creation time inside
+        CLAIM_WINDOW_SECONDS, and as author
         the account this credential acts as. Anything else the forge answers
         is a 409; the answer is the forge's, never the caller's. A forge that
         must name its account and cannot raises IdentityUnknown, whose code
@@ -2277,25 +3383,31 @@ class VcsBroker:
             )
             or {}
         ).get("proposal") or {}
+        state = view.get("state")
         age = _age_seconds(view.get("created"), datetime.now(timezone.utc))
         if not (
             viewer
             and isinstance(url, str)
             and view.get("url") == url
             and view.get("number") == number
-            and view.get("state") == OPEN_PROPOSAL_STATE
+            and state in CLAIM_STATES
             and age is not None
             and -CLAIM_CLOCK_SKEW_SECONDS <= age <= CLAIM_WINDOW_SECONDS
             and _login_key(str(view.get("author") or "")) == _login_key(viewer)
         ):
             raise WorkspaceError(
                 "The forge does not say this install opened that proposal in the "
-                "last few minutes: it is not open, not this credential's, not the "
+                "last few minutes: it is not open or merged, not this credential's, not the "
                 "one the claim was minted for, or older than the claim window.",
                 status=409,
                 code="CLAIM_NOT_CONFIRMED",
             )
-        return {"url": url, "number": number, "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX]}
+        return {
+            "url": url,
+            "number": number,
+            "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
+            "state": state,
+        }
 
     def proposal_list(self, payload):
         return self._forge_verb("proposal-list", payload)
@@ -2307,6 +3419,7 @@ class VcsBroker:
         return self._forge_verb("proposal-comment", payload)
 
     def issue_create(self, payload):
+        self._refuse_decision_override_labels(payload)
         return self._forge_verb("issue-create", payload)
 
     def issue_list(self, payload):
@@ -2323,10 +3436,41 @@ class VcsBroker:
         # `target` that reaches one is held to the same pinned base as
         # `proposal-create`, and the rule stays true the day an adapter learns
         # to retarget.
-        return self._forge_verb(
+        self._refuse_decision_override_labels(payload)
+        updated = self._forge_verb(
             "proposal-update", payload,
             pinned_target=payload.get("target") is not None,
         )
+        if payload.get("target") is not None and isinstance(updated, dict):
+            prop = updated.get("proposal")
+            num = prop.get("number") if isinstance(prop, dict) else None
+            if type(num) is int and num > 0:
+                bound = self._bind(payload)
+                if self._auto_label_risk:
+                    raw_sha = str(prop.get("sourceRevision") or "")
+                    expected_sha = raw_sha if _OBJECT_ID.fullmatch(raw_sha) else ""
+                    risk_res = (
+                        self._best_effort_risk_label(
+                            bound, payload, num, expected_head_sha=expected_sha
+                        )
+                        if expected_sha
+                        else None
+                    )
+                    if isinstance(risk_res, dict):
+                        updated["risk"] = _risk_summary_payload(risk_res)
+                        if isinstance(risk_res.get("applied_labels"), list):
+                            prop["labels"] = list(risk_res["applied_labels"])
+                elif getattr(bound.forge, "labels", False) and not bound.forge.text_sets_labels:
+                    carried = _reserved_labels_on(prop) + _risk_labels_on(prop)
+                    if carried and prop.get("state") == OPEN_PROPOSAL_STATE:
+                        try:
+                            bound.forge.proposal_update(
+                                bound.api, bound.repo, {"number": num, "labelsRemove": carried}
+                            )
+                            prop["labels"] = [lbl for lbl in (prop.get("labels") or []) if lbl not in carried]
+                        except Exception as exc:  # noqa: BLE001
+                            LOGGER.warning("proposal_update label strip failed repo=%s number=%s: %s", bound.repo, num, exc)
+        return updated
 
     def proposal_close(self, payload):
         return self._forge_verb("proposal-close", payload)
@@ -2334,16 +3478,34 @@ class VcsBroker:
     def proposal_commits(self, payload):
         return self._forge_verb("proposal-commits", payload)
 
+    def proposal_reviews(self, payload):
+        # Every submitted review with its state, a bodiless approval included,
+        # for the post-merge check's change-request read. A library verb: no
+        # `vcs.py` command runs it.
+        return self._forge_verb("proposal-reviews", payload)
+
+    def proposal_closer(self, payload):
+        # Who closed an unmerged proposal, for the Decision Memory sweep's
+        # closer authority check. A library verb: no `vcs.py` command runs it.
+        return self._forge_verb("proposal-closer", payload)
+
+    def branch_protection(self, payload):
+        # Branch protection, rulesets, and repository auto-merge setting for
+        # unattended merge blocker detection. A library verb: no `vcs.py` command runs it.
+        return self._forge_verb("branch-protection", payload)
+
     def proposal_acknowledge(self, payload):
         return self._forge_verb("proposal-acknowledge", payload)
 
     def issue_update(self, payload):
+        self._refuse_decision_override_labels(payload)
         return self._forge_verb("issue-update", payload)
 
     def issue_close(self, payload):
         return self._forge_verb("issue-close", payload)
 
     def label_ensure(self, payload):
+        self._refuse_decision_override_labels(payload)
         return self._forge_verb("label-ensure", payload)
 
     def identity(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2383,6 +3545,1862 @@ class VcsBroker:
         )
         return bound.stamp({"identity": {"login": viewer, "subject": subject, "canWrite": can_write}})
 
+    def proposal_practice_label(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Judge one proposal as an auto-merge candidate, and label it if it is one.
+
+        Everything is read here, never taken from the caller, which names only
+        the repository and the number. The switch's label
+        (`automerge_eligibility.LABEL_FOR_SWITCH`: `practice`'s, which nothing
+        acts on, or `on`'s, which a customer's pipeline may merge on) goes on
+        when every one of these holds; a reserved label the proposal carries
+        comes off when they do not, or when it is the other switch value's:
+
+        - `KUBEAGENTS_AUTOMERGE` is `practice` or `on` in this process;
+        - the proposal is open and this credential's own;
+        - its diff adds one file and changes nothing else, and that file is,
+          byte for byte, what the `no-pdb` recipe's generator writes for the
+          inputs it names (`automerge_eligibility.verify_added_manifest`);
+        - the file is also, byte for byte, what the generator writes from the
+          workload's live selector, read here
+          (`automerge_eligibility.regenerates_from`);
+        - the rules file on the proposal's target branch allows the `no-pdb`
+          fix in the environment the cluster's own labels declare
+          (`automation_rules`);
+        - the three safety checks pass on the broker's own read of the
+          workload's namespace (the `no-pdb` recipe's `checks.py`, through
+          `fix_recipes.registry.checks_module`).
+
+        Off, it reads nothing and answers so. A failed read is a reason not to
+        label, never an error, except a forge read of the proposal itself.
+        """
+        number = validate_number(payload.get("number"))
+        bound = self._bind(payload)
+        switch = self._automerge_switch()
+        on = switch in automerge_eligibility.LABELLING_SWITCH_VALUES
+        view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": on}) or {}
+        proposal = view.get("proposal") or {}
+        checks: list[dict] = []
+        risk_verdict: risk_classifier.ClassificationResult | None = None
+        if on:
+            viewer = ""
+            try:
+                viewer = self._viewer(bound)
+                reason = self._practice_refusal(bound, payload, viewer, proposal, view.get("diff"), checks)
+            except Exception as exc:  # noqa: BLE001 -- a failed read is a reason not to label
+                LOGGER.warning("practice label: a read failed repo=%s number=%s type=%s: %s",
+                               bound.repo, number, type(exc).__name__, str(exc)[:400])
+                reason, checks = "a read the judgement needs failed", []
+            # If the PR is NOT a known recipe fix (add-manifest or edit-manifest),
+            # check whether `.kube-agents/automation.yaml` defines `max_risk` rules
+            # that qualify it, so periodic `fleet-audit` sweeps never strip valid
+            # risk-based auto-merge labels. Any registered recipe fix is NEVER overridden here.
+            is_recipe_pr = (
+                (reason is not None and " is the " in reason and " recipe's," in reason)
+                or self._is_recognized_recipe_proposal(bound, payload, proposal, view.get("diff"))
+            )
+            if (
+                reason is not None
+                and not is_recipe_pr
+                and getattr(bound.forge, "labels", False)
+                and not bound.forge.text_sets_labels
+                and proposal.get("state") == OPEN_PROPOSAL_STATE
+                and viewer
+                and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
+            ):
+                qualifies, risk_reason, risk_verdict = self._practice_risk_qualifies(
+                    bound, payload, number, proposal, switch
+                )
+                if qualifies:
+                    reason = None
+                elif risk_verdict is not None and risk_reason:
+                    reason = risk_reason
+        else:
+            # Off reads no cluster and no rules; it only takes back a label an
+            # earlier `practice` or `on` left.
+            reason = "KUBEAGENTS_AUTOMERGE is off"
+        want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch) if reason is None else None
+        if want == automerge_eligibility.AUTOMERGE_LABEL and not dial_allows_automerge():
+            # The dial below Auto-merge holds back the label a pipeline merges
+            # on, and takes a carried one off; `practice`'s label is unaffected.
+            reason, want = "the autonomy dial is below Auto-merge", None
+        carried = _reserved_labels_on(proposal)
+        after: dict[str, Any] | None = None
+        added = False
+        if want is not None and want not in carried:
+            # The judgement took time: label only the head it judged, still open.
+            fresh = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+            if fresh.get("state") != OPEN_PROPOSAL_STATE or fresh.get("sourceRevision") != proposal.get("sourceRevision"):
+                reason, want = "the proposal moved, merged or closed while it was judged", None
+        if want is not None:
+            if want not in carried:
+                bound.forge.label_ensure(
+                    bound.api,
+                    bound.repo,
+                    {
+                        "name": want,
+                        "color": automerge_eligibility.LABEL_COLOR,
+                        "description": automerge_eligibility.LABEL_DESCRIPTIONS[want],
+                    },
+                )
+                bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsAdd": [want]})
+                carried.append(want)
+                added = True
+            # The judgement was of the head read above. A push since then is
+            # a diff nobody judged, so the label comes off again.
+            after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+            if after.get("sourceRevision") != proposal.get("sourceRevision"):
+                reason, want = "the proposal's branch moved while it was judged", None
+        stale = [label for label in carried if label != want]
+        if stale and after is None:
+            # The judgement took time; a pull request that merged meanwhile
+            # keeps its label, which the post-merge step-down reads.
+            after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+        # A label this call just added was never earned by a head that moved,
+        # so it comes off whatever the state; an older one stays on a merge.
+        if stale and getattr(bound.forge, "labels", False) and (added or (after or {}).get("state") == OPEN_PROPOSAL_STATE):
+            bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsRemove": stale})
+        LOGGER.info(
+            "practice label repo=%s number=%s switch=%s labelled=%s reason=%s checks=%s",
+            bound.repo, number, switch, reason is None, reason or "eligible",
+            json.dumps(checks, sort_keys=True),
+        )
+        # The caller learns which checks passed, not what the cluster read
+        # said: the details name workloads and budgets on whatever cluster the
+        # budget named, and stay in this log.
+        out_practice: dict[str, Any] = {
+            "labelled": reason is None,
+            "label": want,
+            "switch": switch,
+            "reason": reason or "eligible",
+            "checks": [{"name": c["name"], "passed": c["passed"]} for c in checks],
+        }
+        if risk_verdict is not None:
+            out_practice["risk_level"] = risk_verdict.risk_level
+            out_practice["risk_label"] = risk_verdict.risk_label
+            out_practice["blast_radius"] = risk_verdict.blast_radius
+            out_practice["revertability"] = risk_verdict.revertability
+            out_practice["disruptiveness"] = risk_verdict.disruptiveness
+            out_practice["reasons"] = [r.to_dict() for r in risk_verdict.reasons[:_MAX_SUMMARY_REASONS]]
+        return bound.stamp(out_practice)
+
+    def _practice_refusal(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        viewer: str,
+        proposal: dict[str, Any],
+        diff: Any,
+        checks: list[dict],
+    ) -> str | None:
+        """Why `proposal_practice_label` does not label, or None; `checks` gets
+        the safety checks once they ran."""
+        if not getattr(bound.forge, "labels", False):
+            return "this forge has no labels"
+        if bound.forge.text_sets_labels:
+            return "on this forge a comment or a description can set a label, so no label is the broker's alone"
+        if proposal.get("state") != OPEN_PROPOSAL_STATE:
+            return "the proposal is not open"
+        if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
+            return "the proposal is not this credential's own"
+        if automerge_edit.modified_file_from_diff(diff) is not None:
+            return self._edit_manifest_refusal(bound, payload, proposal, diff)
+        fix = automerge_eligibility.verify_added_manifest(automerge_eligibility.FIX_TYPE, diff, check_path=False)
+        if fix is None:
+            return "the proposal does not add exactly one file that is the audit's generated PodDisruptionBudget"
+        cluster, namespace = fix.candidate["cluster"], fix.candidate["namespace"]
+        if not automerge_eligibility.path_fits(fix.path, fix.name, cluster):
+            return f"{fix.path} is not where the budget for {cluster} goes"
+        target = _gke_cluster(cluster)
+        if target is None or not _KUBERNETES_NAME.fullmatch(namespace):
+            return f"the budget names no cluster or namespace this broker reads ({cluster!r}, {namespace!r})"
+        if self._cluster_read is None:
+            return "this broker has no cluster reader"
+        recipe_checks = fix_recipes_registry.checks_module(automerge_eligibility.FIX_TYPE)
+        if recipe_checks is None:
+            return f"the {automerge_eligibility.FIX_TYPE} recipe has no safety checks"
+        # The rules on the repository's own base, never on a target branch a
+        # caller could have published with a rules file of its own.
+        base = self._practice_base(bound)
+        if not base or proposal.get("target") != base:
+            return f"the proposal does not target the repository's base branch ({base or 'unknown'})"
+        rules = self._practice_rules(payload, base)
+        if rules.status != automation_rules.LOADED:
+            return f"{automation_rules.RULES_FILE} on {base} allows nothing ({rules.status})"
+        project, location, name = target
+        code, out, err = self._cluster_read(
+            ["gcloud", "container", "clusters", "describe", name, "--location", location,
+             "--project", project, "--format=json(resourceLabels)"],
+            "",
+        )
+        # Fixed words to the caller, who wrote the cluster's name: what the
+        # read said would tell it which clusters exist. The log keeps it.
+        if code != 0:
+            LOGGER.info("practice label: cluster labels not read cluster=%s exit=%s: %s", cluster, code, err[:400])
+            return "the cluster's labels could not be read"
+        try:
+            labels = (json.loads(out or "{}") or {}).get("resourceLabels") or {}
+        except (json.JSONDecodeError, AttributeError):
+            return "the cluster's labels could not be read"
+        environment = automation_rules.cluster_environment(labels)
+        decision = automation_rules.decide(rules, automerge_eligibility.FIX_TYPE, environment)
+        if not decision.allowed:
+            LOGGER.info("practice label: rules refuse cluster=%s: %s", cluster, decision.reason)
+            return f"{automation_rules.RULES_FILE} does not allow this fix in this cluster's environment"
+        code, out, err = self._cluster_read(
+            ["kubectl", "get", recipe_checks.read_kinds, "-n", namespace, "-o", "json"],
+            f"gke_{project}_{location}_{name}",
+        )
+        try:
+            dump = json.loads(out) if code == 0 else None
+        except json.JSONDecodeError:
+            dump = None
+        if not isinstance(dump, dict) or not isinstance(dump.get("items"), list):
+            LOGGER.info("practice label: namespace not read cluster=%s exit=%s: %s", cluster, code, err[:400])
+            return "the workload's namespace could not be read"
+        kind, _, workload_name = fix.candidate["object"].partition("/")
+        workload = next(
+            (
+                item for item in dump["items"]
+                if isinstance(item, dict) and item.get("kind") == kind
+                and (item.get("metadata") or {}).get("name") == workload_name
+                and (item.get("metadata") or {}).get("namespace") == namespace
+            ),
+            None,
+        )
+        # The file's selector is only what the file says. Regenerate from the
+        # workload's live selector, which this broker read itself: the file
+        # must be those bytes too. A missing workload is judged below.
+        if workload is not None and not automerge_eligibility.regenerates_from(
+            fix, {"pod_selector": (workload.get("spec") or {}).get("selector")}
+        ):
+            return "the added file is not, byte for byte, what the recipe generates from the workload's live selector"
+        checks += recipe_checks.checks(fix, dump)
+        failed = [check["name"] for check in checks if not check["passed"]]
+        if failed:
+            return f"safety checks failed: {', '.join(failed)}"
+        dm_refusal = self._practice_decision_memory_refusal(bound, base, {fix.path: fix.text})
+        if dm_refusal:
+            return dm_refusal
+        return None
+
+    def _practice_decision_memory_refusal(
+        self,
+        bound: Binding,
+        base: str,
+        changed: Mapping[str, str | None],
+    ) -> str | None:
+        """Return a holdback reason if base Decision Memory guards warn/block `changed`."""
+        root = self._scratch(DM_SCRATCH_KIND_PRACTICE)
+        clone_dir = root / SNAPSHOT_CLONE_DIR
+        try:
+            bound.ensure()
+            url = bound.forge.clone_url(bound.repo)
+            last, stopped = [0.0], [False]
+
+            def over_ceiling() -> bool:
+                now = time.monotonic()
+                if now - last[0] < CLONE_WATCH_SECONDS:
+                    return False
+                last[0] = now
+                stopped[0] = _tree_bytes(clone_dir, self.max_clone_bytes) > self.max_clone_bytes
+                return stopped[0]
+
+            cloned = bound.git(
+                root,
+                "clone",
+                "--quiet",
+                "--bare",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--no-recurse-submodules",
+                "--branch",
+                base,
+                url,
+                SNAPSHOT_CLONE_DIR,
+                check=False,
+                stop=over_ceiling,
+            )
+            if stopped[0] or cloned.returncode != 0:
+                LOGGER.warning(
+                    "practice label: decision memory clone failed repo=%s base=%s exit=%s",
+                    bound.repo, base, cloned.returncode,
+                )
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            self._enforce_ceiling(clone_dir, bound.repo, remedy="base branch clone exceeded size ceiling")
+            bare_git = functools.partial(bound.git, bare=True)
+            head_res = bare_git(clone_dir, "rev-parse", "HEAD", check=False)
+            head_rev = (head_res.stdout or "").strip() if head_res.returncode == 0 else ""
+            if not head_rev:
+                return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            dm_out = self._evaluate_decision_memory_changed_map(bare_git, clone_dir, head_rev, changed)
+            return _decision_memory_automerge_holdback(dm_out)
+        except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+            LOGGER.warning(
+                "practice label: decision memory check failed repo=%s base=%s: %s",
+                bound.repo, base, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        finally:
+            self._discard_scratch(root)
+
+    def _edit_manifest_refusal(
+        self, bound: Binding, payload: dict[str, Any], proposal: dict[str, Any], diff: Any
+    ) -> str:
+        """Why a proposal that edits one existing file is not labelled.
+
+        Verified with the edit-manifest verb (`automerge_edit`), for each
+        recipe that opts in with `verify: edit-manifest`, against the file as
+        this broker reads it on the repository's own base and at the
+        proposal's own revision (the snapshot's commit must be the proposal's
+        `sourceRevision`). A verified edit is
+        still not labelled: the cluster behind a manifest's path is not yet
+        resolved to the project and location the rules and the safety checks
+        read, so the answer names the verified recipe and stops there.
+        """
+        recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
+        if not recipes:
+            return "the proposal edits an existing file, and no fix recipe verifies edits"
+        path = automerge_edit.modified_file_from_diff(diff)[0]
+        if automerge_edit.cluster_of(path) is None:
+            return f"{path} is not a manifest inside a cluster's own tree"
+        base = self._practice_base(bound)
+        if not base or proposal.get("target") != base:
+            return f"the proposal does not target the repository's base branch ({base or 'unknown'})"
+        text, why, _ = self._base_file(payload, base, path)
+        if text is None:
+            return f"{path} on {base} could not be read as the edit's base ({why})"
+        # The head, read here too, at the proposal's own revision: the verb
+        # requires the diff applied to the base to be exactly this file.
+        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
+        if not source or not revision:
+            return "the proposal names no source branch and revision to read its head at"
+        head, why, read_at = self._base_file(payload, source, path)
+        if head is None:
+            return f"{path} on {source} could not be read as the edit's head ({why})"
+        if read_at != revision:
+            return "the proposal's branch moved while its head was read"
+        verified, refusals = [], []
+        for recipe in recipes:
+            try:
+                fix = fix_recipes_registry.generator(recipe.kind)
+                verified.append(automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head))
+            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError) as exc:
+                refusals.append(f"{recipe.kind}: {exc}")
+        if len(verified) != 1:
+            LOGGER.info("practice label: edit not verified path=%s: %s", path, "; ".join(refusals) or "several recipes")
+            return "the proposal's edit is not exactly one recipe's declared edit"
+        edit = verified[0]
+        LOGGER.info("practice label: edit verified kind=%s path=%s changes=%s", edit.kind, path, edit.changes)
+        return f"the edit is the {edit.kind} recipe's, but edited manifests are not labelled yet"
+
+    def _is_recognized_recipe_proposal(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        proposal: dict[str, Any],
+        diff: Any,
+    ) -> bool:
+        """Return True if `diff` matches any registered `add-manifest` or `edit-manifest` fix recipe."""
+        if not isinstance(diff, str) or not diff:
+            return False
+        for recipe in fix_recipes_registry.recipes():
+            if recipe.verify == "add-manifest":
+                if automerge_eligibility.verify_added_manifest(recipe.kind, diff, check_path=False) is not None:
+                    return True
+        edit_recipes = [r for r in fix_recipes_registry.recipes() if r.verify == "edit-manifest"]
+        mod = automerge_edit.modified_file_from_diff(diff) if edit_recipes else None
+        if mod is None:
+            return False
+        path = mod[0]
+        base = self._practice_base(bound)
+        if not base:
+            return False
+        text, _, _ = self._base_file(payload, base, path)
+        if text is None:
+            return False
+        source, revision = str(proposal.get("source") or ""), str(proposal.get("sourceRevision") or "")
+        if not source or not revision:
+            return False
+        head, _, read_at = self._base_file(payload, source, path)
+        if head is None or read_at != revision:
+            return False
+        for recipe in edit_recipes:
+            try:
+                fix = fix_recipes_registry.generator(recipe.kind)
+                automerge_edit.verify_edited_manifest(recipe, fix, diff, path, text, head)
+                return True
+            except (automerge_edit.EditRefused, fix_recipes_registry.RecipeError):
+                continue
+        return False
+
+    def _base_file(self, payload: dict[str, Any], ref: str, path: str) -> tuple[str | None, str, str]:
+        """`(text, "", revision)` for `path` on `ref`, or `(None, why, "")`: one
+        regular, non-executable file of at most `automerge_edit.MAX_FILE_BYTES`
+        UTF-8 bytes. `revision` is the commit the snapshot read."""
+        try:
+            snap = self.snapshot({"repository": payload.get("repository"), "ref": ref, "paths": [path]})
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(snap["archiveBase64"]))) as tar:
+                members = [m for m in tar.getmembers() if not m.isdir()]
+                if len(members) != 1 or not members[0].isreg() or members[0].name != path:
+                    return None, "not one regular file", ""
+                if members[0].mode & 0o111:
+                    return None, "executable", ""
+                raw = tar.extractfile(members[0]).read(automerge_edit.MAX_FILE_BYTES + 1)
+        except (WorkspaceError, subprocess.CalledProcessError, OSError, tarfile.TarError, KeyError, ValueError) as exc:
+            # A clone that failed (a deleted branch, a fork's head) is a refusal too.
+            return None, f"not read ({type(exc).__name__})", ""
+        if len(raw) > automerge_edit.MAX_FILE_BYTES:
+            return None, f"larger than {automerge_edit.MAX_FILE_BYTES} bytes", ""
+        try:
+            return raw.decode("utf-8"), "", str(snap.get("revision") or "")
+        except UnicodeDecodeError:
+            return None, "not UTF-8", ""
+
+    def _practice_base(self, bound: Binding) -> str:
+        """The branch a labelled proposal must target: the repository's pinned
+        base, else the branch the remote calls its default, else ""."""
+        pinned = self._pinned_base(bound.forge, bound.repo)
+        if pinned:
+            return pinned
+        bound.ensure()
+        root = self._scratch("practice")
+        try:
+            bound.git(root, "init", "--quiet")
+            bound.git(root, "remote", "add", "origin", bound.forge.clone_url(bound.repo))
+            return self._default_branch_of_remote(bound.git, root, self._tls_refusal)
+        finally:
+            self._discard_scratch(root)
+
+    def _drop_practice_label(self, bound: Binding, branch: str) -> list[int]:
+        """Take reserved auto-merge and risk labels off any open proposal from
+        `branch`, after a push to it: the broker judged the diff before the
+        push, not this one. Returns the open proposal numbers found. Logged and
+        left on a forge that cannot be asked, rather than failing a publish
+        that has already landed."""
+        has_labels = bool(getattr(bound.forge, "labels", False))
+        can_strip_labels = has_labels and not bound.forge.text_sets_labels
+        wants_open_for_status = (
+            self._auto_label_risk
+            and bool(getattr(bound.forge, "commit_statuses", False))
+            and "proposal-list" in getattr(bound.forge, "verbs", ())
+        )
+        if not has_labels and not wants_open_for_status:
+            return []
+        open_numbers: list[int] = []
+        try:
+            listed = bound.forge.proposal_list(bound.api, bound.repo, {"source": branch, "state": OPEN_PROPOSAL_STATE})
+            for proposal in listed.get("proposals") or []:
+                num = proposal.get("number")
+                if type(num) is int and num > 0:
+                    open_numbers.append(num)
+                if not can_strip_labels:
+                    continue
+                carried = _reserved_labels_on(proposal) + _risk_labels_on(proposal)
+                if carried:
+                    try:
+                        bound.forge.proposal_update(
+                            bound.api, bound.repo, {"number": proposal["number"], "labelsRemove": carried}
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- continue stripping sibling proposals
+                        LOGGER.warning(
+                            "practice label not dropped after a push repo=%s branch=%s number=%s: %s",
+                            bound.repo, branch, num, exc,
+                        )
+        except Exception as exc:  # noqa: BLE001 -- the push stands either way
+            LOGGER.warning("practice label not dropped after a push repo=%s branch=%s: %s", bound.repo, branch, exc)
+        return open_numbers
+
+    # ------------------------------------------------------------------
+    # Deterministic PR Risk Classification & Autonomy-Dial Labelling
+    # ------------------------------------------------------------------
+
+    def _classify_proposal_from_git(
+        self,
+        bound: Binding,
+        number: int,
+        *,
+        proposal_override: dict[str, Any] | None = None,
+        expected_head_sha: str = "",
+        out_context: dict[str, Any] | None = None,
+        read_rules: bool = False,
+        scan_external_refs: bool = False,
+    ) -> tuple[dict[str, Any], risk_classifier.ClassificationResult, list[str], bool]:
+        """Fetch target & proposal refs into one bare scratch repo and classify in-process.
+
+        Returns `(proposal, verdict, changed_paths, stale_base)`.
+        - Open PRs classify `merge-base(target, head)..head` and flag `stale_base=True`
+          when `target` has modified any of the same paths since `merge-base`.
+        - Merged PRs with `mergeCommit` classify `mergeCommit^1..mergeCommit` so
+          historical PR audits reflect the exact merged delta even after `main` moves
+          or the head branch is deleted.
+        """
+        if proposal_override is not None:
+            proposal = proposal_override
+        else:
+            view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}
+            proposal = view.get("proposal") or {}
+
+        state = str(proposal.get("state") or "")
+        source_repo = str(proposal.get("sourceRepo") or "")
+        # Non-merged PRs must explicitly originate from this repository (an empty
+        # `sourceRepo` on a forge means an external or deleted fork).
+        if state != "merged" and (not source_repo or source_repo.casefold() != bound.repo.casefold()):
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "FORK_PROPOSAL_UNSUPPORTED",
+                    f"pull request originates from external or unknown fork {source_repo!r}",
+                ),
+                [],
+                False,
+            )
+
+        target_branch = str(proposal.get("target") or "")
+        source_branch = str(proposal.get("source") or "")
+        expected_rev = str(proposal.get("sourceRevision") or "")
+        merge_commit = str(proposal.get("mergeCommit") or "")
+
+        if expected_head_sha and state != "merged":
+            if not expected_rev or expected_rev.lower() != expected_head_sha.lower():
+                return (
+                    proposal,
+                    risk_classifier.unknown_result(
+                        "HEAD_SHA_MISMATCH",
+                        f"proposal head revision {(expected_rev or 'missing')[:12]} does not match expected_head_sha {expected_head_sha[:12]}",
+                    ),
+                    [],
+                    False,
+                )
+
+        if not target_branch or target_branch.startswith("-") or any(ch.isspace() or ord(ch) < 0x20 for ch in target_branch):
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "MISSING_TARGET_BRANCH",
+                    "proposal does not name a valid target branch",
+                ),
+                [],
+                False,
+            )
+        if source_branch and (source_branch.startswith("-") or any(ch.isspace() or ord(ch) < 0x20 for ch in source_branch)):
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "INVALID_SOURCE_BRANCH",
+                    "proposal names an invalid source branch",
+                ),
+                [],
+                False,
+            )
+
+        if state == OPEN_PROPOSAL_STATE and (not expected_rev or not _OBJECT_ID.fullmatch(expected_rev)):
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "MISSING_HEAD_REVISION",
+                    "open proposal has no verified commit revision id",
+                ),
+                [],
+                False,
+            )
+
+        if state == "merged" and (not merge_commit or not _OBJECT_ID.fullmatch(merge_commit)):
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "MERGED_PR_NO_MERGE_COMMIT",
+                    f"merged proposal #{number} has no mergeCommit (fast-forward or unavailable)",
+                ),
+                [],
+                False,
+            )
+
+        bound.ensure()
+        root = self._scratch("risk")
+        bare = root / "repo.git"
+        git = bound.git
+        bare_git = functools.partial(bound.git, bare=True)
+        last_watch, stopped_ceiling = [0.0], [False]
+
+        def over_ceiling() -> bool:
+            now = time.monotonic()
+            if now - last_watch[0] < CLONE_WATCH_SECONDS:
+                return False
+            last_watch[0] = now
+            stopped_ceiling[0] = _tree_bytes(bare, self.max_clone_bytes) > self.max_clone_bytes
+            return stopped_ceiling[0]
+
+        def guarded_fetch(*fetch_args: str, check: bool = False) -> subprocess.CompletedProcess:
+            remedy = "The fetched git objects exceed the broker clone ceiling."
+            proc = bare_git(
+                bare,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "origin",
+                *fetch_args,
+                check=False,
+                stop=over_ceiling,
+            )
+            if stopped_ceiling[0]:
+                raise self._clone_too_large(bound.repo, remedy)
+            self._enforce_ceiling(bare, bound.repo, remedy=remedy)
+            if check and proc.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    proc.returncode, ["git", "fetch", *fetch_args], proc.stdout, proc.stderr
+                )
+            return proc
+
+        try:
+            git(root, "init", "--bare", "--quiet", str(bare))
+            bare_git(bare, "remote", "add", "origin", bound.forge.clone_url(bound.repo))
+
+            diff_base = ""
+            diff_head = ""
+            target_tip = ""
+            stale_base = False
+
+            if state == "merged":
+                # Merged PR: try shallow `--depth=2 <merge_commit>` first so we avoid
+                # fetching full target-branch history and still succeed when a release
+                # target branch was deleted after merge.
+                guarded_fetch("--depth=2", merge_commit, check=False)
+                probe = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^{{commit}}", check=False)
+                parent_proc = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^1", check=False)
+                if probe.returncode != 0 or parent_proc.returncode != 0:
+                    guarded_fetch(
+                        f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                        check=False,
+                    )
+                    probe = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^{{commit}}", check=False)
+                    if probe.returncode != 0:
+                        guarded_fetch(merge_commit, check=True)
+                    parent_proc = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^1", check=False)
+                if parent_proc.returncode != 0:
+                    return (
+                        proposal,
+                        risk_classifier.unknown_result(
+                            "MERGED_PARENT_UNAVAILABLE",
+                            f"could not resolve parent commit for merged proposal #{number}",
+                        ),
+                        [],
+                        False,
+                    )
+                second_parent = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^2", check=False)
+                if second_parent.returncode == 0:
+                    third_parent = bare_git(bare, "rev-parse", "--verify", f"{merge_commit}^3", check=False)
+                    if third_parent.returncode == 0:
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "MERGED_PR_OCTOPUS_MERGE",
+                                f"merged proposal #{number} used an octopus merge commit; parent delta is ambiguous",
+                            ),
+                            [],
+                            False,
+                        )
+                    p2_sha = second_parent.stdout.strip()
+                    if expected_rev and _OBJECT_ID.fullmatch(expected_rev) and p2_sha.lower() != expected_rev.lower():
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "MERGED_PR_AMBIGUOUS_PARENTS",
+                                f"merged proposal #{number} mergeCommit second parent {p2_sha[:12]} does not match proposal revision {expected_rev[:12]}",
+                            ),
+                            [],
+                            False,
+                        )
+                else:
+                    # Single-parent mergeCommit: exact for 1-commit PRs (rebase/ff/squash),
+                    # ambiguous for multi-commit PRs (squash vs rebase-and-merge where
+                    # mergeCommit^1..mergeCommit would miss earlier rebased commits).
+                    commits: Any = None
+                    commits_truncated = False
+                    if hasattr(bound.forge, "proposal_commits"):
+                        try:
+                            commits_resp = bound.forge.proposal_commits(bound.api, bound.repo, {"number": number}) or {}
+                            commits = commits_resp.get("commits")
+                            commits_truncated = bool(commits_resp.get("truncated"))
+                        except Exception:  # noqa: BLE001
+                            commits = None
+                    if commits_truncated or not isinstance(commits, list) or len(commits) != 1:
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "MERGED_PR_MULTI_COMMIT_SINGLE_PARENT",
+                                f"merged proposal #{number} has a single-parent merge commit across multiple or unknown commits; cannot distinguish squash from rebase-and-merge",
+                            ),
+                            [],
+                            False,
+                        )
+                diff_base = parent_proc.stdout.strip()
+                diff_head = merge_commit
+            else:
+                # Open or closed-unmerged PR: fetch bounded shallow window first to keep
+                # inline request latency small on large repositories; deepen only if
+                # merge-base falls outside the initial window.
+                refspecs = [f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}"]
+                if source_branch:
+                    refspecs.append(f"refs/heads/{source_branch}:refs/remotes/origin/{source_branch}")
+                fetched = guarded_fetch(f"--depth={_RISK_SHALLOW_FETCH_DEPTH}", *refspecs, check=False)
+                if fetched.returncode != 0:
+                    if state == OPEN_PROPOSAL_STATE:
+                        # An open PR whose source or target branch cannot be fetched fails closed.
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "HEAD_REVISION_UNAVAILABLE",
+                                f"could not fetch open proposal branch {source_branch!r} or target {target_branch!r}",
+                            ),
+                            [],
+                            False,
+                        )
+                    # Closed-unmerged PR: head branch may have been deleted; fetch target first, then try expected_rev
+                    guarded_fetch(
+                        f"--depth={_RISK_SHALLOW_FETCH_DEPTH}",
+                        f"refs/heads/{target_branch}:refs/remotes/origin/{target_branch}",
+                        check=True,
+                    )
+                    if expected_rev and _OBJECT_ID.fullmatch(expected_rev):
+                        rev_fetch = guarded_fetch(f"--depth={_RISK_SHALLOW_FETCH_DEPTH}", expected_rev, check=False)
+                        if rev_fetch.returncode != 0:
+                            return (
+                                proposal,
+                                risk_classifier.unknown_result(
+                                    "HEAD_REVISION_UNAVAILABLE",
+                                    f"could not fetch source branch {source_branch!r} or revision {expected_rev[:12]}",
+                                ),
+                                [],
+                                False,
+                            )
+                    else:
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "HEAD_REVISION_UNAVAILABLE",
+                                f"could not fetch source branch {source_branch!r}",
+                            ),
+                            [],
+                            False,
+                        )
+
+                target_tip = bare_git(bare, "rev-parse", f"refs/remotes/origin/{target_branch}").stdout.strip()
+                head_probe = (
+                    bare_git(bare, "rev-parse", "--verify", f"refs/remotes/origin/{source_branch}", check=False)
+                    if source_branch
+                    else None
+                )
+                head_sha = head_probe.stdout.strip() if (head_probe and head_probe.returncode == 0) else ""
+                if state == OPEN_PROPOSAL_STATE:
+                    # Live git branch tip MUST match the forge proposal's sourceRevision.
+                    # Never fall back to classifying a stale ancestor if the git branch
+                    # already advanced ahead of an eventually-consistent forge API response.
+                    if not head_sha or head_sha.lower() != expected_rev.lower():
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "PROPOSAL_BRANCH_MOVED",
+                                "the proposal's git branch tip differs from its reported revision",
+                            ),
+                            [],
+                            False,
+                        )
+                elif expected_rev and head_sha and head_sha.lower() != expected_rev.lower():
+                    return (
+                        proposal,
+                        risk_classifier.unknown_result(
+                            "PROPOSAL_BRANCH_MOVED",
+                            "the proposal's git branch tip differs from its reported revision",
+                        ),
+                        [],
+                        False,
+                    )
+                elif expected_rev and not head_sha:
+                    sha_probe = bare_git(bare, "rev-parse", "--verify", f"{expected_rev}^{{commit}}", check=False)
+                    if sha_probe.returncode != 0 and _OBJECT_ID.fullmatch(expected_rev):
+                        guarded_fetch(f"--depth={_RISK_SHALLOW_FETCH_DEPTH}", expected_rev, check=False)
+                        sha_probe = bare_git(bare, "rev-parse", "--verify", f"{expected_rev}^{{commit}}", check=False)
+                    if sha_probe.returncode != 0:
+                        return (
+                            proposal,
+                            risk_classifier.unknown_result(
+                                "PROPOSAL_BRANCH_MOVED",
+                                "the proposal's branch moved before its revision could be classified",
+                            ),
+                            [],
+                            False,
+                        )
+                    head_sha = expected_rev
+                if not head_sha:
+                    return (
+                        proposal,
+                        risk_classifier.unknown_result(
+                            "MISSING_HEAD_REVISION",
+                            "proposal has no resolvable head commit",
+                        ),
+                        [],
+                        False,
+                    )
+
+                def _shallow_set() -> set[str]:
+                    s_file = bare / "shallow"
+                    return set(s_file.read_text(encoding="utf-8").split()) if s_file.is_file() else set()
+
+                mb = bare_git(bare, "merge-base", target_tip, head_sha, check=False)
+                shallow_oids = _shallow_set()
+                if shallow_oids and (
+                    mb.returncode != 0 or not mb.stdout.strip() or mb.stdout.strip() in shallow_oids
+                ):
+                    deepen_specs = list(refspecs) if head_probe and head_probe.returncode == 0 else [refspecs[0]]
+                    guarded_fetch(f"--deepen={_RISK_DEEPEN_STEP}", *deepen_specs, check=False)
+                    mb = bare_git(bare, "merge-base", target_tip, head_sha, check=False)
+                    shallow_oids = _shallow_set()
+                    if shallow_oids and (
+                        mb.returncode != 0 or not mb.stdout.strip() or mb.stdout.strip() in shallow_oids
+                    ):
+                        guarded_fetch("--unshallow", *deepen_specs, check=False)
+                        mb = bare_git(bare, "merge-base", target_tip, head_sha, check=False)
+
+                if mb.returncode != 0 or not mb.stdout.strip():
+                    return (
+                        proposal,
+                        risk_classifier.unknown_result(
+                            "MERGE_BASE_UNAVAILABLE",
+                            f"could not compute merge-base between {target_branch!r} and {head_sha[:12]}",
+                        ),
+                        [],
+                        False,
+                    )
+                diff_base = mb.stdout.strip()
+                diff_head = head_sha
+
+            referenced_paths: set[str] = set()
+            verdict, changed_paths = risk_classifier.classify_git_range(
+                bare,
+                diff_base,
+                diff_head,
+                git=bare_git,
+                scratch_dir=root,
+                disable_gitattributes=True,
+                out_referenced_paths=referenced_paths,
+            )
+
+            # For open PRs, check if target branch advanced on any of the same paths
+            # (including base/patch files referenced by rendered Kustomize overlays).
+            # Scope diff-tree to staleness_paths in chunks and fail closed on error/truncation.
+            staleness_paths = sorted(set(changed_paths) | referenced_paths)
+            if state == OPEN_PROPOSAL_STATE and target_tip and target_tip != diff_base and staleness_paths:
+                for start in range(0, len(staleness_paths), 200):
+                    chunk = staleness_paths[start : start + 200]
+                    adv = bare_git(
+                        bare,
+                        "--literal-pathspecs",
+                        "diff-tree",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        diff_base,
+                        target_tip,
+                        "--",
+                        *chunk,
+                        check=False,
+                    )
+                    if adv.returncode != 0 or getattr(adv, "truncated", False):
+                        stale_base = True
+                        break
+                    if adv.stdout:
+                        raw_adv = (
+                            adv.stdout
+                            if isinstance(adv.stdout, bytes)
+                            else adv.stdout.encode("utf-8", errors="replace")
+                        )
+                        if any(p for p in raw_adv.split(b"\x00") if p):
+                            stale_base = True
+                            break
+
+            if out_context is not None:
+                out_context["diff_base"] = diff_base
+                out_context["target_tip"] = target_tip
+            if out_context is not None and state == OPEN_PROPOSAL_STATE and target_tip:
+                resolved_base = ""
+                try:
+                    if "_practice_base" not in self.__dict__:
+                        pinned = self._pinned_base(bound.forge, bound.repo)
+                        resolved_base = pinned or self._default_branch_of_remote(
+                            bare_git, bare, self._tls_refusal
+                        )
+                    else:
+                        resolved_base = self._practice_base(bound)
+                    out_context["base"] = resolved_base
+                except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                    LOGGER.info(
+                        "risk classifier: base lookup failed repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:300],
+                    )
+                    out_context["base"] = ""
+                if (
+                    read_rules
+                    and resolved_base
+                    and target_branch == resolved_base
+                    and "_practice_rules" not in self.__dict__
+                ):
+                    try:
+                        out_context["rules"] = self._read_rules_from_bare(
+                            bare_git, bare, root, target_tip
+                        )
+                    except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                        LOGGER.info(
+                            "risk classifier: rules read failed repo=%s number=%s: %s",
+                            bound.repo, number, str(exc)[:300],
+                        )
+                        out_context["rules"] = automation_rules.Rules(
+                            status=automation_rules.INVALID,
+                            error=f"not read ({type(exc).__name__})",
+                        )
+                rules_read = out_context.get("rules")
+                need_ext_scan = scan_external_refs or (
+                    read_rules
+                    and bool(resolved_base)
+                    and target_branch == resolved_base
+                    and (
+                        rules_read is None
+                        or (
+                            rules_read.status == automation_rules.LOADED
+                            and automation_rules.has_risk_allow_rules(rules_read)
+                        )
+                    )
+                )
+                if need_ext_scan:
+                    out_context["external_ref_paths"] = self._scan_external_ref_paths(
+                        bare_git, bare, target_tip
+                    )
+                wants_dm = (
+                    bool(resolved_base)
+                    and target_branch == resolved_base
+                    and self._automerge_switch() in automerge_eligibility.LABELLING_SWITCH_VALUES
+                    and automation_rules.install_max_risk_ceiling() != "off"
+                    and (rules_read is None or automation_rules.has_risk_allow_rules(rules_read))
+                )
+                if wants_dm:
+                    try:
+                        out_context["decision_memory"] = self._evaluate_decision_memory_git(
+                            bare_git,
+                            bare,
+                            target_tip,
+                            diff_head,
+                            diff_base=diff_base,
+                        )
+                    except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                        LOGGER.info(
+                            "risk classifier: decision memory check failed repo=%s number=%s: %s",
+                            bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                        )
+                        out_context["decision_memory_error"] = str(exc)[:_MAX_DM_ERROR_CHARS] or type(exc).__name__
+
+            return proposal, verdict, changed_paths, stale_base
+        except WorkspaceError as exc:
+            code = str(exc.fields.get("code") or "GIT_CLASSIFICATION_ERROR")
+            LOGGER.info(
+                "risk classifier: workspace refusal repo=%s number=%s code=%s: %s",
+                bound.repo, number, code, str(exc)[:400],
+            )
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    code if code == "CLONE_TOO_LARGE" else "GIT_CLASSIFICATION_ERROR",
+                    f"failed to classify proposal from git: {code}",
+                ),
+                [],
+                False,
+            )
+        except Exception as exc:  # noqa: BLE001 -- fail closed to unknown on any unexpected classifier/git error
+            LOGGER.info(
+                "risk classifier: git read failed repo=%s number=%s: %s",
+                bound.repo, number, str(exc)[:400],
+            )
+            return (
+                proposal,
+                risk_classifier.unknown_result(
+                    "GIT_CLASSIFICATION_ERROR",
+                    f"failed to classify proposal from git: {type(exc).__name__}",
+                ),
+                [],
+                False,
+            )
+        finally:
+            self._discard_scratch(root)
+
+    def _resolve_target(
+        self,
+        payload: dict[str, Any],
+        changed_paths: list[str],
+        *,
+        rules: automation_rules.Rules | None = None,
+        base: str = "",
+    ) -> autonomy_target.ResolvedTarget:
+        """Resolve verified cluster and environment via the shared target resolver."""
+        return autonomy_target.resolve_target(
+            changed_paths,
+            explicit_cluster=payload.get("cluster"),
+            rules=rules,
+            base=base,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+        )
+
+    def _resolve_risk_environment(
+        self,
+        payload: dict[str, Any],
+        changed_paths: list[str],
+        *,
+        rules: automation_rules.Rules | None = None,
+        base: str = "",
+    ) -> tuple[str, str]:
+        """Resolve verified environment from `clusters/<name>/` cluster labels or declared `rules.environments`."""
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        return target.environment, target.error
+
+    def _read_rules_from_bare(
+        self,
+        bare_git: Callable[..., Any],
+        bare: Path,
+        root: Path,
+        target_tip: str,
+    ) -> automation_rules.Rules:
+        """Read `.kube-agents/automation.yaml` directly from `target_tip` in `bare`."""
+        dir_listed = bare_git(
+            bare,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            SNAPSHOT_LISTING_FORMAT,
+            target_tip,
+            "--",
+            ".kube-agents",
+            check=False,
+        )
+        if dir_listed.returncode != 0 or getattr(dir_listed, "truncated", False):
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not read")
+        dir_out = (dir_listed.stdout or "").strip("\x00")
+        if not dir_out:
+            return automation_rules.Rules(status=automation_rules.ABSENT)
+        dir_parts = dir_out.split(" ", 2)
+        if len(dir_parts) != 3 or dir_parts[0] != GIT_MODE_TREE or dir_parts[2] != ".kube-agents":
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+
+        file_listed = bare_git(
+            bare,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            SNAPSHOT_LISTING_FORMAT,
+            target_tip,
+            "--",
+            automation_rules.RULES_FILE,
+            check=False,
+        )
+        if file_listed.returncode != 0 or getattr(file_listed, "truncated", False):
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not read")
+        entries = [e for e in (file_listed.stdout or "").split("\x00") if e]
+        if not entries:
+            return automation_rules.Rules(status=automation_rules.ABSENT)
+        if len(entries) != 1:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+        parts = entries[0].split(" ", 2)
+        if len(parts) != 3 or parts[2] != automation_rules.RULES_FILE:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+        mode, size_str, _ = parts
+        if mode == GIT_MODE_SYMLINK or mode in GIT_MODES_DIRECTORY:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+        try:
+            blob_size = int(size_str)
+        except ValueError:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+        if blob_size > automation_rules.MAX_FILE_BYTES:
+            return automation_rules.Rules(
+                status=automation_rules.INVALID,
+                error=f"larger than {automation_rules.MAX_FILE_BYTES} bytes",
+            )
+
+        attributes = bare / SNAPSHOT_ATTRIBUTES_FILE
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        attributes.write_text(SNAPSHOT_ATTRIBUTES, encoding="utf-8")
+        rules_tar = root / "automation-rules.tar"
+        try:
+            written = bare_git(
+                bare,
+                "--literal-pathspecs",
+                "archive",
+                "--format=tar",
+                f"--output={rules_tar}",
+                target_tip,
+                "--",
+                automation_rules.RULES_FILE,
+                check=False,
+            )
+            if written.returncode != 0:
+                return automation_rules.Rules(status=automation_rules.INVALID, error="not read")
+            with tarfile.open(rules_tar) as tar:
+                members = [m for m in tar.getmembers() if not m.isdir()]
+                if len(members) != 1 or not members[0].isreg() or members[0].name != automation_rules.RULES_FILE:
+                    return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+                extracted = tar.extractfile(members[0])
+                if extracted is None:
+                    return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+                raw = extracted.read(automation_rules.MAX_FILE_BYTES + 1)
+        except (OSError, tarfile.TarError, ValueError) as exc:
+            return automation_rules.Rules(status=automation_rules.INVALID, error=f"not read ({exc})")
+        finally:
+            rules_tar.unlink(missing_ok=True)
+        try:
+            return automation_rules.parse(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not UTF-8")
+
+    @staticmethod
+    def _scan_external_ref_paths(
+        bare_git: Callable[..., Any],
+        bare: Path,
+        target_tip: str,
+    ) -> tuple[str, ...] | None:
+        """List Kustomize/Helm/symlink paths in ``target_tip`` that can pull in files outside their directory."""
+        listed = bare_git(
+            bare,
+            "--literal-pathspecs",
+            "ls-tree",
+            "-r",
+            "-z",
+            target_tip,
+            check=False,
+        )
+        if listed.returncode != 0 or getattr(listed, "truncated", False):
+            return None
+        raw = listed.stdout or ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        found: list[str] = []
+        for entry in raw.split("\x00"):
+            if not entry:
+                continue
+            header, sep, rel_path = entry.partition("\t")
+            if not sep or not rel_path:
+                continue
+            mode = header.split(" ", 1)[0]
+            base_name = rel_path.rsplit("/", 1)[-1]
+            if mode == GIT_MODE_SYMLINK or base_name in autonomy_target.EXTERNAL_REF_FILENAMES:
+                found.append(rel_path)
+        return tuple(found)
+
+    @staticmethod
+    def _repo_urls_for_binding(bound: Binding | None, payload: dict[str, Any]) -> tuple[str, ...]:
+        """Candidate repository URLs (including forge `clone_url`) for reconciler repo matching."""
+        urls: list[str] = []
+        if bound is not None and bound.repo:
+            clone_fn = getattr(bound.forge, "clone_url", None)
+            if callable(clone_fn):
+                try:
+                    cloned = clone_fn(bound.repo)
+                    if isinstance(cloned, str) and cloned and cloned not in urls:
+                        urls.append(cloned)
+                except Exception:  # noqa: BLE001
+                    pass
+            hosts = getattr(bound.forge, "hosts", None)
+            host = hosts[0] if hosts else ""
+            if host:
+                canonical = f"{HTTPS_SCHEME_PREFIX}{host}/{bound.repo.lstrip('/')}"
+                if canonical not in urls:
+                    urls.append(canonical)
+        raw_repo = str(payload.get("repository") or "")
+        if raw_repo and raw_repo not in urls:
+            urls.append(raw_repo)
+        return tuple(urls)
+
+    def _evaluate_risk_automerge(
+        self,
+        payload: dict[str, Any],
+        base: str,
+        switch: str,
+        verdict: risk_classifier.ClassificationResult,
+        changed_paths: list[str],
+        stale_base: bool,
+        *,
+        rules_override: automation_rules.Rules | None = None,
+        bound: Binding | None = None,
+        external_ref_paths: tuple[str, ...] | None = None,
+        decision_memory: Mapping[str, Any] | None = None,
+        decision_memory_error: str = "",
+    ) -> tuple[str | None, str]:
+        """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, reconciler safety guard, and OKF."""
+        if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
+            return None, "KUBEAGENTS_AUTOMERGE is off"
+        if switch == "on" and not dial_allows_automerge():
+            return None, "the autonomy dial is below Auto-merge"
+        if stale_base:
+            return None, "base branch modified the same file since this PR branched; rebase required"
+        if not verdict.supported:
+            first_code = verdict.reasons[0].code if verdict.reasons else "UNSUPPORTED"
+            first_msg = verdict.reasons[0].message if verdict.reasons else "proposal could not be deterministically classified"
+            return None, f"classification is unsupported ({first_code}: {first_msg})"
+        rules = (
+            rules_override
+            if (rules_override is not None and "_practice_rules" not in self.__dict__)
+            else self._practice_rules(payload, base)
+        )
+        if rules.status != automation_rules.LOADED:
+            return None, f"{automation_rules.RULES_FILE} on {base} allows nothing ({rules.status})"
+        if not automation_rules.has_risk_allow_rules(rules):
+            return None, f"{automation_rules.RULES_FILE} has no max_risk allow rules"
+        target = self._resolve_target(payload, changed_paths, rules=rules, base=base)
+        if target.error:
+            return None, target.error
+        env = target.environment
+        ceiling = automation_rules.install_max_risk_ceiling()
+        decision = automation_rules.decide_risk(
+            rules,
+            verdict.risk_level,
+            env,
+            disruptiveness=verdict.disruptiveness,
+            revertability=verdict.revertability,
+            effective_changes=verdict.effective_changes,
+            supported=verdict.supported,
+            install_max_risk=ceiling,
+            reason_codes=[r.code for r in verdict.reasons if r.code],
+        )
+        if not decision.allowed:
+            LOGGER.info("risk automerge refused env=%s level=%s: %s", env, verdict.risk_level, decision.reason)
+            if decision.reason.startswith(("denied by automerge.deny[", "no allow rule permits risk")):
+                return None, f"{automation_rules.RULES_FILE} does not allow this change in this cluster's environment"
+            return None, decision.reason
+        reconciler_check = autonomy_target.verify_reconciler_scope(
+            target,
+            repo_url=self._repo_urls_for_binding(bound, payload),
+            base=base,
+            changed_paths=changed_paths,
+            cluster_read=self._cluster_read,
+            cluster_exclusions=self._cluster_exclusions,
+            external_ref_paths=external_ref_paths,
+        )
+        if not reconciler_check.allowed:
+            LOGGER.info(
+                "risk automerge refused by reconciler guard env=%s level=%s: %s",
+                env,
+                verdict.risk_level,
+                reconciler_check.reason,
+            )
+            return None, reconciler_check.reason
+        if decision_memory_error:
+            return None, DECISION_MEMORY_HOLDBACK_ERROR_REASON
+        dm_hold = _decision_memory_automerge_holdback(decision_memory)
+        if dm_hold:
+            return None, dm_hold
+        return automerge_eligibility.LABEL_FOR_SWITCH[switch], f"{automation_rules.RULES_FILE} allows auto-merge"
+
+    def _practice_risk_qualifies(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        number: int,
+        proposal: dict[str, Any],
+        switch: str,
+    ) -> tuple[bool, str, risk_classifier.ClassificationResult | None]:
+        """Return `(qualifies, reason, verdict)` if an open agent PR is evaluated under `max_risk` rules.
+
+        Fast-paths out without cloning when `.kube-agents/automation.yaml` has no
+        `max_risk` allow rules, keeping `no-pdb`-only repos zero-overhead.
+        """
+        try:
+            if automation_rules.install_max_risk_ceiling() == "off":
+                return False, "", None
+            base = self._practice_base(bound)
+            if not base or proposal.get("target") != base:
+                return False, "", None
+            rules = self._practice_rules(payload, base)
+            if not automation_rules.has_risk_allow_rules(rules):
+                return False, "", None
+            git_ctx: dict[str, Any] = {}
+            _, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
+                bound, number, proposal_override=proposal, out_context=git_ctx, scan_external_refs=True
+            )
+            dm_out = git_ctx.get("decision_memory")
+            dm_err = str(git_ctx.get("decision_memory_error") or "")
+            if git_ctx.get("base") != base or (dm_out is None and not dm_err):
+                dm_err = DECISION_MEMORY_HOLDBACK_ERROR_REASON
+            want, reason = self._evaluate_risk_automerge(
+                payload,
+                base,
+                switch,
+                verdict,
+                changed_paths,
+                stale_base,
+                rules_override=rules,
+                bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
+            )
+            head_rev = str(proposal.get("sourceRevision") or "")
+            if want == automerge_eligibility.AUTOMERGE_LABEL:
+                base_rev = str(git_ctx.get("target_tip") or git_ctx.get("diff_base") or "")
+                if not getattr(bound.forge, "commit_statuses", False) or not _OBJECT_ID.fullmatch(head_rev):
+                    return False, "forge cannot record a commit-bound auto-merge status", verdict
+                bound.forge.commit_status_set(
+                    bound.api,
+                    bound.repo,
+                    {
+                        "revision": head_rev,
+                        "state": "success",
+                        "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                        "description": _format_risk_status_description(verdict, base_rev, prefix="eligible "),
+                    },
+                )
+            elif (
+                want is None
+                and switch == "on"
+                and reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                and getattr(bound.forge, "commit_statuses", False)
+                and _OBJECT_ID.fullmatch(head_rev)
+            ):
+                try:
+                    bound.forge.commit_status_set(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "revision": head_rev,
+                            "state": "pending",
+                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.info(
+                        "auto-merge holdback status failed repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+                    )
+            return want is not None, reason, verdict
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.info("practice risk fallback failed repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
+            return False, "", None
+
+    @staticmethod
+    def _risk_label_gate(bound: Binding) -> tuple[bool, str]:
+        """Check whether this forge supports broker-exclusive proposal labels."""
+        if not getattr(bound.forge, "labels", False):
+            return False, "this forge has no labels"
+        if bound.forge.text_sets_labels:
+            return False, "on this forge a comment or a description can set a label, so no label is the broker's alone"
+        return True, ""
+
+    def _risk_proposal_provenance(
+        self,
+        bound: Binding,
+        proposal: dict[str, Any],
+        *,
+        base_override: str | None = None,
+        expected_head_sha: str = "",
+    ) -> tuple[bool, str, str]:
+        """Check proposal state, non-fork/SHA provenance, credential authorship, and target base branch."""
+        if proposal.get("state") != OPEN_PROPOSAL_STATE:
+            return False, "the proposal is not open", ""
+        source_repo = str(proposal.get("sourceRepo") or "")
+        if not source_repo or source_repo.casefold() != bound.repo.casefold():
+            return False, "the proposal is from a fork, not this repository", ""
+        source_rev = str(proposal.get("sourceRevision") or "")
+        if not source_rev or not _OBJECT_ID.fullmatch(source_rev):
+            return False, "the proposal has no verified commit revision id", ""
+        if expected_head_sha and source_rev.lower() != expected_head_sha.lower():
+            return False, "the proposal's head revision does not match expected_head_sha", ""
+        viewer = self._viewer(bound)
+        if not viewer or _login_key(str(proposal.get("author") or "")) != _login_key(viewer):
+            return False, "the proposal is not this credential's own", ""
+        if base_override is not None and "_practice_base" not in self.__dict__:
+            base = base_override
+        else:
+            try:
+                base = self._practice_base(bound)
+            except (WorkspaceError, subprocess.SubprocessError, OSError) as exc:
+                LOGGER.info("risk label: base lookup failed repo=%s: %s", bound.repo, str(exc)[:300])
+                base = ""
+        if not base or proposal.get("target") != base:
+            return False, f"the proposal does not target the repository's base branch ({base or 'unknown'})", base
+        return True, "", base
+
+    def _risk_proposal_gate(
+        self,
+        bound: Binding,
+        proposal: dict[str, Any],
+        *,
+        base_override: str | None = None,
+        expected_head_sha: str = "",
+    ) -> tuple[bool, str, str]:
+        """Check forge label capability plus proposal provenance."""
+        labels_ok, label_reason = self._risk_label_gate(bound)
+        if not labels_ok:
+            return False, label_reason, ""
+        return self._risk_proposal_provenance(
+            bound,
+            proposal,
+            base_override=base_override,
+            expected_head_sha=expected_head_sha,
+        )
+
+    def proposal_classify_risk(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Deterministically classify a pull request's risk from broker-verified git state.
+
+        Read-only verb: returns `schema_version: 2` 4-axis classification plus
+        current autonomy-dial and `.kube-agents/automation.yaml` eligibility.
+        """
+        number = validate_number(payload.get("number"))
+        expected_sha = _extract_expected_head_sha(payload)
+        bound = self._bind(payload)
+        switch = self._automerge_switch()
+        dial_ok = dial_allows_automerge()
+        level = dial_level()
+        ceiling = automation_rules.install_max_risk_ceiling()
+
+        wants_rules = switch in automerge_eligibility.LABELLING_SWITCH_VALUES
+        git_ctx: dict[str, Any] = {}
+        proposal, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
+            bound,
+            number,
+            expected_head_sha=expected_sha,
+            out_context=git_ctx if wants_rules else None,
+            read_rules=wants_rules,
+        )
+        want_label: str | None = None
+        eligible_for_automerge = False
+        if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
+            am_reason = "KUBEAGENTS_AUTOMERGE is off"
+        else:
+            prov_ok, prov_reason, base = self._risk_proposal_provenance(
+                bound,
+                proposal,
+                base_override=git_ctx.get("base"),
+                expected_head_sha=expected_sha,
+            )
+            labels_ok, label_reason = self._risk_label_gate(bound)
+            has_statuses = bool(getattr(bound.forge, "commit_statuses", False))
+            if not prov_ok:
+                am_reason = prov_reason
+            elif not labels_ok and not has_statuses:
+                am_reason = label_reason
+            else:
+                want_eval, am_reason = self._evaluate_risk_automerge(
+                    payload,
+                    base,
+                    switch,
+                    verdict,
+                    changed_paths,
+                    stale_base,
+                    rules_override=git_ctx.get("rules"),
+                    bound=bound,
+                    external_ref_paths=git_ctx.get("external_ref_paths"),
+                    decision_memory=git_ctx.get("decision_memory"),
+                    decision_memory_error=str(git_ctx.get("decision_memory_error") or ""),
+                )
+                if want_eval is not None:
+                    diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
+                    if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                        want_eval = None
+                        am_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+                if want_eval is not None:
+                    if labels_ok:
+                        want_label = want_eval
+                        eligible_for_automerge = True
+                    elif want_eval == automerge_eligibility.AUTOMERGE_LABEL and has_statuses:
+                        eligible_for_automerge = True
+                    else:
+                        am_reason = label_reason
+
+        out = verdict.to_dict()
+        out["number"] = number
+        out["sourceRevision"] = str(proposal.get("sourceRevision") or "")
+        out["stale_base"] = stale_base
+        out["automerge"] = {
+            "switch": switch,
+            "dial_allows_automerge": dial_ok,
+            "dial_level": level,
+            "install_max_risk": ceiling,
+            "eligible_for_automerge": eligible_for_automerge,
+            "would_label": want_label,
+            "reason": am_reason,
+        }
+        return bound.stamp(out)
+
+    def proposal_risk_label(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Classify a PR from git and apply SHA-bound commit statuses + `risk:<level>` and auto-merge labels."""
+        number = validate_number(payload.get("number"))
+        raw_expected = payload.get("expected_head_sha")
+        if raw_expected is None:
+            raw_expected = payload.get("expectedRevision")
+        expected_sha = validate_revision(raw_expected, "expected_head_sha")
+        bound = self._bind(payload)
+        switch = self._automerge_switch()
+
+        wants_rules = switch in automerge_eligibility.LABELLING_SWITCH_VALUES
+        git_ctx: dict[str, Any] = {}
+        proposal, verdict, changed_paths, stale_base = self._classify_proposal_from_git(
+            bound,
+            number,
+            expected_head_sha=expected_sha,
+            out_context=git_ctx,
+            read_rules=wants_rules,
+        )
+        transient_mismatch = any(
+            r.code in ("PROPOSAL_BRANCH_MOVED", "HEAD_SHA_MISMATCH") for r in verdict.reasons
+        )
+        packaging_unsupported = _is_packaging_unsupported(verdict)
+        want_risk_label = None if (transient_mismatch or packaging_unsupported) else verdict.risk_label
+        prov_ok, prov_reason, base = self._risk_proposal_provenance(
+            bound,
+            proposal,
+            base_override=git_ctx.get("base"),
+            expected_head_sha=expected_sha,
+        )
+        labels_ok, label_reason = self._risk_label_gate(bound)
+        gate_ok = prov_ok and labels_ok
+
+        want_auto_eval: str | None = None
+        eval_reason = ""
+        dm_out = git_ctx.get("decision_memory")
+        dm_err = str(git_ctx.get("decision_memory_error") or "")
+        if prov_ok:
+            want_auto_eval, eval_reason = self._evaluate_risk_automerge(
+                payload,
+                base,
+                switch,
+                verdict,
+                changed_paths,
+                stale_base,
+                rules_override=git_ctx.get("rules"),
+                bound=bound,
+                external_ref_paths=git_ctx.get("external_ref_paths"),
+                decision_memory=dm_out,
+                decision_memory_error=dm_err,
+            )
+            if want_auto_eval is not None:
+                diff_view = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
+                if self._is_recognized_recipe_proposal(bound, payload, proposal, diff_view.get("diff")):
+                    want_auto_eval = None
+                    eval_reason = "the proposal matches a registered fix recipe and must pass its recipe safety checks"
+
+        carried_risk = _risk_labels_on(proposal)
+        carried_auto = _reserved_labels_on(proposal)
+        # Preserve an already-carried recipe auto-merge label (`no-pdb`) when risk
+        # rules didn't independently grant one.
+        keep_auto: set[str] = set()
+        if (
+            want_auto_eval is None
+            and carried_auto
+            and gate_ok
+            and not transient_mismatch
+            and switch in automerge_eligibility.LABELLING_SWITCH_VALUES
+        ):
+            try:
+                view_diff = bound.forge.proposal_view(bound.api, bound.repo, {"number": number, "diff": True}) or {}
+                viewer = self._viewer(bound)
+                checks: list[dict] = []
+                if self._practice_refusal(bound, payload, viewer, proposal, view_diff.get("diff"), checks) is None:
+                    recipe_want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch)
+                    if recipe_want and (recipe_want != automerge_eligibility.AUTOMERGE_LABEL or dial_allows_automerge()):
+                        keep_auto.add(recipe_want)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Bind the verdict and any auto-merge eligibility to the exact judged head SHA
+        # and base revision via broker-owned commit statuses on every status-capable forge.
+        head_rev = str(proposal.get("sourceRevision") or "")
+        base_rev = str(git_ctx.get("target_tip") or git_ctx.get("diff_base") or "")
+        verdict_status_posted = False
+        auto_status_posted = False
+        if prov_ok and not transient_mismatch and _OBJECT_ID.fullmatch(head_rev):
+            if getattr(bound.forge, "commit_statuses", False):
+                try:
+                    bound.forge.commit_status_set(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "revision": head_rev,
+                            "state": "success",
+                            "context": RISK_VERDICT_STATUS_CONTEXT,
+                            "description": _format_risk_status_description(verdict, base_rev),
+                        },
+                    )
+                    verdict_status_posted = True
+                except Exception as exc:  # noqa: BLE001 -- informational risk status is best-effort
+                    LOGGER.info(
+                        "risk commit status failed repo=%s number=%s rev=%s: %s",
+                        bound.repo, number, head_rev[:12], str(exc)[:300],
+                    )
+            if want_auto_eval == automerge_eligibility.AUTOMERGE_LABEL:
+                if not getattr(bound.forge, "commit_statuses", False):
+                    want_auto_eval = None
+                    eval_reason = "forge cannot record a commit-bound auto-merge status"
+                else:
+                    try:
+                        bound.forge.commit_status_set(
+                            bound.api,
+                            bound.repo,
+                            {
+                                "revision": head_rev,
+                                "state": "success",
+                                "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                                "description": _format_risk_status_description(
+                                    verdict, base_rev, prefix="eligible "
+                                ),
+                            },
+                        )
+                        auto_status_posted = True
+                    except Exception as exc:  # noqa: BLE001 -- fail closed when status cannot be recorded
+                        LOGGER.warning(
+                            "auto-merge commit status failed repo=%s number=%s rev=%s: %s",
+                            bound.repo, number, head_rev[:12], str(exc)[:300],
+                        )
+                        want_auto_eval = None
+                        eval_reason = "could not record commit-bound auto-merge status on head revision"
+            elif (
+                getattr(bound.forge, "commit_statuses", False)
+                and automerge_eligibility.AUTOMERGE_LABEL not in keep_auto
+                and (
+                    (
+                        switch == "on"
+                        and bool(eval_reason)
+                        and eval_reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                    )
+                    or any(
+                        lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
+                        for lbl in carried_auto
+                    )
+                )
+            ):
+                try:
+                    bound.forge.commit_status_set(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "revision": head_rev,
+                            "state": "pending",
+                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                            "description": f"held: {eval_reason}"[:_MAX_STATUS_DESC_LEN],
+                        },
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.info(
+                        "auto-merge status revocation failed repo=%s number=%s: %s",
+                        bound.repo, number, str(exc)[:300],
+                    )
+
+        if not prov_ok:
+            want_risk_apply: str | None = None
+            want_auto: str | None = None
+            reason = prov_reason
+        elif not labels_ok:
+            want_risk_apply = None
+            want_auto = None
+            reason = eval_reason if auto_status_posted else label_reason
+        else:
+            want_risk_apply = want_risk_label
+            want_auto = want_auto_eval
+            reason = eval_reason
+        status_posted = verdict_status_posted or auto_status_posted
+
+        carried_risk_fold = {lbl.casefold() for lbl in carried_risk}
+        carried_auto_fold = {lbl.casefold() for lbl in carried_auto}
+        want_all = [lbl for lbl in (want_risk_apply, want_auto) if lbl is not None]
+        to_add = [
+            lbl
+            for lbl in want_all
+            if lbl.casefold() not in carried_risk_fold and lbl.casefold() not in carried_auto_fold
+        ]
+        added: list[str] = []
+        after: dict[str, Any] | None = None
+
+        if to_add:
+            fresh = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+            if fresh.get("state") != OPEN_PROPOSAL_STATE or fresh.get("sourceRevision") != proposal.get("sourceRevision"):
+                reason = "the proposal moved, merged or closed while it was judged"
+                want_risk_apply = None
+                want_auto = None
+                to_add = []
+
+        if to_add:
+            for lbl in to_add:
+                if lbl in risk_classifier.RISK_LABEL_COLORS:
+                    bound.forge.label_ensure(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "name": lbl,
+                            "color": risk_classifier.RISK_LABEL_COLORS[lbl],
+                            "description": risk_classifier.RISK_LABEL_DESCRIPTIONS[lbl],
+                        },
+                    )
+                elif lbl in automerge_eligibility.LABEL_DESCRIPTIONS:
+                    bound.forge.label_ensure(
+                        bound.api,
+                        bound.repo,
+                        {
+                            "name": lbl,
+                            "color": automerge_eligibility.LABEL_COLOR,
+                            "description": automerge_eligibility.LABEL_DESCRIPTIONS[lbl],
+                        },
+                    )
+            bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsAdd": to_add})
+            added = list(to_add)
+            for lbl in added:
+                if lbl.casefold().startswith(risk_classifier.RISK_LABEL_PREFIX):
+                    carried_risk.append(lbl)
+                else:
+                    carried_auto.append(lbl)
+
+        # Post-write revision check: rollback newly added labels if branch moved to a
+        # different SHA; preserve labels if the PR merged immediately at the same SHA.
+        if want_risk_apply is not None or want_auto is not None or carried_risk or carried_auto:
+            if gate_ok:
+                after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+                if after.get("sourceRevision") != proposal.get("sourceRevision"):
+                    reason = "the proposal's branch moved while it was judged"
+                    want_risk_apply = None
+                    want_auto = None
+                    keep_auto.clear()
+
+        can_manage_labels = bool(getattr(bound.forge, "labels", False)) and not bound.forge.text_sets_labels
+        should_reconcile_stale = can_manage_labels and (
+            gate_ok or bool(added) or proposal.get("state") == OPEN_PROPOSAL_STATE
+        )
+        stale_risk: list[str] = []
+        if should_reconcile_stale:
+            kept_primary = False
+            for lbl in carried_risk:
+                if (
+                    not kept_primary
+                    and want_risk_apply is not None
+                    and lbl.casefold() == want_risk_apply.casefold()
+                ):
+                    kept_primary = True
+                else:
+                    stale_risk.append(lbl)
+        stale_auto = (
+            [lbl for lbl in carried_auto if lbl != want_auto and lbl not in keep_auto]
+            if should_reconcile_stale
+            else []
+        )
+        stale = stale_risk + stale_auto
+        base_labels = list((after if after is not None else proposal).get("labels") or [])
+        for lbl in added:
+            if all(str(existing).strip().casefold() != lbl.casefold() for existing in base_labels):
+                base_labels.append(lbl)
+        removed_stale = False
+        if stale:
+            if after is None:
+                after = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+                base_labels = list(after.get("labels") or [])
+            # Rollback newly added labels if branch moved; strip stale labels while open
+            if added and after.get("sourceRevision") != proposal.get("sourceRevision"):
+                bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsRemove": stale})
+                removed_stale = True
+            elif after.get("state") == OPEN_PROPOSAL_STATE:
+                bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsRemove": stale})
+                removed_stale = True
+        if removed_stale:
+            stale_fold = {lbl.casefold() for lbl in stale}
+            base_labels = [lbl for lbl in base_labels if str(lbl).strip().casefold() not in stale_fold]
+
+        LOGGER.info(
+            "risk label repo=%s number=%s risk=%s blast=%s revert=%s disrupt=%s risk_label=%s automerge_label=%s switch=%s reason=%s",
+            bound.repo,
+            number,
+            verdict.risk_level,
+            verdict.blast_radius,
+            verdict.revertability,
+            verdict.disruptiveness,
+            want_risk_apply,
+            want_auto,
+            switch,
+            reason,
+        )
+        return bound.stamp(
+            {
+                "number": number,
+                "sourceRevision": head_rev,
+                "baseRevision": base_rev,
+                "commit_status_posted": status_posted,
+                "automerge_status_posted": auto_status_posted,
+                "stale_base": stale_base,
+                "risk_level": verdict.risk_level,
+                "blast_radius": verdict.blast_radius,
+                "revertability": verdict.revertability,
+                "disruptiveness": verdict.disruptiveness,
+                "supported": verdict.supported,
+                "effective_changes": verdict.effective_changes,
+                "risk_label": want_risk_apply,
+                "labelled": want_auto is not None,
+                "label": want_auto,
+                "applied_labels": base_labels,
+                "switch": switch,
+                "dial_allows_automerge": dial_allows_automerge(),
+                "reason": reason,
+                "reasons": [r.to_dict() for r in verdict.reasons],
+                "classification": verdict.to_dict(),
+            }
+        )
+
+    def _best_effort_risk_label(
+        self,
+        bound: Binding,
+        payload: dict[str, Any],
+        number: int,
+        *,
+        expected_head_sha: str = "",
+    ) -> dict[str, Any] | None:
+        """Auto-classify and label an open agent PR inside the broker without failing the write."""
+        try:
+            req: dict[str, Any] = {"repository": payload.get("repository"), "number": number}
+            if isinstance(payload.get("cluster"), str) and payload["cluster"].strip():
+                req["cluster"] = payload["cluster"]
+            if expected_head_sha:
+                req["expected_head_sha"] = expected_head_sha
+            res = self.proposal_risk_label(req)
+            if expected_head_sha:
+                for delay in _PUBLISH_SYNC_DELAYS:
+                    codes = {
+                        r.get("code")
+                        for r in (res.get("reasons") or [])
+                        if isinstance(r, Mapping)
+                    }
+                    if "HEAD_SHA_MISMATCH" not in codes:
+                        break
+                    time.sleep(delay)
+                    res = self.proposal_risk_label(req)
+            return res
+        except Exception as exc:  # noqa: BLE001 -- never fail proposal_create or publish
+            LOGGER.warning("auto risk label skipped repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
+            return None
+
+    def _practice_rules(self, payload: dict[str, Any], target: str) -> automation_rules.Rules:
+        """The rules file on `target`, as `automation_rules` reads it: absent
+        when the branch has none, refused for anything but one regular file."""
+        try:
+            snap = self.snapshot(
+                {"repository": payload.get("repository"), "ref": target or None, "paths": [automation_rules.RULES_FILE]}
+            )
+        except WorkspaceError as exc:
+            if exc.fields.get("code") == "PATH_NOT_FOUND":
+                return automation_rules.Rules(status=automation_rules.ABSENT)
+            return automation_rules.Rules(status=automation_rules.INVALID, error=f"not read ({exc})")
+        try:
+            with tarfile.open(fileobj=io.BytesIO(base64.b64decode(snap["archiveBase64"]))) as tar:
+                members = [m for m in tar.getmembers() if not m.isdir()]
+                if len(members) != 1 or not members[0].isreg() or members[0].name != automation_rules.RULES_FILE:
+                    return automation_rules.Rules(status=automation_rules.INVALID, error="not one regular file")
+                raw = tar.extractfile(members[0]).read(automation_rules.MAX_FILE_BYTES + 1)
+        except (tarfile.TarError, KeyError, ValueError) as exc:
+            return automation_rules.Rules(status=automation_rules.INVALID, error=f"not read ({exc})")
+        try:
+            return automation_rules.parse(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            return automation_rules.Rules(status=automation_rules.INVALID, error="not UTF-8")
+
 
 # The verbs that leave a mark on the forge. Named beside the route table because
 # that is where a new verb gets added, and a verb added to one and not the other
@@ -2404,8 +5422,184 @@ WRITE_VERBS = frozenset(
         "issue-close",
         "label-ensure",
         "branch-delete",
+        "proposal-practice-label",
+        "proposal-risk-label",
     }
 )
+
+
+# The install's write mode: `writeMode` from the tier CR of #3659, as one
+# install-level setting the broker alone enforces until tiers take it over
+# (same field name and values, so that needs no migration). `propose`, the
+# default, is today's behaviour. `none` is explain-only: the broker refuses
+# PROPOSE_VERBS, every verb that moves a branch or writes to a proposal. Issues
+# and labels stay open to it, because an issue is how an audit reports.
+# Read on every request through write_mode(), which takes the most restrictive
+# of the broker's env (applies once the operator has rolled the broker) and the
+# Slack autonomy dial (applies at once; see dial_level below).
+WRITE_MODE_ENV = "KUBEAGENTS_WRITE_MODE"
+WRITE_MODE_PROPOSE = "propose"
+WRITE_MODE_NONE = "none"
+WRITE_MODES = (WRITE_MODE_NONE, WRITE_MODE_PROPOSE)
+PROPOSE_VERBS = frozenset(
+    {
+        "publish",
+        "branch-delete",
+        "proposal-create",
+        "proposal-comment",
+        "proposal-update",
+        "proposal-close",
+        "proposal-acknowledge",
+        # Writes a proposal's labels, which a pipeline may merge on.
+        "proposal-practice-label",
+        "proposal-risk-label",
+    }
+)
+
+
+def write_mode(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """The install's write mode and the raw value it was read from.
+
+    The most restrictive of two sources: the broker's env, and the Slack
+    autonomy dial (`dial_level`), whose Explain is `none`. Unset or empty env
+    is `propose`. A value that is neither mode is `none`: a setting someone
+    wrote to restrict the agent must not lift the restriction because it was
+    misspelt. When the dial is what restricts, the raw value is
+    :data:`WRITE_MODE_DIAL_RAW`, so `write_mode_detail` names the dial rather
+    than the env.
+    """
+    raw = (os.environ if environ is None else environ).get(WRITE_MODE_ENV, "")
+    value = raw.strip().lower()
+    if not value:
+        mode = WRITE_MODE_PROPOSE
+    else:
+        mode = value if value in WRITE_MODES else WRITE_MODE_NONE
+    if mode == WRITE_MODE_PROPOSE and dial_level(environ) == DIAL_EXPLAIN:
+        return WRITE_MODE_NONE, WRITE_MODE_DIAL_RAW
+    return mode, raw
+
+
+# The Slack autonomy dial's level, the runtime source write_mode() reads beside
+# the env, set through set_dial_level(), so a new level applies with no pod
+# restart. The credential proxy's dial route calls it when the Slack adapter
+# reports a level. Only while `KUBEAGENTS_DIAL` is `on` (the broker
+# gets spec.deployment.env); off, the dial is not a source at all. On, a broker
+# with no level set since it started reads the level it last stored on its
+# state emptyDir (kept across a container restart, not a new Pod), and with none
+# stored, Explain: it fails closed. The dial only ever restricts.
+DIAL_ENV = "KUBEAGENTS_DIAL"
+# On the broker's state emptyDir: it outlives a container restart, not the Pod.
+DIAL_STATE_FILE = "/var/lib/credential-proxy/dial-level"
+# write_mode()'s raw value when the dial, not the env, is what restricts. It
+# starts with a NUL, which no environment value can hold, so an env set to the
+# same visible text is still read (and explained) as a misspelt env.
+WRITE_MODE_DIAL_RAW = "\x00dial:explain"
+DIAL_EXPLAIN = "explain"
+DIAL_PROPOSE = "propose"
+DIAL_AUTOMERGE = "automerge"
+DIAL_LEVELS = (DIAL_EXPLAIN, DIAL_PROPOSE, DIAL_AUTOMERGE)
+_dial_lock = threading.Lock()
+_dial_level: str | None = None
+_dial_reported = False
+# The label the customer's pipeline merges on (automation_rules.AUTOMERGE_LABEL;
+# a test holds the two equal). Below Auto-merge no write verb may add it.
+DIAL_GATED_LABELS = frozenset({"kube-agents:auto-merge"})
+DIAL_ADDING_LABEL_FIELDS = ("labels", "labelsAdd")
+
+
+def dial_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if environ is None else environ).get(DIAL_ENV, "").strip().lower() == "on"
+
+
+def _dial_state_path() -> Path:
+    return Path(DIAL_STATE_FILE)
+
+
+def dial_level(environ: Mapping[str, str] | None = None) -> str | None:
+    """The dial's level, or None while `KUBEAGENTS_DIAL` is not `on`."""
+    if not dial_enabled(environ):
+        return None
+    with _dial_lock:
+        if _dial_level is not None:
+            return _dial_level
+    try:
+        stored = _dial_state_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        stored = ""
+    return stored if stored in DIAL_LEVELS else DIAL_EXPLAIN
+
+
+def set_dial_level(level: str) -> None:
+    """Record the level the gateway reported; ValueError for anything but a level."""
+    global _dial_level, _dial_reported
+    if level not in DIAL_LEVELS:
+        raise ValueError(f"level must be one of {', '.join(DIAL_LEVELS)}")
+    path = _dial_state_path()
+    with _dial_lock:
+        _dial_level = level
+        _dial_reported = True
+        # Kept on the broker's own volume, so a restarted broker process keeps
+        # it; best effort, because the gateway reports it again within a minute.
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(level + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            LOGGER.warning("could not store the dial level at %s: %s", path, exc)
+
+
+def dial_reported() -> bool:
+    """Whether the gateway has reported the dial's level to this broker process."""
+    with _dial_lock:
+        return _dial_reported
+
+
+def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the dial lets a fix carry the auto-merge label: off, or at Auto-merge."""
+    level = dial_level(environ)
+    return level is None or level == DIAL_AUTOMERGE
+
+
+def refuse_dial_gated_labels(payload: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> None:
+    """Refuse a write that adds the auto-merge label while the dial is below Auto-merge.
+
+    Compared folded and stripped: a forge matches label names that way, so a
+    spelling that differs only in case is the same label to the pipeline. Each
+    value is also split on commas, because an adapter may join the list with
+    commas and its forge reads that as several labels. Removing it is always
+    allowed, and a read (a list filter) never comes here.
+    """
+    if dial_allows_automerge(environ):
+        return
+    for field in DIAL_ADDING_LABEL_FIELDS:
+        values = payload.get(field)
+        values = [values] if isinstance(values, str) else values if isinstance(values, (list, tuple)) else []
+        names = [part for v in values if isinstance(v, str) for part in v.split(",")]
+        if any(name.strip().casefold() in DIAL_GATED_LABELS for name in names):
+            raise WorkspaceError(
+                "the autonomy dial is not at Auto-merge proven fixes, so no pull request or issue may carry "
+                "the auto-merge label. Leave the label off; an install admin raises the dial on the Slack "
+                "app's Home tab.",
+                status=403,
+                code="DIAL_AUTOMERGE_OFF",
+            )
+
+
+def write_mode_detail(raw: str) -> str:
+    """Why `raw` reads as `none` when it is neither mode or the dial restricts, or "" when it is one (or unset)."""
+    if raw == WRITE_MODE_DIAL_RAW:
+        return (
+            f"{DIAL_ENV} is on and the autonomy dial is at Explain, which the broker treats as none; "
+            "with no level set since this broker Pod started it reads Explain"
+        )
+    value = raw.strip().lower()
+    if not value or value in WRITE_MODES:
+        return ""
+    return (
+        f"{WRITE_MODE_ENV} is set to a value that is neither "
+        f"{' nor '.join(WRITE_MODES)}, so the broker treats it as none"
+    )
 
 
 # The verbs the HTTP layer answers for a repository this install does not
@@ -2449,6 +5643,8 @@ VCS_VERBS = frozenset(
         "proposal-update",
         "proposal-close",
         "proposal-commits",
+        "proposal-reviews",
+        "proposal-closer",
         "proposal-acknowledge",
         "proposal-claim",
         "issue-update",
@@ -2457,6 +5653,11 @@ VCS_VERBS = frozenset(
         "identity",
         "branch-view",
         "branch-delete",
+        "branch-protection",
+        "revision-contains",
+        "proposal-practice-label",
+        "proposal-classify-risk",
+        "proposal-risk-label",
     }
 )
 
@@ -2484,6 +5685,8 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-update": broker.proposal_update,
         "proposal-close": broker.proposal_close,
         "proposal-commits": broker.proposal_commits,
+        "proposal-reviews": broker.proposal_reviews,
+        "proposal-closer": broker.proposal_closer,
         "proposal-acknowledge": broker.proposal_acknowledge,
         "proposal-claim": broker.proposal_claim,
         "issue-update": broker.issue_update,
@@ -2492,6 +5695,11 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "identity": broker.identity,
         "branch-view": broker.branch_view,
         "branch-delete": broker.branch_delete,
+        "branch-protection": broker.branch_protection,
+        "revision-contains": broker.revision_contains,
+        "proposal-practice-label": broker.proposal_practice_label,
+        "proposal-classify-risk": broker.proposal_classify_risk,
+        "proposal-risk-label": broker.proposal_risk_label,
     }
 
 
@@ -2500,12 +5708,33 @@ __all__ = [
     "VcsBroker",
     "VCS_VERBS",
     "AGENT_BRANCH_PREFIX",
+    "ProposalNotOurs",
+    "ProfileLabelsRefused",
     "ROLE_CONTEXT",
     "ROLE_MANAGED",
     "ROLE_SELECTED_VERBS",
     "ROLE_UNREGISTERED",
     "UNGATED_VERBS",
+    "PROPOSE_VERBS",
+    "WRITE_MODE_ENV",
+    "WRITE_MODE_NONE",
+    "WRITE_MODE_PROPOSE",
+    "WRITE_MODES",
     "WRITE_VERBS",
+    "DIAL_AUTOMERGE",
+    "DIAL_ENV",
+    "DIAL_EXPLAIN",
+    "DIAL_LEVELS",
+    "DIAL_PROPOSE",
+    "WRITE_MODE_DIAL_RAW",
+    "dial_enabled",
+    "dial_level",
+    "dial_reported",
+    "set_dial_level",
+    "dial_allows_automerge",
+    "refuse_dial_gated_labels",
+    "write_mode",
+    "write_mode_detail",
     "max_bundle_bytes",
     "route_table",
 ]

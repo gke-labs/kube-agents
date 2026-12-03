@@ -37,13 +37,18 @@ and is listed apart; and a ``blocked`` verdict stands whatever the kubectl read 
 Which clusters. The projects come from this pod, not from the sandbox:
 ``UPGRADE_READINESS_PROJECTS`` when set, otherwise the management project
 (``GCP_PROJECT_ID``) together with every project a Cluster Agent profile's
-``cluster_identity`` names, the roster the cluster reconciler keeps; with
-neither, the sandbox's ``gcloud config get-value project``; and with nothing
+``cluster_identity`` names, the roster the cluster reconciler keeps (under
+``spec.mode: next``, every project the scope publisher's resolved scope
+names instead, read through ``fleet_scope_targets.list_scope_clusters``
+once a tick, #5621: a resolved scope that names no member makes the table
+partial and keeps what the members pended); with neither, the sandbox's ``gcloud config get-value project``; and with nothing
 at all the tick fails closed rather than let the report script fall back to
 its own scope, which on an install that declares none is every project the
-credential can list. Every cluster in those projects is read,
+credential can list. Every cluster in those projects is listed and its versions graded,
 including ones ``spec.scope.exclude.clusters`` keeps a Cluster Agent from,
-because the report script enumerates by project. On an install that declares
+because the report script enumerates by project; an excluded cluster's
+in-cluster readiness reads are skipped (``--scope-readiness-excluded-clusters``),
+since the credential broker refuses its Kubernetes API to every caller. On an install that declares
 a scope (a ``spec.scope`` block), the report script, a fleet-audit collector,
 refuses a bare ``--project`` in the sandbox (``fleet_scope_args``, under the
 operator's ``KUBEAGENTS_SCOPE_DECLARED``), so the tick reads the declared
@@ -52,7 +57,8 @@ scope on this pod, where the reconcile's snapshot is
 render until a reconcile tick writes a snapshot that answers), and hands the report the resolved
 scope beside each ``--project``, the ``collector_args`` the platform_control
 ``fleet_scope`` tool hands the SOPs less ``--scope-exclude-clusters``, which the
-watch omits beside ``--project`` (``--scope-projects``, ``--scope-unread``):
+watch omits beside ``--project`` (``--scope-projects``, ``--scope-unread``, and
+``--scope-network-hosts``, which the report ignores):
 the report reads a project inside the scope and refuses one outside it with
 the reason, which the table carries as that project's failure; an install
 that declares none keeps the bare flag, and a render this pod cannot read
@@ -61,8 +67,9 @@ number is keyed by the id ``gcloud projects describe`` resolves, learned on
 its first table run; a number the credential cannot resolve is never a key,
 so its clusters earn no report until it resolves: when nothing was read under
 a key, the tick fails with the reason and the remedy, once, through the
-failure marker; beside keyed projects, the table is partial and the line and
-the ledger's ``table_errors`` carry the reason. The readiness read runs once
+failure marker; beside keyed projects, the table is partial, the chat line
+names the project, and its log line and the ledger's ``table_errors`` carry
+the reason. The readiness read runs once
 per project that holds a pending cluster, each run with its own timeout, so a
 project the sandbox cannot finish leaves only its own clusters ungraded.
 
@@ -97,15 +104,24 @@ login's home, where the model cannot read them. Each run starts from an empty
 rollout record, so the progress section of a saved report is a first-run
 baseline, not a comparison with last week.
 
-Stdout is the chat message (``deliver: "chat"``): one line per report
-produced, naming the target version, the clusters pending it, how many the
-report graded blocked, ready and not graded and which are blocked, where the
-report is on the gateway pod, and when the next refresh is due; one line per
-version retired; one line when the version table was partial, with the
-reason per project; and one line when a tick fails. A quiet tick prints nothing, and
-nothing reaches chat. A failed tick's line says what happens next and the
-detail goes to ``logs/upgrade_readiness_watch.log`` under the agent home. Exit
-code is 0 on every path, a ledger or report that cannot be written included: a
+Stdout is the chat message (``deliver: "chat"``), in plain words with no
+path, exit code or internal term: per report produced, a bold headline
+saying how many pending clusters are not ready for the version yet (or how
+many are ready), one line per blocked cluster, up to
+``MAX_BLOCKED_CLUSTERS_SHOWN`` and fewer when the post would pass
+``CHAT_POST_MAX_BYTES``, naming the first thing that blocks it and, where its
+kind has one, the fix, how many more are ready or could not be fully
+checked, and the date the next report is due; per version
+retired, per version none of whose clusters could be read (or read in
+time), and when the version table was partial, a bold line saying so and
+what happens next; and one line when a tick fails. The reports come first,
+then the lines about reads that failed, then the notices. Every line has a
+technical twin (``*_LOG_LINE``): the pending clusters, the
+reasons and remedies per project, and the report's path on the gateway pod,
+written to ``logs/upgrade_readiness_watch.log`` under the agent home, and to
+stderr for a person running the watch by hand. A quiet tick prints nothing,
+and nothing reaches chat. A failed tick's line says what happens next and
+the detail goes to the same log. Exit code is 0 on every path, a ledger or report that cannot be written included: a
 non-zero exit made the scheduler post its own failure line in place of the
 tick's, and that line promises a retry, where a tick whose ledger did not save
 needs a person (it would report the same version as new again tomorrow).
@@ -189,8 +205,6 @@ ROSTER_SPELLING_DETAIL = (
 )
 PROJECTS_SEPARATOR = ","
 MANAGEMENT_PROJECT_ENV = "GCP_PROJECT_ID"
-PROFILES_DIR = "profiles"
-IDENTITY_PROJECT_KEY = "project"
 CONFIG_PROJECT_ARGV = ("gcloud", "config", "get-value", "project")
 PROJECT_LOOKUP_TIMEOUT_SECONDS = 30
 PROJECT_FLAG = "--project"
@@ -249,6 +263,10 @@ OUTPUT_FLAG = "--output"
 STATE_DIR_FLAG = "--state-dir"
 READINESS_FLAG = "--readiness"
 KUBECONFIG_DIR_FLAG = "--kubeconfig-dir"
+# The excluded clusters, whose versions the report still grades but whose
+# in-cluster reads it skips: the credential broker refuses their Kubernetes API
+# to every caller, this watch included (fleet_upgrade_report's flag of the name).
+READINESS_EXCLUDED_FLAG = "--scope-readiness-excluded-clusters"
 ENVELOPE_SENTINEL = "__UPGRADE_READINESS_WATCH_ENVELOPE__"
 ENVELOPE_EXIT_KEY = "exit"
 ENVELOPE_TABLES_KEY = "tables"
@@ -329,10 +347,11 @@ REMEDY_RETIRING_EXCLUDED = (
 )
 REMEDY_READ_ACCESS = INSTALL_REMEDY_PREFIX + "give the install read access to the project, " + ROSTER_REMEDY
 REMEDY_CAP = INSTALL_REMEDY_PREFIX + "raise spec.scope.maxProjects, " + ROSTER_REMEDY
-# A remedy states no cadence: the same detail reaches the partial line (posted
-# once per cause), the all-refused line and the readiness hop's ungraded line,
-# which repeats weekly once parked. So the text says what clears the cause and
-# that another outcome is named here, never when the line returns.
+# A remedy states no cadence: the same detail reaches the log lines of the
+# partial table (posted once per cause), the all-refused tick and the readiness
+# hop's ungraded version, which repeats weekly once parked. So the text says
+# what clears the cause and that another outcome is named there, never when
+# the line returns.
 REMEDY_UNRESOLVED = (
     "the reconcile has not resolved it yet; the next tick that does reads it; the project stays "
     "unread until a reconcile tick lists it, and another outcome the reconcile records for it is named here with its remedy"
@@ -496,6 +515,55 @@ MEMBER_KEY_SEPARATOR = "/"
 # fleet_upgrade_report.VERSION_RE, which every target_version the report prints
 # has matched; a ledger key that does not is not a version and names no directory.
 VERSION_KEY_RE = re.compile(r"^\d+\.\d+\.\d+(?:-gke\.\d+)?$")
+# What blocks a member, under its `readiness` object, as the chat line names it.
+PDBS_KEY = "pdbs"
+WEBHOOKS_KEY = "webhooks"
+MAINTENANCE_KEY = "maintenance"
+EXCLUSIONS_KEY = "exclusions"
+SKEW_KEY = "skew"
+POOLS_KEY = "pools"
+BLOCKING_KEY = "blocking"
+RULE_BLOCKING_KEY = "rule_blocking"
+PDB_KEY = "pdb"
+CONFIG_KEY = "config"
+NAME_KEY = "name"
+BLOCKS_KEY = "blocks"
+END_TIME_KEY = "end_time"
+VERDICT_KEY = "verdict"
+POOL_VERSION_KEY = "version"
+ENTRY_KEY = "entry"
+SKEW_VERDICT_BLOCKS = "blocks"
+# The upgrade failure catalogue's entry titles (docs/designs/upgrade-failure-catalogue.md):
+# what the chat line says blocks a cluster when a readiness rule does, and the weekly
+# review's finding titles (`upgrade_readiness_review.ENTRY_TITLES` is this table).
+ENTRY_TITLES = {
+    1: "A PodDisruptionBudget forbids the eviction",
+    2: "No spare capacity for the displaced pods",
+    3: "Every replica in one zone or on one node",
+    4: "Data on the node is gone",
+    5: "Maintenance window too short, or an exclusion ends mid-roll",
+    6: "A served API version is removed",
+    7: "A fail-closed webhook whose backend is not up",
+    8: "A default changes in the new minor",
+    9: "A feature is deprecated but still served",
+    10: "Add-on and client skew",
+    11: "The control plane is unreachable for minutes on a zonal cluster",
+    12: "A node label is removed",
+    13: "The container runtime changes",
+    14: "cgroup v2 under a runtime that cannot read it",
+    15: "The OOM killer starts killing the whole container",
+    16: "The network dataplane changes",
+    17: "A node networking agent fails on the new image",
+    18: "GPU driver mismatch",
+    19: "In-tree volumes lose their CSI path",
+    20: "Images on a retired registry",
+    21: "The load balancer's connection drain outlasts the node's deregistration wait",
+    22: "A Node object outlives its virtual machine",
+    23: "A control-plane upgrade or resize fails on regional compute capacity",
+    24: "A cluster held in a long reconcile",
+    25: "The target patch is withdrawn before the window",
+    26: "A known issue in an add-on at the target version",
+}
 
 # Ledger vocabulary.
 TARGETS_KEY = "targets"
@@ -510,7 +578,7 @@ LAST_TICK_KEY = "last_tick"
 TABLE_RUNS_KEY = "table_runs"
 READINESS_RUNS_KEY = "readiness_runs"
 # The last tick's version-table read errors, reason included, so a cause the
-# partial line posted once is readable afterwards.
+# partial table's log line said once is readable afterwards.
 TABLE_ERRORS_KEY = "table_errors"
 # The projects the watch last filed as outside the resolved scope, each with
 # the folders, organisations and selectors the declaration named then
@@ -547,6 +615,7 @@ ANNOUNCED_UNGRADED_KEY = "ungraded"
 # once.
 FAILURE_MARKER_FILE_NAME = "last-failure.txt"
 RECOVERED_LINE = "**The upgrade readiness check is running again.**"
+RECOVERED_LOG_LINE = "{prefix} watch: the tick runs again after a failure"
 DETAIL_KEY = "detail"
 ATTEMPTS_KEY = "attempts"
 # What an ungraded version's announcement is keyed on: each of its projects
@@ -560,14 +629,92 @@ UNGRADED_KIND_READS_FAILED = "reads failed"
 REASON_NEW = "new target version"
 REASON_REFRESH = "scheduled refresh"
 
-# Output.
+# Output. Chat reads plain words: a bold headline saying what happened, then
+# what happens next, with no path, exit code or internal term
+# (`FAILED_TICK_LINE` is the model). A line that carries detail has a
+# technical twin, a `*_LOG_LINE`: the pending clusters, the reasons and
+# remedies per project, and the report's path on this pod, written to
+# `WATCH_LOG_FILE` under the agent home (`script_log`) and to stderr.
 LINE_PREFIX = "upgrade readiness"
-RETIRED_LINE = "{prefix}: {version} is no longer pending on any cluster; retired from the watch"
-REPORT_LINE = (
+RETIRED_LOG_LINE = "{prefix}: {version} is no longer pending on any cluster; retired from the watch"
+REPORT_LOG_LINE = (
     "{prefix}: {reason} {version}, {pending} cluster(s) pending ({names}): {blocked} blocked{blocked_names}, "
     "{ready} ready{ungraded}; report on the gateway pod at {path}; next refresh after {next_date}"
 )
 BLOCKED_NAMES = " ({names})"
+RETIRED_LINE = "**No cluster is due for GKE {version} any more.** The upgrade readiness check stops tracking it."
+# A report in chat: what cannot upgrade, one line per blocked cluster, the rest
+# as counts, and the date of the next report. A cluster is named as the old
+# line named it, by its name alone, unless the lines shown repeat the name.
+# The headline says "not ready", the report's verdict: a PodDisruptionBudget
+# holds a surge upgrade's drain for up to an hour per node before the pod is
+# removed anyway, and an exclusion holds only the automatic upgrade, so
+# "can't upgrade" would be false for them.
+REPORT_BLOCKED_HEADLINE = "**{clusters} {verb} ready for GKE {version} yet.**"
+REPORT_READY_HEADLINE = "**{clusters} {verb} ready for GKE {version}.**"
+# Nothing blocked, but not every cluster checked: a reader who stops at the bold line sees both.
+REPORT_READY_UNCHECKED_HEADLINE = "**{clusters} {verb} ready for GKE {version}, and {unchecked} couldn't be fully checked.**"
+REPORT_UNCHECKED_HEADLINE = "**{clusters} couldn't be fully checked for GKE {version}.**"
+REPORT_MORE_READY = "{count} more {verb} ready."
+REPORT_UNCHECKED = "{clusters} couldn't be fully checked."
+# Due, not promised: a tick that runs late, or a roster entry that is not daily, reports later.
+REPORT_NEXT = "The next report is due on {date}."
+# A blocked cluster's line names the first thing that blocks it, in the order
+# the report grades them (budgets, webhooks, exclusions, pool skew, the
+# readiness rules), with a short fix where the kind has one. A rule's blocker
+# is named by its catalogue entry's title; its fix depends on the finding,
+# which the saved report holds. A name the report carries, often one a tenant
+# wrote, is put on one line, cut to `CHAT_NAME_MAX_CHARS` and set as code, so
+# no Markdown in it (a link, emphasis) renders in the post.
+MAX_BLOCKED_CLUSTERS_SHOWN = 5
+BLOCKED_CLUSTER_LINE = "- {cluster}: {reason}"
+BLOCKED_CLUSTER_BARE = "- {cluster}"
+BLOCKED_CLUSTERS_MORE = "- and {count} more"
+# A cluster name the lines shown repeat is told apart by its project, and by its
+# location as well where two clusters of one project share it: GKE keeps a
+# cluster name unique only within one project and location. The location reads
+# as the partial line names one ("p1 in europe-west1").
+CLUSTER_IN_PROJECT = "{cluster} in {project}"
+CLUSTER_IN_LOCATION = "{cluster} in {project} in {location}"
+BLOCKER_BUDGET = "PodDisruptionBudget {pdb} allows no evictions. Fix: let it evict at least one pod."
+BLOCKER_WEBHOOK = (
+    "admission webhook {config} fails closed and its backend is unreachable. "
+    "Fix: restore the backend, or set its failurePolicy to Ignore if it is not a security control."
+)
+BLOCKER_EXCLUSION = "maintenance exclusion {name} holds upgrades{until}. Fix: end it early if the freeze is over."
+BLOCKER_EXCLUSION_UNTIL = " until {date}"
+BLOCKER_SKEW = "node pool {pool} ({version}) is too far behind. Fix: upgrade the node pool first."
+BLOCKER_RULE = "{title}."
+BLOCKER_RULE_UNTITLED = "a readiness rule blocks it."
+BLOCKER_MORE = " Plus {count} more {noun}."
+CHAT_NAME_MAX_CHARS = 60
+ELLIPSIS = "…"
+CODE_SPAN = "`{text}`"
+BACKTICK = "`"
+# Counted nouns, singular and plural, as chat reads them ("1 cluster", "3 clusters").
+COUNTED = "{count} {noun}"
+CLUSTER_FORMS = ("cluster", "clusters")
+PROBLEM_FORMS = ("problem", "problems")
+TIME_FORMS = ("time", "times")
+BE_FORMS = ("is", "are")
+NOT_BE_FORMS = ("isn't", "aren't")
+# A date as chat reads it: the month's name and the day, and the year when it is not this one.
+PLAIN_DATE = "{month} {day}"
+PLAIN_DATE_WITH_YEAR = "{date}, {year}"
+MONTH_NAME_FORMAT = "%B"
+# The lines of one tick are one chat post; a blank line keeps each apart. A dry
+# run's lines are for the person running it, one per line, as before. Within a
+# line, its own lines and its sentences.
+CHAT_ITEM_SEPARATOR = "\n\n"
+DRY_RUN_LINE_SEPARATOR = "\n"
+MESSAGE_LINE_SEPARATOR = "\n"
+SENTENCE_SEPARATOR = " "
+WORD_SEPARATOR = " "
+# The gateway posts a notify longer than this in pieces, the rest as replies in
+# a thread (`discordChunk` in a2a/gateway/relay.go, which `chatChunks` counts in
+# bytes), so the reports show fewer blocked clusters each until the post fits.
+CHAT_POST_MAX_BYTES = 1900
+TEXT_ENCODING = "utf-8"
 # A failed tick posts one plain line: what did not happen, why, and what
 # happens next. The exception and its text go to `WATCH_LOG_FILE` under the
 # agent home (`script_log`), and to stderr for a person running it by hand;
@@ -609,25 +756,50 @@ FAILED_REASONS_NEED_ADMIN = frozenset(
 FAILED_LINE = "{prefix} watch: {what} failed: {detail}"
 FAILED_WHAT_TICK = "the tick"
 FAILED_WHAT_WRITE = "writing the ledger or the report"
-PARTIAL_LINE = (
+PARTIAL_LOG_LINE = (
     "{prefix} watch: the version table was partial ({errors} read error(s), exit {code}): {reasons}; a version is retired only once "
     "every project that pends it has been read, or a readiness run has listed every cluster pending it as no longer below it"
 )
-# One reason per project the read errors name, so the line says what went
-# wrong where; the announcement stays keyed on the kinds (and, for a refusal, on
-# the project and its cause), so the other reasons are the day's.
+# One reason per place the read errors name (a project, or a location of one
+# whose server config failed), so the log line says what went wrong where; the
+# announcement stays keyed on the kinds (and, for a refusal, on the project and
+# its cause), so the other reasons are the day's.
 PARTIAL_REASON = "{project}: {message}"
 REASONS_SEPARATOR = "; "
-PARTIAL_CLEARED_LINE = "{prefix} watch: the version table reads every project again"
+PARTIAL_CLEARED_LOG_LINE = "{prefix} watch: the version table reads every project again"
+# The partial table in chat names the projects, and the locations of others,
+# it did not read (`unread_places`); the read under spec.mode: next that names
+# no member project is the install's scope.
+PARTIAL_LINE = (
+    "**The upgrade readiness check couldn't read part of the fleet today.** Not read: {names}. "
+    "The clusters there keep any earlier results until it reads them again. {next}"
+)
+PARTIAL_SCOPE_GAP_NAME = "the install's declared scope"
+# A read error with a location is that location's, not the whole project's
+# (`place_of`), in chat and in the log line alike.
+PARTIAL_LOCATION_NAME = "{project} in {location}"
+PARTIAL_CLEARED_LINE = "**The upgrade readiness check can read the whole fleet again.**"
+# What happens after a read that failed: a person acts first, for a refusal no
+# retry clears, a project number that does not resolve or a resolved scope
+# the install cannot use (as for a scope render this pod cannot read), else
+# the watch tries again (`next_attempt`); either way the log has the detail.
+DETAILS_IN_LOG = "The details are in the agent's log."
+NEEDS_ADMIN_FIRST = "An admin needs to fix this first; the details are in the agent's log."
+RETRY_THEN_LOG = "{next} " + DETAILS_IN_LOG
 DRY_RUN_WOULD_RETIRE = "dry run: would retire {version} (no cluster is pending it)"
-UNGRADED_LINE = (
+UNGRADED_LOG_LINE = (
     "{prefix}: {reason} {version}, {pending} cluster(s) pending ({names}): none graded ({detail}); "
     "report on the gateway pod at {path}; retrying tomorrow"
 )
-NOT_RUN_LINE = (
+NOT_RUN_LOG_LINE = (
     "{prefix}: {reason} {version}, {pending} cluster(s) pending ({names}): not run to completion; the tick budget "
     "was spent before {projects} finished; retried tomorrow, starting there"
 )
+CLUSTERS_DUE_ONE = "the cluster due for GKE {version}"
+CLUSTERS_DUE_MANY = "the {count} clusters due for GKE {version}"
+UNGRADED_LINE = "**The upgrade readiness check couldn't read {due}.** {next}"
+UNGRADED_PARKED_NEXT = "It has failed {times} in a row, so it waits until {date} to try again. " + DETAILS_IN_LOG
+NOT_RUN_LINE = "**The upgrade readiness check ran out of time before it read {due}.** {next} Next time it starts with {projects}."
 UNKNOWN_COUNT = ", {count} unknown"
 # The two lists under the Markdown's tables: reads whose member is not graded (the first read,
 # the credentials, a project or a location), and the webhook read's rows, whose member is graded
@@ -637,7 +809,7 @@ WEBHOOK_READ_ROWS_HEADING = "Webhook reads that failed during this run; each mem
 UNREAD_COUNT = ", {count} not read"
 READS_FAILED_DETAIL = "their kubectl read failed or the run returned nothing for them"
 UNGRADED_ATTEMPTS_BEFORE_WEEKLY = 3
-UNGRADED_PARKED_LINE = (
+UNGRADED_PARKED_LOG_LINE = (
     "{prefix}: {reason} {version}, {pending} cluster(s) pending ({names}): none graded ({detail}); "
     "not graded on {attempts} consecutive attempt(s); report on the gateway pod at {path}; next attempt at the weekly refresh"
 )
@@ -669,6 +841,10 @@ ERROR_KIND_KEY = "kind"
 ERROR_KIND_LISTING = "listing failed"
 ERROR_KIND_SERVER_CONFIG = "server config failed"
 ERROR_KIND_READ = "read failed"
+# Under spec.mode: next, a resolved scope that names no member (missing,
+# unparseable, too-large or error) leaves the member projects out of the roster
+# (#5621). The table is then partial, not complete, so nothing is retired.
+ERROR_KIND_RESOLVED_SCOPE_UNREAD = "resolved scope unreadable"
 # Each entry of an ungraded announcement's signature: a project and the kind
 # of its failure.
 SIGNATURE_PAIR_FIELDS = (MEMBER_ID_KEYS[0], ERROR_KIND_KEY)
@@ -688,9 +864,9 @@ class ReportRefused(RuntimeError):
     went (``refusal_detail`` knows the four), as against a sandbox that
     failed or a usage error this job does not know, which stay the plain
     failure. Its text is the reason in the install's terms with the remedy
-    for its cause, composed once (``refusal_detail``) so the partial line,
-    the ungraded line and the tick's failure line all say the same thing and
-    none relays the remedy the script wrote for an agent; ``cause`` is what
+    for its cause, composed once (``refusal_detail``) so the log lines of the
+    partial table, the ungraded version and the failed tick all say the same
+    thing and none relays the remedy the script wrote for an agent; ``cause`` is what
     the announcements key it on, so a changed cause is a new line, and a
     remedy that changes within one cause is not.
     ``signature`` is set where one refusal stands for a whole tick
@@ -797,45 +973,79 @@ def watch_home() -> Path:
 # --- which projects ----------------------------------------------------------
 
 
-def roster_projects() -> set[str]:
-    """The projects the Cluster Agent profiles' identities name, as
-    stall_watch.py reads them; a profile whose identity cannot be read names none."""
-    from cluster_agent_profile import RESERVED_PROFILES, read_cluster_identity  # lazy, as in stall_watch
-
-    base = Path(gitops_workspace.agent_home()) / PROFILES_DIR
-    if not base.is_dir():
-        return set()
-    projects: set[str] = set()
-    for home in base.iterdir():
-        if home.name in RESERVED_PROFILES or home.name.startswith(".") or not home.is_dir():
-            continue
-        try:
-            identity = read_cluster_identity(home)
-        except Exception:  # noqa: BLE001 - any unreadable file is an absent identity
-            identity = None
-        # Stripped as every other roster source is, so the spelling check sees one shape.
-        project = str((identity or {}).get(IDENTITY_PROJECT_KEY) or "").strip()
-        if project:
-            projects.add(project)
-    return projects
+def explicit_projects() -> list[str]:
+    """``UPGRADE_READINESS_PROJECTS``, stripped and sorted: when set, the whole roster."""
+    return sorted({p.strip() for p in os.environ.get(PROJECTS_ENV, "").split(PROJECTS_SEPARATOR) if p.strip()})
 
 
-def projects() -> list[str]:
+def read_cluster_scope() -> fleet_scope_targets.ScopeClusters:
+    """`fleet_scope_targets.list_scope_clusters` on this pod. Under spec.mode:
+    next it reads the operator's scope render, and a render that cannot be
+    read is the same fault ``declared_scope`` reports, not a generic one."""
+    try:
+        return fleet_scope_targets.list_scope_clusters(gitops_workspace.agent_home())
+    except fleet_scope_targets.ScopeRenderUnreadable as exc:
+        raise ScopeUnreadable(SCOPE_UNREADABLE_DETAIL.format(error=exc)) from None
+
+
+def cluster_scope() -> fleet_scope_targets.ScopeClusters | None:
+    """The tick's one read of the fleet's cluster lists, which the roster and
+    ``resolved_scope_gap`` both take, so the two cannot see different
+    snapshots of a resolved scope the publisher rewrites mid-tick; None when
+    ``UPGRADE_READINESS_PROJECTS`` names the roster, which reads neither."""
+    return None if explicit_projects() else read_cluster_scope()
+
+
+def roster_projects(scope: fleet_scope_targets.ScopeClusters | None = None) -> set[str]:
+    """The projects `fleet_scope_targets.list_scope_clusters` names (``scope``,
+    else read now): outside
+    spec.mode: next the Cluster Agent profiles' identities, as stall_watch.py
+    reads them (a profile whose identity cannot be read names none); under it
+    every project the resolved scope names, a member nothing listed included,
+    since the report lists each project's clusters itself and records the one
+    it cannot read. Stripped, as every other roster source is, so the
+    spelling check sees one shape."""
+    if scope is None:
+        scope = read_cluster_scope()
+    return {entry.project.strip() for entry in scope.projects
+            if entry.project.strip() and entry.project != fleet_scope_targets.UNRESOLVED_SCOPE_ROW}
+
+
+def resolved_scope_gap(scope: fleet_scope_targets.ScopeClusters | None = None) -> dict | None:
+    """A read error for the member projects an unusable resolved scope leaves
+    out of the roster under spec.mode: next, or None. Without it the table of
+    the live projects alone reads as complete, and every version only member
+    clusters pend would be retired, then come back as new once the document
+    returns. ``scope`` is the read the roster was built from (else read now);
+    an explicit ``UPGRADE_READINESS_PROJECTS`` roster ignores the resolved
+    scope, so it has no gap."""
+    if explicit_projects():
+        return None
+    if scope is None:
+        scope = read_cluster_scope()
+    if not scope.next_mode or not any(e.project == fleet_scope_targets.UNRESOLVED_SCOPE_ROW for e in scope.projects):
+        return None
+    return {MEMBER_ID_KEYS[0]: fleet_scope_targets.UNRESOLVED_SCOPE_ROW, MEMBER_ID_KEYS[1]: None,
+            ERROR_KIND_KEY: ERROR_KIND_RESOLVED_SCOPE_UNREAD, MESSAGE_KEY: scope.note or "the resolved scope names no member project"}
+
+
+def projects(scope: fleet_scope_targets.ScopeClusters | None = None) -> list[str]:
     """The roster, every source of it held to the grammar the refusal parser
     reads (``ROSTER_SPELLING_REFUSED``): a spelling that cannot be a project
-    fails the tick with its remedy before the report is asked for it."""
-    names = roster_names()
+    fails the tick with its remedy before the report is asked for it.
+    ``scope`` is the tick's ``cluster_scope`` read, else read when needed."""
+    names = roster_names(scope)
     refused = [p for p in names if ROSTER_SPELLING_REFUSED.search(p)]
     if refused:
         raise RosterMisspelled(ROSTER_SPELLING_DETAIL.format(spellings=shown_names([repr(p) for p in refused])))
     return names
 
 
-def roster_names() -> list[str]:
-    explicit = [p.strip() for p in os.environ.get(PROJECTS_ENV, "").split(PROJECTS_SEPARATOR) if p.strip()]
+def roster_names(scope: fleet_scope_targets.ScopeClusters | None = None) -> list[str]:
+    explicit = explicit_projects()
     if explicit:
-        return sorted(set(explicit))
-    found = roster_projects()
+        return explicit
+    found = roster_projects(scope)
     management = os.environ.get(MANAGEMENT_PROJECT_ENV, "").strip()
     if management:
         found.add(management)
@@ -1044,10 +1254,11 @@ def scope_flags(scope: fleet_scope_targets.ScopeTargets | None) -> list[str]:
     stdin, beside both scripts' sources."""
     if scope is None:
         return []
-    # No --scope-exclude-clusters, on purpose: the watch's report covers the
-    # clusters spec.scope.exclude.clusters excludes, one of the reads the CRD
-    # field names as still covering them (#3081); the report enumerates by
-    # project, so the scope goes without its cluster exclusion.
+    # No --scope-exclude-clusters, on purpose: the watch's report still lists
+    # and grades the versions of the clusters spec.scope.exclude.clusters
+    # excludes, through control-plane reads (#3081, narrowed by #3461); the
+    # report enumerates by project, so the scope goes without its cluster
+    # exclusion, and report_argv names them for the in-cluster reads it skips.
     return list(dataclasses.replace(scope, excluded_clusters=()).collector_argv())
 
 
@@ -1055,6 +1266,9 @@ def report_argv(names: list[str], readiness: bool, scope: fleet_scope_targets.Sc
     argv = project_flags(names) + scope_flags(scope)
     if readiness:
         argv += [READINESS_FLAG, KUBECONFIG_DIR_FLAG, SANDBOX_KUBECONFIG_DIR]
+        if scope is not None and scope.excluded_clusters:
+            argv += [READINESS_EXCLUDED_FLAG, ",".join(
+                fleet_scope_args.format_cluster_ref(*triple) for triple in scope.excluded_clusters)]
     return argv
 
 
@@ -1371,15 +1585,25 @@ def prune_read_projects(ledger: dict, pending: dict[str, list[str]], names: list
         entry[PENDING_KEY] = [key for key in entry.get(PENDING_KEY) or [] if not settled(key) or key in still]
 
 
-def carry_forward_unlisted(pending: dict[str, list[str]], ledger: dict, read_errors: list) -> None:
+def carry_forward_unlisted(
+    pending: dict[str, list[str]], ledger: dict, read_errors: list, names: list[str] | None = None, ids: dict[str, str] | None = None
+) -> None:
     """A project whose ``clusters list`` failed (an error with no location),
     or a location whose ``get-server-config`` failed (an error with a location
     and no cluster, which leaves its clusters with no target), contributed no
     pending members, so those clusters would drop out of every version's
     pending set and rejoin a week later under a version already recorded.
     Keep them pending from the ledger instead; the readiness run then counts
-    them as not read, and a version with nothing graded is not recorded."""
-    unlisted = {error.get(MEMBER_ID_KEYS[0]) for error in read_errors if error.get(MEMBER_ID_KEYS[0]) and not error.get(MEMBER_ID_KEYS[1])}
+    them as not read, and a version with nothing graded is not recorded.
+    Under spec.mode: next an unusable resolved scope (``resolved_scope_gap``'s
+    row) leaves the member projects out of ``names`` (the roster, by its
+    spellings) without naming them, so every project outside it is unlisted."""
+    unlisted = unlisted_projects(read_errors)
+    roster = {canonical_project(name, ids or {}) for name in names or []}
+
+    def held(project: str) -> bool:
+        return project in unlisted or (fleet_scope_targets.UNRESOLVED_SCOPE_ROW in unlisted and project not in roster)
+
     unconfigured = {
         (error.get(MEMBER_ID_KEYS[0]), error.get(MEMBER_ID_KEYS[1]))
         for error in read_errors
@@ -1390,7 +1614,7 @@ def carry_forward_unlisted(pending: dict[str, list[str]], ledger: dict, read_err
     for version, entry in ledger[TARGETS_KEY].items():
         kept = [
             key for key in entry.get(PENDING_KEY) or []
-            if project_of(key) in unlisted or tuple(key.split(MEMBER_KEY_SEPARATOR)[:2]) in unconfigured
+            if held(project_of(key)) or tuple(key.split(MEMBER_KEY_SEPARATOR)[:2]) in unconfigured
         ]
         if kept:
             merged = sorted(set(pending.get(version, [])) | set(kept))
@@ -1815,7 +2039,8 @@ def readiness_by_project(
     named again in the fourth with its cause, its own kind for the ungraded announcement,
     so a refusal that stands is posted once, then on the weekly cadence an
     unreachable cluster earns (``UNGRADED_ATTEMPTS_BEFORE_WEEKLY``: the
-    condition needs the operator, and the weekly line carries the remedy),
+    condition needs the operator, so the weekly line asks for one, and its
+    log line carries the remedy),
     and a sandbox that then fails is still news. All are read errors in the
     envelope, so the report names them.
     ``last_runs`` is stamped for a run that completed or hit its own cap, so
@@ -1887,14 +2112,219 @@ def cluster_names(clusters: list[str]) -> str:
     return shown_names([key.rsplit(MEMBER_KEY_SEPARATOR, 1)[-1] for key in clusters])
 
 
+def place_of(error: dict) -> str:
+    """Where a read error is: its project, or a location of it when the read
+    that failed was the location's (a server config)."""
+    project = str(error.get(MEMBER_ID_KEYS[0]) or NONE_WORD)
+    location = error.get(MEMBER_ID_KEYS[1])
+    return PARTIAL_LOCATION_NAME.format(project=project, location=location) if location else project
+
+
 def error_reasons(read_errors: list) -> str:
-    """One reason per project the read errors name, the first recorded, in
-    project order: what the partial line says went wrong where."""
+    """One reason per place the read errors name, the first recorded, in
+    order: what the partial log line says went wrong where."""
     reasons: dict[str, str] = {}
     for error in read_errors:
-        project = str(error.get(MEMBER_ID_KEYS[0]) or NONE_WORD)
-        reasons.setdefault(project, str(error.get(MESSAGE_KEY) or error_kind(error)))
-    return shown_names([PARTIAL_REASON.format(project=project, message=reasons[project]) for project in sorted(reasons)], REASONS_SEPARATOR)
+        reasons.setdefault(place_of(error), str(error.get(MESSAGE_KEY) or error_kind(error)))
+    return shown_names([PARTIAL_REASON.format(project=place, message=reasons[place]) for place in sorted(reasons)], REASONS_SEPARATOR)
+
+
+# --- what chat reads ---------------------------------------------------------
+
+
+def plural(count: int, forms: tuple[str, str]) -> str:
+    return forms[0] if count == 1 else forms[1]
+
+
+def counted(count: int, forms: tuple[str, str]) -> str:
+    return COUNTED.format(count=count, noun=plural(count, forms))
+
+
+def plain_date(moment: datetime, now: datetime) -> str:
+    """A date as chat reads it, in UTC as the tick counts days: "November 27",
+    with the year when it is not this one."""
+    moment = moment.astimezone(timezone.utc)
+    text = PLAIN_DATE.format(month=moment.strftime(MONTH_NAME_FORMAT), day=moment.day)
+    return text if moment.year == now.year else PLAIN_DATE_WITH_YEAR.format(date=text, year=moment.year)
+
+
+def clip_text(value: object, limit: int) -> str:
+    """``value`` on one line, cut to ``limit`` characters with an ellipsis."""
+    text = WORD_SEPARATOR.join(str(value or "").split())
+    return text if len(text) <= limit else text[: limit - len(ELLIPSIS)].rstrip() + ELLIPSIS
+
+
+def chat_name(value: object) -> str:
+    """A name the report carries, often one a tenant wrote, as chat shows it:
+    on one line, cut to `CHAT_NAME_MAX_CHARS`, and set as code with any
+    backtick dropped, so it cannot break the message's lines or render as a
+    link or emphasis."""
+    text = clip_text(str(value or "").replace(BACKTICK, ""), CHAT_NAME_MAX_CHARS)
+    return CODE_SPAN.format(text=text) if text else text
+
+
+def clusters_due(count: int, version: str) -> str:
+    return CLUSTERS_DUE_ONE.format(version=version) if count == 1 else CLUSTERS_DUE_MANY.format(count=count, version=version)
+
+
+def chat_project_names(projects: list[str]) -> str:
+    """Projects as chat names them, the first few and a count of the rest; the
+    read that names no member project under spec.mode: next is the scope's."""
+    return shown_names([PARTIAL_SCOPE_GAP_NAME if p == fleet_scope_targets.UNRESOLVED_SCOPE_ROW else p for p in projects])
+
+
+def unread_places(read_errors: list) -> list[str]:
+    """What the version table did not read, as chat names it: each project with
+    a read error of its own, then each location of another project whose read
+    failed (a server config), in project order; the scope's gap is named as
+    the scope (`chat_project_names`)."""
+    whole = {place_of(e) for e in read_errors if not e.get(MEMBER_ID_KEYS[1])}
+    located = {place_of(e) for e in read_errors if e.get(MEMBER_ID_KEYS[1]) and str(e.get(MEMBER_ID_KEYS[0])) not in whole}
+    return sorted(whole) + sorted(located)
+
+
+def refusals_need_admin(causes) -> bool:
+    """Whether a refusal cause among ``causes`` waits on a person (`REFUSAL_CAUSES_THAT_CLEAR`)."""
+    return any(cause not in REFUSAL_CAUSES_THAT_CLEAR for cause in causes)
+
+
+def errors_need_admin(read_errors: list) -> bool:
+    """Whether a read error waits on a person: a refusal no retry clears, a
+    project number that does not resolve, or a resolved scope the install
+    cannot use, as the failed tick's line decides for its own causes."""
+    refused_head = ERROR_KIND_REFUSED.format(cause="")
+    kinds = [error_kind(error) for error in read_errors]
+    causes = [kind[len(refused_head):] for kind in kinds if kind.startswith(refused_head)]
+    return bool({ERROR_KIND_UNRESOLVED, ERROR_KIND_RESOLVED_SCOPE_UNREAD} & set(kinds)) or refusals_need_admin(causes)
+
+
+def failure_next(admin: bool) -> str:
+    """What chat says follows a read that failed: a person acts, or the watch tries again."""
+    return NEEDS_ADMIN_FIRST if admin else RETRY_THEN_LOG.format(next=next_attempt(False))
+
+
+def dict_items(value: object) -> list[dict]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def dict_of(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def blocker_reasons(readiness: dict, now: datetime) -> list[str]:
+    """What blocks a member, as chat says it, in the order the report grades it."""
+    reasons = [BLOCKER_BUDGET.format(pdb=chat_name(budget.get(PDB_KEY))) for budget in dict_items(dict_of(readiness.get(PDBS_KEY)).get(BLOCKING_KEY))]
+    reasons += [
+        BLOCKER_WEBHOOK.format(config=chat_name(hook.get(CONFIG_KEY) or hook.get(NAME_KEY)))
+        for hook in dict_items(dict_of(readiness.get(WEBHOOKS_KEY)).get(BLOCKING_KEY))
+    ]
+    for exclusion in dict_items(dict_of(readiness.get(MAINTENANCE_KEY)).get(EXCLUSIONS_KEY)):
+        if exclusion.get(BLOCKS_KEY) is True:
+            end = parse_iso(exclusion.get(END_TIME_KEY))
+            until = BLOCKER_EXCLUSION_UNTIL.format(date=plain_date(end, now)) if end else ""
+            reasons.append(BLOCKER_EXCLUSION.format(name=chat_name(exclusion.get(NAME_KEY)), until=until))
+    reasons += [
+        BLOCKER_SKEW.format(pool=chat_name(pool.get(NAME_KEY)), version=clip_text(pool.get(POOL_VERSION_KEY), CHAT_NAME_MAX_CHARS))
+        for pool in dict_items(dict_of(readiness.get(SKEW_KEY)).get(POOLS_KEY))
+        if pool.get(VERDICT_KEY) == SKEW_VERDICT_BLOCKS
+    ]
+    for item in dict_items(readiness.get(RULE_BLOCKING_KEY)):
+        entry = item.get(ENTRY_KEY)
+        title = ENTRY_TITLES.get(entry) if isinstance(entry, int) and not isinstance(entry, bool) else None
+        reasons.append(BLOCKER_RULE.format(title=title) if title else BLOCKER_RULE_UNTITLED)
+    return reasons
+
+
+def blocked_cluster_line(cluster: str, member: dict | None, now: datetime) -> str:
+    """A blocked cluster's chat line: its name as shown, its first blocker with
+    the fix, and how many more block it."""
+    reasons = blocker_reasons(dict_of(dict_of(member).get(READINESS_KEY)), now)
+    if not reasons:
+        return BLOCKED_CLUSTER_BARE.format(cluster=cluster)
+    more = len(reasons) - 1
+    reason = reasons[0] + (BLOCKER_MORE.format(count=more, noun=plural(more, PROBLEM_FORMS)) if more else "")
+    return BLOCKED_CLUSTER_LINE.format(cluster=cluster, reason=reason)
+
+
+def shown_clusters(keys: list[str]) -> list[str]:
+    """The clusters as a message names them: by name, by name and project
+    where a name repeats among them, and by name, project and location where
+    two clusters of one project share a name."""
+    names = [key.rsplit(MEMBER_KEY_SEPARATOR, 1)[-1] for key in keys]
+    in_project = [(project_of(key), name) for key, name in zip(keys, names)]
+    return [
+        CLUSTER_IN_LOCATION.format(cluster=name, project=project, location=key.split(MEMBER_KEY_SEPARATOR)[1]) if in_project.count((project, name)) > 1
+        else CLUSTER_IN_PROJECT.format(cluster=name, project=project) if names.count(name) > 1
+        else name
+        for key, (project, name) in zip(keys, in_project)
+    ]
+
+
+@dataclasses.dataclass(frozen=True)
+class Report:
+    """One version's report as chat says it: ``verdicts`` is
+    `readiness_verdicts`' blocked, ready, unknown and unread among its pending
+    clusters, ``report`` the merged readiness report that holds their members,
+    and ``failed`` whether a project's readiness run failed, whose detail is in
+    the log."""
+
+    version: str
+    verdicts: tuple[list[str], list[str], list[str], list[str]]
+    report: dict
+    next_report: datetime
+    failed: bool
+
+
+def report_message(entry: Report, now: datetime, shown: int = MAX_BLOCKED_CLUSTERS_SHOWN) -> str:
+    """A report's chat message: what is not ready for the version and why, the
+    rest as counts, and the date the next report is due; ``shown`` is how many
+    blocked clusters get a line (`fit_post`)."""
+    version, report = entry.version, entry.report
+    blocked, ready, unknown, unread = entry.verdicts
+    unchecked = len(unknown) + len(unread)
+    lines: list[str] = []
+    tail: list[str] = []
+    if blocked:
+        lines.append(REPORT_BLOCKED_HEADLINE.format(clusters=counted(len(blocked), CLUSTER_FORMS), verb=plural(len(blocked), NOT_BE_FORMS), version=version))
+        members = {member_key(m): m for m in dict_items(report.get(MEMBERS_KEY))}
+        keys = blocked[:shown]
+        lines += [blocked_cluster_line(name, members.get(key), now) for key, name in zip(keys, shown_clusters(keys))]
+        if keys and len(blocked) > len(keys):
+            lines.append(BLOCKED_CLUSTERS_MORE.format(count=len(blocked) - len(keys)))
+        if ready:
+            tail.append(REPORT_MORE_READY.format(count=len(ready), verb=plural(len(ready), BE_FORMS)))
+    elif ready and unchecked:
+        lines.append(
+            REPORT_READY_UNCHECKED_HEADLINE.format(clusters=counted(len(ready), CLUSTER_FORMS), verb=plural(len(ready), BE_FORMS), version=version, unchecked=unchecked)
+        )
+        unchecked = 0
+    elif ready:
+        lines.append(REPORT_READY_HEADLINE.format(clusters=counted(len(ready), CLUSTER_FORMS), verb=plural(len(ready), BE_FORMS), version=version))
+    else:
+        lines.append(REPORT_UNCHECKED_HEADLINE.format(clusters=counted(unchecked, CLUSTER_FORMS), version=version))
+        unchecked = 0
+    if unchecked:
+        tail.append(REPORT_UNCHECKED.format(clusters=counted(unchecked, CLUSTER_FORMS)))
+    tail.append(REPORT_NEXT.format(date=plain_date(entry.next_report, now)))
+    if entry.failed:
+        tail.append(DETAILS_IN_LOG)
+    return MESSAGE_LINE_SEPARATOR.join(lines + [SENTENCE_SEPARATOR.join(tail)])
+
+
+def fit_post(reports: list[Report], failures: list[str], notices: list[str], now: datetime) -> list[str]:
+    """One tick's chat lines in the order a reader needs them: the reports, a
+    version with blocked clusters first, then the lines about reads that
+    failed, then the notices (retired, read again, running again). Each report
+    shows as many blocked clusters, up to `MAX_BLOCKED_CLUSTERS_SHOWN`, as keep
+    the whole post within `CHAT_POST_MAX_BYTES`; past that its headline and
+    counts stand alone."""
+    ordered = sorted(reports, key=lambda entry: not entry.verdicts[0])
+    shown = MAX_BLOCKED_CLUSTERS_SHOWN
+    while True:
+        post = [report_message(entry, now, shown) for entry in ordered] + failures + notices
+        if not shown or len(CHAT_ITEM_SEPARATOR.join(post).encode(TEXT_ENCODING)) <= CHAT_POST_MAX_BYTES:
+            return post
+        shown -= 1
 
 
 def signature_pairs(kinds: dict[str, str]) -> list[list[str]]:
@@ -2118,11 +2548,12 @@ def clear_failure_marker(home: Path) -> bool:
 # --- the tick --------------------------------------------------------------
 
 
-def tick(dry_run: bool = False) -> list[str]:
+def tick(dry_run: bool = False) -> tuple[list[str], list[str]]:
     """One tick: the ledger loaded, the sweep run on it, and the standing-outside
     record and the ids it learned kept when the sweep fails (``keep_standing``),
     at whichever step it failed, since the hops file the record as they go and
-    a failed tick writes nothing else of the ledger. A dry run changes nothing."""
+    a failed tick writes nothing else of the ledger. Returns the chat lines and
+    their log lines (``sweep``). A dry run changes nothing."""
     started = time.monotonic()
     home = watch_home()
     ledger_path = home / LEDGER_FILE_NAME
@@ -2138,20 +2569,27 @@ def tick(dry_run: bool = False) -> list[str]:
         raise
 
 
-def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
+def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> tuple[list[str], list[str]]:
     """The tick's work on the ledger ``tick`` loaded: the version table, what
     is due, the readiness runs, the reports and the ledger's save. ``started``
     is the tick's first ``time.monotonic`` instant, which the budget counts
-    from. Raises out with the ledger unsaved when a step fails; ``tick`` keeps
-    the standing-outside record and the learned ids then."""
+    from. Returns what chat reads and the technical lines for the log, each
+    chat line that carries detail with its ``*_LOG_LINE``; a dry run's lines
+    are all chat's. Raises out with the ledger unsaved when a step fails;
+    ``tick`` keeps the standing-outside record and the learned ids then."""
     now = now_utc()
     days = refresh_days()
     ledger_path = home / LEDGER_FILE_NAME
     standing = ledger[STANDING_OUTSIDE_KEY]
     scope = declared_scope()
-    names = projects()
+    # One read of the cluster lists for the roster and its gap check (#5621).
+    cluster_lists = cluster_scope()
+    names = projects(cluster_lists)
     deadline = started + TICK_BUDGET_SECONDS
     versions = versions_by_project(names, started + TABLE_BUDGET_SECONDS, ledger, now, scope, standing)
+    gap = resolved_scope_gap(cluster_lists)
+    if gap is not None:
+        versions[ENVELOPE_REPORT_KEY][ERRORS_KEY].append(gap)
     canonicalise_projects(versions[ENVELOPE_REPORT_KEY], ledger[PROJECT_IDS_KEY])
     read_errors = versions[ENVELOPE_REPORT_KEY].get(ERRORS_KEY) or []
     # A table is partial when a read failed; the script's exit code alone (it
@@ -2159,7 +2597,7 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
     complete = not read_errors
     pending = pending_targets(versions[ENVELOPE_REPORT_KEY], ledger[PROJECT_IDS_KEY])
     prune_read_projects(ledger, pending, names, read_errors, ledger[PROJECT_IDS_KEY])
-    carry_forward_unlisted(pending, ledger, read_errors)
+    carry_forward_unlisted(pending, ledger, read_errors, names, ledger[PROJECT_IDS_KEY])
     if dry_run:
         due, would_retire = decide(ledger, pending, now, days, retire=complete, dry_run=True)
         lines = [DRY_RUN_WOULD_RETIRE.format(version=v) for v in would_retire]
@@ -2167,20 +2605,27 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
             lines.append(DRY_RUN_WOULD_REPORT.format(version=version, reason=reason, names=cluster_names(pending[version])))
         if not due:
             lines.append(DRY_RUN_NOTHING_DUE.format(versions=", ".join(sorted(pending)) or NONE_WORD))
-        return lines
+        return lines, []
     due, retired = decide(ledger, pending, now, days, retire=complete)
-    lines = [RETIRED_LINE.format(prefix=LINE_PREFIX, version=v) for v in retired]
+    # What chat reads, kept apart until `fit_post` orders it: the reports, the
+    # lines about reads that failed, and the notices.
+    reports: list[Report] = []
+    failed_reads: list[str] = []
+    notices = [RETIRED_LINE.format(version=v) for v in retired]
+    log = [RETIRED_LOG_LINE.format(prefix=LINE_PREFIX, version=v) for v in retired]
     for version in retired:
         remove_reports(home, version)
     signature = partial_signature(read_errors) if not complete else None
     already = announced(ledger).get(ANNOUNCED_PARTIAL_KEY)
     if signature and signature != already:
-        # Counted by project, as the key and the reasons are: both spellings of one project,
-        # run on the tick its id is learned, are one read error.
-        errors = len({str(e.get(MEMBER_ID_KEYS[0]) or NONE_WORD) for e in read_errors})
-        lines.append(PARTIAL_LINE.format(prefix=LINE_PREFIX, errors=errors, code=versions.get(ENVELOPE_EXIT_KEY), reasons=error_reasons(read_errors)))
+        # Counted by place, as the reasons are: both spellings of one project, run on the
+        # tick its id is learned, are one read error.
+        errors = len({place_of(e) for e in read_errors})
+        failed_reads.append(PARTIAL_LINE.format(names=chat_project_names(unread_places(read_errors)), next=failure_next(errors_need_admin(read_errors))))
+        log.append(PARTIAL_LOG_LINE.format(prefix=LINE_PREFIX, errors=errors, code=versions.get(ENVELOPE_EXIT_KEY), reasons=error_reasons(read_errors)))
     elif complete and already:
-        lines.append(PARTIAL_CLEARED_LINE.format(prefix=LINE_PREFIX))
+        notices.append(PARTIAL_CLEARED_LINE)
+        log.append(PARTIAL_CLEARED_LOG_LINE.format(prefix=LINE_PREFIX))
     announced(ledger)[ANNOUNCED_PARTIAL_KEY] = signature
     ledger[TABLE_ERRORS_KEY] = read_errors
     if due:
@@ -2192,10 +2637,12 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
                 due.pop(version)
                 retired.append(version)
                 remove_reports(home, version)
-                lines.append(RETIRED_LINE.format(prefix=LINE_PREFIX, version=version))
+                notices.append(RETIRED_LINE.format(version=version))
+                log.append(RETIRED_LOG_LINE.format(prefix=LINE_PREFIX, version=version))
         for version, reason in due.items():
             clusters = pending[version]
-            blocked, ready, unknown, unread = readiness_verdicts(readiness[ENVELOPE_REPORT_KEY], clusters)
+            verdicts = readiness_verdicts(readiness[ENVELOPE_REPORT_KEY], clusters)
+            blocked, ready, unknown, unread = verdicts
             version_projects = {project_of(k) for k in clusters}
             failed_projects = sorted(version_projects & set(failures))
             refused_projects = {project: refused[project] for project in sorted(version_projects & set(refused))}
@@ -2204,8 +2651,9 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
                 # Nothing was attempted for this version: not a report, not an
                 # ungraded attempt, and not recorded, so it is due again tomorrow,
                 # when the sweep starts at the project the budget left.
-                lines.append(
-                    NOT_RUN_LINE.format(
+                failed_reads.append(NOT_RUN_LINE.format(due=clusters_due(len(clusters), version), next=next_attempt(False), projects=shown_names(unrun_projects)))
+                log.append(
+                    NOT_RUN_LOG_LINE.format(
                         prefix=LINE_PREFIX, reason=reason, version=version, pending=len(clusters),
                         names=cluster_names(clusters), projects=", ".join(unrun_projects),
                     )
@@ -2233,17 +2681,21 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
             except OSError as exc:
                 raise WriteFailed(str(exc)) from exc
             if not graded:
+                admin = refusals_need_admin(refused_projects.values())
                 if parked:
-                    lines.append(
-                        UNGRADED_PARKED_LINE.format(
+                    parked_next = UNGRADED_PARKED_NEXT.format(times=counted(attempts, TIME_FORMS), date=plain_date(now + timedelta(days=days), now))
+                    failed_reads.append(UNGRADED_LINE.format(due=clusters_due(len(clusters), version), next=NEEDS_ADMIN_FIRST if admin else parked_next))
+                    log.append(
+                        UNGRADED_PARKED_LOG_LINE.format(
                             prefix=LINE_PREFIX, reason=reason, version=version, pending=len(clusters),
                             names=cluster_names(clusters), detail=detail, attempts=attempts, path=path,
                         )
                     )
                     ledger[TARGETS_KEY][version][LAST_REPORT_KEY] = iso(now)
                 elif not announced_as(previous, condition, detail):
-                    lines.append(
-                        UNGRADED_LINE.format(
+                    failed_reads.append(UNGRADED_LINE.format(due=clusters_due(len(clusters), version), next=failure_next(admin)))
+                    log.append(
+                        UNGRADED_LOG_LINE.format(
                             prefix=LINE_PREFIX, reason=reason, version=version, pending=len(clusters),
                             names=cluster_names(clusters), detail=detail, path=path,
                         )
@@ -2252,8 +2704,9 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
                 continue
             announced(ledger).get(ANNOUNCED_UNGRADED_KEY, {}).pop(version, None)
             ledger[TARGETS_KEY][version][LAST_REPORT_KEY] = iso(now)
-            lines.append(
-                REPORT_LINE.format(
+            reports.append(Report(version, verdicts, readiness[ENVELOPE_REPORT_KEY], now + timedelta(days=days), bool(failure_text)))
+            log.append(
+                REPORT_LOG_LINE.format(
                     prefix=LINE_PREFIX,
                     reason=reason,
                     version=version,
@@ -2285,15 +2738,16 @@ def sweep(started: float, home: Path, ledger: dict, dry_run: bool) -> list[str]:
             restore_failure_marker(home, standing)
         raise WriteFailed(str(exc)) from exc
     if recovered:
-        lines.insert(0, RECOVERED_LINE)
-    return lines
+        notices.insert(0, RECOVERED_LINE)
+        log.insert(0, RECOVERED_LOG_LINE.format(prefix=LINE_PREFIX))
+    return fit_post(reports, failed_reads, notices, now), log
 
 
 def needs_admin(exc: Exception) -> bool:
     """Whether a person has to act before the tick can succeed: a refusal any of
     whose causes does not clear on its own, or a failure in `FAILED_REASONS_NEED_ADMIN`."""
     if isinstance(exc, ReportRefused):
-        return any(cause not in REFUSAL_CAUSES_THAT_CLEAR for cause in exc.causes)
+        return refusals_need_admin(exc.causes)
     return failure_reason(exc) in FAILED_REASONS_NEED_ADMIN
 
 
@@ -2353,7 +2807,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Read the versions and the ledger, print what would be reported, change nothing.")
     args = parser.parse_args(argv)
     try:
-        lines = tick(dry_run=args.dry_run)
+        lines, log = tick(dry_run=args.dry_run)
     except Exception as exc:  # noqa: BLE001 - one line to chat, never a traceback
         # Exit 0 for a write failure too: a non-zero exit makes the scheduler
         # post its own failure line in place of this one, and that line can
@@ -2375,8 +2829,12 @@ def main(argv: list[str] | None = None) -> int:
             print((FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc))))
             print(failed_line, file=sys.stderr)
         return 0
-    for line in lines:
-        print(line)
+    # The chat lines are one post, the technical lines its record (a dry run has none).
+    script_log.append(WATCH_LOG_FILE, log)
+    if lines:
+        print((DRY_RUN_LINE_SEPARATOR if args.dry_run else CHAT_ITEM_SEPARATOR).join(lines))
+    for line in log:
+        print(line, file=sys.stderr)
     return 0
 
 

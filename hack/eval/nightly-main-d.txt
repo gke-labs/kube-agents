@@ -1,0 +1,25 @@
+# The stack-bearing cases of the nightly's main part that run in main-d.
+# Read with nightly-main-b.txt, whose header says how the shards are placed
+# and what scripts/test_ci_eval_nightly.py holds the lists to.
+#
+# Dealt on 2026-11-06 (#4238) by unit_cost_hint, largest first into the
+# shortest chain: 6600s here.
+autoops-controller-stall-triage
+autoops-missing-service-triage
+findings-decision-leaves-unnamed-open
+first-install-hello-running
+fleet-audit-unread-target-keeps-finding
+gitops-drift-noise-filtered-triage
+incident-triage-workload-fold
+triage-start-burst
+# Added when the case joined the nightly (#1983): the shortest chain then.
+security-serviceentry-host-collision
+# Added with the case (#5880), after its sibling went to main-b: the shortest
+# chain then.
+fleet-audit-wrong-kept-remediation-gives-way
+# Added when the case joined the nightly (#6812); the chains still balance.
+fleet-audit-unfinished-run-reported
+# Added 2026-12-02 when the case moved from the validated-capabilities suite:
+# the shortest chain once main-c and main-e take its two sister cases of
+# #6003; on main alone it leaves the chains within one case of each other.
+obtainability-blocking-pdb-percent-min-available

@@ -26,7 +26,8 @@ The **gateway Pod** holds the harness and nothing credentialed:
    internal key, and, where enabled, the drift detector. Neither calls Google
    on the pod's own identity: both make their Google calls through the
    broker's watcher routes with a token for the `watcher` audience, which is
-   mounted here and in no other container.
+   mounted here and in no other container. And the
+   audit-report store listener on 8700, which renders with the A2A stack on every install.
 
 The **shell sandbox Pod**, `<agent>-shell`, runs `sshd`, the agent's own tools, a
 durable `/opt/data`, the shims that stand in for `gcloud` and `kubectl`, and a
@@ -117,14 +118,38 @@ contain credentials. A short allowlist may also be copied to the sandbox — the
 OpenTelemetry settings, `EOD_EXCLUDE_NAMESPACES`, the `ALERT_DAILY_LIMIT_*` alert ceilings, the
 `FEEDBACK_PROMPT_*` switch and delay, the four findings pacing limits
 (`FINDINGS_DAILY_CRITICALS`, `FINDINGS_FIRST_REPORT_CRITICALS`,
-`FINDINGS_NONCRITICAL_AFTER_HOUR`, `FINDINGS_NONCRITICAL_MAX`), the `INCIDENT_WORKLOAD_DEDUP_SECONDS`
+`FINDINGS_NONCRITICAL_AFTER_HOUR`, `FINDINGS_NONCRITICAL_MAX`), the five `leeway-watch` alert
+thresholds (`LEEWAY_WATCH_MIN_SEVERITY`, `LEEWAY_WATCH_MIN_DRIFT`,
+`LEEWAY_WATCH_MIN_MAX_DOMAIN_SHARE`, `LEEWAY_WATCH_MIN_EXCESS_OVER_FLOOR`,
+`LEEWAY_WATCH_REFRESH_DAYS`), the `INCIDENT_WORKLOAD_DEDUP_SECONDS`
 window, the `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` switch and its `INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS` limit, the `BOOTSTRAP_MAX_CREATES_PER_TICK`
 cap on the profiles one Cluster Agent reconcile run creates, the `KUBEAGENTS_ROSTER_SUMMARY_THRESHOLD`
 roster count, the `CRON_IDLE_THROTTLE_DAYS` and `CRON_IDLE_HIBERNATE_DAYS` thresholds of the
-idle-install hold on model-run cron jobs, and the `KAGE_SLACK_UX` flag — but only as literal values; all `valueFrom` sources
-are rejected. One name goes to the shell Pod
+idle-install hold on model-run cron jobs, the `CRON_CATCH_UP_STAGGER_MINUTES` step of the
+catch-up policy on the same jobs, the `POST_MERGE_READS_PER_TICK` cap on the post-merge check's reads,
+and the `KAGE_SLACK_UX` flag — but only as literal values; all `valueFrom` sources
+are rejected. Two names go to the shell Pod
 instead: `KUBEAGENTS_AUDIT_AUTO_PROMOTE`, the fleet audits' auto-promotion switch, which the
-operator normalises to `true` or `false` before it reaches that Pod. A name earns a
+operator normalises to `true` or `false`, and `KUBEAGENTS_KUBECTL_COST_TIER`, the column of the
+kubectl cost table the shell's admission charges, which the operator passes only as a short
+lowercase word, before either reaches that Pod. The tier also goes, normalised the same way, to
+the A2A gateway, which sets it on the session Pods it starts under the cluster view, since their
+kubectl runs the same admission, and to the credential broker (stateful and exec tiers), whose
+kubectl admission charges the cluster-wide reads of profile workers whose kubectl it runs from the
+same table (a worker routed through kube-proxy runs the admission in its own pod, at the default
+tier: the operator sets the variable on no worker pod); it is reserved
+there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_PROXY`,
+`HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, and `no_proxy` entries from
+`spec.deployment.env` (`a2aGatewayProxyEnvNames` in
+`k8s-operator/internal/controller/platformagent_a2a_manifests.go`, ignoring `valueFrom`) also
+forward to `<name>-a2a-gateway`; its in-cluster Kubernetes API and Google Chat/Teams relay clients
+bypass proxy resolution. With `spec.proxy` set, the operator sets the proxy variables itself
+(`proxyEnv` in `k8s-operator/internal/controller/platformagent_proxy.go`) and none of those literal
+entries reaches the gateway or the broker. The three
+earned-autonomy switches (`KUBEAGENTS_POST_MERGE_CHECK`, `KUBEAGENTS_AUTOMERGE`,
+`KUBEAGENTS_DIAL`) reach both: the shell Pod as variables normalised to a value
+the switch knows or `off`, and the agent pinned in its managed `.env` rather than
+through this list; the site's credential-isolation reference describes them. A name earns a
 place on that list only if an arbitrary value for it cannot redirect state,
 grant access, or run code the image does not already ship. The list is
 `safeSandboxEnvOverrides` in
@@ -155,16 +180,17 @@ policies selecting one Pod are unioned and the API has no deny rule — and the 
 is already selected for egress
 by the `<agent>-gateway-netpol` this same operator renders (unless
 `spec.networkPolicy.enabled: false` withholds it, the one shape where the allowlist
-stands alone and enforces), which permits the metadata
-path. So enabling the allowlist widens what the Pod may send and narrows nothing; it is
+stands alone and enforces), which permits TCP 443 to any
+address outside the private, link-local and shared ranges. So enabling the allowlist widens what the Pod may send and narrows nothing; it is
 an auditable object rather than a control until that gateway policy is narrowed. It would
 in any case do nothing on a cluster whose CNI does not enforce NetworkPolicy. See
 [Denying the sandbox the metadata server](site/src/content/docs/reference/credential-isolation.md#denying-the-sandbox-the-metadata-server).
 
 The ServiceAccount does not tell the gateway from the sandbox. The broker authenticates
 every caller of its credentialed listener with a `TokenReview` over an audience-bound
-projected token (the metrics-only listener, [Architecture](#architecture), serves counters
-and authenticates nobody), and
+projected token (on port 8766, [Architecture](#architecture), `/metrics` serves counters
+unauthenticated while `/control/*` requires bearer auth against `<name>-credential-proxy-control`
+under `sizingProfile: auto` in-cluster and returns `404` otherwise), and
 `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount without varying on
 which one presented it; what does vary the policy is the audience the token was minted for
 and the route table it feeds
@@ -222,21 +248,22 @@ credential runtime listens on a Unix socket mounted only in its own Pod, so no
 caller can bypass Envoy by reaching the runtime directly. The runtime opens up
 to two TCP listeners of its own. The health-only one, closed unless
 `CREDENTIAL_PROXY_HEALTH_PORT` names a port, answers
-`GET /healthz` and nothing else, unauthenticated like `/healthz` on 8765, with
-a fixed `{"status":"ok"}` body, under the same sixteen-connection cap and
+`GET /healthz` and nothing else, unauthenticated like `/healthz` on 8765,
+returning the same active/standby/draining status as that route (`200 {"status":"ok"}` while active or holding endpoints during active-standby handoff before `SIGTERM`, `503 {"status":"standby"}` in warm standby, `503 {"status":"draining"}` on exec drain or shutdown) under the same sixteen-connection cap and
 ten-second deadline as the metrics listener, so that a probe an operator
 points at the broker directly reads it as alive while the credentialed
 listener is at its thread cap; the operator's readiness probe reads `/healthz`
 through Envoy's health listener on 8768 instead (below), and the broker's
-NetworkPolicy opens the port to no pod, so only a kubelet probe reaches it. The metrics-only one on port 8766 (`CREDENTIAL_PROXY_METRICS_PORT`,
+NetworkPolicy opens the port to no pod, so only a kubelet probe reaches it. The second listener on port 8766 (`CREDENTIAL_PROXY_METRICS_PORT`,
 set by the operator) serves Prometheus series whose label values are
-static enums and closed vocabularies, holds no route, credential or policy,
+static enums and closed vocabularies on `/metrics` (unauthenticated) plus, under
+`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` otherwise), holds no workload route or upstream credential,
 answers at most sixteen connections at a time and cuts each off ten seconds
 after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is
 the one port the broker's NetworkPolicy opens to the `gke-gmp-system`
 namespace, where the managed-Prometheus collector runs, and to the operator's own
-pods, which read the counters into the `PlatformAgent`'s `status.usage`
+pods, which read the counters into the `PlatformAgent`'s `status.usage` and `status.sizing` and coordinate broker handoffs
 ([usage counters](designs/usage-counters-producer.md)); no other peer reaches it by selector, and the site's security reference states the one residual above one replica, a shape the operator does not render today.
 Envoy authenticates
 every caller that is not asking for `/healthz`: the caller presents an
@@ -244,13 +271,14 @@ audience-bound projected ServiceAccount token (one hour; the audience is per
 caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-proxy-chat` for
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
 alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
-broker's watcher routes) and, when the next stack takes Google Chat, `kubeagents-credential-proxy-a2a-chat`
-for the A2A gateway) as a bearer header, and the
+broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
+audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
+for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
+for that receiver, which reaches one route by one method) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`.
-That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's when it
-consumes Google Chat, and, under the operator's `A2A_SESSION_CLUSTER_VIEW` flag, the session
-pods' (bound to the audience `kubeagents-credential-proxy-session`; see
-[spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and, under `mode: next`
+That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
+install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
+[spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and,
 with an `AgentProfile` bound, each profile tier's (bound to the audience
 `kubeagents-credential-proxy-profile`; see
 [spec-subagent-profiles.md](designs/spec-subagent-profiles.md)), and does not vary on
@@ -259,19 +287,31 @@ allowlist itself keeps other workloads out rather than telling those callers apa
 crosses the cluster network in cleartext;
 a NetworkPolicy is what keeps it off the wire elsewhere.
 
+Each request is also held to the Pod its token was issued to. The `TokenReview` names that
+Pod and its UID; the runtime reads the Pod (a `Role` named `<agent>-credential-proxy-pod-read`
+grants `get` on pods in the agent's namespace and the profile namespace) and refuses the
+request with the same 401 unless the connection's peer address is one of the Pod's
+`status.podIPs`. Envoy passes that address to the runtime in `X-Kube-Agents-Peer-Address`,
+set on every listener from the downstream connection itself and overwriting any value a
+caller sends, and the runtime believes it only on a Unix-socket connection whose kernel-reported
+peer is that Envoy process. A token used from anywhere but its own Pod is refused, and so is
+`kubectl port-forward` to the broker Pod or its Service: the kubelet connects from inside
+the broker Pod, so the peer is loopback, which is no caller's address. To call the broker by
+hand, do it from a Pod whose token it is, for example `kubectl exec` into the shell sandbox
+or a profile worker and run the command there.
+
 Envoy opens a second listener, on port 8768 (`credentialProxyHealthPort` in the operator,
 the container port `cred-health`), where the broker Pod's `readinessProbe` reads `/healthz`.
-The credentialed listener sends every path through the `credential_runtime` cluster, and
-every open cluster watch holds one of that cluster's connections, so a probe through it is
-refused with the watches' 503 once the fleet reaches the cluster's connection ceiling, and
-three refusals remove the Pod from the Service. That ceiling is declared rather than
+The credentialed listener sends every credentialed path through the `credential_runtime` cluster, and
+every open cluster watch holds one of that cluster's connections, so routing general traffic there would starve probes with 503s once the fleet reaches the cluster's connection ceiling, and
+three readiness refusals would remove the Pod from the Service. That ceiling is declared rather than
 inherited: `circuit_breakers.thresholds` on both priorities, 4096 connections, 1024 pending
 requests and 4096 requests, where Envoy's default is 1024 of each; the broker's listen
 backlog (`LISTEN_BACKLOG`) is sized to the same 4096 so that the breaker, never the queue,
 refuses first, and the runtime's thread cap is derived from the same thresholds at startup
-(`CREDENTIAL_PROXY_MAX_THREADS`, below), so the breaker refuses before the cap too. The health listener routes `/healthz` alone to a `credential_health` cluster
+(`CREDENTIAL_PROXY_MAX_THREADS`, below), so the breaker refuses before the cap too. Both the dedicated health listener (all requests) and exact `/healthz` on `:8765` route to the `credential_health` cluster
 on the same Unix socket, behind a breaker of 64, so ready still means the broker answers and
-no watch can mark the Pod unready; any other path on it is a 404. The Service and the
+no watch can starve readiness or warm-standby peer health probes; any other path on `:8768` is a 404. The Service and the
 NetworkPolicy do not open the port, the kubelet probes it on the Pod IP, and
 `start-services.sh` rebinds both listeners off loopback together, to the address the operator
 passes (`0.0.0.0`, so the Pod IP answers), and refuses to start Envoy if a render leaves one
@@ -281,7 +321,10 @@ would drop every open watch. Envoy's admin interface stays
 on its Unix socket, where nothing on the Pod network reaches it.
 
 The `agent-api-auth` sidecar authenticates the existing PlatformAgent API on port
-8643 and forwards to the agent on loopback using a non-secret sentinel. It is a
+8643, answers `GET /api/scope` directly from `fleet_scope.json`, the Cluster
+Agent profile directories on `/opt/data`, and `k8s-event-watcher`'s loopback
+`/metrics` port, and forwards other paths to the agent on loopback using a
+non-secret sentinel. It is a
 native sidecar in the gateway Pod, so the kubelet starts it before every app
 container and stops it after them, and an unready sidecar makes the Pod unready.
 It also hosts the `k8s-event-watcher`, which is why splitting the broker out
@@ -297,7 +340,7 @@ than in the Pod's status.
 
 | Data                             | Sandbox                                                    | Credential runtime          |
 | -------------------------------- | ---------------------------------------------------------- | --------------------------- |
-| `spec.deployment.env`            | `KUBEAGENTS_AUDIT_AUTO_PROMOTE` only, as `true` or `false` | Yes                         |
+| `spec.deployment.env`            | Five names only, which the operator normalises (see above) | Yes                         |
 | Slack tokens                     | No                                                         | Yes, Secret-backed env      |
 | PlatformAgent external API key   | No                                                         | Yes, Secret-backed env      |
 | Session KV API key and HMAC salt | Yes, Secret-backed env                                     | Yes, API key only           |
@@ -329,6 +372,13 @@ means the server has to hold it. The salt is read by the Chat Agent plugins,
 which also run in the sandbox, before any identity is written to disk; hashing
 it anywhere else would mean shipping the plaintext address out of the sandbox
 first, which is exactly what it exists to prevent.
+
+The sandbox holds one more Secret-backed value, `A2A_ACTIVITY_SECRET`: the key
+hermes signs its tool-call deliveries to the bridge sidecar's loopback door with.
+It is pod-scoped like the two above, and hermes needs it in its own process. The
+activity signing key is withheld from child processes: `_run_env` in
+`agent_common_server.py` drops it from every child it spawns, so the gcloud,
+kubectl and hermes CLI children see only the two Session KV values.
 
 Deliberately _not_ `API_SERVER_KEY`: that value is the non-secret loopback
 sentinel `cluster-internal-trusted`, so reusing it here would authenticate
@@ -396,9 +446,9 @@ including:
 - background processes or commands that outlive the request;
 - commands exceeding request, output, or timeout limits;
 - more commands at once than the broker admits: at most
-  `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` (8 by default), and within that only as many
-  as fit the child memory budget it derives from its container's memory limit (four at
-  the operator's defaults); a request waits up to 60 seconds for admission and is then
+  `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` (`8` on fixed/default profiles; `8` small, `12` `medium`, `16` `fleet` under `sizingProfile: auto`), and within that only as many
+  as fit the child memory budget it derives from its container's memory limit (ten at
+  the operator's 2Gi small default, so the slot cap of eight binds); a request waits up to 60 seconds for admission and is then
   refused with `503 CREDENTIAL_PROXY_BUSY`. At the broker's hard resource watermark (live
   cgroup memory, or a scratch volume near the sizeLimit it is evicted on) a background
   caller is refused at once with `429 CREDENTIAL_PROXY_RESOURCE_PRESSURE` and a
@@ -499,7 +549,13 @@ settings cannot be edited by anything holding the volume:
 - subcommand autocorrection is disabled. This one is not defence in depth but a
   precondition for the refusal list below: with autocorrection enabled from a
   repository's configuration, a misspelled subcommand resolves to the real one,
-  and a list that compares whole tokens matches nothing; and
+  and a list that compares whole tokens matches nothing;
+- a push stays in the repository the command names. A repository's own
+  configuration can make a plain `git push` also push inside each submodule,
+  to that submodule's own remote, and the check on the pushed branch reads only
+  the repository the command names. The setting is pinned to `no`, which is
+  git's default, and the flag that asks for the same on the command line is
+  refused; and
 - both editors git launches — the message editor and the rebase sequence editor
   — are set to a command that does nothing and fails. They are set through the
   environment for the same reason as the transport allowlist: those two
@@ -799,11 +855,27 @@ on the sandbox side. The visible pin
 that profile scaffolding records and the Cluster Agent preflight inspects
 therefore still exists, without being what a later command opens.
 
+With the kube-api proxy in use (`KUBE_PROXY_URL` set in the shell sandbox),
+the shim answers a `get-credentials` that names its cluster, one location and
+`--project` itself (#5447). One `/v1/gcp/` read of the cluster (the relay's
+`gcp.api.container.clusters-get` route, on the broker's identity) checks that
+the cluster exists and is running. Then the shim writes the same kube-proxy
+kubeconfig it builds from a broker answer. No broker command runs, so there is
+no command audit line (the relay's line names the principal and the path) and
+no managed kubeconfig is filed for that cluster. Any other answer, any other
+argv, and a profile task's call go to the broker as above. The read carries the
+`X-Kube-Agents-Get-Credentials-Check` header, and the broker refuses it for a
+cluster `spec.scope.exclude.clusters` names, so the call goes to the broker's
+`get-credentials`, which refuses that cluster itself. The header only narrows:
+without it the read is unchanged, so the reconcile's existence check of an
+excluded cluster stays allowed.
+
 Consequences:
 
 - Naming a cluster is not additional authority. `get-credentials` is bound by
   the same Workload Identity the broker already holds, so the sandbox can only
-  name clusters that identity could already reach.
+  name clusters that identity could already reach. The relay read that answers
+  a `get-credentials` in the shim runs on that identity too.
 - Only GKE contexts are supported, because the context name is what makes
   regeneration possible. A pin the proxy cannot regenerate from — no
   `current-context`, a non-GKE context name, or a merged `path1:path2` list — is
@@ -876,9 +948,14 @@ Consequences:
   not arise there. A
   `get-credentials` given no `KUBECONFIG` destination also asks for its file
   back and lands it at
-  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`,
+  `${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml`
+  (in `$KUBE_AGENTS_KUBECONFIG_DIR` instead when that is set, as on a profile
+  worker, #7462),
   and prints the `export KUBECONFIG=` and `--context` lines that reach that
-  cluster from later commands.
+  cluster from later commands. It writes the file and the pin only when its
+  caller owns `.kubeconfigs`; another caller gets neither, and is told to name
+  a file of its own
+  ([`kube-proxy.md`](designs/kube-proxy.md#4-sandbox-kubectl-and-kubeconfig-setup)).
 - A `kubectl` read that names no cluster that way and comes back empty or with
   a server NotFound says where it looked. For `get`, `describe`, `events`,
   `logs` and `top`, the broker appends one `[credential-proxy]` line to stderr
@@ -909,10 +986,75 @@ Consequences:
   marker, so a cut `-o json` dump reads as a failure to the model's own
   `kubectl` and to a script alike, never as an exit 0 with a partial payload; a
   cut on stderr alone keeps the command's exit code, and the marker says stdout
-  is complete. At most
+  is complete.
+- For a profile worker or a session pod (`REDACTED_OUTPUT_ROLES`), the broker
+  replaces every credential shape in stdout and stderr with `[REDACTED]`
+  before it answers (`exec_response`). The shapes are `credential_shapes.py`'s,
+  the list `redact_credentials` applies to the broker's own log lines, in a
+  tool-output form (`TOOL_OUTPUT_SHAPES`): a token right after a JSON escape
+  (`\n`, `\"`, `\u0041`) in `-o json` output is matched, and no match opens
+  on an escape's letter, so the escape stays whole and the JSON still parses;
+  a password in a URL may hold JSON escapes (Go's encoder writes `&` as
+  `\u0026`); an authorization header value needs a header's context
+  (`Authorization:`, `authorization=`, with the `[`, `map[` or quote a
+  printed header map puts after it, or a curl `-H`) or a `bearer` or `basic`
+  in any case whose value holds a digit, one of `+/=_-` or an inner `.`, so
+  prose about basic or bearer auth reaches the model as written; and a
+  private key is its PEM block, failing closed: through its END line when one
+  starts within 16 KiB of the BEGIN line, else to the first unescaped `"`,
+  16 KiB, or the end of the text, with nothing between checked against a
+  key's grammar, so up to 16 KiB of other text after a key header may go with
+  it, and a BEGIN line inside such a block extends it by its own block
+  (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
+  cut (`redact_cut_private_key`). The output cap is applied while the command runs,
+  so the bytes past a cut are never held; the redaction is carried across the
+  cut instead: the characters just before it also get the shapes' leading
+  literals matched, with their leading boundary and at least four characters
+  of a body (`redact_cut_tail`), so a token the cap left shorter than its
+  shape's minimum length is replaced too, and a word ending in `ghs_` or
+  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  drain, a caller's ceiling), is cut the same way, on both streams. On stderr
+  the cut is where the output ended, before any `[credential-proxy]` line the
+  broker appends. The exit code,
+  the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
+  are the same as for any caller; the log records how many shapes were
+  replaced and nothing of what they were. The shell's output is returned as
+  captured: the Hermes runtime behind it redacts tool results on its side.
+  The same redaction, on every string value and object key of the JSON
+  answer, applies to these roles' MCP relay replies, their audit-report reads
+  and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
+  to chat; `REDACTED_REPORT_READ_ROLES`), and the version-control reads whose answer is a forge's text
+  (`REDACTED_VCS_READ_VERBS`: proposal and issue views and lists, proposal
+  commits, branch view), and to the A2A MCP server's one verb,
+  `proposal-view`, which it answers to MCP clients outside the cluster
+  (`REDACTED_VCS_READ_ROLES`). A JSON answer is redacted on its parsed
+  strings; when that replaces nothing, its bytes are redacted as text too,
+  since a parser keeps only the last of two equal keys and the first one's
+  value would otherwise pass. A redacted object key that comes out equal to
+  another key of the object takes an ordinal (`#2`, `#3`), so no value is
+  dropped. A `clone` answer is not redacted: it is a git bundle in base64,
+  which redaction would corrupt, and the files it carries reach the model
+  through the worker's own file tools, which the broker does not see.
+  Not redacted either: the `kubeconfig` field of a `get-credentials` answer,
+  which is the file gcloud wrote (the cluster's endpoint, its public CA
+  certificate and a `gke-gcloud-auth-plugin` exec stanza, with no token or
+  client key). `audit_report.py finish` redacts a report's strings on the way
+  into the store, but a profile worker's raw store `PUT` does not go through
+  `finish`, so the read is redacted as well
+  ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
+  listener checks the writer stamp's sha256 against the stored bytes before
+  it answers; the broker redacts after that, passes `X-Report-Writer` on
+  unchanged, and passes a report with nothing to replace byte for byte.
+  What the redaction is: a guard against a credential the model reads by
+  accident in output. It is not an exfiltration control against a model that
+  reshapes output on purpose; the broker's read-only gates and the
+  absence of secret reads are the controls there. As in the log form, it
+  does not match a token glued to a word character before it
+  (`AWS_AKIA...`), PGP armour, or a value wrapped in base64.
+- At most
   `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` requests that run commands are in
-  flight at once (8; the operator sets it, as it sets the output cap, and
-  reserves the name). A slot is held from admission until the response is on
+  flight at once (`8` on fixed/default profiles, stepping `8` small, `12` `medium`, and `16` `fleet` under `spec.deployment.sizingProfile: auto`; the operator sets it, as it sets the output cap, and
+  reserves the name; the fixed-`2Gi` exec tier stays at 8). A slot is held from admission until the response is on
   the wire, because everything a request costs lives that long: a child
   process plus about six times the output cap of transient copies in the
   broker (the captured streams, their decoded text, the JSON body and its
@@ -922,21 +1064,21 @@ Consequences:
   the output allowance of the slots in use has to fit the budget the broker derives
   from its container's memory limit (`CREDENTIAL_PROXY_MEMORY_LIMIT_BYTES`, a Downward
   API `resourceFieldRef` the operator renders; the cgroup's `memory.max` when it is
-  absent or not a positive integer; no budget when neither is readable) less 192 MiB for the broker and Envoy and
-  128 MiB for the content workspace's one process tree at a time. At the operator's
-  defaults (a 2Gi limit, raised from 1Gi when the kanban slot default rose to six) that admits nine
+  absent or not a positive integer; no budget when neither is readable) less 192 MiB for the broker and Envoy.
+  At the operator's
+  defaults (a 2Gi limit on `small`, raised from 1Gi when the kanban slot default rose to six) that admits ten
   requests at once, whatever executable fills them; the slot cap of eight is the upper
-  bound. The container's limit moves through the CR,
+  bound on `small` and fixed profiles (`8` slots); under `sizingProfile: auto`, `4Gi` `medium` admits `22` (held to `12`, leaving `1792 MiB` headroom) and `8Gi` `fleet` admits `45` (held to `16`, leaving `5184 MiB` headroom). The container's limit moves through the CR,
   `spec.deployment.credentialProxy.resources`, which merges over the operator's
-  defaults per key; raising it raises the admitted count. The caps stay the
-  operator's, because a CR override of a cap would detach it from the limit. A limit under which the budget would admit fewer than two
-  requests at once (672 MiB at the 8 MiB output cap) is treated as no budget, with a
+  defaults per key; raising it raises the budget ceiling. The slot cap still follows
+  `spec.deployment.sizingProfile` alone, because an explicit `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` override is reserved by the operator. A limit under which the budget would admit fewer than two
+  requests at once (544 MiB at the 8 MiB output cap) is treated as no budget, with a
   startup WARNING naming the limit read and that floor: GKE Autopilot without bursting
   sets limits equal to requests, so the proxy's limit there is its memory request, and a
   budget that serialised every command would cost more than the out-of-memory exposure
   it prevents. The operator declares that request at 2Gi on Autopilot (1Gi on Standard),
-  above the floor, so that the budget engages there too, admitting nine, held to eight by
-  the slot cap; the floor remains for a CR override that sets a smaller request.
+  above the floor, so that the budget engages there too, admitting ten on `small`, held to eight by
+  the tier's slot cap; the floor remains for a CR override that sets a smaller request.
   The exec and vcs routes hold a slot and a reservation; the vcs route reads its
   body, which may carry a bundle of tens of MiB, only once admitted, while the
   exec route's body (at most 1 MiB) is read before.
@@ -1024,11 +1166,15 @@ Consequences:
 `GET /v1/gcp/<host>/<path>?<query>` relays one Google REST read the sandbox cannot
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
-`agents/platform/scripts/api_policy.py`, forwards it on its own identity with
+`agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
-cluster list and get, returns its 2xx body cut down to the fields it names). The shell role alone may call it;
+cluster list and get, returns its 2xx body cut down to the fields it names). One read is a
+`POST`, Logging `entries:list`: its JSON body is read under a size cap, held to the
+table's body check (one `projects/<project>`, no other resource), and forwarded as the
+runtime's own serialisation. The shell role alone may call it;
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.
@@ -1044,8 +1190,10 @@ relay.
 
 The Kubernetes Service sends API traffic to port 8643 on `agent-api-auth`, the
 native sidecar in the gateway Pod. It validates the configured external bearer
-key and replaces it with the fixed, non-secret sentinel before forwarding to port
-8642 on loopback.
+key, answers `GET /api/scope` directly from `fleet_scope.json`, the Cluster
+Agent profile directories on the data volume, and `k8s-event-watcher`'s loopback
+`/metrics` listener, and replaces the key with the fixed, non-secret sentinel
+before forwarding other requests to port 8642 on loopback.
 Existing API clients retain bearer-key authentication without placing the real
 key in the sandbox.
 
@@ -1105,7 +1253,7 @@ file and never a `.git` it can write into.
   `spec.deployment.sidecars`/`initContainers` are appended to the Pod
   substantially as written; the webhook does not require a read-only root of
   them, so a CR can still add a writable container to this Pod. "As written"
-  is not literal under `spec.mode: next`: the A2A render strips reserved-name
+  is not literal: the A2A render strips reserved-name
   volume mounts and bus-credential mounts from a sidecar, and writes two env
   names onto it because both feed the capability check rather than the
   container's own configuration - `A2A_CAPABILITY_REQUIRED` as an override
@@ -1131,7 +1279,7 @@ file and never a `.git` it can write into.
 - A policy ConfigMap hash is placed on the Pod template to trigger rollout when
   command policy changes.
 - The operator reports Ready only when every workload it renders is ready, with
-  one deliberate exception: under `mode: next` the capability verifier is not
+  one deliberate exception: the capability verifier is not
   counted. It is a request-path workload, and a rollout of it should not flip a
   serving install to Provisioning. Because an install whose verifier is down
   refuses every submission, it reports itself through the `A2AVerifier`
@@ -1205,12 +1353,16 @@ gateway Pod's `agent-api-auth` sidecar: it logs identifiers — cluster, namespa
 reason, profile directory — and never a token, a kubeconfig body, or a request header.
 
 The broker's log is one JSON object per line (`JsonLineFormatter` in `credential_proxy.py`):
-the envelope keys and, on the exec route's records, the `tool_execution_audit` fields the site's
+the envelope keys and, on the records of the exec route, the Cloud API relay and the feedback
+route, the `tool_execution_audit` fields the site's
 [observability page](site/src/content/docs/concepts/observability.md#cloud-logging) lists, passed
 as an `audit` mapping in `extra` and merged in at the top level. A new audit site passes the same
 mapping; it never adds argv, a path, stdin or output to it, which is what keeps a `--token` on the
 command line out of the record by construction rather than by scrubbing. The `message` beside the
-mapping is the ordinary log text, and keeps to the identifier-over-value rule above.
+mapping is the ordinary log text, and keeps to the identifier-over-value rule above. The
+version-control route has one record with a mapping of its own, the `profile_vcs_write` line for a
+profile task's write that succeeds (`profile_write_record`): the verb, the task, the credential's
+id, the repository, and the branch or the proposal's number and url, each cleaned for a log line.
 
 The exposure to watch when changing this code is **wrapped errors**, not deliberate logging. A
 failure from parsing a profile's `kubeconfig.yaml`, minting a token, or an API server rejecting a
@@ -1232,7 +1384,8 @@ needs the same treatment.
 CI and deployment tests should assert that:
 
 1. the sandbox has no `spec.deployment.env` (bar `KUBEAGENTS_AUDIT_AUTO_PROMOTE`,
-   normalised to `true` or `false`), secret volume, credential-state
+   normalised to `true` or `false`, `KUBEAGENTS_KUBECTL_COST_TIER`, a lowercase word, and the
+   three earned-autonomy switches, normalised to a known value), secret volume, credential-state
    volume, and no Secret-backed env other than the two pod-scoped Session KV
    values named above — the assertion enumerates them, so a third one cannot
    be added without amending this list. The `platform-agent` container and the

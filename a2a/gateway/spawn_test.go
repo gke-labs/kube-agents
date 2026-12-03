@@ -2,8 +2,13 @@ package gateway
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log/slog"
 	"path"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +57,86 @@ func TestSpawnSetsPodDeadlineMirroringTheAdapters(t *testing.T) {
 	if found != "900" {
 		t.Fatalf("worker env A2A_TASK_DEADLINE_SECONDS = %q, want 900 (the same number the pod deadline is sized from)", found)
 	}
+}
+
+// TestSpawnedSessionPodsSetNdots3: a session pod dials the broker and the
+// kube-api proxy by their 4-dot service names, so it lowers ndots to 3 and
+// the names are asked as written first (#5590). Only ndots changes: the DNS
+// policy stays ClusterFirst, with the cluster's nameservers and search list.
+func TestSpawnedSessionPodsSetNdots3(t *testing.T) {
+	cs := k8sfake.NewSimpleClientset()
+	cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
+		TaskDeadline: 15 * time.Minute}
+	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-abcd", Addressee: "chat-otter-abcd"}
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-abcd", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod.Spec.DNSPolicy != "" && pod.Spec.DNSPolicy != corev1.DNSClusterFirst {
+		t.Errorf("dnsPolicy %q, want the default ClusterFirst", pod.Spec.DNSPolicy)
+	}
+	dns := pod.Spec.DNSConfig
+	if dns == nil {
+		t.Fatal("session pod has no dnsConfig, so the resolver keeps ndots:5")
+	}
+	if len(dns.Nameservers) != 0 || len(dns.Searches) != 0 {
+		t.Errorf("dnsConfig adds nameservers %v or searches %v; it should change only ndots", dns.Nameservers, dns.Searches)
+	}
+	var ndots []string
+	for _, o := range dns.Options {
+		if o.Name == "ndots" && o.Value != nil {
+			ndots = append(ndots, *o.Value)
+		}
+	}
+	if len(ndots) != 1 || ndots[0] != "3" {
+		t.Errorf("ndots options %v, want exactly one, 3", ndots)
+	}
+}
+
+// TestSessionPodNdotsIsTheOperators: the operator is a separate Go module,
+// so sessionPodNdots is a copy of its brokerCallerPodNdots
+// (k8s-operator/internal/controller/pod_dns.go). This reads that file, so a
+// change here that leaves the operator behind fails; the operator's
+// TestBrokerCallerPodNdotsIsTheGateways is the same check from the other
+// side, because each module's tests run only when that module changes.
+func TestSessionPodNdotsIsTheOperators(t *testing.T) {
+	const name = "brokerCallerPodNdots"
+	file := filepath.Join("..", "..", "k8s-operator", "internal", "controller", "pod_dns.go")
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			values := spec.(*ast.ValueSpec)
+			for i, ident := range values.Names {
+				if ident.Name != name || i >= len(values.Values) {
+					continue
+				}
+				lit, ok := values.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					t.Fatalf("%s: %s is not a string literal", file, name)
+				}
+				got, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != sessionPodNdots {
+					t.Errorf("the operator's %s is %q and sessionPodNdots is %q; change both together", name, got, sessionPodNdots)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("%s declares no constant %s", file, name)
 }
 
 // TestSpawnCarriesTheOriginSequence: the pod is told which message on its
@@ -312,7 +397,12 @@ func TestClusterViewProjectsOnlyTheSessionAudience(t *testing.T) {
 	cs := k8sfake.NewSimpleClientset()
 	cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
 		TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222",
-		SessionClusterView: true, CredentialProxyURL: "http://agent-credential-proxy.test-ns.svc.cluster.local:8765"}
+		SessionClusterView:   true,
+		CredentialProxyURL:   "http://agent-credential-proxy.test-ns.svc.cluster.local:8765",
+		KubeProxyURL:         "https://agent-kube-proxy.test-ns.svc.cluster.local:8443",
+		KubeProxyCAConfigMap: "agent-kube-proxy-ca-bundle",
+		KubeProxyHostContext: "in-cluster",
+		KubeProxyMode:        "read-only-dry-run"}
 	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
 	if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
@@ -349,17 +439,112 @@ func TestClusterViewProjectsOnlyTheSessionAudience(t *testing.T) {
 	}
 	if env["CREDENTIAL_PROXY_URL"] != cfg.CredentialProxyURL ||
 		env["CREDENTIAL_PROXY_TOKEN_FILE"] != credentialProxyTokenMountPath+"/"+credentialProxyTokenFile ||
+		env["KUBE_PROXY_URL"] != cfg.KubeProxyURL ||
+		env["KUBE_PROXY_CA_FILE"] != kubeProxyCAMountPath+"/"+kubeProxyCAFile ||
+		env["KUBE_PROXY_HOST_CONTEXT"] != cfg.KubeProxyHostContext ||
+		env["KUBE_PROXY_MODE"] != cfg.KubeProxyMode ||
 		env["HERMES_HOME"] != sessionHermesHome || env[lib.EnvClusterView] != "true" {
 		t.Fatalf("cluster-view env = %v", env)
 	}
-	var mounted bool
+	var mounted, caMounted bool
 	for _, m := range c.VolumeMounts {
 		if m.MountPath == credentialProxyTokenMountPath && m.ReadOnly {
 			mounted = true
 		}
+		if m.Name == kubeProxyCAVolume && m.MountPath == kubeProxyCAMountPath && m.ReadOnly {
+			caMounted = true
+		}
 	}
 	if !mounted {
 		t.Fatal("the session token is not mounted read-only at the path the shim reads")
+	}
+	if !caMounted {
+		t.Fatal("the kube-proxy CA bundle is not mounted read-only")
+	}
+}
+
+// The exec tier's URL reaches the session pod only when the gateway has one,
+// and only under the cluster view.
+func TestClusterViewPassesTheExecTierURLWhenSet(t *testing.T) {
+	const execURL = "http://agent-credential-proxy-exec-tier.test-ns.svc.cluster.local:8765"
+	for name, tc := range map[string]struct {
+		view    bool
+		execURL string
+		want    string
+	}{
+		"view with exec tier":    {view: true, execURL: execURL, want: execURL},
+		"view without exec tier": {view: true},
+		"no view":                {execURL: execURL},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cs := k8sfake.NewSimpleClientset()
+			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
+				TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222", SessionClusterView: tc.view,
+				CredentialProxyURL: "http://agent-credential-proxy.test-ns.svc.cluster.local:8765", CredentialProxyExecURL: tc.execURL}
+			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
+			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+				t.Fatal(err)
+			}
+			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, set := "", false
+			for _, e := range pod.Spec.Containers[0].Env {
+				if e.Name == "CREDENTIAL_PROXY_EXEC_URL" {
+					got, set = e.Value, true
+				}
+			}
+			if got != tc.want || set != (tc.want != "") {
+				t.Errorf("CREDENTIAL_PROXY_EXEC_URL = %q (set %v), want %q", got, set, tc.want)
+			}
+		})
+	}
+}
+
+// The kubectl admission's tier reaches the session pod beside KUBE_PROXY_URL,
+// always named there (the gateway's valid tier, else "default"), and only where
+// the wrapper runs the admission (the cluster view with a kube-proxy).
+func TestClusterViewPassesTheKubectlCostTier(t *testing.T) {
+	const proxy = "https://agent-kube-proxy.test-ns.svc.cluster.local:8443"
+	for name, tc := range map[string]struct {
+		view  bool
+		proxy string
+		tier  string
+		want  string
+	}{
+		"view with tier":       {view: true, proxy: proxy, tier: "fleet", want: "fleet"},
+		"view without tier":    {view: true, proxy: proxy, want: "default"},
+		"view with a bad tier": {view: true, proxy: proxy, tier: "Fleet/../x", want: "default"},
+		"view without a proxy": {view: true, tier: "fleet"},
+		"no view":              {proxy: proxy, tier: "fleet"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cs := k8sfake.NewSimpleClientset()
+			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
+				TaskDeadline: 15 * time.Minute, NATSURL: "nats://bus:4222", SessionClusterView: tc.view,
+				CredentialProxyURL: "http://agent-credential-proxy.test-ns.svc.cluster.local:8765",
+				KubeProxyURL:       tc.proxy, KubectlCostTier: tc.tier}
+			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-9", BusSession: "chat-otter-1a2b", Addressee: "chat-otter-1a2b"}
+			if _, err := s.Spawn(context.Background(), rec, "task-9", "", 1); err != nil {
+				t.Fatal(err)
+			}
+			pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-1a2b", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, set := "", false
+			for _, e := range pod.Spec.Containers[0].Env {
+				if e.Name == "KUBEAGENTS_KUBECTL_COST_TIER" {
+					got, set = e.Value, true
+				}
+			}
+			if got != tc.want || set != (tc.want != "") {
+				t.Errorf("KUBEAGENTS_KUBECTL_COST_TIER = %q (set %v), want %q", got, set, tc.want)
+			}
+		})
 	}
 }
 
@@ -497,20 +682,26 @@ func TestSpawnRendersTheCapabilityContractFromTheGatewaysOwnConfig(t *testing.T)
 // A wake reports what a delegation came back with. Given the delegate tool,
 // a wake that reads an interim answer ("still checking, the results will
 // post here") delegates again, and the chain loops to the depth bound with
-// nothing answered. So a wake's pod has the tool off; a human turn's keeps it.
-func TestAWakePodHasNoDelegateTool(t *testing.T) {
+// nothing answered (#2819). So a wake's pod has the tool off unless the
+// gateway let that wake delegate again (TaskRef.WakeDelegate, #6861); a
+// human turn's keeps it.
+func TestAWakePodHasNoDelegateToolUnlessTheGatewayLetsItDelegate(t *testing.T) {
 	for _, tc := range []struct {
 		name, role, want string
+		wakeDelegate     bool
 	}{
-		{"a human turn", "", "on"},
-		{"a wake", taskRoleWake, "off"},
+		{"a human turn", "", "on", false},
+		{"a wake", taskRoleWake, "off", false},
+		{"a wake the gateway let delegate", taskRoleWake, "on", true},
+		// The mark means nothing on any other entry: only a wake reads it.
+		{"a human turn marked anyway", "", "on", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := k8sfake.NewSimpleClientset()
 			cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session", TaskDeadline: time.Minute}
 			s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
 			rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-wake", Addressee: "chat-otter-wake",
-				Tasks: []TaskRef{{ID: "task-1", Addressee: "chat-otter-wake", Role: tc.role}}}
+				Tasks: []TaskRef{{ID: "task-1", Addressee: "chat-otter-wake", Role: tc.role, WakeDelegate: tc.wakeDelegate}}}
 			if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
 				t.Fatal(err)
 			}
@@ -580,4 +771,172 @@ func TestSpawnMountsTheTranscriptPrimerForTheWorker(t *testing.T) {
 	if envPath == "" || mountPath == "" || !fileOK {
 		t.Errorf("primer not wired: env %s=%q, mount %q, downward-API file at the env's path %v", lib.EnvPrimerFile, envPath, mountPath, fileOK)
 	}
+}
+
+// The operator renders the exec tier's URL as A2A_CREDENTIAL_PROXY_EXEC_URL;
+// FromEnv reads that name, and an unset variable leaves the field empty.
+func TestFromEnvReadsTheExecTierURL(t *testing.T) {
+	setBaseEnv(t)
+	const execURL = "http://agent-credential-proxy-exec-tier.test-ns.svc.cluster.local:8765"
+	t.Setenv("A2A_CREDENTIAL_PROXY_EXEC_URL", execURL)
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CredentialProxyExecURL != execURL {
+		t.Errorf("CredentialProxyExecURL = %q, want %q", cfg.CredentialProxyExecURL, execURL)
+	}
+	t.Setenv("A2A_CREDENTIAL_PROXY_EXEC_URL", "")
+	if cfg, err = FromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CredentialProxyExecURL != "" {
+		t.Errorf("CredentialProxyExecURL = %q with the variable unset, want empty", cfg.CredentialProxyExecURL)
+	}
+}
+
+func TestSpawnPropagatesImagePullRefsAndUniverseDomain(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv(envImagePullRefs, " mirror-pull , extra-pull , mirror-pull , ")
+	t.Setenv(envGoogleCloudUniverseDomain, "universe.example.test")
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.ImagePullRefs, ",") != "mirror-pull,extra-pull" {
+		t.Fatalf("ImagePullRefs = %v, want [mirror-pull extra-pull]", cfg.ImagePullRefs)
+	}
+	if cfg.UniverseDomain != "universe.example.test" {
+		t.Fatalf("UniverseDomain = %q, want universe.example.test", cfg.UniverseDomain)
+	}
+
+	cs := k8sfake.NewSimpleClientset()
+	cfg.Namespace = "test-ns"
+	cfg.WorkerImage = "img"
+	cfg.SessionServiceAccount = "agent-a2a-session"
+	cfg.TaskDeadline = 15 * time.Minute
+	cfg.SessionClusterView = true
+	cfg.CredentialProxyURL = "http://proxy:8765"
+	s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+
+	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: "chat-otter-pull", Addressee: "chat-otter-pull"}
+	if _, err := s.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	pod, err := cs.CoreV1().Pods("test-ns").Get(context.Background(), "chat-otter-pull", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pod.Spec.ImagePullSecrets) != 2 || pod.Spec.ImagePullSecrets[0].Name != "mirror-pull" || pod.Spec.ImagePullSecrets[1].Name != "extra-pull" {
+		t.Fatalf("spawned pod ImagePullSecrets = %v, want [mirror-pull extra-pull]", pod.Spec.ImagePullSecrets)
+	}
+	var gotUniverse string
+	for _, ev := range pod.Spec.Containers[0].Env {
+		if ev.Name == envGoogleCloudUniverseDomain {
+			gotUniverse = ev.Value
+		}
+	}
+	if gotUniverse != "universe.example.test" {
+		t.Fatalf("spawned pod %s = %q, want universe.example.test", envGoogleCloudUniverseDomain, gotUniverse)
+	}
+}
+
+// TestSpawnSetsSessionRuntimeClass verifies that SessionRuntimeClass sets
+// spec.runtimeClassName on both cold and warm session pods, omits it when
+// empty, and changes warmShape so a runtime-class rollout rotates warm pods.
+func TestSpawnSetsSessionRuntimeClass(t *testing.T) {
+	const (
+		ns                 = "test-ns"
+		gvisorRuntimeClass = "gvisor"
+		coldPodName        = "chat-otter-cold"
+		warmPodName        = "chat-otter-warm"
+	)
+	newSpawner := func(runtimeClass string) (*podSpawner, *k8sfake.Clientset) {
+		cs := k8sfake.NewSimpleClientset()
+		cfg := &Config{
+			Namespace:             ns,
+			WorkerImage:           "img",
+			SessionServiceAccount: "agent-a2a-session",
+			SessionReuse:          true,
+			SessionRuntimeClass:   runtimeClass,
+			TaskDeadline:          15 * time.Minute,
+		}
+		return &podSpawner{cfg: cfg, client: cs, log: slog.Default()}, cs
+	}
+
+	plainSpawner, plainCS := newSpawner("")
+	rec := &SessionRecord{Key: "discord:g1/t", ContextID: "ctx-1", BusSession: coldPodName, Addressee: coldPodName, SessionRouted: true}
+	if _, err := plainSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := plainSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := plainCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName != nil {
+			t.Errorf("plain %s RuntimeClassName = %q, want nil", name, *pod.Spec.RuntimeClassName)
+		}
+	}
+
+	gvisorSpawner, gvisorCS := newSpawner(gvisorRuntimeClass)
+	if _, err := gvisorSpawner.Spawn(context.Background(), rec, "task-1", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := gvisorSpawner.SpawnWarm(context.Background(), warmPodName); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{coldPodName, warmPodName} {
+		pod, err := gvisorCS.CoreV1().Pods(ns).Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pod.Spec.RuntimeClassName == nil || *pod.Spec.RuntimeClassName != gvisorRuntimeClass {
+			t.Errorf("gvisor %s RuntimeClassName = %v, want %q", name, pod.Spec.RuntimeClassName, gvisorRuntimeClass)
+		}
+	}
+	if plainSpawner.warmShape() == gvisorSpawner.warmShape() {
+		t.Fatalf("warmShape() unchanged (%q) when SessionRuntimeClass switched to %q; warm pool would not rotate", plainSpawner.warmShape(), gvisorRuntimeClass)
+	}
+}
+
+// TestSessionRuntimeClassEnvIsTheOperators holds envSessionRuntimeClass equal
+// to the operator's a2aSessionRuntimeClassEnvVar across the two Go modules.
+func TestSessionRuntimeClassEnvIsTheOperators(t *testing.T) {
+	const operatorConst = "a2aSessionRuntimeClassEnvVar"
+	file := filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_a2a_manifests.go")
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, decl := range parsed.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			values := spec.(*ast.ValueSpec)
+			for i, ident := range values.Names {
+				if ident.Name != operatorConst {
+					continue
+				}
+				lit, ok := values.Values[i].(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s is not a string literal", operatorConst)
+				}
+				got, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != envSessionRuntimeClass {
+					t.Fatalf("%s = %q in %s, gateway reads %q", operatorConst, got, file, envSessionRuntimeClass)
+				}
+				return
+			}
+		}
+	}
+	t.Fatalf("%s not found in %s", operatorConst, file)
 }

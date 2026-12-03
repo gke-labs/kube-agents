@@ -1,4 +1,25 @@
 locals {
+  # A zonal Standard cluster this composition creates: one node in its default
+  # pool (standard_node_count is per zone), too few for a three-server A2A bus.
+  # An adopted cluster's node count is not known here, so it keeps the
+  # operator's default, which holds a running bus at its count.
+  bus_single_server = var.create_cluster && var.cluster_mode == "standard" && can(regex("^[a-z]+-[a-z]+[0-9]+-[a-z]$", var.location))
+
+  # RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
+  # workers, and A2A session pods). Defaults to "gvisor" when creating an
+  # Autopilot cluster (which ships the gvisor RuntimeClass natively) and
+  # whenever a Standard gVisor node pool is enabled, aligning bare
+  # `terraform apply` with install.defaults.env and charts/kube-agents/values.yaml.
+  # Standard without a gVisor pool, and adopted clusters (create_cluster = false,
+  # where var.cluster_mode is not authoritative), default to "" unless
+  # agent_runtime_class is set explicitly (install.sh always writes it explicitly).
+  sandbox_runtime_class = (
+    var.agent_runtime_class != null && var.agent_runtime_class != "" ? var.agent_runtime_class :
+    var.enable_gvisor_node_pool ? "gvisor" :
+    var.agent_runtime_class != null ? "" :
+    var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""
+  )
+
   # iam, monitoring, and logging are here because Terraform must enable every
   # API its own resources call, where gcloud enables them implicitly.
   base_apis = [
@@ -16,19 +37,35 @@ locals {
     # project's RolloutSequences on the GKE Hub role granted below; the API has
     # to be on for the grant to buy anything.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights on the Recommender
+    # viewer role granted below; the API has to be on for the grant to buy
+    # anything.
+    "recommender.googleapis.com",
     # Unconditional: the cluster is created with the Backup for GKE agent
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
     "gkebackup.googleapis.com",
     "developerknowledge.googleapis.com",
   ]
-  pubsub_apis = (var.enable_google_chat || var.enable_pubsub_platform || var.enable_stockout_investigator || var.enable_drift_pubsub) ? [
+  chat_project               = var.chat_project_id != "" ? var.chat_project_id : var.project_id
+  chat_cross_project         = local.chat_project != var.project_id
+  manage_chat_project        = var.enable_google_chat && var.chat_manage_project
+  chat_service_account_id    = local.chat_cross_project ? var.chat_service_account_id : ""
+  chat_service_account_email = var.enable_google_chat ? module.chat_pubsub[0].chat_service_account_email : ""
+
+  pubsub_apis = ((var.enable_google_chat && !local.chat_cross_project && var.chat_manage_project) || var.enable_pubsub_platform || var.enable_stockout_investigator || var.enable_drift_pubsub) ? [
     "pubsub.googleapis.com",
   ] : []
-  chat_apis = var.enable_google_chat ? [
+  chat_apis = (var.enable_google_chat && !local.chat_cross_project && var.chat_manage_project) ? [
     "chat.googleapis.com",
     "gsuiteaddons.googleapis.com",
   ] : []
+  chat_project_apis = (local.chat_cross_project && local.manage_chat_project) ? toset([
+    "chat.googleapis.com",
+    "gsuiteaddons.googleapis.com",
+    "pubsub.googleapis.com",
+  ]) : toset([])
   # Only when a folder or organisation is declared: the reconcile resolves a
   # container's members with one Cloud Asset Inventory search, and an install
   # that names explicit projects alone never calls the API and must not fail
@@ -72,7 +109,8 @@ locals {
   # The minter chart values need the GitOps repository split into owner and
   # name. Accepts the same forms integration.github.gitRepo takes: owner/repo,
   # or a github.com URL. Anything else leaves both parts empty, which the
-  # helm_release precondition rejects when the minter is enabled.
+  # precondition on output.kube_agents_helm_values rejects when the minter is
+  # enabled.
   github_repo_path  = trimsuffix(trimprefix(trimprefix(trimprefix(var.github_repo, "https://"), "http://"), "github.com/"), ".git")
   github_repo_parts = split("/", local.github_repo_path)
   github_org        = length(local.github_repo_parts) == 2 ? local.github_repo_parts[0] : ""
@@ -101,7 +139,31 @@ locals {
   # https://<host>/api/v3 from this declaration. github = null removes the
   # alias from the release values. A github.com install (gitops_host empty)
   # renders the alias, as before.
-  gitops_is_ghes = !local.gitops_is_gitlab && var.gitops_host != ""
+  # A Bitbucket GitOps repository, Cloud or Data Center: one forge named after
+  # its provider, with the token Secret, the workspace or project key as its
+  # namespace, and the repository slug on it as the gitops role. Cloud has one
+  # host and no CA; Data Center names its host and may name a CA Secret.
+  # identity is the account an access token acts as (see gitops_identity).
+  gitops_is_bitbucket = contains(["bitbucket", "bitbucket-datacenter"], var.gitops_forge)
+  gitops_repo_parts   = split("/", var.gitops_repo_path)
+  bitbucket_forges = [merge(
+    {
+      name           = var.gitops_forge
+      provider       = var.gitops_forge
+      namespace      = length(local.gitops_repo_parts) == 2 ? local.gitops_repo_parts[0] : ""
+      credentialsRef = { name = var.gitops_token_secret_name != "" ? var.gitops_token_secret_name : "bitbucket-forge-token" }
+    },
+    var.gitops_forge == "bitbucket-datacenter" ? { host = var.gitops_host } : {},
+    var.gitops_ca_secret_name != "" ? { caBundleRef = { name = var.gitops_ca_secret_name } } : {},
+    var.gitops_identity != "" ? { identity = var.gitops_identity } : {}
+  )]
+  bitbucket_repositories = [{
+    forge      = var.gitops_forge
+    repository = length(local.gitops_repo_parts) == 2 ? local.gitops_repo_parts[1] : var.gitops_repo_path
+    role       = "gitops"
+  }]
+
+  gitops_is_ghes = var.gitops_forge == "github" && var.gitops_host != ""
   ghes_forges = [merge(
     { name = "github", provider = "github", host = var.gitops_host, namespace = local.github_org },
     var.github_ca_secret_name != "" ? { caBundleRef = { name = var.github_ca_secret_name } } : {}
@@ -111,14 +173,21 @@ locals {
   # The CR's spec.integration, as one local so the tests can read it.
   platform_agent_integration = merge(
     var.enable_google_chat ? {
-      googleChat = {
-        enabled          = true
-        topicName        = module.chat_pubsub[0].topic_name
-        subscriptionName = module.chat_pubsub[0].subscription_name
-        allowedUsers     = var.google_chat_allowed_users
-        homeChannel      = var.google_chat_home_channel
-        mode             = var.google_chat_mode
-      }
+      googleChat = merge(
+        {
+          enabled          = true
+          topicName        = module.chat_pubsub[0].topic_name
+          subscriptionName = module.chat_pubsub[0].subscription_name
+          allowedUsers     = var.google_chat_allowed_users
+          homeChannel      = var.google_chat_home_channel
+          mode             = var.google_chat_mode
+        },
+        local.chat_cross_project ? { projectId = local.chat_project } : {},
+        local.chat_service_account_email != "" ? { serviceAccountEmail = local.chat_service_account_email } : {},
+        var.google_chat_home_channel_policy != "" ? {
+          homeChannelPolicy = var.google_chat_home_channel_policy
+        } : {}
+      )
     } : {},
     var.enable_slack ? {
       slack = merge({
@@ -132,10 +201,12 @@ locals {
     } : {},
     local.gitops_is_gitlab ? { forges = local.gitlab_forges } : {},
     local.gitops_is_gitlab ? { repositories = local.gitlab_repositories } : {},
+    local.gitops_is_bitbucket ? { forges = local.bitbucket_forges } : {},
+    local.gitops_is_bitbucket ? { repositories = local.bitbucket_repositories } : {},
     local.gitops_is_ghes ? { forges = local.ghes_forges } : {},
     local.gitops_is_ghes ? { repositories = local.ghes_repositories } : {},
     local.gitops_is_ghes ? { github = null } : {},
-    (!local.gitops_is_gitlab && !local.gitops_is_ghes && (local.github_org != "" || var.github_repo != "")) ? {
+    (!local.gitops_is_gitlab && !local.gitops_is_bitbucket && !local.gitops_is_ghes && (local.github_org != "" || var.github_repo != "")) ? {
       github = merge(
         local.github_org != "" ? { org = local.github_org } : {},
         var.github_repo != "" ? { gitRepo = var.github_repo } : {}
@@ -163,6 +234,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -342,18 +414,32 @@ locals {
     var.web_console_enabled ||
     try(tobool(var.extra_helm_values.webConsole.enabled) == true, false)
   )
+
+  # The web console holds the Platform Agent's API key with no login of its
+  # own; its deny-all-ingress NetworkPolicy is what confines access to
+  # kubectl port-forward. On a cluster that enforces no NetworkPolicy
+  # (create_cluster = false with accept_no_network_policy = true), any pod in
+  # the cluster could reach the console Service and drive the agent. Checked
+  # on helm_release.kube_agents and on output.kube_agents_helm_values: on an
+  # adopted cluster's first apply, network_policy_enforced is not known at
+  # plan: module.gke_cluster's depends_on (google_project_service.required,
+  # all new on a first apply) defers data.google_container_cluster.existing to
+  # apply, so the output's check passes the plan undecided and only the
+  # release's own precondition is checked before the console is installed.
+  web_console_network_policy_ok    = !local.web_console_requested || module.gke_cluster.network_policy_enforced
+  web_console_network_policy_error = "the web console requires a cluster that enforces NetworkPolicy (web_console_enabled = true or webConsole.enabled in extra_helm_values cannot be used when NetworkPolicy is not enforced, such as create_cluster = false with accept_no_network_policy = true): its deny-all-ingress NetworkPolicy is what confines access to kubectl port-forward, and without enforcement any pod in the cluster can reach the console Service and drive the agent."
 }
 
 # A warning rather than a precondition: setting image_registry without
 # third_party_image_registry is a valid configuration if the operator only
 # intends to mirror first-party images. But third-party images (cert-manager,
-# LiteLLM, fluent-bit, the GitHub token minter, Hindsight, and the cleanup hook)
+# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook)
 # will remain on upstream public registries. On restricted or air-gapped clusters,
 # operators must be informed so deployments do not fail on ImagePullBackOff.
 check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
-    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the GitHub token minter, Hindsight, and the cleanup hook) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
   }
 }
 
@@ -491,7 +577,17 @@ module "gke_cluster" {
   # kube-agents-iam and therefore from the cluster -- a cycle. Indexing the
   # single output depends on that output alone, which is why teardown_gate
   # has to name everything the ordering covers.
-  create_after = try(module.drift_pubsub[0].teardown_gate, null)
+  # Include the stockout drain, grant, and topic alongside drift_pubsub's
+  # teardown_gate so Terraform destroys google_logging_project_sink.stockout_alerts
+  # (which reads module.gke_cluster.cluster_name), then the cluster, then the
+  # drain/grant/topic -- stopping cluster autoscaler log emissions before the
+  # topic or publish binding disappears, without referencing the sink (cycle).
+  create_after = [
+    try(module.drift_pubsub[0].teardown_gate, null),
+    try(time_sleep.stockout_sink_drain[0].id, null),
+    try(google_pubsub_topic_iam_member.stockout_sink_writer[0].id, null),
+    try(google_pubsub_topic.stockout_alerts[0].id, null),
+  ]
 
   depends_on = [google_project_service.required]
 }
@@ -633,16 +729,32 @@ resource "google_project_iam_member" "litellm_vertex_user" {
   depends_on = [google_project_service.vertex_ai]
 }
 
+# When chat_project_id differs from project_id, the Google Chat app and its
+# Pub/Sub topic and subscription live in chat_project_id; enable the three APIs
+# there too. chat_manage_project = false leaves the Chat project to its admin.
+resource "google_project_service" "chat_project" {
+  for_each = local.chat_project_apis
+
+  project            = local.chat_project
+  service            = each.value
+  disable_on_destroy = false
+}
+
 module "chat_pubsub" {
   source = "../../modules/chat-pubsub"
   count  = var.enable_google_chat ? 1 : 0
 
-  project_id                  = var.project_id
+  project_id                  = local.chat_project
   agent_service_account_email = module.kube_agents_iam.service_account_email
+  chat_service_account_id     = local.chat_service_account_id
+  manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
 
-  depends_on = [google_project_service.required]
+  depends_on = [
+    google_project_service.required,
+    google_project_service.chat_project,
+  ]
 }
 
 # The drift detector's audit-log ingress: Log Router sink, drift-audit topic
@@ -659,7 +771,7 @@ module "chat_pubsub" {
 # block (the harness values below), and enable_drift_detector is what starts
 # the consumer (docs/designs/drift-detection.md). The two are separate so that
 # the ingress can be provisioned on its own; the other order is refused by a
-# helm_release precondition below, because the harness block that carries
+# precondition on output.kube_agents_helm_values, because the harness block that carries
 # enabled is written only when this flag is on, so the composition would
 # otherwise accept the second variable and silently do nothing with it.
 # The per-project override arrives as a JSON string (the variable says why: a
@@ -754,8 +866,19 @@ module "github_minter" {
   location           = var.location
   namespace          = var.namespace
   service_account_id = var.github_minter_service_account_id
+  ksa_name           = var.github_minter_ksa_name
   kms_keyring_name   = var.github_minter_kms_keyring
   kms_key_name       = var.github_minter_kms_key
+  # The owning install, which lifecycle.sh's adoption step checks before it
+  # imports a key ring or key this state doesn't hold (#3504). None on a key
+  # this install shares on purpose: the labels stay its owner's. `labels` on
+  # the crypto key is non-authoritative (provider 5.x), so an empty map leaves
+  # the owner's labels where they are rather than removing them.
+  owner_labels = var.github_minter_shared_kms_key == "${var.github_minter_kms_keyring}/${var.github_minter_kms_key}" ? {} : {
+    "kube-agents-cluster"   = var.cluster_name
+    "kube-agents-namespace" = var.namespace
+  }
+  owner_description = "kube-agents GitHub token minter for install ${var.cluster_name}/${var.namespace}"
 
   # module.gke_cluster for the reason module.kube_agents_iam's depends_on
   # states in full: the module's workload_identity binding names the pool as
@@ -768,7 +891,50 @@ module "github_minter" {
 # Stockout Investigator Pub/Sub Infrastructure (Topic, Subscription, Logging Sink, IAM).
 # Declaratively provisioned by the composition when enable_stockout_investigator = true.
 # Matches the resource names and filter configuration created imperatively by
-# agentplugins/gke-stockout-investigator/install.sh.
+# agentplugins/gke-stockout-investigator/install.sh, and orders the sink after
+# its publish grant (and a destroy-time drain wait) so Cloud Logging never
+# exports to an ungranted or deleted topic.
+#
+# Omit depends_on = [google_project_service.required] here deliberately: that
+# for_each changes whenever a toggle or upgrade adds an API, which would defer
+# this read until apply, turn member "(known after apply)" on a ForceNew IAM
+# member, and replace stockout_sink_writer while the sink stays live. Existing
+# GKE projects normally already have Resource Manager active (and install.sh /
+# lifecycle.sh enable cloudresourcemanager.googleapis.com via google_project_service.required);
+# callers on a fresh project without Resource Manager active rely on an ADC quota
+# project or enabling cloudresourcemanager.googleapis.com first.
+data "google_project" "stockout" {
+  count      = var.enable_stockout_investigator ? 1 : 0
+  project_id = var.project_id
+}
+
+locals {
+  # Partitioned projects look like <partition>:<project>; legacy domain-scoped IDs look like example.com:my-project and stay in the standard universe.
+  stockout_service_agent_domain          = length(split(":", var.project_id)) == 2 && !strcontains(split(":", var.project_id)[0], ".") ? "${split(":", var.project_id)[0]}-system.iam.gserviceaccount.com" : "iam.gserviceaccount.com"
+  derived_stockout_sink_writer_identity  = var.enable_stockout_investigator ? "serviceAccount:service-${data.google_project.stockout[0].number}@gcp-sa-logging.${local.stockout_service_agent_domain}" : null
+  expected_stockout_sink_writer_identity = var.enable_stockout_investigator ? coalesce(var.stockout_pubsub_sink_writer_identity_override, local.derived_stockout_sink_writer_identity) : null
+}
+
+resource "google_project_service_identity" "stockout_logging" {
+  count    = var.enable_stockout_investigator ? 1 : 0
+  provider = google-beta
+
+  project = var.project_id
+  service = "logging.googleapis.com"
+
+  depends_on = [google_project_service.required]
+}
+
+resource "time_sleep" "stockout_logging_identity" {
+  count           = var.enable_stockout_investigator ? 1 : 0
+  create_duration = var.stockout_pubsub_logging_identity_propagation_duration
+
+  triggers = {
+    logging_service_identity = google_project_service_identity.stockout_logging[0].id
+    duration                 = var.stockout_pubsub_logging_identity_propagation_duration
+  }
+}
+
 resource "google_pubsub_topic" "stockout_alerts" {
   #checkov:skip=CKV_GCP_83:Stockout alert topic uses default Google-managed encryption keys
   count   = var.enable_stockout_investigator ? 1 : 0
@@ -797,6 +963,25 @@ resource "google_pubsub_subscription" "stockout_alerts" {
   }
 }
 
+# Bind on the topic ID (not name) and derive the Logging agent identity from the
+# project number so the publish grant precedes the sink rather than racing it.
+resource "google_pubsub_topic_iam_member" "stockout_sink_writer" {
+  count   = var.enable_stockout_investigator ? 1 : 0
+  project = var.project_id
+  topic   = google_pubsub_topic.stockout_alerts[0].id
+  role    = "roles/pubsub.publisher"
+  member  = local.expected_stockout_sink_writer_identity
+
+  depends_on = [time_sleep.stockout_logging_identity]
+}
+
+resource "time_sleep" "stockout_sink_drain" {
+  count            = var.enable_stockout_investigator ? 1 : 0
+  destroy_duration = var.stockout_pubsub_sink_drain_duration
+
+  depends_on = [google_pubsub_topic_iam_member.stockout_sink_writer]
+}
+
 resource "google_logging_project_sink" "stockout_alerts" {
   count       = var.enable_stockout_investigator ? 1 : 0
   project     = var.project_id
@@ -805,20 +990,21 @@ resource "google_logging_project_sink" "stockout_alerts" {
   filter      = "(log_id(\"test-stockout\") OR log_id(\"container.googleapis.com/cluster-autoscaler-visibility\")) AND (resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" OR jsonPayload.resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\") AND (jsonPayload.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\") OR jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg.messageId:(\"scale.up.error.out.of.resources\" OR \"scale.up.error.quota.exceeded\" OR \"scale.up.error.ip.space.exhausted\" OR \"scale.up.no.scale.up\"))"
 
   unique_writer_identity = true
-}
 
-resource "google_pubsub_topic_iam_member" "stockout_sink_writer" {
-  count   = var.enable_stockout_investigator ? 1 : 0
-  project = var.project_id
-  topic   = google_pubsub_topic.stockout_alerts[0].name
-  role    = "roles/pubsub.publisher"
-  member  = google_logging_project_sink.stockout_alerts[0].writer_identity
+  lifecycle {
+    postcondition {
+      condition     = self.writer_identity == local.expected_stockout_sink_writer_identity
+      error_message = "sink ${var.stockout_pubsub_sink} publishes as ${self.writer_identity}, not the ${local.expected_stockout_sink_writer_identity} that roles/pubsub.publisher was granted to, so it cannot write to topic ${var.stockout_pubsub_topic}. The sink already exists and is exporting: this check runs after it is created and does not remove it, so until you resolve this every export fails with topic_permission_denied and Cloud Logging mails an \"[ACTION REQUIRED] sink configuration error\" to every principal holding roles/owner on ${var.project_id}. To stop that now, either delete the sink (gcloud logging sinks delete ${var.stockout_pubsub_sink} --project=${var.project_id}) or grant roles/pubsub.publisher on ${var.stockout_pubsub_topic} to ${self.writer_identity} by hand -- the hand grant stops the mail but will NOT clear this check, which compares identities rather than grants. The fix that clears it is stockout_pubsub_sink_writer_identity_override = \"${self.writer_identity}\", which moves the grant and this check onto the identity Logging reported; through the install.sh / upgrade.sh front doors set it as a passthrough line in install.env, TF_VAR_stockout_pubsub_sink_writer_identity_override=\"${self.writer_identity}\", because those regenerate terraform.tfvars wholesale on every run and a key added there by hand is gone on the next one. A hand-driven apply sets it in terraform.tfvars instead."
+    }
+  }
+
+  depends_on = [time_sleep.stockout_sink_drain]
 }
 
 resource "google_pubsub_subscription_iam_member" "stockout_agent_subscriber" {
   count        = var.enable_stockout_investigator ? 1 : 0
   project      = var.project_id
-  subscription = google_pubsub_subscription.stockout_alerts[0].name
+  subscription = google_pubsub_subscription.stockout_alerts[0].id
   role         = "roles/pubsub.subscriber"
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
 }
@@ -826,41 +1012,19 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_subscriber" {
 resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
   count        = var.enable_stockout_investigator ? 1 : 0
   project      = var.project_id
-  subscription = google_pubsub_subscription.stockout_alerts[0].name
+  subscription = google_pubsub_subscription.stockout_alerts[0].id
   role         = "roles/pubsub.viewer"
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
 }
 
-# cert-manager, the certificate source for the operator's admission webhooks.
-#
-# Two deliberate choices:
-#   - leader election runs in the cert-manager namespace rather than its
-#     kube-system default, which Autopilot restricts. Moving the lease clears
-#     that restriction without giving up the lock.
-#   - pointing this at a cluster that already runs cert-manager fails on the
-#     existing CRDs rather than adopting them. Set enable_cert_manager = false
-#     there.
-resource "helm_release" "cert_manager" {
-  count = var.enable_cert_manager ? 1 : 0
-
-  name             = "cert-manager"
-  repository       = "https://charts.jetstack.io"
-  chart            = "cert-manager"
-  version          = var.cert_manager_version
-  namespace        = "cert-manager"
-  create_namespace = true
-
-  # Load-bearing, not hygiene: helm_release.kube_agents renders a Certificate
-  # and an Issuer, and the API server rejects both unless cert-manager's own
-  # webhook is already serving. wait blocks until the three Deployments report
-  # Available, which is what makes the depends_on below mean anything.
-  wait    = true
-  timeout = 600
-
-  # Helm deep-merges the docs in order, so the mirror overrides (second doc,
-  # present only on a mirrored install) reach the image repositories without
-  # disturbing the resource patches here.
-  values = concat([yamlencode({
+# cert-manager's values, rendered once for helm_release.cert_manager and for
+# output.cert_manager_helm_release, which a pipeline that installs the charts
+# itself (install_helm_releases = false) reads. Helm deep-merges the docs in
+# order, so the mirror overrides (second doc, present only on a mirrored
+# install) reach the image repositories without disturbing the resource
+# patches here.
+locals {
+  cert_manager_helm_values = concat([yamlencode({
     # cert-manager 1.15+'s spelling; 1.14 and earlier called it installCRDs.
     # Dropping cert_manager_version below 1.15.x means changing this key too.
     crds = {
@@ -883,6 +1047,35 @@ resource "helm_release" "cert_manager" {
       resources = local.cert_manager_resources
     }
   })], local.cert_manager_mirror_values)
+}
+
+# cert-manager, the certificate source for the operator's admission webhooks.
+#
+# Two deliberate choices:
+#   - leader election runs in the cert-manager namespace rather than its
+#     kube-system default, which Autopilot restricts. Moving the lease clears
+#     that restriction without giving up the lock.
+#   - pointing this at a cluster that already runs cert-manager fails on the
+#     existing CRDs rather than adopting them. Set enable_cert_manager = false
+#     there.
+resource "helm_release" "cert_manager" {
+  count = var.install_helm_releases && var.enable_cert_manager ? 1 : 0
+
+  name             = "cert-manager"
+  repository       = "https://charts.jetstack.io"
+  chart            = "cert-manager"
+  version          = var.cert_manager_version
+  namespace        = "cert-manager"
+  create_namespace = true
+
+  # Load-bearing, not hygiene: helm_release.kube_agents renders a Certificate
+  # and an Issuer, and the API server rejects both unless cert-manager's own
+  # webhook is already serving. wait blocks until the three Deployments report
+  # Available, which is what makes the depends_on below mean anything.
+  wait    = true
+  timeout = 600
+
+  values = local.cert_manager_helm_values
 
   depends_on = [module.gke_cluster]
 }
@@ -902,44 +1095,19 @@ locals {
   platform_agent_default_storage_size = "50Gi"
 }
 
-resource "helm_release" "kube_agents" {
-  name             = "kube-agents"
-  chart            = "${path.module}/../../../charts/kube-agents"
-  namespace        = var.namespace
-  create_namespace = true
+# The kube-agents release's values, rendered once: the release reads them when
+# install_helm_releases is true, and output.kube_agents_helm_values hands the
+# same documents to a pipeline that installs the chart itself when it is false.
+locals {
+  # The chart, by its path inside this repository or a release bundle, and
+  # from this directory.
+  kube_agents_chart_repo_path = "charts/kube-agents"
+  kube_agents_chart_dir       = "${path.module}/../../../${local.kube_agents_chart_repo_path}"
+  # The chart's own version, which the release states so the provider never
+  # infers it (see helm_release.kube_agents) and the output hands on.
+  kube_agents_chart_version = yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).version
 
-  # This wait is the install's rollout gate, and 600 is not the provider
-  # default (300) restated: hindsight-api budgets 300s of startupProbe for its
-  # in-process model load on top of a 1.4 GB image pull, so the provider
-  # default gives up on a cold node that is loading normally. Keep it above
-  # the startup budget plus a slow pull (300+240) and below hindsight-api's
-  # progressDeadlineSeconds (900) — past that the Deployment reports failure
-  # and waiting longer buys nothing. tests/test_hindsight_probes.py asserts
-  # the ordering.
-  wait    = true
-  timeout = 600
-
-  # Opt-in (HELM_UPGRADE_INSTALL in install.env). The helm provider can drop a
-  # live release from state when a refresh lookup errors
-  # (hashicorp/terraform-provider-helm#1669), and the next apply then plans a
-  # create that fails with "cannot re-use a name that is still in use" (#4108).
-  # With this on, that create runs as `helm upgrade --install` and adopts the
-  # release. It adopts any release of this name in the namespace, including one
-  # another Terraform state or a manual `helm install` owns, so it is only for
-  # long-lived environments whose own state owns the release. Off, a conflicting
-  # first install fails loudly.
-  upgrade_install = var.helm_upgrade_install
-
-  # The chart's own version, stated so the provider never infers it. With
-  # upgrade_install on and version unset, the provider's plan asks the cluster
-  # for the installed release's version: that fails before the cluster exists,
-  # so a from-nothing install could not plan, and it plans the installed
-  # version, so the apply after any chart version change fails with
-  # "Provider produced inconsistent result". This is the value the provider
-  # computes from the chart anyway, so it changes no existing plan.
-  version = yamldecode(file("${path.module}/../../../charts/kube-agents/Chart.yaml")).version
-
-  values = [yamlencode({
+  kube_agents_helm_values = [yamlencode({
     # Reaches every image this release pulls, including the two the chart
     # does not render itself — the agent Deployment and the shell sandbox
     # StatefulSet the operator resolves at reconcile time (the fluent-bit
@@ -960,9 +1128,10 @@ resource "helm_release" "kube_agents" {
     }
     # The sandbox is built from this repository at the same commit as the
     # agent and the operator, so it takes image_tag with them. It needs its own
-    # entry because the operator does not derive it: unlike the credential
-    # broker, which comes from the agent image with the trailing name swapped,
-    # the sandbox is a separate repository the chart names in AGENT_SANDBOX_IMAGE.
+    # entry because the chart always names it in AGENT_SANDBOX_IMAGE, which
+    # wins over the operator's own derivation: unlike the credential broker,
+    # which comes from the agent image with the trailing name swapped, nothing
+    # moves the sandbox with the agent image.
     # Leaving it out pins the sandbox to Chart.appVersion while everything
     # around it moves, which fails the pull rather than running the wrong code.
     agentSandbox = {
@@ -970,18 +1139,26 @@ resource "helm_release" "kube_agents" {
         tag = var.image_tag
       }
     }
-    operator = {
-      image = {
-        tag = var.image_tag
-      }
-      # The composition installs cert-manager, so unlike a bare `helm install`
-      # it can turn the admission webhooks on. failurePolicy stays at the
-      # chart's Ignore: this release creates the PlatformAgent CR too, and Helm
-      # registers the webhooks before the operator holds a certificate.
-      webhooks = {
-        enabled = var.enable_webhooks
-      }
-    }
+    operator = merge(
+      {
+        image = {
+          tag = var.image_tag
+        }
+        # The composition installs cert-manager, so unlike a bare `helm install`
+        # it can turn the admission webhooks on. failurePolicy stays at the
+        # chart's Ignore: this release creates the PlatformAgent CR too, and Helm
+        # registers the webhooks before the operator holds a certificate.
+        webhooks = {
+          enabled = var.enable_webhooks
+        }
+      },
+      # Only while on, so an install that leaves it off renders the values it did.
+      var.card_stop_enabled ? {
+        cardStop = {
+          enabled = true
+        }
+      } : {},
+    )
     litellm = merge(
       {
         modelProvider    = var.model_provider
@@ -1028,12 +1205,17 @@ resource "helm_release" "kube_agents" {
           }
           rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
         }
+      } : {},
+      # Only above zero, for the same reason: an install without a spend
+      # ceiling renders the gateway ConfigMap, and its checksum, as before.
+      var.litellm_budget.usd > 0 ? {
+        budget = {
+          usd    = var.litellm_budget.usd
+          period = var.litellm_budget.period
+        }
       } : {}
     )
-    # merge(), so "today" adds no key and the values this composition hands the
-    # chart stay what they were before platform_agent_mode existed; the chart
-    # leaves spec.mode out of the CR while its value is null. The storage size
-    # works the same way: the default adds no key, and the CR carries no
+    # merge(), so the default storage size adds no key and the CR carries no
     # spec.storage.
     platformAgent = merge({
       # The durable record of an adoption that accepted a cluster with no
@@ -1049,6 +1231,14 @@ resource "helm_release" "kube_agents" {
           clusterName = module.gke_cluster.cluster_name
           location    = module.gke_cluster.cluster_location
           projectId   = var.project_id
+          experimental = {
+            shellSandbox = {
+              # Sandboxes the model-executing pods (<agent>-shell, AgentProfile
+              # workers, and A2A session pods) under gVisor by default on
+              # Autopilot and whenever a Standard gVisor pool is enabled.
+              runtimeClassName = local.sandbox_runtime_class
+            }
+          }
           # null leaves a field out of the CR so the CRD default applies — the
           # chart's compactFields drops nulls and empty strings.
           hermes = {
@@ -1077,6 +1267,14 @@ resource "helm_release" "kube_agents" {
             subscription = module.drift_pubsub[0].subscription_name
             enabled      = var.enable_drift_detector ? true : null
           }
+        } : {},
+        # A one-server A2A bus where the cluster cannot hold three: the bus's
+        # three NATS servers each need their own node, and a zonal Standard
+        # cluster's default pool is one node, so the second server would wait
+        # Pending and the bus would never form. extra_helm_values can still
+        # set busReplicas (the second document deep-merges over this one).
+        local.bus_single_server ? {
+          tuning = { busReplicas = 1 }
         } : {}
       )
       deployment = merge(
@@ -1085,13 +1283,19 @@ resource "helm_release" "kube_agents" {
             tag = var.image_tag
           }
           availability = {
-            # The gVisor pool only exists to run the agent sandboxed, so the
-            # pool and the runtimeClass move together. That derivation covers
-            # Standard only: Autopilot has the gvisor RuntimeClass and no pool,
-            # so enable_gvisor_node_pool is false there by force and
-            # agent_runtime_class is what asks for the sandbox.
-            runtimeClassName = var.agent_runtime_class != "" ? var.agent_runtime_class : (var.enable_gvisor_node_pool ? "gvisor" : "")
+            # The agent gateway pod (<agent>-gateway) does not execute
+            # model-authored shell commands and holds SQLite databases whose
+            # WAL mode gVisor corrupts on the gofer mount; leave its
+            # RuntimeClass empty here so gVisor sandboxes the model-executing
+            # pods via harness.experimental.shellSandbox instead.
+            runtimeClassName = ""
           }
+        },
+        # Empty leaves the chart/operator default (small) in effect cleanly; the
+        # composition defaults to "auto" so installs scale automatically unless
+        # explicitly overridden or cleared.
+        var.platform_agent_sizing_profile == "" ? {} : {
+          sizingProfile = var.platform_agent_sizing_profile
         },
         # Only when a ceiling is set. A default install then keeps the
         # release values that it had before, and a re-tag to a chart without
@@ -1110,6 +1314,7 @@ resource "helm_release" "kube_agents" {
         serviceAccountAnnotations = {
           "iam.gke.io/gcp-service-account" = module.kube_agents_iam.service_account_email
         }
+        disallowSecretsRead = var.disallow_secrets_read
         # The mapping the credential broker selects from, one row per project
         # the module provisioned a member for. It has to reach the cluster as
         # data rather than being recomputed there: the broker refuses a
@@ -1159,8 +1364,6 @@ resource "helm_release" "kube_agents" {
       integration = local.platform_agent_integration
       }, var.platform_agent_storage_size == local.platform_agent_default_storage_size ? {} : {
       storage = { size = var.platform_agent_storage_size }
-      }, var.platform_agent_mode == "today" ? {} : {
-      mode = var.platform_agent_mode
     })
     # The minter's Kubernetes half (Deployment, Service, NetworkPolicy, KSA,
     # minty rule ConfigMap, github-app-credentials Secret); the GCP half is
@@ -1190,8 +1393,11 @@ resource "helm_release" "kube_agents" {
       # github_minter_service_account_id would create one GSA and have the pod
       # impersonate another. Only when the module exists: a null here would
       # be a Helm null, which deletes the chart default instead of keeping it.
+      # ksaName from the same variable as the module's ksa_name, so the
+      # binding and the pod name one KSA.
       var.enable_github_minter ? {
         gsaName = module.github_minter[0].service_account_id
+        ksaName = var.github_minter_ksa_name
       } : {}
     )
     # The browser chat page for installs with no chat platform. Its image
@@ -1242,6 +1448,48 @@ resource "helm_release" "kube_agents" {
     # whichever top-level key was passed.
     yamlencode(var.extra_helm_values),
   ]
+}
+
+resource "helm_release" "kube_agents" {
+  count = var.install_helm_releases ? 1 : 0
+
+  name             = "kube-agents"
+  chart            = local.kube_agents_chart_dir
+  namespace        = var.namespace
+  create_namespace = true
+
+  # This wait is the install's rollout gate, and 600 is not the provider
+  # default (300) restated: hindsight-api budgets 300s of startupProbe for its
+  # in-process model load on top of a 1.4 GB image pull, so the provider
+  # default gives up on a cold node that is loading normally. Keep it above
+  # the startup budget plus a slow pull (300+240) and below hindsight-api's
+  # progressDeadlineSeconds (900) — past that the Deployment reports failure
+  # and waiting longer buys nothing. tests/test_hindsight_probes.py asserts
+  # the ordering.
+  wait    = true
+  timeout = 600
+
+  # Opt-in (HELM_UPGRADE_INSTALL in install.env). The helm provider can drop a
+  # live release from state when a refresh lookup errors
+  # (hashicorp/terraform-provider-helm#1669), and the next apply then plans a
+  # create that fails with "cannot re-use a name that is still in use" (#4108).
+  # With this on, that create runs as `helm upgrade --install` and adopts the
+  # release. It adopts any release of this name in the namespace, including one
+  # another Terraform state or a manual `helm install` owns, so it is only for
+  # long-lived environments whose own state owns the release. Off, a conflicting
+  # first install fails loudly.
+  upgrade_install = var.helm_upgrade_install
+
+  # The chart's own version, stated so the provider never infers it. With
+  # upgrade_install on and version unset, the provider's plan asks the cluster
+  # for the installed release's version: that fails before the cluster exists,
+  # so a from-nothing install could not plan, and it plans the installed
+  # version, so the apply after any chart version change fails with
+  # "Provider produced inconsistent result". This is the value the provider
+  # computes from the chart anyway, so it changes no existing plan.
+  version = local.kube_agents_chart_version
+
+  values = local.kube_agents_helm_values
 
   # The Vertex entries are no-ops when model_provider is not "vertex_ai"; without
   # them the gateway can be serving before its API and role grant land.
@@ -1266,139 +1514,19 @@ resource "helm_release" "kube_agents" {
   ]
 
   lifecycle {
-    # The chart refuses to render openai_compatible without these, and a
-    # render failure inside helm_release arrives after the cluster and IAM
-    # have been built; a precondition fails the plan instead. The egress rules
-    # (a target port for a Service, CIDRs otherwise) are the chart's to judge.
+    # Repeats the web console's check on the values output so it is also
+    # checked here, before the install, when it is only known at apply.
     precondition {
-      condition     = !local.use_openai_compatible || var.model_default_name != ""
-      error_message = "model_provider = \"openai_compatible\" requires model_default_name, the model the server serves; the provider has no default."
-    }
-    precondition {
-      condition     = !local.use_openai_compatible || var.openai_compatible_api_base != ""
-      error_message = "model_provider = \"openai_compatible\" requires openai_compatible_api_base, the server's base URL including /v1."
-    }
-    precondition {
-      condition     = local.model_provider_has_default || local.use_openai_compatible || var.model_default_name != ""
-      error_message = "model_provider = \"${var.model_provider}\" is a LiteLLM provider slug outside the chart's table, which has no default model: set model_default_name to the model it serves."
-    }
-
-    precondition {
-      condition     = !var.enable_github_minter || (local.github_org != "" && local.github_repo_name != "")
-      error_message = "enable_github_minter requires github_repo in owner/repo (or github.com URL) form — the minty rule ConfigMap is scoped to that repository."
-    }
-
-    # A gitlab install has no GitHub App: the minter would mint for a
-    # repository the agent does not use, and github_repo would render the
-    # github alias beside the gitlab lists, which the CRD refuses.
-    precondition {
-      condition     = !local.gitops_is_gitlab || (var.gitlab_repo != "" && var.github_repo == "" && !var.enable_github_minter)
-      error_message = "gitops_forge = \"gitlab\" needs gitlab_repo set, and github_repo and enable_github_minter left unset: a GitLab install has no GitHub App."
-    }
-
-    # The reverse: GitLab inputs under the default forge would be dropped,
-    # applying a CR with no GitOps repository and no error. gitops_host is
-    # the github forge's too: a GitHub Enterprise Server host.
-    precondition {
-      condition     = local.gitops_is_gitlab || (var.gitlab_repo == "" && var.gitlab_ca_secret_name == "")
-      error_message = "gitlab_repo and gitlab_ca_secret_name apply only with gitops_forge = \"gitlab\"; set it, or leave them unset."
-    }
-
-    # A GitHub Enterprise Server's CA belongs to the github forge at a host:
-    # github.com presents a certificate the public CAs sign, and a private CA
-    # must never vouch for it.
-    precondition {
-      condition     = var.github_ca_secret_name == "" || local.gitops_is_ghes
-      error_message = "github_ca_secret_name is for a GitHub Enterprise Server: set gitops_host to its hostname, with gitops_forge = \"github\". github.com uses the public CAs."
-    }
-
-    # The github forge at gitops_host is a GitHub Enterprise Server. A host
-    # where GitHub runs its own services is refused, as the operator refuses
-    # it; github.com is the default and needs no host; and a GitLab host is
-    # not GitHub's.
-    precondition {
-      condition     = !local.gitops_is_ghes || !can(regex("(^|\\.)(github\\.com|githubusercontent\\.com|githubassets\\.com|githubapp\\.com|github\\.io|github\\.dev|ghe\\.com|gitlab\\.com)$", var.gitops_host))
-      error_message = "gitops_host with gitops_forge = \"github\" is a GitHub Enterprise Server hostname. Leave it empty for github.com; a host that GitHub operates (github.com, githubusercontent.com, ghe.com and the like) or gitlab.com is not one."
-    }
-
-    # On a GitHub Enterprise Server, github_repo is required, as owner/name
-    # on the instance: the forge is declared with the owner as its namespace,
-    # and the composition reads a URL on github.com only.
-    precondition {
-      condition     = !local.gitops_is_ghes || can(regex("^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9._-]+$", var.github_repo))
-      error_message = "With gitops_host set, github_repo is required, as owner/name on the GitHub Enterprise Server, not a URL."
-    }
-
-    # A private CA is for a self-managed GitLab only: gitlab.com presents a
-    # certificate the public CAs sign, and a private CA must never vouch for it.
-    precondition {
-      condition     = var.gitlab_ca_secret_name == "" || !contains(["", "gitlab.com", "www.gitlab.com"], var.gitops_host)
-      error_message = "gitlab_ca_secret_name is for a self-managed GitLab: set gitops_host to its hostname. gitlab.com uses the public CAs."
-    }
-
-    # What this refuses is an install that asks for the detector without the
-    # subscription it reads, which is silent whichever door asked. Through
-    # enable_drift_detector: driftDetector, enabled included, is written inside
-    # the enable_drift_pubsub ternary above, so with the ingress off the field
-    # is never rendered, the apply succeeds, nothing is provisioned, nothing
-    # starts, and the only evidence is a variable that did nothing. Through
-    # extra_helm_values (local.drift_detector_requested above): the field is
-    # rendered, the detector starts, and it retries a pull against a
-    # subscription that was never created for the life of a pod that stays
-    # Ready -- k8s-operator/cmd/drift-detector/README.md says the subscription
-    # is not checked at startup. Refused rather than warned about, unlike
-    # check "slack_tokens_present" above, because a Slack install with no
-    # tokens says so in the pod log and neither of these leaves a trace
-    # anywhere.
-    #
-    # The ternary is what keeps a driftDetector block out of the CR of an
-    # install that never asked for drift detection, and this is what keeps
-    # asking for it half-way from being accepted. Neither replaces the other.
-    precondition {
-      condition     = !local.drift_detector_requested || var.enable_drift_pubsub
-      error_message = "the drift detector requires enable_drift_pubsub, whether it was asked for with enable_drift_detector or with platformAgent.harness.driftDetector.enabled through extra_helm_values: it reads the Pub/Sub subscription that flag provisions. Without it the flag renders no driftDetector block at all and does nothing, and extra_helm_values renders one this composition cannot point at a subscription, leaving the detector pulling one that does not exist with the pod Ready. Neither says anything. Through the installer, ENABLE_DRIFT_DETECTOR=true sets both."
-    }
-
-    # The operator's own gate, brought forward to the plan. A numeric
-    # project_id works everywhere else in this composition -- gcloud resolves
-    # a project number, and the credential proxy and the context name both
-    # take one -- but driftDetectorEnabled() in the operator refuses it
-    # (k8s-operator/internal/controller/platformagent_manifests.go), because
-    # the join matches it against each audit record's project_id, which is
-    # always the ID. Left to run, such an install provisions the whole ingress
-    # -- a sink exporting every GKE cluster in the project into a subscription
-    # that retains 31 days and never expires -- and starts no consumer, with a
-    # Ready pod and no report to tell anyone.
-    precondition {
-      condition     = !local.drift_detector_requested || !can(regex("^[0-9]+$", var.project_id))
-      error_message = "the drift detector requires project_id to be the project ID, not the project number: it matches it against each audit record's project_id, which is always the ID, so the operator refuses to start it and the ingress bills for a stream nothing reads."
-    }
-
-    # The third route to that same ingress-without-a-consumer, and the one the
-    # other two cannot see: here the flag is set, the ingress is asked for by
-    # the same variable that asks for the detector, and the CR is what
-    # disagrees. local.extra_helm_values_countermands_detector above has the
-    # merge that does it and why false is refused alongside null.
-    #
-    # Refused rather than stripped from the document. Silently dropping the
-    # leaf would give this operator what they almost certainly meant, and it
-    # would also make extra_helm_values the one values document this
-    # composition edits before passing on -- so the next operator to set a
-    # leaf it disagrees with would have no way to tell whether it arrived.
-    # Saying which line to delete costs one apply and keeps that contract.
-    precondition {
-      condition     = !local.extra_helm_values_countermands_detector
-      error_message = "enable_drift_detector is true, but extra_helm_values sets platformAgent.harness.driftDetector.enabled to something other than true, and Helm merges that document over the one this composition computes -- so the CR decides against the flag: a null leaf deletes the field and the CRD's default false applies, a false leaf arrives as false. The sink, topic and subscription are provisioned and bill either way, and no detector reads them. Remove the enabled leaf from extra_helm_values -- enable_drift_detector already writes it, and the rest of your driftDetector block is still merged in -- or set it to true."
-    }
-
-    # The web console holds the Platform Agent's API key with no login of its
-    # own; its deny-all-ingress NetworkPolicy is what confines access to
-    # kubectl port-forward. On a cluster that enforces no NetworkPolicy
-    # (create_cluster = false with accept_no_network_policy = true), any pod in
-    # the cluster could reach the console Service and drive the agent.
-    precondition {
-      condition     = !local.web_console_requested || module.gke_cluster.network_policy_enforced
-      error_message = "the web console requires a cluster that enforces NetworkPolicy (web_console_enabled = true or webConsole.enabled in extra_helm_values cannot be used when NetworkPolicy is not enforced, such as create_cluster = false with accept_no_network_policy = true): its deny-all-ingress NetworkPolicy is what confines access to kubectl port-forward, and without enforcement any pod in the cluster can reach the console Service and drive the agent."
+      condition     = local.web_console_network_policy_ok
+      error_message = local.web_console_network_policy_error
     }
   }
+}
+
+# The release gained a count for install_helm_releases. An install from before
+# it holds the release at the unindexed address; this moves it in state on the
+# next apply rather than destroying and recreating it.
+moved {
+  from = helm_release.kube_agents
+  to   = helm_release.kube_agents[0]
 }

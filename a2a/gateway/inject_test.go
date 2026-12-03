@@ -19,6 +19,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
@@ -38,6 +39,8 @@ var (
 	_ Adapter         = (*InjectAdapter)(nil)
 	_ TaskObserver    = (*InjectAdapter)(nil)
 	_ InboundObserver = (*InjectAdapter)(nil)
+	_ CapLineObserver = (*InjectAdapter)(nil)
+	_ CapLineObserver = (*sideDoorAdapter)(nil)
 )
 
 const (
@@ -66,6 +69,10 @@ type injectRig struct {
 	bus     *lib.Client
 	url     string
 	base    string
+	// stop ends the gateway's Run, and ran is closed once it has returned,
+	// for a test that hands the door to a fresh gateway (handOverInject).
+	stop func()
+	ran  chan struct{}
 }
 
 // startInjectRig assembles a gateway on an embedded server with the inject
@@ -79,9 +86,26 @@ func startInjectRig(t *testing.T) *injectRig {
 // New sees it.
 func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	t.Helper()
-	s := startServer(t)
-	url := s.ClientURL()
-	provision(t, url)
+	return startInjectRigSpawning(t, tweak, nil)
+}
+
+// startInjectRigSpawning is startInjectRigWith with session pods armed on
+// spawn when it is not nil, for the door's turns on the session route.
+func startInjectRigSpawning(t *testing.T, tweak func(*Config), spawn *fakeSpawner) *injectRig {
+	t.Helper()
+	return startInjectRigOn(t, "", tweak, spawn)
+}
+
+// startInjectRigOn is startInjectRigSpawning on the server at url, or on a
+// fresh one when url is "": a second gateway on the first one's bus is how a
+// test hands the door over (handOverInject).
+func startInjectRigOn(t *testing.T, url string, tweak func(*Config), spawn *fakeSpawner) *injectRig {
+	t.Helper()
+	if url == "" {
+		s := startServer(t)
+		url = s.ClientURL()
+		provision(t, url)
+	}
 
 	// The door's own map, keys prefixed: the lookup is
 	// injectPrincipalPrefix + author, so an unprefixed entry is unreachable
@@ -95,13 +119,13 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	client, err := lib.Connect(ctx, url, lib.WithName("inject-gateway-test"),
+	client, err := connectClientTest(ctx, url, lib.WithName("inject-gateway-test"),
 		lib.WithAgreementPolicy(SupervisorAgreement(nil)))
 	if err != nil {
 		t.Fatalf("gateway client: %v", err)
 	}
 	t.Cleanup(client.Close)
-	bus, err := lib.Connect(ctx, url, lib.WithName("inject-executor-test"))
+	bus, err := connectClientTest(ctx, url, lib.WithName("inject-executor-test"))
 	if err != nil {
 		t.Fatalf("executor client: %v", err)
 	}
@@ -134,11 +158,22 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 	if tweak != nil {
 		tweak(cfg)
 	}
-	g, err := New(Options{Client: client, Adapter: adapter, Config: cfg, Backend: injectBackend})
+	if cfg.InjectConfirm {
+		adapter.AllowConfirm()
+	}
+	opts := Options{Client: client, Adapter: adapter, Config: cfg, Backend: injectBackend}
+	if spawn != nil {
+		opts.Spawner = spawn
+	}
+	g, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	go func() { _ = g.Run(ctx) }()
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = g.Run(ctx)
+	}()
 
 	rig := &injectRig{
 		g:       g,
@@ -146,6 +181,8 @@ func startInjectRigWith(t *testing.T, tweak func(*Config)) *injectRig {
 		bus:     bus,
 		url:     url,
 		base:    "http://" + ln.Addr().String(),
+		stop:    cancel,
+		ran:     ran,
 	}
 	// The listener is bound already, so the only race is Run installing the
 	// handler; a POST before that is refused with 503 by design.
@@ -372,6 +409,7 @@ func entryTexts(entries []InjectEntry, kind string) []string {
 // every other backend's message carries, and the POST learns the task id --
 // which is what makes "await terminal of task id X" expressible at all.
 func TestInjectSubmitsThroughHandleInbound(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 
 	reply := r.inject(t, "case-1", injectTestAuthor, "how is the fleet?")
@@ -410,6 +448,7 @@ func TestInjectSubmitsThroughHandleInbound(t *testing.T) {
 // eval submission for a Chat message. The identifiers are pseudonymized
 // exactly as every other backend's are.
 func TestInjectAuthorityNamesTheBearerDoor(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	r.inject(t, "case-authority", injectTestAuthor, "audit me")
 
@@ -454,6 +493,7 @@ func TestInjectAuthorityNamesTheBearerDoor(t *testing.T) {
 // the eval transport reads -- the deliverable is a chat post, because that is
 // what a customer receives.
 func TestInjectConversationCarriesTheReplyAndTheTerminal(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-reply", injectTestAuthor, "do the thing")
 
@@ -503,6 +543,7 @@ func TestInjectConversationCarriesTheReplyAndTheTerminal(t *testing.T) {
 // harness whose poll lost a race does not wait out its deadline for an event
 // that has already happened.
 func TestInjectTerminalIsAnsweredAfterTheFact(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-late", injectTestAuthor, "answer then leave")
 
@@ -539,6 +580,7 @@ func TestInjectTerminalIsAnsweredAfterTheFact(t *testing.T) {
 // ended `failed` is an outcome, not an infrastructure fault, and both the
 // reason and the terminal state have to reach the caller.
 func TestInjectGradesAFailedTask(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-failed", injectTestAuthor, "break")
 
@@ -585,6 +627,7 @@ func TestInjectGradesAFailedTask(t *testing.T) {
 // started and carries the drop notice, so a misconfigured harness sees the
 // reason rather than a silent empty conversation.
 func TestInjectDropsAnUnmappedAuthor(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 
 	reply := r.inject(t, "case-unmapped", injectTestUnknownAuthor, "let me in")
@@ -611,6 +654,7 @@ func TestInjectDropsAnUnmappedAuthor(t *testing.T) {
 // must get every later entry exactly once -- a gap loses the deliverable and a
 // repeat double-counts it.
 func TestInjectEntriesArePollableWithoutGapsOrRepeats(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-seq", injectTestAuthor, "narrate")
 
@@ -648,9 +692,18 @@ func TestInjectEntriesArePollableWithoutGapsOrRepeats(t *testing.T) {
 	if len(seqs) == 0 {
 		t.Fatal("the conversation is empty")
 	}
+	// Dense from the door's serving base, not from 1: a conversation minted
+	// while the door serves starts at its serving start in milliseconds
+	// (InjectEntry.Seq, #7456).
+	r.adapter.mu.Lock()
+	base := r.adapter.seqBase
+	r.adapter.mu.Unlock()
+	if base < 2 {
+		t.Fatalf("the serving door's sequence base is %d, want its serving start in milliseconds", base)
+	}
 	for i, seq := range seqs {
-		if seq != i+1 {
-			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense and start at 1: %v", i, seq, seqs)
+		if seq != base+i {
+			t.Fatalf("sequence %d of the poll is %d; the numbering must be dense from the serving base %d: %v", i, seq, base, seqs)
 		}
 	}
 }
@@ -659,6 +712,7 @@ func TestInjectEntriesArePollableWithoutGapsOrRepeats(t *testing.T) {
 // are two turns of one conversation, which is what lets the case runner send a
 // follow-up the way a second chat message would arrive.
 func TestInjectFollowUpReachesTheSameSession(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	first := r.inject(t, "case-followup", injectTestAuthor, "first ask")
 
@@ -845,6 +899,7 @@ func TestInjectNamesWhoDeclaredATerminal(t *testing.T) {
 // grades a long report on its closing fragment. The transport reassembles
 // them, so the adapter has to record every chunk rather than collapsing them.
 func TestInjectPostsTheWholeOfALongAnswer(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-long", injectTestAuthor, "write it all down")
 
@@ -986,6 +1041,7 @@ func TestInjectBoundsWhatItRetains(t *testing.T) {
 // door with one unauthenticated endpoint is an unauthenticated door: the GET
 // alone would read every reply on every conversation.
 func TestInjectRefusesEveryRequestWithoutTheToken(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	accepted := r.inject(t, "case-auth", injectTestAuthor, "something to read back")
 
@@ -1285,6 +1341,7 @@ func TestInjectImplementsAllFiveAdapterOperations(t *testing.T) {
 // and what goes on the bus must be identical to what the text route puts
 // there -- the executor cannot tell which door the cancel came through.
 func TestInjectCancelRouteLandsAsKindCancel(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-cancel", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -1356,6 +1413,7 @@ func (r *injectRig) waitForTerminal(t *testing.T, key, taskID string) InjectEntr
 // happened to be the word "stop" would be indistinguishable from a control
 // action.
 func TestInjectCancelDoesNotGoThroughTheStopText(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-cancel-text", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -1413,6 +1471,7 @@ func TestInjectReportsTheGatewaysFirstEventGrace(t *testing.T) {
 // inbound message. The classification is the caller's; the gateway's own
 // verdict still lands on the next turn, which the second half shows.
 func TestInjectReadRouteIsAPureRead(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	// Nothing ever consumes this addressee, which is an install with no
 	// executor -- the state an eval install has before its bridge is
@@ -1488,6 +1547,7 @@ func TestInjectReadRouteIsAPureRead(t *testing.T) {
 // task is no longer active and the terminal sits beside the read. None of
 // the reads reaches the bus or starts anything.
 func TestInjectReadRouteReportsTheExecutorsState(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-read", injectTestAuthor, "take your time")
 	r.awaitRecordedTask(t, reply.Conversation)
@@ -1584,6 +1644,7 @@ func TestInjectReadRouteReportsATerminalOnTheStreamBeforeTheRelay(t *testing.T) 
 // record is detached, and the read says so rather than leaving the caller to
 // send a second cancel.
 func TestInjectReadRouteReportsADetachedTask(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-stopping", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -1655,6 +1716,7 @@ func TestInjectReadRouteAnswersForAnUnknownConversation(t *testing.T) {
 // backend message id says it is the same message: the retry is answered with
 // the first task id, and nothing is routed for it.
 func TestInjectDedupesAPostOnItsMessageID(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	const messageID = "run-1/case-dedupe/1"
 	first := r.injectWithID(t, "case-dedupe", injectTestAuthor, "how is the fleet?", messageID)
@@ -1848,6 +1910,7 @@ func TestInjectDedupesAPostWhoseCallerDisconnected(t *testing.T) {
 // -- the persona's failure, or the executor's own -- needs the token. The
 // terminal entry carries the message verbatim.
 func TestInjectTerminalCarriesTheExecutorsReason(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-reason", injectTestAuthor, "break")
 	origin := r.awaitTask(t, "platform")
@@ -1955,6 +2018,7 @@ func (r *injectRig) restoreActiveTask(t *testing.T, key string, origin *lib.Enve
 // fold of the task's stream: the terminal, whose word it is, the result text
 // and the reason. A caller grades from it and sends no cancel.
 func TestInjectReadRouteCarriesTheFoldOfAFinishedTask(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-lost-write", injectTestAuthor, "answer me")
 	origin := r.awaitTask(t, "platform")
@@ -2054,6 +2118,7 @@ func (r *injectRig) appendArtifact(t *testing.T, origin *lib.Envelope, addressee
 // has called so far, not only what it called by the end -- and the relay's
 // transcript still never shows the trace.
 func TestInjectReadRouteCarriesTheToolCallTraceAndProgressLine(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-trace", injectTestAuthor, "list the clusters")
 	origin := r.awaitTask(t, "platform")
@@ -2116,6 +2181,7 @@ func TestInjectReadRouteCarriesTheToolCallTraceAndProgressLine(t *testing.T) {
 // rather than nothing -- "called nothing" is a fact about the executor, and
 // an absent key would read as a door that cannot say.
 func TestInjectReadRouteShowsAnEmptyTraceForATaskThatCalledNothing(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-no-trace", injectTestAuthor, "think quietly")
 	origin := r.awaitTask(t, "platform")
@@ -2142,6 +2208,7 @@ func TestInjectReadRouteShowsAnEmptyTraceForATaskThatCalledNothing(t *testing.T)
 // turn's part; the key is absent while the executor has published none, and
 // on every read that did not ask.
 func TestInjectReadRouteCarriesTheTasksUsage(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-usage", injectTestAuthor, "list the clusters")
 	origin := r.awaitTask(t, "platform")
@@ -2181,6 +2248,12 @@ func TestInjectReadRouteCarriesTheTasksUsage(t *testing.T) {
 	if usage, ok := plain["usage"]; ok {
 		t.Fatalf("usage = %s on a read that did not ask; want the key absent", usage)
 	}
+	if addressees := string(plain["childAddressees"]); addressees != "[]" {
+		t.Fatalf("childAddressees = %s on a turn that delegated nothing; want []", addressees)
+	}
+	if count := string(plain["childCount"]); count != "0" {
+		t.Fatalf("childCount = %s on a turn that delegated nothing; want 0", count)
+	}
 	raw, ok := r.probeRaw(t, reply.Conversation, reply.TaskID, asked)["usage"]
 	if !ok {
 		t.Fatalf("no usage on a read that asked for it")
@@ -2192,6 +2265,65 @@ func TestInjectReadRouteCarriesTheTasksUsage(t *testing.T) {
 	want := lib.Usage{Model: "m2", InputTokens: 2000, OutputTokens: 400, DurationMs: 2500}
 	if got != want {
 		t.Fatalf("usage = %+v, want %+v: the sum over the task's turns", got, want)
+	}
+}
+
+// The read route names whom the chain delegated to as childAddressees, the
+// profile names or platform, in the order given (chainChildAddressees fills it).
+func TestInjectProbeCarriesTheChildAddressees(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+		return ConversationState{TaskID: "task-1", ChildAddressees: []string{"tse", "platform"}}, nil
+	})
+	report := door.runProbe(context.Background(), injectKeyPrefix+"delegated", "task-1", false)
+	data, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(wire["childAddressees"]); got != `["tse","platform"]` {
+		t.Fatalf("childAddressees on the wire = %s, want [\"tse\",\"platform\"]", got)
+	}
+}
+
+// The read route counts the chain's children as childCount beside the
+// addressees, and sends null, not 0, when the read had no task to count for.
+func TestInjectProbeCarriesTheChildCount(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	three := 3
+	for _, tc := range []struct {
+		name  string
+		count *int
+		want  string
+	}{
+		{"counted", &three, "3"},
+		{"unknown", nil, "null"},
+	} {
+		door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+			return ConversationState{TaskID: "task-1", ChildAddressees: []string{"platform"}, ChildCount: tc.count}, nil
+		})
+		report := door.runProbe(context.Background(), injectKeyPrefix+"delegated", "task-1", false)
+		data, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := wire["childCount"]
+		if !ok || string(got) != tc.want {
+			t.Fatalf("%s: childCount on the wire = %s (present %v), want %s", tc.name, got, ok, tc.want)
+		}
 	}
 }
 
@@ -2240,6 +2372,7 @@ func TestInjectReadRouteOmitsTheTraceWhenNoStreamWasRead(t *testing.T) {
 // Without task= the released conversation still reads as no stream (the
 // activity key absent), so "absent = not read" keeps holding.
 func TestInjectReadRouteReadsAFinishedTasksTraceByTaskID(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-trace-after-release", injectTestAuthor, "list the clusters")
 	origin := r.awaitTask(t, "platform")
@@ -2328,6 +2461,7 @@ func TestInjectReadRouteReadsAFinishedTasksTraceByTaskID(t *testing.T) {
 // released conversation, whose history knows no such task, and on one that
 // never had a turn, whose record does not exist.
 func TestInjectReadRouteOmitsTheTraceForAnUnknownTaskID(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-unknown-task", injectTestAuthor, "think quietly")
 	origin := r.awaitTask(t, "platform")
@@ -2357,6 +2491,7 @@ func TestInjectReadRouteOmitsTheTraceForAnUnknownTaskID(t *testing.T) {
 // never ran, not an executor's answer. The fold says whose it is, so a caller
 // grading off the read does not score an outage as the agent's failure.
 func TestInjectReadRouteNamesTheSupervisorsTerminalAsItsOwn(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-supervised", injectTestAuthor, "answer me")
 	origin := r.awaitTask(t, "platform")
@@ -2411,6 +2546,7 @@ func TestInjectReadRouteNamesTheSupervisorsTerminalAsItsOwn(t *testing.T) {
 // to the terminal. Checked for an executor's terminal off `…events` and the
 // supervisor's off `…supervisor`.
 func TestInjectRelayAndReadRouteAgreeOnWhoseTerminalItIs(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		from    lib.Party
@@ -2484,6 +2620,7 @@ func TestInjectRelayAndReadRouteAgreeOnWhoseTerminalItIs(t *testing.T) {
 // reordered to lock-then-mint, the turn runs a fresh budget after the
 // release and its submission reaches the bus, which is the failure.
 func TestInjectTheTurnClockStartsBeforeTheSessionLock(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	key := injectKeyPrefix + "held-lock"
 	msg := InboundMessage{
@@ -2534,6 +2671,7 @@ func TestInjectTheTurnClockStartsBeforeTheSessionLock(t *testing.T) {
 // submission is still on the in subject for a bridge that binds later. The
 // named cancel reaches the bus regardless, on the task's own chain.
 func TestInjectCancelNamesTheTaskAfterTheHealReleasedIt(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-nobody", injectTestAuthor, "into the void")
 	origin := r.awaitTask(t, "platform")
@@ -2598,6 +2736,7 @@ func TestInjectCancelNamesTheTaskAfterTheHealReleasedIt(t *testing.T) {
 // TestInjectCancelRefusesATaskTheConversationNeverHeld: naming a task is not
 // a way to publish cancels for tasks this conversation did not start.
 func TestInjectCancelRefusesATaskTheConversationNeverHeld(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-stranger", injectTestAuthor, "hello")
 	origin := r.awaitTask(t, "platform")
@@ -2630,6 +2769,7 @@ func TestInjectCancelRefusesATaskTheConversationNeverHeld(t *testing.T) {
 // terminal that cannot come. The stream is taken away here so the publish
 // fails for real.
 func TestInjectRefusesAPostWhoseSubmissionCannotReachTheBus(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	deleteTasksStream(t, r.url)
 
@@ -2678,6 +2818,7 @@ func TestInjectRefusesAPostWhoseSubmissionCannotReachTheBus(t *testing.T) {
 // retry of a POST the gateway could not publish would be routed as a fresh
 // message and mint a second doomed task.
 func TestInjectAnswersARetriedPostWithTheSameRefusal(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	deleteTasksStream(t, r.url)
 	const messageID = "run-1/case-no-bus/1"
@@ -2701,6 +2842,7 @@ func TestInjectAnswersARetriedPostWithTheSameRefusal(t *testing.T) {
 // states it saw would file a run that happened as one that never started, so
 // the read also says whether working was ever on the stream.
 func TestInjectReadRouteRemembersWorkingBehindALaterState(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-parked-after-working", injectTestAuthor, "take your time")
 	r.awaitRecordedTask(t, reply.Conversation)
@@ -2730,6 +2872,7 @@ func TestInjectReadRouteRemembersWorkingBehindALaterState(t *testing.T) {
 // POST until its accept bound and then answer "nothing visible happened",
 // which reads as a stuck gateway rather than as the answer it already gave.
 func TestInjectRefusesASecondDropWithoutWaitingForTheBound(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 
 	first := r.inject(t, "case-twice-unmapped", injectTestUnknownAuthor, "let me in")
@@ -2776,6 +2919,7 @@ func TestInjectRefusesASecondDropWithoutWaitingForTheBound(t *testing.T) {
 // run infrastructure. The handler here is deliberately slow between
 // the two halves; the real one is fast, which is why nothing else catches it.
 func TestInjectWaitsThroughThePlaceholderForTheAccept(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -2878,6 +3022,7 @@ func TestInjectCancelFromAnUnknownAuthorDoesNotHoldTheConnection(t *testing.T) {
 // off an undetached record, and the next message would steer a cancelled
 // task.
 func TestInjectNamedCancelOfTheActiveTaskDetachesTheRecord(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-named-active", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -2922,6 +3067,7 @@ func TestInjectNamedCancelOfTheActiveTaskDetachesTheRecord(t *testing.T) {
 // terminal lands in the window between its last read and the turn it sends
 // next.
 func TestInjectHealedTerminalCarriesTheExecutorsReason(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-healed-reason", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -2977,6 +3123,7 @@ func TestInjectHealedTerminalCarriesTheExecutorsReason(t *testing.T) {
 // the door as `source: executor`, and a caller that adopts a healed terminal
 // on its settle read would grade an outage as the agent failing.
 func TestInjectHealedTerminalNamesTheSupervisorsAsItsOwn(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-healed-supervisor", injectTestAuthor, "long job")
 	origin := r.awaitTask(t, "platform")
@@ -3031,6 +3178,7 @@ func TestInjectHealedTerminalNamesTheSupervisorsAsItsOwn(t *testing.T) {
 // caller that recorded one as published would tell its reader a stray run
 // was bounded while it runs. The door answers the publish itself.
 func TestInjectCancelSaysWhetherItReachedTheBus(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-cancel-code", injectTestAuthor, "long job")
 	r.awaitTask(t, "platform")
@@ -3277,6 +3425,7 @@ func TestInjectRefusesAnUnboundedKeyOnTheReadAndCancelRoutes(t *testing.T) {
 // the wait -- one that nobody took, and cancel it. The probe is taken again
 // after a wait that blocked.
 func TestInjectProbeDescribesTheInstantTheWaitEnded(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-probe-instant", injectTestAuthor, "answer me")
 	origin := r.awaitTask(t, "platform")
@@ -3325,6 +3474,7 @@ func TestInjectProbeDescribesTheInstantTheWaitEnded(t *testing.T) {
 // filed) without a turn. A conversation with no record has no contextId and
 // the key is absent rather than empty.
 func TestInjectProbeCarriesTheConversationsContextID(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-probe-context", injectTestAuthor, "answer me")
 	origin := r.awaitTask(t, "platform")
@@ -3348,6 +3498,7 @@ func TestInjectProbeCarriesTheConversationsContextID(t *testing.T) {
 // message's own task then ran with nobody waiting on it. The door now hands
 // a message over only once the earlier turn has ended.
 func TestInjectASecondPostWaitsForTheEarlierTurnToEnd(t *testing.T) {
+	t.Parallel()
 	var f *fakeDoor
 	ready := make(chan struct{})
 	var turnMu sync.Mutex
@@ -3393,6 +3544,7 @@ func TestInjectASecondPostWaitsForTheEarlierTurnToEnd(t *testing.T) {
 // it. So the claim is taken on a context the client cannot end and only the
 // bound ends it; the cancel reaches the gateway once the turn ends.
 func TestInjectACancelIsHandedOverAfterItsClientLeft(t *testing.T) {
+	t.Parallel()
 	var f *fakeDoor
 	ready := make(chan struct{})
 	var cancels atomic.Int32
@@ -3450,8 +3602,8 @@ func TestInjectACancelIsHandedOverAfterItsClientLeft(t *testing.T) {
 func TestInjectEvictionDropsEveryAuthorsMappingToTheConversation(t *testing.T) {
 	f := startFakeDoor(t, func(InboundMessage) {})
 	const key = injectKeyPrefix + "two-authors"
-	f.door.noteRequester(key, "author-a")
-	f.door.noteRequester(key, "author-b")
+	f.door.noteRequester(key, "author-a", false)
+	f.door.noteRequester(key, "author-b", false)
 	f.evictEverything(t, "two-authors")
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3476,7 +3628,7 @@ func TestInjectDirectOfIsCappedAcrossDistinctAuthors(t *testing.T) {
 	const key = injectKeyPrefix + "many-authors"
 	const over = 3
 	for i := range injectMaxDirectAuthors + over {
-		f.door.noteRequester(key, fmt.Sprintf("author-%d", i))
+		f.door.noteRequester(key, fmt.Sprintf("author-%d", i), false)
 	}
 	f.door.mu.Lock()
 	defer f.door.mu.Unlock()
@@ -3505,16 +3657,15 @@ func TestInjectAReMintedConversationContinuesItsSequence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, last, _ := f.door.snapshot(key, 0, ""); last != 2 {
-		t.Fatalf("lastSeq before the eviction = %d, want 2", last)
-	}
+	_, before, _ := f.door.snapshot(key, 0, "")
 	f.evictEverything(t, "long-runner")
 	if _, err := f.door.Post(key, "the answer"); err != nil {
 		t.Fatal(err)
 	}
-	entries, last, _ := f.door.snapshot(key, 2, "")
-	if len(entries) != 1 || entries[0].Seq != 3 || last != 3 {
-		t.Fatalf("after the eviction a poller at after=2 sees entries=%+v lastSeq=%d; want the one new post at seq 3", entries, last)
+	entries, last, _ := f.door.snapshot(key, before, "")
+	if len(entries) != 1 || entries[0].Seq != before+1 || last != before+1 {
+		t.Fatalf("after the eviction a poller at after=%d sees entries=%+v lastSeq=%d; want the one new post at seq %d",
+			before, entries, last, before+1)
 	}
 }
 
@@ -3526,6 +3677,7 @@ func TestInjectAReMintedConversationContinuesItsSequence(t *testing.T) {
 // every retry of the message id, and the turn would go on to mint a task
 // nobody was told about -- the outcome a refusal exists to rule out.
 func TestInjectAClaimWithLessThanATurnLeftIsRefusedNotHandedOver(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -3578,6 +3730,7 @@ func TestInjectAClaimWithLessThanATurnLeftIsRefusedNotHandedOver(t *testing.T) {
 // messages would both be handed over, the second answered with the first's
 // task and routed as a steer onto it.
 func TestInjectAReMintedConversationKeepsItsOutstandingTurn(t *testing.T) {
+	t.Parallel()
 	f := startFakeDoor(t, func(InboundMessage) {})
 	const key = injectKeyPrefix + "evicted-mid-turn"
 	ctx := context.Background()
@@ -3622,6 +3775,7 @@ func TestInjectAReMintedConversationKeepsItsOutstandingTurn(t *testing.T) {
 // deadline at its arrival and both take it. Pinned at the seam, with a short
 // deadline: the bound itself is seventy seconds.
 func TestInjectOneBoundCoversTheClaimAndTheWait(t *testing.T) {
+	t.Parallel()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -3671,6 +3825,7 @@ func TestInjectOneBoundCoversTheClaimAndTheWait(t *testing.T) {
 // and activityDropped counts what the cap cut, rather than the body growing
 // with the run.
 func TestInjectReadRouteCapsTheTraceAndSaysSo(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	reply := r.inject(t, "case-long-trace", injectTestAuthor, "call many tools")
 	origin := r.awaitTask(t, "platform")
@@ -3708,6 +3863,7 @@ func TestInjectReadRouteCapsTheTraceAndSaysSo(t *testing.T) {
 // another, is a miss -- no trace, no result, no error naming it -- and a
 // wildcard is a miss the same way, never a replay of the whole addressee.
 func TestInjectReadRouteRefusesAnotherConversationsTaskID(t *testing.T) {
+	t.Parallel()
 	r := startInjectRig(t)
 	theirs := r.inject(t, "case-theirs", injectTestAuthor, "their prompt")
 	theirOrigin := r.awaitTask(t, "platform")
@@ -3813,5 +3969,193 @@ func TestCapActivityEntryKeepsToolAndNestedNames(t *testing.T) {
 	out = capActivityEntry(plain)
 	if len(out) > injectMaxEntryBytes || !strings.Contains(string(out), `"tool":"terminal"`) || !strings.Contains(string(out), `"truncated":true`) || !strings.Contains(string(out), `"bytes":`+strconv.Itoa(len(`{"command":"`+big+`"}`))) {
 		t.Fatalf("plain cap: %d bytes %s", len(out), out[:min(len(out), 200)])
+	}
+}
+
+// The read route says which front door the install runs (route) and which
+// session pod ran the read's task (sessionPod): the pod's name, "" when the
+// task ran on no session pod, and null when the read had no task to look at
+// (#7653). A warm pod carries no session-key annotation, so this is how a
+// caller names the pod that ran a turn.
+func TestInjectProbeCarriesTheRouteAndTheSessionPod(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod, none := "chat-heron-1a2b", ""
+	for _, tc := range []struct {
+		name      string
+		route     string
+		pod       *string
+		wantRoute string
+		wantPod   string
+	}{
+		{"a session pod", RouteSession, &pod, `"session"`, `"chat-heron-1a2b"`},
+		{"no session pod", "platform", &none, `"platform"`, `""`},
+		{"no task", RouteSession, nil, `"session"`, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+				return ConversationState{TaskID: "task-1", Route: tc.route, SessionPod: tc.pod}, nil
+			})
+			report := door.runProbe(context.Background(), injectKeyPrefix+"turn", "task-1", false)
+			data, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(wire["route"]); got != tc.wantRoute {
+				t.Errorf("route = %s, want %s", got, tc.wantRoute)
+			}
+			got, ok := wire["sessionPod"]
+			if !ok || string(got) != tc.wantPod {
+				t.Errorf("sessionPod = %s (present %v), want %s", got, ok, tc.wantPod)
+			}
+		})
+	}
+}
+
+// A result laid out with a chat message is recorded as a chat entry, its
+// text whole beside it, just ahead of the text post that is the reply, which
+// is unchanged; a result without one records none.
+func TestInjectRecordsAResultsChatMessageAheadOfItsText(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	answer := "The fleet is fine. All 12 clusters are on the stable channel."
+	part, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: "The fleet is fine.",
+		Detail:   "All 12 clusters are on the stable channel.",
+		Choices:  []chatmsg.Choice{{Text: "check the node pools", Next: true}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		key   string
+		parts []lib.Part
+		chat  bool
+	}{
+		{"case-chat", []lib.Part{{Kind: "text", Text: answer}, part}, true},
+		{"case-plain", []lib.Part{{Kind: "text", Text: answer}}, false},
+	} {
+		r := startInjectRig(t)
+		reply := r.inject(t, c.key, injectTestAuthor, "is the fleet fine")
+		origin := r.awaitTask(t, "platform")
+		exec := r.execFor(t, origin, "platform")
+		if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+			t.Fatal(err)
+		}
+		// The result as one chunk, marked last: a chat message rides only a
+		// result's last chunk.
+		payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+			Artifact:  lib.Artifact{ArtifactID: "artifact-" + origin.TaskID, Name: lib.ArtifactResult, Parts: c.parts},
+			LastChunk: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: "platform", AgentType: "test-executor"},
+			origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.bus.Publish(ctx, lib.TaskEventsSubject("platform", origin.TaskID), env); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+			t.Fatal(err)
+		}
+		var entries []InjectEntry
+		after, terminal := 0, ""
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+			page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+			entries = append(entries, page.Entries...)
+			after, terminal = page.LastSeq, page.Terminal
+		}
+		if terminal != string(lib.StateCompleted) {
+			t.Fatalf("%s: terminal = %q, want completed", c.key, terminal)
+		}
+		posts := entryTexts(entries, InjectEntryPost)
+		if len(posts) == 0 || posts[len(posts)-1] != answer {
+			t.Fatalf("%s: the reply is not the text post it always was: %v", c.key, posts)
+		}
+		var chats []InjectEntry
+		for _, e := range entries {
+			if e.Kind == InjectEntryChat {
+				chats = append(chats, e)
+			}
+		}
+		if !c.chat {
+			if len(chats) != 0 {
+				t.Fatalf("%s: a result with no chat message recorded %d chat entries", c.key, len(chats))
+			}
+			continue
+		}
+		if len(chats) != 1 {
+			t.Fatalf("%s: chat entries = %d, want 1", c.key, len(chats))
+		}
+		got := chats[0]
+		if got.AnswerTo != reply.TaskID {
+			t.Fatalf("%s: chat entry answerTo = %q, want the submitted task %q: it lays out the chain's final answer", c.key, got.AnswerTo, reply.TaskID)
+		}
+		if got.Text != answer || got.Chat == nil || got.Chat.Headline != "The fleet is fine." ||
+			len(got.Chat.Choices) != 1 || !got.Chat.Choices[0].Next {
+			t.Fatalf("%s: chat entry = %+v (chat %+v)", c.key, got, got.Chat)
+		}
+		var answerSeq int
+		for _, e := range entries {
+			if e.Kind == InjectEntryPost && e.Text == answer {
+				answerSeq = e.Seq
+			}
+		}
+		if got.Seq >= answerSeq {
+			t.Fatalf("%s: the chat entry (seq %d) does not come ahead of its text post (seq %d)", c.key, got.Seq, answerSeq)
+		}
+	}
+}
+
+// A notice's chat message is recorded untagged: it is no chain's final
+// answer, so a reader grading the answer's layout passes over it.
+func TestInjectANoticesChatEntryIsNotTaggedAsTheAnswer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	r := startInjectRig(t)
+	reply := r.inject(t, "case-notice", injectTestAuthor, "is the fleet fine")
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	notice, err := chatmsg.Parts(chatmsg.Notice, "Heads up: one cluster is still upgrading.", chatmsg.Message{Schema: chatmsg.Schema, Headline: "Heads up: one cluster is still upgrading."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactNotice, Parts: notice}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "the fleet is fine"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	var entries []InjectEntry
+	after, terminal := 0, ""
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && terminal == ""; {
+		page := r.conversation(t, reply.Conversation, after, reply.TaskID, injectTestWait)
+		entries = append(entries, page.Entries...)
+		after, terminal = page.LastSeq, page.Terminal
+	}
+	var chats []InjectEntry
+	for _, e := range entries {
+		if e.Kind == InjectEntryChat {
+			chats = append(chats, e)
+		}
+	}
+	if len(chats) != 1 || chats[0].Chat == nil || chats[0].AnswerTo != "" {
+		t.Fatalf("chat entries %+v, want the notice's alone, untagged", chats)
 	}
 }

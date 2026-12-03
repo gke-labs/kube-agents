@@ -65,6 +65,16 @@ import (
 // reference that hands the broker its memory limit names it too.
 const credentialProxyContainerName = "envoy-credential-proxy" // #nosec G101 -- Container name, not a credential.
 
+const (
+	credentialProxyMaxSurge       = int32(1)
+	credentialProxyMaxUnavailable = int32(0)
+
+	credentialProxyReadinessInitialDelaySeconds = int32(5)
+	credentialProxyReadinessPeriodSeconds       = int32(10)
+	credentialProxyReadinessTimeoutSeconds      = int32(5)
+	credentialProxyReadinessFailureThreshold    = int32(3)
+)
+
 // credentialProxyClusterTypeAnnotation records, on the proxy Deployment's own
 // metadata, the cluster type its requests were rendered for, so a reconcile
 // whose Autopilot check fails can keep it (liveCredentialProxyAutopilot). It
@@ -107,11 +117,11 @@ const credentialProxyPDBMaxUnavailable = 1
 // agents/platform/scripts/credential_proxy.py), ends the commands still
 // running and waits up to 5s for their answers, then hands its Chat receipts
 // back; the entrypoint waits up to 40s for that (BROKER_RUNTIME_DRAIN_SECONDS
-// in deploy/shared/start-services.sh) before it stops Envoy. The pod keeps
-// Recreate, so every route is down while it drains; the drain is bounded so
-// that stays short. An idle broker exits after its 3s settle window
-// (SHUTDOWN_SETTLE_SECONDS), as before, so this lengthens nothing when there is
-// no work in flight.
+// in deploy/shared/start-services.sh) so the entries in flight end with it. On
+// operator-coordinated cutovers, /control/drain drains gracefully first while active-standby RollingUpdate keeps serving; on
+// abrupt SIGTERM it falls back to the 30s drain above. An idle broker exits after
+// its 3s settle window (SHUTDOWN_SETTLE_SECONDS), as before, so this lengthens
+// nothing when there is no work in flight.
 const credentialProxyTerminationGraceSeconds int64 = 45
 
 const (
@@ -153,13 +163,13 @@ const (
 	//   - On Standard the request is scheduling weight and the broker bursts
 	//     to its limit when the node has the cores. The small row's request
 	//     stays at 500m because a larger one has to fit on one node before
-	//     the broker can start, and its Deployment is Recreate: on a one-node
-	//     default pool with the other agent pods on it, a 2-CPU request
-	//     leaves the new broker Pending after the old one stopped. The
+	//     a surge pod or initial replica can schedule; on a small node pool
+	//     a 2-CPU request would leave a surged or recreated broker Pending. The
 	//     medium and fleet rows (sizing_profile.go) raise the request to 1
 	//     and 4 CPU on both cluster types, so on Standard they need a node
 	//     that fits it, under an explicit profile and under auto alike; the
-	//     quota gate before a step up does not read node capacity.
+	//     quota gate before a step up does not read node capacity (and under
+	//     auto an unschedulable surge pod rolls back cleanly after 2m).
 	//   - On GKE Autopilot without bursting the limit is clamped to the
 	//     request, so only the request buys CPU, and the broker requests 2 CPU
 	//     there (credentialProxyAutopilotCPURequest). The operator learns the
@@ -176,10 +186,9 @@ const (
 	// this container's limit through credentialProxyMemoryLimitEnv, reserves
 	// credentialProxyRequestReserveBytes per admitted request, and admits a
 	// request only when the reservations plus the output allowance of the
-	// slots in use fit the limit less credentialProxyResidentReserveBytes and
-	// credentialProxyWorkspaceReserveBytes -- nine at once at the 2Gi below,
-	// held to eight by the slot cap (credentialProxyMaxConcurrentCommands),
-	// which is the upper bound. 2Gi rather than the earlier 1Gi (four at once)
+	// slots in use fit the limit less credentialProxyResidentReserveBytes --
+	// ten at once at the 2Gi below, held to eight by the slot cap
+	// (credentialProxyMaxConcurrentCommands), which is the upper bound. 2Gi rather than the earlier 1Gi (four at once)
 	// because the default kanban cap is six workers, and each can have a
 	// brokered command in flight. The sizing test in
 	// platformagent_manifests_test.go and ValidateCredentialProxyResources
@@ -196,8 +205,8 @@ const (
 	// and 1.3Gi as YAML (#2025). The budget cannot see that growth, so on a
 	// fleet with thousands of objects per cluster the limit has to hold the
 	// largest listing the fleet produces for every command that may run at
-	// once, plus the two fixed reserves (320Mi): eight 500Mi listings need
-	// about 4.2Gi, not the 2Gi below. The broker measures this itself
+	// once, plus the fixed resident reserve (192Mi): eight 500Mi listings
+	// need about 4.1Gi, not the 2Gi below. The broker measures this itself
 	// (kubeagents_credential_proxy_child_peak_rss_bytes and its memory
 	// high-water log lines), and that is what a large fleet's override is
 	// sized from (#4315).
@@ -215,9 +224,9 @@ const (
 	// container's limits equal to its requests, so there the broker's limit
 	// is the Autopilot memory request, and the budget it derives from the
 	// limit is sized by it. At 2Gi that is the same budget as Standard's 2Gi
-	// limit, nine at once held to eight by the slot cap
+	// limit, ten at once held to eight by the slot cap
 	// (TestCredentialProxyBudgetArithmeticAtTheDefaults). The Standard 1Gi
-	// request stays above the budget's 672Mi floor
+	// request stays above the budget's 544Mi floor
 	// (credentialProxyMinimumMemoryLimitBytes) for a cluster discovery could
 	// not classify and no running proxy shows as Autopilot, which the operator
 	// renders as Standard (liveCredentialProxyAutopilot).
@@ -272,8 +281,15 @@ const (
 	// the two emptyDir caps, for the writable layer and the container's logs.
 	// The sizing test holds the limit to the caps plus this.
 	credentialProxyEphemeralStorageHeadroom = "1Gi"
-	// The emptyDir sizeLimits of the broker's /tmp and of its state volume (the
-	// vcs scratch). The kubelet evicts the pod when either
+	// The emptyDir sizeLimits of the broker's /tmp and of its state volume. The
+	// state volume holds the commands' HOME (gcloud's config, kubectl's caches),
+	// their kubeconfigs, their workspace and TMPDIR, and the vcs scratch trees.
+	// It holds no gcloud log files: the broker turns gcloud's file logging off
+	// for every command it runs (GCLOUD_FILE_LOGGING_OFF_ENV in
+	// credential_proxy.py). With it on, gcloud keeps a log file for each
+	// command for 30 days; the exec tier measured about 386KiB a command
+	// (#4536), and nothing bounded those files here. The kubelet evicts the
+	// pod when either
 	// fills, whatever the container's ephemeral-storage limit, and the default
 	// render keeps these figures, each under the container's limit so that a
 	// runaway in one volume cannot take the other's share. A CR override that
@@ -305,15 +321,15 @@ const (
 	// figure follows a raised ephemeral-storage override the way the volume
 	// does (credentialProxyEmptyDirSizeLimit), /tmp keeps its cap, and an
 	// override lowered under the two caps together splits the limit between
-	// them (credentialProxyEvictionBytes). In the
+	// them (credentialProxyEvictionBytes). The exec tier rewrites both to its
+	// own fixed caps (credentialProxyExecTierStateSizeLimit). In the
 	// base env list and so reserved in mergeCredentialProxyEnv, because a CR
 	// that could set either would detach the gate from the eviction threshold.
 	credentialProxyStateLimitEnv = "CREDENTIAL_PROXY_STATE_LIMIT_BYTES" // #nosec G101 -- Env var name, not a credential
 	credentialProxyTmpLimitEnv   = "CREDENTIAL_PROXY_TMP_LIMIT_BYTES"   // #nosec G101 -- Env var name, not a credential
 	// The child memory budget's terms, in bytes, as the broker declares them
 	// (credential_proxy.py: BROKER_RESIDENT_RESERVE_BYTES,
-	// CONTENT_WORKSPACE_RESERVE_BYTES, REQUEST_CHILD_MEMORY_RESERVE_BYTES,
-	// OUTPUT_COPIES_PER_COMMAND). The sizing test reads them, and
+	// REQUEST_CHILD_MEMORY_RESERVE_BYTES, OUTPUT_COPIES_PER_COMMAND). The sizing test reads them, and
 	// tests/test_credential_proxy_sizing_parity.py holds them, and
 	// credentialProxyMinimumAdmittedRequests below, equal to the broker's;
 	// they are declared here rather than in the test so that
@@ -321,7 +337,6 @@ const (
 	// (docs/designs/credential-proxy-child-memory-budget.md §2.2) is why each
 	// is the size it is. Change the Python side in the same commit.
 	credentialProxyResidentReserveBytes   int64 = 192 << 20
-	credentialProxyWorkspaceReserveBytes  int64 = 128 << 20
 	credentialProxyRequestReserveBytes    int64 = 128 << 20
 	credentialProxyOutputCopiesPerCommand int64 = 6
 	// credentialProxyMinimumAdmittedRequests is the floor the sizing test
@@ -331,12 +346,12 @@ const (
 	credentialProxyMinimumAdmittedRequests int64 = 2
 	// credentialProxyMemoryFloorBytesAtDefaultCap is
 	// credentialProxyMinimumMemoryLimitBytes at credentialProxyOutputCapBytes,
-	// 672 MiB, declared as a literal so that the copies elsewhere can be
+	// 544 MiB, declared as a literal so that the copies elsewhere can be
 	// compared with it as text. TestCredentialProxyBudgetArithmeticAtTheDefaults
 	// holds it to the function, and tests/test_credential_proxy_sizing_parity.py
 	// holds it equal to the broker's CHILD_MEMORY_BUDGET_FLOOR_BYTES_AT_DEFAULT_CAP
 	// and the chart's kube-agents.credentialProxyMemoryFloorBytes.
-	credentialProxyMemoryFloorBytesAtDefaultCap int64 = 704643072
+	credentialProxyMemoryFloorBytesAtDefaultCap int64 = 570425344
 )
 
 // credentialProxyOutputCapBytes is credentialProxyMaxOutputBytes as a count.
@@ -356,7 +371,7 @@ func credentialProxyRequestCostBytes(outputCapBytes int64) int64 {
 // credentialProxyAdmittedRequests is how many requests the broker admits at
 // once under a memory limit, the number its startup line prints.
 func credentialProxyAdmittedRequests(limitBytes, outputCapBytes int64) int64 {
-	budget := limitBytes - credentialProxyResidentReserveBytes - credentialProxyWorkspaceReserveBytes
+	budget := limitBytes - credentialProxyResidentReserveBytes
 	if budget <= 0 {
 		return 0
 	}
@@ -366,7 +381,7 @@ func credentialProxyAdmittedRequests(limitBytes, outputCapBytes int64) int64 {
 // credentialProxyMinimumMemoryLimitBytes is the smallest limit that admits
 // credentialProxyMinimumAdmittedRequests at once.
 func credentialProxyMinimumMemoryLimitBytes(outputCapBytes int64) int64 {
-	return credentialProxyResidentReserveBytes + credentialProxyWorkspaceReserveBytes +
+	return credentialProxyResidentReserveBytes +
 		credentialProxyMinimumAdmittedRequests*credentialProxyRequestCostBytes(outputCapBytes)
 }
 
@@ -527,19 +542,21 @@ func buildCredentialProxyDeployment(agent *agentv1alpha1.PlatformAgent, policyHa
 
 // buildCredentialProxyDeploymentForPlugins renders the standalone proxy pod.
 //
-// Recreate, not RollingUpdate. The Google Chat relay pulls from a Pub/Sub
-// subscription when the gateway fetches over this Service and keeps each
-// message's ack id in this process; with two pods during a rollout, an ack the
-// Service sends to the other pod fails, and a message that misses its ack
-// deadline is delivered again and its turn runs twice. A few seconds of
-// unavailability is the cheaper failure: the gateway retries its long poll.
+// Default and fixed profiles (small, medium, fleet) keep Recreate so the
+// single-replica broker keeps its existing rollout and self-recovery behaviour.
+// Under sizingProfile: auto with an in-cluster operator, it renders
+// RollingUpdate (maxSurge=1, maxUnavailable=0) with operator-coordinated
+// active-standby handoff (credential_proxy_control.go): the replacement pod
+// warms in standby (503 /healthz) while the old pod stays active; once warm,
+// the operator drains the old pod, transfers ProfileTaskWrites and the Lease,
+// and activates the new pod so single-pod stateful routes (Google Chat acks,
+// Slack Socket Mode, ProfileTaskWrites, scope MemberWindow) never split
+// across two active brokers.
 //
-// One replica, by design. The Chat relay's ack ids and the Slack relay's
-// event queue and receipts live in this process or its emptyDir, so a second
-// pod behind the Service breaks them; only the exec route scales as it is. docs/designs/credential-proxy-single-pod.md records the
-// decision, the load it was sized against, and the split exec tier to build if
-// it reopens. What one pod costs on an eviction or a rollout, and how the pod
-// leaves, is buildCredentialProxyPDB's and the proxy's SIGTERM handler's.
+// One active replica, by design (see docs/designs/credential-proxy-single-pod.md
+// and docs/designs/proactive-utilization-sizing.md); only the exec route scales
+// horizontally when configured. What one pod costs on an unexpected eviction and
+// how it exits on SIGTERM is buildCredentialProxyPDB's and the proxy's handler's.
 //
 // The AgentPlugins resolved for the agent reach the container's environment
 // (buildCredentialProxyEnvForPlugins); buildCredentialProxyDeployment is this
@@ -578,6 +595,18 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 	if autopilot {
 		clusterType = credentialProxyClusterTypeAutopilot
 	}
+	strategy := appsv1.DeploymentStrategy{
+		Type: appsv1.RecreateDeploymentStrategyType,
+	}
+	if credentialProxyActiveStandby(agent) {
+		strategy = appsv1.DeploymentStrategy{
+			Type: appsv1.RollingUpdateDeploymentStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDeployment{
+				MaxSurge:       ptr.To(intstr.FromInt32(credentialProxyMaxSurge)),
+				MaxUnavailable: ptr.To(intstr.FromInt32(credentialProxyMaxUnavailable)),
+			},
+		}
+	}
 	dep := &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -586,8 +615,16 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 			Annotations: map[string]string{credentialProxyClusterTypeAnnotation: clusterType},
 		},
 		Spec: appsv1.DeploymentSpec{
+			// One active pod at a time: the broker keeps a process-local record of
+			// which profile task made which branch and proposal (ProfileTaskWrites in
+			// agents/platform/scripts/credential_proxy.py, #6400). Default and fixed
+			// profiles roll with Recreate (TestTheStatefulBrokerIsOnePodAndARolloutNeverOverlaps);
+			// sizingProfile: auto in-cluster uses RollingUpdate (maxSurge=1, maxUnavailable=0)
+			// keeping the surge pod on 503 standby until the outgoing pod drains
+			// (in_flight=0) and transfers ProfileTaskWrites across /control/drain ->
+			// /control/activate, while off-cluster and legacy upgrade hops use Recreate.
 			Replicas: ptr.To(int32(1)),
-			Strategy: appsv1.DeploymentStrategy{Type: appsv1.RecreateDeploymentStrategyType},
+			Strategy: strategy,
 			Selector: &metav1.LabelSelector{MatchLabels: credentialProxySelector(agent)},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
@@ -597,6 +634,9 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 				Spec: corev1.PodSpec{
 					ServiceAccountName:           saName,
 					AutomountServiceAccountToken: ptr.To(false),
+					// ndots:2, see publicAPICallerPodNdots. The exec tier
+					// copies this pod spec.
+					DNSConfig: publicAPICallerPodDNSConfig(),
 					// See credentialProxyTerminationGraceSeconds: covers the
 					// broker's drain on SIGTERM.
 					TerminationGracePeriodSeconds: ptr.To(credentialProxyTerminationGraceSeconds),
@@ -621,6 +661,7 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 					Affinity:         affinity,
 					NodeSelector:     nodeSelector,
 					Tolerations:      tolerations,
+					InitContainers:   outboundCABrokerInitContainers(agent),
 					Containers:       []corev1.Container{buildCredentialProxyContainerForPlugins(agent, agentPlugins, owned, profiles, autopilot)},
 					Volumes:          buildCredentialProxyRuntimeVolumes(agent),
 				},
@@ -629,6 +670,7 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 	}
 	withCommonLabels(dep, agent)
 	dep.Labels["app"] = credentialProxyName(agent)
+	stampCredentialProxyTemplateHash(&dep.Spec.Template)
 	return dep
 }
 
@@ -658,6 +700,15 @@ func buildCredentialProxyContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 	return buildCredentialProxyContainerForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, false)
 }
 
+// credentialProxyImagePullPolicy is the broker container's pull policy, which
+// an init container from the same image shares.
+func credentialProxyImagePullPolicy(agent *agentv1alpha1.PlatformAgent) corev1.PullPolicy {
+	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
+		return *agent.Spec.Deployment.ImagePullPolicy
+	}
+	return corev1.PullAlways
+}
+
 // buildCredentialProxyContainerForPlugins is the credential half of the old sidecar: Envoy
 // and the credential runtime, with the chat relays the runtime hosts. The event
 // watcher and the agent API authenticator stay in the gateway pod, because both
@@ -667,15 +718,19 @@ func buildCredentialProxyContainer(agent *agentv1alpha1.PlatformAgent) corev1.Co
 // It shares no pod with the agent, which holds the credentials it mints from,
 // and no pod with the sandbox, which runs model-authored code.
 func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profiles credentialProxyProfileConfig, autopilot bool) corev1.Container {
-	pullPolicy := corev1.PullAlways
-	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
-		pullPolicy = *agent.Spec.Deployment.ImagePullPolicy
-	}
+	pullPolicy := credentialProxyImagePullPolicy(agent)
 	// The role, the listen address and the caller authentication come from
 	// buildCredentialProxyEnv. 0.0.0.0 because both callers arrive over the
 	// Service — the sandbox's wrapped CLIs and the gateway's chat relays, which
 	// are hosted in this same process, and one listener serves both.
 	envVars := buildCredentialProxyEnvForPlugins(agent, agentPlugins, owned, profiles)
+	// Where the audit-report store listens and the token for it. Appended
+	// after the merge with spec.deployment.env, which reserves both names, as
+	// the federation pair below is.
+	envVars = append(envVars, auditReportStoreBrokerEnv(agent)...)
+	if credentialProxyActiveStandby(agent) {
+		envVars = append(envVars, credentialProxyControlEnv(agent)...)
+	}
 	volumeMounts := buildCredentialProxyVolumeMounts(agent)
 	securityContext := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -706,7 +761,8 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 		Env:             envVars,
 		Ports: []corev1.ContainerPort{
 			{Name: "cred-proxy", ContainerPort: credentialProxyPort},
-			// The runtime's metrics-only listener, for the chart's PodMonitoring
+			// Port 8766 serves /metrics for PodMonitoring and operator-only
+			// bearer-authenticated /control/* endpoints for active-standby cutover
 			// (see credentialProxyMetricsPort).
 			{Name: credentialProxyMetricsPortName, ContainerPort: credentialProxyMetricsPort},
 			// Envoy's health listener, for the readinessProbe alone (see
@@ -723,10 +779,10 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 				Path: "/healthz", Port: intstr.FromString(credentialProxyHealthPortName),
 			}},
-			InitialDelaySeconds: 5,
-			PeriodSeconds:       10,
-			TimeoutSeconds:      5,
-			FailureThreshold:    3,
+			InitialDelaySeconds: credentialProxyReadinessInitialDelaySeconds,
+			PeriodSeconds:       credentialProxyReadinessPeriodSeconds,
+			TimeoutSeconds:      credentialProxyReadinessTimeoutSeconds,
+			FailureThreshold:    credentialProxyReadinessFailureThreshold,
 		},
 		// Sized where the constants are declared: CPU for the warm-up after an
 		// eviction, memory for Envoy, the broker's bounded share and the child
@@ -788,9 +844,21 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 			ReadOnly:  true,
 		})
 	}
-	if scopePublisherRendered(agent) {
-		mounts = append(mounts, scopeConfigMount(brokerScopeDir))
+	// The scope declaration in every mode: spec.scope.exclude.clusters is
+	// refused at the broker for every caller (scope_exclude.py).
+	mounts = append(mounts, scopeConfigMount(brokerScopeDir))
+	// spec.hold, refused the same way from its own ConfigMap
+	// (buildHoldConfigMap), which a hold edit changes without a roll.
+	mounts = append(mounts, holdMount())
+	// The token for the audit-report store and nothing else
+	// (auditReportStoreBrokerVolumes); AUDIT_REPORT_STORE_TOKEN_FILE names it.
+	mounts = append(mounts, auditReportStoreBrokerMounts(agent)...)
+	if credentialProxyActiveStandby(agent) {
+		mounts = append(mounts, credentialProxyControlMountSpec())
 	}
+	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
+	mounts = append(mounts, tiersMount)
+	mounts = append(mounts, outboundCABrokerMounts(agent)...)
 	return append(mounts, buildVCSForgesVolumeMounts(agent)...)
 }
 
@@ -860,7 +928,7 @@ func buildCredentialProxyFederationVolume(agent *agentv1alpha1.PlatformAgent) []
 // the callers that have a reason to: the sandbox, whose wrapped CLIs are the
 // proxy's purpose; the gateway, which pulls chat events from the relay hosted
 // here; when the next stack takes Google Chat, the A2A gateway, which pulls the
-// same relay's A2A routes; and, under the cluster-view flag, the session pods.
+// same relay's A2A routes; and, under the session pods' cluster view, the session pods.
 // TokenReview already rejects a caller this pod does not serve; this is the
 // layer that keeps such a caller from opening the connection.
 //
@@ -875,7 +943,7 @@ func buildCredentialProxyFederationVolume(agent *agentv1alpha1.PlatformAgent) []
 // broker. buildAgentEgressNetworkPolicy enumerates the agent Pod's egress and
 // deliberately leaves this one alone.
 //
-// The session-pod peer admitted under the cluster-view flag is the bare
+// The session-pod peer admitted under the session pods' cluster view is the bare
 // part-of/component pair, because the spawner stamps no instance label. The
 // webhook admits one PlatformAgent per cluster, so no other agent's session
 // pods share this namespace; were that rule relaxed, this fence would admit
@@ -890,28 +958,34 @@ func buildCredentialProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netw
 		{PodSelector: &metav1.LabelSelector{MatchLabels: shellSandboxSelector(agent)}},
 		{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": agent.Name + "-gateway"}}},
 	}
-	// The A2A gateway pod, while its Google Chat adapter pulls the relay
-	// hosted here. The same condition as allowedBrokerCallers: a peer that
-	// is not a caller is a rule with nobody behind it.
-	if a2aChatArmed(agent) {
-		callers = append(callers, networkingv1.NetworkPolicyPeer{
-			PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": a2aGatewayName(agent)}},
-		})
-	}
+	// The A2A gateway pod, on every install: its report reader calls the
+	// store routes, and its Google Chat and Teams adapters, where the gateway
+	// serves them, their relays. The same condition as allowedBrokerCallers.
+	callers = append(callers, networkingv1.NetworkPolicyPeer{
+		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": a2aGatewayName(agent)}},
+	})
 	if a2aSessionClusterViewEnabled(agent) {
-		// The session pods, under the cluster-view flag: the same selector
+		// The session pods, under the session pods' cluster view: the same selector
 		// the session fence and the bus fence name, on the credentialed port
 		// only. TokenReview, the session audience and the session-callers
 		// binding keep this peer to the session role; this is the layer
 		// that lets it connect.
 		callers = append(callers, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: a2aSessionPodSelector()}})
 	}
-	// The MCP server's pod, under its flag, on the same condition as its
-	// place on allowedBrokerCallers (a2aMCPBrokerPeers).
+	// The MCP server's pod, by default unless switched off, on the same
+	// condition as its place on allowedBrokerCallers (a2aMCPBrokerPeers).
 	callers = append(callers, a2aMCPBrokerPeers(agent)...)
 	// The scope publisher's pods, while the broker confers the scope role,
 	// beside their place on allowedBrokerCallers (scopeBrokerPeers).
 	callers = append(callers, scopeBrokerPeers(agent)...)
+	callers = append(callers, a2aCuratorBrokerPeers(agent)...)
+	callers = append(callers, teamsInboundBrokerPeers(agent)...)
+	if credentialProxyActiveStandby(agent) {
+		// Allow standby surge pods to probe GET /healthz over the Service IP.
+		callers = append(callers, networkingv1.NetworkPolicyPeer{
+			PodSelector: &metav1.LabelSelector{MatchLabels: credentialProxySelector(agent)},
+		})
+	}
 	np := &networkingv1.NetworkPolicy{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
 		ObjectMeta: metav1.ObjectMeta{Name: credentialProxyName(agent), Namespace: agent.Namespace},
@@ -967,11 +1041,7 @@ var (
 		"credential-proxy-policy":    true,
 		"credential-proxy-runtime":   true,
 		"credential-proxy-ksa-token": true,
-		// The watcher-audience token confers the broker's `watcher` role: every
-		// fleet cluster's events and named objects, and the drift subscription.
-		// It is projected into agent-api-auth alone, and that geometry is the
-		// whole of what keeps it from the model's container.
-		watcherTokenVolume: true,
+		credentialProxyControlVolume: true,
 	}
 	credentialProxyRuntimeVolumeNames = map[string]bool{
 		"credential-proxy-policy":    true,
@@ -1007,12 +1077,22 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 		}
 	}
 	volumes = append(volumes, buildGitopsStateVolume(agent))
-	// The scope declaration under mode next, which the broker reads on every
-	// scope call to bound the role's arguments (CREDENTIAL_PROXY_SCOPE_FILE).
-	if scopePublisherRendered(agent) {
-		volumes = append(volumes, scopeConfigVolume(agent))
-	}
+	// The scope declaration, in every mode (CREDENTIAL_PROXY_SCOPE_FILE): the
+	// broker refuses an excluded cluster for every caller from it, and under
+	// mode next the scope role reads it to bound its arguments.
+	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent))
 	volumes = append(volumes, buildVCSForgesVolumes(agent)...)
+	// The CA bundle of a proxy that re-signs HTTPS (spec.proxy.caBundleRef).
+	volumes = append(volumes, outboundCABrokerVolumes(agent)...)
+	// The token the broker presents to the audit-report store.
+	volumes = append(volumes, auditReportStoreBrokerVolumes(agent)...)
+	if credentialProxyActiveStandby(agent) {
+		volumes = append(volumes, credentialProxyControlVolumeSpec(agent))
+	}
+	// The install's tier table (#6091): the operator's rendered, non-secret
+	// tiers ConfigMap, mounted read-only.
+	tiersVolume, _, _ := a2aTiersVolumeAndMount(agent)
+	volumes = append(volumes, tiersVolume)
 	return append(volumes, buildCredentialProxyFederationVolume(agent)...)
 }
 
@@ -1077,8 +1157,9 @@ func credentialProxyEmptyDirSizeLimit(defaultSize, defaultLimit string, ephemera
 	return &size
 }
 
-// buildAgentAPIAuthVolumes is the gateway pod's remaining share. The data volume
-// the watcher reads is not here: the gateway pod already declares it.
+// buildAgentAPIAuthVolumes is the gateway pod's remaining share, and the
+// watcher's alert-exclude rules (buildEventWatcherAlertExcludeConfigMap). The
+// data volume the watcher reads is not here: the gateway pod already declares it.
 //
 // The /tmp emptyDir is widened to the sidecar's own merged ephemeral-storage
 // limit, as buildCredentialProxyRuntimeVolumes widens the broker's state: the sidecar
@@ -1096,7 +1177,9 @@ func buildAgentAPIAuthVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volum
 			volumes[i].EmptyDir.SizeLimit = credentialProxyEmptyDirSizeLimit(credentialProxyTmpSizeLimit, agentAPIAuthEphemeralStorageLimit, ephemeralLimit)
 		}
 	}
-	return volumes
+	return append(volumes, corev1.Volume{Name: eventWatcherAlertExcludeVolume, VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+		LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + eventWatcherAlertExcludeSuffix},
+	}}})
 }
 
 func filterVolumes(volumes []corev1.Volume, keep map[string]bool) []corev1.Volume {

@@ -2,6 +2,7 @@ package k8sapiproxy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,6 +57,17 @@ func (rt *recordingTransport) RoundTripCluster(_ context.Context, clusterID stri
 		Body:       io.NopCloser(strings.NewReader(`{"kind":"PodList","apiVersion":"v1","items":[]}`)),
 		Request:    req,
 	}, nil
+}
+
+// The Basic credentials are fake. Tests build their Basic headers at run time with
+// basicAuthHeader, so no literal in this package reads as a credential to a secret scanner.
+const (
+	placeholderBasicUser = "placeholder-user"
+	placeholderBasicPass = "placeholder-pass"
+)
+
+func basicAuthHeader(user, pass string) string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+pass))
 }
 
 func newTestHandler(t *testing.T, cfg Config) (http.Handler, *recordingTransport) {
@@ -113,6 +126,8 @@ func TestNewHandlerValidatesConfig(t *testing.T) {
 		"no upstream":      func(c *Config) { c.Upstream = nil },
 		"no mode":          func(c *Config) { c.Policy.Mode = "" },
 		"unknown mode":     func(c *Config) { c.Policy.Mode = "READ-ONLY" },
+		"negative cap":     func(c *Config) { c.MaxInFlight = -1 },
+		"bad default ID":   func(c *Config) { c.DefaultClusterID = "bad$id" },
 	} {
 		cfg := ok
 		mutate(&cfg)
@@ -145,10 +160,12 @@ func TestHandlerAuthentication(t *testing.T) {
 
 func TestHandlerRoutes(t *testing.T) {
 	tests := []struct {
-		name, target, wantCluster, wantPath string
+		name, target, wantCluster, wantPath, wantQuery string
 	}{
-		{"prefix", "/clusters/" + gkeFleet + "/api/v1/namespaces/kube-system/pods?limit=5", gkeFleet, "/api/v1/namespaces/kube-system/pods"},
-		{"in-cluster prefix", "/clusters/in-cluster/apis/apps/v1/deployments?limit=5", InClusterID, "/apis/apps/v1/deployments"},
+		{"prefix", "/clusters/" + gkeFleet + "/api/v1/namespaces/kube-system/pods?limit=5", gkeFleet, "/api/v1/namespaces/kube-system/pods", "limit=5"},
+		{"in-cluster prefix", "/clusters/in-cluster/apis/apps/v1/deployments?limit=5", InClusterID, "/apis/apps/v1/deployments", "limit=5"},
+		{"metrics in-cluster prefix", "/clusters/in-cluster/metrics", InClusterID, "/metrics", ""},
+		{"metrics cluster prefix", "/clusters/" + gkeFleet + "/metrics", gkeFleet, "/metrics", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,8 +177,8 @@ func TestHandlerRoutes(t *testing.T) {
 			if upstream.clusterID != tc.wantCluster {
 				t.Errorf("cluster = %q, want %q", upstream.clusterID, tc.wantCluster)
 			}
-			if upstream.req.URL.Path != tc.wantPath || upstream.req.URL.RawQuery != "limit=5" {
-				t.Errorf("upstream URL = %q, want %q?limit=5", upstream.req.URL.String(), tc.wantPath)
+			if upstream.req.URL.Path != tc.wantPath || upstream.req.URL.RawQuery != tc.wantQuery {
+				t.Errorf("upstream URL = %q, want path=%q query=%q", upstream.req.URL.String(), tc.wantPath, tc.wantQuery)
 			}
 			if upstream.req.Host != "" {
 				t.Errorf("upstream Host = %q, want it left to the transport", upstream.req.Host)
@@ -191,6 +208,62 @@ func TestHandlerRefusesAPathWithNoCluster(t *testing.T) {
 	}
 }
 
+func TestHandlerRoutesBarePathsToDefaultClusterID(t *testing.T) {
+	metrics := NewMetrics()
+	h, upstream := newTestHandler(t, Config{
+		DefaultClusterID: InClusterID,
+		Policy:           Policy{Mode: ModeReadOnlyWithDryRun, RedactSecrets: true, DenyStreaming: true},
+		Metrics:          metrics,
+	})
+
+	for _, tc := range []struct {
+		target, wantCluster, wantPath string
+	}{
+		{"/api/v1/namespaces/default/pods", InClusterID, "/api/v1/namespaces/default/pods"},
+		{"/clusters/in-cluster/api/v1/namespaces/default/pods", InClusterID, "/api/v1/namespaces/default/pods"},
+		{"/clusters/" + gkeFleet + "/api/v1/pods", gkeFleet, "/api/v1/pods"},
+		{"/metrics", InClusterID, "/metrics"},
+		{"/version", InClusterID, "/version"},
+	} {
+		rec := serve(h, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: code = %d: %s", tc.target, rec.Code, rec.Body.String())
+		}
+		if upstream.clusterID != tc.wantCluster || upstream.req.URL.Path != tc.wantPath {
+			t.Errorf("%s: got (%q, %q), want (%q, %q)", tc.target, upstream.clusterID, upstream.req.URL.Path, tc.wantCluster, tc.wantPath)
+		}
+	}
+
+	callsBefore := upstream.calls
+	for _, tc := range []struct {
+		target   string
+		wantCode int
+	}{
+		{"/api/v1/namespaces/default/pods?watch=true", http.StatusForbidden},
+		{"/api/v1/watch/namespaces/default/pods", http.StatusForbidden},
+		{"/api/v1/namespaces/default/pods/p/log?follow=true", http.StatusForbidden},
+		{"/api/v1/namespaces/%2e%2e/secrets", http.StatusBadRequest},
+	} {
+		rec := serve(h, httptest.NewRequest(http.MethodGet, tc.target, nil))
+		if rec.Code != tc.wantCode {
+			t.Errorf("%s: code = %d, want %d", tc.target, rec.Code, tc.wantCode)
+		}
+	}
+	if upstream.calls != callsBefore {
+		t.Errorf("refused requests reached upstream (%d -> %d)", callsBefore, upstream.calls)
+	}
+
+	exposition := scrapeMetricsText(t, metrics)
+	for _, want := range []string{
+		`kubeagents_kube_proxy_rejected_requests_total{mode="read-only-dry-run",reason="streaming_blocked",resource="pods",subresource="none",verb="watch"} 2`,
+		`kubeagents_kube_proxy_rejected_requests_total{mode="read-only-dry-run",reason="streaming_blocked",resource="pods",subresource="log",verb="get"} 1`,
+	} {
+		if !strings.Contains(exposition, want) {
+			t.Errorf("metrics missing %q\n%s", want, exposition)
+		}
+	}
+}
+
 func TestHandlerRefusals(t *testing.T) {
 	tests := []struct {
 		name, method, target string
@@ -201,7 +274,8 @@ func TestHandlerRefusals(t *testing.T) {
 		{"invalid cluster", http.MethodGet, "/clusters/bad$id/api/v1/pods", http.StatusBadRequest, metav1.StatusReasonBadRequest},
 		{"write without dry run", http.MethodPost, "/clusters/in-cluster/api/v1/namespaces/default/configmaps", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"exec", http.MethodPost, "/clusters/in-cluster/api/v1/namespaces/default/pods/p/exec?command=sh", http.StatusForbidden, metav1.StatusReasonForbidden},
-		{"non-discovery path", http.MethodGet, "/clusters/in-cluster/metrics", http.StatusForbidden, metav1.StatusReasonForbidden},
+		{"non-discovery path", http.MethodGet, "/clusters/in-cluster/debug/pprof", http.StatusForbidden, metav1.StatusReasonForbidden},
+		{"POST to /metrics", http.MethodPost, "/clusters/in-cluster/metrics", http.StatusForbidden, metav1.StatusReasonForbidden},
 		{"unclassifiable path", http.MethodGet, "/clusters/in-cluster/api/v1/watch", http.StatusBadRequest, metav1.StatusReasonBadRequest},
 	}
 	for _, tc := range tests {
@@ -322,6 +396,68 @@ func TestHandlerUpgrade(t *testing.T) {
 	}
 }
 
+func TestHandlerMaxInFlight(t *testing.T) {
+	const blockedPath = "/api/v1/pods"
+	entered, gate := make(chan struct{}), make(chan struct{})
+	// release frees the held request on a failed assertion too, so its goroutine does not leak.
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	upstream := &fakeUpstream{handler: func(_ string, req *http.Request) (*http.Response, error) {
+		if req.URL.Path == blockedPath {
+			close(entered)
+			<-gate
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{contentTypeJSON}},
+			Body:       io.NopCloser(strings.NewReader(`{"kind":"PodList","apiVersion":"v1","items":[]}`)),
+		}, nil
+	}}
+	metrics := NewMetrics()
+	h, _ := newTestHandler(t, Config{Upstream: upstream, Metrics: metrics, MaxInFlight: 1})
+	get := func(path string) *httptest.ResponseRecorder {
+		return serve(h, httptest.NewRequest(http.MethodGet, "/clusters/"+gkeHost+path, nil))
+	}
+
+	held := make(chan *httptest.ResponseRecorder, 1)
+	go func() { held <- get(blockedPath) }()
+	<-entered
+
+	rec := get("/api/v1/namespaces")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("over the cap: code = %d, want 429", rec.Code)
+	}
+	if got := rec.Header().Get(headerRetryAfter); got != retryAfterSeconds {
+		t.Errorf("Retry-After = %q, want %q", got, retryAfterSeconds)
+	}
+	if s := decodeStatus(t, rec); s.Reason != metav1.StatusReasonTooManyRequests {
+		t.Errorf("reason = %q, want TooManyRequests", s.Reason)
+	}
+	if want := `outcome="throttled",resource="namespaces",status_code="429"`; !strings.Contains(scrapeMetricsText(t, metrics), want) {
+		t.Errorf("metrics lack %q", want)
+	}
+	for name, path := range map[string]string{
+		"watch": "/api/v1/namespaces?watch=true",
+		"log":   "/api/v1/namespaces/default/pods/web/log",
+	} {
+		if rec := get(path); rec.Code != http.StatusOK {
+			t.Errorf("%s over the cap: code = %d, want 200: long-running requests take no slot", name, rec.Code)
+		}
+	}
+	write := httptest.NewRequest(http.MethodPost, "/clusters/"+gkeHost+"/api/v1/namespaces/default/configmaps", strings.NewReader(`{}`))
+	if rec := serve(h, write); rec.Code != http.StatusForbidden {
+		t.Errorf("refused write over the cap: code = %d, want 403: the policy answers before the cap", rec.Code)
+	}
+
+	release()
+	if rec := <-held; rec.Code != http.StatusOK {
+		t.Fatalf("held request: code = %d, want 200", rec.Code)
+	}
+	if rec := get("/api/v1/namespaces"); rec.Code != http.StatusOK {
+		t.Errorf("after the held request finished: code = %d, want 200", rec.Code)
+	}
+}
+
 func TestHandlerUpstreamError(t *testing.T) {
 	upstream := &recordingTransport{err: errors.New("dial tcp: i/o timeout")}
 	h, _ := newTestHandler(t, Config{Upstream: upstream})
@@ -384,7 +520,7 @@ func TestSanitizeRequestHeaders(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			sanitizeRequestHeaders(tc.in, tc.preserveUpgrade)
+			sanitizeRequestHeaders(tc.in, nil, tc.preserveUpgrade)
 			if len(tc.in) != len(tc.want) {
 				t.Fatalf("headers = %v, want %v", tc.in, tc.want)
 			}

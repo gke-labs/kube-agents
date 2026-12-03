@@ -18,12 +18,14 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cluster_agent_reconcile as rec  # noqa: E402
+import scope_policy  # noqa: E402
 import scope_publisher as pub  # noqa: E402
 
 # The shared memberHash vector: lane 4 (the Go gateway) and the operator's ScopeResolved
@@ -96,10 +98,16 @@ class FakeBroker:
     Scope to the project numbers it monitors; `names` a number to its project ID; `probes`
     a project to the stderr its `clusters list` fails with (absent: it lists one cluster).
     `fail` maps an argument to the stderr its shape-2/3/4/5 call fails with; `timeouts`
-    holds the arguments whose call times out. Every call is recorded in `calls`.
+    holds the arguments whose call times out. `direct` holds the projects the broker admits
+    to the probe without a lookup (the management project, and the declared `projects` no
+    exclude entry matches): the management project unless a test says otherwise. Every call
+    is recorded in `calls`.
     """
 
-    def __init__(self, assets=None, xpn=None, scopes=None, names=None, probes=None, fail=None, timeouts=()):
+    def __init__(self, assets=None, xpn=None, scopes=None, names=None, probes=None, fail=None, timeouts=(),
+                 listings=None, direct=None):
+        self.listings = listings or {}
+        self.direct = set(direct) if direct is not None else {MANAGEMENT}
         self.assets, self.xpn, self.scopes = assets or {}, xpn or {}, scopes or {}
         self.names, self.probes, self.fail = names or {}, probes or {}, fail or {}
         self.timeouts = set(timeouts)
@@ -112,7 +120,7 @@ class FakeBroker:
         if matched is None:
             raise AssertionError(f"argv outside the scope role's five shapes: {argv}")
         shape, argument = matched
-        if shape in (SHAPE_PROBE, SHAPE_PROJECT_NAME) and argument not in self.window:
+        if not self.admits(shape, argument):
             raise AssertionError(f"{argument} was not returned to the scope caller before {argv}")
         if argument in self.timeouts:
             raise subprocess.TimeoutExpired(argv, timeout)
@@ -121,7 +129,7 @@ class FakeBroker:
         if shape == SHAPE_PROBE:
             if argument in self.probes:
                 return self._answer(argv, check, "", self.probes[argument], 1)
-            return self._answer(argv, check, "prod us-central1\n", "", 0)
+            return self._answer(argv, check, self.listings.get(argument, "prod us-central1\n"), "", 0)
         if shape == SHAPE_ASSET_SEARCH:
             projects = self.assets.get(argument, [])
             self.window.update(projects)
@@ -140,6 +148,13 @@ class FakeBroker:
         project = self.names[argument]
         self.window.add(project)
         return self._answer(argv, check, project + "\n", "", 0)
+
+    def admits(self, shape, argument):
+        if shape == SHAPE_PROBE:
+            return argument in self.window or argument in self.direct
+        if shape == SHAPE_PROJECT_NAME:
+            return argument in self.window
+        return True
 
     @staticmethod
     def _answer(argv, check, stdout, stderr, code):
@@ -359,11 +374,22 @@ class ScopeArgumentRetryTest(unittest.TestCase):
         lookup = [t.format("111") for t in SHAPE_PROJECT_NAME]
         self._run([self._refused()], argv=lookup)
         self.assertTrue(pub._scope_argument_wait.probe_refused)
+        self.assertEqual({"111"}, pub._scope_argument_wait.refused)
+
+    def test_a_refused_probe_is_recorded_until_a_later_probe_of_it_answers(self):
+        probe = [t.format("team-project") for t in SHAPE_PROBE]
+        self._run([self._refused()], argv=probe)
+        self.assertEqual({"team-project"}, pub._scope_argument_wait.refused)
+        with mock.patch.object(pub.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 12)), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            pub.broker_run(probe, check=True, timeout=12)
+        self.assertEqual(set(), pub._scope_argument_wait.refused)
 
     def test_a_refused_source_lookup_is_not_taken_for_a_refused_probe(self):
         answered = subprocess.CompletedProcess([], 0, "[]", "")
         self._run([self._refused(), answered])
         self.assertFalse(pub._scope_argument_wait.probe_refused)
+        self.assertEqual(set(), pub._scope_argument_wait.refused)
 
     def test_another_refusal_of_a_probe_is_not_taken_for_a_lost_member(self):
         probe = [t.format("team-project") for t in SHAPE_PROBE]
@@ -371,6 +397,7 @@ class ScopeArgumentRetryTest(unittest.TestCase):
             pub._scope_argument_wait.reset()
             self._run([self._refused(stderr)], argv=probe)
             self.assertFalse(pub._scope_argument_wait.probe_refused, stderr)
+            self.assertEqual(set(), pub._scope_argument_wait.refused, stderr)
 
     def test_the_window_is_the_runs_not_each_lookups(self):
         clock = FakeClock()
@@ -463,7 +490,7 @@ class FakeBrokerThroughClient:
                 self.refusals[argument] = None  # the mount caught up: a new digest
                 self.broker.window.clear()
         matched = _match_shape(argv)
-        if matched and matched[0] in (SHAPE_PROBE, SHAPE_PROJECT_NAME) and matched[1] not in self.broker.window:
+        if matched and not self.broker.admits(*matched):
             return self._refused(cmd)
         answer = self.broker(argv, check=False, timeout=kwargs["timeout"])
         return subprocess.CompletedProcess(cmd, answer.returncode, answer.stdout, answer.stderr)
@@ -565,13 +592,13 @@ class KubeApiTest(unittest.TestCase):
     def _urlopen(self, *answers):
         answers = list(answers)
 
-        def fake(request, timeout, context):
+        def fake(request, timeout):
             self.requests.append(request)
             answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
             return FakeResponse(json.dumps(answer).encode())
-        return mock.patch.object(pub.urllib.request, "urlopen", side_effect=fake)
+        return mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=fake)
 
     def test_it_reads_the_previous_document_and_its_resource_version(self):
         doc = {"v": 1, "resolvedAt": "t", "memberHash": "h", "state": "ok", "excludedProjects": [], "projects": []}
@@ -618,6 +645,8 @@ FOLDER_A = "folders/111111111111"
 FOLDER_B = "folders/222222222222"
 ORG = "organizations/333333333333"
 PREVIOUS_TIME = "2026-11-02T14:00:00Z"
+# The time a test gives two builds it compares, later than PREVIOUS_TIME.
+BUILD_TIME = "2026-11-03T09:00:00Z"
 
 
 def _scope(**fields):
@@ -631,10 +660,15 @@ class BuildDocumentTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def _build(self, broker, declared, previous=None):
+        # The broker admits what scope_policy admits directly: the management project, and the
+        # declared projects no exclude entry matches.
+        patterns = (declared.get("exclude") or {}).get("projects") or []
+        broker.direct |= {p for p in declared.get("projects") or [] if not scope_policy._excluded_by(p, patterns)}
         with mock.patch.object(rec, "COMMAND_RUNNER", broker):
             document = pub.build_document(declared, MANAGEMENT, previous)
         for argv in broker.calls:
-            self.assertNotIn(MANAGEMENT, " ".join(argv), "the management project is never named to the broker")
+            if argv[:4] != list(SHAPE_PROBE[:4]):
+                self.assertNotIn(MANAGEMENT, " ".join(argv), "the management project is named only to the probe")
         return document
 
     @staticmethod
@@ -643,7 +677,15 @@ class BuildDocumentTest(unittest.TestCase):
 
     @staticmethod
     def _probed(broker):
-        return sorted(argv[5] for argv in broker.calls if argv[:4] == list(SHAPE_PROBE[:4]))
+        """The member probes: every `clusters list` but the ones the broker admits directly."""
+        return sorted(argv[5] for argv in broker.calls
+                      if argv[:4] == list(SHAPE_PROBE[:4]) and argv[5] not in broker.direct)
+
+    @staticmethod
+    def _listed_directly(broker):
+        """The `clusters list` calls for the management project and the declared projects."""
+        return sorted(argv[5] for argv in broker.calls
+                      if argv[:4] == list(SHAPE_PROBE[:4]) and argv[5] in broker.direct)
 
     def test_container_members_are_probed_and_confirmed(self):
         broker = FakeBroker(assets={FOLDER_A: ["team-a", "team-b"], ORG: ["team-b", "team-c"]})
@@ -658,11 +700,15 @@ class BuildDocumentTest(unittest.TestCase):
         ])
         self.assertEqual(self._probed(broker), ["team-a", "team-b", "team-c"])
 
-    def test_explicit_and_management_projects_get_no_row_and_no_probe(self):
+    def test_explicit_and_management_projects_get_no_row_and_are_listed_only_for_the_map(self):
         broker = FakeBroker(assets={FOLDER_A: ["team-a", "explicit-1", MANAGEMENT]})
         document = self._build(broker, _scope(projects=["explicit-1"], folders=[FOLDER_A.split("/")[1]]))
         self.assertEqual(list(self._rows(document)), ["team-a"])
         self.assertEqual(self._probed(broker), ["team-a"])
+        self.assertEqual(self._listed_directly(broker), ["explicit-1", MANAGEMENT])
+        # Listed after every member probe: they decide no row.
+        probes = [argv[5] for argv in broker.calls if argv[:4] == list(SHAPE_PROBE[:4])]
+        self.assertEqual(probes[-2:], ["explicit-1", MANAGEMENT])
 
     def test_selector_members_by_id_and_by_number(self):
         broker = FakeBroker(xpn={"host-project": ["svc-proj-a"]},
@@ -1044,6 +1090,80 @@ class BuildDocumentTest(unittest.TestCase):
             flip_on=self._is_probe, script={"777": ["answer", "fail"]})
         self.assertEqual(self._rows(document)["mon-proj-a"], previous["projects"][0])
 
+    def test_a_kept_sources_member_whose_probe_timed_out_reads_unreachable(self):
+        # A declared source the broker never names (gave_up) starts the recovery pass. The
+        # folder's second lookup fails, so its first answer is kept, and `p-slow` times out
+        # on both probes. No refusal named it: the row says `unreachable`, not the previous `ok`.
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "p-slow", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(assets={FOLDER_A: ["p-slow", "team-a"]}, timeouts={"p-slow"})
+        with mock.patch.object(pub, "log") as logged:
+            document, _ = self._build_through_client(
+                broker, {FOLDER_B: 10_000}, _scope(folders=["111111111111", "222222222222"]), previous,
+                script={FOLDER_A: ["answer", "fail"]})
+        self.assertEqual(1, self._recoveries(logged))
+        rows = self._rows(document)
+        self.assertEqual(rows["p-slow"]["outcome"], "unreachable")
+        self.assertEqual(rows["team-a"]["outcome"], "ok")
+
+    def test_a_kept_sources_member_whose_probe_failed_in_the_client_reads_unreachable(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "p-reset", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(assets={FOLDER_A: ["p-reset"]})
+        document, _ = self._build_through_client(
+            broker, {FOLDER_B: 10_000}, _scope(folders=["111111111111", "222222222222"]), previous,
+            script={FOLDER_A: ["answer", "fail"], "p-reset": ["fail", "fail"]})
+        self.assertEqual(self._rows(document)["p-reset"]["outcome"], "unreachable")
+
+    def test_a_member_whose_refused_probe_then_timed_out_reads_unreachable(self):
+        # The first probe is refused as not declared; the recovery pass records the member
+        # again, and its second probe times out. The last answer is the run's answer.
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
+        with mock.patch.object(pub, "log") as logged:
+            document, _ = self._build_through_client(
+                broker, {}, _scope(folders=["111111111111"]), previous,
+                flip_on=self._is_probe, script={"team-a": ["answer", "timeout"]})
+        self.assertEqual(1, self._recoveries(logged))
+        self.assertEqual(self._rows(document)["team-a"]["outcome"], "unreachable")
+
+    def test_a_kept_metrics_scopes_member_whose_naming_timed_out_reads_unreachable(self):
+        # As the refused naming above, but the naming call times out: no refusal named the
+        # number, so the previous row does not stand in.
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "numbers": {"777": "mon-proj-a"},
+                    "projects": [{"id": "mon-proj-a", "via": ["metricsScopes/scope-p"], "outcome": "ok",
+                                  "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(scopes={"scope-p": ["777"]}, names={"777": "mon-proj-a"}, timeouts={"777"})
+        document, _ = self._build_through_client(
+            broker, {FOLDER_B: 10_000}, _scope(folders=["222222222222"], metricsScopes=["scope-p"]), previous,
+            script={"scope-p": ["answer", "fail"]})
+        self.assertEqual(self._rows(document)["mon-proj-a"]["outcome"], "unreachable")
+
+    def test_a_probed_member_whose_naming_was_refused_reads_its_own_probe(self):
+        # The folder lists the member, so its own probe decides its row: a client failure
+        # reads `unreachable`, although the naming of its number by a Metrics Scope was refused.
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "numbers": {"777": "mon-proj-a"},
+                    "projects": [{"id": "mon-proj-a", "via": [FOLDER_A, "metricsScopes/scope-p"], "outcome": "ok",
+                                  "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(assets={FOLDER_A: ["mon-proj-a"]}, scopes={"scope-p": ["777"]}, names={"777": "mon-proj-a"})
+        with mock.patch.object(rec, "_list_budget_seconds", return_value=pub.SCOPE_RECOVERY_MIN_SECONDS - 1):
+            document, _ = self._build_through_client(
+                broker, {}, _scope(folders=["111111111111"], metricsScopes=["scope-p"]), previous,
+                script={"777": ["refuse"], "mon-proj-a": ["fail"]})
+        self.assertEqual(self._rows(document)["mon-proj-a"]["outcome"], "unreachable")
+
+    def test_a_refused_probe_keeps_its_previous_row_without_a_recovery_pass(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
+        with mock.patch.object(pub, "log") as logged, \
+                mock.patch.object(rec, "_list_budget_seconds", return_value=pub.SCOPE_RECOVERY_MIN_SECONDS - 1):
+            document, _ = self._build_through_client(broker, {}, _scope(folders=["111111111111"]), previous,
+                                                     flip_on=self._is_probe)
+        self.assertEqual(0, self._recoveries(logged))
+        self.assertEqual(self._rows(document)["team-a"], previous["projects"][0])
+
     def test_the_recovery_pass_waits_for_nothing_after_an_earlier_wait(self):
         # A source refused and then caught up leaves the run's retry window open; a source the
         # broker refuses in the recovery pass is still answered at once.
@@ -1071,6 +1191,17 @@ class BuildDocumentTest(unittest.TestCase):
             document = pub.build_document(_scope(folders=["111111111111"]), MANAGEMENT, None)
         self.assertEqual(1, self._recoveries(logged))
         self.assertEqual(self._rows(document)["team-a"]["outcome"], "unreachable")
+
+    def test_a_refused_listing_of_a_direct_project_starts_no_recovery_pass(self):
+        # A broker without the management project's variable refuses its listing as not
+        # declared. That decides no row, so it must not cost a run a second resolve.
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, direct=set())
+        with mock.patch.object(pub, "log") as logged:
+            document, _ = self._build_through_client(broker, {}, _scope(projects=["explicit-1"],
+                                                                        folders=["111111111111"]))
+        self.assertEqual(0, self._recoveries(logged))
+        self.assertEqual(self._rows(document)["team-a"]["outcome"], "ok")
+        self.assertEqual(list(document["clusters"]), ["team-a"])
 
     def test_no_recovery_pass_without_a_refused_probe_or_the_budget_for_one(self):
         broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
@@ -1217,7 +1348,9 @@ class BuildDocumentTest(unittest.TestCase):
     def test_a_declaration_without_a_scope_block_resolves_nothing(self):
         broker = FakeBroker()
         document = self._build(broker, {"present": False, "folders": ["111111111111"]})
-        self.assertEqual((document["state"], document["projects"], broker.calls), (pub.STATE_OK, [], []))
+        # No lookup runs; only the management project is listed, for the clusters map.
+        self.assertEqual((document["state"], document["projects"]), (pub.STATE_OK, []))
+        self.assertEqual(broker.calls, [[*SHAPE_PROBE[:5], MANAGEMENT, SHAPE_PROBE[6]]])
 
 
 class MainTest(unittest.TestCase):
@@ -1304,6 +1437,180 @@ class MainTest(unittest.TestCase):
         code, _, written = self._main(env=env)
         self.assertEqual(code, pub.EXIT_NOT_WRITTEN)
         written.assert_not_called()
+
+
+class ClustersMapTest(unittest.TestCase):
+    """The `clusters` map: member projects' clusters, from the probes the run already makes (#5621)."""
+
+    setUp = BuildDocumentTest.setUp
+    _build = BuildDocumentTest._build
+
+    def test_a_probed_member_lists_its_clusters(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a", "team-b"]})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
+        self.assertEqual(document["clusters"], {
+            MANAGEMENT: {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
+            "team-a": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
+            "team-b": {"at": document["resolvedAt"], "clusters": [["us-central1", "prod"]]},
+        })
+
+    def test_management_and_explicit_projects_are_in_the_map_with_no_row(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a", "explicit-1", MANAGEMENT]},
+                            listings={MANAGEMENT: "hub us-east1\n", "explicit-2": "edge europe-west1\n"})
+        document = self._build(broker, _scope(projects=["explicit-1", "explicit-2"], folders=[FOLDER_A.split("/")[1]]))
+        self.assertEqual(sorted(document["clusters"]), sorted(["team-a", "explicit-1", "explicit-2", MANAGEMENT]))
+        self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]]})
+        self.assertEqual(document["clusters"]["explicit-2"],
+                         {"at": document["resolvedAt"], "clusters": [["europe-west1", "edge"]]})
+        self.assertEqual([row["id"] for row in document["projects"]], ["team-a"])
+        self.assertNotIn("explicit-2", [row["id"] for row in document.get("carried", [])])
+
+    def test_excluded_and_over_cap_explicit_projects_are_not_listed(self):
+        # maxProjects 3: the management project, explicit-a and explicit-b fill it; explicit-c is
+        # over the cap, legacy-1 is excluded. Neither is listed, so neither reaches the broker.
+        broker = FakeBroker()
+        document = self._build(broker, _scope(maxProjects=3, projects=["explicit-a", "explicit-b", "explicit-c",
+                                                                       "legacy-1"],
+                                              folders=[FOLDER_A.split("/")[1]], exclude={"projects": ["legacy-*"]}))
+        self.assertEqual(sorted(document["clusters"]), ["explicit-a", "explicit-b", MANAGEMENT])
+        listed = [argv[5] for argv in broker.calls if argv[:4] == list(SHAPE_PROBE[:4])]
+        self.assertNotIn("legacy-1", listed)
+        self.assertNotIn("explicit-c", listed)
+
+    def test_a_management_project_the_broker_cannot_take_is_not_listed(self):
+        # A domain-scoped harness project fails the broker's project-ID check, so listing it would
+        # only add a refused request, and an audit line, to every run.
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
+        declared = _scope(folders=[FOLDER_A.split("/")[1]])
+        with mock.patch.object(rec, "COMMAND_RUNNER", broker):
+            document = pub.build_document(declared, "example.com:hub", None)
+        listed = [argv[5] for argv in broker.calls if argv[:4] == list(SHAPE_PROBE[:4])]
+        self.assertNotIn("example.com:hub", listed)
+        self.assertNotIn("example.com:hub", document.get("clusters", {}))
+
+    def test_a_failed_listing_of_a_direct_project_keeps_its_previous_entry(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [],
+                    "clusters": {MANAGEMENT: {"at": PREVIOUS_TIME, "clusters": [["us-east1", "hub"]]},
+                                 "explicit-1": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "edge"]]}}}
+        declared = _scope(projects=["explicit-1", "explicit-2"], folders=[FOLDER_A.split("/")[1]])
+        for name, broker in {
+            "denied": FakeBroker(probes={MANAGEMENT: DENIED_STDERR, "explicit-1": DENIED_STDERR,
+                                         "explicit-2": DENIED_STDERR}),
+            "timed out": FakeBroker(timeouts={MANAGEMENT, "explicit-1", "explicit-2"}),
+            # A broker that admits neither directly: one without the management project's
+            # variable, or whose scope.json mount is behind the Job's.
+            "refused by the broker": FakeBroker(direct=set()),
+        }.items():
+            with self.subTest(name):
+                if name == "refused by the broker":
+                    with mock.patch.object(rec, "COMMAND_RUNNER", broker):
+                        document = pub.build_document(declared, MANAGEMENT, previous)
+                else:
+                    document = self._build(broker, declared, previous)
+                self.assertEqual(document["clusters"], previous["clusters"])
+                self.assertNotIn("explicit-2", document["clusters"], "never an empty list for an unread project")
+
+    def test_a_failed_probe_keeps_the_last_good_list_never_an_empty_one(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}],
+            "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"], ["us-east1", "b"]]}}}
+        for name, broker in {
+            "denied": FakeBroker(assets={FOLDER_A: ["team-a"]}, probes={"team-a": DENIED_STDERR}),
+            "timed out": FakeBroker(assets={FOLDER_A: ["team-a"]}, timeouts={"team-a"}),
+            "source failed": FakeBroker(fail={FOLDER_A: "connection reset by peer"}),
+        }.items():
+            with self.subTest(name):
+                document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)
+                self.assertEqual(document["clusters"]["team-a"],
+                                 {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"], ["us-east1", "b"]]})
+
+    def test_a_failed_probe_with_no_earlier_list_has_no_entry(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a", "team-b"]},
+                            probes={"team-b": DENIED_STDERR, MANAGEMENT: DENIED_STDERR})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
+        self.assertEqual(list(document["clusters"]), ["team-a"])
+
+    def test_a_project_that_left_the_scope_leaves_the_map(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "gone", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}],
+            "clusters": {"gone": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}}}
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)
+        self.assertEqual(list(document["clusters"]), [MANAGEMENT, "team-a"])
+
+    def test_the_projects_rows_are_the_same_with_and_without_the_map(self):
+        # The map is for readers that list clusters. It must never change the rows, which
+        # are what the gateway and the operator admit.
+        declared = _scope(projects=["explicit-1"], folders=[FOLDER_A.split("/")[1]])
+        assets = {FOLDER_A: ["team-a", "team-b", "explicit-1", MANAGEMENT]}
+        # One clock for both builds: an `ok` row stamps confirmedAt with its build's
+        # time, so two builds a second apart would differ by the timestamp alone.
+        with mock.patch.object(pub, "_now", return_value=BUILD_TIME):
+            with_map = self._build(FakeBroker(assets=assets, probes={"team-b": DENIED_STDERR}), declared)
+            with mock.patch.object(pub, "_clusters_map", return_value={}):
+                without = self._build(FakeBroker(assets=assets, probes={"team-b": DENIED_STDERR}), declared)
+        self.assertNotIn("clusters", without)
+        for key in ("projects", "excludedProjects", "state", "memberHash"):
+            self.assertEqual(json.dumps(with_map[key]), json.dumps(without[key]), key)
+
+    def test_a_previous_documents_map_is_cleaned_on_read(self):
+        raw = json.dumps({"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [], "clusters": {
+            "ok": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]},
+            "no-at": {"clusters": [["us-east1", "a"]]},
+            "bad-pair": {"at": PREVIOUS_TIME, "clusters": [["us-east1"]]},
+            "bad-type": {"at": PREVIOUS_TIME, "clusters": "us-east1/a"},
+            "not-a-dict": ["us-east1", "a"],
+            "bad-at": {"at": "yesterday", "clusters": [["us-east1", "a"]]},
+        }})
+        self.assertEqual(pub.parse_document(raw)["clusters"],
+                         {"ok": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}})
+        self.assertNotIn("clusters", pub.parse_document(json.dumps(
+            {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": []})))
+
+    def test_the_map_is_dropped_before_the_rows_are(self):
+        # The map is for helper scripts. Past the budget it goes first, so it
+        # can never cost the gateway the rows it admits on.
+        rows = [{"id": f"p{i:029d}", "via": ["folders/111111111111"], "outcome": "ok",
+                 "confirmedAt": PREVIOUS_TIME} for i in range(4000)]
+        clusters = {r["id"]: {"at": PREVIOUS_TIME, "clusters": [["us-central1", f"cluster-{j:02d}"] for j in range(10)]}
+                    for r in rows}
+        doc = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH,
+               "state": pub.STATE_OK, "excludedProjects": [], "projects": rows, "clusters": clusters}
+        with mock.patch.object(pub, "log") as log:
+            published = json.loads(pub.encode_document(doc))
+        self.assertEqual(published["state"], pub.STATE_OK)
+        self.assertEqual(len(published["projects"]), 4000)
+        self.assertNotIn("clusters", published)
+        self.assertTrue(any("dropping 4000 projects' cluster listings" in str(c) for c in log.call_args_list),
+                        f"dropping the map is logged with its count: {log.call_args_list}")
+
+    def test_an_ok_probe_with_no_clusters_writes_an_empty_list(self):
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}],
+            "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "gone"]]}}}
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, listings={"team-a": ""})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]), previous)
+        self.assertEqual(document["clusters"]["team-a"], {"at": document["resolvedAt"], "clusters": []})
+
+    def test_the_listing_is_sorted(self):
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]},
+                            listings={"team-a": "zeta us-west1\nalpha us-west1\nbeta asia-east1\n"})
+        document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
+        self.assertEqual(document["clusters"]["team-a"]["clusters"],
+                         [["asia-east1", "beta"], ["us-west1", "alpha"], ["us-west1", "zeta"]])
+
+    def test_a_thousand_clusters_fit_well_inside_the_budget(self):
+        # The design's target: about 40 bytes a cluster, so 1,000 clusters across 100
+        # member projects cost about 40 KiB of the 900 KiB the ConfigMap allows.
+        base = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH,
+                "state": pub.STATE_OK, "excludedProjects": [], "projects": []}
+        clusters = {f"p{i:029d}": {"at": PREVIOUS_TIME,
+                                   "clusters": [["us-central1", f"cluster-{j:02d}"] for j in range(10)]}
+                    for i in range(100)}
+        without = len(pub.encode_document(base).encode())
+        text = pub.encode_document({**base, "clusters": clusters})
+        self.assertEqual(json.loads(text)["state"], pub.STATE_OK)
+        self.assertLess(len(text.encode()) - without, 48 * 1024)
 
 
 if __name__ == "__main__":

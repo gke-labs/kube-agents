@@ -227,29 +227,29 @@ class CredentialProxyResourcesRefusedAtRenderTest(unittest.TestCase):
 
     def test_a_memory_limit_under_the_floor_fails_naming_it(self):
         err = self._render_error([f"{_VALUE_PATH}.limits.memory=512Mi"])
-        self.assertIn(f"{_VALUE_PATH}.limits.memory is 512Mi, under the 672Mi floor", err)
+        self.assertIn(f"{_VALUE_PATH}.limits.memory is 512Mi, under the 544Mi floor", err)
 
     def test_a_memory_limit_a_fraction_under_the_floor_fails(self):
         # parseBytes ceils a milli-, micro- or nano-byte figure, which would round half a
-        # byte under the 704,643,072-byte floor up onto it; the operator compares exactly.
-        for value in ("704643071500m", "704643071500000u", "704643071500000000n"):
+        # byte under the 570,425,344-byte floor up onto it; the operator compares exactly.
+        for value in ("570425343500m", "570425343500000u", "570425343500000000n"):
             err = self._render_error([f"{_VALUE_PATH}.limits.memory={value}"])
-            self.assertIn(f"{_VALUE_PATH}.limits.memory is {value}, under the 672Mi floor", err)
+            self.assertIn(f"{_VALUE_PATH}.limits.memory is {value}, under the 544Mi floor", err)
 
     def test_a_memory_limit_exactly_at_the_floor_in_millibytes_renders(self):
         # With the request set beside it, so the pair is the one written.
         cr = self._render_cr([
-            f"{_VALUE_PATH}.requests.memory=704643072000m",
-            f"{_VALUE_PATH}.limits.memory=704643072000m",
+            f"{_VALUE_PATH}.requests.memory=570425344000m",
+            f"{_VALUE_PATH}.limits.memory=570425344000m",
         ])
-        self.assertEqual(_cr_resources(cr)["limits"]["memory"], "704643072000m")
+        self.assertEqual(_cr_resources(cr)["limits"]["memory"], "570425344000m")
 
     def test_a_memory_limit_alone_under_the_default_request_renders(self):
-        # 672Mi clears the floor and sits under the operator's 2Gi default request, which
+        # 544Mi clears the floor and sits under the operator's 2Gi default request, which
         # the operator lowers to the limit (resolveCredentialProxyResources), so the
         # render passes and forwards the limit alone.
-        cr = self._render_cr([f"{_VALUE_PATH}.limits.memory=672Mi"])
-        self.assertEqual(_cr_resources(cr)["limits"]["memory"], "672Mi")
+        cr = self._render_cr([f"{_VALUE_PATH}.limits.memory=544Mi"])
+        self.assertEqual(_cr_resources(cr)["limits"]["memory"], "544Mi")
         self.assertNotIn("requests", _cr_resources(cr))
 
     def test_a_request_above_the_default_limit_fails_naming_the_pair(self):
@@ -379,7 +379,7 @@ class CredentialProxyResourcesRefusedAtRenderTest(unittest.TestCase):
         # comparing exactly, refuses it.
         cases = (
             ([f"{_VALUE_PATH}.requests.memory=2147483648.00000001"], "requests.memory", "2147483648.00000001"),
-            ([f"{_VALUE_PATH}.limits.memory=704643071.99999999"], "limits.memory", "704643071.99999999"),
+            ([f"{_VALUE_PATH}.limits.memory=570425343.99999999"], "limits.memory", "570425343.99999999"),
             ([f"{_VALUE_PATH}.requests.memory=9007199254740993", f"{_VALUE_PATH}.limits.memory=9007199254740992"],
              "limits.memory", "9007199254740992"),
             ([f"{_VALUE_PATH}.requests.memory=9007199254740993", f"{_VALUE_PATH}.limits.memory=16Pi"],
@@ -411,15 +411,15 @@ class CredentialProxyResourcesRefusedAtRenderTest(unittest.TestCase):
         self.assertEqual(_cr_resources(cr), {"limits": {"memory": "2Gi"}})
 
     def test_a_limit_at_the_floor_renders(self):
-        cr = self._render_cr([f"{_VALUE_PATH}.requests.memory=672Mi", f"{_VALUE_PATH}.limits.memory=672Mi"])
-        self.assertEqual(_cr_resources(cr), {"requests": {"memory": "672Mi"}, "limits": {"memory": "672Mi"}})
+        cr = self._render_cr([f"{_VALUE_PATH}.requests.memory=544Mi", f"{_VALUE_PATH}.limits.memory=544Mi"])
+        self.assertEqual(_cr_resources(cr), {"requests": {"memory": "544Mi"}, "limits": {"memory": "544Mi"}})
 
     # The CRD's grammar admits `.5Gi`, `1.Gi` and `500n`, and resource.ParseQuantity
     # reads them, so the render has to read them too: a form it dropped instead would
     # skip the floor and pair checks and install Degraded.
     def test_a_leading_dot_quantity_is_read_and_refused_by_the_floor(self):
         err = self._render_error([f"{_VALUE_PATH}.limits.memory=.5Gi"])
-        self.assertIn(f"{_VALUE_PATH}.limits.memory is .5Gi, under the 672Mi floor", err)
+        self.assertIn(f"{_VALUE_PATH}.limits.memory is .5Gi, under the 544Mi floor", err)
 
     def test_a_trailing_dot_quantity_renders(self):
         cr = self._render_cr(values=_proxy_values({"limits": {"memory": "1.Gi"}}))
@@ -430,6 +430,26 @@ class CredentialProxyResourcesRefusedAtRenderTest(unittest.TestCase):
         # it and the operator refuses nothing about it, so the render passes it on.
         cr = self._render_cr(values=_proxy_values({"requests": {"cpu": "500n"}}))
         self.assertEqual(_cr_resources(cr), {"requests": {"cpu": "500n"}})
+
+    def test_an_exponent_below_minus_18_fails_naming_the_key(self):
+        # #6196: the CRD pattern admits any exponent, and the operator decodes a large
+        # negative one only after rounding through a big.Int that many digits long.
+        for value in ("1e-99999999999999999999", "1e-19"):
+            with self.subTest(value=value):
+                err = self._render_error([f"{_VALUE_PATH}.requests.cpu={value}"])
+                self.assertIn(f"{_VALUE_PATH}.requests.cpu is {value}, whose exponent is below -18", err)
+        self._render_cr([f"{_VALUE_PATH}.requests.cpu=1e-3"])
+        self._render_cr([f"{_VALUE_PATH}.requests.cpu=1e-18"])
+        # A zero escapes every overflow check, so a positive exponent past 18 on one is
+        # refused here; the operator can't decode 0e99999999999999999999 at all.
+        for value in ("0e99999999999999999999", "0.0e2147483648", "0e19"):
+            with self.subTest(value=value):
+                err = self._render_error([f"{_VALUE_PATH}.requests.cpu={value}"])
+                self.assertIn(f"{_VALUE_PATH}.requests.cpu is {value}, a zero whose exponent is past 18", err)
+        self._render_cr([f"{_VALUE_PATH}.requests.cpu=0e18"])
+        # A value outside the grammar is told so, not about its exponent.
+        err = self._render_error([f"{_VALUE_PATH}.requests.cpu=abce-19"])
+        self.assertIn("which is not a Kubernetes quantity the operator can read", err)
 
     def test_a_quantity_outside_the_grammar_fails_naming_the_key(self):
         for value in ("abc", "1e.5", "2GB"):

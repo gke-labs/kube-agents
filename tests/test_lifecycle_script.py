@@ -40,6 +40,11 @@ _PROVIDER_OVERRIDE = "providers_lifecycle_override.tf"
 _SCOPE_OVERRIDE = "scope_resolver_lifecycle_override.tf"
 # How long a Ctrl-C test waits for the stub apply to start, and then to exit.
 _SIGINT_DEADLINE_SECONDS = 10
+# Linux's per-process signal state: the SigIgn line is a hex mask of ignored
+# signals, bit (signal number - 1) set for each.
+_PROC_STATUS = "/proc/{pid}/status"
+_PROC_SIGIGN_KEY = "SigIgn:"
+_HEX = 16
 _SCOPE_RESOLVER_SOURCE_RE = re.compile(r'module "scope_resolver" \{\s*source\s*=\s*"([^"]+)"')
 _OVERRIDE_DATA_RE = re.compile(r'^data "(\w+)" "(\w+)"', re.MULTILINE)
 _OVERRIDE_OUTPUT_RE = re.compile(r'^output "(\w+)"', re.MULTILINE)
@@ -115,6 +120,8 @@ class LifecycleScriptGuardTest(unittest.TestCase):
                    tfvar_kms_key='"k8s-secret-encryption-key"',
                    tfvar_cluster_name="null",
                    tfvar_enable_minter="false",
+                   tfvar_minter_shared_key='""',
+                   tfvar_minter_adopt_key='""',
                    gcloud_key_version="",
                    gcloud_scheduled_version="",
                    gcloud_scheduled_fail=False,
@@ -124,6 +131,8 @@ class LifecycleScriptGuardTest(unittest.TestCase):
                    gcloud_kms_error="ERROR: permission denied",
                    gcloud_kms_notice="",
                    tfvar_enable_google_chat="true",
+                   tfvar_chat_project_id='""',
+                   tfvar_chat_manage_project="true",
                    tfvar_chat_sub_name='"platform-agent-chat-events-sub"',
                    tfvar_chat_topic_name='"platform-agent-chat-events"',
                    tfvar_enable_drift_pubsub="false",
@@ -133,6 +142,7 @@ class LifecycleScriptGuardTest(unittest.TestCase):
                    tfvar_enable_stockout="false",
                    tfvar_stockout_topic='"gke-stockout-alerts-topic"',
                    tfvar_stockout_sub='"gke-stockout-alerts-sub"',
+                   tfvar_stockout_sink='"gke-stockout-alerts-sink"',
                    tfvar_standard_node_count="1",
                    tfvar_sizing_profile="null",
                    tfvar_enable_gvisor="true",
@@ -143,12 +153,15 @@ class LifecycleScriptGuardTest(unittest.TestCase):
                    output_stderr_noise="",
                    output_stub=None,
                    console_fail_var="",
+                   console_transient_fails=0,
+                   console_transient_error=None,
                    apply_stub="exit 0",
                    show_rc=0,
                    untaint_stub="exit 0",
                    stdout_path=None,
                    sigint_after=None,
-                   tee_fails=False):
+                   tee_fails=False,
+                   extra_env=None):
         """Run a lifecycle.sh function against stubbed terraform and gcloud commands."""
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
@@ -228,6 +241,11 @@ fi
     exit 1"""
 
             # Stub terraform CLI to return configured state list, state show, and console outputs
+            # The transient answer console_transient_fails gives: Terraform's own
+            # wording and the Cloud Storage JSON body, as the kube-agents#5349 job
+            # log showed them, unless a test hands in another error text.
+            if console_transient_error is None:
+                console_transient_error = self._STATE_BACKEND_503
             terraform_stub = bin_dir / "terraform"
             terraform_stub.write_text(f"""#!/usr/bin/env bash
 set -e
@@ -253,6 +271,20 @@ elif [[ "$cmd" == "output" ]]; then
     {output_stub}
 elif [[ "$cmd" == "console" ]]; then
     read -r expr
+    # One line per read, for the tests that count the attempts tfvar makes.
+    echo "console $expr" >> "${{TF_STUB_LOG:-/dev/null}}"
+    # console_transient_fails models the state backend answering a transient
+    # error -- the Cloud Storage 503 that ended kube-agents#5349's provision --
+    # for the first N console reads of the run, whichever variable they ask
+    # for; the reads after that answer normally. The count lives in
+    # TF_STUB_LOG, so a test that sets console_transient_fails runs through
+    # _run_with_stub_log; without the log every read would fail.
+    if [[ {console_transient_fails} -gt 0 && -n "${{TF_STUB_LOG:-}}" && $(grep -c "^console" "$TF_STUB_LOG") -le {console_transient_fails} ]]; then
+        cat >&2 << 'EOF'
+{console_transient_error}
+EOF
+        exit 1
+    fi
     # console_fail_var models a terraform console that cannot answer -- a state
     # lock, a missing provider, a syntax error in the configuration -- for the
     # one variable named. Checked before every other branch so it wins.
@@ -280,6 +312,12 @@ elif [[ "$cmd" == "console" ]]; then
     elif [[ "$expr" == *"create_cluster"* ]]; then
         echo '{tfvar_create_cluster}'
         exit 0
+    elif [[ "$expr" == *"github_minter_shared_kms_key"* ]]; then
+        echo '{tfvar_minter_shared_key}'
+        exit 0
+    elif [[ "$expr" == *"github_minter_adopt_unlabelled_kms_key"* ]]; then
+        echo '{tfvar_minter_adopt_key}'
+        exit 0
     elif [[ "$expr" == *"namespace"* ]]; then
         echo '{tfvar_namespace}'
         exit 0
@@ -300,6 +338,12 @@ elif [[ "$cmd" == "console" ]]; then
         exit 0
     elif [[ "$expr" == *"github_minter_kms_key"* ]]; then
         echo '"github-token-minter-key"'
+        exit 0
+    elif [[ "$expr" == *"chat_project_id"* ]]; then
+        echo '{tfvar_chat_project_id}'
+        exit 0
+    elif [[ "$expr" == *"chat_manage_project"* ]]; then
+        echo '{tfvar_chat_manage_project}'
         exit 0
     elif [[ "$expr" == *"project_id"* ]]; then
         echo '"test-project"'
@@ -337,6 +381,9 @@ elif [[ "$cmd" == "console" ]]; then
     elif [[ "$expr" == *"stockout_pubsub_subscription"* ]]; then
         echo '{tfvar_stockout_sub}'
         exit 0
+    elif [[ "$expr" == *"stockout_pubsub_sink"* ]]; then
+        echo '{tfvar_stockout_sink}'
+        exit 0
     elif [[ "$expr" == *"standard_node_count"* ]]; then
         echo '{tfvar_standard_node_count}'
         exit 0
@@ -358,6 +405,9 @@ elif [[ "$cmd" == "untaint" ]]; then
     # The address is the last argument; -no-color precedes it.
     echo "untaint ${{@: -1}}" >> "${{TF_STUB_LOG:-/dev/null}}"
     {untaint_stub}
+elif [[ "$cmd" == "import" ]]; then
+    # The address, for the adoption tests (`import -input=false -no-color <addr> <id>`).
+    echo "import ${{@: -2:1}}" >> "${{TF_STUB_LOG:-/dev/null}}"
 elif [[ "$cmd" == "apply" ]]; then
     # One line per attempt, for the retry tests; apply_stub decides the outcome.
     echo "apply ${{@:2}}" >> "${{TF_STUB_LOG:-/dev/null}}"
@@ -377,7 +427,14 @@ exit 0
 KUBE_AGENTS_SOURCE_ONLY=true source "{_LIFECYCLE_SH}"
 {func_call}
 """
-            env = get_isolated_test_env(bin_dir=str(bin_dir))
+            # The retry knobs come from the test line, never from a shell that
+            # has been trying them out by hand.
+            env = get_isolated_test_env(
+                bin_dir=str(bin_dir),
+                absent=["STATE_BACKEND_ATTEMPTS", "STATE_BACKEND_WAIT_SECONDS",
+                        "KUBEAGENTS_ALLOW_NODE_POOL_DESTROY"],
+            )
+            env.update(extra_env or {})
             cwd = str(_REPO_ROOT / "terraform" / "examples" / "full-install")
             if stdout_path is not None:
                 # stdout a regular file, as `./lifecycle.sh apply > apply.log`
@@ -757,16 +814,24 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_guard_release_namespace_refuses_a_release_move(self):
-        """helm_release.namespace is ForceNew: a changed NAMESPACE plans destroy-and-recreate."""
-        proc = self._run_guard(
-            "guard_release_namespace",
-            state_list="helm_release.kube_agents",
-            state_show='resource "helm_release" "kube_agents" {\n    name      = "kube-agents"\n    namespace = "kubeagents-system"\n}',
-            tfvar_namespace='"agents-two"',
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("namespace resolved to 'agents-two', but this state's release runs in 'kubeagents-system'", proc.stderr)
-        self.assertIn('NAMESPACE="kubeagents-system"', proc.stderr)
+        """helm_release.namespace is ForceNew: a changed NAMESPACE plans destroy-and-recreate.
+
+        The release has a count (install_helm_releases), so a state written since
+        holds it at [0]; a state from before holds the unindexed address until
+        the apply runs the moved block, and this guard runs before that apply.
+        Both must be refused."""
+        for address in ("helm_release.kube_agents[0]", "helm_release.kube_agents"):
+            with self.subTest(address=address):
+                proc = self._run_guard(
+                    "guard_release_namespace",
+                    state_list=address,
+                    state_show='resource "helm_release" "kube_agents" {\n    name      = "kube-agents"\n    namespace = "kubeagents-system"\n}',
+                    tfvar_namespace='"agents-two"',
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("namespace resolved to 'agents-two', but this state's release runs in 'kubeagents-system'", proc.stderr)
+                self.assertIn(f"({address})", proc.stderr)
+                self.assertIn('NAMESPACE="kubeagents-system"', proc.stderr)
 
     # terraform state show prints a number bare and the top-level attributes
     # before the nested blocks; the node_pool block repeats the name.
@@ -1083,6 +1148,40 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 1)
         self.assertIn("sizing_profile is 'fleet', the profile the last apply recorded", proc.stderr)
 
+    def test_guard_gvisor_pool_teardown_no_op_without_a_pool_in_state(self):
+        proc = self._run_guard("guard_gvisor_pool_teardown", state_list="", tfvar_enable_gvisor="false")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_gvisor_pool_teardown_passes_a_kept_pool(self):
+        proc = self._run_guard("guard_gvisor_pool_teardown", state_list=self._GVISOR_ADDRESS,
+                               tfvar_enable_gvisor="true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_gvisor_pool_teardown_refuses_a_pool_the_flag_drops(self):
+        """The upgrade that read a missing ENABLE_GVISOR as false planned the pool's destroy."""
+        proc = self._run_guard("guard_gvisor_pool_teardown", state_list=self._GVISOR_ADDRESS,
+                               tfvar_enable_gvisor="false")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("this state's cluster runs the gVisor pool", proc.stderr)
+        self.assertIn("would DESTROY that pool", proc.stderr)
+        self.assertIn('set ENABLE_GVISOR="true" in install.env', proc.stderr)
+        self.assertIn("--allow-node-pool-destroy", proc.stderr)
+
+    def test_guard_gvisor_pool_teardown_lets_a_confirmed_destroy_go(self):
+        proc = self._run_guard("guard_gvisor_pool_teardown", state_list=self._GVISOR_ADDRESS,
+                               tfvar_enable_gvisor="false",
+                               extra_env={"KUBEAGENTS_ALLOW_NODE_POOL_DESTROY": "true"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("as KUBEAGENTS_ALLOW_NODE_POOL_DESTROY=true confirms", proc.stderr)
+
+    def test_guard_gvisor_pool_teardown_runs_on_apply(self):
+        text = (_REPO_ROOT / "terraform/examples/full-install/lifecycle.sh").read_text()
+        apply = text[text.index("  apply)\n"):]
+        apply = apply[: apply.index("log \"terraform apply\"")]
+        self.assertIn("guard_gvisor_pool_teardown", apply)
+
     def test_guard_node_pool_shape_lets_a_gvisor_pool_being_removed_go(self):
         """enable_gvisor_node_pool off with the pool still in state is the apply that destroys
         it, not one that recreates its nodes: the pool's shape is not read, whatever it was
@@ -1208,15 +1307,20 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_guard_pubsub_subscription_refuses_when_differs_from_state(self):
-        proc = self._run_guard(
-            "guard_pubsub_subscription",
-            state_list="module.chat_pubsub[0].google_pubsub_subscription.chat_events",
-            state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n}',
-            tfvar_chat_sub_name='"custom-chat-events-sub"',
-        )
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("chat_subscription_name resolved to 'custom-chat-events-sub', but this state manages Pub/Sub subscription 'platform-agent-chat-events-sub'", proc.stderr)
-        self.assertIn('CHAT_SUB_NAME="platform-agent-chat-events-sub"', proc.stderr)
+        for addr in (
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+        ):
+            with self.subTest(addr=addr):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n}',
+                    tfvar_chat_sub_name='"custom-chat-events-sub"',
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("chat_subscription_name resolved to 'custom-chat-events-sub', but this state manages Pub/Sub subscription 'platform-agent-chat-events-sub'", proc.stderr)
+                self.assertIn('CHAT_SUB_NAME="platform-agent-chat-events-sub"', proc.stderr)
 
     def test_guard_pubsub_subscription_refuses_when_topic_differs_from_state(self):
         proc = self._run_guard(
@@ -1229,6 +1333,50 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 1)
         self.assertIn("chat_topic_name resolved to 'renamed-chat-topic', but this state's Pub/Sub subscription is attached to topic 'platform-agent-chat-events'", proc.stderr)
         self.assertIn('CHAT_TOPIC_NAME="platform-agent-chat-events"', proc.stderr)
+
+    def test_guard_pubsub_subscription_refuses_when_chat_project_or_manage_differs_from_state(self):
+        for addr in (
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+        ):
+            with self.subTest(addr=addr, case="project"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='""',
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    "Google Chat project resolved to 'test-project', but this state's Pub/Sub subscription lives in project 'workspace-chat-proj'",
+                    proc.stderr,
+                )
+                self.assertIn('CHAT_PROJECT_ID="workspace-chat-proj"', proc.stderr)
+
+            with self.subTest(addr=addr, case="manage_false"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='"workspace-chat-proj"',
+                    tfvar_chat_manage_project="false",
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(
+                    "chat_manage_project resolved to 'false', but this state manages the Google Chat Pub/Sub subscription",
+                    proc.stderr,
+                )
+                self.assertIn("terraform state rm 'module.chat_pubsub[0]' 'google_project_service.chat_project'", proc.stderr)
+
+            with self.subTest(addr=addr, case="matches_custom_chat_project"):
+                proc = self._run_guard(
+                    "guard_pubsub_subscription",
+                    state_list=addr,
+                    state_show='resource "google_pubsub_subscription" "chat_events" {\n    name = "platform-agent-chat-events-sub"\n    project = "workspace-chat-proj"\n    topic = "projects/workspace-chat-proj/topics/platform-agent-chat-events"\n}',
+                    tfvar_chat_project_id='"workspace-chat-proj"',
+                    tfvar_chat_manage_project="true",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     # The drift and stockout subscriptions are the same resource type with the
     # same ForceNew name and topic, so the guard covers them too. A drift
@@ -1625,6 +1773,19 @@ resource "google_service_account" "agent" {
         self.assertNotIn("drift_pubsub", proc.stdout)
         self.assertIn("resource adoption complete: 0 imported", proc.stdout)
 
+    def test_adopt_kms_never_imports_the_stockout_pubsub_trio(self):
+        """Like the drift trio, the stockout trio is never imported by adopt_kms."""
+        proc = self._run_guard(
+            "adopt_kms",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 0",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("stockout", proc.stdout)
+        self.assertIn("resource adoption complete: 0 imported", proc.stdout)
+
     # A tainted KMS resource in state. Cloud KMS answers 403 "API has not been
     # used in project ... before or it is disabled" to some requests for a few
     # minutes after a project's first enablement, including the read-back of a
@@ -1712,6 +1873,125 @@ resource "google_service_account" "agent" {
         self.assertIn("could not read the state for tainted resources", proc.stderr)
         self.assertIn(f"untaint {self._KEYRING}", log)
 
+    # The minter's ownership check (#3504): adopt_kms imports a minter key ring
+    # or key this state doesn't hold only when it is this install's own, or the
+    # one github_minter_shared_kms_key names.
+    _MINTER_KEYRING = "module.github_minter[0].google_kms_key_ring.minter"
+    _MINTER_KEY = "module.github_minter[0].google_kms_crypto_key.minter"
+
+    @staticmethod
+    def _minter_gcloud(labels: str | None, key_exists: bool = True, labels_fail: bool = False) -> str:
+        """gcloud for the adoption: the ring exists, the key exists or not, and
+        `kms keys describe --format=value(labels)` prints the labels (or fails)."""
+        if labels_fail:
+            labels_behavior = "exit 1"
+        else:
+            labels_behavior = f"echo '{labels or ''}'; exit 0"
+        return (
+            'if [[ "$*" == *"kms keys describe"* && "$*" == *"value(labels)"* ]]; then\n'
+            f"    {labels_behavior}\n"
+            'elif [[ "$*" == *"kms keys describe"* ]]; then\n'
+            f"    exit {0 if key_exists else 1}\n"
+            "fi\n"
+            "exit 0"
+        )
+
+    def _adopt_minter(self, labels, **kwargs):
+        kwargs.setdefault("tfvar_cluster_name", '"cluster-b"')
+        return self._run_with_stub_log(
+            "adopt_kms",
+            state_list="",
+            tfvar_create_cluster="false",
+            tfvar_enable_minter="true",
+            tfvar_enable_google_chat="false",
+            gcloud_stub=self._minter_gcloud(labels, **{k: kwargs.pop(k) for k in ("key_exists", "labels_fail") if k in kwargs}),
+            **kwargs,
+        )
+
+    def test_another_installs_minter_key_is_refused(self):
+        proc, log = self._adopt_minter("kube-agents-cluster=cluster-a;kube-agents-namespace=kubeagents-system")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("belongs to install cluster-a/kubeagents-system", proc.stderr)
+        self.assertIn("github_minter_shared_kms_key", proc.stderr)
+        self.assertNotIn("import ", log)
+
+    def test_an_unlabelled_minter_key_is_refused(self):
+        """A key from before the labels may be another install's: refused, not guessed."""
+        proc, log = self._adopt_minter("")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("carries no owner labels", proc.stderr)
+        self.assertNotIn("import ", log)
+        # The way out for an install's own key from before the labels, on the
+        # paths that never ran the interview (upgrade.sh, the Day-2 menu).
+        self.assertIn("MINTER_ADOPT_KEY=github-token-minter-keyring/github-token-minter-key in install.env", proc.stderr)
+
+    def test_this_installs_own_minter_key_is_adopted(self):
+        proc, log = self._adopt_minter("kube-agents-cluster=cluster-b;kube-agents-namespace=kubeagents-system")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("its owner labels name this install", proc.stdout)
+        self.assertIn(f"import {self._MINTER_KEYRING}", log)
+        self.assertIn(f"import {self._MINTER_KEY}", log)
+
+    def test_the_same_cluster_in_another_namespace_is_another_install(self):
+        proc, log = self._adopt_minter("kube-agents-cluster=cluster-b;kube-agents-namespace=team-two")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("belongs to install cluster-b/team-two", proc.stderr)
+
+    def test_the_key_named_as_shared_is_adopted_whatever_its_labels(self):
+        proc, log = self._adopt_minter(
+            "", tfvar_minter_shared_key='"github-token-minter-keyring/github-token-minter-key"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("names it as shared on purpose", proc.stdout)
+        self.assertIn(f"import {self._MINTER_KEY}", log)
+
+    def test_an_unlabelled_key_named_explicitly_is_adopted_as_this_installs_own(self):
+        """The installer names it when KMS_KEYRING and KMS_KEY were given; the apply then labels it."""
+        proc, log = self._adopt_minter(
+            "", tfvar_minter_adopt_key='"github-token-minter-keyring/github-token-minter-key"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("carries no owner labels and was named explicitly", proc.stdout)
+        self.assertIn(f"import {self._MINTER_KEY}", log)
+
+    def test_labels_win_over_an_explicit_name(self):
+        proc, log = self._adopt_minter(
+            "kube-agents-cluster=cluster-a;kube-agents-namespace=kubeagents-system",
+            tfvar_minter_adopt_key='"github-token-minter-keyring/github-token-minter-key"')
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("import ", log)
+
+    def test_a_shared_key_naming_another_key_adopts_nothing(self):
+        """The opt-in names one resource; it isn't a switch that lets any key in."""
+        proc, log = self._adopt_minter(
+            "kube-agents-cluster=cluster-a;kube-agents-namespace=kubeagents-system",
+            tfvar_minter_shared_key='"github-token-minter-keyring/some-other-key"')
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("import ", log)
+
+    def test_a_ring_whose_key_does_not_exist_yet_is_adopted(self):
+        proc, log = self._adopt_minter("", key_exists=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"import {self._MINTER_KEYRING}", log)
+        self.assertNotIn(f"import {self._MINTER_KEY}", log)
+
+    def test_unreadable_owner_labels_refuse_rather_than_adopt(self):
+        proc, log = self._adopt_minter(None, labels_fail=True)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Could not read the owner labels", proc.stderr)
+        self.assertNotIn("import ", log)
+
+    def test_a_minter_key_already_in_state_is_not_checked(self):
+        """An existing install's own key is in its state: no describe, no refusal."""
+        proc, log = self._run_with_stub_log(
+            "adopt_kms",
+            state_list=f"{self._MINTER_KEYRING}\n{self._MINTER_KEY}",
+            tfvar_create_cluster="false",
+            tfvar_enable_minter="true",
+            tfvar_enable_google_chat="false",
+            gcloud_stub=self._minter_gcloud(None, labels_fail=True),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("owner labels", proc.stderr)
+
     def test_the_tainted_list_is_not_read_when_no_kms_resource_is_in_state(self):
         proc, log = self._run_with_stub_log("adopt_kms", state_list="", gcloud_stub="exit 1")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1782,6 +2062,31 @@ resource "google_service_account" "agent" {
         "Error: Error creating CryptoKey: googleapi: Error 403: Google Cloud KMS API "
         "has not been used in project 123 before or it is disabled."
     )
+
+    _STATE_BACKEND_503 = """╷
+│ Error: Failed to open state file at gs://test-tfstate/kube-agents/test/default.tfstate: Get "https://storage.googleapis.com/storage/v1/b/test-tfstate/o/default.tfstate?alt=json": googleapi: got HTTP response code 503 with body: {
+│   "error": {
+│     "code": 503,
+│     "message": "Authentication backend unavailable.",
+│     "status": "UNAVAILABLE"
+│   }
+│ }
+╵"""
+
+    # The Google front end answers a 502 with an HTML page, not the API's JSON.
+    _STATE_BACKEND_502_HTML = """╷
+│ Error: Failed to open state file at gs://test-tfstate/kube-agents/test/default.tfstate: Get "https://storage.googleapis.com/storage/v1/b/test-tfstate/o/default.tfstate?alt=json": googleapi: got HTTP response code 502 with body: <!DOCTYPE html>
+│ <html lang=en><title>Error 502 (Server Error)!!1</title>
+╵"""
+
+    # A 403 reads the same the second time: the identity lacks the role.
+    _STATE_BACKEND_403 = """╷
+│ Error: Failed to open state file at gs://test-tfstate/kube-agents/test/default.tfstate: googleapi: Error 403: sa@project.iam.gserviceaccount.com does not have storage.objects.get access to the Google Cloud Storage object., forbidden
+│   "error": {
+│     "code": 403,
+│     "status": "PERMISSION_DENIED"
+│   }
+╵"""
 
     def _apply_stub_failing_first(self, times, message):
         """A terraform apply that fails `times` times with `message`, then succeeds."""
@@ -1854,6 +2159,78 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(log.count("apply -auto-approve -input=false"), 3, log)
         self.assertIn("run it again", proc.stderr)
+
+    def test_tfvar_retries_a_transient_state_backend_error(self):
+        """kube-agents#5349: the pre-apply guards read some fifty variables
+        through terraform console, each read opens the remote state, and one
+        Cloud Storage 503 ended the whole provision. A transient answer is
+        retried; the value comes back and the caller never sees the blip."""
+        proc, log = self._run_with_stub_log(
+            "STATE_BACKEND_WAIT_SECONDS=0 tfvar cluster_name",
+            tfvar_cluster_name='"platform-agent-host"',
+            console_transient_fails=2,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "platform-agent-host")
+        self.assertEqual(log.count("console var.cluster_name"), 3, log)
+        self.assertIn("attempt 2 of 4", proc.stderr)
+        self.assertIn("attempt 3 of 4", proc.stderr)
+        self.assertNotIn("could not evaluate", proc.stderr)
+
+    def test_tfvar_gives_up_after_its_attempt_budget(self):
+        """A backend that stays down is still a failure, and the terraform
+        error is printed, not swallowed: the operator reads what the backend
+        said, then how many times it was asked."""
+        proc, log = self._run_with_stub_log(
+            "STATE_BACKEND_WAIT_SECONDS=0 STATE_BACKEND_ATTEMPTS=3 tfvar cluster_name",
+            console_transient_fails=99,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(log.count("console var.cluster_name"), 3, log)
+        self.assertIn('"code": 503', proc.stderr)
+        self.assertIn("could not evaluate var.cluster_name", proc.stderr)
+        self.assertIn("attempt 3 of 3", proc.stderr)
+        self.assertNotIn("attempt 4 of", proc.stderr)
+
+    def test_tfvar_does_not_retry_a_configuration_error(self):
+        """A console that cannot load the configuration reads the same the
+        second time; only the backend's transient answers are retried."""
+        proc, log = self._run_with_stub_log(
+            "STATE_BACKEND_WAIT_SECONDS=0 tfvar enable_drift_pubsub",
+            console_fail_var="enable_drift_pubsub",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(log.count("console var.enable_drift_pubsub"), 1, log)
+        self.assertIn("could not evaluate var.enable_drift_pubsub", proc.stderr)
+        self.assertNotIn("attempt", proc.stderr)
+
+    def test_tfvar_retries_a_transient_error_whose_body_is_not_json(self):
+        """The Google front end serves an HTML page for a 502; only the
+        `got HTTP response code` wrapper says what happened."""
+        proc, log = self._run_with_stub_log(
+            "STATE_BACKEND_WAIT_SECONDS=0 tfvar cluster_name",
+            tfvar_cluster_name='"platform-agent-host"',
+            console_transient_fails=1,
+            console_transient_error=self._STATE_BACKEND_502_HTML,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "platform-agent-host")
+        self.assertEqual(log.count("console var.cluster_name"), 2, log)
+        self.assertIn("attempt 2 of 4", proc.stderr)
+
+    def test_tfvar_does_not_retry_a_permanent_backend_error(self):
+        """A 403 from the state bucket is the closest shape to the transient
+        answer -- same wrapper, same JSON body -- and must not be retried."""
+        proc, log = self._run_with_stub_log(
+            "STATE_BACKEND_WAIT_SECONDS=0 tfvar cluster_name",
+            console_transient_fails=99,
+            console_transient_error=self._STATE_BACKEND_403,
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(log.count("console var.cluster_name"), 1, log)
+        self.assertIn("could not evaluate var.cluster_name", proc.stderr)
+        self.assertIn("Error 403", proc.stderr)
+        self.assertNotIn("attempt", proc.stderr)
 
     def test_run_apply_keeps_a_log_file_that_stdout_points_at(self):
         """`lifecycle.sh apply > apply.log`: what the guards wrote before the
@@ -2135,6 +2512,132 @@ resource "google_service_account" "agent" {
         self.assertEqual(proc.returncode, 1)
         self.assertIn("could not evaluate var.enable_drift_pubsub", proc.stderr)
 
+    def test_guard_stockout_adoption_refuses_a_trio_this_state_does_not_manage(self):
+        """A second install in the project reaches apply with the stockout trio already there."""
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 0",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Pub/Sub topic 'gke-stockout-alerts-topic' already exists", proc.stderr)
+        self.assertIn("Pub/Sub subscription 'gke-stockout-alerts-sub' already exists", proc.stderr)
+        self.assertIn("Log Router sink 'gke-stockout-alerts-sink' already exists", proc.stderr)
+
+    def test_guard_stockout_adoption_names_every_way_out(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 0",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn('TF_VAR_stockout_pubsub_topic="<a-different-name>"', proc.stderr)
+        self.assertIn('TF_VAR_stockout_pubsub_subscription="<a-different-name>"', proc.stderr)
+        self.assertIn('TF_VAR_stockout_pubsub_sink="<a-different-name>"', proc.stderr)
+        self.assertIn("gcloud pubsub topics delete gke-stockout-alerts-topic --project test-project", proc.stderr)
+        self.assertIn("gcloud pubsub subscriptions delete gke-stockout-alerts-sub --project test-project", proc.stderr)
+        self.assertIn("gcloud logging sinks delete gke-stockout-alerts-sink --project test-project", proc.stderr)
+        self.assertIn(
+            "terraform import 'google_pubsub_topic.stockout_alerts[0]' "
+            "projects/test-project/topics/gke-stockout-alerts-topic",
+            proc.stderr,
+        )
+        self.assertIn(
+            "terraform import 'google_pubsub_subscription.stockout_alerts[0]' "
+            "projects/test-project/subscriptions/gke-stockout-alerts-sub",
+            proc.stderr,
+        )
+        self.assertIn(
+            "terraform import 'google_logging_project_sink.stockout_alerts[0]' "
+            "projects/test-project/sinks/gke-stockout-alerts-sink",
+            proc.stderr,
+        )
+        self.assertIn("ENABLE_STOCKOUT_INVESTIGATOR=false", proc.stderr)
+        self.assertNotIn("source_drift_audit", proc.stderr)
+
+    def test_guard_stockout_adoption_checks_the_names_this_state_would_create(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            tfvar_stockout_topic='"second-stockout-alerts"',
+            tfvar_stockout_sub='"second-stockout-alerts-sub"',
+            tfvar_stockout_sink='"second-stockout-alerts-sink"',
+            gcloud_stub='if [[ "$*" == *"second-stockout-alerts"* ]]; then exit 1; fi; exit 0',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_stockout_adoption_passes_on_a_trio_already_in_state(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="google_pubsub_topic.stockout_alerts[0]\n"
+                       "google_pubsub_subscription.stockout_alerts[0]\n"
+                       "google_logging_project_sink.stockout_alerts[0]",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 0",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_stockout_adoption_passes_on_a_first_install(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 1",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_stockout_adoption_refuses_on_one_of_the_three(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub='if [[ "$*" == *"logging sinks"* ]]; then exit 0; fi; exit 1',
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Log Router sink 'gke-stockout-alerts-sink' already exists", proc.stderr)
+        self.assertNotIn("Pub/Sub topic", proc.stderr)
+        self.assertIn(
+            "terraform import 'google_logging_project_sink.stockout_alerts[0]' "
+            "projects/test-project/sinks/gke-stockout-alerts-sink",
+            proc.stderr,
+        )
+        self.assertNotIn("google_pubsub_topic.stockout_alerts", proc.stderr)
+
+    def test_guard_stockout_adoption_is_a_no_op_when_the_flag_is_off(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="false",
+            gcloud_stub="exit 0",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+    def test_guard_stockout_adoption_refuses_when_the_console_cannot_answer(self):
+        proc = self._run_guard(
+            "guard_stockout_adoption",
+            state_list="",
+            tfvar_create_cluster='"false"',
+            tfvar_enable_stockout="true",
+            gcloud_stub="exit 0",
+            console_fail_var="enable_stockout_investigator",
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("could not evaluate var.enable_stockout_investigator", proc.stderr)
+
 
 
 class DeleteAgentCrEndpointTest(unittest.TestCase):
@@ -2223,9 +2726,28 @@ exit 0
         proc, _ = self._run_delete(wedged=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         calls = self.kubectl_args.splitlines()
-        self.assertEqual(len(calls), 7, self.kubectl_args)
+        # get, delete, patch, three RBAC deletes, the bus StatefulSet's
+        # delete, and one JetStream claim delete per bus server ordinal
+        # (0, 1, 2).
+        self.assertEqual(len(calls), 10, self.kubectl_args)
         for call in calls:
             self.assertTrue(call.startswith("--context gke_test-project_us-central1_test-cluster "), call)
+
+    def test_the_bus_statefulset_goes_before_its_claims(self):
+        # A claim deleted while the StatefulSet still creates pods is
+        # recreated with one and outlives it, pinned to that pod's zone; so
+        # the StatefulSet is marked for deletion first, in the foreground. The
+        # mark alone stops it creating pods, so nothing waits for them.
+        proc, _ = self._run_delete(wedged=True)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = self.kubectl_args.splitlines()
+        sts = [i for i, c in enumerate(calls) if " delete statefulset " in c]
+        pvcs = [i for i, c in enumerate(calls) if " delete pvc " in c]
+        self.assertEqual(len(sts), 1, self.kubectl_args)
+        self.assertTrue(pvcs and sts[0] < min(pvcs), self.kubectl_args)
+        self.assertIn("--field-selector metadata.name=agent-a2a-nats", calls[sts[0]])
+        self.assertIn("--cascade=foreground", calls[sts[0]])
+        self.assertIn("--wait=false", calls[sts[0]])
 
     def test_wedged_finalizer_cleans_tokenreview_callout_rbac_and_jetstream_pvc(self):
         # When the operator's finalizer fails to clear in time, the script strips
@@ -2248,10 +2770,12 @@ exit 0
             "delete clusterrole kubeagents:minimal:kubeagents-system:agent kubeagents:tokenreview:kubeagents-system:agent --ignore-not-found",
             self.kubectl_args,
         )
-        self.assertIn(
-            "delete pvc -n kubeagents-system -l app.kubernetes.io/instance=kubeagents-system-agent --field-selector metadata.name=data-agent-a2a-nats-0 --ignore-not-found --wait=false",
-            self.kubectl_args,
-        )
+        # One claim per bus server: a three-server bus has three.
+        for ordinal in (0, 1, 2):
+            self.assertIn(
+                f"delete pvc -n kubeagents-system -l app.kubernetes.io/instance=kubeagents-system-agent --field-selector metadata.name=data-agent-a2a-nats-{ordinal} --ignore-not-found --wait=false",
+                self.kubectl_args,
+            )
 
     def test_wedged_finalizer_truncates_long_instance_label_for_pvc(self):
         # Ensure that instanceLabel (>63 chars) is properly truncated to 63 chars
@@ -2320,7 +2844,10 @@ class UninstallHelmReleasesTest(unittest.TestCase):
     state installed with the helm CLI, and stops the destroy when it cannot.
     """
 
-    _KUBE_AGENTS = "helm_release.kube_agents"
+    # The release has a count (install_helm_releases); a state from before it
+    # holds the unindexed address until an apply runs the moved block.
+    _KUBE_AGENTS = "helm_release.kube_agents[0]"
+    _KUBE_AGENTS_LEGACY = "helm_release.kube_agents"
     _CERT_MANAGER = "helm_release.cert_manager[0]"
     _CONTEXT = "gke_test-project_us-central1_test-cluster"
 
@@ -2417,6 +2944,11 @@ exit 0
             # get-credentials sharing it can move mid-teardown.
             self.assertIn(f"--kube-context {self._CONTEXT}", " ".join(uninstall))
             self.assertIn("--wait", uninstall)
+
+    def test_a_state_from_before_the_count_still_uninstalls_kube_agents(self):
+        proc, calls = self._run(state=(self._CERT_MANAGER, self._KUBE_AGENTS_LEGACY))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual([u[2] for u in self._uninstalls(calls)], ["kube-agents", "cert-manager"], calls)
 
     def test_a_cert_manager_this_state_did_not_install_is_left_alone(self):
         proc, calls = self._run(state=(self._KUBE_AGENTS,))
@@ -2697,6 +3229,19 @@ def _source(call):
     return f'KUBE_AGENTS_SOURCE_ONLY=true source "{_LIFECYCLE_SH}"\n{call}\n'
 
 
+def _ignored_signals(pid):
+    """The signals pid ignores, or None where /proc does not say (macOS)."""
+    try:
+        status = pathlib.Path(_PROC_STATUS.format(pid=pid)).read_text()
+    except OSError:
+        return None
+    for line in status.splitlines():
+        if line.startswith(_PROC_SIGIGN_KEY):
+            mask = int(line.split()[1], _HEX)
+            return {sig for sig in signal.valid_signals() if mask >> (sig - 1) & 1}
+    return None
+
+
 def _read_until(fd, needle, timeout):
     """Bytes read from fd until needle shows up or timeout passes."""
     buf = b""
@@ -2884,6 +3429,14 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
             proc.stdin.write(b"applying\n")
             proc.stdin.flush()
             self.assertIn(b"applying", _read_until(proc.stdout.fileno(), b"applying", 10))
+            # The shell that runs the function must ignore the signals itself,
+            # not only awk: a bash that has forked awk but not yet reached its
+            # wait dies of SIGINT, and whether it has got there by now is timing.
+            # awk has echoed a line, so the function is past the point where it
+            # sets the ignore.
+            ignored = _ignored_signals(proc.pid)
+            if ignored is not None:
+                self.assertLessEqual({signal.SIGINT, signal.SIGTERM}, ignored)
             os.killpg(proc.pid, signal.SIGINT)
             time.sleep(0.5)
             self.assertIsNone(proc.poll(), "the filter died of SIGINT")
@@ -2907,6 +3460,9 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
             "mawk": ["mawk"],
             "original-awk": ["original-awk"],
             "busybox": ["busybox", "awk"],
+            # The awk the system ships: on macOS the one true awk, and the
+            # only awk a stock Mac has.
+            "system": ["/usr/bin/awk"],
         }
         tested = 0
         for name, cmd in variants.items():
@@ -3174,7 +3730,7 @@ class LifecycleSubcommandFilterTest(unittest.TestCase):
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
         self.assertTrue(lines[0].startswith("Makes `apply` and `destroy` repeatable"), lines[:1])
         self.assertIn("`plan`, `apply` and `destroy` hide helm_release's `metadata` block", proc.stdout)
-        self.assertEqual(lines[-1], "default kube-agents/<cluster_name>>. Unset, state stays local as before.")
+        self.assertEqual(lines[-1], "times STATE_BACKEND_WAIT_SECONDS (15) apart.")
         self.assertNotIn("set -euo pipefail", proc.stdout)
 
 
@@ -3204,7 +3760,17 @@ class ImportOverrideTest(unittest.TestCase):
     _IMPORT_ERROR_DETAIL = "on ../../modules/kube-agents-scope-resolver/main.tf line 249 (stub)"
     _IMPORT_FAILURE = [*_IMPORT_PREAMBLE, "|", f"| {_IMPORT_ERROR}", "|", f"|   {_IMPORT_ERROR_DETAIL}", "|"]
 
-    def _run(self, func_call, import_rc=0, enable_stockout="true", enable_chat="false", import_output=None):
+    def _run(
+        self,
+        func_call,
+        import_rc=0,
+        create_cluster="true",
+        enable_chat="false",
+        chat_project_id='""',
+        chat_manage_project="true",
+        state_lines=(),
+        import_output=None,
+    ):
         """Run one adoption function against stubs that record each import.
 
         Returns the process, one line per `terraform import` with its
@@ -3222,30 +3788,30 @@ class ImportOverrideTest(unittest.TestCase):
             captured = root / "captured-scope-override.tf"
             failure = root / "import-failure.txt"
             failure.write_text("".join(f"{line}\n" for line in (import_output or self._IMPORT_FAILURE)))
+            state_file = root / "state-list.txt"
+            state_file.write_text("".join(f"{line}\n" for line in state_lines))
             provider_override = comp / _PROVIDER_OVERRIDE
             scope_override = (comp / _scope_resolver_source() / _SCOPE_OVERRIDE).resolve()
-            # An empty state; a console that enables the stockout trio (three
-            # adopt_kms imports) or Chat (an adopt_pubsub import) and leaves
-            # every other flag at null; an import that records what it saw
-            # and exits as told. The stockout trio rather than the drift one
-            # because adopt_kms no longer adopts drift: the three resources
-            # take one fixed name per project and the detector is now on by
-            # default, so guard_drift_adoption refuses a second install in a
-            # project where adoption would once have silently taken them.
+            # An empty state; a console that enables cluster KMS (two
+            # adopt_kms imports: keyring and key) or Chat (an adopt_pubsub
+            # import) and leaves every other flag at null; an import that
+            # records what it saw and exits as told. Both drift and stockout
+            # trios stay guarded rather than adopted.
             (bin_dir / "terraform").write_text(
                 f"#!{bash}\n"
                 'case "$1" in\n'
-                "  state) exit 0 ;;\n"
+                f'  state) cat "{state_file}"; exit 0 ;;\n'
                 "  console) read -r expr\n"
                 '    case "${expr#var.}" in\n'
                 "      project_id) echo '\"test-project\"' ;;\n"
                 "      location) echo '\"us-central1\"' ;;\n"
-                "      create_cluster) echo '\"false\"' ;;\n"
-                f"      enable_stockout_investigator) echo '{enable_stockout}' ;;\n"
-                "      stockout_pubsub_topic) echo '\"gke-stockout-alerts-topic\"' ;;\n"
-                "      stockout_pubsub_subscription) echo '\"gke-stockout-alerts-sub\"' ;;\n"
-                "      stockout_pubsub_sink) echo '\"gke-stockout-alerts-sink\"' ;;\n"
+                f"      create_cluster) echo '\"{create_cluster}\"' ;;\n"
+                "      enable_database_encryption) echo '\"true\"' ;;\n"
+                "      kms_keyring_name) echo '\"platform-agent-keyring\"' ;;\n"
+                "      kms_key_name) echo '\"k8s-secret-encryption-key\"' ;;\n"
                 f"      enable_google_chat) echo '{enable_chat}' ;;\n"
+                f"      chat_project_id) echo '{chat_project_id}' ;;\n"
+                f"      chat_manage_project) echo '{chat_manage_project}' ;;\n"
                 "      chat_topic_name) echo '\"platform-agent-chat-events\"' ;;\n"
                 "      chat_subscription_name) echo '\"platform-agent-chat-events-sub\"' ;;\n"
                 "      *) echo null ;;\n"
@@ -3280,12 +3846,12 @@ class ImportOverrideTest(unittest.TestCase):
 
     def test_both_overrides_exist_for_every_import_and_neither_survives_it(self):
         for func_call, expected_imports, summary in (
-            ("adopt_kms", 3, "resource adoption complete: 3 imported"),
+            ("adopt_kms", 2, "resource adoption complete: 2 imported"),
             ("adopt_pubsub", 1, "Pub/Sub adoption complete: 1 imported"),
         ):
             with self.subTest(func_call=func_call):
                 proc, seen, _, left = self._run(
-                    func_call, enable_stockout="true", enable_chat="true",
+                    func_call, create_cluster="true", enable_chat="true",
                 )
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertEqual(len(seen), expected_imports, seen)
@@ -3308,16 +3874,16 @@ class ImportOverrideTest(unittest.TestCase):
         for func_call in ("adopt_kms", "adopt_pubsub"):
             with self.subTest(func_call=func_call):
                 proc, seen, _, left = self._run(
-                    func_call, import_rc=1, enable_stockout="true", enable_chat="true",
+                    func_call, import_rc=1, create_cluster="true", enable_chat="true",
                 )
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertGreater(len(seen), 0)
                 for line in seen:
                     self.assertIn("provider=yes scope=yes", line)
                 self.assertEqual(left, [])
-                # The address, not a prefix of it: adopt_kms's stockout trio
-                # sits at the root and adopt_pubsub's subscription inside a
-                # module, so only "could not import " is common to both.
+                # The address, not a prefix of it: adopt_kms's cluster KMS
+                # resources and adopt_pubsub's subscription share the failure
+                # prefix "could not import ".
                 self.assertIn("could not import ", proc.stderr)
                 self.assertIn("the apply will fail with a 409", proc.stderr)
                 self.assertIn("terraform import said:", proc.stderr)
@@ -3394,6 +3960,48 @@ class ImportOverrideTest(unittest.TestCase):
         )
         # Line for line, less the script's comment header: the recipe omits it.
         self.assertEqual(_override_body(body), _override_body(text))
+
+    def test_adopt_pubsub_uses_indexed_addresses_chat_project_id_and_manage_gate(self):
+        proc, seen, _, _ = self._run(
+            "adopt_pubsub",
+            enable_chat="true",
+            chat_project_id='"workspace-chat-proj"',
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(seen), 1, seen)
+        self.assertIn(
+            "module.chat_pubsub[0].google_pubsub_topic.chat_events[0] projects/workspace-chat-proj/topics/platform-agent-chat-events",
+            seen[0],
+        )
+
+        for state_lines in (
+            (
+                "module.chat_pubsub[0].google_pubsub_topic.chat_events[0]",
+                "module.chat_pubsub[0].google_pubsub_subscription.chat_events[0]",
+            ),
+            (
+                "module.chat_pubsub[0].google_pubsub_topic.chat_events",
+                "module.chat_pubsub[0].google_pubsub_subscription.chat_events",
+            ),
+        ):
+            with self.subTest(state_lines=state_lines):
+                proc, seen, _, _ = self._run(
+                    "adopt_pubsub",
+                    enable_chat="true",
+                    state_lines=state_lines,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(seen, [])
+                self.assertEqual(proc.stderr, "")
+
+        proc, seen, _, _ = self._run(
+            "adopt_pubsub",
+            enable_chat="true",
+            chat_manage_project="false",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(seen, [])
+        self.assertEqual(proc.stderr, "")
 
 
 if __name__ == "__main__":

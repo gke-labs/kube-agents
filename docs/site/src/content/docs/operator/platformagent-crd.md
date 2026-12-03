@@ -29,39 +29,175 @@ spec:
   networkPolicy: { ... } # generated egress NetworkPolicy (optional)
   integration: { ... } # Google Chat, Slack, Teams, git forge
   scope: { ... } # projects beyond the management project, and exclusions (optional)
+  hold: { ... } # clusters an operator has paused the agents' access to (optional)
   storage: { size: 80Gi } # data volume size (optional; absent means 50Gi)
-  mode: next # component stack: next or today (optional; absent means today)
+  mode: next # deprecated and ignored; every install runs the A2A stack (optional; absent reads next)
 ```
 
-`spec.deployment`, `spec.security`, `spec.telemetry`, and `spec.networkPolicy` are inlined from the shared `AgentSpec`, so they are common to every agent type. `spec.harness` is required; `spec.integration`, `spec.telemetry`, `spec.networkPolicy`, and `spec.scope` are optional.
+`spec.deployment`, `spec.security`, `spec.telemetry`, `spec.networkPolicy`, and `spec.proxy` are inlined from the shared `AgentSpec`, so they are common to every agent type. `spec.harness` is required; `spec.integration`, `spec.telemetry`, `spec.networkPolicy`, `spec.proxy`, `spec.scope`, and `spec.hold` are optional.
 
-`spec.mode` is an optional enum (`today`/`next`, absent means `today`), the switch from `docs/designs/spec-mode-switch.md` between the A2A `next` stack and the previous `today` one, which stays supported as a rollback for one release. The CRD declares no default, because the API server applies a schema default to every stored object it reads, and that would move every existing install with no field onto `next`.
+`spec.mode` is deprecated and ignored: every install runs the A2A stack. The enum still accepts `today` and `next`, so a stored object that carries `today` stays valid, and the schema defaults an absent field to `next`. The mutating webhook rewrites `today` to `next` on create and update. The operator patches a stored `today` to `next` once and records an Event with reason `ModeMigrated`. A later release removes the field.
 
-The chart sets it from `platformAgent.mode`, the Terraform composition from `platform_agent_mode` and `install.sh` from `--mode` (recorded in `install.env` as `PLATFORM_AGENT_MODE`). A first install through `install.sh` records `next`, and an `install.sh` run over a cluster that already runs kube-agents keeps the mode it runs unless told otherwise. The chart's `null` and the composition's `today` render no field at all, so a mode set on the CR by hand is left alone.
+The operator renders the A2A stack:
 
-Changing it on a running install is a mode switch rather than a setting: the operator rolls the agent and renders or retires the A2A stack. The `next` stack's images ship from release 0.8.0, and the A2A gateway's Slack backend from 0.9.0: on an earlier operator, Slack stays on the legacy path even under `next`.
-
-Under `next` the operator additionally renders the A2A stack:
-
-| Component                                  | What is rendered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Notes                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Bus                                        | the NATS/JetStream component and its provisioning Job, an ingress NetworkPolicy fencing the bus, an egress NetworkPolicy fencing the session pods, and a session-pod ResourceQuota                                                                                                                                                                                                                                                                                                                      |                                                                                                                                                                                                                                                                                                                                |
-| A2A gateway                                | its Deployment, with session-pod spawning armed and the console door always on (`A2A_CONSOLE_DOOR=true`). Its election Lease `<agent>-a2a-gateway`, which the gateway may only read and renew (the operator's `A2A_GATEWAY_ELECTION=false` turns the election off). A PodDisruptionBudget of `maxUnavailable: 1` while more than one replica is Ready, and a zone topology spread. It runs `availability.a2aGateway.replicas` replicas once a gateway on its image holds the Lease, and one before that | runs on the console alone when no chat backend is configured                                                                                                                                                                                                                                                                   |
-| Capability verifier                        | a Deployment of two replicas, with its own ServiceAccount, a NetworkPolicy fencing it to DNS and the bus, a PodDisruptionBudget of `maxUnavailable: 1` and a `kubernetes.io/hostname` topology spread                                                                                                                                                                                                                                                                                                   | the only bus principal permitted to read the `cap` KV bucket, and it needs nothing else; a submission arriving while no verifier is ready is refused terminally, so a node drain must not take both replicas at once                                                                                                           |
-| Auth callout                               | the Deployment that authenticates bus clients, its Service, ServiceAccount, Role and RoleBinding, a cluster-scoped ClusterRoleBinding to `system:auth-delegator`, the identity-map ConfigMaps `<agent>-a2a-authmap-<n>`, and the keys Secret `<agent>-a2a-callout-keys`; its two replicas also carry a PodDisruptionBudget of `maxUnavailable: 1` and a `kubernetes.io/hostname` topology spread                                                                                                        | while no callout is ready the bus refuses every new connection, so a node drain evicts one callout at a time and waits for its replacement to be ready before taking the other                                                                                                                                                 |
-| Console server                             | the Deployment and Service `<agent>-a2a-console`, which serve the A2A console page and proxy its websocket to the bus, and a deny-all ingress NetworkPolicy, `<agent>-a2a-console-netpol`                                                                                                                                                                                                                                                                                                               | reachable only through `kubectl port-forward`, and that port-forward is also what hands out the console credential                                                                                                                                                                                                             |
-| ServiceAccounts                            | one for the provisioning Job and one for the spawned session pods                                                                                                                                                                                                                                                                                                                                                                                                                                       | so the callout has an identity to resolve each by                                                                                                                                                                                                                                                                              |
-| Google Chat, when that is the chat backend | the A2A gateway consumes the install's Chat subscription in place of the Planning Agent, whose Google Chat platform is then not rendered, and carries `spec.integration.googleChat.homeChannel`                                                                                                                                                                                                                                                                                                         | the agent's proactive messages reach that space through the gateway, which posts them as new threads there or as replies on its threads and nowhere else. With `homeChannel` unset, or not a `spaces/<id>` name, the agent posts nothing to Google Chat unprompted, and unset, the CR carries the `HomeChannelUnset` condition |
+| Component                                                                | What is rendered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Notes                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Bus                                                                      | the NATS/JetStream component, its provisioning Job and an hourly Job that compacts the session-state bucket, an ingress NetworkPolicy fencing the bus, an egress NetworkPolicy fencing the session pods, and a session-pod ResourceQuota                                                                                                                                                                                                                                                                                                                                                                                                                                           |                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| A2A gateway                                                              | its Deployment, with session-pod spawning armed and the console door always on (`A2A_CONSOLE_DOOR=true`). Its election Lease `<agent>-a2a-gateway`, which the gateway may only read and renew (the operator's `A2A_GATEWAY_ELECTION=false` turns the election off). A PodDisruptionBudget of `maxUnavailable: 1` while more than one replica is Ready, and a zone topology spread. It runs `availability.a2aGateway.replicas` replicas once a gateway on its image holds the Lease, and one before that. Once `ProfileSupervisorForm` is True, the ConfigMap `<agent>-a2a-profile-names`, listing the bound and draining AgentProfiles, which the gateway and the MCP server mount | runs on the console alone when no chat backend is configured                                                                                                                                                                                                                                                                                                                                                                |
+| Capability verifier                                                      | a Deployment of two replicas, with its own ServiceAccount, a NetworkPolicy fencing it to DNS and the bus, a PodDisruptionBudget of `maxUnavailable: 1` and a `kubernetes.io/hostname` topology spread                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | the only bus principal permitted to read the `cap` KV bucket, and it needs nothing else; a submission arriving while no verifier is ready is refused terminally, so a node drain must not take both replicas at once                                                                                                                                                                                                        |
+| Auth callout                                                             | the Deployment that authenticates bus clients, its Service, ServiceAccount, Role and RoleBinding, a cluster-scoped ClusterRoleBinding to `system:auth-delegator`, the identity-map ConfigMaps `<agent>-a2a-authmap-<n>`, and the keys Secret `<agent>-a2a-callout-keys`; its two replicas also carry a PodDisruptionBudget of `maxUnavailable: 1` and a `kubernetes.io/hostname` topology spread                                                                                                                                                                                                                                                                                   | while no callout is ready the bus refuses every new connection, so a node drain evicts one callout at a time and waits for its replacement to be ready before taking the other                                                                                                                                                                                                                                              |
+| Console server                                                           | the Deployment and Service `<agent>-a2a-console`, which serve the A2A console page and proxy its websocket to the bus, and a deny-all ingress NetworkPolicy, `<agent>-a2a-console-netpol`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | reachable only through `kubectl port-forward`, and that port-forward is also what hands out the console credential                                                                                                                                                                                                                                                                                                          |
+| MCP server                                                               | the Deployment, Service, and ServiceAccount `<agent>-a2a-mcp`, a deny-all ingress NetworkPolicy `<agent>-a2a-mcp-netpol`, and the bearer-token Secret `<agent>-a2a-mcp-token`. Once `ProfileSupervisorForm` is True it also mounts `<agent>-a2a-profile-names`                                                                                                                                                                                                                                                                                                                                                                                                                     | rendered by default unless `A2A_MCP_DOOR=false` (`operator.mcpServer.enabled: false` in the chart); reachable only through `kubectl port-forward` with the bearer token from `<agent>-a2a-mcp-token`                                                                                                                                                                                                                        |
+| Profile dispatcher                                                       | the Deployment `<agent>-a2a-dispatcher`, its ServiceAccount, Role and RoleBinding, and the dispatch ConfigMap, whose profiles are the ones `<agent>-a2a-profile-names` lists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | rendered by default unless `A2A_PROFILE_DISPATCHER=false` (`operator.profileDispatcher.enabled: false` in the chart)                                                                                                                                                                                                                                                                                                        |
+| Teams inbound receiver, when `spec.integration.teams.inbound` is enabled | the Deployment, ServiceAccount and ClusterIP Service `<agent>-teams-inbound` (port 8100) and the NetworkPolicy `<agent>-teams-inbound-netpol`; no Ingress, which you provide                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | the one pod the internet reaches; it holds no credential of the install's own, and the broker admits it to `POST /v1/chat/teams/events` alone                                                                                                                                                                                                                                                                               |
+| ServiceAccounts                                                          | one for the provisioning Job, one for the hourly session-state compact Job (`<agent>-a2a-kv-compact`), and one for the spawned session pods (beside the verifier's, callout's, MCP server's, and dispatcher's above)                                                                                                                                                                                                                                                                                                                                                                                                                                                               | so the callout has an identity to resolve each by                                                                                                                                                                                                                                                                                                                                                                           |
+| Google Chat, when that is the chat backend                               | the A2A gateway consumes the install's Chat subscription in place of the Planning Agent, whose Google Chat platform is then not rendered, and carries `spec.integration.googleChat.homeChannel`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | the agent's proactive messages reach that space through the gateway, which posts them as new threads there or as replies on its threads and nowhere else. With `homeChannel` not a `spaces/<id>` name, the agent posts nothing to Google Chat unprompted. Unset, the gateway learns the space from the first mention under `homeChannelPolicy` `auto`, and the CR carries the `HomeChannelUnset` condition until it has one |
+| Teams inbound receiver, when `spec.integration.teams.inbound` is enabled | the Deployment, ServiceAccount and ClusterIP Service `<agent>-teams-inbound` (port 8100) and the NetworkPolicy `<agent>-teams-inbound-netpol`; no Ingress, which you provide                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
-Both topology spreads are `ScheduleAnyway`, so a single-node install still comes up. On a cluster with no other schedulable node, such as a single-node install, a drain that evicts a callout waits until the node is uncordoned or the drain overrides the budget.
+It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
-Disabling Google Chat afterwards, with no other backend configured, leaves the gateway running on the console door alone. Flipping back to `today` tears that stack down, keeping the generated credentials Secret and the JetStream PVC. The callout's keys Secret is **not** kept: a stale issuer key would make every answer the callout gives be refused, so it is deleted with the rest. The task-signing key Secret is deleted with it.
+To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
 
-Under `next` the A2A gateway serves Prometheus counters on a metrics-only port, 9096 (container port `a2a-metrics`, set by `A2A_METRICS_PORT`), which the chart's `<name>-a2a-gateway-monitoring` `PodMonitoring` scrapes behind `platformAgent.podMonitoring`; the metrics are listed on [Observability](/kube-agents/concepts/observability/). The gateway's NetworkPolicy, `<name>-a2a-gateway-netpol`, renders wherever the gateway does, eval door or no door. It admits the `gke-gmp-system` namespace and the operator's own pods to that port and nothing else, the operator because its usage poller reads the gateway's inbound-message counter into `status.usage.chatMessagesInboundTotal`.
+The bus runs [`harness.tuning.busReplicas`](/kube-agents/operator/platformagent-fields/#spec) NATS servers, three by default. They spread one per node with `DoNotSchedule`, so one drain takes one server. At three, the bus also has a routes Service and a PodDisruptionBudget of `maxUnavailable: 1`.
+
+One server isn't highly available. A node drain or an upgrade that moves its pod takes the bus down while the pod restarts, typically for about two minutes, and longer after a node scale-down (below). The operator says so once each time a new bus pod comes up, in a Normal `A2ABusSingleServer` Event on the PlatformAgent that links [Changing the bus's server count](#changing-the-buss-server-count). It writes the Event once more after an operator restart. Ready and Degraded don't change. A one-server bus has no PodDisruptionBudget and no `safe-to-evict` annotation, since on Autopilot either can hold node upgrades.
+
+After a node scale-down, GCE can keep a NATS disk attached to the node being deleted for tens of minutes. The bus pod's replacement then waits in `ContainerCreating`, with `FailedAttachVolume` (`RESOURCE_IN_USE_BY_ANOTHER_RESOURCE`) in the pod's Events only, until the old node is gone. On three servers the bus serves on two meanwhile.
+
+The verifier's and the callout's topology spreads are `ScheduleAnyway`, so a single-node install still comes up. There the bus needs `busReplicas: 1`. On a cluster with no other schedulable node, such as a single-node install, a drain that evicts a callout waits until the node is uncordoned or the drain overrides the budget.
+
+### Changing the bus's server count
+
+On a bus that already runs, changing `busReplicas` between 1 and 3 starts a migration that keeps the bus's data. The operator runs it in phases, shown in `status.busMigration` and reported by the `A2ABusMigrating` condition. The admission webhook refuses another change to `busReplicas` while one runs. A run has two hours going forward; a phase still running then counts as failed, and the way back gets two hours of its own. Objects under a run's names that the PlatformAgent does not own are never used: a phase that finds one fails and names it.
+
+A migration starts only on a bus whose provisioning has completed (`BusProvisioned`). A bus never provisioned, with no migration behind it, takes a changed count as asked, since it holds no data yet. That is how the count comes down on a cluster that can't schedule three servers. After a migration, the next one waits for the provisioning that follows it.
+
+The operator runs the migration's work in pods of its own image, so it needs `OPERATOR_IMAGE` set, as the chart does. Without it a `busReplicas` change starts no migration: the bus keeps its count, and an `A2ABusMigrationUnavailable` Warning Event says why. The same holds, with the same Event, when the installed CRD is older than the operator and drops `status.busMigration`. The operator sees its first run's record dropped, and starts no other until the CRD is applied and the operator restarted.
+
+**Three servers to one** happens in place. A Job of the operator's moves each stream's leader to server 0 and scales the stream to one replica while the bus is still a cluster; then the bus renders one server. Writes keep flowing, with brief stalls as leaders move and while server 0 restarts on its own.
+
+A one-server bus starts its server with a `stale-cluster-meta` init step. A server that ran in a cluster keeps the cluster's metadata (`/data/jetstream/SYS/_js_`) while it runs alone, and a later move back to three servers would bring back, from it, streams that no longer exist. The step removes exactly that directory, and only on `<agent>-a2a-nats-0`, logging the path and size. It refuses a symbolic link on that path, failing the pod rather than following it: `kubectl logs <agent>-a2a-nats-0 -c stale-cluster-meta` says what it did.
+
+**One server to three** copies the streams, behind a write freeze:
+
+1. **The freeze.** The callout is rolled so that every replica authenticates only the migration. Then the bus restarts without its static application users. From then on, until the freeze lifts, connections drop and are refused: the console and web logins fail, the gateway and the bridge cannot publish, and tasks wait.
+2. **The copy.** The operator's pod snapshots every stream to a staging claim. A pod with no bus access digests the snapshots, and the operator keeps the digests.
+3. **The clear.** With the snapshot pinned, the operator's pod deletes the streams from the single server, so it joins the cluster with nothing on disk; the conversion would have dropped them anyway.
+4. **The conversion.** The bus renders three servers. On a cluster that provisions nodes on demand, such as Autopilot, that includes the nodes for servers 1 and 2. The conversion has 15 minutes of its own (`status.busMigration.phaseDeadline`) to get all three Ready, so a cluster that cannot schedule servers 1 and 2 turns the run back then, not at the run's two-hour deadline.
+5. **The restore.** The operator's restore pod restores each stream, with its consumers, and raises it to three replicas. Before it restores a stream, it checks the snapshot against the operator's digests and against the operator's policy for that stream: its subjects, limits and retention. The stream comes back with the limits the install renders now. A snapshot that does not fit them is refused, which turns the run back: more bytes than the rendered `max_bytes`, or an oldest message older than the rendered `max_age`. After, it checks the restored stream against the same policy and deletes one that fails.
+
+   The one exception to the rendered limits is `max_consumers`. It is raised to the rendered value when the snapshot's is lower, and never lowered. A wider stream, or one with no limit, keeps its own, because its consumers must still fit.
+
+6. **The settle.** Once every stream is raised, the restore pod waits, up to 5 minutes for all of them together, until each stream's replicas are current and each restored durable consumer answers from its leader. A stream that doesn't settle in that time turns the run back, like any failed restore.
+7. **The release.** The bus restarts with its static users and the callout serves the install's identities again.
+
+The freeze lasts as long as the copy, the conversion and the restore together, which is expected to be minutes; the restore's settle wait adds up to 5 of them. The staging claim is `ReadWriteOncePod`, on the default StorageClass, sized for every stream full to its cap plus 10% (15Gi today), so the default StorageClass must support that access mode.
+
+Before a one to three run starts, the operator reads each stream's size from the bus's monitoring endpoint. If a stream holds more than the cap the restore puts on it, keeps a message older than its max age (a stream an earlier install kept longer), or the sizes can't be read, no run starts and nothing freezes. The bus keeps its one server, and an `A2ABusMigrationStreamsOverCap` Warning Event names each stream and the limit it is over. The operator checks again on later passes and starts the run once every stream is under its cap.
+
+A stream the restore put back that differs from a fresh install of it, on a field outside its policy, is listed in `status.busMigration.warnings` and reported once as a `BusMigrationDrift` Warning Event. How long the streams took to settle is in `status.busMigration.settleTime`, and in a `BusMigrationSettled` Normal Event.
+
+#### When a migration fails
+
+Most failures turn the run back on its own. Three to one, before the bus has gone to one server, raises the streams back to three replicas. One to three, from the conversion on, renders one server again and restores the same snapshot into it, each stream as it was, its own limits included. A failed restore first deletes the cluster's partial copies; a failed conversion has none, since nothing was restored, and goes straight back to one server, whose `stale-cluster-meta` step removes the cluster's metadata.
+
+In both directions the run then ends `Abandoned`: the bus runs as before, with its data, and the condition says why. To try the same count again, annotate the PlatformAgent `kubeagents.x-k8s.io/bus-migration-start=<run>`, naming the abandoned run. Spec changes to other fields, and syncs that change nothing, do not start a new run.
+
+A failed way back stops for a person, and so does a failure with no way back (below). The run is then `Failed`, `status.busMigration.failedIn` names where, and the condition names the step to take. A `Failed` run blocks any other migration, and spec changes leave the bus as it is, until a person acts with an annotation on the PlatformAgent that names the run:
+
+- **Retry:** `kubectl annotate platformagent <name> -n <namespace> kubeagents.x-k8s.io/bus-migration-retry=<run>-<attempt>`, with the value the condition gives. It runs the failed step again with a fresh deadline: the clear (from `Clearing`, keeping what it already deleted), the rollback (from `RollingBack` or `RollbackRestoring`) or the unpin (from `Unpinning`). A run may be retried three times; each attempt is recorded in `status.busMigration.retries`.
+- **Give up:** `kubectl annotate platformagent <name> -n <namespace> kubeagents.x-k8s.io/bus-migration-abandon=<run>`. For a run that failed during the freeze, this lifts the freeze and runs the provision Job again at once, which recreates, empty, every stream the run did not put back. Ready waits for it. It deletes the staging claim and its snapshot, unless the claim holds the streams' only copy ([below](#recovering-a-given-up-runs-staging-claim)).
+
+A rollback that failed keeps the write freeze, the staging claim and the operator's digests until then, so a retry restores the same snapshot. Before retrying, check the `<agent>-a2a-nats-0` pod, and the restore pod's termination message (`kubectl get pod <agent>-bus-rollback-<run> -o jsonpath='{.status.containerStatuses[0].state.terminated.message}'`), which names the stream and the check that failed.
+
+#### Recreating TASKS wider
+
+JetStream fixes a stream's `max_consumers` when the stream is created, and refuses to change it after. A TASKS stream created narrower than the PlatformAgent now renders, for example before `maxSessions` was raised, keeps its old width, and the provision Job refuses it. A one to three migration widens it on the way. On a bus that keeps its count, a person can ask for a reshape:
+
+```sh
+kubectl annotate platformagent <name> -n <namespace> --overwrite kubeagents.x-k8s.io/bus-reshape=<any new value>
+```
+
+A reshape is a migration run of leg `Reshape`, at the count the bus runs. It freezes writes as one to three does, snapshots TASKS alone, deletes it, and restores it at the rendered width, never narrower, with its messages, sequences and consumers. Then it lifts the freeze. Nothing else on the bus is touched. The freeze lasts as long as the bus's restart into it, the snapshot and restore of TASKS, and the restart out of it, which is expected to be a few minutes. The failure paths, the retry and the give-up are as for one to three. A failed restore puts TASKS back as it was.
+
+It starts only when all of these hold. Otherwise a Normal `A2ABusReshapeNotStarted` Event says why:
+
+- no migration is under way, and the last one isn't a `Failed` run waiting for a person;
+- the bus is provisioned (`BusProvisioned`), or its provision Job refused only TASKS's width, as it does after a reshape given up with TASKS still narrow;
+- the operator has its own image (`OPERATOR_IMAGE`);
+- the installed PlatformAgent CRD keeps `status.busMigration`. An older CRD drops the run's record, so the request is refused, naming the CRD; once this release's CRD is applied and the operator restarted, the same request starts;
+- the live TASKS is narrower than the width this PlatformAgent renders. A TASKS with no limit is never narrower;
+- TASKS fits the limits the restore puts on it, as for one to three.
+
+A value already acted on never starts a second reshape: the operator records it on the bus StatefulSet (`kubeagents.x-k8s.io/a2a-reshape-consumed`), where later migrations don't replace it. An annotation left in place is therefore inert. To ask again, after a reshape that was undone, set a new value. An operator rolled back to a release before reshapes holds a reshape under way ([below](#a-run-this-operator-does-not-run)), so roll back only to 0.35.0 or later, the first release with that hold.
+
+#### A run this operator does not run
+
+A later release may run a migration of a kind this one doesn't, and a rollback can find one under way. `status.busMigration.leg` then names a leg this operator does not run. Such a run is held, in whatever phase it is in. Nothing advances and no pod or Job is made. The run's deadline does not apply. The bus keeps its server count and the write freeze, and the provision Job waits. The `A2ABusMigrating` condition reads `LegUnknown`, and one `A2ABusMigrationLegUnknown` Warning Event names the leg.
+
+There are two ways out. Either upgrade back to the operator that started the run, which carries it on where it is, or turns it back if the run's deadline passed during the hold, or give it up with `kubeagents.x-k8s.io/bus-migration-abandon=<run>`. Giving up works as it does for a `Failed` run: the freeze lifts, and the provision Job recreates, empty, every stream the run did not put back. It is never retried, since only the operator that started it knows its way back. Once such a run has ended, any `busReplicas` change starts a new migration as usual, since this operator can't read the ended run's target.
+
+A run that failed in `Shrinking` (server 0 did not come up on its own) or in `Releasing` (the servers did not come back with their static users) has no way back to retry. The bus stays at the count it reached. Fix the `<agent>-a2a-nats` pods, then give the run up to allow the next migration.
+
+#### Recovering a given-up run's staging claim
+
+A one to three run that failed at or after its clear, which emptied the single server, may have the streams' only full copy on its staging claim. Its `failedIn` is then any phase from `Clearing` on: `Clearing`, `Converting`, `Restoring`, `RollingBack`, `RollbackRestoring` or `Releasing`. Retry such a run rather than give it up while retries are left: a retry restores the snapshot into one server on its own.
+
+If it is given up anyway, the operator lifts the freeze, the bus runs one server, and the provision Job recreates every stream empty. It keeps the staging claim `<agent>-bus-stage-<run>` and the run Secret `<agent>-bus-run-<run>`, which holds each snapshot file's SHA-256, and the `A2ABusMigrating` condition names both. It does not restore the snapshot, and it does not delete either object; both are owned by the PlatformAgent, so deleting the PlatformAgent deletes them. A run's object name that would pass 63 characters ends in a hash in place of the run. Find them by their labels (the instance label is `<namespace>-<name>`, cut to 63 characters):
+
+```bash
+kubectl get platformagent <name> -n <namespace> \
+  -o jsonpath='{.status.busMigration.runID} {.status.busMigration.failedIn} givenUp={.status.busMigration.givenUp}{"\n"}'
+kubectl get pvc,secret -n <namespace> \
+  -l kubeagents.x-k8s.io/a2a-component=bus-migration,app.kubernetes.io/instance=<namespace>-<name>
+```
+
+To keep the data past the PlatformAgent, keep the volume when its claim is deleted, and take the claim out of the PlatformAgent's ownership:
+
+```bash
+PV=$(kubectl get pvc <claim> -n <namespace> -o jsonpath='{.spec.volumeName}')
+kubectl patch pv "$PV" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+kubectl patch pvc <claim> -n <namespace> --type=json -p '[{"op":"remove","path":"/metadata/ownerReferences"}]'
+kubectl get secret <agent>-bus-run-<run> -n <namespace> -o jsonpath='{.data.run\.json}' | base64 -d > run.json
+```
+
+The claim holds one directory per stream, each with `stream.tar.s2` (the server's snapshot of the stream) and `meta.json` (its config and state when snapshotted). To copy it out, mount it read-only in a pod of your own (the claim is `ReadWriteOncePod`, so nothing else may hold it):
+
+```bash
+kubectl apply -n <namespace> -f - <<'YAML'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bus-stage-reader
+spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 65532, fsGroup: 65532, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+      volumeMounts: [{ name: stage, mountPath: /stage, readOnly: true }]
+  volumes:
+    - name: stage
+      persistentVolumeClaim: { claimName: <claim>, readOnly: true }
+YAML
+kubectl exec -n <namespace> bus-stage-reader -- sh -c 'cd /stage && sha256sum */stream.tar.s2 */meta.json'
+kubectl cp <namespace>/bus-stage-reader:/stage ./bus-stage-<run>
+kubectl delete pod bus-stage-reader -n <namespace>
+```
+
+The checksums should match the `data` and `meta` digests in `run.json`. The bus already runs one server, so set `busReplicas: 1` to match it. While the field asks for three, no new run starts unless the `bus-migration-start` annotation names the given-up run. A new run would snapshot the empty streams onto a claim of its own. Putting the old data back is manual: the operator has no command for it, and restoring a stream takes a bus client allowed `$JS.API.STREAM.RESTORE` on it, which only a migration's own identity holds, and only during its restore. Delete the claim once the data is safe or not needed.
+
+The operator keeps the claim on every such give-up, including one where a restore or a rollback restore had already put every stream back. A claim left over then is the accepted cost of never deleting a copy that might be the only one. To tell whether it's safe to delete, compare each stream's `state.messages` and `state.last_seq` in its `meta.json` on the claim with the same stream on the bus. If every stream on the bus has at least as many messages, and the same last sequence or a later one, the bus holds everything the claim does.
+
+Disabling Google Chat afterwards, with no other backend configured, leaves the gateway running on the console door alone.
+The A2A gateway serves Prometheus counters on a metrics-only port, 9096 (container port `a2a-metrics`, set by `A2A_METRICS_PORT`), which the chart's `<name>-a2a-gateway-monitoring` `PodMonitoring` scrapes behind `platformAgent.podMonitoring`; the metrics are listed on [Observability](/kube-agents/concepts/observability/). The gateway's NetworkPolicy, `<name>-a2a-gateway-netpol`, renders wherever the gateway does, eval door or no door. It admits the `gke-gmp-system` namespace and the operator's own pods to that port and nothing else, the operator because its usage poller reads the gateway's inbound-message counter into `status.usage.chatMessagesInboundTotal`.
 
 The same port answers `/readyz`, which the gateway Deployment's readinessProbe reads every 5 seconds: 503, with the reason, until the gateway has bound its event relay, which on a fresh install waits for the provisioning Job's `TASKS` stream. The kubelet's probe comes from the node, which the policy does not govern.
+
+The gateway's egress is governed by a second policy, `<name>-a2a-gateway-egress`, which renders and goes with that one. It admits cluster DNS, the bus, the credential broker and the Kubernetes API server on their ports. It also admits TCP 443 except to private, link-local and shared addresses, for the chat platforms the gateway dials directly. Where the CNI enforces NetworkPolicy, everything else the gateway sends is denied.
 
 ## `spec.harness`
 
@@ -71,15 +207,31 @@ only renders its kubeconfig bootstrap (the `gcloud container clusters get-creden
 the agent a usable kubectl context) when it has the complete triple; with one missing, every
 `kubectl` the agent runs resolves to `localhost:8080` instead of a cluster.
 
+`universeDomain` names the Google Cloud API universe domain (`googleapis.com` in standard Google
+Cloud, or a sovereign or partner domain in Google Cloud Dedicated). When omitted on GKE, the
+operator reads `/computeMetadata/v1/universe/universe-domain` from the node metadata server and
+records the result in `status.resolvedUniverseDomain` (`status.universeDomainSource: Discovered`).
+When set explicitly (`status.universeDomainSource: Spec`), the operator checks the value against
+the metadata server; a mismatch parks `phase: Degraded` (`UniverseDomainMismatch`) before workloads
+render. On a Helm install (`platformAgent.harness.universeDomain`), setting the value fails
+`helm upgrade` if the served `PlatformAgent` CRD predates `spec.harness.universeDomain`, and sets
+`GOOGLE_CLOUD_UNIVERSE_DOMAIN` on chart-rendered `litellm` (`vertex_ai`) and `githubMinter` (plus
+`githubMinter`'s `ISSUER_ALLOWLIST`) when non-default.
+
+A value under `googleapis.com`, such as `mtls.googleapis.com`, names hosts of standard Google
+Cloud and no other universe. The operator refuses it with `phase: Degraded`
+(`UniverseDomainMismatch`) and a message that says what to set, and `helm upgrade` fails on it.
+Set `googleapis.com` or omit the field.
+
 [PlatformAgent fields → Spec](/kube-agents/operator/platformagent-fields/#spec) lists every `spec.harness` field with its type, default and constraints. The sections below cover what each block does.
 
 `dashboardEnabled` publishes port `9119` on the agent Service, but nothing answers there: `hermes
 dashboard` binds `127.0.0.1`, so a request arriving over the pod network gets connection refused.
-Reaching it means getting inside the pod's network namespace — `kubectl port-forward svc/<agent>
-9119:9119` on an ordinary node pool, and
+Reaching it means getting inside the pod's network namespace. On the default standard runtime,
+`kubectl port-forward svc/<agent> 9119:9119` works directly. If you opt `<agent>-gateway` into
+GKE Sandbox (gVisor) via `availability.runtimeClassName`, use
 [`scripts/hermes-dashboard-tunnel.py`](https://github.com/gke-labs/kube-agents/blob/main/scripts/hermes-dashboard-tunnel.py)
-on a GKE Sandbox (gVisor) one, where port-forward is set up in the host-side netns and cannot see
-the sandbox's listener.
+instead, because port-forward binds in the host-side netns and cannot see the sandbox's listener.
 
 That script is canonical on the dashboard's access path and on why the loopback bind is deliberate.
 The exec relay it uses to get inside the sandbox lives in
@@ -94,6 +246,16 @@ authenticates to that same server, treats an empty `SESSION_KV_API_KEY` as fatal
 start — so no cluster events are watched at all, while the container stays Ready and the CR
 `.status` says nothing. An installation upgraded from before the key existed is the case that lands
 here; add the key to the agent Secret and restart the pod.
+
+### `spec.harness.sessionWorker`
+
+`type` names the harness the session pods' worker image runs. Absent is `claude-code`, which is also the only value the CRD accepts today. Leave it out for Claude Code.
+
+The operator passes a set value to the gateway as `A2A_SESSION_HARNESS`, so an install without it keeps the gateway it had. Setting or removing a supported value rolls the A2A gateway once. The gateway passes it to each session pod it spawns as `A2A_HARNESS`.
+
+If the CRD admits a value this operator or gateway doesn't know, as it can after a rollback that leaves the CRD newer, the gateway keeps serving and session pods run the default harness. That is said loudly. The PlatformAgent's `SessionHarness` condition is `False` with reason `SessionHarnessNotSupported`, a Warning event is written, and a gateway that receives such a value logs an error. The condition clears once the value is supported or removed. The gateway is shared by every conversation, so it falls back instead of stopping, unlike an AgentProfile with an unsupported type, which only loses its own pool.
+
+The type is pod configuration only: no route, bus subject or permission depends on it. Every session pod also carries `A2A_HARNESS_UNISOLATED` set empty, so a worker image can't turn on the worker's isolation waiver through its own environment.
 
 ### `spec.harness.memory`
 
@@ -214,13 +376,21 @@ spec:
           name: inventory-api-*
 ```
 
-A change rolls the pod, as `enabled` does. What the rules hold back is counted in the watcher's
+A change is in force within about two minutes, without a pod restart: the operator writes the list
+to a ConfigMap, and the watcher reads it again every minute. If the agent image is older than the
+operator, a change applies at the next pod restart.
+
+What the rules hold back is counted in the watcher's
 `k8s_event_watcher_events_filtered_total{gate="alert_excluded"}`, and the end-of-day recap says how
 many events and workloads they held back and names the five noisiest workloads. While
-the list is set, it replaces a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`. The chart
+the list is set, it replaces a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`, and a move
+between the two rolls the pod once. The chart
 renders the list from `platformAgent.harness.eventWatcher.alertExclude`; a `helm upgrade` that
 removes the last rule removes the whole `eventWatcher` block from the CR, `enabled: false` with it,
 so set the emergency stop again after one.
+
+[Event watcher tuning and cost](/kube-agents/deploy/event-watcher-tuning/) maps these fields, and
+the watcher's other settings, to their effect on alert noise and on token spend.
 
 ### `spec.harness.driftDetector`
 
@@ -289,15 +459,17 @@ Enabling is necessary and not sufficient. Outside the gateway the detector verif
 it was given against the cluster its credentials actually reach and exits on a mismatch. Inside it,
 where the metadata server is closed, that probe times out and the triple is taken on trust (see the
 detector's README). So the operator starts it only when `projectId`, `location`, and `clusterName` are all set on `spec.harness` as well. The API
-server already rejects a `PlatformAgent` that omits any of the three, so the case to watch for is one
-present but empty — that stays off however `enabled` reads, and unlike the watcher, nothing
-substitutes a placeholder name for it.
+server already rejects a `PlatformAgent` that omits any of the three or sets one empty, so the case
+to watch for is an object stored empty before that pattern existed. It stays off however `enabled`
+reads, and unlike the watcher, nothing substitutes a placeholder name for it.
 
 `projectId` has to be the project ID, not the project number. The detector matches it against the
 project on each audit record, which is always the ID, so a value that is nothing but digits can
 match nothing. The operator reports the detector as off rather than starting a sidecar that exits on
-every launch. Everything else reading `spec.harness` accepts a number, so an install can be healthy
-in every other respect and still be refused here.
+every launch. `ScopeUndeclared` names the project only in a form `spec.scope.projects` accepts: on
+a number it reads the ID off the host cluster's own series, and otherwise it says nothing.
+Everything else reading `spec.harness` accepts a number, so an install can be healthy in every
+other respect and still be refused here.
 
 `subscription` and `gitopsManagers` are the two knobs worth moving from a CR. Leave `subscription`
 unset unless you renamed the one the module creates.
@@ -352,14 +524,49 @@ to stall in a namespace with an open alert is added to that alert's card at once
 1440; unset or `0` alerts on the first sweep that sees the stall.
 
 `kinds` replaces the default list of resources the watch scans: Deployments, StatefulSets,
-DaemonSets, Jobs, Gateway API Gateways and HTTPRoutes, and cert-manager Certificates. Write each
-item as kubectl names the resource, in lower case: `deployments`,
-`gateways.gateway.networking.k8s.io`. The single item `all` scans every namespaced kind the cluster
-serves, with one read per kind in each namespace, which is slow on a large fleet. The API server
-refuses `all` next to another item, and refuses Secrets, ConfigMaps, Events, Endpoints,
-EndpointSlices, ControllerRevisions and Leases, which the scan reports nothing from. Up to 20
-items. A kind a cluster does not serve is left out on
-that cluster.
+DaemonSets, Jobs, Gateway API Gateways and HTTPRoutes, cert-manager Certificates, and
+`*.cnrm.cloud.google.com`, the Config Connector kinds. Write each item as kubectl names the
+resource, in lower case: `deployments`, `gateways.gateway.networking.k8s.io`. An item of the
+form `*.<suffix>` is a group wildcard for every namespaced kind whose API group ends in the
+suffix. A list you set replaces the wildcard too: name `*.cnrm.cloud.google.com` in it to keep
+the Config Connector kinds.
+
+The single item `all` scans every namespaced kind the cluster serves, with one read per kind per
+cluster, which is slow on a large fleet. The API server refuses `all` next to another
+item, and refuses Secrets, ConfigMaps, Events, Endpoints, EndpointSlices, ControllerRevisions and
+Leases, which the scan reports nothing from. Up to 20 items. A kind a cluster does not serve is
+left out on that cluster.
+
+The Config Connector wildcard is in the default list because a managed resource that Config
+Connector cannot apply shows it in two places only. The controller does not crash and logs only on
+the object. It records at most a Warning event there, which the event watcher forwards
+([a day in the life](/kube-agents/overview/day-in-the-life/) lists the reasons), and it sets the
+object's own `Ready` condition. The `ConfigConnector` object's status reports the controller's
+health, not the health of the resources it manages. `stall_report.py` reads the `Ready` condition
+as a stale condition once it has been false for longer than the stall threshold, so a `SQLInstance`
+stuck on `UpdateFailed` is a stall like a Deployment past its progress deadline, event or no event.
+
+Two reasons are in progress, not stalled, at any age: `Updating` (a create or update under way) and
+`Deleting`. `DependencyNotReady`, which lasts as long as the referenced resource's own create, is a
+stall after 60 minutes rather than after the usual 15.
+
+The add-on serves about three hundred kinds, so the watch does not read each one in each
+namespace. On each cluster that serves them, it discovers once which kinds have objects and in
+which namespaces, with one `kubectl get` over every namespace for each batch of 10 kinds. It
+keeps the result in its ledger and reads in a namespace only the kinds it found there, 20 per
+sweep.
+
+A namespace with more is read in turns, the next 20 on the next sweep, so every kind is
+read within a few sweeps. The ledger says which kinds wait. Objects in the system namespaces, in
+`excludeNamespaces` and in exempt namespaces do not reach the record.
+
+It discovers again after 6 hours, or after 1 hour when a batch failed, on at most 2
+clusters per sweep, so a fleet's refreshes spread out.
+
+A kind that gained its first object between two discoveries is read from the next one. A kind a
+discovery could not read, or one the cluster started to serve since the last discovery, holds its
+ledger rows as unread rather than clearing them. A cluster that serves no Config Connector kind
+runs no discovery.
 
 Separate from this block, the annotation `kubeagents.x-k8s.io/stall-watch: exempt` opts out
 without a CR change. On a namespace, the watch does not read the namespace, as if
@@ -393,10 +600,47 @@ Helm install, set the block in your values file.
 
 Execution limits per agent persona, where `<persona>` is one of `default` (the Planning Agent front
 door), `platform` (the Platform Agent), or `cluster` (**every** Cluster Agent), plus the board-wide
-`maxInProgress`, the mode-next session-pod cap `maxSessions`, and the AgentProfile knobs under
-`profiles` (the ceiling and its child reserve, `warmReplicas`, and the dispatcher's intervals; see [AgentProfile](./agentprofile-crd.md)). Unset,
-`maxSessions` renders `10`, `profiles.ceiling` follows `maxInProgress` (`6` unless set) and `profiles.warmReplicas` `1`; all three are
-inert under `mode: today`.
+`maxInProgress` and the dispatcher's memory `admission`, the session-pod cap `maxSessions`, the gateway's
+`defaultRoute`, the session pods' idle times `sessionIdleMinutes` and `dmSessionIdleMinutes`, and the AgentProfile knobs under
+`profiles` (the ceiling and its child reserve, `warmReplicas`, and the dispatcher's intervals; see [AgentProfile](./agentprofile-crd.md)).
+
+Unset, `maxSessions` renders `10`, `defaultRoute` renders `platform`, and the gateway reaps an idle session pod after 30 minutes (5 for a DM conversation with one message so far). `profiles.ceiling` follows `maxInProgress` (`6` unless set), and `profiles.warmReplicas` renders `1` on `platform` and on `session` each profile's `concurrency`, split over its interactive tiers and held to the ceiling ([AgentProfile](./agentprofile-crd.md)).
+
+`defaultRoute` is where the A2A gateway sends a plain conversation's first message: `platform` to the
+Platform Agent, `session` to a session pod of the conversation's own. Unset means `platform`, today's
+behaviour; making `session` the default is a later change, gated on evidence. The operator renders it
+as `A2A_DEFAULT_ADDRESSEE` on the gateway and on the Platform Agent container, which the hermes-bridge
+sidecar copies. Changing it rolls the gateway and the Platform Agent pod. On either route the Platform
+Agent stays reachable by handle and `delegate:` opens a session pod.
+
+`defaultRoute: session` opts an install into the session route. It widens the `TASKS` consumer
+budget, because each session counts the replays of its task too (7 consumers rather than 3). A stream
+cannot be widened once it exists, so on the session route the operator reads `TASKS`' live
+`max_consumers` from the bus's monitoring endpoint and fits the session cap to it.
+`status.effectiveSessionCap` is `maxSessions`, or the sessions the stream has room for when that is
+fewer, and the `SessionCapFitted` condition and a Warning event say so.
+
+The gateway's cap, the session quota and the provision Job's check follow the fitted cap; a new
+`TASKS` is still created wide enough for `maxSessions`. A stream with no room for one session sends
+plain conversations to `platform`. The cap stays fitted until `TASKS` is widened. On a one-server bus,
+setting `busReplicas` to 3 widens it and keeps its history. On any bus, a new value on the
+`kubeagents.x-k8s.io/bus-reshape` annotation recreates it at the rendered width, keeping its messages
+([Recreating TASKS wider](#recreating-tasks-wider)). On an existing install, until the operator has read the width once, the
+provision Job waits; a new install starts at `maxSessions`. On `platform` none of this runs.
+
+#### The session pods' cluster view
+
+On the session route, session pods get the read-only cluster view by default: `kubectl` through
+`<name>-kube-proxy` and read-only `gcloud` through the credential broker's `session` role ([Security
+and IAM](/kube-agents/reference/security-and-iam/#each-a2a-session-pod-is-its-own-bus-identity)).
+The view follows the route the operator resolved, so an install held on `platform` (no room for a
+session, or a CRD that prunes the cap) gets none. The operator's `A2A_SESSION_CLUSTER_VIEW` overrides
+it, set as [Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) describes:
+`"true"` turns the view on on any route, and `"false"` turns it off on the session route too. Unset or empty, it follows the route, and any other value is off. The flag doesn't change the route itself.
+
+Whoever can set `spec.harness.tuning.defaultRoute` on the PlatformAgent turns the view on with it; whoever runs the operator can turn it off for every install with `"false"`. On a `fleet`-tier install, a session
+pod's cluster-wide `kubectl` lists need more than the default session memory limit ([What each pod
+needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)).
 
 **The per-run limits are opt-in.** The operator pins nothing of its own there: what a fleet needs
 depends on its model quota and on what its agents actually do, so a deployment doing short
@@ -423,11 +667,32 @@ below. Set it on the CR to raise or lower that. Either way the value is pinned i
 at `/etc/hermes`, so it applies over whatever the agent's own `config.yaml` says, and removing the
 field puts the default back.
 
+**`admission` is pinned the same way.** On every tick the dispatcher reads `kanban.admission` from
+the managed scope and counts the container's working set, its cgroup memory usage less the inactive
+file cache, against a budget. Past it the dispatcher refuses a card rather than spawn a worker: the
+card is blocked with kind `capacity` and a reason that names the figures, so the thread that filed
+it is told it is throttled. The budget is the request, not the limit, because the kubelet evicts the
+pod under node pressure once its working set passes the request. Under GKE Sandbox the limit the container can read is the sandbox's, not the
+cgroup's, so Hermes' own `/proc/meminfo` guard never fires there.
+
+Unset, `memoryBudgetMiB` is the agent container's memory request in MiB (`spec.deployment.resources`,
+`4096` at the default `4Gi`), so raising the request raises the budget. `workerRssCapMiB` (`1536`)
+stops a running worker whose process tree passes it and blocks its card the same way.
+`queueBoundSeconds` (`600`) refuses a ready card that memory pressure or a full board has held for
+that long. `failClosed` (`true`) makes a tick that cannot read the memory counters spawn nothing.
+Effective `memoryBudgetMiB` must be at least `workerRssCapMiB` regardless of `failClosed`. Helm
+renders setting `platformAgent.harness.tuning.admission` refuse a smaller budget against the
+`4096` / `1536` defaults, while webhook admission (where enabled) and operator `Degraded`
+(`InvalidKanbanAdmission`) evaluate both `tuning.admission` and `spec.deployment.resources`.
+[PlatformAgent fields](/kube-agents/operator/platformagent-fields/) lists the bounds.
+
 ```yaml
 spec:
   harness:
     tuning:
       maxInProgress: 8 # board-wide; raises the operator's default of 6
+      admission:
+        memoryBudgetMiB: 3072 # the dispatcher's budget; defaults to the container's memory request
       platform:
         apiMaxRetries: 8
         maxTurns: 200
@@ -458,18 +723,31 @@ for `maxTurns`, `turn_exit_reason=all_retries_exhausted_no_response` for an `api
 exhaustion that ends with no response — and retrying re-runs into the same wall, so read that text
 and the upstream error rate before suspecting the worker.
 
+A `maxTurns` exhaustion keeps what the run found. At the cap the runtime asks the model for a
+closing summary and discards any tool call in the answer, and the worker saves the summary as the
+run's hand-off. `hermes kanban show <id>` prints it as the card's latest summary, the card carries
+it as a comment that names the budget used, and the next attempt reads it in its prompt under the
+prior attempt. The card's own `result` stays empty, as for every run that does not complete.
+
+The text is the model's, cut on a word at 4000 characters. When the summary call fails, the
+worker's last written answer is saved instead, and the comment says so. A summary that names a
+GitHub pull request URL is saved on the run only, with no comment: the dispatcher holds a card whose
+recent comments name one, and the retry is what the hand-off is for.
+
 One `apiMaxRetries` exhaustion is handled differently: when the retries were spent on provider rate
 limits (429s), the worker blocks its own card instead, kind `transient`, with the provider's error
 text as the reason; `kanban_unblock` it once the quota window has passed. A second rate-limit block
 after an unblock sends the card to `triage`.
 
 A turn that fails outright, because the provider refused the call (an HTTP 401, a billing wall, a
-safety block) or the last retry ended on an error, is recorded by the worker itself. The error
-Hermes reported goes on the card as a comment, the run is charged as `crashed` and counted, and the
-card goes back to `ready` until it reaches its retry limit. The chat thread shows the generic
-"worker crashed" line for it, so read the card's comment for the cause. The charge's own error text
-names no provider error, so the dispatcher retries the card rather than parking it as an auth or
-quota failure.
+safety block) or the last retry ended on an error, is recorded by the worker itself. So is a worker
+whose `chat()` returns before any turn runs, such as on agent init or runtime credential failure.
+
+The error Hermes reported (or the no-turn notice) goes on the card as a comment. The run is charged
+as `crashed` and counted, and the card goes back to `ready` until it reaches its retry limit. The
+chat thread shows the generic "worker crashed" line for it, so read the card's comment for the cause.
+The charge's own error text names no provider error, so the dispatcher retries the card rather than
+parking it as an auth or quota failure.
 
 Goal-mode cards, which the dispatcher runs as a loop of turns judged against the card's goal, get
 none of this: their failures exit through the dispatcher's reaper as before, with exit 1, or exit 75
@@ -516,6 +794,18 @@ should set `maxInProgress` to fit: about 430 MiB per worker over the 1.8 GiB the
 a 4Gi limit fits about five. Raise it once you know your worker footprint and your model quota —
 that quota is the other shared resource, and for most deployments it binds before memory does.
 
+At the operator's defaults the budget and this cap are close. The budget is the container's memory
+request, 4Gi unless `spec.deployment.resources` changes it, and it counts the agent container alone.
+A tick admits one new worker per 512 MiB of headroom under the budget: from an idle set of about
+800 MiB that is six, from the 1.5 GiB a gateway idles at, five. Six workers at
+430 MiB add about 2.6 GiB, inside the request from the smaller idle set and one worker short from
+the larger. To admit more, raise the request, not the limit: under node pressure the kubelet evicts
+the pod once its working set passes the request ([`admission`](#specharnesstuning)).
+
+[`docs/designs/safe-throttling.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/safe-throttling.md)
+is the design for admission by memory beside this count: a pressure guard on the container's own
+memory counters, a resident cap per worker, and a `capacity` refusal that names the alternatives.
+
 The cap comes from the operator, not from the image or the agent's own `config.yaml`. The operator
 pins `kanban.max_in_progress` in the managed scope at `/etc/hermes`: the CR's value, or `6` when it
 says nothing. Hermes applies that file over the agent's config on every load, so a value an existing
@@ -552,6 +842,11 @@ waits, because every slot is busy or the only free one is triage's, gets one lin
 part of a request already running (a worker's child, or a card with a parent link) waits without
 one.
 
+The wait is bounded. A card that memory pressure or a full board has held past
+`tuning.admission.queueBoundSeconds` (600 s by default) is blocked with kind `capacity`. The queued
+line settles as stopped, and the Planning Agent answers the thread with the reason and the
+alternatives ([`admission`](#specharnesstuning)).
+
 A full board is logged as what it is. When every slot is busy for six ticks in a row the gateway
 logs, at most every five minutes:
 
@@ -570,41 +865,46 @@ instead. That line is load, not a fault. The older
 `kanban dispatcher stuck: … Check profile health` warning now means what it says: slots were free
 and still nothing started.
 
+That warning waits for six ticks, so a short saturation would leave no trace. Each user card that
+waits therefore also writes one `kanban priority: <id> queued …` line to the gateway log on the tick
+it is queued. The line says how many user cards are ahead of it, names the cards that held the
+slots and ends with the same held-back clause, so the wait is readable back afterwards. The card's
+`queued` event on the board carries the holders' ids as well.
+
 The arithmetic behind `6`:
 
 - **Gateway memory.** One worker measured about 430 MiB on a live install: `hermes chat` 207 MiB,
   two Node MCP proxies about 100 MiB each, a supervisor and an ssh. Six of them are about 2.6 GiB
   over the gateway's 1.8 GiB idle set, about 4.4 GiB under the container's 8Gi limit. A coordinator
   waiting on its own children gives its slot back but stays resident, so the process count can sit
-  above six; the 8Gi limit leaves room for about fourteen workers at that size.
+  above six; the 8Gi limit leaves room for about fourteen workers at that size. That is the limit's
+  room; the room a default install uses is the request's, because the admission budget follows the
+  request (above).
 - **Credential proxy.** Every worker's `kubectl` and `gcloud` runs through the proxy, which admits a
-  request only when its children fit the proxy's memory limit: 176 MiB per request after 320 MiB of
-  fixed reserves. At its default 2Gi limit that is 9 at once
-  (`credentialProxyAdmittedRequests` in
-  `k8s-operator/internal/controller/credential_proxy_manifests.go`), held to 8 by its slot cap. At
-  the old 1Gi it was 4.
+  request only when its children fit the proxy's memory limit: 176 MiB per request after a 192 MiB
+  reserve for the broker and Envoy. At `small` (default `2Gi` limit), that fits 10 at once, held to
+  8 by `CREDENTIAL_PROXY_MAX_CONCURRENT_COMMANDS` (fixed `medium`/`fleet` profiles stay at `8`; under
+  `sizingProfile: auto`, `medium` sets `12` and `fleet` sets `16`).
 
-  The 8 slots are shared: the stall watch and the cluster-agent reconcile each list four projects
-  at a time through them. With neither listing, all 8 are free for the six workers; while one
-  lists, 4 are; while both list at once, none, and a worker command waits up to 60 s for a slot and
-  is then refused busy.
+  The proxy slots are shared. The stall watch runs four commands at a time for most of its tick,
+  and cluster-agent reconcile lists four projects at a time. When both run under the 8-slot `small`
+  default, worker commands wait up to 60 s for a slot and are then refused busy.
 
 - **Model quota.** Per-install model rate limits are not measured. A small quota may see 429s at 6;
   if worker logs show them, lower `maxInProgress`.
 
 If you raise `maxInProgress`, check your model quota, and know where the credential proxy stops it.
-The proxy's default 2Gi already admits more than its slot cap of 8, so up to about eight workers'
-worth of commands fit, fewer while a listing runs. Past that the slot cap binds, and the operator
-owns it. No CR field moves it, so raising the proxy's memory in
-`spec.deployment.credentialProxy.resources` does not help, and a command beyond eight waits up to
-60 s for a slot and is then refused busy. Keep that limit at 2Gi or more, because below it the
-memory budget binds first.
+At `small` (2Gi default), the memory budget admits 10 while the slot cap binds at 8. Fixed profiles
+keep 8 slots, while under `sizingProfile: auto`, `medium` (4Gi) admits 22 with a `12` slot cap and
+`fleet` (8Gi) admits 45 with a `16` slot cap. Raising `spec.deployment.credentialProxy.resources`
+alone does not raise the slot cap; set `spec.deployment.sizingProfile: auto` to scale slots too. Keep
+the memory limit at 2Gi or more, because below it the memory budget binds first.
 
 The cap counts running cards, not resident processes, and one case makes those differ: a coordinator
 waiting on work it fanned out is discounted, or it would hold the slot its own children need
 ([`kanban_scheduling.py`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/patches/kanban_scheduling.py)).
 Peak memory is therefore the cap plus however many coordinators are waiting, held down by the
-dispatcher's memory-pressure guard rather than by this number.
+dispatcher's memory admission ([`tuning.admission`](#specharnesstuning)) rather than by this number.
 
 ### `spec.harness.experimental`
 
@@ -630,8 +930,9 @@ Three things change while it is on:
 - `profile-platform.overlay.yaml` gains the three profile-shaped things only the `default` profile
   carried before: the toolsets each chat platform key resolves, the ingress plugins, and the
   `kanban` block. The adapters themselves are not copied — the managed scope at `/etc/hermes` is
-  machine-global, so `platforms.*`, `display.platforms` and the board's worker cap
-  ([`tuning.maxInProgress`](#specharnesstuning)) already land on this profile. The rest of `kanban`
+  machine-global, so `platforms.*`, `display.platforms`, the board's worker cap
+  ([`tuning.maxInProgress`](#specharnesstuning)) and the dispatcher's memory admission
+  ([`tuning.admission`](#specharnesstuning)) already land on this profile. The rest of `kanban`
   does have to follow the gateway, because the dispatcher and the notifier run in the gateway
   process and read their settings from its own home. The board itself does not move — Hermes
   anchors `kanban.db` at the shared root rather than the active profile, deliberately, so the
@@ -678,7 +979,7 @@ leave the Platform Agent unable to do the work the flag exists to let it do.
   Those are `cluster-agent-reconcile`, which scaffolds a profile for a newly onboarded cluster and
   prunes one for a deleted cluster; `oobe`, which runs first-run onboarding (the
   `bootstrap-inventory-*` entries ship disabled); and `profile-cron-tick`, the only thing that ticks
-  a **named** profile's own store — so every `cluster-*` roster goes quiet with it, and so does the [idle-install hold](/kube-agents/concepts/autonomous-watchdogs/#idle-installs) on the Platform Agent's model-run jobs, which runs inside that job. Nothing errors
+  a **named** profile's own store — so every `cluster-*` roster goes quiet with it, and so do the [idle-install hold](/kube-agents/concepts/autonomous-watchdogs/#idle-installs) on the Platform Agent's model-run jobs and the [catch-up policy](/kube-agents/concepts/autonomous-watchdogs/#catch-ups-after-a-pause) that thins them after a pause, which run inside that job. Nothing errors
   and nothing is logged: a job that is never ticked stays `scheduled` with a `next_run_at` in the
   past.
 
@@ -732,13 +1033,15 @@ leave the Platform Agent unable to do the work the flag exists to let it do.
 
 - `enabled` — the agent's shell runs in a StatefulSet of its own, reached over SSH with the keypair in the agent's credential Secret (`SANDBOX_SSH_PRIVATE_KEY` and its public half in `<name>-shell-authorized-keys`). **This is not a toggle: `false` is refused** with `Degraded`/`ShellSandboxCannotBeDisabled`, which changes nothing about the running workload. Absent or `true` are the same thing. With no keypair the sandbox Pod cannot start at all — the Secret it mounts is not optional — so the operator reports `Degraded`/`ShellSandboxKeysMissing` rather than leaving the Pod in `ContainerCreating` with the reason only in a Pod event. `install.sh`, `upgrade.sh` and the Terraform composition generate the pair; a bare `helm install` that passes none, or a kustomize install (INSTALL.md Method 2) that skipped its Step 2, reaches that state.
 - `image` — overrides the sandbox image. Empty takes the operator's default. A pinned image must be at least as new as the operator. The operator runs the image's entrypoint in an init container that stages the image-shipped trees, and an older image does not have that mode, so the sandbox Pod never starts. A pin also survives every upgrade, and a sandbox older than the agent fails its `kubectl` calls at the credential proxy, so the operator reports the [`ShellSandboxPinned`](#status) condition while the pin differs from its own image.
-- `runtimeClassName` — runs the sandbox Pod under a sandboxed container runtime, `gvisor` being the one GKE offers. Unset by default. Separate from [`spec.deployment.availability.runtimeClassName`](#specdeployment), which governs the agent Pod: that Pod holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed mount, and setting the agent Pod's field pins Hermes' own databases to the DELETE journal mode (the Session KV store is not covered; see `availability.runtimeClassName` under [`spec.deployment`](#specdeployment)), while the sandbox Pod holds none — so an install can sandbox the untrusted Pod without sandboxing, or slowing, the trusted one.
+- `runtimeClassName` — runs the model-executing Pods — the shell sandbox (`<name>-shell-0`), `AgentProfile` workers, and A2A session Pods (passed to `<name>-a2a-gateway` as `A2A_SESSION_RUNTIME_CLASS`) — under a sandboxed container runtime, `gvisor` being the one GKE offers. The Helm chart and Autopilot Terraform composition default this to `gvisor`; unset on the raw CRD uses the node default. Separate from [`spec.deployment.availability.runtimeClassName`](#specdeployment), which governs the gateway Pod: that Pod holds SQLite databases whose WAL mode gVisor corrupts on the gofer-backed mount, while the model-executing Pods hold none — so an install sandboxes the untrusted Pods without sandboxing the gateway Pod.
 
-  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`.
+  On GKE Standard the cluster needs a node pool created with `--sandbox type=gvisor`; Autopilot ships the RuntimeClass natively. A RuntimeClass the cluster does not have leaves the CR `Degraded` naming it, rather than a Pod sitting `Pending`. When the `kube-agents-a2a-gateway-pod` admission policy is installed, A2A session Pods only admit unset or `gvisor`; custom RuntimeClasses require customizing or disabling that policy.
 
 - `resources` — requests and limits for the shell container. Merged per key over the operator's defaults, or over the [`sizingProfile`](#specdeployment) row when one is set, like `credentialProxy.resources` under [`spec.deployment`](#specdeployment): a CR that sets only the memory pair keeps the default 200m CPU request and 2 CPU limit. The defaults are a 512Mi memory request and a 2Gi memory limit. Only `cpu`, `memory` and `ephemeral-storage` are accepted.
 
-  The shell is where every model-authored command runs, so a fleet sweep that fans out many `kubectl` calls at once is bounded by this container's memory; raise it when the shell Pod is OOM-killed. On GKE Autopilot without bursting the limits are set equal to the requests, so there `requests.memory` is the figure that counts, with `limits.memory` to match. A change rolls the shell Pod, as an image change does; the image-trees init container and the gateway's sandbox sidecars keep their own figures.
+  The shell is where every model-authored command runs, so a fleet sweep that fans out many `kubectl` calls at once is bounded by this container's memory. On GKE Autopilot without bursting the limits are set equal to the requests, so there `requests.memory` is the figure that counts, with `limits.memory` to match. A change rolls the shell Pod, as an image change does; the image-trees init container and the gateway's sandbox sidecars keep their own figures.
+
+  The sandbox's memory guard stops the largest command before the container reaches its limit. The sign to raise the limit is a `shell-memory-guard` `killed` line in the shell Pod's log, or a `no-candidate` line when many small commands fill it ([fleet sizing](/kube-agents/deploy/fleet-sizing/)). Where the guard logs itself `disabled`, the sign is an OOMKill.
 
   The operator refuses a request above its limit, a negative quantity, a zero limit, `claims`, and any other resource name, whether or not the webhook is on. It ignores the override, renders the shell at the profile's row (the operator's defaults under `small`), and reports `Degraded` with reason `InvalidShellSandboxResources` when no higher-ranked `Degraded` cause is present, the agent staying Ready. There is no memory floor. Where the [validating webhook](/kube-agents/operator/#admission-webhooks) is enabled, admission refuses the same override at apply, and warns on the GKE Autopilot memory-per-vCPU band and on a `cpu` or `memory` limit set without the same key under `requests`, for the reasons `credentialProxy.resources` gives.
 
@@ -751,7 +1054,7 @@ The credential broker is a Deployment of its own, never a container of this Pod,
 Abstracts the pod/deployment configuration. The controller synthesises a `Deployment` from these plus the workspace ConfigMaps. Available fields:
 
 - `image` — container image repository.
-- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready.
+- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag unless `CREDENTIAL_PROXY_IMAGE` (the chart's `credentialProxy.image`) pins it, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready.
 - `imagePullPolicy` — one of `Always`, `Never`, `IfNotPresent`. Default `IfNotPresent`.
 - `imagePullSecrets` — Secrets in the agent's namespace holding registry credentials, as
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
@@ -777,7 +1080,7 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   that isn't the current one but still has replicas) and run
   `kubectl scale rs <name> -n <namespace> --replicas=0`.
 
-- `availability.a2aGateway.replicas` — the A2A gateway's replica count under `mode: next`, default
+- `availability.a2aGateway.replicas` — the A2A gateway's replica count, default
   2, minimum 1, maximum 5. One replica holds the gateway's Lease and does the work; the others stand by and
   take over within the lease's 20s if it stops. The operator renders more than one only once a
   gateway pod on the image it renders holds the Lease (the `GatewayElected` condition), and one
@@ -794,12 +1097,18 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   control-plane upgrade is several minutes of that. Run a regional control plane where the gateway
   must stay up through one.
 
-- `availability.runtimeClassName` — pod runtime class (e.g. `gvisor`) for the agent Pod. Nested under `availability` alongside `replicas`, `nodeSelector`, `tolerations` and `affinity`. When set, the managed config also carries `database.journal_mode: delete`, and the entrypoint converts Hermes' existing databases out of WAL once at start-up — `state.db`, `kanban.db` and the cron, project, evidence, response, memory and Discord stores Hermes opens through the same journal-mode helper. A sandboxed runtime serves the data volume over a gofer mount that accepts SQLite's WAL mode and then corrupts it. The Session KV store (`session_kv.db` on the `system-metadata` volume) sets WAL itself and is not covered by either. Clearing the field drops the pin, and the databases return to WAL on their next open.
+- `availability.runtimeClassName` — pod runtime class (e.g. `gvisor`) for the gateway Pod (`<name>-gateway`), unset by default. Nested under `availability` alongside `replicas`, `nodeSelector`, `tolerations` and `affinity`. Model-executing Pods (`<name>-shell-0`, `AgentProfile` workers, and A2A sessions) use `harness.experimental.shellSandbox.runtimeClassName` instead.
+
+  When set on the gateway Pod, the managed config carries `database.journal_mode: delete`, and the entrypoint converts Hermes' existing databases out of WAL once at start-up — `state.db`, `kanban.db` and the cron, project, evidence, response, memory and Discord stores Hermes opens through the same journal-mode helper. A sandboxed runtime serves the data volume over a gofer mount that accepts SQLite's WAL mode and then corrupts it. The Session KV store (`session_kv.db` on the `system-metadata` volume) sets WAL itself and is not covered by either. Clearing the field drops the pin, and the databases return to WAL on their next open.
+
 - `env` — additional container environment variables.
-- `resources` — requests and limits for the agent container, replacing the operator's defaults as a block.
+- `resources` — requests and limits for the agent container, replacing the operator's defaults as a block. The memory request is also the dispatcher's default admission budget ([`tuning.admission`](#specharnesstuning)), so raising it admits more workers at once. Setting it below `workerRssCapMiB` without raising `admission.memoryBudgetMiB` or lowering `workerRssCapMiB` is rejected where the validating webhook is enabled, or reported as `Degraded` (`InvalidKanbanAdmission`).
 - `credentialProxy.resources` — requests and limits for the credential-proxy container, the broker that runs every credentialed command in a pod of its own. Merged over the operator's defaults per key, unlike `resources`; [`spec.deployment.credentialProxy.resources`](#specdeploymentcredentialproxyresources) has the defaults it keeps, what the operator refuses, and what admission warns about.
-- `credentialProxy.exec.replicas` — the number of exec-tier broker pods, 0 to 32: stateless replicas beside the broker pod that answer `/v1/exec` and `/v1/gcp/` only. Unset or 0 renders none. A positive count renders the `<name>-credential-proxy-exec-tier` Deployment and Service, a ConfigMap with the count, a NetworkPolicy, and a PodDisruptionBudget from two replicas. Each replica requests and is limited to 2 CPU and 2Gi. A change between two positive counts does not restart the pods. Above 0 the agent's name must be at most 36 characters; a longer one is refused, the tier is not rendered, and `Degraded` reports `InvalidCredentialProxyExec`. The operator does not size the tier from the fleet; `CredentialProxyExecReady` reports its Ready replicas.
-- `agentAPIAuth.resources` — requests and limits for the `agent-api-auth` sidecar in the gateway pod, the native container that authenticates the agent's API-server calls and also runs the event watcher and the drift detector. Merged per key over the operator's defaults, or over the [`sizingProfile`](#specdeployment) row when one is set, like `credentialProxy.resources`: a CR that sets only `limits.memory` keeps the default 150m CPU request, 384Mi memory request, 1 CPU limit and 2Gi ephemeral-storage limit.
+- `credentialProxy.exec.replicas` — the number of exec-tier broker pods, 0 to 32: stateless replicas beside the broker pod that answer `/v1/exec` and `/v1/gcp/` only. 0, the default, renders none. A positive count renders the `<name>-credential-proxy-exec-tier` Deployment, Service, count ConfigMap, NetworkPolicy and (from two replicas) PodDisruptionBudget, and gives the sandbox, the profile workers and the session pods its address. Each replica requests and is limited to 2 CPU and 2Gi, so each one needs a node with that much free, and the pods that turning the tier on restarts (below) need room to start again.
+
+  Turning it on or off restarts the shell sandbox and the profile warm pools, and the A2A gateway under the cluster view; changing between two positive counts restarts nothing. With a positive count the agent's name must be at most 36 characters, or it is refused and `Degraded` reports `InvalidCredentialProxyExec`. The operator does not size the tier from the fleet; [`CredentialProxyExecReady`](#status) reports its Ready replicas, and `Unschedulable` with the scheduler's message for a replica that has no room.
+
+- `agentAPIAuth.resources` — requests and limits for the `agent-api-auth` sidecar in the gateway pod, the native container that authenticates the agent's API-server calls and also runs the event watcher and the drift detector, and the audit-report store listener on 8700. Merged per key over the operator's defaults, or over the [`sizingProfile`](#specdeployment) row when one is set, like `credentialProxy.resources`: a CR that sets only `limits.memory` keeps the default 150m CPU request, 384Mi memory request, 1 CPU limit and 2Gi ephemeral-storage limit.
 
   The event watcher reads the memory limit through the Downward API and sets its Go soft memory limit to half of it, so raise `limits.memory` when the watcher is OOM-killed under a large fleet of watched clusters. Overriding `limits.cpu` also changes the watcher's `GOMAXPROCS`, which the Go runtime derives from the container's CPU limit, so leave `limits.cpu` at the default unless you mean to. Only `cpu`, `memory` and `ephemeral-storage` are accepted.
 
@@ -809,20 +1118,20 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
 
 - `initContainers` / `sidecars` — standard init and sidecar containers. A `volumeMounts` entry naming a reserved volume is refused at admission, the same as `extraVolumeMounts`. That is the route that needs no user-authored volume at all, and so the one the name reservation exists for; see [Reconcile behavior](#reconcile-behavior).
 
-  Under `spec.mode: next` the render also writes two environment variables onto every `sidecars` entry — `POD_NAMESPACE` (downward API) and `A2A_CAPABILITY_REQUIRED` — with different precedence. The operator's `A2A_CAPABILITY_REQUIRED` wins, so a value set for that name in the CR is discarded on every reconcile, while `POD_NAMESPACE` is supplied only as a default and a CR value for it survives. Both are inputs to the A2A capability check the sidecar executor performs, not container configuration; nothing else in the container is rewritten.
+  The render also writes two environment variables onto every `sidecars` entry — `POD_NAMESPACE` (downward API) and `A2A_CAPABILITY_REQUIRED` — with different precedence. The operator's `A2A_CAPABILITY_REQUIRED` wins, so a value set for that name in the CR is discarded on every reconcile, while `POD_NAMESPACE` is supplied only as a default and a CR value for it survives. Both are inputs to the A2A capability check the sidecar executor performs, not container configuration; nothing else in the container is rewritten.
 
-- `extraVolumes` — custom volumes for the main container. Both halves of the reservation apply: a reserved name, and a source that would carry the A2A bus credential, are each refused at admission; see [Reconcile behavior](#reconcile-behavior).
+- `extraVolumes` — custom volumes for the main container. Both halves of the reservation apply: a reserved name, and a source that would carry the A2A bus credential or watcher token, are each refused at admission; see [Reconcile behavior](#reconcile-behavior).
 - `extraVolumeMounts` — custom mounts for the main container. A mount has no source, so only the name half applies: an entry naming a reserved volume is refused at admission.
 - `sidecarVolumes` — custom volumes for the sidecar containers. Same reservations as `extraVolumes`.
 - The watchers' broker token is reserved on all five surfaces. The webhook refuses the volume name
   `watcher-credential-proxy-token` on `sidecars`, `initContainers`, `sidecarVolumes`, `extraVolumes`
-  and `extraVolumeMounts`. Where the webhook did not run, an `extraVolumeMounts` entry naming it
-  degrades the CR with `ForbiddenVolumeMount`, as one naming the broker's own volumes does, and no
-  Pod is rendered. On the other surfaces the controller leaves out of the Pod template any user
-  volume under that name, or projecting a token for the `kubeagents-credential-proxy-watcher`
-  audience under another name, together with every `volumeMount` naming it. The `VolumesDropped`
-  condition names those volumes. The token belongs to the gateway's `agent-api-auth` container
-  alone.
+  and `extraVolumeMounts`, and any volume projecting the `kubeagents-credential-proxy-watcher`
+  audience under another name. Where the webhook did not run, the controller leaves out of the Pod
+  template any user volume under that name or projecting that audience, together with every
+  `volumeMount` naming one across all five surfaces. The `VolumesDropped` condition names the
+  dropped volumes and bare `watcher-credential-proxy-token` mounts with reason
+  `WatcherTokenVolumeDropped` (or `HostPathVolumeDropped` when a `hostPath` volume is dropped too).
+  The token belongs to the gateway's `agent-api-auth` container alone.
 - A `hostPath` entry on either volume list is refused at admission, and on an install where the
   webhook did not run (the Helm chart ships it off, and one enabled through the chart fails open at
   its default `failurePolicy: Ignore`) the controller leaves it out of the Pod template at render,
@@ -839,46 +1148,52 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   the whole status write — `Ready`, the phase and every other condition with it.
 
 - `podAnnotations` — annotations applied to the generated pod template.
-- `scaleToZero` — when `true`, scales the deployment to 0 replicas (idle cost saving).
+- `scaleToZero` — when `true`, scales the gateway Deployment to 0 replicas (idle cost saving). The shell sandbox, the credential broker and the A2A stack keep running. Once the gateway has no ready replica the `PlatformAgent` reads `phase: Paused`, with `Ready` `False` and reason `ScaledToZero`. That tells a paused install from one whose rollout never finishes. Set the field to `false` or remove it, and the normal phases return: `Provisioning` while the gateway starts, then `Ready`. [What `Ready` reports](#what-ready-reports) has the detail. On the way back the Platform Agent's scheduled audits do not all start at once: [Catch-ups after a pause](/kube-agents/concepts/autonomous-watchdogs/#catch-ups-after-a-pause).
 - `sizingProfile` — the preset row the credential-proxy container, the `agent-api-auth` sidecar and the shell container start from, before the per-key overrides above and under [`shellSandbox`](#shellsandbox) are applied over it; an explicit key always wins. One of `small` (the default, and what an absent field means: the operator's defaults as documented above), `medium`, `fleet` or `auto`. The agent container's own `resources` are not part of a profile.
 
-  | Tier     | Credential proxy                                                                                     | `agent-api-auth`   | Shell            |
-  | -------- | ---------------------------------------------------------------------------------------------------- | ------------------ | ---------------- |
-  | `small`  | the defaults above                                                                                   | the defaults above | the defaults     |
-  | `medium` | 1 CPU and 4Gi requests (2 CPU and 4Gi on GKE Autopilot), 2 CPU and 4Gi limits, 8Gi ephemeral-storage | 4Gi memory limit   | the defaults     |
-  | `fleet`  | 4 CPU and 8Gi requests, 8 CPU and 8Gi limits, 8Gi ephemeral-storage                                  | 8Gi memory limit   | 4Gi memory limit |
+  | Tier     | Credential proxy                                                                                                                       | `agent-api-auth`   | Shell            |
+  | -------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------ | ---------------- |
+  | `small`  | the defaults above (8 slots)                                                                                                           | the defaults above | the defaults     |
+  | `medium` | 1 CPU and 4Gi requests (2 CPU and 4Gi on GKE Autopilot), 2 CPU and 4Gi limits, 8Gi ephemeral-storage (`12` slots on `auto`, `8` fixed) | 4Gi memory limit   | the defaults     |
+  | `fleet`  | 4 CPU and 8Gi requests, 8 CPU and 8Gi limits, 8Gi ephemeral-storage (`16` slots on `auto`, `8` fixed)                                  | 8Gi memory limit   | 4Gi memory limit |
 
-  Figures a row does not name keep the small row's. `auto` promotes the tier from the cluster count the operator polls into `status.usage`, the larger of `clustersRegistered` and `clustersMonitored`: `medium` at 10 clusters, `fleet` at 25. It continues from the tier `status.effectiveSizingTier` holds: `small` on a CR that never named a tier, and the explicit tier on one that did. A CR moved from `fleet` to `auto` therefore stays at `fleet`; set `small` first to restart it from `small`. A promotion is upward only, latched in that status field, so a count that falls never lowers the tier, and a recreated CR starts again at `small`.
+  Figures a row does not name keep the small row's. `auto` sets the minimum floor from the cluster count the operator polls into `status.usage`, the larger of `clustersRegistered` and `clustersMonitored`: `medium` at 10 clusters, `fleet` at 25. It starts from `status.effectiveSizingTier` (`small` when unset, or the explicit tier an edited CR held).
 
-  Before each step up the operator reads every ResourceQuota in the namespace. On each constrained `cpu`, `memory` and `ephemeral-storage` key, requests and limits sides alike, it compares the free quantity with what the step adds across the three containers. The difference is what admission has to find room for, because each of the three pods is replaced rather than surged. It tries the earned tier first, then each tier between it and the running one, every step measured from the running tier, and takes the highest step the quotas admit. A count that earns `fleet` with room for the `medium` step alone reaches `medium`; when every step is short the running tier stays.
+  Above that floor, `auto` polls live pod metrics (`metrics.k8s.io/v1beta1`) and broker `/metrics` every 100 seconds into `status.sizing`. When any bottleneck dimension stays at or above 75% of the current tier's capacity continuously for 5 minutes, `auto` promotes to the lowest relieving tier. After a 30-minute cooldown since the last transition, `auto` checks every shrinking dimension on `tier - 1`. If all required metrics are present and at or below 55% of `tier - 1` capacity continuously for 25 minutes, it steps down one tier (never below the cluster-count floor). When `spec.deployment.scaleToZero` is `true`, absent `agent-api-auth` metrics do not block step-down because the gateway runs at zero replicas.
 
-  With a quota or a LimitRange in the namespace, a step is measured only once the running tier's workloads have settled: each carries the tier's resources, its rollout is complete and every replica is available. A quota's used total charges a step only when admission has created its pods. So the pass after a promotion, while the broker recreates, measures nothing and leaves the tier and the condition as they are. Each such pass logs the hold and the workload it waits on.
+  Before each step up under `auto`, the operator reads every ResourceQuota in the namespace. `agent-api-auth` (`Recreate`) and `shell` (`StatefulSet` ordered replacement) count `after - before`. Under in-cluster surge (`RollingUpdate`, `maxSurge: 1, maxUnavailable: 0`), `credential-proxy` requires admission to fit the full replacement pod (`after` plus one `pods`/`count/pods` slot) beside the running pod; off-cluster (`Recreate`), it counts `after - before`. On step-down under `auto`, it checks only the `credential-proxy` surge pod (`after` plus one pod slot when active-standby surge is on), omitting `agent-api-auth` and `shell` deltas. On step-up, it takes the highest candidate tier admitted, or keeps the running tier. On step-down, missing surge room or LimitRange headroom holds the running tier.
 
-  A workload that is not there has not settled either. The quota charges nothing of it while the step is measured from its row, and a `Pod`-type LimitRange item is read against its template. So the pass that recreates it is the one that lifts the hold.
+  With a quota or a LimitRange in the namespace, a step is measured only once the running tier's workloads have settled: each carries the tier's resources, its rollout is complete and every replica is available. A quota's used total charges a step only when admission has created its pods. So the pass after a tier change, while workloads recreate or surge, measures nothing and leaves the tier and condition as they are. Each such pass logs the hold and the workload it waits on.
 
-  On GKE Autopilot without Pod bursting admission sets every limit equal to its request. The operator reads that clamp from Autopilot's own record, the `autopilot.gke.io/resource-adjustment` annotation on the running templates. A limit the record shows lowered to its request is read through the requests side when the settled check compares a template with the tier's figures. When any record shows the cluster clamps, every `limits.*` key of a step is compared with the requests' movement, the figure admission charges there, rather than with the rows' limits. With no such record (GKE Standard, Autopilot with bursting) limits are compared and counted as written.
+  A workload that is not there has not settled either. The quota charges nothing of it while the step is measured from its row, and a `Pod`-type LimitRange item is read against its template. So the pass that creates it is the one that lifts the hold.
 
-  Any refused step sets the `SizingCappedByQuota` condition ([`status`](#status) below) naming the quota and the key, rather than rolling out pods the quota would refuse. The message names the tier earned, the running tier the refused step was measured from, and the tier that stays. A count that earns `fleet` with room for the `medium` step therefore reads as the step up from `small` until the `medium` pods settle. The step from `medium` is then measured, the message changes once, and the Warning event carries that step's figures.
+  On GKE Autopilot without Pod bursting admission sets every limit equal to its request. The operator reads that clamp from `autopilot.gke.io/resource-adjustment` on the running templates. A clamped limit is read through the requests side for settled checks and utilization denominators. When clamped, every `limits.*` key of a step (including replacement surge room on `credential-proxy`) uses the requests movement instead of the row limits. On GKE Standard or bursting Autopilot, limits are compared and counted as written.
+
+  Any refused step sets the `SizingCappedByQuota` condition ([`status`](#status) below) naming the quota and the key, rather than leaving an unschedulable rollout stuck. The message names the tier earned, the running tier the refused step was measured from, and the tier that stays. A count or load that earns `fleet` with room for the `medium` step therefore reads as the step up from `small` until the `medium` pods settle. The step from `medium` is then measured, the message changes once, and the Warning event carries that step's figures.
 
   A quota whose scopes cannot select these pods is not read, as admission would not read it: `Terminating`, `BestEffort`, `CrossNamespacePodAffinity`, `VolumeAttributesClass`, or a `PriorityClass` requirement that does not match the class admission gives these pods. `NotTerminating` and `NotBestEffort` quotas bind them and are read. An explicit tier is applied as written, without the check.
 
-  That class is the one admission gives the pod a step recreates. The operator asks for it with a server-side dry-run create of a Pod built from the broker Deployment's template, which runs the API server's Priority plugin and persists nothing. The answer is none on a cluster with no `globalDefault` PriorityClass, and the default's name on one that has it, created before or after the install. A quota scoped `In` that default then binds the pods and is read. Admission is asked only when a `PriorityClass`-scoped quota constrains a cpu, memory or ephemeral-storage key. One that counts `pods` or `count/*` alone cannot refuse a step, so it asks nothing.
+  That class is the one admission gives the broker pod a step creates. The operator asks for it with a server-side dry-run create of a Pod built from the broker Deployment's template, which runs the API server's Priority plugin and persists nothing. The answer is none on a cluster with no `globalDefault` PriorityClass, and the default's name on one that has it, created before or after the install. A quota scoped `In` that default then binds the pods and is read. Admission is asked only when a `PriorityClass`-scoped quota constrains a cpu, memory or ephemeral-storage key. One that counts `pods` or `count/*` alone asks nothing there, though a `pods`/`count/pods` quota still gates a `credential-proxy` surge.
 
   When the dry run is refused, the step is held: nothing is measured, the tier and any standing condition stay as written, and the pass logs the hold until admission answers. A broker Deployment that does not exist yet holds the step the same way, before admission is asked.
 
-  The check reads the quotas once, and the broker's Recreate asks admission for its new pod only after the old one has drained, so a pod the namespace admits in between can take the room the check found. When the proxy or the gateway Deployment then carries `ReplicaFailure` with admission's `exceeded quota` message, the next pass steps the latch back one tier and sets `SizingCappedByQuota` naming the quota and that message.
+  Under `sizingProfile: auto` in-cluster, `credential-proxy` uses `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`) under operator-coordinated active-standby handoff (after one `Recreate` hop on upgrade from pre-standby pods; default and fixed profiles keep `Recreate`). The surge pod warms in standby (`/healthz` returning `503`) while the old pod stays active. It self-activates after `45s` only when DNS resolves a clean non-`200` or `ConnectionRefusedError` from an empty Service; DNS/network/HTTP probe errors fail closed and reset the timer.
 
-  The refusal is read only when a key it names is one the step up to the latched tier raised on that pod, and the figure it asked for is under the row above's. A `pods` count at its cap, a key no row moves, or the old ReplicaSet's refusal lingering after a step back is left to the settled hold instead.
+  Otherwise, the operator drains the old pod, records the active holder on the `<agent>-credential-proxy` Lease (an audit record the broker never reads), and activates the new pod. Across drain, the old pod keeps `/healthz` at `200` so Service Endpoints remain non-empty while refusing new commands with retryable `503 draining`; Kubernetes terminates it once the replacement passes readiness.
 
-  The lower row is rendered, and once its pods settle the step up is measured again, after a hold of ten minutes from the step back; a pod refused at the lower row too is stepped back from in turn. The shell StatefulSet carries no such condition, so its refused pod shows as the settled hold in the operator log.
+  If node capacity cannot schedule that surge pod and it remains `Pending` past `2m`, `auto` rolls back to the active running tier, keeps the running active pod untouched, and sets `SizingCappedByQuota` with reason `SurgeUnschedulable`. Similarly, if the proxy or gateway Deployment carries `ReplicaFailure` with `exceeded quota` on a step up or step down, the next pass reverts to the active tier (or `tier - 1` when no running tier differs) and sets `SizingCappedByQuota` naming the quota.
+
+  The quota refusal is read when a key it names is one the step moved on that pod (or `pods`/`count/pods` on a `credential-proxy` surge) and is not a stale leftover from an earlier row. A key no row moves, or an old ReplicaSet refusal lingering after a rollback, is left to the settled hold instead.
+
+  The lower row is rendered, and once its pods settle the step up waits ten minutes from the step back (though `SurgeUnschedulable` still monitors new surge pods after `2m`). A pod refused at a lower row steps back in turn, while the shell StatefulSet shows its refused pod as a settled hold in the operator log.
 
   The check also reads the namespace's LimitRanges, before the quotas, as admission does. Each `Container`-type item's `max`, `min` and `maxLimitRequestRatio` are compared with the three sized containers' requests and limits at the candidate row. Each `Pod`-type item's are compared with the sums of the pods those containers run in, read off the running templates with the sized container's figures swapped for the candidate row's. The limits are read through the Autopilot clamp where the running templates show one. A row that crosses a bound is refused and the condition names the LimitRange, the item's scope, the bound, the resource and the container, with reason `LimitRangeShort` and the figures in a `SizingCappedByLimitRange` Warning event.
 
-  Neither check reads node capacity. On GKE Standard the `medium` and `fleet` rows' broker requests (1 and 4 CPU) have to fit on one node before the recreated broker can start. A Standard pool therefore needs nodes that fit the `fleet` row's 4 CPU request (`e2-standard-8` or larger) before the count reaches 25 under `auto` ([the sizing guide](/kube-agents/deploy/fleet-sizing/#option-b-gke-standard)).
+  Neither preflight check reads node capacity. On GKE Standard the `medium` and `fleet` rows' broker requests (1 and 4 CPU) have to fit on one node before a surge or new broker pod can start. A Standard pool therefore needs nodes that fit the `fleet` row's 4 CPU request (`e2-standard-8` or larger) before load or cluster count reaches `fleet` under `auto` ([the sizing guide](/kube-agents/deploy/fleet-sizing/#option-b-gke-standard)).
 
-  A change of tier recreates the proxy pod once and rolls the gateway and the shell pod, as a `resources` change does. The usage poller takes its first reading 30 seconds after the operator is elected and every five minutes after. An operator restart on a running install therefore re-reads the count within a minute; a fresh install is sized on the first poll that reads the gateway.
+  Under `sizingProfile: auto` in-cluster, any tier change rolls `credential-proxy` via active-standby handoff without dropping Service endpoints (in-flight commands drain up to `30s` while CLI/VCS callers and MCP relays retry pre-admission `503 draining` with `Retry-After`), whereas fixed profiles roll `credential-proxy` via `Recreate`. Every tier change restarts `<name>-gateway` via `agent-api-auth` (`2Gi`/`4Gi`/`8Gi` unless overridden); only `fleet` transitions restart `<name>-shell` (`2Gi -> 4Gi`), and fixed-`2Gi` `credential-proxy-exec` pods stay at 8 slots unchanged. The usage poller runs 30 seconds after election and every five minutes, while `auto` utilization polling runs every 100 seconds.
 
-  Admission and the reconciler validate an override against the row the CR renders: the explicit profile's, or under `auto` the tier `status.effectiveSizingTier` holds, `small` before the first pass writes one. A CR run at an explicit `fleet` with an override the fleet row admits, a 3 CPU request on the proxy, say, keeps it when switched to `auto`, since the latch stays at `fleet`. A higher row never refuses an override a lower one admitted; a step back to a lower row that refuses one renders that row and reports `Degraded` until the override is corrected, as an override that was never valid does.
+  Admission and the reconciler validate an override against the row the CR renders: the explicit profile's, or under `auto` the tier `status.effectiveSizingTier` holds, `small` before the first pass writes one. A CR run at an explicit `fleet` with an override the fleet row admits, a 3 CPU request on the proxy, say, keeps it when switched to `auto` while load or count supports `fleet`. A higher row never refuses an override a lower one admitted; a step back to a lower row that refuses one renders that row and reports `Degraded` until the override is corrected, as an override that was never valid does.
 
 Default image: derived dynamically from the operator's container image at runtime via the `OPERATOR_IMAGE` env var on the controller manager (e.g. `ghcr.io/gke-labs/kube-agents/platform-agent:<version>`), overridable operator-wide via the `PLATFORM_AGENT_IMAGE` env var on the controller manager (see [Docker images § Private / custom registry](/kube-agents/deploy/docker-images/#private--custom-registry)), and falling back to `ghcr.io/gke-labs/kube-agents/platform-agent:latest` if neither is set. Rebuild with `make dev-rebuild-agent ARGS="platform"` for local iteration.
 
@@ -892,7 +1207,7 @@ The default requests are 500m CPU and 1Gi of memory, and on GKE Autopilot 2 CPU 
 
 The broker sizes how many commands it admits at once from the memory limit, so that is the key to raise when the proxy is OOM-killed under a large fleet, or pick a [`sizingProfile`](#specdeployment) row that raises it. Only `cpu`, `memory` and `ephemeral-storage` are accepted, the quantities the container declares.
 
-**What the operator refuses.** A memory limit below 672Mi (two commands at once), a request above its limit, a negative quantity, a zero limit and `claims`, which the proxy pod has no use for. A refused override, including an edit of one that was valid, renders the proxy Deployment at the sizing profile's row (the operator's defaults under `small`) rather than at the last accepted override until it is corrected, which restarts the proxy once (its Deployment is `Recreate`), and the agent stays Ready whether or not the webhook is on. The `Degraded` condition carries one reason, and reports `InvalidCredentialProxyResources` when no higher-ranked `Degraded` cause is present.
+**What the operator refuses.** A memory limit below 544Mi (two commands at once), a request above its limit, a negative quantity, a zero limit and `claims`, which the proxy pod has no use for. A refused override, including an edit of one that was valid, renders the proxy Deployment at the sizing profile's row (the operator's defaults under `small`) rather than at the last accepted override until it is corrected, which rolls the proxy Deployment once (active-standby `RollingUpdate` under `sizingProfile: auto` in-cluster, or `Recreate` otherwise), and the agent stays Ready whether or not the webhook is on. The `Degraded` condition carries one reason, and reports `InvalidCredentialProxyResources` when no higher-ranked `Degraded` cause is present.
 
 **What admission adds.** Where the [validating webhook](/kube-agents/operator/#admission-webhooks) is enabled, admission refuses the same override at apply and the running proxy is untouched. Admission also warns, using the Autopilot default requests on every cluster type, when memory per CPU on the requests pair leaves the 1 to 6.5 GiB per vCPU band GKE Autopilot admits unchanged, because Autopilot then raises the smaller request and the chart's quota preflight is short by the difference; Autopilot applies the band to requests only.
 
@@ -961,6 +1276,22 @@ keeps the last declaration's exclusions and marks nothing newly `retiring` (a pr
 block already marked `retiring` is still pruned on a clean run); an empty `projects` list in a
 present block drops the projects an earlier block declared, over two clean runs.
 
+That default reaches every cluster in the management project, the ones nobody deployed the agent
+for included. A scope with no membership list is the block absent, or present with every
+membership list empty, which is what the installer renders without `SCOPE_*` values. While
+that holds and the event watcher registers a cluster in the management project other than the
+host, the operator writes the `ScopeUndeclared` condition with the count and names of the
+adopted clusters ([Status](#status)). A profile in another project is not counted: nothing
+adopted it. To keep the adopted clusters and clear the condition, name the management project in `projects`; to
+leave a cluster unmanaged, list it under `exclude.clusters`, and the next reconcile prunes its
+profile.
+
+The condition covers a scope that names nothing. The management project stays in scope under any
+declaration, so a scope that names other projects silences it without retiring the neighbours. On
+an install made with `install.sh`, declare the scope in `install.env` (`SCOPE_PROJECTS`,
+`SCOPE_EXCLUDE_CLUSTERS`) and run `upgrade.sh`; a hand edit of the CR is refused at the next full
+upgrade, as the paragraphs above say.
+
 ```yaml
 spec:
   scope:
@@ -986,7 +1317,7 @@ spec:
 - `projects` — project IDs whose clusters get profiles. The agent's service account needs the
   read roles in each one (`roles/container.clusterViewer`, `roles/container.viewer`,
   `roles/compute.viewer`, `roles/monitoring.viewer`, `roles/logging.viewer`,
-  `roles/iam.securityReviewer`, `roles/gkehub.viewer`, the read subset of the `read_only_roles` the Terraform composition binds in the management project). The composition binds the ones the management project holds, through the `kube-agents-iam` module's `scope` input, in every project the same value names; a CR edited by hand needs the same grants made by hand.
+  `roles/iam.securityReviewer`, `roles/gkehub.viewer`, `roles/recommender.viewer`, the read subset of the `read_only_roles` the Terraform composition binds in the management project). The composition binds the ones the management project holds, through the `kube-agents-iam` module's `scope` input, in every project the same value names; a CR edited by hand needs the same grants made by hand.
 
   A project it cannot list is reported as `denied`, `api-disabled` or `unreachable` ([Project outcomes](#project-outcomes)) and its existing profiles are kept. Each list is capped at 100
   entries, and the run lists at most `maxProjects` projects in total (100 by default), the management project included; an
@@ -1010,10 +1341,47 @@ spec:
   cluster name is unique only within a project and location. This replaces the
   `RECONCILE_EXCLUDE` environment variable, which matched bare names across every project and keeps
   working for one release alongside it. An excluded cluster gets no Cluster Agent, and fleet answers,
-  the onboarding sweep and the fleet-audit collectors that list clusters leave it out. Still covering
-  it: the daily upgrade-readiness watch and the Saturday `upgrade-readiness-weekly-review`, whose reports enumerate by project (the review's findings on such a cluster reach the findings queue and the weekly brief); the networking audit's
-  subnet usage, since its pods still hold their IPs; the GCE audit's instance listing; and the
-  third-party `gke` MCP server's `list_clusters`.
+  the onboarding sweep and the fleet-audit collectors that list clusters leave it out.
+
+  The credential broker and `kube-proxy` refuse every route to an excluded cluster's Kubernetes
+  API, for every caller, the agents' own commands included. That covers a kubeconfig the broker mints or uses, `gcloud container clusters get-credentials`, `kubectl` through `kube-proxy`,
+  the watchers' cluster relay and the `gke` MCP server's in-cluster tools, each refused as `scope.excluded-cluster`. While any cluster is excluded, a target that names its project by
+  number is refused too, and so is an in-cluster MCP call whose cluster the broker can't read.
+  Spell entries by project ID: an entry spelled by project number refuses its location and cluster
+  name in every project. A broker or `kube-proxy` that can't read the scope it was given reaches no
+  cluster until it can (`scope.exclude-unreadable`).
+
+  A GCP metadata read that names an excluded cluster is refused too, as `scope.excluded-cluster`:
+  `gcloud container clusters describe`, `gcloud container node-pools list` and `describe`, and the
+  `gke` MCP server's `get_cluster`, `get_node_pool` and `list_node_pools`.
+
+  A logging read, through
+  `gcloud logging read` or the broker's Logging relay, leaves out the cluster's entries. The broker
+  adds one clause to the filter that matches the cluster's name, in any project and location, so a
+  cluster that shares an excluded cluster's name loses its entries too. It refuses a
+  filter it can't add one to safely.
+
+  A session's or profile task's `gcloud container clusters list` and `gcloud container operations
+list` leave an excluded cluster out too. The broker adds a `--filter` clause that matches its name,
+  in any project and location, so a cluster that shares the name loses its row too. It refuses a
+  `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
+
+  Other
+  project-wide reads, such as an asset search or the instance list, aren't filtered, and every other
+  caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
+  agents out of a cluster's API, workloads, metadata and logs, not out of every caller's view of the
+  project's cluster list. These still cover an excluded
+  cluster, through project-wide reads only:
+  - the daily upgrade-readiness watch and the Saturday `upgrade-readiness-weekly-review`, which
+    grade its versions and skip their in-cluster readiness rules;
+  - the networking audit's subnet usage, since its pods still hold their IPs;
+  - the GCE audit's instance listing;
+  - the third-party `gke` MCP server's `list_clusters`.
+
+  The upgrade-readiness watch used to read inside an excluded cluster too. It no longer does,
+  because the broker can't tell its reads from an agent's. The broker enforces the exclusion, not
+  IAM: the agent's read roles still reach the cluster. Only a project where the agent holds no
+  roles, bound there or inherited from a folder or organization, fences the service account off.
 
 ### Project outcomes
 
@@ -1063,13 +1431,27 @@ Those projects then take the `projects` path above: each lists its own clusters,
 
 It binds the read roles in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host not otherwise in scope, through the `kube-agents-iam` module. A read that identity cannot make fails the plan before anything is applied, naming the selector, and a monitored project it cannot name is left out by naming its project number in `exclude.projects`. A project attached or linked after the last apply reads `denied` until the next one binds it; a CR edited by hand needs the same grants made by hand.
 
-The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
+The networking audit also reads a declared host not otherwise in scope, for its firewall rules and other project-level Compute objects, with that same role and no cluster read. The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
 
 **Monitored projects named by number.** The Monitoring API names monitored projects by project number, so the run names each with `gcloud projects describe <number>`, which needs `resourcemanager.projects.get` in that project. A monitored project the account cannot read cannot be named either, and is reported by number under the naming call's outcome (`denied` for a 403), or under its ID once an earlier run has named it (every row a scope named by number keeps the number, `retiring` rows included). One that a Shared VPC host, a folder, an explicit entry or the management project names by ID is listed on that route, and its own listing decides its outcome.
 
 A monitored project whose ID the scope cannot carry, a legacy `example.com:name` ID, is reported by number as `denied` with the reason in the log rather than as a failed lookup, so it never holds the prune. Name the number in `exclude.projects` to drop it. A monitored project the account cannot name and no earlier run has named holds the scope prune for the run, as a folder it cannot read does, because the bare number could be any project, including one the same edit dropped from `projects`; granting `resourcemanager.projects.get` there, or excluding the number, releases it.
 
 **A selector the run cannot read** is frozen exactly as a container is: the members the previous snapshot reached through it are carried under that outcome, nothing is created under them, and the scope prune stays off for the run. The `containers` array carries a row for it under its `via` name (`sharedVpcHosts/<host>`, `metricsScopes/<id>`). There is no index and no lag behind either lookup: a project detached from the host or unlinked from the scope leaves the set on that run and retires over the ordinary two clean runs. A rollback to an operator that predates these fields keeps their members, as for containers.
+
+### How the A2A gateway checks a task's target
+
+The A2A gateway checks a profile task's cluster target against this
+block before it routes the task. A project named in `projects`, or the agent's own project, is
+admitted directly. An excluded project or cluster is refused.
+
+A project that only a folder, organisation, Shared VPC host or Metrics Scope reaches is admitted
+only from the resolved scope, which the operator publishes in the `<name>-resolved-scope`
+ConfigMap. The project must be listed there as readable. The list must match this `spec.scope`
+and be refreshed within two publisher cycles: 40 minutes at the default `maxProjects`, longer at
+a higher cap. Otherwise the task is refused as not confirmed in this install's scope, with the
+reason: the resolved scope is stale, it reads too large or failed, or the project cannot be read. The `ScopeResolved`
+condition on the `PlatformAgent` says whether the resolved scope is current.
 
 ### Rolling the release back past the scope fields
 
@@ -1081,7 +1463,7 @@ The operator renders the block as `scope.json` in the agent's config ConfigMap, 
 
 ### What a reconcile run records
 
-Each reconcile run (other than `--dry-run`) writes what it resolved to `fleet_scope.json` beside the profiles on the data volume:
+Each reconcile run (other than `--dry-run`) writes what it resolved to `fleet_scope.json` beside the profiles on the data volume (read by `fleet_scope_targets.py` and by `agent-api-auth`'s `GET /api/scope` endpoint for the web console):
 
 | Entry             | What it holds                                                                                                                                                                                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1104,6 +1486,49 @@ One that reads a CR without a scope block keeps the exclusions of the last decla
 
 **The onboarding sweep** names any folder, organisation, Shared VPC host or Metrics Scope the reconcile could not resolve and, on an install whose scope resolved more than one project, any project it could not list, so a partial roster reads as partial; an install with one project and no container renders the sweep prompt it rendered before scopes existed.
 
+## `spec.hold`
+
+Optional. An operator's pause for one cluster, several, or all of them. The credential broker and
+`kube-proxy` refuse a held cluster's Kubernetes API to every caller, on the same routes as
+[`spec.scope.exclude.clusters`](#specscope), usually within a minute or two of the edit and without
+restarting any pod. Unlike an exclusion, a held cluster keeps its Cluster Agent profile and its
+place in fleet answers and audits; those runs meet the same refusal.
+
+- `clusters` — single clusters by `projectId`, `location` and `clusterName`, matched as
+  `exclude.clusters` entries are.
+- `all` — `true` holds every cluster, the one the harness runs in included.
+- `reason` — up to 256 characters, quoted in every refusal.
+
+A held cluster is refused as `scope.held-cluster` (a rule of the `scope.*` family it shares with
+[exclusions](#specscope)), with a message that names the hold and its reason
+and tells the agent to report it and stop. A Cluster Agent task that targets a held cluster is
+refused for every command, metadata reads included. The Platform Agent's own reads of the GKE
+control plane for it (the project's cluster list, a cluster's describe) stay allowed. A broker or
+`kube-proxy` that can't read the hold file it was given reaches no cluster until it can
+(`scope.hold-unreadable`).
+
+A hold, like an exclusion, is checked when a request starts. A watch, a followed `kubectl logs -f`,
+an exec, attach, port-forward or proxy stream, or a watcher stream the broker relays that was opened before
+the hold reached the component keeps running until it ends.
+
+The operator renders the hold into the `<agent>-hold` ConfigMap (`hold.json`), which no pod
+template hashes, so the edit rolls nothing: the kubelet updates the mounted file and both components
+read it again on their next request. `install.env` has no key for it, the chart never renders it,
+and an upgrade leaves it on the CR. Set it with a patch, and lift it by removing it:
+
+```bash
+kubectl patch platformagent platform-agent -n kubeagents-system --type merge -p \
+  '{"spec":{"hold":{"clusters":[{"projectId":"payments-prod","location":"us-central1","clusterName":"prod-1"}],"reason":"INC-1234: rollback in progress"}}}'
+
+# Every cluster:
+kubectl patch platformagent platform-agent -n kubeagents-system --type merge -p \
+  '{"spec":{"hold":{"all":true,"reason":"change freeze"}}}'
+
+# Lift:
+kubectl patch platformagent platform-agent -n kubeagents-system --type json -p \
+  '[{"op":"remove","path":"/spec/hold"}]'
+```
+
 ## `spec.storage`
 
 Optional. `size` is the request of the agent's `<name>-data` claim, mounted at `/opt/data`, and of
@@ -1118,7 +1543,8 @@ Raising it expands both existing claims online, with no pod restart, where the c
 StorageClass sets `allowVolumeExpansion: true`. The shell sandbox's StatefulSet is recreated once,
 because its claim template cannot change in place; the sandbox pod keeps running. Each GiB added
 counts twice against a namespace `requests.storage` quota and against the project's disk quota,
-once for each claim.
+once for each claim, except on the agent's claim while `expectedClusterProfiles` holds it above
+`size`.
 
 Where the class cannot expand the claim (`allowVolumeExpansion` false or unset, a claim with no
 StorageClass, or a class that does not exist), the operator leaves the claim at its size and sets
@@ -1143,10 +1569,23 @@ The chart sets it from `platformAgent.storage.size`, the Terraform composition f
 `platform_agent_storage_size` and `install.sh` from `PLATFORM_AGENT_STORAGE_SIZE` in `install.env`.
 While the value is the default, the composition passes the chart nothing, so the CR carries no field.
 
+`expectedClusterProfiles` (1 to 20000) is how many Cluster Agent profiles the install is expected
+to hold, one per cluster in scope. It raises the agent's `<name>-data` claim, and not the sandbox's,
+to at least `8Gi` plus `400Mi` per profile, rounded up to whole GiB. That's the size the session
+stores settle at under the default 90-day retention
+([Fleet sizing → The data volume](/kube-agents/deploy/fleet-sizing/#the-data-volume)). The claim
+takes the larger of that and `size` (or the default), so the field only raises it, and the formula
+passes the `50Gi` default above 107 profiles.
+
+Raising it grows the existing claim online, as a
+raised `size` does, and the `DataVolumeNotExpanded` condition covers a class that can't expand it.
+The sandbox's claim holds no session stores; the copy it takes of the agent's working directories
+leaves them out. The chart sets it from `platformAgent.storage.expectedClusterProfiles`.
+
 ## `spec.telemetry`
 
 - `otlpEndpoint` — the OTLP/HTTP collector **base** URL (no `/v1/traces` suffix; the exporters append their own per-signal path). Up to 2048 characters, `http://` or `https://`.
-- `peopleSeen` — whether the A2A gateway keeps its [people record](/kube-agents/concepts/chatops/#people-seen) under `spec.mode: next`: one hashed key and a last-active time per person who writes on Google Chat, Slack or Discord, kept 30 days after their last turn. Defaults to `true`. `false` writes no key, deletes every key the record holds at the gateway's next start, and the gateway serves no `kubeagents_a2a_gateway_people_seen` sample. Under `today` there is no gateway, and the field has no effect. The chart sets it from `platformAgent.telemetry.peopleSeen`, and refuses to render `false` against a served CRD that lacks the field, because `helm upgrade` does not update CRDs.
+- `peopleSeen` — whether the A2A gateway keeps its [people record](/kube-agents/concepts/chatops/#people-seen): one hashed key and a last-active time per person who writes on Google Chat, Slack or Discord, kept 30 days after their last turn. Defaults to `true`. `false` writes no key, deletes every key the record holds at the gateway's next start, and the gateway serves no `kubeagents_a2a_gateway_people_seen` sample. The chart sets it from `platformAgent.telemetry.peopleSeen`, and refuses to render `false` against a served CRD that lacks the field, because `helm upgrade` does not update CRDs.
 
 Optional, and omitting it is the point: with the field absent the operator discovers an in-cluster collector, falls back to GKE Managed OpenTelemetry when it cannot establish what the cluster has, and disables export altogether when discovery finds no collector (`otlpEndpointSource: None`). Setting it pins the endpoint and suppresses discovery. The full precedence ladder, the discovery order, and the Helm value that drives LiteLLM and the NetworkPolicy alongside this field are on [Deploy → Telemetry](/kube-agents/deploy/telemetry/#pointing-at-your-own-collector).
 
@@ -1156,11 +1595,14 @@ Configures the operator-generated egress `NetworkPolicy`.
 
 - `enabled` (bool, optional) — toggle operator-managed NetworkPolicy generation. Default `true` (unset
   means on). Setting `false` stops generation and deletes the policies the operator manages for this
-  agent: `<name>-gateway-netpol`, the `<name>-fqdn-netpol` `FQDNNetworkPolicy`, and the shared
-  `litellm-policy` (if LiteLLM is present). Deletions check ownership / managed labels first, so a
+  agent: `<name>-gateway-netpol`, the `<name>-fqdn-netpol` `FQDNNetworkPolicy`, the shared
+  `litellm-policy` (if LiteLLM is present). The gateway policy also carries the audit-report store's rule, which goes with it. Deletions check ownership / managed labels first, so a
   policy that the operator did not create survives. To opt only LiteLLM out of operator NetworkPolicy
   management while keeping the agent pod's policies managed, set the annotation
   `kubeagents.x-k8s.io/enable-litellm-network-policy: "false"` on the `PlatformAgent`. When opted out, the operator deletes any managed copy of `litellm-policy`, leaving LiteLLM unselected (fail-open) unless a replacement policy is provided and managed out-of-band.
+
+  With it off, an install's own policies over the gateway pod should also admit TCP `8700` from the
+  credential broker's pods alone: the audit-report store listener's port.
 
   **Upgrade note:** when upgrading from a chart version that shipped the static `litellm-policy`, Helm
   prunes the static policy on the first upgrade (unless the live object already carries
@@ -1219,28 +1661,80 @@ Configures the operator-generated egress `NetworkPolicy`.
 Annotations (`kubeagents.x-k8s.io/dns-cluster-ip` and `kubeagents.x-k8s.io/metadata-daemon-ip`) remain
 available as escape hatches and take precedence over `spec.networkPolicy`.
 
+## `spec.proxy`
+
+The outbound HTTP proxy, for an install whose traffic leaves the cluster through one. Set it through the chart value `platformAgent.proxy`, which also gives the same variables to LiteLLM and the GitHub token minter.
+
+```yaml
+spec:
+  proxy:
+    httpsProxy: http://proxy.corp.example:3128
+    httpProxy: http://proxy.corp.example:3128
+    noProxy: [".corp.example"]
+    egress:
+      - to: [{ cidr: "10.50.0.10/32" }]
+        ports: [{ protocol: TCP, port: 3128 }]
+    caBundleRef:
+      name: corp-proxy-ca
+```
+
+- `httpsProxy`, `httpProxy` (string, at least one) — the proxy URL for HTTPS and for plain HTTP requests: a scheme, a host (a name, an IPv4 address or a bracketed IPv6 address) and an optional port, with no path. A URL carries no credentials, because it is written into pod specs.
+- `noProxy` ([]string, optional, max 64 items) — further hosts that bypass the proxy: a host name, a domain suffix with a leading dot, an IP address or a CIDR block. The credential broker's Google Chat API client matches a host name or a leading-dot suffix only.
+- `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
+- `caBundleRef` (optional; needs `httpsProxy`) — the CA certificates of a proxy that re-signs HTTPS: `name` is a Secret in the agent's namespace, and `key` (default `ca.crt`) is the key that holds them in PEM.
+
+The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway, the Teams inbound receiver and `kube-proxy`. The chart sets them on LiteLLM and on the GitHub token minter. The agent container gets none.
+
+`NO_PROXY` always holds `localhost`, `127.0.0.1`, `::1`, `.svc`, `.cluster.local`, the metadata server (`metadata.google.internal`, `169.254.169.254`, `169.254.169.252`) and the Kubernetes API's Service address, so Workload Identity token requests and traffic to in-cluster names ending in `.svc` or `.cluster.local` never go to the proxy. `noProxy` adds to that list and cannot remove from it. An in-cluster host written as `<svc>` or `<svc>.<ns>` matches none of the defaults: list it in `noProxy`.
+
+List in `noProxy` a cluster's control plane too, the install's own cluster included, when it is on an address the proxy cannot reach, such as a private IP address: `kube-proxy` would otherwise send those requests to the proxy. `kube-proxy`'s traces follow the proxy variables too: a collector endpoint the install sets itself goes to the proxy set for its scheme (`httpProxy` for an `http://` endpoint) unless it matches `NO_PROXY`.
+
+A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The policies of the broker and `kube-proxy` limit no egress, and the agent Pod's policy gains nothing.
+
+The GitHub token minter's policy admits any address on port 443 and gains the same rules, written by the chart as given. The chart's values check holds `egress` to the rules the PlatformAgent holds it to, so a rule with no address, a range wider than the floor, or a bad port stops the install. Where the minter's policy is rendered, an IPv6 entry that starts with a zero group, the range of IPv4 addresses written in IPv6 form, stops the install too: write the IPv4 address.
+
+With `spec.proxy` set, no literal proxy entry in `spec.deployment.env` reaches the broker or the gateway. Without it, those entries pass as before.
+
+### A proxy that re-signs HTTPS
+
+Some proxies open each HTTPS request and answer it with a certificate their own CA signed. A pod that trusts only the public CAs refuses that certificate, so every request through such a proxy fails. `caBundleRef` names that CA:
+
+```bash
+kubectl -n kubeagents-system create secret generic corp-proxy-ca --from-file=ca.crt=corp-proxy-ca.pem
+```
+
+The credential broker with its exec tier, the A2A gateway, the Teams inbound receiver and `kube-proxy` then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM and the GitHub token minter. The agent container gets nothing. A host on `noProxy` that presents a public certificate keeps working.
+
+Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/kube-agents/deploy/web-console/) is on, the console cannot set or change `caBundleRef`.
+
+Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver, `kube-proxy`, LiteLLM and the GitHub token minter. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
+
+A forge that sets its own [`caBundleRef`](#specintegrationforges) keeps that CA for git on its host. Reached through the re-signing proxy, such a forge needs the proxy's CA in its own bundle too, or no `caBundleRef` of its own.
+
+The same holds for any host a client checks against that host's own CA. `kubectl` and `kube-proxy` check a cluster's control plane, reached by IP address, against the cluster's CA; that includes the install's own cluster. LiteLLM checks an `openai_compatible` model server that has its own `caBundleSecretRef` against that bundle. List such a host in `noProxy`, or exempt it from re-signing at the proxy.
+
 ## `spec.integration`
 
 Enables external integrations. Only the enabled ones need to be present.
 
-- **`googleChat`** — `enabled` (default `false`), `projectId`, `topicName`, `subscriptionName`, `allowedUsers`, `homeChannel`, `mode` (`default` or `debug`, default `default`), and `answerFeedback`. `answerFeedback` defaults to `true`; under `mode: next`, `false` hides the 👍/👎 buttons under answers and keeps no rating ([Answer feedback](/kube-agents/concepts/chatops/#answer-feedback)). When `enabled`, `projectId`, `topicName`, and `subscriptionName` are required (enforced by a CEL validation rule). Populated by the installer when Google Chat is enabled.
-- **`slack`** — `enabled` (default `false`), `botTokenSecretRef` and `appTokenSecretRef` (Secret refs, required when enabled), `allowedUsers`, `homeChannel`, `homeChannelName`, `homeChannelPolicy` (`auto` or `manual`; absent means `auto`), and `answerFeedback`. `answerFeedback` defaults to `true`; under `mode: next`, `false` hides the 👍/👎 buttons under answers and keeps no rating ([Answer feedback](/kube-agents/concepts/chatops/#answer-feedback)). `homeChannelPolicy` says whether the gateway may learn the home channel from the first mention ([`spec.integration.slack` under `mode: next`](#specintegrationslack-under-mode-next) has the rule). Populated by the installer when Slack is enabled. Under `mode: next` this field arms the A2A gateway's Slack backend instead of the legacy consumer; [`spec.integration.slack` under `mode: next`](#specintegrationslack-under-mode-next) says what that changes for the home channel, `allowedUsers`, and a multi-workspace install.
-- **`teams`** — `enabled` (default `false`), `appIdSecretRef` and `appPasswordSecretRef` (Secret refs, required when enabled), `tenantId`, `allowedUsers`, `allowAllUsers`, `homeChannel`, `homeChannelName`, and `adaptiveCards` (default `true`). Set when the Microsoft Teams integration is enabled.
+- **`googleChat`** — `enabled` (default `false`), `projectId`, `serviceAccountEmail`, `topicName`, `subscriptionName`, `allowedUsers`, `homeChannel`, `homeChannelPolicy` (`auto` or `manual`; absent means `auto`), `mode` (`default` or `debug`, default `default`), and `answerFeedback`. `serviceAccountEmail` optionally names a Google service account in `projectId` that the credential broker impersonates for Chat API calls and Pub/Sub pulls when the Chat project differs from the agent's project. `answerFeedback` defaults to `true`; `false` hides the 👍/👎 buttons under answers and keeps no rating ([Answer feedback](/kube-agents/concepts/chatops/#answer-feedback)). `homeChannelPolicy` says whether the gateway may learn the home space from the first mention ([`spec.integration.slack` on the A2A gateway](#specintegrationslack-on-the-a2a-gateway) has the rule). When `enabled`, `projectId`, `topicName`, and `subscriptionName` are required (enforced by a CEL validation rule). Populated by the installer when Google Chat is enabled.
+- **`slack`** — `enabled` (default `false`), `botTokenSecretRef` and `appTokenSecretRef` (Secret refs, required when enabled), `allowedUsers`, `homeChannel`, `homeChannelName`, `homeChannelPolicy` (`auto` or `manual`; absent means `auto`), and `answerFeedback`. `answerFeedback` defaults to `true`; `false` hides the 👍/👎 buttons under answers and keeps no rating ([Answer feedback](/kube-agents/concepts/chatops/#answer-feedback)). `homeChannelPolicy` says whether the gateway may learn the home channel from the first mention ([`spec.integration.slack` on the A2A gateway](#specintegrationslack-on-the-a2a-gateway) has the rule). Populated by the installer when Slack is enabled. This field arms the A2A gateway's Slack backend, with or without `googleChat`; [`spec.integration.slack` on the A2A gateway](#specintegrationslack-on-the-a2a-gateway) says what that changes for the home channel, `allowedUsers`, and a multi-workspace install.
+- **`teams`** — `enabled` (default `false`), `appIdSecretRef` and `appPasswordSecretRef` (Secret refs, required when enabled), `tenantId`, `allowedUsers`, `allowAllUsers`, `homeChannel`, `homeChannelName`, `adaptiveCards` (default `true`), and `inbound.enabled` (default `false`; needs `tenantId`, which the CRD enforces). `backend` (`gateway` or `hermes`; unset reads as `gateway`, or as `hermes` where the operator runs with `A2A_TEAMS_BACKEND=false`) names what serves Teams, and `answerFeedback` (default `true`) draws 👍 and 👎 under answers. Set when the Microsoft Teams integration is enabled.
 - **`forges`** — the forges the agent talks to, up to 16. Each entry has a `name` (required; a DNS label that `repositories` refer to it by, unique in the list), a `provider` (`github`, `gitlab`, `gitea`, `bitbucket` or `bitbucket-datacenter`), and, with rules that depend on the provider, `host`, `scheme`, `port`, `namespace`, `credentialsRef`, `caBundleRef` and `identity`. [`spec.integration.forges`](#specintegrationforges) has each field's rules, the one-GitHub-host rule, and what the credential broker does with the Secrets.
-- **`repositories`** — the repositories the operator registers, up to 64. Each entry has a `forge` (required; the `name` of an entry in `forges`), `repository` (required; up to 2048 characters), an optional `namespace` of its own that overrides the forge's, and a `role` (required): `gitops` for the repository the agent publishes its own changes to, at most one; `managed` for another repository it may change; `context` for one it only reads. [`spec.integration.repositories`](#specintegrationrepositories) has the accepted spellings, the refusals, and what the operator writes to the `<agent>-gitops-state` ConfigMap.
+- **`repositories`** — the repositories the operator registers, up to 64. Each entry has a `forge` (required; the `name` of an entry in `forges`), `repository` (required; up to 2048 characters), an optional `namespace` of its own that overrides the forge's, and a `role` (required): `gitops`, at most one, for the repository that gets the fleet audit's ledger issue and fix pull requests; `managed`, any number, for another repository the agent may change through pull requests; `context`, any number, for one it only reads. [Repository roles](/kube-agents/concepts/declarative-workflow/#repository-roles) compares the three. [`spec.integration.repositories`](#specintegrationrepositories) has the accepted spellings, the refusals, and what the operator writes to the `<agent>-gitops-state` ConfigMap.
 - **`repositories[].baseBranch`** — on a `gitops` or `managed` entry, the branch every pull request (a merge request on GitLab) onto that repository must target; absent means the repository's own default branch. [`spec.integration.repositories[].baseBranch`](#specintegrationrepositoriesbasebranch) says what the credential broker does with it and the spellings the schema accepts.
 - **`github`** — deprecated alias for one forge with `provider: github`: `org` is its `namespace` and `gitRepo`, when set, is one `gitops` repository on it; the two resolve identically. Set `forges`/`repositories` or `github`, not both; a resource setting both is refused by a CEL rule on the CRD and by the webhook.
 
-  This is still the spelling `install.sh` and the `full-install` Terraform composition write for a github.com install (a GitLab or GitHub Enterprise Server install writes `forges`/`repositories`; see [GitLab as the GitOps forge](/kube-agents/install/gitlab/)). The Helm chart renders one GitHub forge with no `credentialsRef`, no `caBundleRef`, no host other than a spelling of github.com, and at most one repository, the `gitops` one, with no namespace of its own, this way whichever values key set it, because `helm upgrade` does not update CRDs and an older CRD would prune `forges`.
+  This is still the spelling `install.sh` and the `full-install` Terraform composition write for a github.com install (a GitLab, Bitbucket or GitHub Enterprise Server install writes `forges`/`repositories`; see [GitLab as the GitOps forge](/kube-agents/install/gitlab/) and [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/)). The Helm chart renders one GitHub forge with no `credentialsRef`, no `caBundleRef`, no host other than a spelling of github.com, and at most one repository, the `gitops` one, with no namespace of its own, this way whichever values key set it, because `helm upgrade` does not update CRDs and an older CRD would prune `forges`. To register more repositories on such an install, see [Adding repositories to a github.com install](#adding-repositories-to-a-githubcom-install).
 
   It does so only where the forge declares a namespace or the repository, and the repository is one the operator would accept for GitHub: `name`, `owner/name`, or an `http(s)://`, `ssh://` or `git://` URL, a schemeless host or an scp remote on `github.com`, `www.github.com` or `ssh.github.com`, with no port, naming `owner/name`. A repository the operator would refuse renders as the lists, so the refusal names the entry that was written. A repository that sets `baseBranch` renders as the lists too, since the alias has no place for it.
 
 :::caution[Upgrade note: non-GitHub repository rejection]
-Upgrading to an operator that accepts `provider: gitlab` or `provider: gitea` needs the CRD from the same release applied first: `helm upgrade` does not update CRDs, an older CRD's enum refuses the newer providers, and the chart fails the render with that message when it can read the installed CRD.
+Upgrading to an operator that accepts `provider: gitlab`, `provider: gitea`, `provider: bitbucket` or `provider: bitbucket-datacenter` needs the CRD from the same release applied first: `helm upgrade` does not update CRDs, an older CRD's enum refuses the newer providers, and the chart fails the render with that message when it can read the installed CRD.
 
 Earlier operator versions passed arbitrary `https://` and `http://` URLs through to `CleanRepoURLWithOrg` without host validation. A repository now has to sit on a host its forge's provider serves — for `provider: github`, `github.com`, `www.github.com` or `ssh.github.com`, or the forge's declared GitHub Enterprise Server host. A forge at a host other than github.com must name its `provider`: the CRD refuses one without it, and the field has no default any more. A CRD of an earlier release stored `provider: github` on a forge written without one, so before you upgrade, check that every forge at a host other than github.com names the provider you mean. A forge written for a GitLab instance that way now reads as a GitHub Enterprise Server forge.
 
-Existing `PlatformAgent` resources pointing at another forge reconcile into `phase: Degraded` with condition `Reason: InvalidGitRepoURL`, and subsequent updates to those resources are rejected at admission by the validating webhook, where it is enabled, until the `spec.integration.repositories` entry — or the deprecated `spec.integration.github.gitRepo` — is corrected or removed. A repository on GitLab, Gitea or Bitbucket needs a forge of that provider with a `credentialsRef`, named in the entry's `forge`. See the `forges` field above, [GitLab as the GitOps forge](/kube-agents/install/gitlab/) for `install.sh`'s way of doing it, and [Gitea as the GitOps forge](/kube-agents/install/gitea/) for self-managed Gitea.
+Existing `PlatformAgent` resources pointing at another forge reconcile into `phase: Degraded` with condition `Reason: InvalidGitRepoURL`, and subsequent updates to those resources are rejected at admission by the validating webhook, where it is enabled, until the `spec.integration.repositories` entry — or the deprecated `spec.integration.github.gitRepo` — is corrected or removed. A repository on GitLab, Gitea or Bitbucket needs a forge of that provider with a `credentialsRef`, named in the entry's `forge`. See the `forges` field above, [GitLab as the GitOps forge](/kube-agents/install/gitlab/) and [Bitbucket as the GitOps forge](/kube-agents/install/bitbucket/) for `install.sh`'s way of doing it, and [Gitea as the GitOps forge](/kube-agents/install/gitea/) for self-managed Gitea.
 :::
 
 :::caution[Upgrade note: repository spellings no longer rescued]
@@ -1255,33 +1749,35 @@ Earlier operator versions also rewrote four malformed GitHub spellings into a wo
 
 See [`k8s-operator/api/v1alpha1/platformagent_types.go`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/api/v1alpha1/platformagent_types.go) for the exact struct definitions.
 
-### `spec.integration.slack` under `mode: next`
+### `spec.integration.slack` on the A2A gateway
 
-Under `mode: next` the `slack` field arms the A2A gateway's Slack backend instead of the legacy consumer (the credential broker's Socket Mode relay and the Hermes slack platform are not rendered), unless `googleChat` is enabled too, which holds the gateway and leaves Slack on the legacy path.
+The `slack` field arms the A2A gateway's Slack backend; the credential broker's Socket Mode relay and the Hermes slack platform are not rendered. With `googleChat` enabled too, one gateway serves both platforms. The operator names both in the agent's `A2A_NOTIFY_CONVERSATIONS`, and in `A2A_NOTIFY_PLATFORM` each one whose `homeChannel` is set. The agent adds a platform whose channel the gateway learned. With no home channel anywhere, it sends home posts to both, and the gateway keeps each platform's posts for its digest.
 
-Whichever backend is armed, under `mode: next` the operator renders an empty ConfigMap `<agent>-home-channel` beside the gateway, a Role rule that lets the gateway read and patch that one object, and the gateway env `A2A_SLACK_HOME_POLICY`, `A2A_HOME_CHANNEL_RECORD`, `A2A_SELF_IMAGE` and, with Slack on the gateway, `A2A_HOME_CHANNEL_LEARN`, for `homeChannelPolicy`.
+Whichever backend the stack holds, the operator renders an empty ConfigMap `<agent>-home-channel` beside the gateway and a Role rule that lets the gateway read and patch that one object. With Slack or Google Chat on the gateway, it also renders the gateway env `A2A_HOME_CHANNEL_RECORD`, `A2A_SELF_IMAGE` and `A2A_HOME_CHANNEL_LEARN`, and each platform's `homeChannelPolicy` as `A2A_SLACK_HOME_POLICY` or `A2A_GCHAT_HOME_POLICY`.
 
-**The learned home channel.** Under `mode: next` with `homeChannel` empty and `homeChannelPolicy` `auto`, the gateway makes the channel of the first top-level mention of the agent in a channel the home channel. It checks the channel first: a channel id, not a direct message, not archived, not shared through Slack Connect, and the app a member. It writes the channel to the `<agent>-home-channel` ConfigMap, which the operator renders empty beside the gateway with a Role rule that lets the gateway read and patch that one object. The gateway env `A2A_SLACK_HOME_POLICY`, `A2A_HOME_CHANNEL_RECORD`, `A2A_SELF_IMAGE` and `A2A_HOME_CHANNEL_LEARN` carry the contract.
+**The learned home channel.** With `homeChannel` empty and `homeChannelPolicy` `auto`, the gateway makes the channel of the first top-level mention of the agent in a channel the home channel. It checks the channel first: a channel id, not a direct message, not archived, not shared through Slack Connect, and the app a member. It writes the channel to the `<agent>-home-channel` ConfigMap, which the operator renders empty beside the gateway with a Role rule that lets the gateway read and patch that one object. The gateway env `A2A_SLACK_HOME_POLICY`, `A2A_HOME_CHANNEL_RECORD`, `A2A_SELF_IMAGE` and `A2A_HOME_CHANNEL_LEARN` carry the contract.
 
-The operator projects the admitted channel (`homeChannel` when set, else the record) into the `<agent>-chat-home` ConfigMap, one key `slack_home`. It mounts that ConfigMap as a read-only directory in the agent pod and the gateway pod. Both read the file where it is mounted, within about a minute of a change, and no pod restarts for a learn. An agent image older than the operator reads env only and never sees a learned channel: keep the agent image at the operator's release.
+The operator projects the admitted channel (`homeChannel` when set, else the record) into the `<agent>-chat-home` ConfigMap, one key per platform: `slack_home` and `gchat_home`. It mounts that ConfigMap as a read-only directory in the agent pod and the gateway pod. Both read the file where it is mounted, within about a minute of a change, and no pod restarts for a learn. An agent image older than the operator reads env only and never sees a learned channel: keep the agent image at the operator's release.
 
 It admits a recorded channel under policy `auto` when the value is a channel id and no refusal is recorded beside it, and clears `HomeChannelUnset` then. Otherwise the condition says why: the policy is `manual`, the recorded value is not a channel id, or the gateway refused the channel (archived, shared through Slack Connect, the app not a member, a direct or group direct message). A hand edit of the record carries the same trust as the field, and the gateway checks the channel before each post: one Slack refuses is recorded as refused, the condition names it, and the next mention replaces it.
 
 `manual` turns the learn off. A set `homeChannel` wins; the learned channel stays in the record, so clearing the field returns to it. An allowed member moves the learned channel from the app's Home tab; the record keeps who moved it and when, and picking the previous channel there moves it back. To forget it, delete the ConfigMap: the operator re-creates it empty and the next mention learns again.
 
-**The home channel.** Under `next` the gateway also carries `homeChannel` and posts the agent's proactive messages into that channel and nowhere else, as new threads there or as replies on them. Those are the alerts, the scheduled reports, and the fleet audit's Block Kit report card without its buttons. It must be a channel ID (`C...`, or `G...` for a private channel). With it unset and no learned channel admitted, or with it malformed, the agent posts nothing to Slack unprompted; unset with no learned channel admitted, the CR carries the `HomeChannelUnset` condition.
+**The learned Google Chat home space.** `spec.integration.googleChat` follows the same rule with its own `homeChannelPolicy`, its own keys in the record (`gchat`, `gchat.setBy`, `gchat.setAt`, `gchat.refused`) and its own projected file, so an install with both platforms keeps two home channels. The candidate is the first top-level mention of the agent in a named space; a direct message or a group chat never is. The gateway checks the space with the Chat app's own credentials: a space name, the app a member, and no people outside the organization admitted. A refused space is recorded and `HomeChannelUnset` names the reason.
+
+Google Chat has no Home tab, so a learned space moves only by setting `homeChannel` or by removing its `gchat` keys from the ConfigMap. Both platforms share that ConfigMap, so deleting it forgets both learned homes.
+
+**The home channel.** The gateway also carries `homeChannel` and posts the agent's proactive messages into that channel and nowhere else, as new threads there or as replies on them. Those are the alerts, the scheduled reports, and the fleet audit's Block Kit report card without its buttons. It must be a channel ID (`C...`, or `G...` for a private channel). With it unset and no learned channel admitted, or with it malformed, the agent posts nothing to Slack unprompted; unset with no learned channel admitted, the CR carries the `HomeChannelUnset` condition.
 
 A kanban card's report back to the Slack conversation that asked for it is not a proactive post: the gateway serves it with `homeChannel` unset too, though not with a malformed one, which leaves the gateway's notify route off altogether.
 
-**Who is admitted.** `allowedUsers` applies on the gateway as it does on the legacy path, as Google Chat's does: an absent list (or a single empty string) admits every member, any other list admits only the member IDs it names, matched exactly. A plain ID names a member of the install's own workspace. Under `next`, an entry `T…:U…` (a workspace ID, a colon, a member ID) admits that member of another workspace in a Slack Connect channel; nothing else admits one, an absent list included.
+**Who is admitted.** `allowedUsers` applies on the gateway as Google Chat's does: an absent list (or a single empty string) admits every member, any other list admits only the member IDs it names, matched exactly. A plain ID names a member of the install's own workspace. An entry `T…:U…` (a workspace ID, a colon, a member ID) admits that member of another workspace in a Slack Connect channel; nothing else admits one, an absent list included.
 
 The gateway's `user_id` principal map, the `a2a-slack-principal-map` Secret, is optional, mounted when present and read when the gateway starts. It does not admit anyone: a member the list admits and the map names is attributed by the mapped identity, one the map does not name by their Slack member id, and a member the list does not admit is refused whatever the map says. A member of another workspace posting in a Slack Connect channel shared with the install's is served only when the list names them as `T…:U…`. That Secret is the whole map: the `principal-map` ConfigMap is not mounted on a Slack gateway, so adding a Slack user to it admits no one.
 
-**One workspace.** A multi-workspace install, whose bot-token Secret holds the legacy broker's comma-separated list of tokens, must stay on `mode: today`: the gateway takes one workspace's token. The operator does not check, because it arms on the CR alone. So an install already on `next` with a list token loses Slack when it upgrades to an operator that arms the gateway, with nothing in the CR's `.status` to say why (the gateway pod's log carries the cause), and gets it back only by switching the Secret to a single workspace's bot token or the install back to `today`.
+**One workspace.** The gateway serves one Slack workspace: install one bot token from one workspace, or turn Slack off. A multi-workspace install, whose bot-token Secret holds the legacy broker's comma-separated list of tokens, cannot keep that list, with or without Google Chat. The operator does not check, because it arms on the CR alone. So an install with a list token loses Slack when it upgrades to an operator that arms the gateway. After two usage polls the CR reports `SlackConnected=False` (`ConnectionFailed`) and `Degraded=True` (`SlackConnectionFailed`), while the gateway pod's log carries the `invalid_auth` error. Slack returns once the Secret holds one workspace's bot token.
 
-The installer checks before it applies: `install.sh` and a full `upgrade.sh` refuse a `next` apply that hands Slack to the gateway with a token list, an email in `allowedUsers`, or a `homeChannel` that is not a channel ID ([when an upgrade is refused](/kube-agents/install/upgrade/#when-an-upgrade-is-refused)). `upgrade.sh`'s operator and harness re-tags, a full upgrade onto a release that predates the check, and changes made outside the installer skip it.
-
-**Version skew.** On version skew (a `spec.mode` this operator does not recognise) a `next` install's Slack is consumed twice until the operator is upgraded: the frozen gateway keeps its own connection and the legacy consumer renders again. Slack delivers each event to one of them, and both admit by the same list, so a sender of the install's own workspace whom the list admits is answered whichever receives the event. A member of another workspace is answered by the legacy consumer when a plain entry admits them, and by the gateway only when a `T…:U…` entry names them, so which form works depends on which consumer receives the event. Google Chat goes to the legacy consumer alone in that case.
+The installer checks before it applies: `install.sh` and a full `upgrade.sh` refuse an apply that hands Slack to the gateway (Slack on, with or without Google Chat) with a token list, an email in `allowedUsers`, or a `homeChannel` that is not a channel ID ([when an upgrade is refused](/kube-agents/install/upgrade/#when-an-upgrade-is-refused)). `upgrade.sh`'s operator and harness re-tags, a full upgrade onto a release that predates the check, and changes made outside the installer skip it.
 
 ### `spec.integration.forges`
 
@@ -1355,7 +1851,7 @@ The fleet audit does not need `--repo`, because the operator also writes the val
 
 An existing entry counts as present when it names the same repository on `github.com` in another spelling — a `.git` suffix, a remote, a run of `/` after the host — but not in another case, since the agent's `--repo` checks compare the spelling (so the declared spelling is added beside it). Nor does it count on `www.github.com` or `ssh.github.com`, with or without a scheme, nor under a `type` other than the forge's provider, nor in a spelling with two `@`, nor one over 256 characters, since the agent reads none of those. Reconciliation only adds, and keeps every existing entry as written, so removing a repository means removing it from the CR _and_ editing the ConfigMap.
 
-**The two lists.** `managed_repos` is read-write. `context_repos` names repositories the agent reads for declared intent — a Terraform repository an audit consults before it reports a posture as a finding — and never writes to; an administrator may also add entries to it by hand.
+**The two lists.** `managed_repos` is read-write. `context_repos` names repositories the agent reads and never writes to. An audit consults them for declared intent before it reports a posture as a finding. A diagnosis reads them to find the file that defines a value when the fix is not in a managed repository ([Write scope shapes a diagnosis](/kube-agents/concepts/declarative-workflow/#write-scope-shapes-a-diagnosis)). An administrator may also add entries to it by hand.
 
 An entry may add `"ref": "<branch>"` to read a branch other than the remote's default. A `ref` is kept when it is made of letters, digits, `.`, `_`, `/`, `-` and, after the first character, `@`, and passes git's branch-name rules (no `..`, `@{`, `//` or `.lock` component, no leading `-`).
 
@@ -1366,6 +1862,52 @@ Any other, an empty string, a JSON `null` or a value that is not a string (a num
 The credential broker's repository gate reads every typed entry, keyed by its `type`, host and path, so an entry counts only for the forge whose provider it names.
 
 Each same-organization `context_repos` entry gets a read-only (`contents: read`) token minter policy, so a private context repository is readable through the credential broker's `snapshot` read, provided the GitHub App is installed on it — see [Read-only tokens for context repositories](/kube-agents/deploy/token-minter/#read-only-tokens-for-context-repositories). On a `gitlab` forge, a private context repository is readable the same way when the forge's Secret holds `read-token` — see [Private context repositories](/kube-agents/install/gitlab/#private-context-repositories). Nothing that writes consults the key: a context repository stays refused by every version-control verb but `capabilities` and `snapshot`.
+
+### Adding repositories to a github.com install
+
+An install that `install.sh` made for github.com has the deprecated `github` block: the installer writes `org` and `gitRepo` from `GITOPS_ORG` and `GITOPS_REPO`. To register more repositories, move to `forges` and `repositories`, and clear the `github` block in the same change. If the lists are added and the block still has a value, the chart stops the upgrade with this message:
+
+```text
+set platformAgent.integration.forges and repositories, or platformAgent.integration.github, not both
+```
+
+Set `org` and `gitRepo` to empty strings beside the two lists. The chart then renders the lists and no `github` key:
+
+```yaml
+platformAgent:
+  integration:
+    github:
+      org: ""
+      gitRepo: ""
+    forges:
+      - name: github
+        provider: github
+        namespace: my-org
+    repositories:
+      - forge: github
+        repository: infra
+        role: gitops
+      - forge: github
+        repository: app-one
+        role: managed
+      - forge: github
+        repository: runbooks
+        role: context
+```
+
+The list must hold the GitOps repository with `role: gitops`. The lists do not take it from the block that you cleared.
+
+On an install made with `install.sh`, the installer writes the `github` block itself, so put these keys in the `TF_VAR_extra_helm_values` line in `install.env`, which a full-mode `install.sh` or `upgrade.sh` run applies. `install.env` holds one such line, so if it already has a `platformAgent` key, put `integration={...}` inside that key ([Operator settings](/kube-agents/install/quickstart-gke/#operator-settings) says how the line works):
+
+```bash
+TF_VAR_extra_helm_values='{platformAgent={integration={github={org="",gitRepo=""},forges=[{name="github",provider="github",namespace="my-org"}],repositories=[{forge="github",repository="infra",role="gitops"},{forge="github",repository="app-one",role="managed"},{forge="github",repository="runbooks",role="context"}]}}}'
+```
+
+On a bare Helm install, set the block in your values file. If a file of your own sets `github`, you can remove those keys there instead of emptying them.
+
+Every repository in the list must be in one GitHub organization, the one where the GitHub App is installed: see [Single-organization scoping boundary](/kube-agents/deploy/token-minter/#single-organization-scoping-boundary). The operator skips a repository in another organization when it writes the token minter policies, so the agent gets no token for it.
+
+The operator only adds list entries to the `<agent>-gitops-state` ConfigMap: to remove a repository, remove it from the list, apply that change, and only then remove its entry from the `managed_repos` or `context_repos` key, or the operator adds it again.
 
 ### `spec.integration.repositories[].baseBranch`
 
@@ -1386,10 +1928,9 @@ So each base has one spelling, the one the broker targets and protects. Changing
 The operator writes observed state to the `status` subresource; [PlatformAgent fields → Status](/kube-agents/operator/platformagent-fields/#status) lists every field with its type. How the `usage` counters are produced, where `inference` comes from, and what each condition reports, follows.
 
 `usage.toolExecutionsTotal`, `usage.toolExecutionsBlockedTotal`, `usage.eventsIngestedTotal`, `usage.sessionsTotal`, `usage.chatSessionsTotal`, `usage.remediationsProposedTotal`,
-`usage.chatMessagesInboundTotal`, `usage.brokerFailuresTotal`, `usage.chatTurnsErroredTotal`, `usage.backgroundTasksGaveUpTotal`, `usage.negativeFeedbackTotal`,
-`usage.lastActiveTime`, `usage.lastHumanActiveTime`, the two cluster gauges and the proposal, people and origin readings are produced by the operator, on the leader and off the reconcile path. Every five
-minutes it reads the credential broker's, the event watcher's, the chat plugin's and, on a `next`
-install, the A2A gateway's metrics listeners over the pod network, folds the counter series into totals it keeps with their per-pod baseline in the
+`usage.chatMessagesInboundTotal`, `usage.brokerFailuresTotal`, `usage.chatTurnsErroredTotal`, `usage.backgroundTasksGaveUpTotal`, `usage.negativeFeedbackTotal`, `usage.positiveFeedbackTotal`, `usage.autonomousNegativeFeedbackTotal`, `usage.autonomousPositiveFeedbackTotal`,
+`usage.lastActiveTime`, `usage.lastHumanActiveTime`, the two cluster gauges and the proposal, people and origin readings are produced by the operator, on the leader and off the reconcile path. So are the three inference totals, `usage.inputTokensTotal`, `usage.outputTokensTotal` and `usage.spendMicrosUSDTotal`. Every five
+minutes it reads the credential broker's, the event watcher's, the chat plugin's, LiteLLM's and the A2A gateway's metrics listeners over the pod network, folds the counter series into totals it keeps with their per-pod baseline in the
 `<name>-usage-counters` ConfigMap, so the counters stay monotonic across pod, process and operator
 restarts, and patches the status only when it is behind.
 
@@ -1424,9 +1965,11 @@ sweep.
 
 The people reading (`peopleSeen7d`, `peopleSeen30d`) comes from the A2A gateway: the distinct
 people who wrote on a chat platform it serves in the last 7 and 30 days, the largest count across
-gateway pods. The operator reads it only while the install renders the A2A stack under `spec.mode: next` and no chat
-platform the install enables is served through Hermes: Google Chat or Slack on its legacy consumer,
-or Teams. Otherwise both fields are absent.
+gateway pods. The operator reads it only while no chat
+platform the install enables is served through Hermes, that is, Microsoft Teams on the
+Hermes path (`spec.integration.teams.backend: hermes`, or the operator's `A2A_TEAMS_BACKEND=false`
+with no backend named). While the gateway serves Teams every enabled
+platform is the gateway's, and the reading is present. Otherwise both fields are absent.
 
 A poll that reads no gateway body carrying both
 windows is a miss, and so is a poll that finds no running gateway pod. The second miss in a row
@@ -1448,9 +1991,10 @@ The origins reading (`proposalsFromChat`, `proposalsFromConsole`, `proposalsFrom
 `proposalsFromIssue`, `proposalsFromOther`) comes from the chat plugin's proposals ledger: the pull
 requests the agent opened and the forge confirmed, counted by the origin of the work that started
 each. The operator reads it on the gateway pod's chat metrics listener, summed over the chat
-platform. The reading is present when all nine origins resolve; the plugin serves every origin,
-zero included, from its first ledger read. Until then, and while the served CRD predates them, the
-nine fields are absent.
+platform. The reading is present when all nine origins resolve and the plugin's read age, when the body
+carries it, is not above two poll intervals; the plugin serves every origin, zero included, from its
+first ledger read. Until then, and while the served CRD predates them, the nine fields are absent. A
+ledger that stops answering therefore clears them about twenty minutes later.
 
 A poll that reads no body with all nine is a miss, and the second miss in a row clears them. A 0 is
 a reading, and none of the nine moves `lastActiveTime` or `lastHumanActiveTime`. A proposal the
@@ -1467,6 +2011,10 @@ that carries `config.yaml`. It takes the `litellm_params.model` of the `model_li
 its first `/`. A Vertex AI endpoint path (`projects/…`) or a Bedrock ARN keeps its resource id only,
 so no project id, region or account id is written; every other name is kept as typed, an
 organisation prefix such as `meta-llama/` included.
+
+`inference.reasoningEffort` is the `reasoning_effort` on the same entry, as typed (the chart writes
+`litellm.reasoningEffort` there). It is absent when the entry states none, so the model thinks at
+its own default.
 
 The pair is written whole or not at all. Both fields are absent when the namespace has no LiteLLM
 config, when the `litellm` Deployment mounts none, or when the default model has no provider or no
@@ -1486,11 +2034,15 @@ operator notices from the write's echo, stops treating the missing field as a ch
 minutes at a time, and lands it once this release's CRD is applied: within five minutes on a quiet
 install, at once when the Ready status update next writes for any other reason. The other status
 writers carry the field through as they read it, so a pass that ends `Degraded` lands nothing new.
-`inference` follows the same rule under a served CRD that predates it.
+`inference`, `resolvedUniverseDomain` and `universeDomainSource` follow the same Ready-writer and
+five-minute reprobe rule under a served CRD that predates them.
+
+A served CRD from before `inference.reasoningEffort` keeps the provider and model and drops the
+effort until it is applied.
 
 `profileSubmitMaxAgeSeconds` is the live `PROFILE_SUBMITS` stream's max age, as the A2A
 provision Job last read it, when it is longer than this release creates the stream with (`0` is no
-age limit). Provisioning never edits an existing stream, so a stream created by an older release
+age limit). Provisioning never changes an existing stream's max age, so a stream created by an older release
 with a longer max age, or edited by hand, keeps its own. The dispatch config's submit retention is
 the longer of the two, so a finished task's tombstone outlives its submission, up to a year: a
 stream with no age limit, or one longer than a year, gets a year.
@@ -1504,57 +2056,104 @@ and the retention stays this release's own until the CRD is applied.
 The counters and the two times land through the poller above, which consults the same five-minute
 record. Under a served CRD that predates `status.usage` they accumulate in the
 `<name>-usage-counters` ConfigMap and land with the first patch after this release's CRD is
-applied. Under a served CRD at a previous schema, which has `status.usage` without the fields added
+applied.
+
+Under a served CRD at a previous schema, which has `status.usage` without the fields added
 later (the two cluster gauges, the proposal readings, the people readings, the origin readings, `chatMessagesInboundTotal`,
 `toolExecutionsBlockedTotal`, `brokerFailuresTotal`, `chatTurnsErroredTotal`,
-`backgroundTasksGaveUpTotal`, `negativeFeedbackTotal`, `chatSessionsTotal` and `lastHumanActiveTime`), the first-schema
+`backgroundTasksGaveUpTotal`, `negativeFeedbackTotal`, `positiveFeedbackTotal`, the two autonomous feedback totals, `chatSessionsTotal`, the three inference totals and `lastHumanActiveTime`), the first-schema
 counters keep landing and the newer fields are probed again every five minutes until this
 release's CRD is applied. `storageStatus.capacityBytes` and `freeBytes` follow the same rule under
 a served CRD that predates them.
 
 `effectiveSizingTier` is the tier the operator last rendered the three sized containers at,
 `small`, `medium` or `fleet`, written before the render on every pass that reaches it, whatever
-status the pass ends on. Under [`spec.deployment.sizingProfile`](#specdeployment) `auto` it is also
-the latch: the tier rises from it with the cluster count. It is stepped back one tier when
-admission refuses the pod a step recreated, and the `SizingCappedByQuota` condition then names the
-quota. Under an explicit profile it repeats that profile.
+status the pass ends on. Under [`spec.deployment.sizingProfile`](#specdeployment) `auto`, it tracks
+the active tier across cluster-count floor promotions, utilization-triggered promotions and
+step-downs, and step-backs on quota or `SurgeUnschedulable` rollbacks, recording the `SizingCappedByQuota`
+condition when capped. Under an explicit profile it repeats that profile.
 
-Under a served CRD that predates the field, the five-minute rule above applies. The operator
-notices the pruning from the write's echo, and writes and logs the tier once per interval rather
-than on every pass. It renders `auto` at `small`, since the latch cannot be stored, and lands the
-field with the first probe after this release's CRD is applied.
+`status.sizing` records the proactive utilization state under `sizingProfile`: `activeTier`,
+`desiredTier`, `trigger` (`cluster-count`, `utilization`, `both`, or `manual`), sustain timers
+(`scaleUpSustainedSince` and `scaleDownSustainedSince`), `lastTransitionTime`, and the peak
+reading (`lastObservedPeakPct`, `lastObservedDimension`, `lastObservedWorkload`).
 
-These condition types appear in `conditions`; only `Ready` is always present:
+Under a served CRD that predates `effectiveSizingTier` or `status.sizing`, the five-minute rule above applies. The operator
+notices the pruning from the write's echo, and writes and logs once per interval rather
+than on every pass. Under `effectiveSizingTier` pruning it renders `auto` at `small`; under `status.sizing` pruning,
+the cached `status.sizing` state (including transition and sustain timestamps) is held in memory between 5-minute probes until the updated CRD is applied.
 
-| Type                       | Written                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Ready`                    | Always                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Tracks `phase`; its `reason` and `message` carry whatever the reconcile is waiting on, including the reasons that park `phase: Degraded` (`RuntimeClassNotFound`, `ShellSandboxCannotBeDisabled`, `ForbiddenVolumeMount`, `EgressAllowlistRefused`, `ModeNotRecognized`, `ShellSandboxKeysMissing`, and under `mode: next` `A2AProvisionFailed`). [What `Ready` reports](#what-ready-reports) says what the last three mean and how a failed provisioning Job is cleared.                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| `Degraded`                 | Only while degraded                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Something in the spec, cluster state, or operator install cannot be honoured. `Reason` is one of `InvalidGitRepoURL`, `CorruptManagedRepos`, `MinterPruningHeld`, `InvalidCredentialProxyResources`, `InvalidAgentAPIAuthResources`, `InvalidShellSandboxResources` or `RBACIncomplete`; [What `Degraded` reports](#what-degraded-reports) says what each means. The refusals above ride the `Ready` condition instead of this one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `BusCredentialsReady`      | Under `mode: next`, and while a callout Deployment exists                                                                                                                                                                                                                                                                                                                                                                                                                 | Whether every replica the callout Deployment asks for is ready, and therefore both serving an identity map and attached to the bus. `Reason: CalloutServing` (`True`), `CalloutUnavailable`, or `CalloutAbsent`. The operator's own gates do not read it, and it reads `False` with `1 of 2 replicas ready` while the gateway exists and dispatches; [What `BusCredentialsReady` reports](#what-buscredentialsready-reports) has the gate it differs from and when it is removed.                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `A2AIdentityMapApplied`    | Under `mode: next`, once the operator renders an identity map                                                                                                                                                                                                                                                                                                                                                                                                             | Whether the auth callout took the identity map this operator rendered, read from every Ready callout pod's `/status` by pod IP, again every 30 seconds while unsettled. `True`, `Serving`: every Ready pod answered and serves it. `False`, `Refused`: a pod refused it and serves its previous map, which can be wider; the message quotes the refusal. `False`, `Pending`: a pod is still on an older map or mid-way through its shards. `Unknown`, `StatusUnreadable`: a Ready pod didn't answer and may hold a refusal, so turning to it is a Warning event (a NetworkPolicy on the callout must admit the operator). `Unknown`, `NoReadyCallout`: no pod is Ready. Removed when the A2A stack is off.                                                                                                                                                                                           |
-| `A2AGateway`               | Under `mode: next`, only on an install upgraded from an operator that ran the A2A gateway at zero replicas for want of a chat backend: from the pass that scales it back to one replica until that replica is ready. Written and cleared by every pass that renders the stack, whichever phase it ends on (`Ready`, `Provisioning`, or `Degraded` for `A2AProvisionFailed` and `ShellSandboxKeysMissing`), so only a pass that stops before rendering leaves it as it was | `status: False`, `Reason: WaitingForReplica`. Every `mode: next` install runs the A2A gateway, on the console door alone when no chat backend is configured. After the upgrade the next pass renders it at one replica, `Ready` waits on it, and the condition clears once a replica is ready. [What `A2AGateway` reports](#what-a2agateway-reports) covers the older `NoChatBackend` reason and the `discord-bot` Secret.                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `BusProvisioned`           | Under `mode: next`, from the first pass that sees the bus provisioning Job complete, whichever phase that pass ends on; kept through the Job's later re-runs and removed with the stack when the mode flips to `today`                                                                                                                                                                                                                                                    | `status: True`, `Reason: ProvisionJobComplete`. The record that lets `Ready` stop counting the Job: the finished Job is removed by its 24 h TTL and rendered again, and a spec edit renders a new one under a new digest, and neither re-run should flip a Ready install to `Provisioning` for the minute it takes. Until this condition exists the Job counts, so an install upgraded from an operator that never counted the Job (one that could read `Ready` over an unprovisioned bus) does not inherit a completion nobody saw. The message names the Job that first provisioned the bus. A re-run that fails is still reported as `A2AProvisionFailed`.                                                                                                                                                                                                                                        |
-| `GatewayElected`           | Under `mode: next` with the election on, from the first pass that reads a gateway pod holding the Lease. Kept while the gateway runs that image or the operator's own release. Removed on a roll to another image, with the election off, or when the mode flips to `today`                                                                                                                                                                                               | `status: True`, `Reason: LeaseHeld`. The message is the image the Lease holder runs. The operator renders `availability.a2aGateway.replicas` gateway replicas only while it is set, since a gateway from before the election would act beside an elected one. A status condition doesn't survive most restores, so a restored install runs one replica until a gateway takes the Lease again.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `EventWatcher`             | Only while `eventWatcher.enabled` is `false`                                                                                                                                                                                                                                                                                                                                                                                                                              | `status: False`, `Reason: DisabledBySpec`. The emergency stop is still pressed and no cluster events are reaching the agent.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `DataVolumeNearlyFull`     | While the operator has a reading of the data volume                                                                                                                                                                                                                                                                                                                                                                                                                       | `True` (`NearlyFull`) from 90% used, back to `False` (`HasSpace`) only below 85%, so a volume at the line does not flap. A full volume fails every task-board and session write with a bare `disk I/O error`, so this is the early warning. It does not change `phase` or `Ready`, since the agent still answers. The message carries the figures from when the status last changed; `storageStatus.freeBytes` is current to within a hundredth of the volume. The reading comes from the event watcher, so with the watcher disabled or unreachable the condition is absent. The Session KV server in the agent container makes the same check and posts to the home channel when usage crosses 90% and when it is back below 85%.                                                                                                                                                                  |
-| `HomeChannelUnset`         | Under `mode: next`, while the A2A gateway holds a chat backend (Google Chat, or Slack with Google Chat off) whose `homeChannel` is empty (on Slack: and no learned channel is admitted)                                                                                                                                                                                                                                                                                   | `status: True`, `Reason: NoHomeChannel`. Proactive posts are refused while conversation replies still arrive. The gateway keeps them for one digest once a channel is set; with Slack on too they go to the Slack Hermes platform, which delivers them only if Slack has a home channel. The message says which. Not `Degraded`; `Ready` is unaffected. Written and cleared on a pass that ends `Ready` or `Provisioning`, and on one that renders the `next` stack and then parks `Degraded` (`ShellSandboxKeysMissing`, `A2AProvisionFailed`); a refusal that returns before the render leaves it as it stands. Set `homeChannel`, or on Slack under `homeChannelPolicy` `auto` mention the agent in a channel or pick one on the Home tab ([`spec.integration`](#specintegration) has the admission rule).                                                                                        |
-| `NoChatPlatform`           | Under `mode: next`, while neither Google Chat nor Slack is enabled                                                                                                                                                                                                                                                                                                                                                                                                        | `status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`) to clear it.                                                                                                                                                         |
-| `ShellSandboxPinned`       | While `spec.harness.experimental.shellSandbox.image` names an image other than the one the operator would run without it                                                                                                                                                                                                                                                                                                                                                  | `status: True`, `Reason: ImageDiffersFromOperator`. The message names both images. A pin survives operator and agent upgrades, and a sandbox older than the agent fails every `kubectl` call at the credential proxy with a policy refusal. Not `Degraded`; `Ready` is unaffected, since a pin to a mirror or a test build can be deliberate. Written and cleared on a pass that ends `Ready` or `Provisioning`, and on one that parks `Degraded` on `ShellSandboxKeysMissing` or `A2AProvisionFailed`, in either mode. Clear the field, or set it to the operator's image, to clear it.                                                                                                                                                                                                                                                                                                             |
-| `A2AMCPServer`             | Under `mode: next` with the operator's `A2A_MCP_DOOR` flag on, while a ServiceAccount named `<agent>-a2a-mcp` or a Secret named `<agent>-a2a-mcp-token` exists that this PlatformAgent does not control                                                                                                                                                                                                                                                                   | `status: True`, `Reason: UnownedServiceAccount` or `UnownedTokenSecret`. Both names are reserved: an account somebody else created would run the MCP server as whatever Workload Identity it carries, and a foreign Secret would arm it with their credential. So the server is not rendered; a server and Service rendered earlier are removed, while the fence and the operator's own token stay. For an unowned account the broker's caller list and `CREDENTIAL_PROXY_MCP_CALLERS` do not name it. `Ready` is unaffected. The message names the object. Delete it; the condition clears on the next periodic pass, within 15 minutes. A controller reference is not a remedy: the operator would adopt the object as it is, annotations and contents included.                                                                                                                                   |
-| `ScopeResolved`            | Under `mode: next`, while `spec.scope` declares a folder, organization, Shared VPC host or Metrics Scope                                                                                                                                                                                                                                                                                                                                                                  | A Job named `<agent>-scope-publisher-<suffix>` (shortened for long names) resolves those members into the `<agent>-resolved-scope` ConfigMap 15 minutes after each start, or at once for a new membership when no run is active. `True`, `Resolved`: a lookup answered within twice the sum of 15 minutes and 5 minutes per started 100 of `maxProjects` (40 minutes at the default). `False` reasons: `Missing`, no readable result yet. `Stale`, no lookup answered within that bound. `HashMismatch`, the result predates the membership. `TooLarge`, the members did not fit. `Error`, read the Job's log. `UnownedServiceAccount`, somebody else owns `<agent>-scope-publisher`; delete it; it clears within 15 minutes. `ScopeRoleNotConferred`, the install has no `kube-agents-a2a-gateway-pod` admission policy from the chart, which the broker's scope role needs. `Ready` is unaffected. |
-| `VolumesDropped`           | Only after a pass that rendered the Pod template around a `hostPath` on `spec.deployment.extraVolumes` or `.sidecarVolumes`                                                                                                                                                                                                                                                                                                                                               | `status: True`, `Reason: HostPathVolumeDropped`. The render leaves the named `hostPath` entries and every mount naming them out of the Pod template the operator applies, and the message lists them by field and index. Not `Degraded`: the Pod runs without them. [What `VolumesDropped` reports](#what-volumesdropped-reports) says which passes write it and which leave it as it stands. Remove the entries to clear it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `ReplicasLimited`          | Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway                                                                                                                                                                                                                                                                                                                                                                     | `status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `CredentialProxyExecReady` | Only while `credentialProxy.exec.replicas` is above 0 and the agent's name is accepted for the tier                                                                                                                                                                                                                                                                                                                                                                       | `status: True`, `Reason: AllReplicasReady` when every exec-tier replica is Ready. `status: False` otherwise: `Reason: Unschedulable` when the scheduler cannot place a replica, with the pod's name and the scheduler's message (often `Insufficient cpu`); `Reason: ReplicasUnavailable` for any other shortfall. The message counts the Ready replicas against the field. Re-read every 30 s while short; a failed read leaves it as it stands. Not `Degraded`: a caller that cannot reach the tier falls back to the stateful broker. Each replica needs a node with 2 free CPU. Removed when the field is 0 or unset, or when the name is refused (`InvalidCredentialProxyExec`).                                                                                                                                                                                                                |
-| `SizingCappedByQuota`      | Only while `spec.deployment.sizingProfile` is `auto` and the cluster count earns a higher tier than the namespace's ResourceQuota has room for, or than a LimitRange bound admits, or after a quota refused the pod a step recreated                                                                                                                                                                                                                                      | `status: True`, `Reason: ResourceQuotaShort` or `LimitRangeShort`. The message names the tier earned, the tier the step was measured from, the tier that stays, and the short quota and key or the LimitRange, bound, resource and container; the figures go in the Warning event. Not `Degraded`: the running tier keeps running. Written before the render, so an earlier refusal neither writes nor clears it. Cleared by the pass that finds room or whose count no longer earns the step; a pass with no reading leaves it, so a gateway outage neither clears nor re-records it. The event watcher switched off by spec clears it. Raise the quota or the bound, or name the tier in `sizingProfile`.                                                                                                                                                                                          |
-| `DataVolumeNotExpanded`    | Only while a data claim is smaller than `spec.storage.size` (or the 50Gi default) and its StorageClass cannot expand it                                                                                                                                                                                                                                                                                                                                                   | `status: True`, `Reason: StorageClassCannotExpand`. The message names each blocked claim, its current request, the size asked for, and why the class cannot expand it. Not `Degraded`: the agent runs on the smaller volume. Written on whichever status the pass ends on, `Ready` or `Degraded`, and removed once the claims can grow or the size no longer asks for more. After an operator restart it is left as it stands until the next pass reads the claims. Set `allowVolumeExpansion: true` on the class to clear it.                                                                                                                                                                                                                                                                                                                                                                       |
+`effectiveSessionCap` is the session cap the operator renders on the session route, fitted to the
+live `TASKS` stream as [`spec.harness.tuning`](#specharnesstuning) describes. A pass that cannot
+read the bus keeps the stored value, and a stored value's reading is reused for five minutes. It is
+written only on `defaultRoute: session`; on `platform`, the default, a value an earlier opt-in left
+is cleared.
 
-Not everything the operator learns is a condition. Under `mode: next`, one thing the bus
+These condition types appear in `conditions`; only `Ready` is always present. The table is
+generated from `k8s-operator/internal/controller/condition_docs.go`, and the controller's tests
+fail when it writes a condition type that has no row there:
+
+<!-- BEGIN GENERATED: crd-conditions-platformagent -->
+<!-- Regenerate with: make docs-generate -- do not edit by hand. -->
+<!-- prettier-ignore-start -->
+
+| Type | Written | Meaning |
+| ---- | ------- | ------- |
+| `Ready` | Always | Tracks `phase`; its `reason` and `message` carry whatever the reconcile is waiting on, including the reasons that park `phase: Degraded` (`ReservedServiceAccountName`, `RuntimeClassNotFound`, `ShellSandboxCannotBeDisabled`, `UniverseDomainMismatch`, `ForbiddenVolumeMount`, `EgressAllowlistRefused`, `ShellSandboxKeysMissing`, and `A2AProvisionFailed`). [What `Ready` reports](#what-ready-reports) says what `UniverseDomainMismatch`, `ShellSandboxKeysMissing`, and `A2AProvisionFailed` mean and how a failed provisioning Job is cleared. Under `spec.deployment.scaleToZero: true` it reads `False` with reason `ScaledToZero` beside `phase: Paused` once the gateway has no ready replica; the same section says when. With the A2A gateway's election on, the gateway counts as ready only while its elected leader is, after a 30-second grace from the leader's election; with no current leader (no holder, its pod gone, or a holder that stopped renewing) it counts its ready replicas. |
+| `Degraded` | Only while degraded | Something in the spec, cluster state, or operator install cannot be honoured. `Reason` is one of `InvalidGitRepoURL`, `CorruptManagedRepos`, `MinterPruningHeld`, `A2ABusStreamsMissing`, `A2AGatewayWaitingForTasks`, `SlackConnectionFailed`, `InvalidCredentialProxyResources`, `InvalidAgentAPIAuthResources`, `InvalidShellSandboxResources`, `InvalidCredentialProxyExec`, `InvalidKanbanAdmission` or `RBACIncomplete`; [What `Degraded` reports](#what-degraded-reports) says what each means. The refusals above ride the `Ready` condition instead of this one. |
+| `BusCredentialsReady` | While a callout Deployment exists | Whether every replica the callout Deployment asks for is ready, and therefore both serving an identity map and attached to the bus. `Reason: CalloutServing` (`True`), `CalloutUnavailable`, or `CalloutAbsent`. The operator's own gates do not read it, and it reads `False` with `1 of 2 replicas ready` while the gateway exists and dispatches; [What `BusCredentialsReady` reports](#what-buscredentialsready-reports) has the gate it differs from. |
+| `DispatcherJobMode` | While the operator runs the profile dispatcher (on by default; `operator.profileDispatcher.enabled`) with the chart's `A2A_DISPATCHER_JOB_POLICY` signal set, from the first pass that reaches the dispatcher | Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each. |
+| `SessionHarness` | While spec.harness.sessionWorker.type names a harness this operator doesn't render | `status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `claude-code`. Removed once the value is supported or unset. |
+| `DispatcherCeiling` | While the profile dispatcher is switched on | How the dispatcher's identity-map entry and its config compare with what one shard and one ConfigMap can hold. `WithinBudget` (`True`); `NearBudget` (`True`), past four fifths of either, with a Warning event; `ProfilesRefused` (`False`), with a Warning event: the newest profiles aren't bound and the dispatcher serves the rest; `OverBudget` (`False`), with a Warning event, only from draining profiles: no dispatcher until their drains run out. About 650 profiles at two tiers; the config fills first only for profiles that declare many parameters. |
+| `A2AIdentityMapApplied` | Once the operator renders an identity map | Whether the auth callout took the identity map this operator rendered, read from every Ready callout pod's `/status` by pod IP, again every 30 seconds while unsettled. `True`, `Serving`: every Ready pod answered and serves it. `False`, `Refused`: a pod refused it and serves its previous map, which can be wider; the message quotes the refusal. `False`, `Pending`: a pod is still on an older map or mid-way through its shards. `Unknown`, `StatusUnreadable`: a Ready pod didn't answer and may hold a refusal, so turning to it is a Warning event (a NetworkPolicy on the callout must admit the operator). `Unknown`, `NoReadyCallout`: no pod is Ready. Removed when the A2A stack is off. |
+| `InferenceKeysServed` | While the namespace runs the inference gateway (the `litellm` Deployment) | Whether every Ready inference gateway pod has loaded the caller keys the operator mints, one per caller class: `agent`, `a2a-session`, `curator`, and `tier-<tier>` for each AgentProfile tier in use. Each key is in Secret `<name>-inference-key-<class>`, a tier's in the profile namespace, and the `litellm-caller-keys` Secret lists their SHA-256 digests. These names are reserved for the operator: it records the UID of each Secret it creates in `status.inferenceKeys`, and replaces any other Secret it finds at one of them, with an `InferenceKeySecretReplaced` Warning event naming it, so its key never reaches the map. After a rollback to a release that drops that record, every key is replaced once and the condition comes back on a later pass. A pass that finds the condition `True` marks each class's key Secret with the annotation `kubeagents.x-k8s.io/inference-key-served-sha256`, and from the next pass the class's callers send their key ([which key each caller sends](/kube-agents/concepts/inference-gateway/#which-key-each-caller-sends)). The operator also mints a probe key, class `gateway-probe` in Secret `<name>-inference-key-gateway-probe`, which no caller is given and the gateway admits on `GET /v1/models` alone. Every map the operator writes carries a fresh probe key, its digest in the same update and the previous one dropped, so a pod still on an older map refuses it. It sends only the probe key, as `GET /v1/models` by pod IP, to each Ready pod the `litellm` Deployment owns through its ReplicaSet, skipping pods on the host network. `True`, `Served`: every pod answered 200. `False`, `NotServed`: a pod answered something else; the message names the pod and the status, and the operator looks again every 15 seconds, since a pod loads a new map when the kubelet refreshes its mounted Secret. `Unknown`, `ProbeIncomplete`: a pod didn't answer, and the operator looks again every minute. `Unknown`, `NoReadyGatewayPod`: no gateway pod is Ready, and the operator looks again every minute. `False`, `CRDOutdated`: the served PlatformAgent CRD's `status.inferenceKeys` schema isn't current (it lacks the field or its `tierUnboundAt`), so the operator writes no key Secret and no map until the current CRD is applied (Helm doesn't upgrade CRDs on `helm upgrade`); it looks again on its steady interval. `False`, `NotWritten`: the keys or the map weren't written, because another PlatformAgent shares the namespace, the CRD couldn't be read (nothing is written on that pass), a Secret at one of those names is being deleted (the operator creates its own once it's gone), a Secret to replace couldn't be checked against the record as the API server holds it (nothing is replaced on that pass), or an API call failed; the message says which. |
+| `A2ACalloutRolloutStalled` | While the auth callout Deployment's rollout is past its progress deadline | `status: True`, `Reason: ProgressDeadlineExceeded`. The bus applies a config change without waiting for every callout replica to load the current identity map, so until the rollout finishes some connections may be placed by the previous map. Check the `<agent>-a2a-callout` Deployment's rollout (`kubectl rollout status`) and its pods' events. Removed once the rollout completes. |
+| `A2AProvisionRetrying` | While the current A2A provision Job has failed pods and has neither completed nor failed | `status: True`, `Reason: ProvisionJobPodsFailing`. The message names the Job, how many of its pods have failed, and the `kubectl logs` command that shows why. The Job retries up to its `backoffLimit`, which can take over an hour, before it fails and `A2AProvisionFailed` takes over. Not `Degraded`; `BusProvisioned`, `Ready` and the phase are unaffected, because the Job also re-runs on a bus that is already provisioned and a retry can clear by itself (NATS briefly unreachable). A Warning Event is recorded each time the operator sees the failed-pod count rise; it checks every 30 seconds while the Job runs, so pods that fail between two checks share one Event. Removed once the Job is replaced, or once the Job controller decides it has completed or failed, which can be a few seconds before `Complete` or `Failed` appears while its pods terminate. Written and cleared by every pass that renders the stack and reaches a status write, whichever phase it ends on; a pass that stops before then leaves it as it stands. |
+| `A2AGateway` | Only on an install upgraded from an operator that ran the A2A gateway at zero replicas for want of a chat backend: from the pass that scales it back to one replica until that replica is ready. Written and cleared by every pass that renders the stack, whichever phase it ends on (`Ready`, `Provisioning`, or `Degraded` for `A2AProvisionFailed` and `ShellSandboxKeysMissing`), so only a pass that stops before rendering leaves it as it was | `status: False`, `Reason: WaitingForReplica`. Every install runs the A2A gateway, on the console door alone when no chat backend is configured. After the upgrade the next pass renders it at one replica, `Ready` waits on it, and the condition clears once a replica is ready. [What `A2AGateway` reports](#what-a2agateway-reports) covers the older `NoChatBackend` reason and the `discord-bot` Secret. |
+| `SlackConnected` | While Slack is enabled on the A2A gateway and any scraped gateway pod exports `kubeagents_a2a_gateway_slack_connected` (first poll 30 seconds after operator leader election, then every five minutes); removed when Slack is disabled or after two consecutive polls with no pod exporting the gauge | `True`, `SocketModeConnected`: the A2A gateway's Slack Socket Mode connection is up (maximum reading across reporting replicas is `1`; set on the first poll reading `1`). `False`, `ConnectionFailed`: two consecutive polls read `0` across reporting replicas (Slack `auth.test` or Socket Mode is failing); projects onto `Degraded=True` (`Reason: SlackConnectionFailed`) without changing `Ready` or `phase` so an external Slack outage does not take down the console, A2A doors, or gateway PodDisruptionBudget. |
+| `BusProvisioned` | From the first pass that sees the bus provisioning Job complete, whichever phase that pass ends on; kept through the Job's later re-runs | `status: True`, `Reason: ProvisionJobComplete`. The record that lets `Ready` stop counting the Job: the finished Job is removed by its 24 h TTL and rendered again, and a spec edit renders a new one under a new digest, and neither re-run should flip a Ready install to `Provisioning` for the minute it takes. Until this condition exists the Job counts, so an install upgraded from an operator that never counted the Job (one that could read `Ready` over an unprovisioned bus) does not inherit a completion nobody saw. The message names the Job that first provisioned the bus. A re-run that fails is still reported as `A2AProvisionFailed`. |
+| `ProfileSupervisorForm` | `True` once, from the first pass that finds every profile-task reader (the A2A gateway, the agent pod and, with its door on, the MCP server) on this release's image and fully rolled out and the bus provisioning Job that adds the gateway relay's third filter complete; never removed. `False` while this install renders a reader on an image other than this release's (a pinned `spec.deployment.image`) | `status: True`, `Reason: SixTokenSupervisorSubject`. The dispatcher writes a profile task's terminal on the six-token supervisor subject (`a2a.tasks.p.<profile>.<task>.supervisor`) instead of the five-token one, and the gateway relay filters both. It is a latch: a later upgrade that rolls a reader again keeps the dispatcher on the six-token form rather than moving it back for the length of the roll. One pass after it is written, the operator renders `A2A_PROFILE_SUPERVISOR_CUTOFF` on the A2A gateway and the MCP server, set to this condition's `lastTransitionTime` plus ten minutes (on an install that latched earlier, that time may already be in the past at the upgrade), and mounts the `<agent>-a2a-profile-names` ConfigMap on both, which rolls each once: past that time they no longer take a five-token terminal as the end of a task addressed to a profile that ConfigMap lists. From the latch the dispatcher no longer falls back to the five-token form when the six-token one is refused, and settles the task without a terminal after its retry bound (`terminal-unpublished`). Each such give-up is logged on the dispatcher container as an `ALERT dispatcher_terminal_unpublished` line naming the profile, tier and task; a log-based alert matches it with `resource.type="k8s_container" resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_terminal_unpublished"`. It means a profile's six-token grant never reached the dispatcher's connection, an install fault, and the requester sees no end until a stop: the gateway ends a task with no events as never started and holds one with executor events as working. Until it is written, the dispatcher writes the five-token form, which every reader watches. `status: False`, `Reason: ReaderNotOnReleaseImage`: the operator renders the reader the message names on an image other than this release's, the hermes-bridge of a pinned `spec.deployment.image`, so the install stays on the five-token form. A later release that drops that form keeps it for this install while this holds. Setting the pin to this release's tag, or removing it, clears it. A reader still on an older release's image, before or during its rollout, writes nothing. |
+| `BusStreamsPresent` | Once `BusProvisioned` is True | Whether the streams and KV buckets the provisioning Job creates are still on the bus, read every five minutes from the bus's metrics exporter on port 7777. `True`, `AllPresent`: every one was seen. `False`, `StreamsMissing`: three polls in a row found the ones the message names missing, and the operator deletes the completed provisioning Job so it runs again and recreates them (`Reprovisioning` while it runs); once `TASKS` is back after a loss, however it came back, the operator restarts the A2A gateway and the agent pod whose client container has been running since before the loss, because their `TASKS` consumers don't come back on their own (`A2ABusClientsRestarted`); one that started since binds by itself, and a restart that fails is retried on every poll, with `Reprovisioning` saying so. A loss of `TASKS` counts once three polls in a row saw it, or once the operator re-runs the Job while it's missing. It's kept in the `kubeagents.x-k8s.io/a2a-bus-tasks-lost` annotation, so removing the re-run record doesn't clear an owed restart; removing that annotation does. Re-runs are at most one per 15 minutes and three per 6 hours, recorded in the `kubeagents.x-k8s.io/a2a-bus-reprovision` annotation. A re-run that completed without bringing some of them back stops the re-runs for exactly those names (`ReprovisionDidNotRestore`), each lifted on its own once seen back or all of them when the annotation is removed. A loss of any other stream is still confirmed and re-run while a stop holds, and its message names the stopped ones. A failed Job is not re-run. While `False`, `Degraded` reads `A2ABusStreamsMissing`. `Unknown`, `DetectionUnavailable`: the bus runs without its exporter ([`A2A_NATS_EXPORTER_IMAGE`](/kube-agents/deploy/docker-images/)). `Unknown`, `ExporterUnreachable`: three polls in a row had no usable answer. No verdict is taken while the bus rolls, converts or provisions, and the condition keeps its last one meanwhile, however long that lasts; the bus's own conditions report the rollout. |
+| `A2AVerifier` | While the capability verifier's Deployment exists and has no ready replica. A pass that cannot read the Deployment leaves it as it stands | `status: False`, `Reason: VerifierNotReady`. A capability check that gets no answer is refused, so every submission is refused terminally while this holds. The CR stays `Ready`: the verifier is on the request path, not the readiness path. Check the `<agent>-a2a-verifier` Deployment's pods and their logs, including the previous container's: a verifier that cannot bind its capability bucket exits, and its log says why. Removed once a replica is ready. |
+| `A2ABusMetaGroup` | On a multi-server bus, on a pass that checks the JetStream meta group before creating the provision Job: present while the group isn't formed, a server isn't running, or a server's view can't be read, and removed on the pass that sees it formed. Also removed on any pass where the provision Job already exists, on a one-server bus, on a pass where another hold (the callout, or the bus rolling out) keeps the check from running, and when the mode flips to `today` | `status: False`. `Reason: ServerOutsideMetaGroup` names the server or servers that don't report the meta leader a quorum agrees on, or that the leader doesn't list as current. The provision Job waits, so no stream is created, and the CR isn't `Ready`. A server still outside 3 minutes later is restarted once, with an `A2ABusServerRestarted` Warning, when it is the only one outside, the rest are a quorum, the bus hasn't been provisioned yet with no server holding a stream or consumer, and its own meta node has started. A server already restarted once and still outside is named as left for a person: delete its pod, or wipe the bus. When no leader is agreed at all, on a fresh bus under the same guards (never provisioned, no server holding a stream or consumer, every meta node started, none restarted before), every server is restarted once after the same 3 minutes, with an `A2ABusMetaGroupRestarted` Warning; a bus still without a leader after that, or one where a server was already restarted, is named as left for a person (wipe the bus). `Reason: ServerNotRunning` names a server whose pod is absent, being deleted, or not Running while the others run, such as the one just restarted: the Job waits for it, and nothing is restarted on that account. `Reason: MetaGroupUnknown` names a running server whose view couldn't be read, or says no server is running; nothing is held or restarted on its account. The check also runs when the Job is re-created on a running bus, where it can hold the re-run and set this condition; it never restarts anything on a bus that has been provisioned, so it doesn't repair a server that drops out of a running bus. |
+| `GatewayElected` | With the election on, from the first pass that reads a gateway pod holding the Lease. Kept while the gateway runs that image or the operator's own release. Removed on a roll to another image, or with the election off | `status: True`, `Reason: LeaseHeld`. The message is the image the Lease holder runs. The operator renders `availability.a2aGateway.replicas` gateway replicas only while it is set, since a gateway from before the election would act beside an elected one. A status condition doesn't survive most restores, so a restored install runs one replica until a gateway takes the Lease again. |
+| `EventWatcher` | Only while `eventWatcher.enabled` is `false` | `status: False`, `Reason: DisabledBySpec`. The emergency stop is still pressed and no cluster events are reaching the agent. |
+| `DataVolumeNearlyFull` | While the operator has a reading of the data volume | `True` (`NearlyFull`) from 90% used, back to `False` (`HasSpace`) only below 85%, so a volume at the line does not flap. A full volume fails every task-board and session write with a bare `disk I/O error`, so this is the early warning. It does not change `phase` or `Ready`, since the agent still answers. The message holds no figure and points to `storageStatus` and the `kubeagents_data_volume_bytes` metric; `freeBytes` is current to within a hundredth of the volume, and exact when the status changes. The reading comes from the event watcher, so it clears at once while the watcher is disabled or answers ready without the volume series. With no fleet reading (unreachable or `k8s_event_watcher_watch_set_ready` below `1`), it holds for one poll and clears after two in a row. The Session KV server in the agent container makes the same check and posts to the home channel when usage crosses 90% and when it is back below 85%. |
+| `KanbanDispatcherFailing` | From the first time the task-board dispatcher fails for a whole poll, or a tick on a board runs past 300 s or fails on a database lock after a busy timeout | `True` with reason `TicksFailing` once a board's dispatcher fails 60 ticks in a row (about one five-minute poll), or 3 in a streak at least a poll old. `True` with reason `TickStuck` once a board's tick runs past 300 s or fails on a database lock after waiting the busy timeout (120 s by default), as on a locked board; a stuck board takes precedence over a streak, and a good tick that runs past 300 s can set it for one poll. The message names the board with the last error class, or the stuck board, and no tick count or duration; it is written again when the reason, the board, the error class or the count of failing boards changes. Cards on that board are not dispatched; a full data volume is a common cause. `False` (`Ticking`) at the first poll where no board meets any rule. A good tick resets a streak and a stuck board, and a quick failure of another kind ends a stuck board; a board the dispatcher stops trying drops out after ten minutes. It does not change `phase` or `Ready`. A poll that cannot read the gateway's chat metrics listener leaves it as it is. A board quarantined as corrupt drops out after ten minutes too. |
+| `ForgeConnected` | While the credential broker reports a forge that holds a managed repository | `True` (`RepositoriesAnswer`) when every managed repository on every forge answered the broker's last readings sweep, which attempts each one about every four minutes, the GitOps repository among them. `False` when one did not, with the worst state as the reason: `Unauthorized` (the forge refused the credential, or none could be had, as for a GitHub App with no installation on the repository), `NotFound`, `Unreachable`, `IdentityUnknown` (the credential cannot name its account), `RateLimited` or `Failed`. `Unknown` (`SweepStale`) when the broker's readings sweep last reported over an hour ago. A repository in the `IdentityUnknown` state is not attempted again until the broker restarts, so the reason does not clear before then while the sweep reports. The message names forges by provider and the hosts the spec declares for it. When `True` it gives every forge with how many of its managed repositories answer; when `False`, only the forges that do not answer, with their failing repositories by state out of the forge's total; when `Unknown`, the forges that the sweep no longer reports. It names no repository, and the broker's log does. The broker reports by provider, so two hosts of one provider are counted together. A change shows in about two polls. A poll that cannot read the broker leaves the condition as it is. The condition is removed while the broker reports no forge: on an install with no managed repository, with the readings sweep turned off, or after a broker restart until its first sweep ends. It does not change `phase` or `Ready`, since the agent still answers. |
+| `ScopeUndeclared` | While `spec.scope` names no project, folder, organization, Shared VPC host or Metrics Scope, `spec.harness` names the host cluster, and the event watcher registers a cluster in the management project other than the host | `status: True`, `Reason: ClustersAdoptedFromProject`. Without a membership list the reconcile adopts every GKE cluster in the management project. The message counts them, names the first eight as `name (project/location)`, and points at the remedy: name the management project in `spec.scope.projects` to keep them, or list each under `spec.scope.exclude.clusters` ([`spec.scope`](#specscope)); on an installer-made install, set `SCOPE_PROJECTS` or `SCOPE_EXCLUDE_CLUSTERS` in `install.env`. The management project stays in scope under any declaration, so a scope that names other projects silences the condition without retiring the neighbours. Written by the usage poll from the watcher's `k8s_event_watcher_cluster_up` series. Absent with the watcher disabled or after two polls in a row without a fleet reading, and removed once that project registers no cluster beyond the host or a scope is declared. Not `Degraded`; `Ready` is unaffected. |
+| `HomeChannelUnset` | While the A2A gateway holds a chat backend whose `homeChannel` is empty (Google Chat, Slack, or Microsoft Teams when the gateway serves it under `spec.integration.teams.backend`, any of them) and no learned channel or space is admitted for it | `status: True`, `Reason: NoHomeChannel`. Conversation replies still arrive. When another platform has a home channel, proactive posts go there meanwhile (Chat's first, then Slack's, then Teams'). When no platform has one, the gateway refuses them and keeps them for one digest once a channel is set. The message names each platform; the `install.env` key beside the field only for the platforms the installer configures. Not `Degraded`; `Ready` is unaffected. Written and cleared on a pass that ends `Ready` or `Provisioning`, and on one that renders the A2A stack and then parks `Degraded` (`ShellSandboxKeysMissing`, `A2AProvisionFailed`); a refusal that returns before the render leaves it as it stands. Set `homeChannel`, or under `homeChannelPolicy` `auto` mention the agent in a channel or a space, or on Slack pick one on the Home tab ([`spec.integration`](#specintegration) has the admission rule). |
+| `A2ABusMigrating` | While a bus migration runs (True), and after one ended without converting the bus (False, `Abandoned`) or stopped for a person (False, `Failed`); absent once one converted the bus, or when none has run | `status: True`, `Reason: InProgress` while a run is under way; the message names its phase, which `status.busMigration` also carries. `False`, `Abandoned`: the run ended and the bus runs on as before, data kept. `False`, `Failed`: the run stopped where a person has to act, and the message names the step. A reshape (leg `Reshape`, [recreating TASKS wider](#recreating-tasks-wider)) reads the same way, its message naming TASKS rather than a server count. `True`, `LegUnknown`: the run's leg is one this operator does not run, a later release's found after a rollback; it is held where it is, with the freeze, until that release is back or a person abandons it ([a run this operator does not run](#a-run-this-operator-does-not-run)). An install upgraded from an operator that refused bus conversions loses that operator's `A2ABusConversionRefused` condition on its first status write. [Changing the bus's server count](#changing-the-buss-server-count) has the phases. |
+| `NoChatPlatform` | While neither Google Chat nor Slack is enabled, and the gateway does not serve Microsoft Teams (`spec.integration.teams.backend`) | `status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`, or `spec.integration.teams` with `enabled: true`, unless `backend` is `hermes` or the operator's `A2A_TEAMS_BACKEND=false` applies) to clear it. |
+| `ShellSandboxPinned` | While `spec.harness.experimental.shellSandbox.image` names an image other than the one the operator would run without it | `status: True`, `Reason: ImageDiffersFromOperator`. The message names both images. A pin survives operator and agent upgrades, and a sandbox older than the agent fails every `kubectl` call at the credential proxy with a policy refusal. Not `Degraded`; `Ready` is unaffected, since a pin to a mirror or a test build can be deliberate. Written and cleared on a pass that ends `Ready` or `Provisioning`, and on one that parks `Degraded` on `ShellSandboxKeysMissing` or `A2AProvisionFailed`. Clear the field, or set it to the operator's image, to clear it. |
+| `A2AMCPServer` | While the operator runs the MCP server (on by default; `operator.mcpServer.enabled`) and a ServiceAccount named `<agent>-a2a-mcp` or a Secret named `<agent>-a2a-mcp-token` exists that this PlatformAgent does not control | `status: True`, `Reason: UnownedServiceAccount` or `UnownedTokenSecret`. Both names are reserved: an account somebody else created would run the MCP server as whatever Workload Identity it carries, and a foreign Secret would arm it with their credential. So the server is not rendered; a server and Service rendered earlier are removed, while the fence and the operator's own token stay. For an unowned account the broker's caller list and `CREDENTIAL_PROXY_MCP_CALLERS` do not name it. `Ready` is unaffected. The message names the object. Delete it; the condition clears on the next periodic pass, within 15 minutes. A controller reference is not a remedy: the operator would adopt the object as it is, annotations and contents included. |
+| `ScopeResolved` | While `spec.scope` declares a folder, organization, Shared VPC host or Metrics Scope | A Job named `<agent>-scope-publisher-<suffix>` (shortened for long names) resolves those members into the `<agent>-resolved-scope` ConfigMap 15 minutes after each start, or at once for a new membership when no run is active. `True`, `Resolved`: a lookup answered within twice the sum of 15 minutes and 5 minutes per started 100 of `maxProjects` (40 minutes at the default). `False` reasons: `Missing`, no readable result yet. `Stale`, no lookup answered within that bound. `HashMismatch`, the result predates the membership. `TooLarge`, the members did not fit. `Error`, read the Job's log. `UnownedServiceAccount`, somebody else owns `<agent>-scope-publisher`; delete it; it clears within 15 minutes. `ScopeRoleNotConferred`, the install has no `kube-agents-a2a-gateway-pod` admission policy from the chart, which the broker's scope role needs. `Ready` is unaffected. |
+| `BuiltinSchedules` | While something about the built-in AgentSchedules or `spec.schedules.overrides` needs saying. `OverrideUnknown` is written whether or not the operator runs AgentSchedules; the other reasons only while it does | `status: False`, one of `OverrideUnknown`, `OverrideRefused`, `ReplacedUnownedSchedule` or `WritesForbidden`. `OverrideUnknown`: an entry in `spec.schedules.overrides` names no built-in schedule and no job in the Platform Agent's cron roster, and is ignored; overrides key on the rendered name, so a canary's entry is `<name>-canary`. `OverrideRefused`: an override sets `suspend: false` on a run-now-only schedule such as `onboarding`, which would put it on its nominal cron; only `suspend: true` is taken there. `WritesForbidden`: a write the renderer needs was refused with a 403; the message names the verb, the schedule and the API's reason. If RBAC refused it, as an operator image ahead of its RBAC sees, apply the chart's RBAC: the writes are on the operator's namespaced Role in the install namespace. `ReplacedUnownedSchedule`: an AgentSchedule sat on a reserved built-in name without the operator's marks, and was deleted to be created again as the built-in (an Event says so too). Built-in names are reserved; don't create a schedule under one. Fix the override, or let the replacement finish, to clear it. |
+| `VolumesDropped` | Only after a pass that rendered the Pod template around a `hostPath` on `spec.deployment.extraVolumes` or `.sidecarVolumes`, or a volume or mount that would hand a container the credential proxy's watcher token | `status: True`, `Reason: HostPathVolumeDropped` or `WatcherTokenVolumeDropped`. The render leaves the named `hostPath` or watcher-token entries and every mount naming them out of the Pod template the operator applies, and the message lists them by field and index. Not `Degraded`: the Pod runs without them. [What `VolumesDropped` reports](#what-volumesdropped-reports) says which passes write it and which leave it as it stands. Remove the entries to clear it. |
+| `ReplicasLimited` | Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway | `status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it. |
+| `CredentialProxyExecReady` | Only while `credentialProxy.exec.replicas` is above 0 and the agent's name is accepted for the tier | `status: True`, `Reason: AllReplicasReady` when every exec-tier replica is Ready. `status: False` otherwise: `Reason: Unschedulable` when the scheduler cannot place a replica, with the pod's name and the scheduler's message (often `Insufficient cpu`); `Reason: ReplicasUnavailable` for any other shortfall. The message counts the Ready replicas against the field. Re-read every 30 s while short; a failed read leaves it as it stands. Not `Degraded`: a caller that cannot reach the tier falls back to the stateful broker. Each replica needs a node with 2 free CPU. Removed when the field is 0 or unset, or when the name is refused (`InvalidCredentialProxyExec`). A park that returns before the broker is reconciled (`ReservedServiceAccountName`, `ForbiddenVolumeMount`, `ShellSandboxCannotBeDisabled`, `RuntimeClassNotFound`, `UniverseDomainMismatch`) leaves it as it stands, count included, until the park clears. |
+| `SizingCappedByQuota` | Only while `spec.deployment.sizingProfile` is `auto` and a tier transition is blocked by a namespace `ResourceQuota`, a `LimitRange` bound, an unschedulable `credential-proxy` surge pod (`SurgeUnschedulable`), or after admission refused a surged or recreated pod | `status: True`, `Reason: ResourceQuotaShort`, `LimitRangeShort`, or `SurgeUnschedulable`. The message names the desired tier, the running tier, and the blocking quota key, LimitRange bound, or pending surge pod; `ResourceQuotaShort` and `LimitRangeShort` record numeric details in their Warning event, while `SurgeUnschedulable` carries the pending pod and scheduling reason directly in both the condition and Warning event. Not `Degraded`: the running tier keeps serving safely during an unschedulable surge without dropping the active broker. Cleared once capacity, quota, or bounds allow the step or utilization no longer requires it. Raise the quota, adjust cluster capacity/LimitRange, or name the tier explicitly in `sizingProfile`. |
+| `SessionCapFitted` | Only while the session cap is fitted below `maxSessions` on an install that sets `spec.harness.tuning.defaultRoute: session`, the install fell back to `platform`, its cap waits on its first reading of the bus, or the served CRD drops the cap. Never on `platform`, which an unset field resolves to | `status: True`, `Reason: TasksStreamNarrow`: the live `TASKS` stream has room for fewer sessions than `maxSessions`, so `status.effectiveSessionCap` holds the fitted cap, which the gateway's cap, the session quota and the provision Job follow. `Reason: NoRoomForASession`: not one session fits, so plain conversations go to `platform`. The cap stays fitted until `TASKS` is widened: on a one-server bus, setting `busReplicas` to 3 widens it and keeps its history; on any bus, a new value on the `kubeagents.x-k8s.io/bus-reshape` annotation recreates it at the rendered width, keeping its messages. `status: Unknown`, `Reason: WaitingOnBusWidth`: on a provisioned bus the width can't be read yet, so plain conversations go to session pods at `maxSessions` and the provision Job waits until it is read. `status: True`, `Reason: StatusFieldPruned`: the served PlatformAgent CRD is older than the operator and drops `status.effectiveSessionCap`, so plain conversations stay with `platform` until the chart's `crds/` is applied; the operator checks again every five minutes. The message carries no figures; the Warning event names the live width, what `maxSessions` needs and the fitted cap. Removed once none of these holds, and on `platform`. |
+| `DataVolumeNotExpanded` | Only while a data claim is smaller than `spec.storage.size` (or the 50Gi default, raised by `expectedClusterProfiles` for the agent's claim) and its StorageClass cannot expand it | `status: True`, `Reason: StorageClassCannotExpand`. The message names each blocked claim, its current request, the size asked for, and why the class cannot expand it. Not `Degraded`: the agent runs on the smaller volume. Written on whichever status the pass ends on, `Ready` or `Degraded`, and removed once the claims can grow or the size no longer asks for more. After an operator restart it is left as it stands until the next pass reads the claims. Set `allowVolumeExpansion: true` on the class to clear it. The agent's claim, when it is below that size and will not grow (its class cannot expand it, or this PlatformAgent does not control it), also gets one `DataVolumeUndersized` Warning Event per state. |
+| `ExternalModelEgress` | Only while the resolved Google Cloud universe domain is not `googleapis.com` and `status.inference.provider` is an external SaaS provider (any provider other than `openai_compatible`, `vertex_ai`, `hosted_vllm`, `vllm`, `ollama`, or `custom`) | `status: True`, `Reason: ExternalSaaSProviderInCustomUniverse`. Prompts, cluster telemetry excerpts, and tool results leave the sovereign or partner universe boundary to reach the external model provider. Not `Degraded`: `Ready` is unaffected, since an operator may authorize external model egress deliberately. Switch LiteLLM to an in-universe endpoint (`openai_compatible` or `vertex_ai` with `platformAgent.harness.universeDomain` set on the chart) to clear it. |
+
+<!-- prettier-ignore-end -->
+<!-- END GENERATED: crd-conditions-platformagent -->
+
+Not everything the operator learns is a condition. One thing the bus
 provisioning Job finds about a stream it could not change is recorded as an Event on the
 `PlatformAgent` instead: a `TASKS` stream created before the render carried a per-subject cap keeps
 running unbounded, and the pass that first sees the Job complete records a `Warning` Event, reason
 `TasksSubjectCapMissing`, naming the Job, the live and rendered caps, and the `nats stream edit` that
 closes the gap with what that edit costs. A stream carrying some other finite cap is drift, not that
 gap, and stays in the Job's pod log.
+
+The byte caps of `TASKS` (8 GiB) and `TOPICS-JOURNAL` (1 GiB) apply to streams this release
+creates. An existing stream above its cap keeps it, since provisioning does not edit a stream. The
+operator then records a `Warning` Event on the `PlatformAgent`, reason `A2ABusStreamCapAboveRender`.
+It names the stream, its live and new `max_bytes`, what it holds, and the `nats stream edit` that
+lowers it. It also says whether applying the edit now is safe: a stream holding under half the new
+cap evicts nothing when lowered.
 
 The Event is recorded once per Job run, so roughly daily while the gap stands, because the finished
 Job is removed by its TTL and run again; Events themselves expire on the cluster's event TTL (an hour
@@ -1566,9 +2165,9 @@ by default), so between runs it can be gone, and the next run records it again. 
 it asked for a watcher, but nothing here checks that one is alive, and a permanently-`True`
 condition would read as a health signal it is not. Disabling the watcher is also not a `Degraded`
 state — it is a decision somebody made, and `phase` stays `Ready`. `VolumesDropped` follows the
-same shape: it exists while the spec carries a `hostPath` and a pass has rendered around it, and
-it is the render-side half of the `hostPath` refusal, which the admission webhook makes at
-admission on installs where it runs.
+same shape: it exists while the spec carries a `hostPath` or watcher-token entry and a pass has
+rendered around it, and it is the render-side half of the `hostPath` and watcher-token refusals,
+which the admission webhook makes at admission on installs where it runs.
 
 It is a claim about the Pod **template** the operator rendered, not about the Pod that is running.
 The controller server-side-applies the template and returns as soon as the API server accepts it;
@@ -1584,8 +2183,8 @@ gateway as a single replica (see `availability.replicas` above), so the strategy
 
 While the operator can see the roll is unfinished — the workload has not observed the applied
 template, or it counts Pods that are not on it — the message says so in a sentence of its own. A CR
-parked `Degraded` by `ModeNotRecognized`, `A2AProvisionFailed` or `ShellSandboxKeysMissing` carries
-it on the same terms: those three refusals render before they park, so that status write reads the
+parked `Degraded` by `A2AProvisionFailed` or `ShellSandboxKeysMissing` carries
+it on the same terms: those two refusals render before they park, so that status write reads the
 gateway workload back to see whether the roll has finished.
 
 ```console
@@ -1601,13 +2200,23 @@ $ kubectl describe platformagent platform-agent -n kubeagents-system
 
 ### What `Ready` reports
 
-Of the reasons that park `phase: Degraded`, `ModeNotRecognized` and `ShellSandboxKeysMissing` render today's stack in full and report at the end rather than returning early: `ModeNotRecognized` because it is a version skew rather than a bad spec, `ShellSandboxKeysMissing` because the objects are wanted in place so the Pod starts by itself once the Secret appears.
+A deliberate pause is not a failure, and the condition says which it is. While `spec.deployment.scaleToZero` is `true` and the gateway Deployment has no ready replica, the phase reads `Paused`. `Ready` then reads `False` with reason `ScaledToZero`, and the message names the field and says how to resume. The pause is reported once the scale-down has converged: a replica still serving keeps the install `Ready` for the seconds the Deployment controller takes to remove it.
 
-Under `mode: next` a failed A2A provisioning Job parks the phase the same way with `A2AProvisionFailed`, naming the Job to inspect. That signal is prompt where the refusal is deterministic. The script exits 2 for a refusal a re-run cannot clear, the Job's `podFailurePolicy` matches exit 2 with `FailJob`, and the Job fails from its first pod, so the condition is written in seconds. Any other failure (NATS unreachable, an unexpected command failure) matches no rule and still spends the `backoffLimit: 20` retry budget, which is the slow path it used to take.
+The pod scan still runs first. A crash loop or an unpullable image in the shell sandbox, the credential broker, the A2A gateway or the verifier parks `Degraded`, as on a running install, since those workloads are not scaled with the gateway. A workload the scan names no fault in but that has no ready replica (a failing readiness probe, a StatefulSet that is gone) keeps the phase `Paused`, and the message names it after the pause. Clearing the field returns the normal phases: `Provisioning` while the gateway starts, `Ready` once it is up. A gateway at zero replicas with the field unset is the start-up wait it always was, `Provisioning` with `Waiting for deployment replicas to be ready`.
+
+With the A2A gateway's election on, `Ready` follows the elected leader. That is the `<agent>-a2a-gateway` Lease holder, which alone binds the event relay. A standby reads Ready while the leader may not. So when some replicas are ready and the leader is not, the gateway counts as not ready. `Ready` reads `False` with reason `Provisioning`, naming the gateway Deployment and the leader pod.
+
+- **Grace:** a leader elected less than 30 seconds ago gets that long to bind, so a normal failover does not flip `Ready`. `Ready` can lag a stuck leader by up to 30 seconds.
+- **No current leader:** with no holder, a holder whose pod is gone, a holder that stopped renewing, or a failed read, the gateway counts by its ready replicas.
+- **Unchanged:** at one replica, or with the election off (the operator's `A2A_GATEWAY_ELECTION=false`), the gateway counts by its ready replicas.
+
+`UniverseDomainMismatch` returns before rendering workloads whenever `spec.harness.universeDomain` is malformed, is under `googleapis.com`, or disagrees with the host cluster's GKE metadata server. Of the reasons that park `phase: Degraded`, `ShellSandboxKeysMissing` renders the stack in full and reports at the end rather than returning early, because the objects are wanted in place so the Pod starts by itself once the Secret appears.
+
+A failed A2A provisioning Job parks the phase the same way with `A2AProvisionFailed`, naming the Job to inspect. That signal is prompt where the refusal is deterministic. The script exits 2 for a refusal a re-run cannot clear, the Job's `podFailurePolicy` matches exit 2 with `FailJob`, and the Job fails from its first pod, so the condition is written in seconds. Any other failure (NATS unreachable, an unexpected command failure) matches no rule and still spends the `backoffLimit: 20` retry budget, which is the slow path it used to take. While it retries, `A2AProvisionRetrying` names the Job and its failed-pod count, without changing the phase.
 
 Two installs reach `A2AProvisionFailed` from opposite ends:
 
-- **A fresh install** looks healthy first: NATS `1/1`, clients authenticating, while every stream read returns `stream not found` (`err_code=10059`). A fresh `next` install with no streams and no `Degraded` condition is this, not a render fault.
+- **A fresh install** looks healthy first: NATS `1/1`, clients authenticating, while every stream read returns `stream not found` (`err_code=10059`). A fresh install with no streams and no `Degraded` condition is this, not a render fault.
 - **An install that already has a bus**, with every stream and bucket present, is refused by the script's closing check when `TASKS` holds fewer consumers than `tuning.maxSessions` needs plus a reserve. The reserve is sized from the `BRIDGE_CONCURRENCY` a declared bridge sidecar sets, or, where the operator renders the bridge, from the operator's `A2A_BRIDGE_CONCURRENCY` (10 when unset), up to 1024 workers, the bridge's own queue capacity. So declaring a bridge sidecar with more workers, or raising `A2A_BRIDGE_CONCURRENCY`, on an install whose bus already exists reaches it too, and there the symptom is a working bus.
 
 The script's refusal quotes both numbers, the rule it read the count by, and whether it capped it. Where a sidecar's entry took the bridge's default because the render could not read it as a count (a `valueFrom`, or a reference to one), the condition's message says the count is what the render read rather than what the CR declares, and states that rule. The script also prints a `NOTE:` on every run, refused or not, when an entry took the default or a sidecar carries `envFrom` with no `BRIDGE_CONCURRENCY` in `env`, a key the render does not read, since the budget may then be short for the real count.
@@ -1624,22 +2233,28 @@ Deleting the Job before one of those ways out is taken (the two, or the three wh
 
 Recreating the stream costs one more step, and the order matters. Once `TASKS` is back, restart the A2A gateway (`kubectl rollout restart deployment/<agent>-a2a-gateway`), and the agent workload `<agent>-gateway` with it where a Hermes bridge sidecar runs. Deleting a stream deletes every consumer on it, and neither of those two durable readers re-creates one, so a gateway left running keeps accepting delegations and spawning session pods while relaying no events, the bridge dispatches nothing, and the CR reads `Ready` over both; session pods recover by themselves, which hides it.
 
-A gateway restarted before the stream is back waits for it, not ready, and binds once it is recreated; a bridge restarted early only fails its subscribe, so it is the bridge's restart that has to follow the stream.
+A gateway restarted before the stream is back waits for it, not ready, and for its durable, which provisioning creates with the stream, then binds once both exist. Past five minutes of that wait, with `BusProvisioned` already `True`, the CR also reads `Degraded` with reason `A2AGatewayWaitingForTasks` until it binds. A bridge restarted early is less tidy: it waits for its durable but reports ready meanwhile, and if a task was in flight when the stream went, its startup sweep fails and the pod restarts until the stream is back. So restart the bridge's workload after the stream is back.
+
+The operator takes that step itself once `TASKS` is back after a loss it saw (`BusStreamsPresent`), whether a re-run or a fix by hand brought it back. It restarts whichever of the two has been running since before the loss, and the `A2ABusClientsRestarted` event names them. After a loss the operator didn't see, such as one fixed between two polls, restart the two yourself.
 
 ### What `Degraded` reports
 
 The `Degraded` condition carries one reason at a time:
 
-| Reason                            | What it means                                                                                                                                                                                                                                                                                                                                                                     |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InvalidGitRepoURL`               | An invalid entry in `spec.integration.forges` or `spec.integration.repositories`, such as a namespace outside the provider's grammar or a repository on a host its forge's provider does not serve. Subsequent updates are rejected at admission until corrected.                                                                                                                 |
-| `CorruptManagedRepos`             | Unparseable `managed_repos` JSON in the `<agent>-gitops-state` ConfigMap; GitOps disabled.                                                                                                                                                                                                                                                                                        |
-| `MinterPruningHeld`               | A `github` entry in that ConfigMap's `managed_repos` or `context_repos` that this release cannot read. The operator prunes no minter policy while it is listed, so a repository removed from the lists keeps its write policy until the entry is corrected or removed. `Ready` and the phase are left as the workload reports them.                                               |
-| `InvalidCredentialProxyResources` | A refused `credentialProxy.resources` override under [`spec.deployment`](#specdeployment); the proxy renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                |
-| `InvalidAgentAPIAuthResources`    | A refused `agentAPIAuth.resources` override under [`spec.deployment`](#specdeployment); the sidecar renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                 |
-| `InvalidShellSandboxResources`    | A refused `shellSandbox.resources` override under [`spec.harness.experimental`](#shellsandbox); the shell renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                           |
-| `InvalidCredentialProxyExec`      | A positive `credentialProxy.exec.replicas` under [`spec.deployment`](#specdeployment) on an agent whose name is longer than 36 characters; the exec tier is not rendered, and every command goes to the stateful broker until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                         |
-| `RBACIncomplete`                  | Not a spec fault but install skew: the ClusterRole bound to the operator denies a permission its RBAC markers declare, which is what an image deployed ahead of its manifests looks like. The message names the denied verbs and the fix. While any other `Degraded` reason holds the condition the RBAC reason is not written, and the operator's startup log is the only trace. |
+| Reason                            | What it means                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InvalidGitRepoURL`               | An invalid entry in `spec.integration.forges` or `spec.integration.repositories`, such as a namespace outside the provider's grammar or a repository on a host its forge's provider does not serve. Subsequent updates are rejected at admission until corrected.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `CorruptManagedRepos`             | Unparseable `managed_repos` JSON in the `<agent>-gitops-state` ConfigMap; GitOps disabled.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `MinterPruningHeld`               | A `github` entry in that ConfigMap's `managed_repos` or `context_repos` that this release cannot read. The operator prunes no minter policy while it is listed, so a repository removed from the lists keeps its write policy until the entry is corrected or removed. `Ready` and the phase are left as the workload reports them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `A2ABusStreamsMissing`            | `BusStreamsPresent` is `False`: streams or KV buckets the provisioning Job created are missing from the bus. The message is the condition's, naming them and what the operator is doing about it. It follows `BusStreamsPresent` while `Ready` is parked on a refusal too, such as `A2AProvisionFailed` or `ShellSandboxKeysMissing`, and when the streams are back it gives way to `SlackConnectionFailed` (when `SlackConnected` is `False`) or the resource, exec-tier, or admission refusal it outranked, or clears.                                                                                                                                                                                                                                                                                              |
+| `A2AGatewayWaitingForTasks`       | With NATS up, the A2A gateway's elected leader (the `<agent>-a2a-gateway` Lease holder, which binds the event relay) has not turned ready for 5 minutes since the latest of its start, its election and `BusProvisioned` turning `True`. A standby can read Ready meanwhile. Provisioning created `TASKS`, so the leader most likely cannot see it: a different NATS account, wrong credentials, or a mismatched JetStream domain. Its `/readyz` body on the metrics port names what it waits on. The phase is not changed for it. `Ready` follows the leader ([What `Ready` reports](#what-ready-reports)), so it reads `False` while the leader waits. Cleared once the leader binds.                                                                                                                               |
+| `SlackConnectionFailed`           | `SlackConnected` is `False` while Slack is enabled on the A2A gateway (two consecutive usage polls read `kubeagents_a2a_gateway_slack_connected` as `0`). Check the `<agent>-a2a-gateway` pod logs for `auth.test` or Socket Mode errors, and verify bot/app tokens, proxy variables in `spec.deployment.env`, and proxy egress NetworkPolicy. `Ready` and the phase keep what the workloads report so a Slack outage does not take down the console, A2A doors, or gateway PDB. Follows `SlackConnected` while `Ready` is parked on a refusal too, and gives way to any spec refusal it outranked, or clears, when Slack connects, Slack is disabled, or the gauge is absent for two polls.                                                                                                                          |
+| `InvalidCredentialProxyResources` | A refused `credentialProxy.resources` override under [`spec.deployment`](#specdeployment); the proxy renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `InvalidAgentAPIAuthResources`    | A refused `agentAPIAuth.resources` override under [`spec.deployment`](#specdeployment); the sidecar renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `InvalidShellSandboxResources`    | A refused `shellSandbox.resources` override under [`spec.harness.experimental`](#shellsandbox); the shell renders at the sizing profile's row (the operator's defaults under `small`) until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `InvalidCredentialProxyExec`      | A positive `credentialProxy.exec.replicas` under [`spec.deployment`](#specdeployment) on an agent whose name is longer than 36 characters; the exec tier is not rendered, and every command goes to the stateful broker until it is corrected. Written when no higher-ranked `Degraded` cause is present.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `InvalidKanbanAdmission`          | Effective `kanban.admission` `memoryBudgetMiB` (from `spec.harness.tuning.admission.memoryBudgetMiB`, or derived from `spec.deployment.resources`) is below `workerRssCapMiB`, so a single worker's RSS cap exceeds the pod's admission budget (and at sub-1536MiB budgets leaves zero spawn headroom once the gateway idles). The operator still renders the resolved values into `managed-config.yaml` and emits a `Warning` Event, leaving `Ready` and `status.phase` to workloads. Raise `memoryBudgetMiB` (or container memory request when `memoryBudgetMiB` is unset) to at least `workerRssCapMiB`, or lower `workerRssCapMiB`. Written when no higher-ranked `Degraded` cause is present.                                                                                                                    |
+| `RBACIncomplete`                  | Install skew, not a spec fault: the ClusterRole or namespaced Role bound to the operator denies a permission its RBAC markers declare, the shape of an image deployed ahead of its manifests. The message names the denied verbs and the fix. A denial marked `(in namespace ...)` is written on this agent alone: that namespace, the agent's own or its profile namespace, lacks the operator's namespaced Role and a RoleBinding to it. For the install's profile namespace, delete any hand-made copy and run `helm upgrade` or `make deploy`; a namespace neither path renders into gets both by hand. While any other `Degraded` reason holds the condition the RBAC reason is not written; the operator's log (`RBAC self-check failed` at startup, `RBAC self-check result changed` after) is the only trace. |
 
 ### What `BusCredentialsReady` reports
 
@@ -1649,7 +2264,7 @@ The `Degraded` condition carries one reason at a time:
 
 That gate is narrower than this condition on purpose. The callout's replicas form a NATS queue group, so one serving replica answers every authorization request, and a callout whose second pod cannot schedule would otherwise withhold a first gateway indefinitely. The lower bound cannot read true while no current-template replica is serving, so a gateway created while this condition is `False` still has a serving replica to authenticate its sessions. Expect the two to differ: this condition reads `False` with `1 of 2 replicas ready` while the gateway exists and dispatches.
 
-The hold is not silent: under `mode: next` the A2A gateway is one of the workloads `Ready` is a claim about, so while it is withheld by this gate the phase reads `Provisioning` and the `Ready` message names the Deployment.
+The hold is not silent: the A2A gateway is one of the workloads `Ready` is a claim about, so while it is withheld by this gate the phase reads `Provisioning` and the `Ready` message names the Deployment.
 
 **Why the gateway's creation is what waits.** What waits on the callout is not the gateway's own connection. The gateway is a static principal, `NATS_USER=gateway` with a rendered password, listed in `auth_users` and so exempt from the callout exactly as the Hermes bridge sidecar is. It is what the gateway _spawns_: a session pod authenticates with a projected token that only the callout can turn into a bus identity, so a gateway created while the callout is unready accepts delegations and spawns sessions that cannot connect.
 
@@ -1663,13 +2278,32 @@ Ready is counted against `spec.replicas`, not against the pods that exist. The c
 
 `CalloutUnavailable` also covers a spec change the Deployment controller has not observed yet, where the reported counts describe the spec before the roll; the message says so rather than reporting those counts as current. It does **not** assert that a named replica has observed a named map version, so a sub-second window after a re-render can report ready while a replica still serves the previous map.
 
-**When it is removed.** Removed, not set false, once the mode is not `next` **and** the callout Deployment is gone: both, so the condition never describes a callout that is still running. It is re-derived from the callout Deployment on every exit from the reconcile, not at a point in its sequence. So a pass that parks `Ready=False` for an unrelated reason (a missing shell sandbox keypair, a refused `spec.deployment`, say) still reports it, rather than leaving it absent or, worse, leaving the last value standing while the callout it named goes away.
+**When it is removed.** Removed, not set false, only once the callout Deployment is gone, so the condition never describes a callout that is still running. It is re-derived from the callout Deployment on every exit from the reconcile, not at a point in its sequence. So a pass that parks `Ready=False` for an unrelated reason (a missing shell sandbox keypair, a refused `spec.deployment`, say) still reports it, rather than leaving it absent or, worse, leaving the last value standing while the callout it named goes away.
 
-The one case it is neither written nor removed is version skew, a `spec.mode` this operator does not recognise: the bus a newer CRD rendered is deliberately left standing there, so the condition describing it is too. A CR flipped to `today` by an edit that is itself refused also keeps the condition, because the refusal withholds the teardown too and the callout is still running.
+### What `DispatcherJobMode` reports
+
+`DispatcherJobMode` says whether the profile dispatcher runs profile tasks as Jobs: unattended tasks, and confirmed changes at any tier. Job mode needs the dispatcher Job admission policy and its binding in the cluster as the chart renders them, the profile namespace selected by that binding, and the dispatcher holding its Jobs Role there. That Role grants create, read and delete on Jobs, and `get` on the `DispatchJobTemplate` objects it builds each Job from. Without it, the dispatcher refuses unattended tasks at admission (`no-worker`) and confirmed changes (`change-needs-job`). The operator also records a `DispatcherJobPolicyMissing` Warning Event on each pass the policy or the namespace selection fails, but Events expire; the condition stays.
+
+**Reasons.**
+
+| Reason                 | Status  | Meaning                                                                                                                                                                                                   |
+| ---------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InPlace`              | `True`  | The last pass that settled Job mode found the policy and binding in place and granted the dispatcher its Jobs Role in the profile namespace.                                                              |
+| `PolicyMissing`        | `False` | The policy or its binding is missing, unreadable to the operator (`Forbidden`), or loosened. The message is the `DispatcherJobPolicyMissing` Event's and names which.                                     |
+| `NamespaceNotSelected` | `False` | The profile namespace lacks a label the binding selects it by, so the policy does not hold there. The message is the Event's.                                                                             |
+| `NamespaceNotReady`    | `False` | The profile namespace is absent or lacks the chart's markers, or the pass did not apply its network fence, which includes a failed fence write or a failed read of the namespace.                         |
+| `ForeignJobTemplate`   | `False` | A `DispatchJobTemplate` under one of the operator's names in the profile namespace lacks this agent's labels. The operator leaves it alone, and Job mode stays off for every profile until it is removed. |
+| `GrantFailed`          | `False` | Granting Job mode failed this pass (copying the CA bundle or the gitops state, writing the templates, applying the Jobs Role, or reading the profile namespace). The message carries the error.           |
+
+Every `False` reason means the pass left the Job templates out of the dispatch config and revoked the dispatcher's Jobs Role. If the revoke itself fails, the Role can still stand; the operator logs that error, and the condition keeps the reason that triggered the revoke. Jobs already running are left to finish.
+
+**When it changes.** It follows what each pass does to the Jobs Role, written on the way out of the reconcile like `BusCredentialsReady`, so a pass that ends `Degraded` still writes it. A pass that changes nothing about the Role leaves it as it was: a read of the policy that fails for a reason other than `NotFound` or `Forbidden` (a timeout, throttling), or a pass that stops before the dispatcher step. So `True` describes the last pass that settled Job mode, not the cluster now: the operator does not watch the policy or its binding, so a policy removed since then shows on the next pass that reaches the dispatcher.
+
+**When it is removed.** Removed, not set `False`, only by a pass that tore Job mode down or found nothing of it left. With the chart's signal off, that is once the dispatcher's Jobs, Job templates and Jobs Role are deleted. With no dispatcher image, it is once the dispatcher is removed. A pass that stops before that teardown (a refused `spec`, say) or whose teardown fails leaves the condition as it was, because the Jobs Role and the templates are still live.
 
 ### What `A2AGateway` reports
 
-Every `mode: next` install runs the A2A gateway. With no chat backend configured (neither `spec.integration.googleChat` nor `spec.integration.slack` enabled, no `discord-bot` Secret with a `token` key in the namespace, and no door armed on the operator) it runs on the console door alone (`A2A_CONSOLE_DOOR=true`, rendered on every next gateway), so the web console's chat pane has a gateway behind it, and taking a backend away leaves the same gateway running on the console.
+Every install runs the A2A gateway. With no chat backend configured (neither `spec.integration.googleChat` nor `spec.integration.slack` enabled, no Microsoft Teams served by the gateway, no `discord-bot` Secret with a `token` key in the namespace, and no door armed on the operator) it runs on the console door alone (`A2A_CONSOLE_DOOR=true`, rendered on every gateway), so the web console's chat pane has a gateway behind it, and taking a backend away leaves the same gateway running on the console.
 
 Older operators withheld the gateway instead, or scaled an existing one to zero replicas, and wrote this condition with `Reason: NoChatBackend`. After the upgrade the next pass renders the gateway at one replica. A gateway that was at zero is scaled back on the same Deployment, the condition becomes `WaitingForReplica`, and `Ready` waits on the gateway; once a replica is ready the condition clears. Where the older operator never created the gateway, the condition clears on that first pass and `Ready` waits on the new gateway. `Ready`'s message, not this one, says what the replica is waiting on. A `NoChatBackend` condition on a gateway that is already ready clears on the next pass.
 
@@ -1677,11 +2311,11 @@ A `discord-bot` Secret created on a running install is not watched, so the gatew
 
 ### What `VolumesDropped` reports
 
-The render leaves the named `hostPath` entries and every mount naming them out of the Pod template the operator applies. The message lists them by field and index, and on a spec carrying more of them than the controller's 4096-byte list budget holds it lists as many as fit and counts the rest. Not `Degraded`: the Pod runs without them. It is a claim about that template and not about the Pod that is running, because nothing here waits on the rollout (the note under the conditions table).
+The render leaves the named `hostPath` or watcher-token entries and every mount naming them out of the Pod template the operator applies. `Reason` is `HostPathVolumeDropped` when a `hostPath` volume is dropped, and `WatcherTokenVolumeDropped` when only watcher-token entries are dropped. The message lists them by field and index, and on a spec carrying more of them than the controller's 4096-byte list budget holds it lists as many as fit and counts the rest. Not `Degraded`: the Pod runs without them. It is a claim about that template and not about the Pod that is running, because nothing here waits on the rollout (the note under the conditions table).
 
 It is written on whichever status the pass ends on, `Ready` or `Degraded`, because the drop happens at render and three of the reasons that park `phase: Degraded` render first. `ShellSandboxKeysMissing` is among them, which is where a chart-default install sits, and a chart-default install is one with no webhook in front of it.
 
-The four refusals that return **before** the render (`ForbiddenVolumeMount`, `ShellSandboxCannotBeDisabled`, `RuntimeClassNotFound`, `EgressAllowlistRefused`) neither write it nor clear it. No Pod is rendered on those passes, so the workload still running is whatever the previous pass left, and a condition written there would report the entries out of a Pod this operator never wrote. On an install rolled forward over a CR a pre-fix operator gave real `hostPath` mounts, that reads as the security property being satisfied while the live Pod still mounts them.
+The refusals that return **before** the render (`ReservedServiceAccountName`, `ForbiddenVolumeMount`, `ShellSandboxCannotBeDisabled`, `UniverseDomainMismatch`, `RuntimeClassNotFound`, `EgressAllowlistRefused`) neither write it nor clear it. No Pod is rendered on those passes, so the workload still running is whatever the previous pass left, and a condition written there would report the entries out of a Pod this operator never wrote. On an install rolled forward over a CR a pre-fix operator gave real `hostPath` mounts, that reads as the security property being satisfied while the live Pod still mounts them.
 
 One already present is left exactly as it stands, because the pass that wrote it did render and that Pod is the one running. So while such a refusal holds, the message and the condition's `observedGeneration` can both lag the spec until a pass reaches the render again. Remove the entries to clear it.
 
@@ -1704,15 +2338,15 @@ has finished. `Ready` is still derived from replica counts, and during a rollout
 satisfying it can be the previous one.
 
 `Ready` is a claim about three workloads (the gateway, the shell sandbox and the credential broker),
-and under `mode: next` about the whole stack the mode renders as well: the NATS StatefulSet, the auth
+and about the whole A2A stack as well: the NATS StatefulSet, the auth
 callout Deployment, the provisioning Job's first completion (recorded as `BusProvisioned`, after
-which the Job's re-runs do not hold `Ready`), and the A2A gateway. A next install without any of
+which the Job's re-runs do not hold `Ready`), and the A2A gateway. An install without any of
 them serves no A2A request, and the message names whichever is missing.
 
 That is also how the callout
 ordering gate becomes visible: while the operator holds a first gateway creation back for a callout
 replica to serve, the phase reads `Provisioning` and names the Deployment it is waiting on. The
-gateway runs on every next install, on the console door alone when no chat backend is configured, so
+gateway runs on every install, on the console door alone when no chat backend is configured, so
 `Ready` always waits on it.
 
 So to gate on a change, wait for the generation to be observed, then for the rollout of each
@@ -1724,7 +2358,7 @@ kubectl wait platformagent/platform-agent -n kubeagents-system --for=jsonpath='{
 kubectl rollout status deployment/platform-agent-gateway -n kubeagents-system
 kubectl rollout status statefulset/platform-agent-shell -n kubeagents-system
 kubectl rollout status deployment/platform-agent-credential-proxy -n kubeagents-system
-# under `mode: next` only; the gateway runs on every next install, on the
+# the gateway runs on every install, on the
 # console door alone when no chat backend is configured. The verifier is not
 # part of `Ready` — a rollout of it should not flip a serving install to
 # Provisioning — but a submission arriving while no verifier is ready is
@@ -1768,9 +2402,14 @@ _and_ beyond the agent's own repair:
 - `model.*`, `platforms.*`, `approvals.cron_mode` and `display.platforms`;
 - `kanban.max_in_progress`: the board is shared by every profile, and a burst of workers past it is
   lost to the OOM killer without a restart or an event;
+- `kanban.admission`: the dispatcher's memory budget, worker cap, queue bound and fail-closed
+  switch, from `spec.harness.tuning.admission`; the board is shared and an eviction is pod-wide, so
+  no profile may admit past the pod's request;
 - `terminal.*`: where the shell runs, one sandbox per Pod, reached the same way by every profile;
 - `database.journal_mode`, when the agent Pod has a runtime class: one data volume per Pod, and a
   corrupted database is found only after the sessions in it are unreadable;
+- `security.allow_lazy_installs`: pinned to `false`; every required dependency ships in the image,
+  so runtime package downloads stay off across profiles and restarts;
 - `sessions.auto_prune` and `sessions.retention_days`, from `spec.harness.retention`: one period for
   every profile, which no profile can lengthen;
 - one `hooks.outbound` entry that posts tool calls and model requests to the bridge's loopback
@@ -1839,9 +2478,8 @@ start. The container env carries it too, but that is the lowest-precedence of th
 `HERMES_HOME_MODE=0777` line the agent writes into the PVC `.env` outranks it and widens every
 directory Hermes secures on the shared volume.
 
-The third is `KUBEAGENTS_MODE` (`today` or `next`, from `spec.mode`) — the mode switch's delivery
-contract (`docs/designs/spec-mode-switch.md`). It is pinned always, with the real value, because an
-absent key is a key the agent may write, and it is read back by exactly one module, `agents/platform/scripts/runtime_mode.py`.
+The third is `KUBEAGENTS_MODE`, pinned to `next` until no supported agent image predates the
+removal of `today`, for an agent image older than the operator that still reads it. It is pinned because an absent key is a key the agent may write.
 
 The fourth is `KUBEAGENTS_SCOPE_FILE=/etc/kube-agents/scope.json`, where the reconcile finds the
 [`spec.scope`](#specscope) declaration. The container env carries it too, for the same reason as
@@ -1860,9 +2498,21 @@ old one's profiles, so a line the agent wrote into the PVC `.env` could otherwis
 have two clean runs delete every profile of the real management project. Nothing in the operator
 or the chart sets the variable; the script treats the empty value as unset.
 
+`KUBEAGENTS_RESOLVED_SCOPE_FILE` is pinned too, to
+`/etc/kube-agents-resolved/resolved-scope.json`: the scope publisher's `<name>-resolved-scope`
+ConfigMap, mounted read-only into the agent container, which is where the helper scripts' cluster
+lists come from. The container env carries it too.
+
 On GKE, `GKE_PROJECT_ID` is also pinned, to `spec.harness.projectID`. The reconcile reads it as the
 management project when `RECONCILE_PROJECT` is empty, so it is pinned for the same reason. A kind
 install does not pin it, because the container env there carries no project.
+
+`KUBEAGENTS_DIAL_ADMINS` names the Slack members who may change the autonomy dial on the Slack Home
+tab. It is pinned on every install from `spec.deployment.env`, keeping only the comma-separated entries
+shaped like a Slack member ID. Unset, it is pinned empty, which lets nobody change the dial. A value
+none of whose entries is a member ID is pinned as `none`, which also matches nobody. Session KV checks
+a dial change against it before it records one. Unpinned, a line the agent wrote into the PVC `.env`
+could name who may change what the agent may change. It is not in the container env.
 
 The stall watch's three knobs from [`spec.harness.stallWatch`](#specharnessstallwatch) are pinned too:
 `STALL_WATCH_EXCLUDE_NAMESPACES` (a comma list), `STALL_WATCH_MIN_AGE_MINUTES` and
@@ -1870,6 +2520,11 @@ The stall watch's three knobs from [`spec.harness.stallWatch`](#specharnessstall
 does not set them, and the watch reads an empty value as its default. Each one changes what the
 watch reads or when it alerts, so a line the agent wrote into the PVC `.env` could otherwise silence
 alerts for a namespace nobody excluded. They are not in the container env.
+
+The earned-autonomy switches `KUBEAGENTS_POST_MERGE_CHECK`, `KUBEAGENTS_AUTOMERGE` and
+`KUBEAGENTS_DIAL` are pinned the same way, on every install, from `spec.deployment.env`, each
+normalised to a value it knows or `off`. They are not in the container env; the
+[credential isolation reference](/kube-agents/reference/credential-isolation/) describes them.
 
 One consequence of the render is worth knowing: the managed overlay is a
 leaf-level merge, and a list is a leaf, so a list rendered here **replaces** the image's rather than
@@ -1975,8 +2630,8 @@ the UID of each Secret they come from, and stamps the result on the pod template
 `kubeagents.x-k8s.io/secret-env-hash`. Rotating one of those keys moves the digest, which changes the
 template, which rolls the pod onto the new value.
 
-Three pods are stamped: the gateway, the credential proxy, and under `mode: next` the A2A gateway,
-which on a Slack-armed install is the pod that reads the Slack tokens. The `mode: next` A2A auth
+Three pods are stamped: the gateway, the credential proxy, and the A2A gateway,
+which on a Slack-armed install is the pod that reads the Slack tokens. The A2A auth
 callout also reads Secrets as environment (its bus password and its issuer and encryption seeds) but
 is not stamped, so after rotating one of those, run
 `kubectl rollout restart deployment/<agent>-a2a-callout`.
@@ -2018,14 +2673,10 @@ Five details decide whether you will see it happen.
   and a delete-and-create (including `kubectl replace --force`) replaces. A metadata-only write — a new label or annotation —
   changes neither the UID nor the values and rolls nothing.
 
-**The roll is a stop-start.** At the default single replica the gateway's update strategy is
-`Recreate`, so the old pod is terminated before the new one starts and the agent is unreachable
-across the gap — up to the startup budget of roughly fifteen minutes on a cold image pull. Expect one
-such restart per agent the first time an operator carrying this change reconciles: the annotation is
-new, so the first pass adds it and the template changes once, whether or not anything was rotated.
+**The roll is a stop-start on the gateways and an active-standby surge on `auto`-sized brokers.** At the default single replica the gateway's update strategy is `Recreate`. `<name>-credential-proxy` also uses `Recreate` for default and fixed `sizingProfile` settings, stopping the old pod before starting the new one (up to fifteen minutes on a cold image pull). Under `sizingProfile: auto` (in-cluster), `<name>-credential-proxy` instead uses active-standby `RollingUpdate` after its first migration from pre-standby pods. Expect one such restart per agent the first time an operator carrying this change reconciles: the annotation is new, so the first pass adds it once.
 
 The A2A gateway joined the stamped pods later, so the first operator that stamps it restarts each
-`mode: next` A2A gateway once in the same way. An operator upgrade that changes how the digest is
+A2A gateway once in the same way. An operator upgrade that changes how the digest is
 computed restarts each stamped pod once in the same way.
 
 ## Reconcile behavior
@@ -2034,11 +2685,13 @@ computed restarts each stamped pod once in the same way.
 - On delete, it garbage-collects owned resources (note that `litellm-policy` is owned by `Deployment/litellm` rather than `PlatformAgent`, so deleting `PlatformAgent` preserves `litellm-policy` while LiteLLM is still running to prevent fail-open egress).
 - The admission webhook (behind cert-manager) validates the spec before it's persisted. It enforces at most one `PlatformAgent` per cluster, forbids sensitive environment variable overrides (`API_SERVER_KEY`, `HERMES_HOME`) and privileged containers/volumes (`hostPath`), and requires each `imagePullSecrets` entry to name a Secret. It refuses a `spec.storage.size` lower than the size the stored object resolves to (the `50Gi` default when it sets none), not above zero or above `64Ti`. It also acts as a name-based tripwire against obvious privileged service account names (`cluster-admin`, `system:admin`).
 
-  The `hostPath` refusal has a second layer in the controller: a `hostPath` volume that reaches the reconcile anyway — the Helm chart ships the webhook off, and one enabled through the chart fails open at its default `failurePolicy: Ignore` — is left out of the Pod template at render with every mount naming it, and the `VolumesDropped` condition reports it. Note that full RBAC least-privilege enforcement is handled by controller- and pipeline-level policies rather than the admission webhook.
+  The `hostPath` and watcher-token refusals have a second layer in the controller: a `hostPath` or watcher-token entry that reaches the reconcile anyway — the Helm chart ships the webhook off, and one enabled through the chart fails open at its default `failurePolicy: Ignore` — is left out of the Pod template at render with every mount naming it, and the `VolumesDropped` condition reports it. Note that full RBAC least-privilege enforcement is handled by controller- and pipeline-level policies rather than the admission webhook.
 
-- The webhook also refuses a user volume or mount on `spec.deployment` that would carry the A2A bus credential by a route other than the operator's own projection, in every mode. The refused shapes are the reserved volume name `a2a-bus-token`, a `serviceAccountToken` projection for the bus audience (`a2a-bus`) under any name, and a `secret` volume or projected `secret` source naming one of the Secrets the operator renders with bus credentials or keys in them (`<name>-a2a-nats-creds`, `<name>-a2a-nats-config`, `<name>-a2a-callout-keys`, `<name>-a2a-nats-tls`, `<name>-a2a-nats-ca`, `<name>-a2a-task-signing-key`).
+- The webhook admits that one `PlatformAgent` in the operator's own namespace only. A `PlatformAgent` created in any other namespace is refused on `metadata.namespace`: the Role that carries the operator's write verbs is bound in the operator's namespace and its profile namespace only ([Security and IAM](/kube-agents/reference/security-and-iam/#the-operator-controller-is-a-separate-identity)). One that already exists elsewhere, created while the webhook was off, is updated with a warning naming the two namespaces that need the Role. It reports [`RBACIncomplete`](#what-degraded-reports) until they hold it.
 
-  On an install running the A2A surface — `spec.mode: next`, and also a CR whose `spec.mode` this build does not recognise — the render leaves the same entries, and every mount naming them, out of the Pod. That happens whether or not admission ran; it is not a fallback for a skipped webhook, though a skipped webhook is when it is the only thing left. `env` references to those Secrets are not checked. This is a guard against misconfiguration rather than a boundary between the containers of one Pod, since a ServiceAccount token is pod-scoped.
+- The webhook also refuses a user volume or mount on `spec.deployment` that would carry the A2A bus credential or the credential proxy's watcher token by a route other than the operator's own projection. The refused shapes are the reserved volume names `a2a-bus-token` and `watcher-credential-proxy-token`, a `serviceAccountToken` projection for the bus audience (`a2a-bus`) or watcher audience (`kubeagents-credential-proxy-watcher`) under any name, and a `secret` volume or projected `secret` source naming one of the Secrets the operator renders with bus credentials or keys in them (`<name>-a2a-nats-creds`, `<name>-a2a-nats-config`, `<name>-a2a-callout-keys`, `<name>-a2a-nats-tls`, `<name>-a2a-nats-ca`, `<name>-a2a-task-signing-key`, `<name>-a2a-session-signing-key`).
+
+  The render also leaves the same entries, and every mount naming them, out of the Pod (reporting the watcher-token ones on `VolumesDropped`). That happens whether or not admission ran; it is not a fallback for a skipped webhook, though a skipped webhook is when it is the only thing left. `env` references to those Secrets are not checked. This is a guard against misconfiguration rather than a boundary between the containers of one Pod, since a ServiceAccount token is pod-scoped.
 
 - The `kubeagents.x-k8s.io/prevent-deletion: "true"` annotation on a `PlatformAgent` blocks deletion of the resource via the validating webhook (`ValidateDelete`). This serves as an accidental-deletion guardrail rather than an authorization control — `ValidateUpdate` does not block removing the annotation, so any principal with update permissions can patch the annotation off before deleting.
 - The `kubeagents.x-k8s.io/enable-litellm-network-policy: "false"` annotation on a `PlatformAgent` opts the shared `litellm-policy` out of operator reconciliation and deletes any managed copy without affecting the agent pod's own NetworkPolicy. Note that deleting the managed policy leaves LiteLLM unselected (fail-open) unless a replacement NetworkPolicy is managed out-of-band.

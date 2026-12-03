@@ -25,7 +25,10 @@ COMPRESSION_END_REASON = "compression"
 
 MEMORY_TOOL_SCHEMA = {
     "name": "multiuser_memory",
-    "description": "Read, add, replace, or remove shared environment instructions and SOPs, or personal user profile notes.",
+    "description": (
+        "Read, add, replace, or remove shared org facts (not operational runbooks or SOPs — route those to "
+        "`platform` via `kanban_create`), or personal user profile notes."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -40,7 +43,10 @@ MEMORY_TOOL_SCHEMA = {
             "target": {
                 "type": "string",
                 "enum": ["memory", "user"],
-                "description": "'memory' for shared system-wide SOPs; 'user' for personal preferences specific to this user.",
+                "description": (
+                    "'memory' for shared org facts (roles, defaults, short constraints — never operational runbooks "
+                    "or SOPs); 'user' for personal preferences specific to this user."
+                ),
             },
             "index": {
                 "type": "integer",
@@ -73,6 +79,12 @@ NO_IDENTITY_NOTICE = (
     "fact or preference, tell them that personal memory is unavailable in this session "
     "and nothing was saved — never imply it was noted."
 )
+SYSTEM_PROMPT_USAGE_NOTE = (
+    "To save or read shared org facts (target='memory'; never operational runbooks or SOPs, "
+    "which route to `platform` via `kanban_create`) or personal user preferences (target='user'), "
+    "use the `multiuser_memory` tool."
+)
+SHARED_MEMORY_SECTION_HEADING = "## System & Environment Memory (Shared Facts)"
 
 
 # 7-bit ESC sequences and 8-bit CSI sequences; the same pattern as
@@ -466,15 +478,13 @@ class MultiUserFileMemoryProvider(MemoryProvider):
         atomic_replace(tmp_path, path)
 
     def system_prompt_block(self) -> str:
-        blocks = [
-            "To save or read shared SOPs (target='memory') or personal user preferences (target='user'), use the `multiuser_memory` tool."
-        ]
+        blocks = [SYSTEM_PROMPT_USAGE_NOTE]
         mem_entries = self._read_entries("memory")
         if mem_entries:
             rendered = [sanitize_for_prompt(e, strip_headings=True) for e in mem_entries]
             content = "\n".join(f"- {e}" for e in rendered if e)
             if content:
-                blocks.append(f"## System & Environment Memory (Shared SOPs)\n{content}")
+                blocks.append(f"{SHARED_MEMORY_SECTION_HEADING}\n{content}")
 
         if self._personal_disabled_reason or not self._user_id:
             blocks.append(self._personal_disabled_reason or NO_IDENTITY_NOTICE)

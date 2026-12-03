@@ -14,7 +14,9 @@ The contract, read from the parsed YAML: each `docker/setup-buildx-action` and
 once), has an `id` and `continue-on-error: true`; the next step is a pause
 gated on that id's failure that runs the shared pause script; the step after is
 the same action, with the same inputs, on the same gate, and fails the job if
-it fails too. The pause script is run against a stub `sleep`, not read, so a
+it fails too. The buildx setup's retry differs in the one input
+`_RETRY_INPUT_OVERRIDES` names: it pulls the first attempt's builder image from
+Docker Hub, because the mirror's throttle outlasts the pause (#7069). The pause script is run against a stub `sleep`, not read, so a
 script that drops the sleep, the warning or the job-summary line fails here.
 The synthetic cases hold each way the shape can break, so a walk that matches
 nothing cannot pass.
@@ -49,6 +51,22 @@ _EXEMPT_STEPS = frozenset(
 # The buildx setup and the five image builds that fetch from the network today.
 # A floor, so a rename that drops steps out of the walk fails here.
 _MIN_RETRIED_STEPS = 6
+_BUILDX_STEP = "Set up Docker Buildx"
+_DRIVER_OPTS_KEY = "driver-opts"
+_MIRROR_PREFIX = "mirror.gcr.io/"
+
+
+def _off_the_mirror(driver_opts):
+    """The first attempt's builder image, named on Docker Hub: same repository,
+    tag and digest, so a re-pin of one cannot leave the other behind."""
+    return str(driver_opts).replace(_MIRROR_PREFIX, "", 1)
+
+
+# Inputs a step's retry must change, by step name: each value maps the first
+# attempt's input to the retry's. The buildx setup pulls its builder image from
+# mirror.gcr.io; the mirror's throttle outlasts the pause, so a retry on the
+# same image fails again (#7069).
+_RETRY_INPUT_OVERRIDES = {_BUILDX_STEP: {_DRIVER_OPTS_KEY: _off_the_mirror}}
 _WARNING_PREFIX = "::warning::"
 _SLEEP_LOG_NAME = "sleep.log"
 _SUMMARY_NAME = "summary.md"
@@ -59,13 +77,25 @@ def _failure_gate(step_id):
     return f"steps.{step_id}.outcome == 'failure'"
 
 
-def _uses_retried_action(step):
+def _uses_retried_action(step, actions=_RETRIED_ACTIONS):
     # GitHub resolves action owners and names case-insensitively.
-    return str(step.get("uses", "")).lower().startswith(_RETRIED_ACTIONS)
+    return str(step.get("uses", "")).lower().startswith(actions)
 
 
-def check_retries(steps, exempt=_EXEMPT_STEPS):
-    """Return (problems, retried step names) for a job's step list."""
+def _retry_inputs(first, overrides):
+    """The inputs a retry must carry: the first attempt's, with each override applied."""
+    return {**first, **{key: change(first.get(key, "")) for key, change in overrides.items()}}
+
+
+def check_retries(
+    steps, exempt=_EXEMPT_STEPS, actions=_RETRIED_ACTIONS, overrides=_RETRY_INPUT_OVERRIDES
+):
+    """Return (problems, retried step names) for a job's step list.
+
+    `actions` holds the lower-case `owner/name@` prefixes of the retried actions;
+    `overrides` the inputs a named step's retry must change, each as a function
+    of the first attempt's value.
+    """
     problems = []
     retried = []
     index = 0
@@ -73,12 +103,12 @@ def check_retries(steps, exempt=_EXEMPT_STEPS):
         step = steps[index]
         name = step.get("name", f"step {index}")
         is_retry = str(step.get("if", "")).endswith(".outcome == 'failure'")
-        if _uses_retried_action(step) and name in exempt:
+        if _uses_retried_action(step, actions) and name in exempt:
             if step.get("continue-on-error") or step.get("id"):
                 problems.append(f"{name}: exempt, so it runs once with no id or continue-on-error")
             index += 1
             continue
-        if not _uses_retried_action(step) or is_retry:
+        if not _uses_retried_action(step, actions) or is_retry:
             index += 1
             continue
         step_id = step.get("id")
@@ -99,8 +129,8 @@ def check_retries(steps, exempt=_EXEMPT_STEPS):
             problems.append(f"{name}: no retry gated on {gate!r} after the pause")
         elif retry.get("uses") != step.get("uses"):
             problems.append(f"{name}: retry uses {retry.get('uses')!r}, not the same action")
-        elif retry.get("with") != step.get("with"):
-            problems.append(f"{name}: retry inputs differ from the first attempt")
+        elif (retry.get("with") or {}) != _retry_inputs(step.get("with") or {}, overrides.get(name, {})):
+            problems.append(f"{name}: retry inputs are not the first attempt's plus its override")
         elif retry.get("continue-on-error"):
             problems.append(f"{name}: retry sets continue-on-error, so a second failure passes")
         retried.append(name)
@@ -205,6 +235,30 @@ class CheckerTest(unittest.TestCase):
 
     def test_retry_inputs_differ(self):
         self.assertTrue(self._problems_after(lambda s: s[3]["with"].update(context="x")))
+
+    def test_retry_without_its_override(self):
+        overrides = {"Build": {"context": lambda _: "x"}}
+        self.assertTrue(check_retries(self._good(), exempt=frozenset(), overrides=overrides)[0])
+
+    def test_retry_with_its_override_passes(self):
+        steps = self._good()
+        steps[3]["with"]["context"] = "x"
+        result = check_retries(steps, exempt=frozenset(), overrides={"Build": {"context": lambda _: "x"}})
+        self.assertEqual(result, ([], ["Build"]))
+
+    def test_buildx_retry_leaves_the_mirror(self):
+        steps = {step.get("name"): step for step in _job()["steps"]}
+        first = steps[_BUILDX_STEP]["with"][_DRIVER_OPTS_KEY]
+        retry = steps[f"{_BUILDX_STEP} (retry)"]["with"][_DRIVER_OPTS_KEY]
+        self.assertIn(_MIRROR_PREFIX, first)
+        self.assertNotIn(_MIRROR_PREFIX, retry)
+
+    def test_buildx_retry_on_another_tag_than_the_first_attempt(self):
+        steps = [dict(step) for step in _job()["steps"]]
+        for step in steps:
+            if step.get("name") == _BUILDX_STEP:
+                step["with"] = {**step["with"], _DRIVER_OPTS_KEY: f"image={_MIRROR_PREFIX}moby/buildkit:v0.99.0"}
+        self.assertTrue(check_retries(steps)[0])
 
     def test_retry_swallows_failure(self):
         self.assertTrue(self._problems_after(lambda s: s[3].update({"continue-on-error": True})))

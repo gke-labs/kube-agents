@@ -15,7 +15,9 @@
 > is retired (#4243); every read it served goes through `snapshot`. The CRD declares forges and repositories in `spec.integration.forges`
 > and `spec.integration.repositories`; each provider states its own hosts, grammar and credential.
 > This is the design for driving any forge, and the order the rest has to
-> happen in.
+> happen in. Not in yet: the size refusals that name their setting, and the
+> single-branch clone for a request that names no `branch`
+> ([The size of a working copy](#the-size-of-a-working-copy)).
 
 **Scope:** what it takes for a kube-agents install to read and change a
 repository, open and answer change proposals, and file and resolve issues on a
@@ -673,16 +675,32 @@ managed-repository check still applying. `CREDENTIAL_PROXY_MCP_CALLERS` binds
 the role to the MCP pod's own ServiceAccount.
 [`agent-shell-sandboxing.md`](agent-shell-sandboxing.md) owns that caller.
 
+And it admits the `profile` role, an AgentProfile worker's pod, for every verb
+only with a verified task credential. `ROLE_VCS_VERBS` gives it the reads
+(`clone`, `proposal-view`, `proposal-list`, `proposal-commits`, `branch-view`,
+`identity`, `issue-list`, `issue-view`) and three writes, `publish`,
+`proposal-create` and `proposal-update`, which also need the credential's
+`vcs:proposal-create` permit. Each write is held to the install's own work: a
+`platform-agent/` branch named bare, no branch carrying somebody else's open
+proposal, a proposal opened by the install's login from its own branch in this
+repository, and no label edit. Its `issue-list` search fields may start no search
+qualifier of their own (plain words in `query`, no quote or backslash in a label name), and
+its `identity` with no repository answers the managed list's names (`{managedRepositories:
+[host/path, …]}`, the entries the managed check compares against, without their provider
+prefix), so a task that names no repository can find the one it may use.
+Within that, each write reaches only what the same task
+made (#6400): a branch it published while the name was free on the remote, and a
+proposal it opened. A later task can't continue an earlier task's branch or proposal
+(#6423). [`spec-subagent-profiles.md`](spec-subagent-profiles.md) owns that caller.
+
 ### No shallow clones
 
 There is no `depth`. This is a property of the transport rather than an
 omission: `git bundle create` inside a shallow repository succeeds and writes a
 bundle whose boundary revisions name parents the bundle does not carry, and a
-clone from it fails with `remote did not send all necessary objects`. Naming a
-`branch` is the size control that works, because it makes the broker's clone
-single-branch. The two ceilings — `CREDENTIAL_PROXY_MAX_CLONE_BYTES` (256 MiB
-of working tree) and `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` (64 MiB of bundle, both
-directions) — say so in their refusals.
+clone from it fails with `remote did not send all necessary objects`. So the
+bundle `clone` returns holds the full history of one branch, and
+[The size of a working copy](#the-size-of-a-working-copy) says what bounds it.
 
 `snapshot` clones with `--depth 1` and has no boundary problem, because no
 history leaves the broker. It runs `git archive` on the one revision of a bare,
@@ -692,7 +710,10 @@ The clone stays under `CREDENTIAL_PROXY_MAX_CLONE_BYTES`: it is measured while
 git writes, about every half second, and killed past the ceiling, because the
 repository can be anyone's and a clone left to finish could fill the scratch
 volume first. The tar stays under
-`CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES` (32 MiB, refused as `SNAPSHOT_TOO_LARGE`).
+`CREDENTIAL_PROXY_MAX_SNAPSHOT_BYTES` (32 MiB, refused as `SNAPSHOT_TOO_LARGE`),
+and its files under the request's `maxBytes` when the caller sends one: `vcs_client`
+sends its unpack bound, so a tree it would refuse after the transfer is refused here
+first, with entries.
 The tar is smaller than the bundle ceiling because the answer is base64 inside
 one JSON body, and the broker holds several copies of it. The tar is sized from
 `git ls-tree` before `git archive` writes it, because the clone ceiling measures
@@ -700,6 +721,61 @@ a compressed pack: a few MB of repeated bytes can be GB as a tar, on the volume
 the broker shares with its own state. The clone's `info/attributes` unsets
 `export-subst`, `export-ignore`, `ident`, `text` and `working-tree-encoding`, so the tar holds every file of the tree as it was
 committed, and the measured size holds.
+
+### The size of a working copy
+
+Two ceilings bound `clone`, and they measure different things.
+`CREDENTIAL_PROXY_MAX_CLONE_BYTES` (256 MiB) measures the broker's own clone:
+every file of it, `.git` included. `CREDENTIAL_PROXY_MAX_BUNDLE_BYTES` (64 MiB,
+both directions) measures the bundle, which holds `HEAD` and one branch: the
+branch the request names, else the pinned base, else the remote's default.
+
+A `branch` does not make the bundle smaller, because the bundle holds one
+branch in every case. For a new change that branch is the base, with its whole
+history, and no caller can name a smaller one. `submit-suggestion prepare
+--branch` names the topic branch, which is cut from the base in the sandbox
+after the copy comes down, and it refuses the base itself as that name. A
+branch with an open proposal holds the base's history and its own revisions.
+
+Today, on `main`, a base whose history is over the bundle ceiling is refused
+with `BUNDLE_TOO_LARGE`, and the refusal reads "`<repository>`'s history is
+`<size>` bytes, over the `<ceiling>`-byte ceiling. Name a `branch` to fetch one
+line of development.", a step the submit path cannot take for a new change.
+
+The design, not on `main` yet: the refusal names the step a person can take,
+since nothing in the request makes the bundle smaller. Its new text:
+
+```text
+<repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
+```
+
+The site's
+[Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md#size-ceilings-on-the-working-copy)
+page tells an operator how to set the variable. The tests that go with this
+text: a repository over the default bundle ceiling gets a working copy once the
+variable is raised, and the remedy the refusal names is followed from the
+refusal to a prepared working copy.
+
+The clone ceiling has a separate gain. The broker's clone can be single-branch
+whether or not the request names a `branch`: with none it clones the pinned
+base, else the branch the remote's `HEAD` points at. The other branches are
+never in the bundle, so fetching them spends disk, time and room under the
+clone ceiling on revisions no caller receives. A repository whose branches
+together pass the clone ceiling then gets a working copy, if its base alone
+fits under the clone ceiling and under the bundle ceiling. The bundle is the
+same either way, so a base over the bundle ceiling still needs the setting.
+With that clone a `branch` makes
+nothing smaller, so `CLONE_TOO_LARGE` on `clone` names
+`CREDENTIAL_PROXY_MAX_CLONE_BYTES` in place of a `branch`, and the refusal of a
+`depth` drops the same advice. A pinned base the remote lacks is still refused
+as `BASE_BRANCH_MISSING`: when the probe before the clone could not ask the
+remote, the single-branch clone fails on the missing branch, and that failure
+is read as the missing base. The test that goes with it: a clone with no
+`branch` fetches one branch.
+
+`main` has none of this section's changes yet. Its refusal reads as quoted
+above, its clone fetches every branch when no `branch` is named, and the tests
+above are not written.
 
 ### One git in the sandbox
 
@@ -887,7 +963,8 @@ whole requests anyway would make a clone of one repository wait on a publish of
 another for no property gained.
 
 `proposal-claim` is the one exception. `proposal-create` mints a one-time claim
-token with each answer that names its proposal, and the broker keeps it, with
+token with each answer that names its proposal, except an answer to the profile
+role, and the broker keeps it, with
 the proposal's url, number and repository, in an in-memory store under its own
 lock. The first `proposal-claim` that presents the token burns it, whatever the
 forge check then answers. A token lives 15 minutes, the window the forge check
@@ -897,8 +974,8 @@ state is that small on purpose: the claim proves that this install opened the
 proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
-number the caller sends. The claim answers 200 with `{url, number, title}` when
-the forge confirms the proposal: open, at that url, authored by this
+number the caller sends. The claim answers 200 with `{url, number, title, state}` when
+the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
 match. It answers 409 `CLAIM_NOT_CONFIRMED` when the forge check fails, 502
@@ -913,10 +990,11 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | ------------------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `capabilities`                       | `{repository}`                                                       | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
 | `clone`                              | `{repository, branch?}`                                              | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
-| `snapshot`                           | `{repository, ref?, paths?}`                                         | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
-| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision}`                                                        |
+| `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
+| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title}`                                                                   |
+| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state}`                                                            |
+| `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
 | `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
 | `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                     | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
@@ -925,11 +1003,14 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `proposal-update` / `issue-update`   | `{repository, number, title?, body?, labelsAdd?, labelsRemove?}`     | `{proposal\|issue}`                                                                      |
 | `proposal-close` / `issue-close`     | `{repository, number}` / `{repository, number, reason?}`             | `{proposal\|issue}`                                                                      |
 | `proposal-commits`                   | `{repository, number, limit?, page?}`                                | `{commits, count, truncated}`                                                            |
+| `proposal-reviews`                   | `{repository, number, limit?}`                                       | `{reviews, count, truncated}` (library callers only)                                     |
+| `proposal-closer`                    | `{repository, number}`                                               | `{actor, bot}` (library callers only)                                                    |
 | `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                          | `{acknowledged}`                                                                         |
 | `label-ensure`                       | `{repository, name, color?, description?}`                           | `{label}`                                                                                |
 | `identity`                           | `{repository, login?, bot?}`                                         | `{identity: {login, subject, canWrite}}`                                                 |
 | `branch-view`                        | `{repository, branch}`                                               | `{branch: {name, exists, revision}}`                                                     |
 | `branch-delete`                      | `{repository, branch, revision}`                                     | `{branch: {name, deleted, revision}}`                                                    |
+| `revision-contains`                  | `{repository, ancestor, revision}`                                   | `{contains}` (library callers only, like `snapshot`)                                     |
 
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
@@ -958,17 +1039,23 @@ labels serves `label-ensure`, and a forge without them does not: the two say one
 thing, and the contract test holds them together. The issue verbs come as one
 group in the same way, all or none.
 
-The rows down to `issue-create` except `snapshot` and `proposal-claim`, and the two branch rows, are the
-version-control skill's. `snapshot` and `proposal-claim` are the library verbs (`LIBRARY_VERBS` in
+The rows down to `issue-create` except `snapshot`, `proposal-claim` and `proposal-practice-label`, and the two branch rows, are the
+version-control skill's. `snapshot`, `proposal-claim`, `revision-contains`, `proposal-reviews`, `proposal-closer`, and `proposal-practice-label` are the library verbs (`LIBRARY_VERBS` in
 `providers/base.py`), which `capabilities` leaves out of `verbs`. `snapshot` is served to library callers
 (`vcs_client.snapshot`), which `inspect-repository` is. `proposal-claim` is served to the `pr_opened` plugin,
-which presents the token from a proposal record line. The rest are the union of
+which presents the token from a proposal record line. `revision-contains` is for the
+post-merge check, which asks whether a reconciler's applied commit contains a fix's merge commit. `proposal-reviews`, every submitted review with its state, is for the post-merge check too: a change request makes a merged fix not clean. `proposal-closer` returns who closed an unmerged proposal for the Decision Memory sweep's closer authority check. `proposal-practice-label` is served to fleet-audit's
+`audit_report.py` after it opens a disruption-budget fix: the broker judges the proposal from its own reads
+and adds or removes the reserved `kube-agents:would-auto-merge` or `kube-agents:auto-merge` label
+([automation rules](../site/src/content/docs/reference/automation-rules.md) says when), and every other
+verb refuses those labels in a label field, or as `label-ensure`'s name, with 403 `RESERVED_LABEL` before it
+calls the forge. The rest are the union of
 what the shipped consumers do to a forge — edit and close what they opened, read
 a proposal's commits, acknowledge a comment, keep a label in existence, ask who
 the credential is and whether a login may write — decided by the callers rather
 than by any forge's API surface, as [the migration](#the-protocol-past-its-first-feature)
 requires. `issue-list`'s `query?` is free text each forge composes into
-its own search grammar, and its `excludeLabels?` is what a sweep that must skip
+its own search grammar (plain words only for the profile role, above), and its `excludeLabels?` is what a sweep that must skip
 its own claim marker asks with. `proposal-list` filters on the branches instead
 — `source?` and `target?` — because "is there already a proposal for this
 branch" is the question every write flow opens with. A comment carries `id` and
@@ -1007,7 +1094,10 @@ under the same name does not build on it and its publish is refused as
 `BRANCH_DIVERGED`. Every flow that derives a branch name from what it is fixing
 (one name per workload, so a repeat alert finds the earlier pull request) meets
 this on its second run. `branch-view` answers whether the remote holds the
-branch and at what revision; `branch-delete` removes a spent one. Both are broker
+branch and at what revision; `branch-delete` removes a spent one. A profile task has
+neither the delete nor a way to publish to a branch another task left on the remote (#6400), so a
+profile flow that derives its branch name meets the refusal, `PROPOSAL_NOT_THIS_TASKS`,
+not the reuse (#6423). Both are broker
 verbs — the question is `ls-remote` and the delete is a push, identical on every
 forge — but the delete's gate needs `proposal-list`, so a forge without it does
 not list `branch-delete` in `capabilities` and is refused `FORGE_UNSUPPORTED`. The skill spells them `remote-branch view|delete`,
@@ -1053,12 +1143,17 @@ Refusals carry a code: 501 `FORGE_UNSUPPORTED`, 413 `CLONE_TOO_LARGE`,
 `BUNDLE_TOO_LARGE` and `SNAPSHOT_TOO_LARGE` (when the measure listed the tree, the
 refusal carries `ceiling`, the `revision` it measured, and `entries`: each entry one
 level below what was asked, with its `path`, its `type`, its count of `manifests`, and
-the `bytes` a snapshot of it alone measures; past 4096 entries it carries none),
+the `bytes` a snapshot of it alone measures, and `unnamed`, with the reason, on an entry
+whose name is not UTF-8 and so cannot be asked for; past 4096 entries it carries none; a request's
+`maxBytes`, the bytes the caller unpacks at most, refuses a tree whose files pass it the same
+way, with the install's `ceiling`),
 400 `PATH_NOT_FOUND` (a `snapshot` path that names nothing at the ref; the refusal
-carries the `revision` it read), 409 `NOT_FAST_FORWARD`, `BASE_MOVED`, `BRANCH_DIVERGED`,
+carries the `revision` it read), 403 `FORBIDDEN_LABEL` (`decision-override:*` labels are
+reserved for human reviewers), 409 `NOT_FAST_FORWARD`, `BASE_MOVED`, `BRANCH_DIVERGED`,
 `TARGET_IS_BRANCH`, `CLONED_BRANCH`, `PROTECTED_BRANCH`, `TARGET_NOT_BASE`,
 `BASE_BRANCH_MISSING`, `BRANCH_NOT_OURS`, `OPEN_PROPOSAL`, `BRANCH_MOVED`,
-`NOT_SPENT` and `DELETE_REFUSED`, 501 `LABELS_UNSUPPORTED`, 502 `GIT_FAILED`,
+`NOT_SPENT`, `DELETE_REFUSED`, `DECISION_MEMORY_BLOCKED` and `DECISION_MEMORY_CHECK_FAILED`,
+501 `LABELS_UNSUPPORTED`, 502 `GIT_FAILED`,
 `FORGE_TLS_UNTRUSTED`, `FORGE_IDENTITY_UNKNOWN` and `FORGE_CALL_FAILED`.
 
 A refusal the forge itself produced is translated rather than forwarded, and it
@@ -1696,7 +1791,7 @@ GitHub forge and sets the minter's `SOURCE_SYSTEM_API_BASE_URL` to
 too. It is a Go program on the default HTTP transport, which reads the system
 roots: the bundle in its image, and each certificate file in the directories
 `SSL_CERT_DIR` names. So the chart mounts the forge's `caBundleRef` key into
-the minter's pod and points `SSL_CERT_DIR` at it. The minter's client trusts
+the minter's pod and lists its directory in `SSL_CERT_DIR`. The minter's client trusts
 the configured CA for all of its outbound calls, beside the image's bundle.
 The CA is one that the customer trusts and installs. No `githubMinter.*` value
 repeats the host or the CA: the forge declaration is the one place both are
@@ -2769,6 +2864,10 @@ problem from the administrator who set it. On a GitHub Enterprise Server the
 token minter reads the same CA too: see
 [GitHub Enterprise Server](#github-enterprise-server).
 
+A CA for one forge host does not serve an install whose proxy re-signs every
+HTTPS call; [outbound-ca-bundle.md](outbound-ca-bundle.md) designs the bundle
+for that.
+
 ### GitLab in the snapshot verb
 
 The broker's `snapshot` verb (`/v1/vcs/snapshot`) reads a repository on any forge
@@ -3400,6 +3499,13 @@ cluster, through the pod. What bounds it is narrower than the `shell` role:
 `ROLE_VCS_VERBS` holds the `mcp` role to `proposal-view`, which writes nothing,
 and only on a repository the install manages.
 
+The profile worker is the third, and it runs model output. What bounds it is the
+task credential the dispatcher signed for its pod: no credential, no verb. The
+reads need nothing more. A write needs the `vcs:proposal-create` permit, which
+the dispatcher mints only for a request that asked for a change through a
+structured confirm, and even then it reaches only the branches and proposals its
+own task made (#6400), never their labels, on a repository the install manages.
+
 `clone` pulls a whole branch's history, which is the wrong shape for a one-off
 read of a large upstream repository, and there is no shallow option to make it
 cheaper. `snapshot` is the one-off read: one revision's tree, with no history
@@ -3524,6 +3630,21 @@ by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. The read-only credential is minted under the request's own memory
 reservation.
 
+**A base with more history than the bundle ceiling needs an admin.** The
+ceiling can be raised ([The size of a working copy](#the-size-of-a-working-copy)),
+and a higher one costs memory on both sides of the transfer, which nothing has
+measured. A working copy cannot be cut from less than the base's whole
+history, because the bundle cannot carry a shallow boundary
+([No shallow clones](#no-shallow-clones)), and a transport that could is not
+designed here. Three bounds stay as they are. The clone ceiling still refuses
+a repository whose clone is over it. The agent's side refuses one published
+change over 64 MiB, and no setting moves that limit. And the git commands of
+one request share the broker's request deadline,
+`CREDENTIAL_PROXY_TIMEOUT_SECONDS` (300 seconds;
+[`../credential-isolation-design.md`](../credential-isolation-design.md) owns
+it). The operator reserves that name, so no install setting changes it, and a
+clone that passes it fails as `GIT_FAILED`, with no size code.
+
 ## 12. Open questions
 
 1. **Whether one field can name the token's scope boundary on both forges.** On
@@ -3597,6 +3718,9 @@ reservation.
   leased shared checkout this replaces for repository reads.
 - [`docs/designs/memory.md`](memory.md) — the document structure and the
   experiment format this follows.
+- [`docs/designs/pluggable-knowledge-backend.md`](pluggable-knowledge-backend.md) —
+  proposed broker and provider design for operational knowledge and agent output
+  stores, modeled on this seam.
 - [`docs/designs/live-test-lease.md`](live-test-lease.md) — how to take the
   install before validating any of this against it.
 - Issue #1154 — the GitLab/Bitbucket tracking issue.

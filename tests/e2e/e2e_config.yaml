@@ -57,13 +57,12 @@ suites:
   # 3. Fleet SRE Audit E2E Environment
   # ----------------------------------------------------------------------------
   - name: "audit"
-    description: "Fleet SRE Audit, Token isolation, and Dry-run ledger suites across all streams"
+    description: "Fleet SRE Audit GitHub access: token minting, token isolation, and repository configuration"
     region: "us-central1"
     namespace: "kubeagents-system"
     env_vars:
       GITHUB_ORG: "test-org-kube-agent"
       GITHUB_REPO: "test-org-kube-agent/agents-repo"
-      FLEET_AUDIT_STREAMS: "all"
     tests:
       - "tests/e2e/test_agent_api_health.py"
       - "tests/e2e/test_agent_fleet_audit.py"
@@ -82,7 +81,7 @@ suites:
   # 5. Release Candidate (RC) Promotion Gate Environment
   # ----------------------------------------------------------------------------
   - name: "rc"
-    description: "Release Candidate promotion gate: Agent API health, Fleet SRE Audit ledger validation, and fast stockout RCA (Scenario 04)"
+    description: "Release Candidate promotion gate: Agent API health, Fleet SRE Audit GitHub access, and fast stockout RCA (Scenario 04)"
     region: "us-central1"
     namespace: "kubeagents-system"
     # No GITHUB_ORG/GITHUB_REPO here, deliberately. They used to name
@@ -99,7 +98,6 @@ suites:
     # unset the conftest github_repo fixture reads the repository the cluster was
     # actually installed with out of platform-agent-settings.
     env_vars:
-      FLEET_AUDIT_STREAMS: "all"
       # See `investigations` above for why this is the slug and not "04".
       STOCKOUT_SCENARIOS: "04-missing-zone-fallback"
     tests:
@@ -113,13 +111,13 @@ suites:
   # Every nightly test file in one unit, for a hand-dispatched "run the lot".
   # staging-promotion-pipeline.yml does NOT run it as a single suite: it gates the staging
   # promotion on `rc` — the subset with a green run on a real cluster behind it —
-  # and runs `gchat`, `agent-plugin` and `stockout-full` alongside as optional
-  # coverage. Those three cover the files this suite adds on top of `rc`, so the
+  # and runs `gchat`, `agent-plugin`, `stockout-full`, and `gvisor` alongside as optional
+  # coverage. Those four cover the files this suite adds on top of `rc`, so the
   # pipeline still executes everything here; what it does not do is let a file
   # that has never passed decide whether staging moves. Fold one back into the
   # gate as it earns it.
   - name: "nightly"
-    description: "Full Nightly E2E Matrix: all audit streams, all stockout scenarios, operator plugin lifecycle, and chat integration"
+    description: "Full Nightly E2E Matrix: Fleet SRE Audit GitHub access, all stockout scenarios, operator plugin lifecycle, and chat integration"
     region: "us-central1"
     namespace: "kubeagents-system"
     # No GITHUB_ORG/GITHUB_REPO here, for the reason spelled out under `rc`
@@ -141,10 +139,10 @@ suites:
     # `os.environ.get(..., default)` only fires when the key is absent and the
     # workflow always defines it.
     env_vars:
-      FLEET_AUDIT_STREAMS: "all"
       STOCKOUT_SCENARIOS: "all"
     tests:
       - "tests/e2e/test_agent_api_health.py"
+      - "tests/e2e/test_gvisor_sandboxing.py"
       - "tests/e2e/test_agent_fleet_audit.py"
       - "tests/e2e/test_stockout_investigation.py"
       - "tests/e2e/operator/agentplugins_e2e_test.py"
@@ -166,3 +164,32 @@ suites:
       STOCKOUT_SCENARIOS: "all"
     tests:
       - "tests/e2e/test_stockout_investigation.py"
+
+  # ----------------------------------------------------------------------------
+  # 8. Slack Agent E2E Environment
+  # ----------------------------------------------------------------------------
+  # A real conversation through Slack: a test user mentions the bot in a CI
+  # channel and the test reads the thread back (tests/e2e/README.md, "Slack E2E
+  # test"). It skips while E2E_SLACK_USER_TOKEN, E2E_SLACK_CHANNEL_ID or
+  # E2E_SLACK_BOT_USER_ID is unset, so an environment without the Slack test
+  # account reports a skip rather than a failure.
+  - name: "slack"
+    description: "Slack ingress, reaction, ack and Block Kit answer E2E test suite"
+    tests:
+      - "tests/e2e/slack_agent_test.py"
+
+  # ----------------------------------------------------------------------------
+  # 9. gVisor Kernel Sandboxing E2E Environment
+  # ----------------------------------------------------------------------------
+  # Verifies on a live cluster that model-executing workloads (<agent>-shell,
+  # AgentProfile workers, and A2A session pods) run inside a gVisor sentry
+  # kernel while <agent>-gateway stays on the host kernel, and that
+  # kube-agents-a2a-gateway-pod admits gVisor session pods while blocking
+  # scheduling escapes. Read-only / server-side dry-run only; safe against any
+  # live cluster.
+  - name: "gvisor"
+    description: "Live-cluster gVisor RuntimeClass, kernel isolation, and A2A session admission verification"
+    region: "us-central1"
+    namespace: "kubeagents-system"
+    tests:
+      - "tests/e2e/test_gvisor_sandboxing.py"

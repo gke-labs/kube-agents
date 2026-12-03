@@ -57,7 +57,7 @@ const (
 	// tries again: loud, bounded, never a reconnect loop.
 	DefaultRegrantCooldown = 2 * time.Minute
 	// DefaultBindRetryBase and DefaultBindRetryMax pace the retries of a
-	// durable the config lists that the bus doesn't have yet (the operator
+	// durable the config derives that the bus doesn't have yet (the operator
 	// creates durables asynchronously): not a failure, just not yet.
 	DefaultBindRetryBase = time.Second
 	DefaultBindRetryMax  = time.Minute
@@ -79,6 +79,10 @@ const (
 	// hold its slot for good. It is well past the regrant cooldown and an
 	// operator reconcile, so a profile that drops out of the config briefly
 	// (its identity not rendered for a moment) is back before it fires.
+	// On a latched install (the six-token supervisor form, #5301) it also
+	// bounds a terminal the server refuses for its permissions for a profile
+	// still listed (an outage doesn't count): past it the task is settled
+	// without one, as ReasonTerminalUnpublished.
 	DefaultDroppedTerminalGiveUp = 15 * time.Minute
 	// DefaultSubmitter is the one principal whose submissions are held.
 	DefaultSubmitter = "gateway"
@@ -86,8 +90,9 @@ const (
 	// have their own (contract addendum 7), so only the operator can make a
 	// consumer on it.
 	DefaultStream = lib.ProfileSubmitStream
-	// DefaultUnattendedTier is the one unattended tier until tier CRs say
-	// which tiers are.
+	// DefaultUnattendedTier is the built-in unattended tier, unattended for
+	// every profile. A profile's own unattended-mode Tier comes in its
+	// DispatchProfile.UnattendedTier (#3659).
 	DefaultUnattendedTier = "unattended"
 	// selfSession and selfAgentType are the `from` of the terminals the
 	// dispatcher writes.
@@ -118,7 +123,9 @@ type Config struct {
 	SweepInterval time.Duration
 	SweepAfter    time.Duration
 	// DroppedTerminalGiveUp bounds the retries of a terminal whose profile
-	// the install config no longer lists (DefaultDroppedTerminalGiveUp).
+	// the install config no longer lists, and on a latched install of any
+	// terminal the server refuses for its permissions
+	// (DefaultDroppedTerminalGiveUp).
 	DroppedTerminalGiveUp time.Duration
 	Submitter             string
 	Stream                string
@@ -127,8 +134,11 @@ type Config struct {
 	UnattendedTiers []string
 	// TaskSigningKey, set, is the task-signing key (#3889, a2a/taskcred) the
 	// dispatcher mints each confirmed task's credentials with: a task
-	// credential for the bus and, for a task that names a cluster, a token
-	// for the credential proxy, both on the confirm. Unset, confirms carry
+	// credential for the bus and, for a task that names a cluster, an
+	// unattended task a trigger started (a report credential, #5619), or a
+	// top-level interactive turn whose run claims the verifier checked (a
+	// claims-only credential, #5624), a token for the credential proxy, both
+	// on the confirm. Unset, confirms carry
 	// neither and workers keep their pod-level grants.
 	TaskSigningKey nkeys.KeyPair
 	// TaskCredentialMaxLifetime caps those credentials' expiry from the time
@@ -189,3 +199,20 @@ func (c Config) Validate() error {
 }
 
 func (c Config) unattended(tier string) bool { return slices.Contains(c.UnattendedTiers, tier) }
+
+// unattendedFor is whether tier is on the unattended side for prof: one of
+// the process's UnattendedTiers, or the profile's own unattended-mode tier
+// (#3659).
+func (c Config) unattendedFor(prof lib.DispatchProfile, tier string) bool {
+	if c.unattended(tier) || (prof.UnattendedTier != "" && prof.UnattendedTier == tier) {
+		return true
+	}
+	// A draining unattended-mode tier (#3659, 2b-ii): its tasks still held,
+	// adopted after a restart above all, count on the unattended side.
+	for _, d := range prof.DrainingTiers {
+		if d.Tier == tier && d.Mode == "unattended" {
+			return true
+		}
+	}
+	return false
+}
