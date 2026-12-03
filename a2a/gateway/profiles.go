@@ -162,12 +162,13 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:        route.Tier,
-		Scope:       route.Scope,
-		Profile:     route.Profile,
-		Delegate:    profileGrantDelegate,
-		Requester:   claims.Requester,
-		Interactive: claims.Interactive,
+		Tier:         route.Tier,
+		Scope:        route.Scope,
+		Profile:      route.Profile,
+		Delegate:     profileGrantDelegate,
+		Requester:    claims.Requester,
+		Interactive:  claims.Interactive,
+		ScheduledRun: claims.ScheduledRun,
 	})
 	if err != nil {
 		return nil, err

@@ -316,18 +316,41 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return lib.TriggerSubmitReply{TaskID: task}
 		}
 	}
+	// The tier the run goes at: unattended for a built-in schedule or an
+	// event, and for a user schedule (#5624) its creator's, resolved now by
+	// the lookup that person's own turn takes (tierFor), never unattended.
+	// A creator with no identity the install still accepts
+	// (creatorAccepted) is refused, and not retried; nothing falls back to
+	// a wider tier.
+	tier := capability.TierUnattended
+	var creator *TaskRequester
+	user := s.Trigger.Origin == lib.TriggerOriginUser
+	if user {
+		creator = &TaskRequester{Backend: s.Creator.Backend, Subject: s.Creator.Subject}
+		if !g.creatorAccepted(*s.Creator) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedCreatorUnauthorized, "the schedule's creator no longer has an identity this install accepts")
+		}
+		t, err := g.tierFor([]TaskRequester{*creator}, false)
+		if err != nil {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator has no tier a run can take: "+err.Error())
+		}
+		if t == capability.TierUnattended || !capability.IsInteractiveProfileTier(t) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator is at tier "+string(t)+", which a user schedule's run can't take")
+		}
+		tier = t
+	}
 	card, ok := g.profiles.lookup(s.Profile)
 	if !ok {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedProfileUnknown, "no profile "+s.Profile+" in the directory")
 	}
-	if !cardAllowsTier(card, capability.TierUnattended) {
-		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "profile "+s.Profile+" does not allow the unattended tier")
+	if !cardAllowsTier(card, tier) {
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "profile "+s.Profile+" does not allow the "+string(tier)+" tier")
 	}
 	// The same route every profile task takes (profileRouteFor): the
 	// install's namespace scope, or a target the scope file admits; the
 	// parameters the persona declares; a pin's tiers on its cluster. A
 	// target that routes the task to another profile isn't this schedule's.
-	route, err := g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop)
+	route, err := g.profileRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
@@ -373,6 +396,22 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// never recorded as a run was never published (the run is recorded before
 	// its publish), so the next attempt's task id is safe to use.
 	trigger := &capability.Trigger{Name: s.Trigger.Name, Origin: s.Trigger.Origin, Stream: s.Trigger.Stream, Script: s.Trigger.Script}
+	// A user schedule's run binds no trigger: its tier is its creator's, and
+	// its grant carries the run claims instead, the creator as requester and
+	// the schedule it belongs to, behind A2A_MINT_RUN_CLAIMS as every run
+	// claim is. Never interactive: no human turn is at its root.
+	var claims capability.RunClaims
+	var scheduledRun string
+	if user {
+		trigger = nil
+		scheduledRun = s.Schedule.Namespace + "/" + s.Schedule.Name
+		if g.cfg.MintRunClaims {
+			claims = capability.RunClaims{
+				Requester:    &capability.Requester{Backend: creator.Backend, Subject: creator.Subject},
+				ScheduledRun: &capability.ScheduledRun{Origin: lib.ScheduledRunOriginUser, Schedule: scheduledRun},
+			}
+		}
+	}
 	attempt := rec.TriggerPending[s.IdempotencyKey].Attempt
 	var run TriggerRun
 	for {
@@ -389,14 +428,19 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			}
 		}
 		minted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
-			Tier:     capability.TierUnattended,
-			Scope:    route.Scope,
-			Profile:  route.Profile,
-			Delegate: profileGrantDelegate,
-			Trigger:  trigger,
+			Tier:         tier,
+			Scope:        route.Scope,
+			Profile:      route.Profile,
+			Delegate:     profileGrantDelegate,
+			Trigger:      trigger,
+			Requester:    claims.Requester,
+			ScheduledRun: claims.ScheduledRun,
 		})
 		if err == nil {
 			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger}
+			if user {
+				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
+			}
 			break
 		}
 		if isMintedAlready(err) {
@@ -441,11 +485,25 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s lib.TriggerSubmit, route *profileRoute, run TriggerRun) lib.TriggerSubmitReply {
 	taskID := run.Task
 	trigger := run.Trigger
-	if trigger == nil {
+	// A user schedule's run (run.Creator) binds no trigger. A built-in run
+	// recorded before Trigger was kept rebuilds it from the retry.
+	if trigger == nil && run.Creator == nil {
 		trigger = &capability.Trigger{Name: s.Trigger.Name, Origin: s.Trigger.Origin, Stream: s.Trigger.Stream, Script: s.Trigger.Script}
 	}
+	tier := capability.TierUnattended
+	if run.Tier != "" {
+		tier = capability.Tier(run.Tier)
+	}
 	authority := g.triggerAuthority(rec, s.Trigger.Name, trigger)
+	// The run claims its grant binds, which the verifier holds the authority
+	// block equal to.
+	authority.RunClaims = run.RunClaims
 	requester := TaskRequester{Backend: triggerRequesterBackend, Subject: s.Trigger.Name}
+	if run.Creator != nil {
+		// The creator is a user schedule's run's requester, so per-person
+		// caps and attribution key on them, and the tasks below copy them.
+		requester = *run.Creator
+	}
 	now := time.Now()
 	// The trigger's delivery, one copy that the conversation and the run's
 	// entry both point at.
@@ -458,7 +516,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	entry := TaskRef{
 		ID: taskID, Addressee: route.Profile, CorrelationID: run.CorrelationID, Capability: run.Capability,
 		Requester: &requester, Attribution: authority.Attribution(), StartedAt: now.UTC(),
-		RootTaskID: taskID, Tier: string(capability.TierUnattended), Request: capAsk(s.Prompt),
+		RootTaskID: taskID, Tier: string(tier), Request: capAsk(s.Prompt), ScheduledRun: run.ScheduledRun,
 		Delivery: &delivery,
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
@@ -505,7 +563,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(capability.TierUnattended), lib.SubmitKindTop, taskID), env); err != nil {
+	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env); err != nil {
 		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
