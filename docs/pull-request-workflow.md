@@ -278,6 +278,19 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
 
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
 JavaScript or workflow files, pull requests from forks included, on pushes to `main` and

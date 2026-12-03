@@ -1,0 +1,44 @@
+name: Image Pin Report
+
+# Each week, list each third-party and build-time pin of images.json with its
+# age, a newer tag upstream and a tag that has a new digest, and name the pins
+# that are due for a refresh. `scripts/image_pin_report.py` holds the rules;
+# the report is the job summary.
+#
+# It is a report and not a gate. The run changes no pin, opens no pull request
+# and no issue, and neither an old pin nor a registry that does not answer
+# makes it red. It is on no pull request and in no required check.
+
+on:
+  schedule:
+    - cron: "37 6 * * 1" # Monday
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  report:
+    name: Report old image pins
+    # The run uses no secret. The guard keeps the weekly run off a fork, where
+    # nobody reads its summary.
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    # A backstop for a registry that hangs, far above the minutes that a run takes.
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out images.json and its history
+    steps:
+      # The age of a pin is the time of the last commit that changed its line,
+      # so the checkout takes the full history.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The script needs the standard library only, so the Python of the runner
+      # is enough. The registry reads are tag lists and manifest HEAD requests
+      # with no login, and no image is pulled. They go to each registry itself:
+      # mirror.gcr.io can trail a registry by days.
+      - name: Write the report to the job summary
+        run: python3 scripts/image_pin_report.py
