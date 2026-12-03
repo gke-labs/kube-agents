@@ -105,7 +105,7 @@ ED25519_SIGNATURE_LENGTH = 64
 TOP_LEVEL_CLAIMS = frozenset({"jti", "iat", "iss", "name", "sub", "aud", "exp", "nbf", "nats"})
 NATS_CLAIMS = frozenset({
     "type", "version", "task", "profile", "tier", "pod", "pod_uid", "target", "trigger", "permits",
-    "requester", "interactive", "scheduled_run",
+    "requester", "interactive", "scheduled_run", "report_run",
 })
 # Every nats key but target, trigger, permits and the run claims is required. Permits is
 # taskcred's Permits, which Mint omits when there is none (#3993). Target may be
@@ -141,6 +141,13 @@ TRIGGER_SCHEDULE_SOURCE = "schedule"
 REQUESTER_CLAIMS = frozenset({"backend", "subject"})
 SCHEDULED_RUN_CLAIMS = frozenset({"origin", "schedule"})
 SCHEDULED_RUN_ORIGIN_USER = "user"
+# The report run (#7950), taskcred's ReportRun: the scheduled built-in run a
+# task below it belongs to, by that run's task id and the report stream its
+# trigger binds (lib.ValidateReportRun), both dot-free DNS-1123 labels. It
+# stands alone: never beside a trigger, requester, interactive or
+# scheduled_run, and never at REPORT_TIER. Read here before anything mints it,
+# since a reader refuses a nats key it doesn't know.
+REPORT_RUN_CLAIMS = frozenset({"task", "stream"})
 HEADER_KEYS = frozenset({"typ", "alg"})
 
 # taskcred.PermitVCSProposalCreate: what a profile worker's credential carries
@@ -222,6 +229,19 @@ class TaskRequester:
 
 
 @dataclass(frozen=True)
+class TaskReportRun:
+    """The scheduled built-in run a task below it belongs to (taskcred.ReportRun).
+
+    ``task`` is that run's own task id and ``stream`` the report stream its
+    trigger binds. The broker admits one write to it: the run's
+    declared-intent record.
+    """
+
+    task: str
+    stream: str
+
+
+@dataclass(frozen=True)
 class TaskScheduledRun:
     """The user schedule a run belongs to (taskcred.ScheduledRun).
 
@@ -259,6 +279,8 @@ class TaskClaims:
     requester: TaskRequester | None = None
     interactive: bool = False
     scheduled_run: TaskScheduledRun | None = None
+    # The report run (#7950), None when absent.
+    report_run: TaskReportRun | None = None
 
     @property
     def report_only(self) -> bool:
@@ -287,6 +309,7 @@ class TaskClaims:
             and not self.permits
             and self.trigger is None
             and self.scheduled_run is None
+            and self.report_run is None
             and self.tier != REPORT_TIER
         )
 
@@ -618,11 +641,13 @@ def verify(
             )
     # taskcred's rule for the run claims, as for permits: only this
     # audience carries them.
-    if any(key in nats for key in ("requester", "interactive", "scheduled_run")) and audience != AUDIENCE:
+    if any(key in nats for key in ("requester", "interactive", "scheduled_run", "report_run")) and audience != AUDIENCE:
         raise TaskCredentialError(
-            f"task credential requester, interactive and scheduled_run may appear only on a {AUDIENCE!r} credential"
+            "task credential requester, interactive, scheduled_run and report_run may appear only on a "
+            f"{AUDIENCE!r} credential"
         )
     requester, interactive, scheduled_run = _run_claims(nats, trigger)
+    report_run = _report_run_claim(nats, trigger, requester, interactive, scheduled_run)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -675,6 +700,7 @@ def verify(
         requester=requester,
         interactive=interactive,
         scheduled_run=scheduled_run,
+        report_run=report_run,
     )
     # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
     # report credential (an unattended task that a trigger started) and a
@@ -735,8 +761,8 @@ def verify_session(
     """Check a session credential and return its claims (taskcred.VerifySession).
 
     verify against the session-signing keys alone, then the claims-only shape
-    and nothing else: a credential with a target, a permit, a trigger or a
-    scheduled run is refused whatever key signed it. Binding it to the caller
+    and nothing else: a credential with a target, a permit, a trigger, a
+    scheduled run or a report run is refused whatever key signed it. Binding it to the caller
     is bind_session's.
     """
     if not isinstance(trusted, SessionKeys):
@@ -831,6 +857,39 @@ def _scheduled_run(claim: Any) -> TaskScheduledRun:
             "task credential scheduled_run schedule is not <namespace>/<name> of dot-free DNS-1123 labels"
         )
     return TaskScheduledRun(origin=origin, schedule=schedule)
+
+
+def _report_run_claim(
+    nats: Mapping[str, Any],
+    trigger: TaskTrigger | None,
+    requester: TaskRequester | None,
+    interactive: bool,
+    scheduled_run: TaskScheduledRun | None,
+) -> TaskReportRun | None:
+    """The nats.report_run claim, shape-checked and combined as taskcred's validateRunClaims.
+
+    Stricter than Go, as for the other run claims: a null is refused, not read
+    as absent.
+    """
+    if "report_run" not in nats:
+        return None
+    claim = nats["report_run"]
+    if not isinstance(claim, dict):
+        raise TaskCredentialError("task credential report_run is not an object")
+    _exact_keys(claim, REPORT_RUN_CLAIMS, REPORT_RUN_CLAIMS, "nats.report_run")
+    if trigger is not None:
+        raise TaskCredentialError("task credential names both a report run and a trigger")
+    if requester is not None or interactive or scheduled_run is not None:
+        raise TaskCredentialError("task credential names a report run beside another run claim")
+    if nats.get("tier") == REPORT_TIER:
+        raise TaskCredentialError(f"task credential names a report run at tier {REPORT_TIER!r}")
+    task = _string(claim, "task", "nats.report_run")
+    if not _is_label(task):
+        raise TaskCredentialError("task credential report run task is not a dot-free DNS-1123 label")
+    stream = _string(claim, "stream", "nats.report_run")
+    if not _is_label(stream):
+        raise TaskCredentialError("task credential report run stream is not a dot-free DNS-1123 label")
+    return TaskReportRun(task=task, stream=stream)
 
 
 def _trigger(claim: Any) -> TaskTrigger:

@@ -84,6 +84,20 @@ the stream's store: a PUT for a store that does not exist yet is answered 404,
 because a store that exists is one a run has published to, so a stream's first
 run for a repository is not tracked.
 
+A run's declared-intent record (#7950) is the other name on the run routes
+that is not a stamp: `declared-<run>`, with <run> the id of a scheduled
+built-in run, holding the result of the declared-intent search a task below
+that run ran for it. The broker lets only a task whose credential names that
+run and stream write it (credential_proxy.report_declared_permitted), and
+`finish` reads it back. It is kept outside every stream's store, under
+`_declared/<audit>/<owner>/<name>/<run>.json`: `_` is no audit id, so the
+stream list never reads it, and a run that publishes nothing (a shadow run's
+preview) still has its record. So a PUT creates the directories it needs. A
+record is a JSON object (DECLARED_MAX_BYTES) whose `run_id` is the name's;
+what else it says is `finish`'s to check. Each store keeps the newest
+DECLARED_HISTORY, by modification time, a bound on disk. The writer header is
+checked as on a ring entry's PUT and not kept: the record is no report.
+
 The path is read from the raw request path, not the decoded one, because the
 key's `%2F` is what keeps it one segment. The token is never logged.
 """
@@ -192,6 +206,15 @@ RUN_START_RECEIVED_KEY = "received_at"
 # strings, `scheduled` a boolean.
 RUN_START_LISTED_KEYS = ("run_id", "started_at", "received_at", "scheduled", "done_at", "outcome")
 RUN_START_OUTCOME_MAX_CHARS = 64
+
+# A run's declared-intent record (#7950; the module docstring). The broker's
+# REPORT_DECLARED_PREFIX mirrors the prefix, which test_audit_report_routes.py
+# holds equal.
+DECLARED_PREFIX = "declared-"
+DECLARED_DIR = "_declared"
+DECLARED_NAME_RE = re.compile(rf"^{DECLARED_PREFIX}(?P<run>{_RUN_ID})\Z")
+DECLARED_HISTORY = 8
+DECLARED_MAX_BYTES = 256 * 1024
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -1199,6 +1222,9 @@ def _handle_store(
         if method != "GET":
             raise Refused(405, "method not allowed")
         return 200, [entry[: -len(".json")] for entry in reversed(_ring_of(root, store))], None
+    declared = _declared_id(rest[1])
+    if declared is not None:
+        return _handle_declared(root, method, audit_id, store, declared, body, writer)
     run_id = _run_start_id(rest[1])
     if run_id is not None:
         return _handle_run_start(root, method, audit_id, store, run_id, body, writer)
@@ -1233,6 +1259,69 @@ def _handle_store(
                 os.close(runs_fd)
         return 204, None, None
     raise Refused(405, "method not allowed")
+
+
+def _declared_id(name: str) -> str | None:
+    """The run id a `declared-<run>` name carries, or None for any other name."""
+    match = DECLARED_NAME_RE.match(name)
+    return match.group("run") if match else None
+
+
+def _validated_declared(body: bytes, run_id: str) -> bytes:
+    """A declared-intent record's body, once it is a JSON object naming this run (the module docstring)."""
+    if len(body) > DECLARED_MAX_BYTES:
+        raise Refused(413, f"a declared-intent record is over {DECLARED_MAX_BYTES} bytes")
+    try:
+        record = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refused(400, "the body is not JSON") from None
+    if not isinstance(record, dict):
+        raise Refused(400, "the body is not a JSON object")
+    if record.get("run_id") != run_id:
+        raise Refused(400, "the declared-intent record names another run")
+    return body
+
+
+def _handle_declared(
+    root: str, method: str, audit_id: str, store: list[str], run_id: str, body: bytes, writer: str | None
+) -> tuple[int, bytes | list | None, str | None]:
+    """GET or PUT one run's declared-intent record, `_declared/<audit>/<owner>/<name>/<run>.json`."""
+    parts = [DECLARED_DIR, *store]
+    name = f"{run_id}.json"
+    if method == "GET":
+        with _DirChain(root, parts, create=False) as chain, _locked(chain.fd):
+            return 200, _read_at(chain.fd, name), None
+    if method == "PUT":
+        # Checked as on a ring entry's PUT; not kept, since the record is no report.
+        _validated_writer(writer, audit_id)
+        data = _validated_declared(body, run_id)
+        with _DirChain(root, parts, create=True) as chain, _locked(chain.fd):
+            _write_at(chain.fd, name, data)
+            try:
+                _prune_declared(chain.fd)
+            except Exception as exc:  # noqa: BLE001 - the record is written; extra records cost disk only
+                LOGGER.warning("declared-intent prune failed for %s: %s", audit_id, exc)
+        return 204, None, None
+    raise Refused(405, "method not allowed")
+
+
+def _prune_declared(dir_fd: int) -> None:
+    """Keep the newest DECLARED_HISTORY records by modification time; drop every other file."""
+    records = []
+    for entry in _listdir(dir_fd):
+        stem = entry[: -len(".json")] if entry.endswith(".json") else None
+        try:
+            info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stem is not None and RUN_ID_RE.match(stem) and stat.S_ISREG(info.st_mode):
+            records.append((info.st_mtime_ns, entry))
+        elif not entry.startswith("."):
+            # Nothing else belongs here; a temp file (dot-named) is _write_at's own.
+            os.unlink(entry, dir_fd=dir_fd)
+    records.sort()
+    for _, entry in records[:-DECLARED_HISTORY]:
+        os.unlink(entry, dir_fd=dir_fd)
 
 
 def _run_start_id(name: str) -> str | None:

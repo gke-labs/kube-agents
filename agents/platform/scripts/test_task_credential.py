@@ -79,6 +79,11 @@ class GoldenFixtureTest(unittest.TestCase):
                         task_credential.TaskScheduledRun(**want_run) if want_run else None,
                         claims.scheduled_run,
                     )
+                    want_report_run = want.get("report_run")
+                    self.assertEqual(
+                        task_credential.TaskReportRun(**want_report_run) if want_report_run else None,
+                        claims.report_run,
+                    )
                     self.assertTrue(claims.jti)
                 else:
                     with self.assertRaises(TaskCredentialError):
@@ -329,6 +334,31 @@ RUN_CLAIM_REFUSED = (
     ("a scheduled run on the nats audience", "may appear only on"),
 )
 
+# The report run (#7950): each malformed shape and combination, by the
+# fixture's name, with what the refusal names.
+REPORT_RUN_REFUSED = (
+    ("a report run with a trigger", "both a report run and a trigger"),
+    ("a report run with a requester", "beside another run claim"),
+    ("a report run with interactive", "beside another run claim"),
+    ("a report run with a scheduled run", "beside another run claim"),
+    ("a report run with a dotted task", "report run task"),
+    ("a report run with no task", "has no 'task'"),
+    ("a report run with an uppercase stream", "report run stream"),
+    ("a report run with no stream", "has no 'stream'"),
+    ("a report run with a slashed stream", "report run stream"),
+    ("a report run task as a number", "task is not a string"),
+    ("a report run with an unknown key", "unknown key 'key'"),
+    ("a report run with a case-variant key", "unknown key 'Task'"),
+    ("a case-variant report_run claim", "unknown key 'Report_Run'"),
+    ("a camelCase reportRun claim", "unknown key 'reportRun'"),
+    ("a report run that is a string", "report_run is not an object"),
+    ("a duplicate report run", "appears twice"),
+    ("a report run at the unattended tier", "at tier 'unattended'"),
+    ("a report run on the nats audience", "may appear only on"),
+    ("no target and a report run", "names no target"),
+    ("a claims-only credential with a report run", "beside another run claim"),
+)
+
 
 class RunClaimsTest(unittest.TestCase):
     """The run claims (#4685, Track 7): read when well formed, refused by name when not."""
@@ -411,6 +441,40 @@ class RunClaimsTest(unittest.TestCase):
             (task_credential.TaskRequester(**requester), False, None),
             task_credential._run_claims({"tier": "unattended", "requester": requester}, trigger),
         )
+
+    def test_a_report_run_is_read_out(self):
+        want = task_credential.TaskReportRun("task-0123456789abcdef0123456789abcdef", "compliance-audit")
+        for name in ("a report run alone", "a report run minted by taskcred.Mint"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual(want, claims.report_run)
+                self.assertFalse(claims.claims_only)
+                self.assertFalse(claims.report_only)
+        self.assertIsNone(self.verify("valid").report_run)
+
+    def test_each_malformed_report_run_is_refused_by_name(self):
+        for name, pattern in REPORT_RUN_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_null_report_run_is_go_ok_and_proxy_refused(self):
+        name = "a null report run"
+        self.assertTrue(self.cases[name]["go_ok"])
+        self.assertFalse(self.cases[name]["proxy_ok"])
+        with self.assertRaisesRegex(TaskCredentialError, "report_run is not an object"):
+            self.verify(name)
+
+    def test_a_verifier_without_the_report_run_refuses_it(self):
+        # Why report_run's readers ship a release before anything mints it
+        # (#7950): a broker older than the claim refuses the whole credential
+        # carrying it, rather than ignoring the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"report_run"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'report_run'"):
+                self.verify("a report run alone")
+        finally:
+            task_credential.NATS_CLAIMS = original
 
     def test_a_verifier_without_the_run_claims_refuses_them(self):
         # The rollout this change exists for: a broker older than the claims

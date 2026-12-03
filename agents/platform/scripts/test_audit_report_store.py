@@ -1370,6 +1370,86 @@ class WriterTests(StoreTestCase):
         self.assertEqual(1, len(held))
 
 
+class DeclaredRecordTests(StoreTestCase):
+    """A run's declared-intent record (#7950): `runs/declared-<run>`, kept outside every stream's store."""
+
+    RUN = "task-0123456789abcdef0123456789abcdef"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.records = self.root / store.DECLARED_DIR / "compliance-audit" / "acme" / "gitops"
+
+    def record(self, run_id: str | None = None, **extra) -> bytes:
+        return json.dumps({"run_id": run_id or self.RUN, "searched": ["acme/gitops@0123abc"], **extra}).encode()
+
+    def put(self, run_id: str, body: bytes | None = None, writer: str | None = None):
+        return self.call("PUT", f"{STREAM}/runs/declared-{run_id}", body or self.record(run_id), writer=writer)
+
+    def test_a_record_round_trips_outside_the_stream(self) -> None:
+        body = self.record()
+        # No run has published: the record makes the directories it needs.
+        self.assertEqual(204, self.put(self.RUN, body).status_code)
+        written = self.records / f"{self.RUN}.json"
+        self.assertEqual(body, written.read_bytes())
+        self.assertEqual(0o644, written.stat().st_mode & 0o777)
+        got = self.call("GET", f"{STREAM}/runs/declared-{self.RUN}")
+        self.assertEqual(200, got.status_code)
+        self.assertEqual(body, got.content)
+        self.assertNotIn(store.REPORT_WRITER_HEADER, got.headers)
+        self.assertEqual(404, self.call("GET", f"{STREAM}/runs/declared-task-1").status_code)
+        # No stream's store, so no stream in the list, and no ring entry.
+        self.assertFalse((self.root / "compliance-audit").exists())
+        self.assertEqual([], self.call("GET", "/v1/audit-reports").json())
+
+    def test_a_record_beside_a_published_stream_is_not_a_ring_entry(self) -> None:
+        self.assertEqual(204, self.put_run(STAMP_1).status_code)
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        self.assertEqual([STAMP_1], self.call("GET", f"{STREAM}/runs").json())
+        (row,) = self.call("GET", "/v1/audit-reports").json()
+        self.assertEqual(STAMP_1, row["newest_run"])
+        self.assertNotIn("last_run_start", row)
+
+    def test_a_record_must_be_a_json_object_naming_its_run(self) -> None:
+        for name, body, status in (
+            ("another run's", self.record("task-2"), 400),
+            ("no run id", json.dumps({"searched": []}).encode(), 400),
+            ("a list", b"[]", 400),
+            ("not JSON", b"{", 400),
+            ("too large", json.dumps({"run_id": self.RUN, "pad": "x" * store.DECLARED_MAX_BYTES}).encode(), 413),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(status, self.put(self.RUN, body).status_code)
+        self.assertFalse((self.records / f"{self.RUN}.json").exists())
+
+    def test_the_newest_records_are_kept(self) -> None:
+        runs = [f"task-{i}" for i in range(store.DECLARED_HISTORY + 3)]
+        for i, run in enumerate(runs):
+            self.assertEqual(204, self.put(run).status_code)
+            os.utime(self.records / f"{run}.json", ns=(i * 10**9, i * 10**9))
+        self.assertEqual(204, self.put("task-last").status_code)
+        kept = sorted(p.name for p in self.records.iterdir())
+        self.assertEqual(store.DECLARED_HISTORY, len(kept))
+        self.assertIn("task-last.json", kept)
+        for run in runs[:4]:
+            self.assertNotIn(f"{run}.json", kept)
+
+    def test_a_writer_header_is_checked_and_not_kept(self) -> None:
+        self.assertEqual(400, self.put(self.RUN, writer="nobody:x").status_code)
+        self.assertEqual(204, self.put(self.RUN, writer="shell").status_code)
+        self.assertEqual([f"{self.RUN}.json"], sorted(p.name for p in self.records.iterdir()))
+
+    def test_every_other_method_and_shape_is_refused(self) -> None:
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        for method, path, status in (
+            ("DELETE", f"{STREAM}/runs/declared-{self.RUN}", 405),
+            ("PUT", f"{STREAM}/runs/declared-Task-1", 400),
+            ("PUT", f"{STREAM}/runs/declared-", 400),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(status, self.call(method, path, self.record()).status_code)
+        self.assertTrue((self.records / f"{self.RUN}.json").exists())
+
+
 class RunStartTests(StoreTestCase):
     """The run-start record (#6812): `runs/started-<run>` on the run routes alone, kept beside the ring."""
 
