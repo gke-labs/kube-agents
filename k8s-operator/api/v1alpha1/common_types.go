@@ -2917,10 +2917,11 @@ type AgentSpec struct {
 // ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
 // variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
 // the credential broker, the A2A gateway, the Teams inbound receiver and
-// kube-proxy, and the chart sets them on LiteLLM. The agent container gets
-// none. Egress is added to the egress policies of the A2A gateway, the Teams
-// inbound receiver and LiteLLM, so a pod that is told to use the proxy can
-// also reach it; the policies of the broker and kube-proxy limit no egress.
+// kube-proxy, and the chart sets them on LiteLLM and the GitHub token minter.
+// The agent container gets none. Egress is added to the egress policies of
+// the A2A gateway, the Teams inbound receiver, LiteLLM and the token minter,
+// so a pod that is told to use the proxy can also reach it; the policies of
+// the broker and kube-proxy limit no egress.
 // With a proxy set here, literal proxy entries in spec.deployment.env reach
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
@@ -2967,8 +2968,9 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM. The agent
-	// container gets nothing. It needs httpsProxy.
+	// out of the cluster, and the chart does the same for LiteLLM and the
+	// GitHub token minter. The agent container gets nothing. It needs
+	// httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
 }
