@@ -4884,6 +4884,18 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+# A whole-sentence headline's shape (reply_chat headline_sentence): enough
+# words to say something, and a sentence's end rather than a label's colon.
+_HEADLINE_SENTENCE_MIN_WORDS = 4
+_HEADLINE_SENTENCE_END = (".", "!", "?")
+
+
+def _is_sentence_headline(headline: str) -> bool:
+    """Whether ``headline`` reads as a whole sentence rather than a label."""
+    text = headline.strip().rstrip("\"'”’)*_`").strip()
+    return len(text.split()) >= _HEADLINE_SENTENCE_MIN_WORDS and text.endswith(_HEADLINE_SENTENCE_END)
+
+
 # How much of the answer's headline a reply_chat reason quotes, so a failure
 # names the message it read without echoing a long answer.
 _REPLY_CHAT_HEADLINE_ECHO = 80
@@ -4910,6 +4922,12 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
+    ``headline_sentence``: the headline is a whole sentence that answers, not
+    a label: at least four words, ending in ``.``, ``!`` or ``?``, and not in
+    a colon (``PodDisruptionBudgets:`` is a label).
+    ``max_option_words``: every option (a choice that is not a next step) is
+    at most this many words: a short name for the button, not a sentence. It
+    reads no option as a pass, so pair it with ``min_choices``.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4923,11 +4941,21 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
+    headline_sentence: bool = False
+    max_option_words: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
-        if not self.headline and not self.next_step and self.min_choices is None:
-            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        if (
+            not self.headline
+            and not self.next_step
+            and self.min_choices is None
+            and not self.headline_sentence
+            and self.max_option_words is None
+        ):
+            raise ValueError(
+                "reply_chat needs at least one of headline, next_step, min_choices, headline_sentence, max_option_words"
+            )
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4959,6 +4987,12 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        if self.headline_sentence and not _is_sentence_headline(headline):
+            problems.append("the answer's headline is not a whole sentence (a label, a clause ending in a colon, or too short)")
+        if self.max_option_words is not None:
+            long = [str(c.get("text") or "") for c in options if len(str(c.get("text") or "").split()) > self.max_option_words]
+            if long:
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:60]!r}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
