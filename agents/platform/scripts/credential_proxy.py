@@ -2737,10 +2737,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # passthrough as the legacy chat caller, but its event routes are its alone —
 # the legacy chat caller is the LLM-driven Hermes pod, and with a shared role
 # it could pull and ack the A2A gateway's events, silently consuming user
-# asks. Same upgrade story as the chat audience: unset means the role is
-# never conferred and the a2a routes are reachable by any authenticated
-# caller only where no roles are established at all (the NullAuthenticator
-# posture behind the socket).
+# asks. Unset means the role is never conferred (of the caller audiences,
+# only the chat one is required), so the a2a routes are reachable only where
+# no roles are established at all (the NullAuthenticator posture behind the
+# socket).
 
 # The A2A MCP server's audience. That pod is a Go process that answers MCP
 # tool calls from outside the cluster, and its one use of this broker is to
@@ -2749,10 +2749,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # a2a-chat one, because what the role may do is narrower than any existing
 # role's and the narrowing is per verb, not per route (ROLE_VCS_VERBS below):
 # a shared audience would hand the MCP pod the chat relay, or the A2A gateway
-# the version-control routes. Same upgrade story as the chat audience: unset
-# means the role is never conferred, so a broker on this image rendered by an
-# operator that predates the MCP pod answers that pod's token 401, "audience
-# not known", rather than with some other role's reach.
+# the version-control routes. Unset means the role is never conferred (of the
+# caller audiences, only the chat one is required), so a broker on this image
+# rendered by an operator that predates the MCP pod answers that pod's token
+# 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
 # The scope publisher's audience (#4119). A Job with no gcloud of its
@@ -2793,8 +2793,7 @@ TEAMS_INBOUND_ROUTE = "/v1/chat/teams/events"
 # model output and reaches this broker the way a session pod does, over the
 # ClusterIP with a projected token, and gets a role of its own: the exec route,
 # kubectl and gcloud, each call confined to the cluster its task's credential
-# names (task_confinement). Same upgrade story as the session audience: unset
-# means the role is never conferred.
+# names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
 
 # The roles a caller can hold, named by which Pod holds them.
@@ -3994,8 +3993,8 @@ def report_credential_permits(method: str, path: str) -> bool:
 # the profile audience ("a profile caller may present only the profile
 # audience"), so no profile worker holds the shell role; and nothing a caller
 # sends, its task credential included, moves the role once it is read. A
-# principal with no role (NullAuthenticator behind a Unix socket, or a broker
-# with no audience split) is refused here: it is no identity this can name.
+# principal with no role (NullAuthenticator behind a Unix socket, the only
+# authenticator that yields one) is refused here: it is no identity this can name.
 
 # The operator renders it on every install, reserved against spec.deployment.env
 # (audit_report_store.go): the AgentProfiles whose tasks may use the store,
@@ -6799,6 +6798,11 @@ class ServiceAccountAuthenticator:
     ) -> None:
         if not audience_roles or not all(audience_roles):
             raise ValueError("an audience is required to authenticate callers")
+        # Every audience confers a role: a principal with no role would reach
+        # every route (_role_permits), which is NullAuthenticator's behaviour
+        # behind a private socket and never this authenticator's.
+        if not all(audience_roles.values()):
+            raise ValueError("every audience must confer a caller role")
         if not allowed_callers:
             raise ValueError("at least one allowed caller is required")
         if not api_host:
@@ -6964,6 +6968,8 @@ class ServiceAccountAuthenticator:
         if username not in self.allowed_callers:
             raise AuthenticationError("the authenticated caller is not permitted")
         role = self.audience_roles[matched[0]]
+        if not role:
+            raise AuthenticationError("the presented token's audience confers no caller role")
         if username in self.session_callers and role != CALLER_ROLE_SESSION:
             raise AuthenticationError("a session caller may present only the session audience")
         if role == CALLER_ROLE_SESSION and self.session_callers and username not in self.session_callers:
@@ -7607,18 +7613,9 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
     shell_audience = os.getenv(
         "CREDENTIAL_PROXY_AUDIENCE", DEFAULT_CREDENTIAL_PROXY_AUDIENCE
     ).strip()
-    # Absent means "no split", and that is the whole of the upgrade story.
-    #
-    # A broker on this image rendered by an operator that predates the split
-    # sees one audience, and every caller presenting it gets role "" — which
-    # reaches every route, exactly as it did before this existed. Were the
-    # second audience defaulted instead, that broker would hand the gateway the
-    # shell role and answer 403 to every chat call, and an upgrade that rolls
-    # the broker before the operator would take chat down until it caught up.
-    #
-    # This is why the value is read raw rather than through a default: unset and
-    # set-to-the-default have to be distinguishable, and after os.getenv applies
-    # a default they are not.
+    # Read raw rather than through a default, so unset is told apart from set
+    # to the shell's audience: either one means no split, which the broker
+    # refuses below, since one audience would confer no caller role.
     chat_audience = os.getenv("CREDENTIAL_PROXY_CHAT_AUDIENCE", "").strip()
     # The ServiceAccounts the session role is bound to. Read raw like the
     # audiences: unset is the older operator's rendering, and means no binding.
@@ -7845,45 +7842,17 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
                     PROFILE_IDENTITIES_ENV,
                 )
     else:
-        audience_roles = {shell_audience: ""}
-        if os.getenv("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE", "").strip():
-            # Say so, rather than letting every a2a-chat caller 401 with
-            # "audience not known" and nothing pointing at the env.
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the a2a-chat role only exists once the chat audience split does, "
-                "so the a2a audience is ignored"
-            )
-        if os.getenv("CREDENTIAL_PROXY_SESSION_AUDIENCE", "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_SESSION_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the session role only exists once the chat audience split does, "
-                "so the session audience is ignored"
-            )
-        if os.getenv(A2A_REPORTS_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "%s is set but CREDENTIAL_PROXY_CHAT_AUDIENCE is not; the a2a-reports role only "
-                "exists once the chat audience split does, so the a2a-reports audience is ignored",
-                A2A_REPORTS_AUDIENCE_ENV,
-            )
-        if os.getenv("CREDENTIAL_PROXY_MCP_AUDIENCE", "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_MCP_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the mcp role only exists once the chat audience split does, "
-                "so the mcp audience is ignored"
-            )
-        if os.getenv(SCOPE_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_SCOPE_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the scope role only exists once the chat audience split does, "
-                "so the scope audience is ignored"
-            )
-        if os.getenv(PROFILE_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "%s is set but CREDENTIAL_PROXY_CHAT_AUDIENCE is not; the profile role only "
-                "exists once the chat audience split does, so the profile audience is ignored",
-                PROFILE_AUDIENCE_ENV,
-            )
+        # No split: one audience, which would confer no role, and a principal
+        # with no role reaches every route. That is NullAuthenticator's
+        # behaviour behind a private socket, never a TCP listener's, so the
+        # broker refuses to start instead. The operator renders both audiences
+        # with every serviceaccount broker, and a broker image only arrives
+        # with the operator that renders it.
+        raise RuntimeError(
+            "CREDENTIAL_PROXY_AUTH_MODE=serviceaccount requires CREDENTIAL_PROXY_CHAT_AUDIENCE, "
+            "distinct from CREDENTIAL_PROXY_AUDIENCE; without it no caller would have a role"
+        )
+
     api_host = os.getenv("KUBERNETES_SERVICE_HOST", "").strip()
     api_port = os.getenv("KUBERNETES_SERVICE_PORT", "443").strip() or "443"
     ca_file = os.getenv(
@@ -18343,10 +18312,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         yours". Collapsing them would tell the gateway its token had expired
         when what happened is that it asked for a route belonging to the shell.
 
-        A principal with no role reaches everything. That is the
-        ``NullAuthenticator`` behind a Unix socket, and a broker whose operator
-        has not been upgraded to project a second audience yet; ``role`` is set
-        only where the API server confirmed which audience it validated.
+        A principal with no role reaches everything, but only behind an
+        authenticator that authenticates nobody: the ``NullAuthenticator`` on
+        a private socket. Under any other it is refused here, and
+        ``ServiceAccountAuthenticator`` never produces one anyway: it requires
+        every audience to confer a role and refuses a token that would carry
+        none, and ``build_authenticator`` refuses to start without the chat
+        audience.
         """
         if principal.role == CALLER_ROLE_TEAMS_INBOUND and (
             self.command != "POST" or self.path != TEAMS_INBOUND_ROUTE
@@ -18367,7 +18339,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         needed = required_roles(self.path)
-        if not needed or not principal.role or principal.role in needed:
+        if not needed or principal.role in needed:
+            return True
+        # No role reaches everything only behind an authenticator that
+        # declares it authenticates nobody (NullAuthenticator on a private
+        # socket); any authenticator that does confers a role, so none here is
+        # refused. An authenticator that declares neither, or none at all,
+        # counts as authenticating: the missing case lands on the closed side.
+        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", True):
             return True
         LOGGER.warning(
             "refused a route this caller's role does not reach path=%s role=%s needed=%s",
@@ -19418,7 +19397,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.FORBIDDEN, refusal)
                 return
 
-            # A describe or node-pool read naming an excluded cluster, for every
+            # A describe or node-pool read naming an excluded cluster, or a serial
+            # port read naming one's node, for every
             # caller: after confinement, so a profile caller's argv carries its
             # target's project, location and cluster, and after the gates, so a
             # command they refuse has had its own rule (cluster_metadata_scope).
@@ -20913,9 +20893,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         (409 DIAL_OFF), so a stale report cannot outlive the switch.
 
         The chat role, named: ROUTE_ROLES admits a principal with no role
-        everywhere (a broker no operator has given a second audience), and on
-        such a broker the sandbox's token would carry no role either. A dial the
-        model could move is no dial, so that caller is refused here.
+        everywhere behind the NullAuthenticator on a private socket, and there
+        the sandbox's call would carry no role either. A dial the model could
+        move is no dial, so that caller is refused here.
         """
         if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
             LOGGER.warning(

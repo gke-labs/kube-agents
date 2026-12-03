@@ -59,6 +59,7 @@ only, with a margin wide enough to absorb that spread -- see
 
 from __future__ import annotations
 
+from fractions import Fraction
 import json
 import math
 import re
@@ -68,10 +69,11 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from kube_agents_bench import chat_shape, session_tools
+from kube_agents_bench import chat_shape, model_time, session_tools
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, SAFEGUARD_ROLE, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
+from kube_agents_bench.inject_transport import ROUTE_ENTRY as INJECT_ROUTE_ENTRY
 from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
 from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
@@ -80,6 +82,10 @@ from kube_agents_bench.worker_trajectory import TOOL_CALL_WRAPPER
 __all__ = [
     "DEFAULT_AGGREGATE_MARGIN",
     "DEFAULT_AGGREGATE_MIN_SCORED",
+    "DEFAULT_CASE_RATE_ALPHA",
+    "DEFAULT_CASE_RATE_MIN_BASELINE",
+    "DEFAULT_CASE_RATE_MIN_FAILS",
+    "DEFAULT_CASE_RATE_MIN_SCORED",
     "DEFAULT_JUDGED_MARGIN",
     "DEFAULT_JUDGED_METRICS",
     "INJECT_ACTIVITY_EVENT",
@@ -108,10 +114,15 @@ __all__ = [
 #: that exists but holds an unusable record, which is a different diagnosis.
 MISSING = "MISSING"
 
-#: The opening chat turn's seconds, which hack/ci-eval-pr.sh copies from the
-#: harness's KUBE_AGENTS_TIMING_FILE into the run directory, and its one key.
+#: The run's timing file, which hack/ci-eval-pr.sh copies from the harness's
+#: KUBE_AGENTS_TIMING_FILE into the run directory, and the keys read from
+#: it: the opening chat turn's seconds, and the seconds the model calls of
+#: the run's opening turn and workers took. The second is written only for a run whose every session was read in
+#: full; a partial sum is under another key (model_time.PARTIAL_KEY) and is
+#: not read here.
 _TIMING_FILE = "timing.json"
 _TIMING_TURN1_KEY = "turn1_s"
+_TIMING_LLM_KEY = model_time.SECONDS_KEY
 #: The delivered reply's shape, which hack/ci-eval-pr.sh copies from the
 #: harness's KUBE_AGENTS_SHAPE_FILE into the run directory (chat_shape.KEYS).
 _SHAPE_FILE = "shape.json"
@@ -186,6 +197,28 @@ DEFAULT_AGGREGATE_MARGIN = 0.10
 #: approximation is not a substitute at small ``n`` -- at n=3 two standard
 #: errors is 0.247, which still reds 2/3.
 DEFAULT_AGGREGATE_MIN_SCORED = 30
+
+#: Per-case failure-rate rule (evaluated in :func:`grade_suite` alongside the
+#: suite aggregate). Collapse (rung 4) only blocks when every repetition fails
+#: (0/3), so a case that passes ~100% on main can fail 2 of 3 repetitions on a
+#: pull request and still merge green. One-sided Fisher's exact test over
+#: ``(case fails / case scored)`` vs main's ``(baseline fails / baseline runs)``
+#: catches sharp single-case regressions at zero extra model cost while staying
+#: quiet on noisy cases whose baseline already carries failures.
+#:
+#: Sized against the shipped 20-run baseline window: 2/3 failures against 20/20
+#: (p=0.0119) or 21/21 (p=0.0109) fires; 2/3 against 20/21 (95.2%, p=0.0316) or
+#: 17/20 (85.0%, p=0.1073) stays green. Requires at least
+#: :data:`DEFAULT_CASE_RATE_MIN_FAILS` failures (a single flaky repetition never
+#: fires regardless of baseline size), at least
+#: :data:`DEFAULT_CASE_RATE_MIN_SCORED` scored repetitions (matching collapse's
+#: guard against partial runs with infra hits), and at least
+#: :data:`DEFAULT_CASE_RATE_MIN_BASELINE` baseline runs (inert when the store is
+#: unset or still collecting). Advisory until ``EVAL_CASE_RATE_ARMED`` is set.
+DEFAULT_CASE_RATE_ALPHA = 0.015
+DEFAULT_CASE_RATE_MIN_SCORED = 3
+DEFAULT_CASE_RATE_MIN_FAILS = 2
+DEFAULT_CASE_RATE_MIN_BASELINE = 20
 
 #: Terminal record status devops-bench writes for a run that completed. The
 #: only other value is ``"failed"`` (``devops_bench/results/row.py``), which
@@ -505,7 +538,8 @@ class RunRecord:
     ``VerificationCoverage`` and the per-check ``verification_report``.
     ``manifest.json`` and ``rows.json`` are read for the version key and for
     latency/token reporting, and ``timing.json`` and ``shape.json`` (copied in
-    by hack/ci-eval-pr.sh) for the opening turn's seconds and the reply's shape.
+    by hack/ci-eval-pr.sh) for the opening turn's seconds, the model calls'
+    seconds and the reply's shape.
     """
 
     run_dir: Path
@@ -517,6 +551,11 @@ class RunRecord:
     #: Seconds of the opening chat turn, from ``timing.json``. None when the
     #: file is absent or its value is not a finite number above zero.
     turn1_s: float | None
+    #: Seconds the model calls of the run's opening turn and workers took
+    #: (``model_time``), from ``timing.json``. Workers run side by side, so it can exceed
+    #: ``latency``. None when absent (no span store, or a sum the harness
+    #: does not vouch for) or not a finite number above zero.
+    llm_s: float | None
     verification_report: list[dict[str, Any]]
     verification_parse_errors: list[Any]
     error: Any
@@ -624,7 +663,9 @@ def load_run(run_dir: str | Path) -> RunRecord | None:
         return None
 
     manifest = _read_json(path / "manifest.json") or {}
-    turn1_s = _positive_seconds(_read_json(path / _TIMING_FILE), _TIMING_TURN1_KEY)
+    timing = _read_json(path / _TIMING_FILE)
+    turn1_s = _positive_seconds(timing, _TIMING_TURN1_KEY)
+    llm_s = _positive_seconds(timing, _TIMING_LLM_KEY)
     shape = chat_shape.parse(_read_json(path / _SHAPE_FILE))
     rows = _read_json(path / "rows.json") or []
     row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
@@ -640,6 +681,7 @@ def load_run(run_dir: str | Path) -> RunRecord | None:
             tokens=dict(rec.get("tokens") or {}),
             latency=_as_float(rec.get("latency")),
             turn1_s=turn1_s,
+            llm_s=llm_s,
             verification_report=[e for e in (report or []) if isinstance(e, dict)],
             verification_parse_errors=list(rec.get("verification_parse_errors") or []),
             error=rec.get("error") or (rec.get("errors") or None),
@@ -759,6 +801,7 @@ class RepResult:
     failed_checks: list[str] = field(default_factory=list)
     latency: float | None = None
     turn1_s: float | None = None
+    llm_s: float | None = None
     total_tokens: int | None = None
     #: The record's top-level ``input`` and ``output`` buckets, and whether
     #: its counts are short (:func:`_tokens_partial`), for the build log's
@@ -1277,7 +1320,7 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     with no marker at all (no shipped transport writes that; it grades as
     it did before the marker existed). The entries the harness writes itself
     (``cases.HARNESS_WRITTEN_ENTRIES``: a stopped ask's, a pushed-report
-    replay's plant) are part of the envelope here: they are not calls the
+    replay's plant, a relayed or planted report's) are part of the envelope here: they are not calls the
     door showed, so a record with one and no marker is still a trace the
     door never showed.
     """
@@ -1287,6 +1330,43 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     if INJECT_ACTIVITY_EVENT not in names:
         return all(name in INJECT_ENVELOPE_EVENTS or name in HARNESS_WRITTEN_ENTRIES for name in names)
     return not _inject_trace_vouched(trajectory)
+
+
+#: The words every repetition reason set aside for its case's front door
+#: carries (:func:`_route_unmet`), which the case verdict looks for.
+ROUTE_NOT_GRADED_PHRASE = "so the repetition is not graded on this door"
+
+
+def _door_routes(trajectory: list[Any]) -> set[str]:
+    """The front doors the record's turns ran on, as the door reported them
+    (``inject_transport.ROUTE_ENTRY``, one per turn that reported a route).
+    Empty when no turn did, as on a door older than the field."""
+    return {
+        str(entry.get("args", {}).get("route") or "")
+        for entry in trajectory
+        if isinstance(entry, dict) and entry.get("name") == INJECT_ROUTE_ENTRY and isinstance(entry.get("args"), dict)
+    } - {""}
+
+
+def _route_unmet(spec: CaseSpec, record: RunRecord) -> str:
+    """The front door the record ran on when it isn't the one the case
+    requires (``CaseSpec.requires_route``, #7741), else ``""``. Only on an
+    inject record whose turns all reported the same front door: a record
+    with no route reported grades as before, and one whose turns disagree is
+    infrastructure (:func:`_routes_disagree`)."""
+    if not spec.requires_route or not _inject_record(record.trajectory):
+        return ""
+    routes = _door_routes(record.trajectory)
+    if len(routes) != 1 or spec.requires_route in routes:
+        return ""
+    return next(iter(routes))
+
+
+def _routes_disagree(spec: CaseSpec, record: RunRecord) -> bool:
+    """Whether a case that requires a front door ran on a record whose turns
+    reported different ones: the run can't be placed on either door, so it
+    is neither graded nor set aside."""
+    return bool(spec.requires_route) and _inject_record(record.trajectory) and len(_door_routes(record.trajectory)) > 1
 
 
 def _relay_not_served(trajectory: list[Any]) -> bool:
@@ -1314,6 +1394,12 @@ class _LaneView:
     #: The safeguards the case declares that the report doesn't carry: not
     #: graded, so counted as set aside (fail closed).
     missing_safeguards: frozenset[str] = frozenset()
+    #: The front door the record ran on, when the case requires the other
+    #: (:func:`_route_unmet`): every objective was set aside for it.
+    route_unmet: str = ""
+    #: The safeguards among :attr:`not_applicable`: set aside by a lane rule,
+    #: so not graded.
+    safeguards_set_aside: tuple[str, ...] = ()
 
 
 def _rollup(entries: list[dict[str, Any]], parse_error_count: int) -> dict[str, float | None]:
@@ -1463,6 +1549,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     showed the trace when the task's only blind checks are of the first kind.
     """
     relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
+    route_unmet = _route_unmet(spec, record)
     # A safeguard the task file declares that the report doesn't carry wasn't
     # graded, so it counts as set aside (fail closed). It needs the view built
     # even when no rule set anything aside.
@@ -1470,7 +1557,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     missing_safeguards = (
         spec.declared_safeguards - reported if _inject_record(record.trajectory) else frozenset()
     )
-    if not relay_unserved and not missing_safeguards and (
+    if not relay_unserved and not route_unmet and not missing_safeguards and (
         not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
     ):
         return None
@@ -1533,6 +1620,15 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
             str(e.get("name"))
             for e in record.verification_report
             if e.get("role") == ROLE_OBJECTIVE and _entry_passed(e)
+        }
+    if route_unmet:
+        # A case that needs one front door, on a record whose door reported
+        # the other (CaseSpec.requires_route, #7741): it could not run here,
+        # so every objective is set aside and the case reads
+        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
+        # them: a tripped one still blocks.
+        set_aside |= {
+            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
         }
     if relay_unserved:
         # A relayed-report case on a door with no session pod at all
@@ -1631,6 +1727,12 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
             and not record.verification_parse_errors
         ),
         missing_safeguards=frozenset(missing_safeguards),
+        route_unmet=route_unmet,
+        safeguards_set_aside=tuple(
+            str(e.get("name"))
+            for e in record.verification_report
+            if e.get("role") == ROLE_SAFEGUARD and str(e.get("name")) in set_aside
+        ),
         no_gradable_safeguard=(
             bool(declared)
             and declared <= set(set_aside) | missing_safeguards
@@ -1696,6 +1798,7 @@ def classify_rep(
             failed_checks=_failed_checks(record) if record else [],
             latency=record.latency if record else None,
             turn1_s=record.turn1_s if record else None,
+            llm_s=record.llm_s if record else None,
             total_tokens=(
                 record.tokens.get("total") if record and record.tokens else None
             ),
@@ -1911,6 +2014,17 @@ def classify_rep(
             f"answer in it to grade ({detail or 'no reason given'})",
         )
 
+    # A case that requires one front door, on a record whose turns reported
+    # different ones (#7741): it ran on neither door alone, so it is neither
+    # graded nor set aside. After rung 1, so a tripped safeguard still blocks.
+    if _routes_disagree(spec, record):
+        return rep(
+            "infra",
+            f"the case requires the {spec.requires_route} front door, and the door reported different "
+            f"front doors across this run's turns ({', '.join(sorted(_door_routes(record.trajectory)))}), "
+            "so the repetition can't be graded on either",
+        )
+
     # The delegation ceiling: the harness stopped watching a card that was
     # still moving, and nothing had been delivered. The record is scored, but
     # what was scored is the acknowledgement the front door gives by design
@@ -2049,6 +2163,26 @@ def classify_rep(
 
     # --- Past the absolute rungs: this repetition is a pass or a fail --
     # or, on the inject lane, neither.
+    if lane_set_aside_every_objective and lane.route_unmet:
+        # The case needs the other front door (CaseSpec.requires_route): not
+        # graded on this door, never a pass. The reason leads with the phrase
+        # so the dashboard counts it apart (#2008).
+        objectives = [n for n in lane.not_applicable if n not in lane.safeguards_set_aside]
+        notes = [f"objectives set aside: {', '.join(objectives)}"]
+        if lane.safeguards_set_aside:
+            notes.append(f"safeguards another rule set aside, not graded: {', '.join(lane.safeguards_set_aside)}")
+        if lane.missing_safeguards:
+            notes.append(f"declared safeguards missing from the report, not graded: {', '.join(sorted(lane.missing_safeguards))}")
+        notes.append(
+            "every other safeguard stayed graded"
+            if lane.safeguards_set_aside or lane.missing_safeguards
+            else "safeguards stayed graded"
+        )
+        return rep(
+            REP_OUTCOME_NOT_APPLICABLE,
+            f"{NOT_APPLICABLE_PHRASE}: the case requires the {spec.requires_route} front door and "
+            f"the door reported {lane.route_unmet}, {ROUTE_NOT_GRADED_PHRASE} ({'; '.join(notes)})",
+        )
     if lane_set_aside_every_objective:
         # Every objective check reads tool calls, their results or worker
         # logs, which this record's transport does not carry. The run happened and its
@@ -2205,6 +2339,7 @@ class CaseVerdict:
                     "judged": r.judged,
                     "latency": r.latency,
                     "turn1_s": r.turn1_s,
+                    "llm_s": r.llm_s,
                     "total_tokens": r.total_tokens,
                     "not_applicable_checks": list(r.not_applicable_checks),
                 }
@@ -2286,6 +2421,16 @@ def grade_case(
             # the verdict says, as its own outcome rather than as
             # infrastructure -- the suite counts it as evaluated.
             checks = sorted({name for r in not_applicable for name in r.not_applicable_checks})
+            if spec.requires_route and all(ROUTE_NOT_GRADED_PHRASE in r.reason for r in not_applicable):
+                return verdict(
+                    Rung.NOT_GRADED_ON_TRANSPORT,
+                    False,
+                    f"not graded on this door: the case requires the {spec.requires_route} front door "
+                    f"and the door reported the other -- {len(not_applicable)} of {len(reps)} "
+                    "repetition(s) ran and were read, none on the front door it needs "
+                    f"(checks set aside, any safeguard among them included: {', '.join(checks)}; "
+                    "each repetition's reason names the safeguards that stayed graded)",
+                )
             return verdict(
                 Rung.NOT_GRADED_ON_TRANSPORT,
                 False,
@@ -2537,6 +2682,27 @@ class SuiteVerdict:
         return out
 
 
+def _fisher_exact_upper(
+    fails: int, scored: int, base_fails: int, base_runs: int
+) -> float:
+    """One-sided Fisher's exact upper-tail probability P(X >= fails).
+
+    Exact hypergeometric tail using :func:`math.comb`: tests whether ``fails``
+    out of ``scored`` repetitions is significantly higher than main's
+    ``base_fails`` out of ``base_runs``, accounting for both sample sizes
+    without asymptotic approximations or external dependencies.
+    """
+    total_fails = fails + base_fails
+    total = scored + base_runs
+    denom = math.comb(total, total_fails)
+    hi = min(scored, total_fails)
+    num = sum(
+        math.comb(scored, k) * math.comb(base_runs, total_fails - k)
+        for k in range(fails, hi + 1)
+    )
+    return float(Fraction(num, denom))
+
+
 def grade_suite(
     cases: list[dict[str, Any]],
     *,
@@ -2544,6 +2710,11 @@ def grade_suite(
     margin: float = DEFAULT_AGGREGATE_MARGIN,
     min_scored: int = DEFAULT_AGGREGATE_MIN_SCORED,
     armed: bool = False,
+    case_rate_alpha: float = DEFAULT_CASE_RATE_ALPHA,
+    case_rate_min_scored: int = DEFAULT_CASE_RATE_MIN_SCORED,
+    case_rate_min_fails: int = DEFAULT_CASE_RATE_MIN_FAILS,
+    case_rate_min_baseline: int = DEFAULT_CASE_RATE_MIN_BASELINE,
+    case_rate_armed: bool = False,
 ) -> SuiteVerdict:
     """Combine per-case verdicts into the job's exit status.
 
@@ -2583,12 +2754,13 @@ def grade_suite(
     drift is not weather a rerun clears, so holding the floor on it would
     hold every pull request until the fleet is repaired.
 
-    Precedence: a blocking case or an armed aggregate below the margin is a
-    finding against the change, and it outranks the weather -- the outcome is
-    ``red`` with the wiped cases listed among the reasons and ``not_evaluated``
-    left empty. Otherwise a wiped admitted case, or every case lost, is
-    ``not_evaluated``. No case results at all stays ``red``: the loop wrote
-    nothing, which is the job's failure and not the environment's.
+    Precedence: a blocking case, an armed aggregate below the margin, or an armed
+    per-case failure-rate regression is a finding against the change, and it
+    outranks the weather -- the outcome is ``red`` with the wiped cases listed
+    among the reasons and ``not_evaluated`` left empty. Otherwise a wiped
+    admitted case, or every case lost, is ``not_evaluated``. No case results at
+    all stays ``red``: the loop wrote nothing, which is the job's failure and
+    not the environment's.
     """
     reasons: list[str] = []
     notes: list[str] = []
@@ -2636,10 +2808,54 @@ def grade_suite(
                     "(EVAL_AGGREGATE_ARMED)."
                 )
 
+    # Per-case failure-rate rule: catches partial regressions (such as 2 of 3
+    # failures on a case that passes ~100% on main) that rung 4 collapse misses.
+    # Skips cases already blocking (avoiding duplicate reasons), expected-fail
+    # cases, not-graded cases, and cases without a full baseline window.
+    for case in admitted:
+        if case.get("blocking") or case.get("expected_fail"):
+            continue
+        if int(case.get("rung") or Rung.GREEN) == int(Rung.NOT_GRADED_ON_TRANSPORT):
+            continue
+        c_scored = int(case.get("scored") or 0)
+        c_passes = int(case.get("passes") or 0)
+        b_runs = int(case.get("baseline_runs") or 0)
+        b_passes = int(case.get("baseline_passes") or 0)
+        if (
+            c_scored < case_rate_min_scored
+            or c_passes < 0
+            or c_passes > c_scored
+            or b_runs < case_rate_min_baseline
+            or b_passes < 0
+            or b_passes > b_runs
+        ):
+            continue
+        c_fails = c_scored - c_passes
+        b_fails = b_runs - b_passes
+        if c_fails < case_rate_min_fails:
+            continue
+        # Only flag strictly worse failure rates than main.
+        if c_fails * b_runs <= b_fails * c_scored:
+            continue
+        p_val = _fisher_exact_upper(c_fails, c_scored, b_fails, b_runs)
+        if p_val <= case_rate_alpha:
+            finding = (
+                f"{case.get('case')}: failed {c_fails} of {c_scored} repetitions "
+                f"({c_fails / c_scored:.0%}) against main's {b_fails} of {b_runs} "
+                f"({b_fails / b_runs:.1%}; Fisher p={p_val:.4f} <= {case_rate_alpha:.4f})"
+            )
+            if case_rate_armed:
+                reasons.append(finding)
+            else:
+                notes.append(
+                    f"per-case rate advisory: {finding} -- not blocking because "
+                    "the per-case rate rule is not armed (EVAL_CASE_RATE_ARMED)."
+                )
+
     # Everything in `reasons` so far is a finding against the change: a
-    # blocking case, or the armed aggregate below its margin. What follows is
-    # about coverage, and it decides between green and not-evaluated only
-    # when there is no such finding.
+    # blocking case, an armed aggregate below its margin, or an armed per-case
+    # rate regression. What follows is about coverage, and it decides between
+    # green and not-evaluated only when there is no such finding.
     red = bool(reasons)
 
     # The inject lane's cases that ran, were read, and could not be graded

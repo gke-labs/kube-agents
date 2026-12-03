@@ -380,7 +380,14 @@ type ScopeExcludeSpec struct {
 	// by project number refuses its location and name in any project. A GCP
 	// metadata read that names it is refused too (a cluster describe, a
 	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
-	// list_node_pools), and a logging read leaves out its entries. A session's
+	// list_node_pools), and a logging read leaves out its entries. Its nodes'
+	// own entries (serial console logs, audit entries about the node) carry no
+	// cluster name and are matched by the node's instance name, which starts
+	// with the cluster's name, or its first 16 characters when longer: the
+	// nodes of a cluster whose name starts with the excluded name and a hyphen,
+	// or with those 16 characters, are left out too. An entry that names a node
+	// by instance id alone stays in. A read of its node's serial port is
+	// refused. A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
@@ -632,7 +639,9 @@ type TeamsSpec struct {
 	// +optional
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
-	// AllowAllUsers allows any authenticated tenant user to interact with the bot.
+	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+	// The check is on the conversation's tenant, not each sender's, so in a shared channel or a
+	// group chat a member of another organization is admitted too.
 	// When false (default), users not listed in allowedUsers are rejected.
 	// +kubebuilder:default=false
 	// +optional

@@ -252,6 +252,22 @@ operatorRendered:
     ephemeralStorageBytesRequest: 134217728
     ephemeralStorageBytesLimit: 134217728
     pods: 1
+  a2aKvCompact:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+      ephemeral-storage: 128Mi
+    limits:
+      cpu: 200m
+      memory: 768Mi
+      ephemeral-storage: 128Mi
+    cpuMillisRequest: 50
+    cpuMillisLimit: 200
+    memoryBytesRequest: 134217728
+    memoryBytesLimit: 805306368
+    ephemeralStorageBytesRequest: 134217728
+    ephemeralStorageBytesLimit: 134217728
+    pods: 1
   storage:
     persistentVolumeClaims: 7
     storageRequest: 228Gi

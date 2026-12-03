@@ -24,7 +24,7 @@ in silence — no error, no warning. The fields it reads are `id`, `name`, `prom
 means no coercion: `critical: yes` is a string, not a boolean, and fails validation.
 
 **This repository's lints** read the same file for fields devops-bench discards: `domain`,
-`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
+`fixtures`, `owner`, `expected_fail`, `tool_calls_optional`, `requires_route`, `writes_alone`, `requested_pull_requests`, `audit_streams`, `scope_exclude`, `scope_hold`, `delegating_profile`, `suite`, `suite_part` and `task_version`. Those are ours. A typo in any of them cannot fail a run, which is
 exactly why `scripts/validate_bench_cases.py` exists.
 
 ## The id key
@@ -113,6 +113,14 @@ into a Slack or Google Chat gateway conversation, then sends the reply as a seco
 the reply turn's answer is the deliverable, and the harness writes `harness_pushed_report_stored`
 for the plant. Cards the conversation's session filed are waited out before the checks run, as a first turn's are.
 Inject transport only, as the stop directives are.
+
+A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
+lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the
+way the notify route posts a scheduled report, then sends the reply as the conversation's first human turn
+with `replyTo` set to the report's root ([`bench/kube_agents_bench/planted_report.py`](../../bench/kube_agents_bench/planted_report.py)).
+The reply's answer is the deliverable. The harness writes `harness_report_planted` for the plant, and
+`harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
+infrastructure. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -243,6 +251,21 @@ trajectory as no agent having run; with the key set, a non-empty reply on a reco
 stands in for the trajectory, and the token, latency and status signals still apply
 ([`eval-scorer.md`](eval-scorer.md)). It does not forbid tool calls. It defaults to `false`, must be
 a bare YAML boolean, and devops-bench ignores it.
+
+`requires_route` is for a case that can only run on one front door: `session` for a case whose
+mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
+hands the answer back into the session before the turn being graded). On the inject lane the
+harness records the front door the door reported for each turn whose result it builds from the
+door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
+(the cap started no task) and a delegation wait's status turns record none yet, so on those the key
+has no effect. A repetition whose recorded turns all report
+the other front door has its objectives set aside, and reads as not graded on that door
+(`NOT_GRADED_ON_TRANSPORT`), never as a pass. Its safeguards stay graded, so a tripped one still
+blocks. A repetition whose turns report different front doors is infrastructure. A door that
+reports no front door, as an older gateway, grades the case as before. Leave it off a case meant
+to be graded on both doors, even one expected to fail on one of them: a set-aside would hide that
+failure. It must be `session` or `platform`, and devops-bench ignores it
+([`eval-scorer.md`](eval-scorer.md)).
 
 `audit_streams` is for a case whose stack starts real audit runs without grading their
 ledger, or whose agent runs a stream's collector outside a ledger run and so shares that
@@ -560,7 +583,7 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it. Its `finding` block reads one stored finding's remediation as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); and no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read). `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it. Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block, on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
@@ -981,7 +1004,7 @@ id that disagrees with its directory, a `domain:` that is missing or not in
 case that declares no `fixtures:` at all, a missing, empty or inline `verification_spec`,
 a check that carries no assertion and so can only pass, an `owner:` that is `maintainers`,
 written as a mention or not a login, an `expected_fail:`, `tool_calls_optional:` or `writes_alone:`
-that is not a bare YAML boolean, a `requested_pull_requests:` that is not a bare decimal integer above
+that is not a bare YAML boolean, a `requires_route:` that is not `session` or `platform`, a `requested_pull_requests:` that is not a bare decimal integer above
 the case's own requesting leaves, a `resource_property` or `fleet_resource_property` check that
 compares a known boolean field such as `spec.suspend` to the string `"true"` or `"false"` under
 `op: eq` or `ne` (the string never compares equal to the API's boolean, so the check asserts

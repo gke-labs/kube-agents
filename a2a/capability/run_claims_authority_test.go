@@ -99,7 +99,8 @@ func TestRunClaimsFromAuthorityIsStrict(t *testing.T) {
 }
 
 // CheckProfileRunClaims puts the claims on the request and says whether the
-// verifier checked them: this verifier does, on every profile.run it allows.
+// verifier checked them: this verifier does, on every profile.run it allows
+// but a request naming none against a grant binding some (the downgrade).
 func TestCheckProfileRunClaimsReportsTheVerifierChecked(t *testing.T) {
 	s := newStore()
 	ref := s.write(t, rootKey(t, gwTask), interactiveGrant())
@@ -114,8 +115,14 @@ func TestCheckProfileRunClaimsReportsTheVerifierChecked(t *testing.T) {
 	if checked || err == nil || !strings.Contains(Reason(err), "interactive claim is not the grant's") {
 		t.Fatalf("interactive dropped: checked %v, err %v; want refused, not checked", checked, err)
 	}
-	if err := c.CheckProfileRun(ctx, ref, "tse", TierRead, targetInScope, nil); err == nil {
-		t.Fatal("CheckProfileRun names no claims and should be refused against an interactive grant")
+	// No claims at all against the interactive grant: the downgrade
+	// permits it, unchecked, so the caller mints none.
+	checked, err = c.CheckProfileRunClaims(ctx, ref, "tse", TierRead, targetInScope, nil, RunClaims{})
+	if err != nil || checked {
+		t.Fatalf("no claims: checked %v, err %v; want permitted, not checked", checked, err)
+	}
+	if err := c.CheckProfileRun(ctx, ref, "tse", TierRead, targetInScope, nil); err != nil {
+		t.Fatalf("CheckProfileRun names no claims and should be permitted, unchecked: %v", err)
 	}
 }
 

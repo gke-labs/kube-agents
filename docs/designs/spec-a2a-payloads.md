@@ -259,7 +259,11 @@ read as strictly
 (`capability.RunClaimsFromAuthority`) and refused at admission when malformed. They are claims
 too: the verifier holds each equal to the grant's, and the dispatcher copies them into the
 credential-proxy credential only when the verifier's answer carries `runClaimsChecked`. An older
-verifier's permit runs the task without them (#5624, Track 7). The gateway is the one writer, and
+verifier's permit runs the task without them (#5624, Track 7). So does a block with no
+`runClaims` against a grant binding some, as an older dispatcher's request carries none: the
+verifier allows it on everything else, without `runClaimsChecked` (#7733), rather than refuse
+every claimed run on an install that skipped or rolled back past the release that forwards them.
+A block naming some claims that differ from the grant's is still refused, and so is a block naming none against a grant binding a scheduled run, since that claim restricts rather than grants. The gateway is the one writer, and
 only once `A2A_MINT_RUN_CLAIMS=true` arms it (off in code, and nothing renders it yet): on a
 profile task a verified human's turn starts, through a chat backend or the eval-only inject door,
 it writes `requester` (the turn's backend and the sender's membership pseudonym: the id normalized
@@ -954,9 +958,26 @@ unchanged, and a worker that predates the part ignores it.
 **Session turn credential.** A task submitted to a conversation's own session pod may carry
 `{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
 task, on the submission rather than the pod, because one session pod can serve several people in a
-thread. Nothing mints it yet; a later change has the gateway mint a claims-only credential
-(`requester` and `interactive`, no target), and that change also decides how a steer from another
-person into the task is handled while the file is there. The session worker writes the token,
+thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
+credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
+the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
+mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
+requester's tier at turn start, and the session pod and the UID the API server gives it at that
+moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
+operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
+(never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
+(Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
+requester, on an install whose session pods have the cluster view, and only to a session pod that
+is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
+the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
+conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
+the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
+write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
+other failure mints nothing and is logged; the turn runs without the part. The token is never
+logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
+`interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
+[spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
 mode 0400, to the file `CREDENTIAL_PROXY_SESSION_TOKEN_FILE` names. The file is on a tmpfs emptyDir
 that the gateway mounts on every session pod with the cluster view (a pod without it has no broker,
 and gets neither). The worker names that variable to the task's harness. The name is its own, not
@@ -1043,11 +1064,12 @@ report up by the conversation alone.
 **Pushed report.** A turn under a report the gateway's notify route posted into the conversation
 carries `{"pushedReport": {"taskId"?, "text"}}`: the report's text, kept by the gateway from the
 report it posted (a post the kanban notifier marks as a card's report, `report`, naming its task
-with `reply_to` on a console post; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
+with `reply_to` on a console post, or a scheduled run's report the gateway posted into the home
+channel; `spec-chatops-gateway.md`, "Proactive posts"), and, for a console
 report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
-root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack or
-Google Chat thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
+root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
+Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
 report kept for the thread's key, after which the gateway forgets the reports that turn read
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
@@ -1121,7 +1143,11 @@ the reaction stands before the first heartbeat and a turn that ends sooner still
 click or an answer continues an earlier ask and draws nothing new), and, when the turn filed a card (a
 `kanban_create` call that did not fail) in a Slack conversation with `KAGE_SLACK_UX` on and its conversation route recorded,
 the terminal's mark-only message; anywhere else nothing settles the ask later, so the
-terminal keeps its default. The kanban notifier, in the Hermes gateway process where the
+terminal keeps its default. The worker adapter lays out a completed turn's `result` the
+same way (`a2a/lib/chatanswer`, `publishResult`), from the scrubbed answer, with the step line
+left out of its text; a script run's output carries none, since it is tool output and not a model
+answer. It puts the prompt's `mark.ask` on each `progress` heartbeat as the bridge does and sends
+no mark-only terminal. The kanban notifier, in the Hermes gateway process where the
 board is, sends a card's work through `a2a notify --chat-file <object> --update <key>`
 with these keys: `plan-<first card>-<serial>` for a plan, `question-<card>-<blocked event>`
 for a card's question and its answered form, and `alert-<event session>` for an incident's
@@ -1218,8 +1244,8 @@ and only when the operator renders `A2A_CARD_STOP=true` (spec-chatops-gateway, S
   a group or a channel. A markdown link renders only when its url passes the `links` rule,
   label check included. The fallback keeps the gateway's existing escaping.
 - **The gateway renders, it doesn't compose.** It neither invents fields nor reads the text
-  to fill one. The Hermes bridge emits the chat message, as a port of the
-  Hermes Slack presenter's rules with the same fixtures (#2149).
+  to fill one. The Hermes bridge and the worker adapter emit the chat message through
+  `a2a/lib/chatanswer`, a port of the Hermes Slack presenter's rules with the same fixtures (#2149).
 - **Size.** The part counts against the envelope's max message size like any other. A
   carrier too large with it is published without it: the text is the deliverable.
 - **A backend that can't hold it.** The caps fit Slack. A valid chat message may still be

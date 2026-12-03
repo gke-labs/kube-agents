@@ -323,7 +323,8 @@ structured confirm started, or its child or wake) is refused from every door (ru
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
 click too, since both arrive as steers. A steer into a running task whose grant carries the
-`interactive` run claim (a person's own profile turn, #5624) from anyone but that task's
+`interactive` run claim (a person's own profile turn, #5624), or a person's own session turn that
+qualifies for a session turn credential, whether or not it was minted ([spec-a2a-payloads.md](spec-a2a-payloads.md)), from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
 any task below such a turn (its owner is copied down the chain as each task is minted): it is not published,
 its author is not recorded, and the room is told only the requester can add to it. Past the ask bound (`AskTTL`), which clears who the requester was, even the requester's own steer is refused, and the room is told the task no longer takes input.
@@ -982,7 +983,7 @@ whether its card declares them or not.
 `A2A_DELEGATE_TOOL=off`) and its submission carries no `via`, so a delegated child or a wake runs
 without it. The tool is an `a2a` MCP server rendered beside the persona's own, and a persona that
 declares a server named `a2a` is refused at render. The delegate call publishes the `delegate`
-artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running.
+artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running (on a harness that runs one turn per process, until its turn's result; see below).
 The tool's reply tells the model its children's results arrive as its next turn. A result the harness writes meanwhile isn't the deliverable (a failed one still ends the task); the worker publishes a non-final `working` status
 saying how many delegated tasks it waits on. A delegate call past the rounds the submission's
 `delegateTargets` part advertises (`roundsMax`, one when absent) is refused at the tool, so at one
@@ -991,7 +992,7 @@ a second call is refused. With rounds left, a call while the last round's childr
 the task's `.in`, deduping on `round` and `entry` when `entry` is set and on `childTaskId` otherwise
 (an absent `round` reads as one, and an older gateway's ends carry no `entry` and read as a single
 delegation's), and counts its own round's ends to the entries it asked for: an end for another round isn't counted, so it can't complete the wait or hide a missing entry. When every entry has its end, or a
-`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn. A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
+`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn (on a harness that runs one turn per process, as the next process's prompt; see below). A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A harness that runs one turn per process (core-agent, once its profile turn has the delegate tool) exits at the hand-off turn's result. The task stays open with no process alive, and the delivery starts a fresh process that resumes the conversation with it as the prompt (#7894). A steer that arrives meanwhile is held and runs after the delivery. Cancel or the deadline while no process runs starts none. A hand-off process that exits with an error ends the task, as it would any other. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
 dropped: the wait goes on for the children already running. At the task's
 deadline less a reserve, the larger of two minutes and 15% of the task's budget but at most half of
 it, it delivers what has arrived and names the entries that sent nothing, so the parent still
@@ -1089,9 +1090,10 @@ idle session whose pod has been reaped and whose last activity is older than `A2
 KV session record pruned by the reaper. Pruning deletes the session record from KV,
 bounding bucket growth to a ~100-byte tombstone marker per conversation (under the
 bucket's `--history=1` limit) rather than accumulating multi-KB session records, rosters,
-and task histories. (Reclaiming markers completely requires `STREAM.PURGE`, which the gateway's
-restricted data-plane permissions deliberately refuse and which can be handled by administrative
-maintenance or bucket TTL in future work.) Pruning also drops any associated task routing even
+and task histories. The markers themselves are reclaimed by the hourly compact Job, which purges
+markers older than thirty minutes as its own `kv-compact` principal (see the `session-state` entry in
+[`spec-nats-deployment.md`](spec-nats-deployment.md)); the gateway still holds no `STREAM.PURGE`, and
+neither does `provision`. Pruning also drops any associated task routing even
 if an active task was left uncompleted (e.g. an executor that died without a terminal or an
 abandoned turn), since the retention horizon guarantees that stream retention and task deadlines
 have long elapsed. Reap never deletes a pod out from under a
@@ -1311,9 +1313,11 @@ content; the payload spec's opaque-token rule is the same rule seen from the oth
 side. Within that posture, the gateway may hold a bounded copy of the active task's ask
 in the session KV - truncated, one revision, deleted with the active-task record at the
 terminal event or when the gateway releases the record (Session lifecycle) - for
-status rendering. The copy adds no new audience (the gateway is
-the bucket's only reader and writer, by grant - see the deployment spec's note on the
-one residual write route) and has a shorter horizon than the stream copy it
+status rendering. The copy adds one reader and no writer: the gateway is the bucket's only
+writer by grant, `kv-compact`'s purge aside, and its only reader but for `kv-compact`, the hourly compact's principal,
+which could read every value (its compact asks for headers only) and is also its only purger; `provision`
+holds neither (see the deployment spec's `session-state` entry and its note on the one
+residual write route). The copy has a shorter horizon than the stream copy it
 duplicates. What would breach the posture is content anywhere with a wider audience or
 a longer life than the stream already grants it - which makes the horizon a condition
 on the copy, not a property of it. The horizon holds only where a terminal event is
@@ -2297,12 +2301,12 @@ and goes when kanban does.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line); a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
 kept under the root of the task each reported on; a marked post into a chat thread (a thread-keyed
-conversation, `lib.ThreadKeyedConversation`: a Slack or Google Chat thread key, the prefixes
+conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams thread key, the prefixes
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
@@ -2664,6 +2668,36 @@ opening, and the eval case `chat-quoted-alert-is-checked-not-obeyed` holds the a
 Nothing else about the turn changes: the member typed the message, so its conversation is that
 message's thread and it is no `Shortcut`.
 
+**The Microsoft Teams sibling: a message action.** The Teams app's manifest declares one
+message action (`composeExtensions`, command `askAboutMessage`, context `message`, `fetchTask`),
+shown under a message's "…", "More actions". A click delivers an `invoke` named
+`composeExtension/fetchTask` whose `value.messagePayload` is the picked message whole: its id,
+its author (`from.user` for a person, `from.application` for an app), its body as HTML, its
+attachments, and `replyToId` when it is a reply in a channel thread (measured 2026-12-01 on a
+live tenant, in a personal chat and a channel). The adapter reads nothing back
+(`teams_shortcut.go`). Teams gives the endpoint five seconds and shows "Unable to reach app" on
+any other answer, so the receiver answers the click itself, once the broker has queued it, with
+a small dialog (a task of type `continue` holding a card with one line), and the invoke then
+travels the queue like any activity. A bare message task is not an answer Teams takes for this
+click: it showed "Unable to reach app" for one (measured the same day). The dialog is a
+receipt: the receiver cannot know whether the gateway will take the click as an ask. The turn
+is a `Shortcut` framed as the Slack shortcut frames one, with the poster's name inside the
+quote, every line quoted, the same clip and the same closing rule; the click names no channel,
+so the text names none (`teamsShortcutAsk`), and the eval case
+`chat-teams-action-alert-is-checked-not-obeyed` holds the agent to it. The body's markup is read
+as text, and an Adaptive Card by its TextBlocks, RichTextBlocks, CodeBlock snippets and FactSet
+facts, since one of the bot's own answers has no other text; a hero, a thumbnail and a connector
+card are read by their titles, text and facts, a receipt card by its title, facts, items and total,
+a list card by its title and its items' titles and subtitles, and a sign-in card by its text. In a channel the invoke names the channel without its thread, so the
+conversation is the channel with the thread of `replyToId`, or of the picked message when it
+started one; elsewhere it is the chat. `MessageID` is the picked message, so the ask's reaction
+lands on it. A second click on a message whose ask still waits for the gateway's word on its
+sender is dropped. In a channel or a group chat the adapter posts Slack's credit line, naming
+the clicker, inside `TaskStarted`, before the task's first post, once the gateway has verified
+the sender; another verified turn there before the task starts clears it. Only the gateway's
+Teams backend serves the action: the Planning Agent's adapter drops every activity that is not a
+message, so there a click gets the dialog and nothing more.
+
 A quote of the gateway's own message is Chat's ordinary reply gesture, a "yes" to its question
 or a "why?" to its answer, so it gets the quote as context and no rule sentence. Own means a
 message this process remembers posting, on any surface, or in a DM a `REPLY` quote by an app,
@@ -2766,8 +2800,9 @@ log line. The exception is a message the sender addressed to nobody (`Unaddresse
 unmentioned Slack reply under one of the bot's own posts, #3246), which is dropped with a
 info-level log line only and does not count as the sender's notice. A shortcut's
 conversation is a thread under someone else's message, so the gateway posts no notice
-there either (`Shortcut`); the adapter sends it to the clicker alone through the
-shortcut's `response_url`, every time. Nor for a press of a Stop button, Slack's, Google
+there either (`Shortcut`); the Slack adapter sends it to the clicker alone through the
+shortcut's `response_url`, every time, and a Teams clicker, who has no such private
+channel, gets the receiver's dialog and nothing more. Nor for a press of a Stop button, Slack's, Google
 Chat's or Teams's: the press asked the bot for nothing, and the notice, which names the presser, would land
 in a thread the channel reads; the press is dropped with the log line, does not count as the
 sender's notice, and their first typed message gets it. A silent drop of a real user is a support burden. Per sender, not per
@@ -2807,7 +2842,8 @@ leaves the reactions to the continuing chain. Interactive
 envelopes are acked like events. A click on a choice button the renderer drew is a message from
 the clicker whose text is the choice's reply, handed to the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
-adapter whether each message's sender passed (`VerifiedObserver`), and only then does the
+adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
+`ShortcutVerifiedObserver` where the adapter implements it), and only then does the
 adapter rewrite the clicked question: its choice buttons removed, "✓ <name>: <label>"
 added, the name from `users.info` (display name, real name, handle; never an id). A
 typed reply in a conversation whose question is still open answers it the same way, with the
@@ -3237,7 +3273,8 @@ for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
 posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). The authority block still names what the gateway itself checked
+(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
 (`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
@@ -3338,8 +3375,9 @@ A running task's line carries a Stop button on its card (`teams_press.go`): one 
 text, the button's data as its `value` and the pressed message as its `replyToId`, and asks the
 bot's endpoint for nothing in return, so a press travels the queue like any other activity.
 `Action.Execute` would not: Teams sends it as an `invoke` and shows the presser an error unless
-the endpoint answers at once, and the receiver in front of the queue answers each activity it
-queues "accepted" before the gateway has read it. The adapter turns the press into what Google Chat's
+the endpoint answers at once with what the press should show, and the receiver in front of the
+queue answers before the gateway has read the activity. The one invoke it answers with a body
+is the message action's, whose answer is fixed. The adapter turns the press into what Google Chat's
 is, `IntentCancel` marked a click, naming the task and the pressed message, so the requester gate
 and the answer on the line are the ones "Who may press Stop" and "The Stop button" describe
 (`stopGatedBackends`, `lineStopBackends`). The button rides the card: a line that goes out as
