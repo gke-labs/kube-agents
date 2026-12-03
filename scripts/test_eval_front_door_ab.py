@@ -588,8 +588,9 @@ class OpeningTurnSecondsTest(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertIn("| A s | B s |", out)
-        self.assertIn("| `cold` | same | 3/3 | 3/3 | 11.0 | 41.0 |", out)
-        self.assertIn("| `warm` | same | 3/3 | 3/3 | 20.0 | 18.5 |", out)
+        self.assertIn("| `cold` | same | 3/3 | 3/3 | 11.0 (3/3) | 41.0 (3/3) |", out)
+        self.assertIn("| `warm` | same | 3/3 | 3/3 | 20.0 (3/3) | 18.5 (3/3) |", out)
+        self.assertIn("Untimed graded repetitions (an opening that failed or ran past the deadline): A 0, B 0", out)
         self.assertIn("Opening turn: B slower on 1 of 2 cases timed on both", out)
         self.assertIn("A 11.0s, B 18.5s", out)
         self.assertIn("recorded, not gated", out)
@@ -619,13 +620,74 @@ class OpeningTurnSecondsTest(unittest.TestCase):
                 "  rep 9 report: quoted text with rep 1 timing: turn1_s=99999\n",
                 encoding="utf-8",
             )
-            self.assertEqual(ab.read_turn_seconds(d), {"c": 12.0})
+            self.assertEqual(ab.read_turn_seconds(d), {"c": ab.TurnSeconds(12.0, 2, 3)})
 
     def test_a_case_timed_on_one_side_only_shows_a_dash_and_is_not_counted(self) -> None:
         code, out = self.run_ab_with_seconds({"both": [10.0], "a_only": [3.0]}, {"both": [12.0]})
         self.assertEqual(code, 0)
         self.assertIn("B slower on 1 of 1 case timed on both", out)
-        self.assertIn("| 3.0 | - |", out)
+        self.assertIn("| 3.0 (1/1) | - |", out)
+
+    def test_untimed_repetitions_are_counted_not_hidden(self) -> None:
+        """The harness times only an opening that completed inside the
+        deadline. A door whose slowest repetitions timed out must not read as
+        fast: each cell says how many repetitions carried a time, and the
+        summary counts the untimed ones."""
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a"), Path(tmp, "b")
+            for d in (a, b):
+                d.mkdir()
+                write_case(d, "c", 3, 3)
+            (a / ab.GRADING_LOG).write_text(
+                "Task c Result: [PASSED]\n"
+                + "".join(f"  rep {i}: pass -- ok\n  rep {i} timing: agent_s=40.0 turn1_s=10.0\n" for i in (1, 2, 3)),
+                encoding="utf-8",
+            )
+            (b / ab.GRADING_LOG).write_text(
+                "Task c Result: [FAILED]\n"
+                "  rep 1: fail -- deadline\n  rep 1 timing: agent_s=900.0\n"
+                "  rep 2: fail -- deadline\n  rep 2 timing: agent_s=900.0\n"
+                "  rep 3: pass -- ok\n  rep 3 timing: agent_s=30.0 turn1_s=9.0\n",
+                encoding="utf-8",
+            )
+            (b / ab.FRONT_DOOR_FILE).write_text("session\n", encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                ab.main([str(a), str(b)])
+        self.assertIn("| 10.0 (3/3) | 9.0 (1/3) |", out.getvalue())
+        self.assertIn("Untimed graded repetitions (an opening that failed or ran past the deadline): A 0, B 2", out.getvalue())
+
+    def test_a_case_with_no_timed_repetition_shows_a_dash_and_its_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / ab.GRADING_LOG).write_text(
+                "Task timed Result: [PASSED]\n  rep 1: pass -- ok\n  rep 1 timing: turn1_s=5.0\n"
+                "Task never Result: [FAILED]\n  rep 1: fail -- deadline\n  rep 1 timing: agent_s=900.0\n",
+                encoding="utf-8",
+            )
+            got = ab.read_turn_seconds(d)
+        self.assertEqual(got["never"], ab.TurnSeconds(None, 0, 1))
+        self.assertEqual(got["never"].cell(), "- (0/1)")
+
+    def test_time_columns_line_up_with_the_word_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a"), Path(tmp, "b")
+            for d, words, secs in ((a, 100, 10.0), (b, 200, 20.0)):
+                d.mkdir()
+                write_case(d, "c", 3, 3)
+                (d / ab.GRADING_LOG).write_text(
+                    "Task c Result: [PASSED]\n  rep 1: pass -- ok\n"
+                    f"  rep 1 timing: turn1_s={secs}\n  rep 1 shape: answer_words={words}\n",
+                    encoding="utf-8",
+                )
+            (b / ab.FRONT_DOOR_FILE).write_text("session\n", encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                ab.main([str(a), str(b)])
+        table = [line for line in out.getvalue().splitlines() if line.startswith("|")]
+        self.assertEqual(table[0], "| Case | Class | A passes | B passes | A words | B words | | A s | B s |")
+        self.assertEqual(table[2], "| `c` | same | 3/3 | 3/3 | 100 | 200 | wordier | 10.0 (1/1) | 20.0 (1/1) |")
+        self.assertEqual({line.count("|") for line in table}, {10})
 
 
 if __name__ == "__main__":
