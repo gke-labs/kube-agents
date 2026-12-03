@@ -564,8 +564,9 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             block_uses,
             [
                 ("gateway.go", "ts.Authority.RunClaims = authorityRunClaims(claims)"),
-                # The task ref's steer mark (TaskRef.Interactive): a read, and a turn
-                # that carried a session turn credential is marked too.
+                # The task ref's steer mark (TaskRef.Interactive): a read, and a
+                # session turn that qualifies for a session turn credential is
+                # marked too, whether or not its mint succeeded.
                 (
                     "gateway.go",
                     "Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,",

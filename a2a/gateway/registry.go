@@ -421,9 +421,11 @@ type TaskRef struct {
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
 	// Interactive records that the task's grant carries the interactive run
-	// claim (runClaimsFor), or that its submission carries a session turn
-	// credential, which claims the same (sessionTurnCredential): it is a
-	// person's own turn, which may do what only that person's turn may
+	// claim (runClaimsFor), or that it is a session turn that qualifies for a
+	// session turn credential, which claims the same (credentialed:
+	// mintsSessionTurnCredential at a person's tier), whether or not the mint
+	// itself succeeded: it is a person's own turn, which may do what only that
+	// person's turn may
 	// (#6791's schedule writes). A steer from anyone
 	// but its requester is refused (steerTask), so no one else's text rides
 	// that grant. Never copied to a child or a wake. False on entries written
