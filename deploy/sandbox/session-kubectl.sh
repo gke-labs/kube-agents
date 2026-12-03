@@ -18,7 +18,8 @@
 # With KUBE_PROXY_URL (a session pod with the cluster view, or a profile worker
 # the operator routes through kube-proxy, where the URL is worker-adapter's
 # loopback), stock kubectl runs against <agent>-kube-proxy, in steps:
-#   1. the kubeconfig context is ensured, as before;
+#   1. the kubeconfig context is ensured, as before, and a KUBECONFIG that names
+#      one missing file, with nothing else naming a cluster, is refused (#7965);
 #   2. on a pod where the admission can refuse nothing (all_fast below: not gVisor, and
 #      a memory limit at or above the figure the image build wrote for the tier the
 #      gateway names, so the tier's largest read fits), every argv execs kubectl directly.
