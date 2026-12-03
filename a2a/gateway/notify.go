@@ -192,6 +192,16 @@ type notifyChatPoster interface {
 // says where the value came from (homePostHint).
 var homePostChannelErrors = []string{"channel_not_found", "is_archived", "not_in_channel"}
 
+// homePostCredentialErrors are Slack's answers to a post whose token it
+// refuses, whatever the channel: the token is missing, invalid, revoked or
+// expired, its user or workspace is deactivated, its type may not call the
+// method, or it lacks the scope to post. A scheduled report that fails with
+// one is classed credential_refused (scheduledPostReason).
+var homePostCredentialErrors = []string{
+	"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+	"not_allowed_token_type", "missing_scope",
+}
+
 // errNotifyNoTextEdit is editKeyedWith's answer when the layout did not
 // land and no text edit was allowed (the text does not fit one message):
 // the message is left as it was and the caller posts the text in chunks.

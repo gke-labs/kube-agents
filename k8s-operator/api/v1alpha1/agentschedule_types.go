@@ -107,6 +107,10 @@ const (
 	// channel did before posting (a channel shared outside the workspace, a
 	// direct message, a malformed id).
 	AgentScheduleReportReasonChannelRefused = "channel_refused"
+	// AgentScheduleReportReasonCredentialRefused: the chat platform refused
+	// the gateway's credential. Check the bot token or app credential: it is
+	// invalid, revoked, expired or lacks the scope to post.
+	AgentScheduleReportReasonCredentialRefused = "credential_refused"
 	// AgentScheduleReportReasonRateLimited: the chat platform rate-limited
 	// the post.
 	AgentScheduleReportReasonRateLimited = "rate_limited"
@@ -313,7 +317,9 @@ type AgentScheduleRun struct {
 	// by the platform (the bot is not a member, or the channel is archived
 	// or not found) or by the gateway's own check before posting (a channel
 	// shared outside the workspace, a direct message, a malformed id).
-	// rate_limited: the platform rate-limited the post.
+	// credential_refused: the platform refused the gateway's credential;
+	// check the bot token or app credential (invalid, revoked, expired or
+	// lacking the scope to post). rate_limited: the platform rate-limited the post.
 	// platform_unavailable: the platform could not be reached, timed out or
 	// answered with a server error. route_unavailable: the gateway's notify
 	// route did not take the post. no_answer: the post was started and no

@@ -542,7 +542,8 @@ func (r *ScheduledReport) replyReason() string {
 // scheduledPostReason classes a failed post's error as one of the fixed
 // lib.ScheduleReport* reason tokens, by the error's type or code and never by
 // its text: the notify route's own refusals (errHomeChannelRefused,
-// errNotifyRouteUnavailable, errPostOutcomeUnknown), Slack's error code,
+// errNotifyRouteUnavailable, errPostOutcomeUnknown), Slack's error code
+// (homePostChannelErrors, homePostCredentialErrors),
 // rate limit and HTTP status, the Chat API's and Microsoft's status as their
 // relays carry it, and a transport error. Anything else is other.
 //
@@ -573,17 +574,22 @@ func scheduledPostReason(err error) string {
 	case errors.As(err, &slackLimit):
 		return lib.ScheduleReportRateLimited
 	case errors.As(err, &slackRefusal):
-		if slices.Contains(homePostChannelErrors, slackRefusal.Err) {
+		switch {
+		case slices.Contains(homePostChannelErrors, slackRefusal.Err):
 			return lib.ScheduleReportChannelRefused
+		case slices.Contains(homePostCredentialErrors, slackRefusal.Err):
+			return lib.ScheduleReportCredentialRefused
 		}
 		return lib.ScheduleReportOther
 	case errors.As(err, &slackStatus):
-		// Slack's HTTP status says nothing of the channel: its refusal of
-		// one is an error code on a 200.
-		if reason := platformStatusReason(slackStatus.Code); reason != lib.ScheduleReportChannelRefused {
+		// Slack's HTTP status says nothing of the channel or the token: its
+		// refusal of either is an error code on a 200.
+		switch reason := platformStatusReason(slackStatus.Code); reason {
+		case lib.ScheduleReportChannelRefused, lib.ScheduleReportCredentialRefused:
+			return lib.ScheduleReportOther
+		default:
 			return reason
 		}
-		return lib.ScheduleReportOther
 	case errors.As(err, &gchatStatus):
 		return platformStatusReason(gchatStatus.Status)
 	case errors.As(err, &teamsStatus):
@@ -595,10 +601,13 @@ func scheduledPostReason(err error) string {
 }
 
 // platformStatusReason classes the HTTP status a chat platform answered a
-// post with: 403 and 404 are the platform refusing the channel (the app is
-// not in it, or it is gone), 429 its rate limit, and 5xx its own failure.
+// post with: 401 is the platform refusing the gateway's credential, 403 and
+// 404 are the platform refusing the channel (the app is not in it, or it is
+// gone), 429 its rate limit, and 5xx its own failure.
 func platformStatusReason(status int) string {
 	switch {
+	case status == http.StatusUnauthorized:
+		return lib.ScheduleReportCredentialRefused
 	case status == http.StatusForbidden, status == http.StatusNotFound:
 		return lib.ScheduleReportChannelRefused
 	case status == http.StatusTooManyRequests:

@@ -1,5 +1,6 @@
 [
   "channel_refused",
+  "credential_refused",
   "rate_limited",
   "platform_unavailable",
   "route_unavailable",

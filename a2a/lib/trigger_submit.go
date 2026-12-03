@@ -466,6 +466,10 @@ const (
 	// before posting (a channel shared outside the workspace, a direct
 	// message, a malformed id).
 	ScheduleReportChannelRefused = "channel_refused"
+	// ScheduleReportCredentialRefused: the chat platform refused the
+	// gateway's credential (the bot token or app credential is invalid,
+	// revoked, expired or lacks the scope to post).
+	ScheduleReportCredentialRefused = "credential_refused"
 	// ScheduleReportRateLimited: the chat platform rate-limited the post.
 	ScheduleReportRateLimited = "rate_limited"
 	// ScheduleReportPlatformUnavailable: the chat platform could not be
@@ -491,7 +495,7 @@ const (
 // keep the gateway, this list and the operator's copy in step.
 func ScheduleReportReasons() []string {
 	return []string{
-		ScheduleReportChannelRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
+		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
 		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
 		ScheduleReportRecordUnavailable, ScheduleReportOther,
 	}
