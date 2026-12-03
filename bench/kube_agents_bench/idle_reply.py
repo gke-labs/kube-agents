@@ -13,7 +13,8 @@
 # limitations under the License.
 """A reply after an idle wait: the opening turn, a wait, then a reply on the same conversation.
 
-A prompt whose first line is :data:`DIRECTIVE` is two turns for the agent.
+A prompt whose first line is :data:`DIRECTIVE` is two turns for the agent, or
+more with middle turns (below).
 ``opening`` goes through the inject door as the first turn. The harness then
 waits ``idle_seconds`` with the conversation idle, and sends ``reply`` on the
 same conversation; that turn's answer is the run's deliverable.
@@ -68,6 +69,7 @@ Nothing here imports devops_bench at module scope, as for
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -120,9 +122,11 @@ MAX_TOTAL_IDLE_SECONDS = 3600
 WAIT_ENTRY = "harness_idle_wait"
 REPLY_SUFFIX = "/after-idle"
 # The record each wait before a middle turn writes. That turn's message-id
-# suffix is middle_suffix(n).
+# suffix is middle_suffix(n). It is always completed and grades nothing, so it
+# stays out of scripts/test_integration_contracts.py's registry: a case
+# checking it would pass vacuously.
 HOP_ENTRY = "harness_idle_hop"
-# The result's metadata key for the opening turn's answer and the wait.
+# The result's metadata key for the opening and middle turns' answers and the wait.
 METADATA_KEY = "reply_after_idle"
 # How the gateway marks a session pod and names its conversation
 # (a2a/gateway/spawn.go: labelRole/sessionRole, annoConvo).
@@ -167,6 +171,7 @@ def parse(prompt: str) -> Replay | None:
         raise ValueError(f"{DIRECTIVE} must stand alone on the first line; got {lines[0].strip()!r}")
     fields: dict[str, str] = {}
     middles: list[str] = []
+    order: list[str] = []
     for line in lines[1:]:
         if not line.strip():
             continue
@@ -174,6 +179,7 @@ def parse(prompt: str) -> Replay | None:
         key = key.strip()
         if not sep or key not in _FIELDS:
             raise ValueError(f"{DIRECTIVE} prompt line is not a field: {line.strip()!r}")
+        order.append(key)
         if key in _REPEATABLE_FIELDS:
             middles.append(value.strip())
             continue
@@ -190,6 +196,13 @@ def parse(prompt: str) -> Replay | None:
         raise ValueError(
             f"{DIRECTIVE} idle_seconds must be a whole number from {MIN_IDLE_SECONDS} to {MAX_IDLE_SECONDS}; got {raw!r}"
         )
+    if middles and not (
+        "opening" in order
+        and "reply" in order
+        and order.index("opening") < order.index("middle")
+        and len(order) - 1 - order[::-1].index("middle") < order.index("reply")
+    ):
+        raise ValueError(f"{DIRECTIVE} prompt's middle lines must come after opening and before reply")
     if len(middles) > MAX_MIDDLES:
         raise ValueError(f"{DIRECTIVE} prompt has {len(middles)} middle turns; at most {MAX_MIDDLES}")
     total = int(raw) * (len(middles) + 1)
@@ -244,7 +257,7 @@ def wait_entry(
         if missing is not None:
             result["reason"] = f"no session pod found for the conversation after the {missing}"
         else:
-            for (before, before_pod), (after, after_pod) in zip(turns, turns[1:]):
+            for (before, before_pod), (after, after_pod) in itertools.pairwise(turns):
                 if before_pod == after_pod:
                     result["reason"] = f"the {after} ran on the {before}'s pod: it was not reaped during the wait"
                     break

@@ -530,10 +530,10 @@ def test_the_platform_door_with_no_session_pod_is_a_completed_wait(monkeypatch, 
     """The door says the platform answered and named no session pod for any
     turn: there was nothing to reap, so the case's own objectives decide."""
     monkeypatch.setattr(harness.time, "sleep", lambda s: None)
-    _turns(monkeypatch, _on_platform(_middle_answered(...)), _on_platform(_answered()))
-    got = harness.KubeAgentsHarness()._reply_after_idle(
-        _on_platform(_opening()), _completed_exchange(), idle_reply.parse(prompt)
-    )
+    replay = idle_reply.parse(prompt)
+    _turns(monkeypatch, *(_on_platform(_middle_answered(...)) for _ in replay.middles), _on_platform(_answered()))
+    got = harness.KubeAgentsHarness()._reply_after_idle(_on_platform(_opening()), _completed_exchange(), replay)
+    assert got.output == "KA-7741-ORCHID"
     entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
     assert entry["status"] == "completed"
     assert entry["result"]["route"] == inject.ROUTE_PLATFORM
@@ -739,3 +739,57 @@ def test_three_middles_on_the_platform_door_with_no_session_pod_complete(monkeyp
     )
     entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
     assert entry["status"] == "completed" and entry["result"]["route"] == inject.ROUTE_PLATFORM
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "middle: x\nopening: a\nidle_seconds: 120\nreply: c",
+        "opening: a\nidle_seconds: 120\nreply: c\nmiddle: x",
+        "opening: a\nmiddle: x\nidle_seconds: 120\nreply: c\nmiddle: y",
+    ],
+    ids=["before-opening", "after-reply", "one-after-reply"],
+)
+def test_a_middle_outside_opening_and_reply_is_refused(body):
+    with pytest.raises(ValueError, match="after opening and before reply"):
+        idle_reply.parse(f"{DIRECTIVE}\n{body}")
+
+
+def test_a_middle_may_sit_before_or_after_idle_seconds():
+    replay = idle_reply.parse(f"{DIRECTIVE}\nopening: a\nmiddle: x\nidle_seconds: 120\nmiddle: y\nreply: c")
+    assert replay.middles == ("x", "y")
+
+
+def test_a_refused_later_middle_is_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    refused = _middle("")
+    refused.metadata["outcome"] = inject.OUTCOME_NOT_ACCEPTED
+    refused.errors.append("the door refused it")
+    sent = _turns(monkeypatch, _middle("chat-wren-2"), refused)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    assert len(sent) == 2
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER) and "the door refused it" in got.errors[0]
+
+
+def test_the_fold_keeps_every_turns_errors_in_order_and_sums_the_waits(monkeypatch):
+    clock = iter(range(0, 10_000, 100))
+    monkeypatch.setattr(harness.time, "monotonic", lambda: float(next(clock)))
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    middles = [_middle(p, f"task-m{n}") for n, p in enumerate(["chat-wren-2", "chat-lark-3", "chat-kite-4"], 1)]
+    for n, m in enumerate(middles, 1):
+        m.errors.append(f"m{n}")
+    reply = _with_pod(_answered(), "chat-otter-5")
+    reply.errors.append("reply")
+    opening = _with_pod(_opening(), "chat-heron-1")
+    opening.errors.append("opening")
+    _turns(monkeypatch, *middles, reply)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        opening, _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    assert got.errors == ["opening", "m1", "m2", "m3", "reply"]
+    hops = [e for e in got.trajectory if e["name"] == idle_reply.HOP_ENTRY]
+    assert [h["result"]["waited_seconds"] for h in hops] == [100.0] * 3
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["result"]["waited_seconds"] == 400.0

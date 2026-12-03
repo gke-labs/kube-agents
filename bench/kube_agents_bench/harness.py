@@ -5835,6 +5835,9 @@ class KubeAgentsHarness(AgentHarness):
     ) -> AgentResult:
         """Wait the replay's idle time with the conversation idle, then send its reply there.
 
+        With middle turns, each comes first after a wait of its own, under
+        the opening's gates, and the reply waits after the last of them.
+
         Runs after the opening turn has been classified and graded into
         ``opening``, with the same gates as a pushed-report reply
         (:meth:`_reply_under_pushed_report`): an opening an executor ended
@@ -5898,7 +5901,7 @@ class KubeAgentsHarness(AgentHarness):
                 partial = idle_reply.merge_turns(opening, middles, hops)
                 partial.errors.append(
                     f"{idle_reply.DIRECTIVE}: middle turn {n} ended "
-                    f"{middle_terminal or middle.metadata.get('outcome')}, so no reply was sent"
+                    f"{middle_terminal or middle.metadata.get('outcome') or 'without a terminal'}, so no reply was sent"
                 )
                 return partial
             if middle.metadata.get("outcome") != inject.OUTCOME_TERMINAL:

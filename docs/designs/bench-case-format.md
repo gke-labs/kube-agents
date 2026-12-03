@@ -141,7 +141,11 @@ only when the reply ran on a different session pod from the opening's, so a case
 that the reply was rehydrated. Up to four `middle:` lines between them each add one more turn,
 after the same wait again and in the order written, with an hour of waiting in all; every turn
 must then land on a fresh pod for `harness_idle_wait` to complete, and each wait before a middle
-turn also writes `harness_idle_hop`, a record that grades nothing. Inject transport only.
+turn also writes `harness_idle_hop`, a record that grades nothing. One exception, so a case runs
+on both front doors: when the door reports the install's front door is the platform and names no
+session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
+own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
+apply. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
