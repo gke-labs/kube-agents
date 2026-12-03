@@ -437,7 +437,8 @@ func isAllDigits(s string) bool {
 // of it names a credential outright (keyClearlyNamesSecret, a password,
 // passphrase, token or api key noun) or the rule's own shape is a
 // credential's (a token prefix, a URL's password, a password flag, an
-// Authorization header pair), so the seen-values set can track what a
+// Authorization header pair; a wrapped token, as its head and as the token
+// joined without its line break), so the seen-values set can track what a
 // tool's result held; nil drops them. The other rules hand it nothing: a
 // value caught after an auth scheme word, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
@@ -517,23 +518,50 @@ var inlineScrubRules = []inlineScrubRule{
 
 // wrappedTokenPattern is a token-shaped value, a line break, the next line's
 // indent, and the run that starts that line (#8092): a value an answer
-// wrapped. wrappedTokenRedacted keeps only a head that ends in a joiner
-// character, which a token never ends in, so the run is the rest of the
-// value and not the answer's next line. The whole match, line break
-// included, becomes one marker.
-var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_./+=-]*`)
+// wrapped. The whole match, line break included, becomes one marker, but
+// only where wrappedTokenRedacted says the run is the value's rest.
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
 
-// wrappedTokenJoiners are the characters a wrapped token's head may end in.
-const wrappedTokenJoiners = "-_./+="
+// wrappedTokenJoiners are the characters a wrapped token's head may end in:
+// the ones a token's own alphabet holds besides letters and digits.
+const wrappedTokenJoiners = "-_."
 
+// wrappedTokenEnds is what may follow a wrapped value's rest on its line: a
+// closing quote or bracket, or a separator between values.
+const wrappedTokenEnds = "\"'`,;)]}>"
+
+// wrappedTokenRedacted says whether a match is a wrapped value. Its head
+// ends in a joiner, and its run is everything on its line up to a closing
+// quote or bracket, or a token's material followed by more text. A whole token may end in a joiner itself (a base64url
+// value does about one time in 32), so the next line must read as nothing
+// but the value's rest: not a key (the run would end at its ":" or "="),
+// a sentence, a command or a URL (the run would end at a space or a ":"),
+// or a list item.
 func wrappedTokenRedacted(s string, m []int) bool {
-	return m[3] > m[2] && strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) >= 0
+	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
+		return false
+	}
+	rest := s[m[1]:]
+	if rest == "" || rest[0] == '\n' || rest[0] == '\r' || strings.IndexByte(wrappedTokenEnds, rest[0]) >= 0 {
+		return true
+	}
+	// A wrap in the middle of a sentence: the run must read as a token's
+	// material (wrappedTokenRun), so a word that starts the line stays.
+	return (rest[0] == ' ' || rest[0] == '\t') && wrappedTokenRun(s[m[4]:m[5]])
 }
 
-// scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole.
-// A match whose head is no wrap (wrappedTokenRedacted) is not taken, and the
-// search resumes at the end of that head, not of the match: the run a
-// rejected match read as a continuation may be the next token, wrapped too.
+// wrappedTokenRun says whether a run followed by more text on its line is
+// a token's rest: eight or more characters holding a letter and a digit.
+// A word, a list number or a short name is not.
+func wrappedTokenRun(run string) bool {
+	return len(run) >= 8 && strings.ContainsAny(run, "0123456789") && strings.IndexFunc(run, unicode.IsLetter) >= 0
+}
+
+// scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
+// and hands sink the token's head and the token joined without its break.
+// A match that is no wrap (wrappedTokenRedacted) is not taken, and the
+// search resumes at the end of its head, not of the match: the run it read
+// as a continuation may start the next token, wrapped too.
 func scrubWrappedTokens(s string, sink secretSink) string {
 	var sb strings.Builder
 	last, pos := 0, 0
@@ -553,7 +581,8 @@ func scrubWrappedTokens(s string, sink secretSink) string {
 		}
 		sb.WriteString(s[last:m[0]])
 		sb.WriteString(Redacted)
-		sink.emit(s[m[0]:m[1]])
+		sink.emit(s[m[2]:m[3]])
+		sink.emit(s[m[2]:m[3]] + s[m[4]:m[5]])
 		last, pos = m[1], m[1]
 	}
 	if last == 0 {

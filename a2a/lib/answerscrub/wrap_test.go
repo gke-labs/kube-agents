@@ -53,8 +53,8 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "[redacted]\n[redacted]",
 		},
 		{
-			name: "GitHub token wrapped at an underscore",
-			in:   "token ghp_SyntheticWrap_\nFixture0123456789ab",
+			name: "fine-grained GitHub token wrapped at an underscore",
+			in:   "token github_pat_11SYNTHETIC0123_\nabcdefghijklmnopQRSTUV",
 			want: "token [redacted]",
 		},
 	}
@@ -89,6 +89,44 @@ func TestScrubKeepsTheLineAfterAnUnwrappedToken(t *testing.T) {
 			want: "token: [redacted]\n\nRestart the notifier.",
 		},
 		{
+			// A whole token may end in a joiner (base64url values do). A
+			// key on the next line is the answer's, and its value is
+			// redacted by the key rules, not swallowed into the token.
+			name: "token ending in an underscore, then a key line",
+			in:   "token: AIzaSyD-SYNTHETIC0123456789abcdefghij_\npassword: hunter2-synthetic",
+			want: "token: [redacted]\npassword: [redacted]",
+		},
+		{
+			name: "token ending in a dot, then a JSON key line",
+			in:   "{\"token\": \"ya29.a0SyntheticAccessToken0123.\",\n\"client_secret\": \"synthetic-client-secret\"}",
+			want: "{\"token\": \"[redacted]\",\n\"client_secret\": \"[redacted]\"}",
+		},
+		{
+			name: "token ending in a hyphen, then a sentence",
+			in:   "Token: AIzaSyD-SYNTHETIC0123456789abcdefghi-\nRestart the pod afterwards.",
+			want: "Token: [redacted]\nRestart the pod afterwards.",
+		},
+		{
+			name: "token ending in an underscore, then a URL",
+			in:   "key AIzaSyD-SYNTHETIC0123456789abcdefghij_\nhttps://console.example.test/keys",
+			want: "key [redacted]\nhttps://console.example.test/keys",
+		},
+		{
+			name: "token ending in an underscore, then a command",
+			in:   "AIzaSyD-SYNTHETIC0123456789abcdefghij_\nkubectl get pods",
+			want: "[redacted]\nkubectl get pods",
+		},
+		{
+			name: "token ending in a hyphen, then a short name and a sentence",
+			in:   "Token: AIzaSyD-SYNTHETIC0123456789abcdefghi-\nnode-1 is affected.",
+			want: "Token: [redacted]\nnode-1 is affected.",
+		},
+		{
+			name: "token ending in a dot, then a numbered step",
+			in:   "Use ya29.a0SyntheticAccessToken0123.\n2. Restart the pod.",
+			want: "Use [redacted]\n2. Restart the pod.",
+		},
+		{
 			name: "the token is the last thing in the text",
 			in:   "token: xoxb-SYNTHETIC-WRAP-",
 			want: "token: [redacted]",
@@ -120,5 +158,25 @@ func TestScrubWritesTheMarkerOnceAfterAKeyAndAnEqualsSign(t *testing.T) {
 		if again := Scrub(got, nil); again != got {
 			t.Fatalf("Scrub is not idempotent on %q: %q", got, again)
 		}
+	}
+}
+
+// A tool result's token is tracked whole whether or not the result wraps
+// it, and a key on the line after a token that ends in a joiner still has
+// its value tracked (#8092).
+func TestCollectToolResultTracksAroundAWrap(t *testing.T) {
+	var s Seen
+	s.CollectToolResult(terminalResult(t, "GOOGLE_API_KEY: AIzaSyD-SYNTHETIC0123456789abcdefghij_\nDB_PASSWORD: hunter2-synthetic\n"))
+	if got := Scrub("Log in with hunter2-synthetic.", &s); got != "Log in with [redacted]." {
+		t.Fatalf("the password under the next line's key was not tracked: %q", got)
+	}
+	if !s.Has("AIzaSyD-SYNTHETIC0123456789abcdefghij_") {
+		t.Fatalf("the whole token was not tracked; seen holds %q", s.Values())
+	}
+
+	var w Seen
+	w.CollectToolResult(terminalResult(t, "slack-bot-token: xoxb-SYNTHETIC-WRAP-\n  00-NOT-A-TOKEN\n"))
+	if !w.Has("xoxb-SYNTHETIC-WRAP-00-NOT-A-TOKEN") {
+		t.Fatalf("the wrapped token was not tracked joined; seen holds %q", w.Values())
 	}
 }
