@@ -1967,6 +1967,12 @@
 # (reply_chat).
 ./tasks/session-answer-offers-choices/task.yaml
 
+# #7877: a session's read-only fleet question goes to the cluster profile, one
+# child per in-scope cluster from the session's scopeClusters page, not to
+# platform, and the answer names the planted OOM kill and its limit. Needs a
+# resolved-scope clusters map listing the seeded fleet (#7825).
+./tasks/session-fleet-read-fans-out-to-the-cluster-profile/task.yaml
+
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
 # inject door and the AgentProfile dispatcher, which every CI eval install
