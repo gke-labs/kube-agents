@@ -3406,11 +3406,11 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
         which is every case the Impact names, the hook gets about a second
         there (the pod worker raises 0 to 1). An in-place restart has no such
         floor and may use a probe's own grace period, so the published
-        sentence speaks of deletes only."""
+        sentence speaks of deletes only, and names no restart."""
         spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
         self.assertIn("On a delete", spec.impact)
         self.assertIn("about a second when it is 0", spec.impact)
-        self.assertNotIn("none on a restart", spec.impact)
+        self.assertNotIn("restart", spec.impact)
 
     def test_the_finding_is_minor_and_names_the_two_second_drain(self):
         """#7905: on a delete the kubelet waits out the grace period on the hook, then
