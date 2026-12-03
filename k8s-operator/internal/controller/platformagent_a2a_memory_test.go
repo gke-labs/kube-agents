@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"reflect"
 	"testing"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -61,3 +62,48 @@ func TestTheGatewayAndThePlatformPodShareTheHindsightURL(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+// The gateway's default-deny egress admits hindsight-api exactly where the
+// gateway is given its URL: on a Hindsight install the gateway's recall and
+// retain would otherwise be dropped by its own policy, and elsewhere the
+// policy stays as it was. The rule is the curator's, one copy.
+func TestTheGatewayEgressAdmitsHindsightOnlyOnHindsightInstalls(t *testing.T) {
+	hasHindsight := func(agent *agentv1alpha1.PlatformAgent) int {
+		n := 0
+		for _, r := range buildA2AGatewayEgressPolicy(agent, nil, nil).Spec.Egress {
+			if reflect.DeepEqual(r, hindsightEgressRule(agent)) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, tc := range []struct {
+		name     string
+		provider *string
+		want     int
+	}{
+		{"unset spec", nil, 0},
+		{"file provider", strPtr("multiuser_memory"), 0},
+		{"no provider", strPtr("none"), 0},
+		{"the Hindsight provider", strPtr(kubeAgentsMemoryProvider), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			if tc.provider != nil {
+				agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Memory: &agentv1alpha1.MemorySpec{Provider: *tc.provider}}
+			}
+			if got := hasHindsight(agent); got != tc.want {
+				t.Fatalf("gateway egress carries the Hindsight rule %d times, want %d", got, tc.want)
+			}
+		})
+	}
+	agent := a2aTestAgent()
+	rule := hindsightEgressRule(agent)
+	if len(rule.Ports) != 1 || rule.Ports[0].Port.IntVal != 8888 {
+		t.Fatalf("Hindsight rule ports = %v, want TCP 8888", rule.Ports)
+	}
+	sel := rule.To[0].PodSelector.MatchLabels
+	if sel["app.kubernetes.io/name"] != "hindsight" || sel["app.kubernetes.io/component"] != "api" {
+		t.Fatalf("Hindsight rule selects %v, want hindsight-api's pods", sel)
+	}
+}

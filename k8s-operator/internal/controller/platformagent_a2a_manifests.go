@@ -7858,9 +7858,15 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// for deploying Hindsight): the gateway recalls and retains per-user
 	// memory for the session route there (#6538), so session pods need no
 	// path to Hindsight. hindsight-api's NetworkPolicy already admits the
-	// gateway. Gated, unlike the platform pod's copy, because the gateway
-	// reads the variable's presence as "this install runs Hindsight", and an
-	// install without it keeps the gateway's env, and its pod, as they were.
+	// gateway, and the gateway's egress policy admits hindsight-api under the
+	// same gate (buildA2AGatewayEgressPolicy). Gated, unlike the platform
+	// pod's copy, because the gateway reads the variable's presence as "this
+	// install chose Hindsight memory", and an install without it keeps the
+	// gateway's env, and its pod, as they were. The chart decides whether to
+	// deploy Hindsight from its own values (kube-agents.hindsightEnabled); a
+	// CR that names the provider while the chart deploys none leaves the
+	// gateway a URL with nothing behind it, which its recall reports as
+	// unreachable, the platform pod's behaviour on the same install.
 	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
 		env = append(env, corev1.EnvVar{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)})
 	}
