@@ -949,6 +949,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: CREDENTIAL_PROXY_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: KUBE_DEFAULT_NAMESPACE
+              value: kubeagents-system
             - name: OTEL_SERVICE_NAME
               value: platformagent-kube-proxy
             - name: OTEL_SDK_DISABLED

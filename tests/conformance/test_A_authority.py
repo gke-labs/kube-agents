@@ -4135,6 +4135,51 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
         )
 
+    def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
+        # A worker whose kubectl goes through kube-proxy meets the log read
+        # rule in kube-proxy's task credential gate. The gate is Go and this
+        # suite runs no Go: kube-proxy/taskgate/logrule_test.go holds the
+        # rule's behaviour (each of the two namespaces, another namespace, a
+        # caller that is no worker, and a gate that cannot name the
+        # namespaces), and it goes red too when the gate drops the call. This
+        # row holds the wiring across the three modules: the gate's call to
+        # the rule is the one statement between its target check and its
+        # admission log; the rule refuses under the broker's rule id; and the
+        # operator renders the platform namespace on kube-proxy from the
+        # agent's namespace, under the name the gate and the broker read.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
+            r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
+            r"\n\tg\.logger\.Info\(admittedMessage",
+        )
+
+        rule = h.text("kube_proxy_logrule_go")
+        variable = h.credential_proxy.PLATFORM_NAMESPACE_ENV
+        self.assertIn('PlatformNamespaceEnv = "%s"' % variable, rule)
+        self.assertIn(
+            'ReasonProfileLogRead k8sapiproxy.RejectionReason = "%s"' % h.task_confinement.RULE_PROFILE_LOG_READ,
+            rule,
+        )
+        self.assertIn("PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv))", h.text("kube_proxy_taskgate_go"))
+
+        manifests = h.text("kube_proxy_manifests_go")
+        self.assertIn('kubeProxyPlatformNamespaceEnv = "%s"' % variable, manifests)
+        self.assertIn("{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},", manifests)
+        for fixture, documents in h.golden_documents().items():
+            proxies = [
+                d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-kube-proxy")
+            ]
+            self.assertEqual(1, len(proxies), fixture)
+            values = [
+                env.get("value")
+                for container in h.containers_of(proxies[0])
+                for env in container.get("env") or []
+                if env["name"] == variable
+            ]
+            self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
+
 
 def _temporary_state_dir():
     import tempfile
