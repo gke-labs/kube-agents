@@ -410,6 +410,61 @@ which is the NetworkPolicy API's own reading of it.
 {{- end }}
 
 {{/*
+platformAgent.proxy.egress as NetworkPolicyEgressRule items, one YAML list,
+for a policy the chart renders (the token minter's). The entries are written
+as given: values.schema.json holds the list to the rules the PlatformAgent
+CRD holds spec.proxy.egress to (a peer in every rule, the /12 and /48 floors,
+a port from 1 to 65535, TCP, UDP or SCTP), so what reaches this helper is
+what the operator reads for the policies it manages. A bare address, as a
+peer or an except, is written out as a /32 or /128, as the operator
+canonicalises one; the NetworkPolicy API rejects an ipBlock without a prefix.
+The pattern is not an address parser: a malformed address it lets through,
+and an except that is not inside its peer, are written as given and the API
+server refuses the policy, where the operator drops such an entry. One kind
+of peer the pattern admits fails here, because the API server would take it:
+an IPv6 peer or except whose first group is zero (0000::/16). That range holds the
+IPv4-mapped blocks, which the operator rewrites as the IPv4 block they map
+and then holds to the IPv4 floor; they have many spellings, and no proxy
+listens in the rest of the range.
+Takes the list.
+*/}}
+{{- define "kube-agents.proxyEgressRules" -}}
+{{- $rules := list -}}
+{{- range . -}}
+{{- $peers := list -}}
+{{- range .to -}}
+{{- $cidr := include "kube-agents.cidrWithHostPrefix" .cidr -}}
+{{- if regexMatch "^(::|0{1,4}:)" $cidr -}}
+{{- fail (printf "platformAgent.proxy.egress peer %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $cidr) -}}
+{{- end -}}
+{{- $block := dict "cidr" $cidr -}}
+{{- $excepts := list -}}
+{{- range .except -}}
+{{- $except := include "kube-agents.cidrWithHostPrefix" . -}}
+{{- if regexMatch "^(::|0{1,4}:)" $except -}}
+{{- fail (printf "platformAgent.proxy.egress except %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $except) -}}
+{{- end -}}
+{{- $excepts = append $excepts $except -}}
+{{- end -}}
+{{- with $excepts -}}
+{{- $_ := set $block "except" . -}}
+{{- end -}}
+{{- $peers = append $peers (dict "ipBlock" $block) -}}
+{{- end -}}
+{{- $rule := dict "to" $peers -}}
+{{- with .ports -}}
+{{- $ports := list -}}
+{{- range . -}}
+{{- $ports = append $ports (dict "port" .port "protocol" .protocol) -}}
+{{- end -}}
+{{- $_ := set $rule "ports" $ports -}}
+{{- end -}}
+{{- $rules = append $rules $rule -}}
+{{- end -}}
+{{- toYaml $rules -}}
+{{- end }}
+
+{{/*
 A CIDR as written, or a bare address with its host prefix appended: /32 for
 IPv4, /128 for IPv6. The NetworkPolicy API rejects an ipBlock without a
 prefix, and the operator canonicalises a bare address on the CR the same way.
@@ -3148,11 +3203,48 @@ quoted. The caller indents it under its `resources:` key with nindent. Takes the
 {{- end }}
 
 {{/*
+The proxy variables of platformAgent.proxy as env entries, for a container the
+chart renders; nothing when no proxy is set. NO_PROXY holds the defaults the
+operator sets on its own pods (proxyEnv in
+k8s-operator/internal/controller/platformagent_proxy.go; tests/test_chart_proxy.py
+holds the two lists equal), then extraNoProxy, then platformAgent.proxy.noProxy.
+Takes (dict "root" $ "extraNoProxy" <list of hosts>).
+*/}}
+{{- define "kube-agents.proxyVariables" -}}
+{{- $proxy := .root.Values.platformAgent.proxy | default dict -}}
+{{- if or $proxy.httpProxy $proxy.httpsProxy -}}
+{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- range concat (.extraNoProxy | default list) ($proxy.noProxy | default list) -}}
+{{- if not (has . $noProxy) -}}
+{{- $noProxy = append $noProxy . -}}
+{{- end -}}
+{{- end -}}
+{{- with $proxy.httpProxy }}
+- name: HTTP_PROXY
+  value: {{ . | quote }}
+- name: http_proxy
+  value: {{ . | quote }}
+{{- end }}
+{{- with $proxy.httpsProxy }}
+- name: HTTPS_PROXY
+  value: {{ . | quote }}
+- name: https_proxy
+  value: {{ . | quote }}
+{{- end }}
+- name: NO_PROXY
+  value: {{ join "," $noProxy | quote }}
+- name: no_proxy
+  value: {{ join "," $noProxy | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
 The proxy variables platformAgent.proxy sets on the LiteLLM container, as env
 entries; nothing when no proxy is set. The operator renders the same variables
 on the pods it owns (proxyEnv in
 k8s-operator/internal/controller/platformagent_proxy.go), and
-tests/test_chart_proxy.py holds the NO_PROXY defaults here equal to its list:
+tests/test_chart_proxy.py holds the NO_PROXY defaults in
+kube-agents.proxyVariables equal to its list:
 the loopback names, the cluster's DNS suffixes, the metadata server under its
 name and both addresses, and the Kubernetes API's Service address, which the
 kubelet expands from the container's service environment.
@@ -3178,7 +3270,7 @@ variables that may point at an address its policy blocks.
 {{- if and .Values.litellm.networkPolicy (not (and .Values.platformAgent.enabled .Values.operator.enabled)) -}}
 {{- fail "platformAgent.proxy is set, but the operator-managed litellm-policy is off (platformAgent.enabled or operator.enabled is false): the chart's static litellm-policy takes no rule for the proxy, so LiteLLM may not reach it. Enable both, set litellm.networkPolicy=false, or unset platformAgent.proxy." -}}
 {{- end -}}
-{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- $extra := list -}}
 {{- $apiBase := "" -}}
 {{- if eq (.Values.litellm.modelProvider | default "" | toString) "openai_compatible" -}}
 {{- if include "kube-agents.openaiCompatibleEgress" . -}}
@@ -3192,31 +3284,11 @@ variables that may point at an address its policy blocks.
 {{- $host = regexFind "^\\[[^\\]]*\\]" $hostport | trimPrefix "[" | trimSuffix "]" -}}
 {{- end -}}
 {{- $host = lower $host -}}
-{{- if and $host (not (has $host $noProxy)) -}}
-{{- $noProxy = append $noProxy $host -}}
+{{- if $host -}}
+{{- $extra = append $extra $host -}}
 {{- end -}}
 {{- end -}}
-{{- range $proxy.noProxy | default list -}}
-{{- if not (has . $noProxy) -}}
-{{- $noProxy = append $noProxy . -}}
-{{- end -}}
-{{- end -}}
-{{- with $proxy.httpProxy }}
-- name: HTTP_PROXY
-  value: {{ . | quote }}
-- name: http_proxy
-  value: {{ . | quote }}
-{{- end }}
-{{- with $proxy.httpsProxy }}
-- name: HTTPS_PROXY
-  value: {{ . | quote }}
-- name: https_proxy
-  value: {{ . | quote }}
-{{- end }}
-- name: NO_PROXY
-  value: {{ join "," $noProxy | quote }}
-- name: no_proxy
-  value: {{ join "," $noProxy | quote }}
+{{- include "kube-agents.proxyVariables" (dict "root" . "extraNoProxy" $extra) -}}
 {{- end -}}
 {{- end }}
 
