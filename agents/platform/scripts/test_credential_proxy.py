@@ -16279,6 +16279,18 @@ class RolePermitsTest(unittest.TestCase):
                 if not permitted:
                     self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
 
+    def test_an_authenticator_that_does_not_declare_authenticates_counts_as_authenticating(self):
+        # The permissive branch needs authenticates=False said outright; a
+        # wrapper or double without the attribute, or no authenticator, refuses
+        # a principal with no role on a role-gated route.
+        for authenticator in (types.SimpleNamespace(authenticate=lambda *_: None), None):
+            with self.subTest(authenticator=authenticator):
+                handler, principal = self._handler("/v1/exec", "")
+                handler.authenticator = authenticator
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+
     def test_the_session_reaches_exec_and_nothing_else(self):
         handler, principal = self._handler("/v1/exec", credential_proxy.CALLER_ROLE_SESSION)
         self.assertTrue(handler._role_permits(principal))
