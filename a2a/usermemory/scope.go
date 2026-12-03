@@ -31,6 +31,10 @@ const (
 	// audienceGroup is its kind for a shared space.
 	audienceGroup = "group"
 
+	// defaultIdentity is the placeholder the Hermes provider reads as no
+	// identity (session.py initialize); it is never a person here either.
+	defaultIdentity = "default"
+
 	// userDigestLen is how many hex characters of the raw identity's SHA-256
 	// end a sanitized id: what keeps two identities whose readable halves
 	// collide apart (sanitize_user_id).
@@ -168,8 +172,12 @@ func Classify(t Turn) Scope {
 	if sharedCredential(t) {
 		return Scope{State: StateUnattributable, Reason: ReasonSharedCredential}
 	}
-	tag := UserTag(t.Principal)
-	if tag == "" {
+	principal := strings.TrimSpace(t.Principal)
+	tag := UserTag(principal)
+	// No principal, the provider's placeholder, or no conversation to scope
+	// the turn to (the bridge records an identity only with one) is no
+	// identity.
+	if tag == "" || principal == defaultIdentity || strings.TrimSpace(t.Conversation) == "" {
 		return Scope{State: StateUnattributable, Reason: ReasonNoIdentity}
 	}
 	// An audience the gateway didn't name as a DM (empty, or a kind added

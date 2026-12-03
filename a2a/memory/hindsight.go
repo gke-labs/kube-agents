@@ -20,6 +20,14 @@ const (
 	defaultRecallBudget     = "low"
 	defaultRecallMaxTokens  = 2048
 
+	// tagsMatchAnyStrict matches a memory carrying any of the query's tags
+	// and excludes untagged ones; tagsMatchAllStrict needs every tag.
+	tagsMatchAnyStrict = "any_strict"
+	tagsMatchAllStrict = "all_strict"
+	// updateModeReplace makes a retain with a document id replace that
+	// document rather than add to it.
+	updateModeReplace = "replace"
+
 	bankReflectMission = "The decision register of a Kubernetes platform team. " +
 		"Each memory is a recorded infrastructure decision or a lesson learned from a fixed incident, " +
 		"with its identifier, status (proposed, active, rejected, superseded), and pull request. " +
@@ -219,8 +227,8 @@ func (h *HindsightClient) ListDocuments(ctx context.Context) ([]HindsightDocumen
 // ListDocumentsTagged returns every document in bankID carrying any of tags,
 // untagged documents excluded, paging until a short page.
 func (h *HindsightClient) ListDocumentsTagged(ctx context.Context, bankID string, tags []string) ([]HindsightDocument, error) {
-	if len(tags) == 0 {
-		return nil, fmt.Errorf("list documents: no tags (refusing to list a whole bank)")
+	if err := checkScoped("list documents", bankID, tags); err != nil {
+		return nil, err
 	}
 	var tagQuery strings.Builder
 	for _, tag := range tags {
@@ -229,8 +237,8 @@ func (h *HindsightClient) ListDocumentsTagged(ctx context.Context, bankID string
 	var all []HindsightDocument
 	offset := 0
 	for {
-		path := fmt.Sprintf("/documents?limit=%d&offset=%d%s&tags_match=any_strict",
-			documentsPageSize, offset, tagQuery.String())
+		path := fmt.Sprintf("/documents?limit=%d&offset=%d%s&tags_match=%s",
+			documentsPageSize, offset, tagQuery.String(), tagsMatchAnyStrict)
 		var page struct {
 			Items []HindsightDocument `json:"items"`
 		}
@@ -253,6 +261,9 @@ func (h *HindsightClient) DeleteDocument(ctx context.Context, docID string) erro
 
 // DeleteDocumentInBank deletes one document by document_id from bankID.
 func (h *HindsightClient) DeleteDocumentInBank(ctx context.Context, bankID, docID string) error {
+	if strings.TrimSpace(bankID) == "" || strings.TrimSpace(docID) == "" {
+		return fmt.Errorf("delete document: no bank or document named")
+	}
 	return h.doBankJSON(ctx, bankID, http.MethodDelete, "/documents/"+url.PathEscape(docID), nil, nil)
 }
 
@@ -264,13 +275,13 @@ func (h *HindsightClient) RetainItems(ctx context.Context, bankID string, items 
 	}
 	body := make([]map[string]any, 0, len(items))
 	for _, it := range items {
-		if len(it.Tags) == 0 {
-			return fmt.Errorf("retain: an item with no tags (untagged memories are invisible to scoped recall)")
+		if err := checkScoped("retain", bankID, it.Tags); err != nil {
+			return err
 		}
 		item := map[string]any{"content": it.Content, "tags": it.Tags}
 		if it.DocumentID != "" {
 			item["document_id"] = it.DocumentID
-			item["update_mode"] = "replace"
+			item["update_mode"] = updateModeReplace
 		}
 		if it.Context != "" {
 			item["context"] = it.Context
@@ -305,18 +316,25 @@ func (h *HindsightClient) RecallBank(ctx context.Context, bankID, query string, 
 	if len(tags) == 0 {
 		tags = []string{SharedTag}
 	}
+	if bankID == "" {
+		bankID = h.bankID
+	}
+	if tagsMatch == "" {
+		tagsMatch = tagsMatchAllStrict
+	}
 	return h.RecallScoped(ctx, bankID, RecallQuery{Query: query, Tags: tags, TagsMatch: tagsMatch})
 }
 
-// RecallScoped runs q against bankID. It refuses a query with no tags: an
-// unscoped recall would read every person's memories.
+// RecallScoped runs q against bankID, matching any of q's tags unless q says
+// otherwise. It refuses a query with no bank or no tags: an unscoped recall
+// would read every person's memories.
 func (h *HindsightClient) RecallScoped(ctx context.Context, bankID string, q RecallQuery) ([]HindsightRecallResult, error) {
-	if len(q.Tags) == 0 {
-		return nil, fmt.Errorf("recall: no tags (refusing an unscoped recall)")
+	if err := checkScoped("recall", bankID, q.Tags); err != nil {
+		return nil, err
 	}
 	tagsMatch, budget, maxTokens, types := q.TagsMatch, q.Budget, q.MaxTokens, q.Types
 	if tagsMatch == "" {
-		tagsMatch = "all_strict"
+		tagsMatch = tagsMatchAnyStrict
 	}
 	if budget == "" {
 		budget = defaultRecallBudget
@@ -342,4 +360,23 @@ func (h *HindsightClient) RecallScoped(ctx context.Context, bankID string, q Rec
 		return nil, err
 	}
 	return resp.Results, nil
+}
+
+// checkScoped refuses a call on the scoped methods that names no bank (the
+// client's own bank is the decision register, never a silent default for
+// someone's memories) or carries no tag, or a blank one: a blank tag is what
+// an unattributed turn's empty person tag looks like.
+func checkScoped(op, bankID string, tags []string) error {
+	if strings.TrimSpace(bankID) == "" {
+		return fmt.Errorf("%s: no bank named", op)
+	}
+	if len(tags) == 0 {
+		return fmt.Errorf("%s: no tags (refusing an unscoped call)", op)
+	}
+	for _, tag := range tags {
+		if strings.TrimSpace(tag) == "" {
+			return fmt.Errorf("%s: a blank tag (refusing an unscoped call)", op)
+		}
+	}
+	return nil
 }

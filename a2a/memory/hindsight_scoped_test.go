@@ -234,3 +234,67 @@ func TestDeleteDocumentInBankDeletesFromTheNamedBank(t *testing.T) {
 		t.Errorf("%s %s", got.Method, got.Path)
 	}
 }
+
+// A scoped call that names no bank would land in the client's own bank, the
+// decision register; a blank tag is an unattributed turn's empty person tag.
+// Both are refused before any request.
+func TestTheScopedMethodsRefuseNoBankAndBlankTags(t *testing.T) {
+	rec, h := startRecordingHindsight(t)
+	ctx := context.Background()
+	tag := []string{"user:a_1"}
+	if _, err := h.RecallScoped(ctx, "", RecallQuery{Query: "q", Tags: tag}); err == nil {
+		t.Error("a recall with no bank was allowed")
+	}
+	if _, err := h.RecallScoped(ctx, testUserBank, RecallQuery{Query: "q", Tags: []string{""}}); err == nil {
+		t.Error("a recall with a blank tag was allowed")
+	}
+	if _, err := h.ListDocumentsTagged(ctx, "", tag); err == nil {
+		t.Error("a list with no bank was allowed")
+	}
+	if _, err := h.ListDocumentsTagged(ctx, testUserBank, []string{"user:a_1", " "}); err == nil {
+		t.Error("a list with a blank tag was allowed")
+	}
+	if err := h.RetainItems(ctx, "", []RetainItem{{Content: "x", Tags: tag}}, true); err == nil {
+		t.Error("a retain with no bank was allowed")
+	}
+	if err := h.RetainItems(ctx, testUserBank, []RetainItem{{Content: "x", Tags: []string{""}}}, true); err == nil {
+		t.Error("a retain with a blank tag was allowed")
+	}
+	if err := h.DeleteDocumentInBank(ctx, "", "doc"); err == nil {
+		t.Error("a delete with no bank was allowed")
+	}
+	if err := h.DeleteDocumentInBank(ctx, testUserBank, ""); err == nil {
+		t.Error("a delete with no document was allowed")
+	}
+	if n := rec.count(); n != 0 {
+		t.Errorf("%d requests reached the server", n)
+	}
+}
+
+// A scoped recall with no match mode matches any of its tags, the way the
+// person-and-shared pair has to be read; RecallBank keeps all_strict.
+func TestRecallScopedMatchesAnyTagByDefault(t *testing.T) {
+	rec, h := startRecordingHindsight(t)
+	if _, err := h.RecallScoped(context.Background(), testUserBank, RecallQuery{Query: "q", Tags: []string{"user:a_1", SharedTag}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.only(t).Body["tags_match"]; got != tagsMatchAnyStrict {
+		t.Errorf("tags_match = %v, want %s", got, tagsMatchAnyStrict)
+	}
+}
+
+// Metadata and timestamp reach the item when set.
+func TestRetainItemsCarriesMetadataAndTimestamp(t *testing.T) {
+	rec, h := startRecordingHindsight(t)
+	err := h.RetainItems(context.Background(), testUserBank, []RetainItem{{
+		Content: "x", Tags: []string{"user:a_1"}, Metadata: map[string]string{"source": "gateway"}, Timestamp: "2026-12-03T00:00:00Z",
+	}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := rec.only(t).Body
+	item := body["items"].([]any)[0].(map[string]any)
+	if !reflect.DeepEqual(item["metadata"], map[string]any{"source": "gateway"}) || item["timestamp"] != "2026-12-03T00:00:00Z" || body["async"] != false {
+		t.Errorf("item = %v, async = %v", item, body["async"])
+	}
+}

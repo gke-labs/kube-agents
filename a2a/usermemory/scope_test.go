@@ -46,7 +46,7 @@ func dmTurn() Turn {
 		Kind:         TurnHuman,
 		Principal:    "hmac:0123456789abcdef0123456789abcdef",
 		Backend:      "slack",
-		VerifiedBy:   "slack-signature",
+		VerifiedBy:   "slack-socket-mode+principal-map",
 		Conversation: "slack:T1/D1",
 		AudienceKind: "dm",
 		Requester:    alice,
@@ -66,7 +66,7 @@ func TestClassify(t *testing.T) {
 		{"a verified person in a DM", func(*Turn) {}, StateAttributed, ReasonNone},
 		{"a DM with no steer authors", func(t *Turn) { t.SteerAuthors = nil }, StateAttributed, ReasonNone},
 		{"a door caller signed in with Google", func(t *Turn) {
-			t.Backend, t.VerifiedBy, t.Conversation = "a2a-google", "a2a-google-id-token", "a2a::google:alice@corp.example:ctx-1"
+			t.Backend, t.VerifiedBy, t.Conversation = "a2a-google", "a2a-google-token", "a2a::google:alice@corp.example:ctx-1"
 		}, StateAttributed, ReasonNone},
 		{"a group space", func(t *Turn) { t.AudienceKind = "group" }, StateSharedSpace, ReasonGroup},
 		{"a group space with one speaker still a group", func(t *Turn) { t.AudienceKind = "group"; t.SteerAuthors = nil }, StateSharedSpace, ReasonGroup},
@@ -78,6 +78,15 @@ func TestClassify(t *testing.T) {
 			t.Backend, t.VerifiedBy, t.Conversation = "a2a", "a2a-bearer", "a2a:external-agent:ctx-1"
 		}, StateUnattributable, ReasonSharedCredential},
 		{"a shared verifier on another backend", func(t *Turn) { t.VerifiedBy = "a2a-bearer" }, StateUnattributable, ReasonSharedCredential},
+		{"a shared backend with a per-person verifier", func(t *Turn) { t.Backend = "inject" }, StateUnattributable, ReasonSharedCredential},
+		{"the console backend alone", func(t *Turn) { t.Backend = "console" }, StateUnattributable, ReasonSharedCredential},
+		{"the static-bearer backend alone", func(t *Turn) { t.Backend = "a2a" }, StateUnattributable, ReasonSharedCredential},
+		{"each shared verifier alone", func(t *Turn) { t.VerifiedBy = "nats-grant" }, StateUnattributable, ReasonSharedCredential},
+		{"the inject verifier alone", func(t *Turn) { t.VerifiedBy = "inject-bearer" }, StateUnattributable, ReasonSharedCredential},
+		{"a padded DM audience", func(t *Turn) { t.AudienceKind = " dm " }, StateAttributed, ReasonNone},
+		{"a padded group audience", func(t *Turn) { t.AudienceKind = " group" }, StateSharedSpace, ReasonGroup},
+		{"the provider's placeholder identity", func(t *Turn) { t.Principal = "default" }, StateUnattributable, ReasonNoIdentity},
+		{"no conversation", func(t *Turn) { t.Conversation = "" }, StateUnattributable, ReasonNoIdentity},
 		{"no principal", func(t *Turn) { t.Principal = "" }, StateUnattributable, ReasonNoIdentity},
 		{"a blank principal", func(t *Turn) { t.Principal = "  " }, StateUnattributable, ReasonNoIdentity},
 		{"no audience kind", func(t *Turn) { t.AudienceKind = "" }, StateUnattributable, ReasonAudience},
