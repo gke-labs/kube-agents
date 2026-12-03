@@ -84,20 +84,35 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 func buildTierMembers(members []TierMember, ps *Pseudonymizer) map[TaskRequester]capability.Tier {
 	out := make(map[TaskRequester]capability.Tier, len(members))
 	for _, m := range members {
-		id := m.User
-		switch m.Backend {
-		case a2aGoogleBackend:
-			// The door's caller for a verified email, as its turns carry it.
-			id = a2aGoogleCaller(strings.TrimSpace(id))
-		case a2aEntraBackend:
-			// The door's caller for a verified object id, as its turns carry it.
-			id = a2aEntraCaller(strings.TrimSpace(id))
-		}
-		if subject := requesterSubject(ps, m.Backend, id); subject != "" {
+		if subject := listedSubject(ps, m.Backend, m.User); subject != "" {
 			out[TaskRequester{Backend: m.Backend, Subject: subject}] = m.Tier
 		}
 	}
 	return out
+}
+
+// listedSubject is the subject a turn from the person an admin listed as id
+// on backend carries (requesterSubject), so a list built from config and a
+// turn's requester compare equal. The door's sign-in classes stamp their
+// turns with a prefixed caller (a2aGoogleCaller, a2aEntraCaller), so a listed
+// email or object id is wrapped the same way first. Tier membership and the
+// door's delegation lists (allowlist.go) both key through here, so the two
+// can't normalise one person differently. An id that is blank after trimming
+// lists nobody: "".
+func listedSubject(ps *Pseudonymizer, backend, id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	switch backend {
+	case a2aGoogleBackend:
+		// The door's caller for a verified email, as its turns carry it.
+		id = a2aGoogleCaller(id)
+	case a2aEntraBackend:
+		// The door's caller for a verified object id, as its turns carry it.
+		id = a2aEntraCaller(id)
+	}
+	return requesterSubject(ps, backend, id)
 }
 
 // tierOf is one requester's tier: the membership's, else read. The console's

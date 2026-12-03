@@ -837,15 +837,23 @@ func TestA2AEntraRefusalsTellTheOperatorWhatToFix(t *testing.T) {
 }
 
 // TestA2AEntraCallersDelegateOnlyUnderAListOfTheirOwn: the door's rule for
-// delegation covers the Entra class as it covers the Google class.
+// delegation covers the Entra class as it covers the Google class, and the
+// class's list is keyed on the object id an admin writes, wrapped the way the
+// door stamps a verified caller (listedSubject).
 func TestA2AEntraCallersDelegateOnlyUnderAListOfTheirOwn(t *testing.T) {
-	g := &Gateway{targetAllowed: targetAllowed{}}
-	if !g.doorUnlisted("platform", a2aEntraBackend) {
-		t.Error("an Entra-verified door caller with no list may delegate; the door's rule says nobody")
+	ps := NewPseudonymizer([]byte("salt"))
+	listed := requesterSubject(ps, a2aEntraBackend, a2aEntraCaller(entraTestObjectID))
+	g := &Gateway{}
+	if rule := g.doorRefusal(a2aEntraBackend, listed, ruleDelegationAllowedUsers); rule != ruleDelegationDoorUnlisted {
+		t.Errorf("an Entra-verified door caller with no list: rule %q, want %q", rule, ruleDelegationDoorUnlisted)
 	}
-	g.targetAllowed = targetAllowed{"platform": {a2aEntraBackend: {"x": true}}}
-	if g.doorUnlisted("platform", a2aEntraBackend) {
-		t.Error("a list for the class did not lift the door's rule")
+	g.doorDelegators = buildDoorDelegators(&Config{DoorDelegateAllowedUsers: map[string][]string{a2aEntraBackend: {" " + entraTestObjectID + " "}}}, ps)
+	if rule := g.doorRefusal(a2aEntraBackend, listed, ruleDelegationAllowedUsers); rule != "" {
+		t.Errorf("the listed object id was refused under %q", rule)
+	}
+	other := requesterSubject(ps, a2aEntraBackend, a2aEntraCaller(entraTestOtherOID))
+	if rule := g.doorRefusal(a2aEntraBackend, other, ruleDelegationAllowedUsers); rule != ruleDelegationAllowedUsers {
+		t.Errorf("an object id off the list: rule %q, want %q", rule, ruleDelegationAllowedUsers)
 	}
 }
 
