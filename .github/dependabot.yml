@@ -57,11 +57,13 @@ updates:
   # admin_console/requirements.txt -- naming /admin_console as well is what
   # opened #763 and #764 for the same httpx bump. /bench is left out on
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
-  # comment says to bump deliberately.
+  # comment says to bump deliberately. The replay proxy directory holds the
+  # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
   - package-ecosystem: "pip"
     directories:
       - "/"
       - "/tests/e2e"
+      - "/examples/inference-replay/replay-proxy"
     schedule:
       interval: "weekly"
     cooldown:
