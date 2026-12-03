@@ -59,6 +59,10 @@ ARG ENVOY_VERSION=v1.39.6
 ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
+# The credential-proxy image's base: the Python the inventory already pins for
+# the shell sandbox, not the Hermes image. See the proxy-tools stage.
+ARG PYTHON_IMAGE=python
+ARG PYTHON_VERSION=3.14-slim
 # Declared here as well as in the `platform` stage that consumes it, so the
 # credential-proxy build -- which shares deploy/docker/cloudbuild.yaml and is
 # therefore handed the same --build-arg -- does not warn about an argument no
@@ -2999,97 +3003,177 @@ ARG KUBE_AGENTS_VERSION
 ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 
 # --- CREDENTIAL PROXY TOOLING ---
-# Everything the sidecar needs that is not agent source: the credential-aware
-# CLIs, the Envoy binary and its config, and the container's entrypoint.
+# Everything the credential proxy needs that is not agent source: an
+# interpreter and its pinned packages, the credential-aware CLIs, the Envoy
+# binary and its config, the two Go binaries start-services supervises, and the
+# container's entrypoint.
 #
-# FROM agent-base, not FROM platform. Everything the sidecar reads from that
-# chain comes from agent-base itself — the venv at /opt/hermes/.venv, the
-# k8s-event-watcher binary, the hermes user and /opt/defaults — plus
-# /opt/defaults/scripts, which the stage below copies directly. Nothing
-# from the ~20 instructions the `platform` stage spends on SOUL.md, the skill
-# and cluster templates, the plugins and the config merges. Inheriting them
-# bought the sidecar no files it uses and cost it a rebuild whenever any of them
-# changed: `COPY agents/platform/scripts/` sits two thirds of the way down
-# `platform`, so editing one agent Python file invalidated it and every layer
-# after it in BOTH images. The apt/gh install below is the most expensive
-# instruction in the file (~300MB over the network) and it sat under all of that
-# churn. Here it sits under agent-base alone, which changes only when the Hermes
-# pin or the system tooling does.
+# FROM the python base, not FROM agent-base. This is the one image that holds
+# real credentials, and nothing it runs is Hermes: start-services launches
+# three Python scripts from /opt/defaults/scripts, Envoy and two static Go
+# binaries, and the scripts' only reference to a Hermes module is a guarded
+# import the broker never reaches. Built on agent-base it carried the whole
+# Hermes filesystem anyway -- Node, a browser, compilers, kernel headers, about
+# 150 Python distributions at whatever versions Hermes' resolver picked -- and
+# every one of those was in reach of a process holding the install's tokens.
+# Here the package set is declared: the apt list below, the pinned CLIs, and
+# deploy/docker/credential-proxy-requirements.txt.
 #
-# It also stops being true that credential-proxy is the deepest chain shipped.
-# `platform` is, which is the image scripts/check_image_layers.py now measures —
-# see the layer-budget note at the top.
+# The base is the python image the inventory already pins for the shell
+# sandbox, so the change adds no upstream to mirror. gcloud does not use it: the
+# google-cloud-cli package carries its own interpreter.
 #
-# Order within this stage is cache order, not reading order: the install is
-# first because it is the most expensive and the least likely to change, and the
-# three COPYs follow in the order they churn. `mkdir -p /etc/envoy` rides along
-# in the install rather than letting the config COPY create that directory,
-# because a `--chmod`ed COPY propagates its file mode to the parents it creates
-# and 0644 on /etc/envoy is not traversable by the runtime uid. Creating it here
-# costs no layer; the `chmod 755 /etc/envoy` this replaces had to run after the
-# COPY, which would have pinned the install above the churn again.
-FROM agent-base AS proxy-tools
+# What the stage keeps from the image it replaces, because something outside
+# the image depends on it:
+#   - uid 10000 `hermes` and gid 10000 `hermes`, with the passwd entry the
+#     Hermes image gave them. The operator runs every container of this image
+#     as uid 10000, and the broker pod sets no runAsGroup, so the primary group
+#     comes from this entry.
+#   - /opt/hermes/.venv/bin/python3, as a symlink to the interpreter. Nothing
+#     in the image uses it (start-services names /usr/local/bin/python3). The
+#     end-to-end tests, scripts/exec_tunnel.py and the bench tools `kubectl
+#     exec` that path in a running container, on installs of either lineage.
+#   - curl and procps: feedback_summary.py reads the broker's /metrics with
+#     curl through `kubectl exec`, and start-services signals its supervisors'
+#     children with pkill.
+# What it drops: the agent entrypoint, the a2a and curator binaries, the Hermes
+# ENV and WORKDIR, `VOLUME /opt/data`, and every other file of the Hermes image.
+#
+# Order within this stage is cache order, not reading order: the CLI install is
+# first because it is the most expensive and the least likely to change, the
+# Python packages follow, and the COPYs come last in the order they churn.
+# /etc/envoy and the other directories are made in the RUNs rather than by a
+# COPY, because a `--chmod`ed COPY propagates its file mode to the parents it
+# creates and 0644 on a directory is not traversable by the runtime uid.
+FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
 
-USER root
+# The two the Hermes image set and the processes here ran under: unbuffered
+# output, so a log line reaches the container log when it is written, and no
+# bytecode writes, which the read-only root filesystem would refuse anyway.
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
-# The Pod runs this container as UID 10001 — not the sandbox's 10000 — so the two
-# containers do not share a user (see the UID constants in the operator's
-# platformagent_manifests.go). An unknown UID is a passwd lookup that fails, and
-# gcloud, gh and git all do one; give the UID a name here rather than debug it
-# later. The group stays hermes (GID 10000): both containers mount the agent PVC
-# and each has to be able to write what the other created there.
+# The credential-aware CLIs, each at a stated version.
 #
-# The chmod is the other half of the same split. `agent-base` creates
-# /opt/defaults mode 0700, and only the `platform` stage normalises it to 0755 — a stage
-# this image no longer builds from. UID 10001 therefore cannot traverse into
-# /opt/defaults/scripts, where start-services runs credential_proxy.py from, and
-# the container dies with `Permission denied` on its own entrypoint. Nothing
-# secret lives there: it is the same defaults tree the sandbox image ships
-# world-readable.
-RUN getent group 10000 >/dev/null || groupadd --gid 10000 hermes; \
-    useradd --no-log-init --no-create-home --uid 10001 --gid 10000 \
-      --home-dir /tmp/credential-proxy --shell /usr/sbin/nologin credential-proxy; \
-    chmod 0755 /opt/defaults
-
-RUN curl -sSL https://packages.cloud.google.com/apt/doc/apt-key.gpg | gpg --dearmor --yes -o /usr/share/keyrings/cloud.google.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" > /etc/apt/sources.list.d/google-cloud-sdk.list && \
-    apt-get update && apt-get install -y --no-install-recommends \
+# gcloud and its GKE auth plugin come from Google's apt repository at one
+# version; apt verifies them against the repository key, which is fetched as
+# the armoured file apt reads directly, so no gnupg is installed to convert it.
+#
+# kubectl is the upstream release binary at the shell sandbox's pin and
+# checksums (deploy/sandbox/Dockerfile owns the reasoning for the version;
+# tests/test_credential_proxy_requirements.py holds the two pins equal). The
+# apt `kubectl` package this replaces is a dispatcher that ships a client for
+# every supported minor, about 400MB installed, at whatever version the day's
+# build resolved.
+#
+# gh is the release .deb, checked against the checksum its release publishes.
+ARG GCLOUD_VERSION=594.0.1
+ARG KUBECTL_VERSION=1.35.10
+ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
+ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+ARG GH_VERSION=2.92.0
+ARG GH_SHA256_AMD64=8f8212b1a9cec261a8839e0893168f50d3fc70f095da257feef4229234cefdf8
+ARG GH_SHA256_ARM64=34d620b7c884774ed86236541535170889fda0b99aafbdab8b69c7d458b5ca6b
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      curl \
       git \
-      google-cloud-cli \
-      google-cloud-cli-gke-gcloud-auth-plugin \
-      kubectl && \
+      procps && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/keyrings/cloud.google.asc https://packages.cloud.google.com/apt/doc/apt-key.gpg && \
+    echo "deb [signed-by=/usr/share/keyrings/cloud.google.asc] https://packages.cloud.google.com/apt cloud-sdk main" > /etc/apt/sources.list.d/google-cloud-sdk.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+      "google-cloud-cli=${GCLOUD_VERSION}-0" \
+      "google-cloud-cli-gke-gcloud-auth-plugin=${GCLOUD_VERSION}-0" && \
     ARCH=$(dpkg --print-architecture) && \
-    curl -fL --retry 8 --retry-all-errors -o /tmp/gh.deb "https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_${ARCH}.deb" && \
+    case "${ARCH}" in \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; GH_SHA256="${GH_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; GH_SHA256="${GH_SHA256_ARM64}" ;; \
+      *) echo "no kubectl or gh checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/local/bin/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
+    echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - && \
+    chmod 0755 /usr/local/bin/kubectl && \
+    curl -fL --retry 8 --retry-all-errors -o /tmp/gh.deb "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${ARCH}.deb" && \
+    echo "${GH_SHA256}  /tmp/gh.deb" | sha256sum -c - && \
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/envoy
 
-# The Pod runs this container as UID 10001 — not the sandbox's 10000 — so the two
-# containers do not share a user (see the UID constants in the operator's
-# platformagent_manifests.go). An unknown UID is a passwd lookup that fails, and
-# gcloud, gh and git all do one; give the UID a name here rather than debug it
-# later. The group stays hermes (GID 10000): both containers mount the agent PVC
-# and each has to be able to write what the other created there.
+# The Python packages, and nothing the lock does not name: --require-hashes
+# refuses a requirement without a pinned version and a hash, and a dependency
+# the lock leaves out is such a requirement, so an incomplete lock fails here.
 #
-# The chmod is the other half of the same split. `agent-base` creates
-# /opt/defaults mode 0700, and only the `platform` stage normalises the tree —
-# a stage this image no longer builds from. UID 10001 therefore cannot traverse
-# into /opt/defaults/scripts, where start-services runs credential_proxy.py
-# from, and the container dies with `Permission denied` on its own entrypoint.
-# 0750 rather than 0755: the directory is hermes:hermes and every process in
-# this image is in that group, so the group bit is the whole fix and `other`
-# needs nothing.
+# pysocks is for httplib2, the transport under google-api-python-client (the
+# broker's Google Chat API client): without it httplib2 ignores HTTPS_PROXY and
+# connects directly, so behind an outbound proxy (spec.proxy) the broker's Chat
+# API calls never reach the proxy. The check after the install fails the build
+# if httplib2 loses its proxy support.
 #
-# Below the install, not above it, per the ordering note on this stage: the apt
-# layer is the expensive one and belongs first.
-RUN getent group 10000 >/dev/null || groupadd --gid 10000 hermes; \
+# Then the bytecode. The base image ships none, PYTHONDONTWRITEBYTECODE is set
+# and the root filesystem is read-only at run time, so without this pass every
+# start of every process here would compile the standard library and the
+# packages from source and keep nothing. The Hermes venv this replaces was
+# precompiled for the same reason. compileall's status is ignored because one
+# unparseable fixture in a package fails it; the two counts after it are the
+# check, the standard library's own files first and the packages second.
+#
+# pip goes once it has checked what it installed: nothing here installs a
+# package at run time, and the installer and the libraries it vendors are not
+# something the credential container needs to hold. The base image's layer
+# still carries the files; the image's filesystem does not.
+#
+# Last, the package the Hermes copy leaves out for its licence (see the
+# no-telegram block in agent-base) is not here either.
+COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
+RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+      -r /tmp/credential-proxy-requirements.txt && \
+    rm -f /tmp/credential-proxy-requirements.txt && \
+    python3 -m pip check && \
+    python3 -m pip uninstall --yes --disable-pip-version-check --root-user-action ignore pip && \
+    ! python3 -c "import pip" 2>/dev/null && \
+    python3 -c "import httplib2; \
+assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
+assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'" && \
+    STDLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["stdlib"])')" && \
+    PURELIB="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')" && \
+    [ -d "$STDLIB" ] && [ -d "$PURELIB" ] && \
+    { python3 -m compileall -q -j 0 "$STDLIB" || true; } && \
+    [ "$(find "$STDLIB" -name '*.pyc' -not -path "$PURELIB/*" | head -500 | wc -l)" -ge 500 ] && \
+    [ "$(find "$PURELIB" -name '*.pyc' | head -1000 | wc -l)" -ge 1000 ] && \
+    test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+    python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"
+
+# The users, and the directories no COPY may create.
+#
+# uid 10000 is the one every container of this image runs as; the name, group,
+# home and shell are the Hermes image's, which this image used to inherit. An
+# unknown uid is a passwd lookup that fails, and gcloud, gh and git all do one.
+# uid 10001 `credential-proxy` is the uid earlier operators ran the proxy as
+# beside the agent; it keeps its name for an install that still does. Its group
+# is hermes (gid 10000) too, the fsGroup of every volume these pods mount.
+#
+# /opt/defaults is 0755, not narrower: placed beside the shell sandbox this
+# container has run as uid 1000, the sandbox login, and a directory `other`
+# cannot traverse makes every script under it unreachable for such a uid.
+# Nothing below it is a secret: it is the same scripts the agent image ships.
+#
+# The symlink is the compatibility path this stage's header describes; the last
+# line proves it resolves to the interpreter that holds the packages.
+RUN groupadd --gid 10000 hermes && \
+    useradd --no-log-init --no-create-home --uid 10000 --gid 10000 \
+      --home-dir /opt/data --shell /bin/sh hermes && \
     useradd --no-log-init --no-create-home --uid 10001 --gid 10000 \
-      --home-dir /tmp/credential-proxy --shell /usr/sbin/nologin credential-proxy; \
-    chmod 0750 /opt/defaults; \
-    mkdir -p -m 0755 /usr/local/share/kube-agents
+      --home-dir /tmp/credential-proxy --shell /usr/sbin/nologin credential-proxy && \
+    mkdir -p -m 0755 /opt/defaults /usr/local/share/kube-agents /opt/hermes/.venv/bin && \
+    chmod 0755 /opt/defaults && \
+    ln -s /usr/local/bin/python3 /opt/hermes/.venv/bin/python3 && \
+    /opt/hermes/.venv/bin/python3 -c "import sys, yaml; assert sys.prefix == '/usr/local', sys.prefix"
 
 COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
+# The event watcher and the drift detector, which start-services supervises in
+# the gateway pod's agent-api-auth container. Static binaries; the agent image
+# carries the same two from the same builder stage.
+COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
@@ -3104,32 +3188,12 @@ COPY --chmod=0644 deploy/sandbox/kubectl-admit.py deploy/sandbox/kubectl-costs.j
 
 # --- CREDENTIAL PROXY TARGET ---
 # Only this image contains the real credential-aware CLIs. The platform target
-# contains wrappers with the same names and cannot execute locally.
+# contains none of them, and the sandbox image carries wrappers under the same
+# names.
 #
-# One instruction, and it is the one that churns: an agent source edit now costs
-# the sidecar a single COPY on top of a cached proxy-tools instead of a rebuild
-# of the whole platform chain.
+# One instruction, and it is the one that churns: an agent source edit costs
+# this image a single COPY on top of a cached proxy-tools.
 FROM proxy-tools AS credential-proxy
-
-# agent-base leaves /opt/defaults at 0700 hermes:hermes. Co-located with the
-# shell sandbox this container runs as uid 1000 — the sandbox login, so that the
-# two containers can share a working tree — and 0700 makes everything under the
-# directory unreachable for it. What that looks like is the container exiting on
-# its first line with "Permission denied" against a path whose own mode is 0755,
-# and no indication that the parent is the problem. Nothing below here is a
-# secret: it is the same scripts the agent image ships, world-readable one level
-# down. Ahead of the COPY so an agent source edit does not invalidate it.
-RUN chmod 0755 /opt/defaults
-
-# The package the Hermes copy leaves out has not come back through an install
-# in agent-base or proxy-tools (see the no-telegram block in agent-base). A RUN
-# of its own: one that also set a mode could not name `/`.
-RUN for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
-      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
-    done && \
-    test ! -e /opt/hermes/.playwright && \
-    test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
-    /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"
 
 # The same set the `platform` stage lays down at /opt/defaults/scripts, with the
 # same ownership and mode, so the directory is identical in both images. That
@@ -3139,16 +3203,16 @@ RUN for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvf
 # parses both stages and fails if they stop agreeing. Add a source to one list
 # and that test tells you about the other.
 #
-# Only two entries are load-bearing here — start-services.sh runs
-# credential_proxy.py from this path, and that module execs
-# github_token_refresh.py from it and imports gke_endpoint from beside it — but
-# the sidecar has always carried the whole directory and narrowing it is a
+# start-services.sh runs credential_proxy.py, wif_credentials.py and
+# audit_report_store.py from this path, and the broker runs
+# github_token_refresh.py and git_credential_token_file.py from it and imports
+# some three dozen modules from beside them. The rest of the directory is not
+# read here; the sidecar has always carried all of it and narrowing it is a
 # separate argument from this one.
 #
 # --chmod=0755 reproduces the `find /opt/defaults/scripts -type f -exec chmod
-# 755` the platform stage runs. Only github_token_refresh.py is executed
-# directly and it is already 0755 in git, so this is about the two images
-# agreeing rather than about that one file.
+# 755` the platform stage runs. The two helpers above are executed directly and
+# are already 0755 in git, so this is about the two images agreeing.
 #
 # --chown=root:root reproduces the platform stage's closing barrier the same
 # way, and the sidecar is where it matters most: this is the container holding
@@ -3169,6 +3233,10 @@ COPY --chown=root:root --chmod=0755 \
      /opt/defaults/scripts/
 
 USER 10000:10000
+
+# The operator sets `command` to this path on every container it runs from the
+# image, so the ENTRYPOINT is for a container started by hand.
+ENTRYPOINT ["/usr/local/bin/start-services"]
 
 
 # --- ENTRYPOINT GATE TEST TARGET ---

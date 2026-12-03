@@ -1,0 +1,292 @@
+"""The credential-proxy image declares what it runs on.
+
+The image is built on the python base, not on the Hermes image, so nothing
+reaches it by inheritance: a Python package the broker imports is there only if
+deploy/docker/credential-proxy-requirements.in names it, and the build installs
+only what the lock beside that file pins by hash. While the image was built on
+the Hermes venv a new import in credential_proxy.py worked by accident of what
+Hermes depended on; here it is an ImportError in the one container every
+agent's credentials go through, so these tests read the sources and fail first.
+
+They read files only. Nothing here builds or runs the image.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
+SANDBOX_DOCKERFILE = REPO_ROOT / "deploy" / "sandbox" / "Dockerfile"
+REQUIREMENTS_IN = REPO_ROOT / "deploy" / "docker" / "credential-proxy-requirements.in"
+REQUIREMENTS_LOCK = REPO_ROOT / "deploy" / "docker" / "credential-proxy-requirements.txt"
+START_SERVICES = REPO_ROOT / "deploy" / "shared" / "start-services.sh"
+
+# The stages the image is made of, and the ones it must not be built on: the
+# Hermes image and everything derived from it.
+PROXY_TARGET = "credential-proxy"
+PROXY_TOOLS_STAGE = "proxy-tools"
+HERMES_STAGES = frozenset({"hermes-upstream", "hermes-pruned", "agent-base", "platform"})
+PYTHON_BASE = "${PYTHON_IMAGE}:${PYTHON_VERSION}"
+
+# Where the image's /opt/defaults/scripts comes from (the COPY in the
+# credential-proxy stage), in the order a flat copy lets a later name win.
+SCRIPT_SOURCES = (
+    REPO_ROOT / "agents" / "chat" / "scripts",
+    REPO_ROOT / "agents" / "platform" / "scripts",
+)
+# The scripts start-services.sh runs, plus the two helpers the broker runs by
+# path (credential_proxy.py FORGE_REFRESH_HELPER_DIR, providers/credentials.py
+# TOKEN_FILE_HELPER). The import closure starts from these.
+ENTRY_MODULES = (
+    "credential_proxy",
+    "wif_credentials",
+    "audit_report_store",
+    "github_token_refresh",
+    "git_credential_token_file",
+)
+ENTRY_SCRIPT_RE = re.compile(r"/opt/defaults/scripts/(\w+)\.py")
+
+# The package that provides each third-party module the closure imports, by the
+# longest matching module prefix.
+IMPORT_PROVIDERS = {
+    "cryptography": "cryptography",
+    "fastapi": "fastapi",
+    "google.api_core": "google-api-core",
+    "google.auth": "google-auth",
+    "google.cloud.pubsub_v1": "google-cloud-pubsub",
+    "google.oauth2": "google-auth",
+    "google_auth_httplib2": "google-auth-httplib2",
+    "googleapiclient": "google-api-python-client",
+    "requests": "requests",
+    "slack_sdk": "slack-sdk",
+    "starlette": "starlette",
+    "uvicorn": "uvicorn",
+    "yaml": "pyyaml",
+}
+# `from google.cloud import pubsub_v1` names the namespace, not the package.
+NAMESPACE_IMPORTS = {"google.cloud": "google.cloud.pubsub_v1"}
+# Imported inside a try/except in gitops_workspace.py, for the agent pod, where
+# Hermes is; the broker takes the fallback. Not a requirement of this image.
+GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
+
+PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", re.MULTILINE)
+HASH_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}")
+RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
+FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE)
+ARG_RE = r"^ARG {name}=(\S+)$"
+KUBECTL_ARGS = ("KUBECTL_VERSION", "KUBECTL_SHA256_AMD64", "KUBECTL_SHA256_ARM64")
+PROXY_CHECK = "httplib2.socks is not None"
+PROXY_PACKAGE = "pysocks"
+CLIENT_PACKAGE = "google-api-python-client"
+LOCK_INSTALL_FLAG = "--require-hashes"
+LOCK_NAME = REQUIREMENTS_LOCK.name
+HERMES_VENV_PYTHON = "/opt/hermes/.venv/bin/python3"
+
+
+def _normalise(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _pins(path: Path) -> dict[str, str]:
+    return {_normalise(name): version for name, version in PIN_RE.findall(path.read_text(encoding="utf-8"))}
+
+
+def _stage_parents(text: str) -> dict[str, str]:
+    return {stage: base for base, stage in FROM_RE.findall(text) if stage}
+
+
+def _stage_body(text: str, stage: str) -> str:
+    """The instructions of one stage: from its FROM to the next."""
+    starts = [(m.start(), m.group(2)) for m in FROM_RE.finditer(text)]
+    for index, (start, name) in enumerate(starts):
+        if name == stage:
+            end = starts[index + 1][0] if index + 1 < len(starts) else len(text)
+            return text[start:end]
+    raise AssertionError(f"no stage named {stage}")
+
+
+def _arg(text: str, name: str) -> str:
+    match = re.search(ARG_RE.format(name=name), text, re.MULTILINE)
+    assert match, f"no ARG {name}=<value>"
+    return match.group(1)
+
+
+def _local_modules() -> dict[str, Path]:
+    modules: dict[str, Path] = {}
+    for directory in SCRIPT_SOURCES:
+        for path in directory.iterdir():
+            if path.suffix == ".py":
+                modules[path.stem] = path
+            elif (path / "__init__.py").is_file():
+                modules[path.name] = path
+    return modules
+
+
+def _module_files(path: Path) -> list[Path]:
+    if path.is_file():
+        return [path]
+    return [p for p in path.rglob("*.py") if not p.name.startswith("test_") and "tests" not in p.parts]
+
+
+def _third_party_imports() -> dict[str, str]:
+    """Every non-stdlib, non-local module the closure imports, with one site.
+
+    Every import statement counts, at any depth: the broker imports its client
+    libraries inside the functions that need them, so a module-level walk would
+    see almost none of them.
+    """
+    local = _local_modules()
+    seen: set[str] = set()
+    found: dict[str, str] = {}
+    queue = list(ENTRY_MODULES)
+    while queue:
+        name = queue.pop()
+        if name in seen or name not in local:
+            continue
+        seen.add(name)
+        for path in _module_files(local[name]):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    names = [NAMESPACE_IMPORTS.get(node.module, node.module)]
+                else:
+                    continue
+                for module in names:
+                    top = module.split(".")[0]
+                    if top in local:
+                        queue.append(top)
+                    elif top not in sys.stdlib_module_names:
+                        found.setdefault(module, f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+    return found
+
+
+def _provider(module: str) -> str | None:
+    parts = module.split(".")
+    for length in range(len(parts), 0, -1):
+        provider = IMPORT_PROVIDERS.get(".".join(parts[:length]))
+        if provider:
+            return provider
+    return None
+
+
+class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
+    def test_no_stage_of_the_image_is_a_hermes_stage(self) -> None:
+        parents = _stage_parents(DOCKERFILE.read_text(encoding="utf-8"))
+        chain = []
+        stage = PROXY_TARGET
+        while stage in parents:
+            chain.append(stage)
+            stage = parents[stage]
+        self.assertEqual(chain, [PROXY_TARGET, PROXY_TOOLS_STAGE])
+        self.assertFalse(HERMES_STAGES & set(chain))
+        self.assertEqual(stage, PYTHON_BASE)
+
+    def test_no_instruction_of_the_image_copies_from_a_hermes_stage(self) -> None:
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        for stage in (PROXY_TOOLS_STAGE, PROXY_TARGET):
+            body = _stage_body(text, stage)
+            for hermes_stage in HERMES_STAGES:
+                with self.subTest(stage=stage, source=hermes_stage):
+                    self.assertNotRegex(body, rf"(?m)^(?:COPY|RUN)\b.*\bfrom={re.escape(hermes_stage)}\b")
+
+    def test_start_services_does_not_default_to_the_hermes_venv(self) -> None:
+        script = START_SERVICES.read_text(encoding="utf-8")
+        self.assertNotIn(f"PROXY_PYTHON:-{HERMES_VENV_PYTHON}", script)
+        self.assertIn('PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"', script)
+
+
+class RequirementsCoverTheImportsTest(unittest.TestCase):
+    def test_the_closure_starts_from_every_script_start_services_runs(self) -> None:
+        launched = set(ENTRY_SCRIPT_RE.findall(START_SERVICES.read_text(encoding="utf-8")))
+        self.assertTrue(launched, "start-services.sh names no script under /opt/defaults/scripts")
+        self.assertLessEqual(launched, set(ENTRY_MODULES))
+        self.assertLessEqual(set(ENTRY_MODULES), set(_local_modules()))
+
+    def test_every_third_party_import_has_a_declared_package(self) -> None:
+        declared = set(_pins(REQUIREMENTS_IN))
+        imports = _third_party_imports()
+        self.assertIn("google.auth", imports, "the closure walk found no client-library import; it is stale")
+        missing = []
+        for module, site in sorted(imports.items()):
+            if module in GUARDED_ABSENT_IMPORTS:
+                continue
+            provider = _provider(module)
+            if provider is None:
+                missing.append(f"{module} ({site}): no entry in IMPORT_PROVIDERS")
+            elif provider not in declared:
+                missing.append(f"{module} ({site}): {provider} is not in {REQUIREMENTS_IN.name}")
+        self.assertEqual(missing, [], "imports the credential-proxy image would not satisfy")
+
+    def test_every_declared_package_is_imported_or_is_the_proxy_support(self) -> None:
+        used = {_provider(module) for module in _third_party_imports()}
+        for package in _pins(REQUIREMENTS_IN):
+            with self.subTest(package=package):
+                self.assertTrue(package in used or package == PROXY_PACKAGE, f"{package} is declared but nothing imports it")
+
+
+class LockTest(unittest.TestCase):
+    def test_the_lock_pins_every_declared_package_at_the_declared_version(self) -> None:
+        declared = _pins(REQUIREMENTS_IN)
+        locked = _pins(REQUIREMENTS_LOCK)
+        self.assertTrue(declared)
+        for package, version in declared.items():
+            with self.subTest(package=package):
+                self.assertEqual(locked.get(package), version)
+
+    def test_every_locked_requirement_is_pinned_and_hashed(self) -> None:
+        text = REQUIREMENTS_LOCK.read_text(encoding="utf-8")
+        entries = [entry for entry in re.split(r"\n(?=[A-Za-z0-9])", text) if entry.strip()]
+        self.assertEqual(len(entries), len(_pins(REQUIREMENTS_LOCK)))
+        for entry in entries:
+            with self.subTest(requirement=entry.split()[0]):
+                self.assertRegex(entry, PIN_RE)
+                self.assertRegex(entry, HASH_RE)
+
+
+class ImageInstallsTheLockTest(unittest.TestCase):
+    def _install_step(self) -> str:
+        body = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        steps = [step for step in RUN_RE.findall(body) if "pip install" in step]
+        self.assertEqual(len(steps), 1, "the proxy-tools stage must install Python packages in exactly one RUN")
+        return steps[0]
+
+    def test_the_only_install_is_the_hashed_lock(self) -> None:
+        step = self._install_step()
+        self.assertIn(LOCK_INSTALL_FLAG, step)
+        self.assertIn(LOCK_NAME, step)
+        install = step.replace("\\\n", " ").split("&&")[0]
+        words = install.split("pip install", 1)[1].split()
+        named = [word for index, word in enumerate(words) if not word.startswith("-") and words[index - 1] not in ("-r", "--only-binary")]
+        self.assertEqual(named, [], "packages named on the command line bypass the lock")
+
+    def test_the_broker_image_keeps_httplib2_proxy_support(self) -> None:
+        # The broker's Google Chat client is google-api-python-client on
+        # httplib2, which ignores HTTPS_PROXY unless PySocks is importable.
+        declared = _pins(REQUIREMENTS_IN)
+        self.assertIn(CLIENT_PACKAGE, declared)
+        self.assertIn(PROXY_PACKAGE, declared)
+        step = self._install_step()
+        self.assertIn(PROXY_CHECK, step)
+        self.assertIn(".isgood()", step)
+        check = step[step.index(PROXY_CHECK) : step.index("compileall")]
+        self.assertNotIn("||", check)
+        self.assertNotIn("; true", check)
+
+
+class KubectlPinTest(unittest.TestCase):
+    def test_the_broker_and_the_sandbox_pin_the_same_kubectl(self) -> None:
+        proxy = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        sandbox = SANDBOX_DOCKERFILE.read_text(encoding="utf-8")
+        for name in KUBECTL_ARGS:
+            with self.subTest(arg=name):
+                self.assertEqual(_arg(proxy, name), _arg(sandbox, name))
+
+
+if __name__ == "__main__":
+    unittest.main()
