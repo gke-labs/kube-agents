@@ -8,7 +8,7 @@ Your task's credential reaches no cluster. Each cluster's checks run as a delega
 
 1. The clusters to cover are the ones the delegate tool lists as in scope. When it lists none, there is nothing to delegate: don't look for clusters yourself, and go straight to finishing with that as the run's gap (no cluster in scope, and the reason the tool gives). When it lists some but says the count is unknown or the list is cut short, delegate the listed ones and record the rest as a gap.
 2. Delegate one `cluster` task per cluster in scope, with the cluster's `project`, `location` and `cluster` as its parameters and the checks to run as its text. Send them as one batch of at most the width the delegate tool states. With more clusters than that, send the next batch once every result of the last one is in.
-3. Keep your task open while the children run. Each child's end reaches you as a result naming its batch entry. Wait until every entry of the batch has one, or your own deadline is near.
+3. Keep your task open while the children run. Each child's end reaches you as a result naming its batch entry. Wait until every entry of the batch has one, or your own deadline is near. When the last result is in, go straight on to Finishing in the same turn: compose the document and run `finish`. Don't end your turn between the last result and `finish`; a run that stops there stores nothing and fails.
 4. A child that failed, was cancelled, or never started is a gap: record it in the findings as a cluster not inspected, with the reason its result gives. Never fill a gap with a guess.
 
 Never run `kubectl` or `gcloud` yourself: they would reach no cluster, and the children are how a cluster is read.
