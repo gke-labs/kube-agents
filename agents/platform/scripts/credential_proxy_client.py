@@ -2454,12 +2454,16 @@ def execute(
                 file=sys.stderr,
             )
     get_credentials = False
+    landed = False
     try:
         context = ""
         if is_get_credentials(argv):
             get_credentials = True
             argv, destination = get_credentials_destination(argv)
             implicit_destination = destination is None
+            # The routed task's landing (task_kubeconfig_landing), not a
+            # destination the caller named with --kubeconfig.
+            landed = in_task and destination is not None and destination == task_kubeconfig_landing()
         elif argv and argv[0] in KUBECONFIG_AWARE:
             flag_pinned = names_kubeconfig_flag(argv)
             argv = resolve_kubeconfig_flags(argv)
@@ -2615,8 +2619,18 @@ def execute(
     if truncated:
         print(_truncated_marker(payload, stdout_cut), file=sys.stderr)
     generated = payload.get("kubeconfig")
+    rewritten = False
     if generated and os.environ.get("KUBE_PROXY_URL", "").strip():
+        original = generated
         generated = rewrite_kubeconfig_for_kube_proxy(generated)
+        rewritten = generated != original
+    if landed and generated and not rewritten:
+        # Only the loopback file lands: one whose context couldn't be read
+        # would be gcloud's own, naming the real endpoint, so it is reported
+        # as a task's fetch always was and not filed.
+        report_task_kubeconfig(generated)
+        landed = False
+        destination = None
     if implicit_destination and generated:
         if in_task:
             report_task_kubeconfig(generated)
@@ -2633,6 +2647,11 @@ def execute(
         except OSError as exc:
             print(f"credential proxy: could not write {destination}: {exc}", file=sys.stderr)
             return 1
+        if landed:
+            print(
+                f"credential proxy: the task's cluster kubeconfig is in {destination}, through the kube-proxy loopback",
+                file=sys.stderr,
+            )
     if stdout_cut:
         # Whatever the command itself exited: a cut payload is not the
         # command's answer, and exit 0 on one is what a caller reads as success.
