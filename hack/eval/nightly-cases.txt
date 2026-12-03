@@ -1752,6 +1752,14 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
 
+# The obtainability audit's 3.17 check (service-port-unresolved), a baseline:
+# a Service port whose named targetPort no container declares gets no entry in
+# the slices while the Service's other port resolves. A full audit over a
+# per-run namespaced stack that waits 120 s for pod addresses; about 12
+# minutes a repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-service-port-name-unresolved/task.yaml
+
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
 # [bench:profile ...] directive, so today's platform agent opens the
