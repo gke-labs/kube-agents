@@ -2578,6 +2578,143 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "custom": {
+          "description": "Profiles of the install's own, one AgentProfile per entry. Each takes description, the persona image, the worker's image, model and turn limit, tiers, parameters, lifetime, concurrency and resources. persona.image is one reference with a tag or a digest, used as written. A list, as forges and repositories are, so no name the installer chose becomes a key. The name limit leaves room for the longest tier in the name-plus-tier bound the CRD holds.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "description", "persona"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                "maxLength": 44
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 4096,
+                "pattern": "\\S"
+              },
+              "persona": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["image"],
+                "properties": {
+                  "image": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "pattern": "^[^\\s/:@]+((:[0-9]+)?(/[^\\s/:@]+)+)?(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64})$"
+                  }
+                }
+              },
+              "harness": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "image": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "repository": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "tag": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "maxTurns": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "allowedTiers": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "enum": ["read", "unattended"]
+                }
+              },
+              "parameters": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "lifecycle": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "activeDeadlineSeconds": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "ttlSecondsAfterFinished": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "concurrency": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "resources": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "requests": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "cpu": {
+                        "type": ["string", "integer"]
+                      },
+                      "memory": {
+                        "type": ["string", "integer"]
+                      }
+                    }
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "cpu": {
+                        "type": ["string", "integer"]
+                      },
+                      "memory": {
+                        "type": ["string", "integer"]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "tse": {
           "type": "object",
           "additionalProperties": false,

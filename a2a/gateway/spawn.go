@@ -298,6 +298,11 @@ type spawner interface {
 	// (before the image pull), which is where activeDeadlineSeconds counts
 	// from. Zero for a pod not yet started or gone; neither is an error.
 	PodStarted(ctx context.Context, podName string) (time.Time, error)
+	// SessionPodUID is the UID of the live session pod named podName, which
+	// a session turn credential binds (sessionTurnCredential). A pod that is
+	// gone, being deleted, or not a session pod is an error, as is a failed
+	// read: the caller then mints nothing.
+	SessionPodUID(ctx context.Context, podName string) (string, error)
 }
 
 // sessionPod is one live session pod as the cap eviction and the untracked
@@ -903,6 +908,33 @@ func (s *podSpawner) PodStarted(ctx context.Context, podName string) (time.Time,
 		return time.Time{}, nil
 	}
 	return p.Status.StartTime.Time, nil
+}
+
+// SessionPodUID is the UID of a running session pod, for the session turn
+// credential the gateway binds to it (sessionTurnCredential).
+func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string, error) {
+	p, err := s.client.CoreV1().Pods(s.cfg.Namespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return sessionPodUID(p)
+}
+
+// sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
+// of a session pod (the role label spawn.go stamps) that is running and not
+// being deleted, else an error.
+func sessionPodUID(p *corev1.Pod) (string, error) {
+	switch {
+	case p.Labels[labelRole] != sessionRole:
+		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
+	case p.DeletionTimestamp != nil:
+		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+	case p.Status.Phase != corev1.PodRunning:
+		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
+	case p.UID == "":
+		return "", fmt.Errorf("pod %s has no UID", p.Name)
+	}
+	return string(p.UID), nil
 }
 
 // Reusable reads the pod itself rather than the session record: only the API

@@ -566,7 +566,13 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             block_uses,
             [
                 ("gateway.go", "ts.Authority.RunClaims = authorityRunClaims(claims)"),
-                ("gateway.go", "Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,"),
+                # The task ref's steer mark (TaskRef.Interactive): a read, and a
+                # session turn that qualifies for a session turn credential is
+                # marked too, whether or not its mint succeeded.
+                (
+                    "gateway.go",
+                    "Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,",
+                ),
             ],
             "an authority block's runClaims is written somewhere other than the task start's one "
             "rendering (a whole-field or subfield write, or a struct-literal field), or read "
