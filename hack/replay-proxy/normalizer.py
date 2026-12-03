@@ -141,6 +141,20 @@ GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 TOOL_ROLE = "tool"
 SKILL_VIEW_TOOL = "skill_view"
 SKILL_LISTING_KEYS = ("linked_files", "available_files")
+# Hermes' search_files(target="files") lists paths in ripgrep's parallel-walk
+# order by default (order="discovery", tools/file_operations_search.py
+# `_search_files_rg`), which differs from install to install for the same files.
+# Its `files` are sorted for the key (sorted_file_search) only for a call left in
+# that order, and only when the result is just `total_count` and every one of
+# those `files`: a truncated or paged result is a walk-order subset, and
+# order="modified" is newest-first, which means something.
+SEARCH_FILES_TOOL = "search_files"
+SEARCH_TARGET_ARG = "target"
+SEARCH_TARGET_FILES = "files"
+SEARCH_ORDER_ARG = "order"
+SEARCH_DISCOVERY_ORDER = "discovery"
+SEARCH_FILES_KEY = "files"
+SEARCH_TOTAL_KEY = "total_count"
 NUMBER_CLASS = "NUM"
 # A swapped number with at least this many digits counts as repeated wherever an
 # answer has it as a whole token (`kill 4821`). A shorter one counts only next
@@ -801,6 +815,19 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
 
 
+def sorted_file_search(text: str) -> str:
+    """A complete search_files file listing with its `files` sorted; any other text as it is."""
+    parsed = Normalizer.parse_json_document(text)
+    if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
+        return text
+    files = parsed[SEARCH_FILES_KEY]
+    if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
+            and parsed[SEARCH_TOTAL_KEY] == len(files)) or files == sorted(files):
+        return text
+    parsed[SEARCH_FILES_KEY] = sorted(files)
+    return json.dumps(parsed, ensure_ascii=False)
+
+
 def time_bucket(when: float, now: float) -> str:
     """The placeholder for a timestamp: how far from `now` it is, and which way."""
     delta = now - when
@@ -1319,6 +1346,8 @@ class Normalizer:
         self.skill_view_calls: Set[str] = set()
         # The tool_call ids of the kanban_create calls walked so far (walk_message).
         self.kanban_create_calls: Set[str] = set()
+        # The tool_call ids of the discovery-order file searches walked so far (walk_message).
+        self.file_search_calls: Set[str] = set()
 
     # -- structure ---------------------------------------------------------
     #
@@ -1347,11 +1376,13 @@ class Normalizer:
     def walk_message(self, message: Any) -> Any:
         """Walk one request message; an assistant message's text also gets the answer-only swaps (text).
 
-        An assistant message's read_file and skill_view calls are noted, so the
-        tool message answering one is walked without a not-found's
-        `similar_files` (without_similar_files), or with its file listings
-        sorted (sorted_skill_listings); and its kanban_create calls, so the
-        result answering one is walked without `queued` and `queue`
+        An assistant message's read_file, skill_view and discovery-order
+        search_files(target="files") calls are noted, so the tool message
+        answering one is walked without a not-found's `similar_files`
+        (without_similar_files), with its file listings sorted
+        (sorted_skill_listings), or with a complete result's `files` sorted
+        (sorted_file_search); and its kanban_create calls, so the result
+        answering one is walked without `queued` and `queue`
         (without_queue_fields).
         """
         outer = self.in_answer
@@ -1360,9 +1391,10 @@ class Normalizer:
             self.note_read_file_calls(message)
             self.note_skill_view_calls(message)
             self.note_kanban_create_calls(message)
+            self.note_file_search_calls(message)
         try:
-            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.skill_listings_sorted(
-                runtime_kernel_fixed(message)))))
+            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.file_search_sorted(
+                self.skill_listings_sorted(runtime_kernel_fixed(message))))))
         finally:
             self.in_answer = outer
 
@@ -1402,6 +1434,30 @@ class Normalizer:
                 and isinstance(message.get(CONTENT_FIELD), str)):
             return message
         content = sorted_skill_listings(message[CONTENT_FIELD])
+        return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
+
+    def note_file_search_calls(self, message: Dict[str, Any]) -> None:
+        calls = message.get(TOOL_CALLS_KEY)
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get(FUNCTION_FIELD) if isinstance(call, dict) else None
+            if not (isinstance(function, dict) and function.get(NAME_FIELD) == SEARCH_FILES_TOOL
+                    and isinstance(call.get(ID_KEY), str) and isinstance(function.get(ARGUMENTS_FIELD), str)):
+                continue
+            try:
+                arguments = json.loads(function[ARGUMENTS_FIELD])
+            except ValueError:
+                continue
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) == SEARCH_TARGET_FILES
+                    and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
+                self.file_search_calls.add(call[ID_KEY])
+
+    def file_search_sorted(self, message: Any) -> Any:
+        """`message`, with its content's `files` sorted when it is a noted file search's complete result."""
+        if not (isinstance(message, dict) and message.get(ROLE_FIELD) == TOOL_ROLE
+                and isinstance(message.get(TOOL_CALL_ID_KEY), str) and message[TOOL_CALL_ID_KEY] in self.file_search_calls
+                and isinstance(message.get(CONTENT_FIELD), str)):
+            return message
+        content = sorted_file_search(message[CONTENT_FIELD])
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def note_kanban_create_calls(self, message: Dict[str, Any]) -> None:

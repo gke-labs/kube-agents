@@ -375,6 +375,82 @@ def tool_conversation(tool_name, content, call_id="call_1__thought__QUJD"):
     ]}
 
 
+def file_search(files, total=None, call_id="call_1__thought__QUJD", **arguments):
+    """A search_files call with `arguments` (target="files" unless given) and Hermes' result listing `files`."""
+    arguments = dict({"path": "/opt/data/scratch/repo", "pattern": "*"}, **arguments)
+    arguments.setdefault("target", "files")
+    call = {"id": call_id, "type": "function",
+            "function": {"name": "search_files", "arguments": json.dumps(arguments)}}
+    content = json.dumps({"total_count": len(files) if total is None else total, "files": files}, ensure_ascii=False)
+    return {"model": "m", "messages": [
+        {"role": "user", "content": "open a pull request"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call_id, "content": content},
+    ]}
+
+
+REPO_FILES = ["/opt/data/scratch/repo/README.md", "/opt/data/scratch/repo/knowledge/relay-no-pdb.md",
+              "/opt/data/scratch/repo/clusters/seeded-a/order-ledger.yaml"]
+
+
+class FileSearchOrderTest(unittest.TestCase):
+    def test_a_discovery_listing_in_another_order_keys_the_same(self):
+        self.assertEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[::-1])))
+        self.assertEqual(fp(file_search(REPO_FILES, order="discovery")),
+                         fp(file_search(REPO_FILES[::-1], order="discovery")))
+
+    def test_a_different_set_of_files_keys_differently(self):
+        self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[:2])))
+        other = REPO_FILES[:2] + ["/opt/data/scratch/repo/clusters/seeded-a/checkout-gateway.yaml"]
+        self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(other)))
+
+    def test_a_modified_order_listing_keeps_its_order(self):
+        # Newest-first carries meaning: which file changed last.
+        self.assertNotEqual(fp(file_search(REPO_FILES, order="modified")),
+                            fp(file_search(REPO_FILES[::-1], order="modified")))
+
+    def test_a_truncated_or_paged_listing_keeps_its_order(self):
+        # Fewer files than total_count is a walk-order subset (the limit, or a later page).
+        self.assertNotEqual(fp(file_search(REPO_FILES, total=51)), fp(file_search(REPO_FILES[::-1], total=51)))
+
+        def truncated(files):
+            body = file_search(files)
+            body["messages"][-1]["content"] = json.dumps({
+                "total_count": 51, "files": files, "truncated": True, "total_count_is_lower_bound": True,
+                "_hint": "Results truncated. Use offset=50 to see more."})
+            return body
+        self.assertNotEqual(fp(truncated(REPO_FILES)), fp(truncated(REPO_FILES[::-1])))
+
+        def timed_out(files):
+            # A walk the timeout cut short lists every file it found, but not every file.
+            body = file_search(files)
+            body["messages"][-1]["content"] = json.dumps({
+                "total_count": len(files), "files": files, "truncated": True, "total_count_is_lower_bound": True,
+                "limit_reason": "search_timeout"})
+            return body
+        self.assertNotEqual(fp(timed_out(REPO_FILES)), fp(timed_out(REPO_FILES[::-1])))
+
+    def test_a_content_search_keeps_its_order(self):
+        self.assertNotEqual(fp(file_search(REPO_FILES, target="content", output_mode="files_only")),
+                            fp(file_search(REPO_FILES[::-1], target="content", output_mode="files_only")))
+
+    def test_a_result_answering_no_file_search_call_keeps_its_order(self):
+        def answering_other(files):
+            body = file_search(files)
+            body["messages"][-1]["tool_call_id"] = "call_2"
+            return body
+        self.assertNotEqual(fp(answering_other(REPO_FILES)), fp(answering_other(REPO_FILES[::-1])))
+
+    def test_an_answer_naming_a_listed_file_is_served_with_the_same_file(self):
+        # Placeholders number by first appearance in the sorted listing, so the
+        # restored path is the file the recorded answer named, in either walk order.
+        listing = REPO_FILES + ["/opt/data/scratch/t_3c176184/findings.json", "/opt/data/scratch/t_9a02e1f7/findings.json"]
+        recorded = normalizer.normalize_request(file_search(listing), NOW).mapping
+        replayed = normalizer.normalize_request(file_search(listing[::-1]), NOW).mapping
+        stored = recorded.apply_to_answer("read /opt/data/scratch/t_9a02e1f7/findings.json")
+        self.assertEqual(replayed.restore(stored), ("read /opt/data/scratch/t_9a02e1f7/findings.json", []))
+
+
 class SkillViewListingTest(unittest.TestCase):
     def test_a_notice_hermes_appended_keeps_the_listing_sorted(self):
         # Hermes appends its iteration-budget warning to the last tool message:
