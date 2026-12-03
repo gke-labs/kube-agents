@@ -1516,10 +1516,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
-	// CA to the copy and still removes them when the gate goes off.
-	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
+	// CA to the copy and still removes the pod read when the gate goes off.
+	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Whether this pass points AgentProfile workers' kubectl at kube-proxy:
+	// on, off, or keep what is applied, for the profile fence, the warm pools
+	// and the Job templates rendered below (kube_proxy_profiles.go). A pass
+	// that reaches the fence without this reading keeps too.
+	ctx = withProfileKubeProxyRoute(ctx, kubeProxyProfiles.route())
 	// The session-signing public key, for the broker's session role, which
 	// renders only under the session pods' cluster view. Read after
 	// kube-proxy, which never renders it, so a failed read leaves kube-proxy's
@@ -2052,7 +2058,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 			r.profileNamespaceFailure(ctx, agent, "delete the credential broker's pod-read Role on deletion", err)
 		}
 		// And kube-proxy's, with its CA bundle copy.
-		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
+		if err := r.deleteKubeProxyProfileNamespace(ctx, agent, true); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)
 		}
 		r.kubeProxyProfileObjectsAbsent.Delete(client.ObjectKeyFromObject(agent))

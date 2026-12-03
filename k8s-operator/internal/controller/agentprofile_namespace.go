@@ -279,7 +279,9 @@ func profileNetpolName(agent *agentv1alpha1.PlatformAgent) string {
 // to the task's cluster, once a profile identity exists
 // (credential_proxy_profiles.go). The egress is unconditional: a namespace
 // that exists only for profiles needs no second gate, and the broker's
-// TokenReview refuses any pod the identity map doesn't name.
+// TokenReview refuses any pod the identity map doesn't name. Egress to
+// kube-proxy, where a worker's kubectl goes once a pass routes it there, is
+// added by withProfileKubeProxyEgress.
 func buildProfileNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
 		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
@@ -407,7 +409,11 @@ func (r *PlatformAgentReconciler) reconcileProfileFence(ctx context.Context, age
 	// reads the denials as this agent's. handleDeletion forgets it, and so
 	// does the branch above once the namespace is gone.
 	r.RBAC.Observe(profileNamespaceName(agent))
-	if err := r.applyManaged(ctx, agent, buildProfileNetworkPolicy(agent, dnsClusterIPs)); err != nil {
+	kubeProxyEgress, err := r.profileFenceKubeProxyEgress(ctx, agent)
+	if err != nil {
+		return false, err
+	}
+	if err := r.applyManaged(ctx, agent, withProfileKubeProxyEgress(buildProfileNetworkPolicy(agent, dnsClusterIPs), agent, kubeProxyEgress)); err != nil {
 		return false, fmt.Errorf("failed to apply the profile NetworkPolicy: %w", err)
 	}
 	return true, nil
