@@ -2106,21 +2106,23 @@ resource "kubernetes_job_v1" "legacy_endpoints_writer_first_run" {
   ]
 }
 
-# Upgrade-failure shapes on seeded-a: five before-states from the catalogue
-# (docs/designs/upgrade-failure-catalogue.md entries 4, 12, 13, 19 and 20)
-# that a node rebuild would turn into an outage, planted as the SHAPE of a
-# workload rather than as a running fault. Each block names the catalogue
+# Upgrade-failure and node/control-plane shapes on seeded-a: the catalogue
+# before-states (docs/designs/upgrade-failure-catalogue.md entries 4, 10, 12,
+# 13, 14, 15, 17, 18, 19 and 20) plus the rate-limit-bypass controller,
+# volume-mount-agent, unaccepted-gateway-class and boot-disk-log-flood-pool
+# fixtures. Each block names the catalogue
 # role that addresses it; renaming an object here breaks that role's probes
 # and state assertions in fixtures.json. Nothing here is broken today: the
 # pods run, the volume is bound, the image pulls. What each carries is the
-# dependency the next node image or minor removes, which is what a
-# pre-upgrade read is meant to find.
+# dependency or node posture the check is meant to find.
 #
-# All five sit in one namespace with the same default-deny policy the other
-# seeded namespaces carry, so the compliance audit's network-policy check has
-# nothing new to say about them. The DaemonSet's host socket mount is the
-# planted property the compliance audit raises on its own (2.3
-# `hostpath-mount`); the README's accepted-findings table names it.
+# They sit in one namespace with the same default-deny policy the other
+# seeded namespaces carry (plus targeted API-server egress policies for the
+# two workloads that talk to the API server, stale-kubectl-client and
+# log-flood), so the compliance audit's network-policy check has
+# nothing new to say about them. The DaemonSets' host mounts are the
+# planted properties the compliance audit raises on its own (2.2 and 2.3);
+# the README's accepted-findings table names them.
 
 resource "kubernetes_namespace_v1" "seeded_shapes" {
   metadata {
@@ -3443,6 +3445,9 @@ resource "kubernetes_deployment_v1" "log_flood" {
     template {
       metadata {
         labels = { app = "log-flood" }
+        annotations = {
+          (local.cpu_cycle_script_annotation) = sha256(kubernetes_config_map_v1.log_flood.data["flood.py"])
+        }
       }
       spec {
         service_account_name            = kubernetes_service_account_v1.log_flood.metadata[0].name
@@ -3515,4 +3520,9 @@ resource "kubernetes_deployment_v1" "log_flood" {
 
   # Presence is the apply's, state the scan's: see cache-on-emptydir.
   wait_for_rollout = false
+
+  depends_on = [
+    kubernetes_role_binding_v1.log_flood,
+    kubernetes_network_policy_v1.log_flood_apiserver_egress,
+  ]
 }

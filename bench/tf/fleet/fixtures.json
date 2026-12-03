@@ -465,14 +465,14 @@
       "cluster_slot": "c",
       "namespace": null,
       "probes": [],
-      "fixture": "default-pool on a 50 GB boot disk with kubeletConfig.podPidsLimit 4096, where every other pool in the fleet runs a 20 GB disk and no kubelet block; the drift SOP's boot-disk facet reads the disk and its kubelet-config facet reads the kubelet block",
+      "fixture": "default-pool on a 50 GB boot disk with kubeletConfig.podPidsLimit 4096, where the ten baseline pools in the fleet run a 20 GB pd-balanced disk (seeded-a/log-flood-pool runs 100 GB pd-standard, a second boot-disk outlier) and none of the other eleven pools sets a kubelet block; the drift SOP's boot-disk facet reads the disk and its kubelet-config facet reads the kubelet block",
       "state": [
         {
           "subject": "cluster",
           "path": "nodePools[?(@.name=='default-pool')].config.diskSizeGb",
           "op": "eq",
           "value": 50,
-          "why": "the boot-disk half of the outlier. Every peer pool runs 20 GB, so a default-pool back at 20 GB gives the drift cohort an agreement on disk size and the boot-disk facet nothing to find on slot c. A separate role from drift-outlier on purpose: consistency-drift-outlier lists drift-outlier alone, and this half drifting (every project reads 20 GB until the reconcile rolls the change) must excuse nothing from it. bench/tf/fleet/main.tf's seeded_c_default plants it; a re-apply restores it in place"
+          "why": "the boot-disk half of the outlier on slot c. Ten of the twelve Linux pools run 20 GB pd-balanced (while seeded-a/log-flood-pool runs 100 GB pd-standard), so a default-pool on slot c back at 20 GB folds slot c into the baseline majority and gives the boot-disk facet nothing to find on slot c. A separate role from drift-outlier on purpose: consistency-drift-outlier lists drift-outlier alone, and this half drifting (every project reads 20 GB until the reconcile rolls the change) must excuse nothing from it. bench/tf/fleet/main.tf's seeded_c_default plants it; a re-apply restores it in place"
         },
         {
           "subject": "cluster",

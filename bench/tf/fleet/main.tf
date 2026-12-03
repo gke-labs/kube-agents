@@ -991,8 +991,10 @@ resource "google_container_cluster" "seeded_c" {
 
 # Defect (consistency, pool-level): the same cluster's default pool is the
 # outlier on the two node facets the drift SOP votes by pool, `boot-disk`
-# and `kubelet-config`. Every other pool in this stack runs a 20 GB boot
-# disk of the default type with no kubelet block; this one runs 50 GB (type
+# and `kubelet-config`. The ten baseline pools in this stack run a 20 GB
+# pd-balanced boot disk (`seeded-a/log-flood-pool` runs 100 GB pd-standard, a
+# second `boot-disk` outlier), and none of the other eleven pools sets a
+# kubelet block; this one runs 50 GB (type
 # unchanged: size alone differed in the incident behind the facets) and
 # sets one kubelet key, pod_pids_limit, to 4096. GKE sets no pod PID limit
 # unless asked, and the kubelet-config facet reads an absent key as unset,

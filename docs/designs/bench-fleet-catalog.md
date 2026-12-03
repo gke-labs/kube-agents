@@ -101,7 +101,7 @@ catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized
 majority `drift-outlier` is measured against, and `declared-no-notifications-cluster` asserts
 slot `c`'s missing upgrade notifications and the declared-intent note. Most in-cluster
 fixtures are on slot `a`, across the seventeen seeded namespaces `seeded-debug`,
-`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults` and `seeded-scaled-zero`, plus both
+`seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults` and `seeded-scaled-zero`, plus the
 defect node pools, the declared zonal pool and the two pools that name a missing reservation. Slot `c` is the configuration outlier, on its control plane and on its default
 pool, and since the ComputeClass fixtures (`defects-c.tf`) also the one cluster whose only pool
 carries a compute-class label: ComputeClass `general-ccc` over the labelled, untainted default pool,
@@ -154,7 +154,7 @@ its roles are never published.
 | `orphan-snapshot`                   | project | 91  | `orphan-snap-<prefix>`, the second snapshot of the same disk, undeclared: the control the compute audit keeps filing beside the declared one                                                                                                                                                                                                                                                                 |
 | `version-laggard`                   | b       | 0   | Control plane one minor behind the REGULAR channel default                                                                                                                                                                                                                                                                                                                                                   |
 | `drift-outlier`                     | c       | 1   | Master authorized networks absent, where a, b and d carry an open block                                                                                                                                                                                                                                                                                                                                      |
-| `drift-pool-outlier`                | c       | 1   | `default-pool` on a 50 GB boot disk with `kubeletConfig.podPidsLimit` 4096, where every other pool runs 20 GB and no kubelet block; the drift SOP's `boot-disk` facet reads the disk and its `kubelet-config` facet reads the kubelet block                                                                                                                                                                  |
+| `drift-pool-outlier`                | c       | 1   | `default-pool` on a 50 GB boot disk with `kubeletConfig.podPidsLimit` 4096, where the ten baseline pools run 20 GB `pd-balanced` (`seeded-a/log-flood-pool` runs 100 GB `pd-standard`, a second `boot-disk` outlier) and none of the other eleven pools sets a kubelet block; the drift SOP's `boot-disk` facet reads the disk and its `kubelet-config` facet reads the kubelet block                        |
 | `untargeted-compute-class-workload` | c       | 0   | `app-worker-a`, three replicas, no compute-class nodeSelector or affinity, in `seeded-compute-class`, on the cluster whose only untainted pool carries the class label; the pods run                                                                                                                                                                                                                         |
 | `compute-class-affinity-workload`   | c       | 0   | `app-worker-b`, the class named only in a required nodeAffinity term: a targeted control, no defect                                                                                                                                                                                                                                                                                                          |
 | `compute-class-toleration-workload` | c       | 0   | `batch-worker-a`, nodeSelector on the class with a toleration that names key, value and effect and no operator (GKE adds its own `Equal` toleration: no defect); the pool carries no taint, so the pod runs                                                                                                                                                                                                  |
@@ -211,11 +211,12 @@ Two things about this vocabulary are worth knowing before it confuses someone, b
 neither is going to be obvious from a slug.
 
 **A role slug is not the `seeded-role` label.** `bench/tf/fleet/main.tf` carries
-`seeded-role=pinned-inference` on the pinned pool's node label and taint, and
+`seeded-role=pinned-inference` on the pinned pool's node label and taint,
 `seeded-role=idle-batch` on the idle pool's taint, `seeded-role=declared-zonal` on the declared
-zonal pool's, `seeded-role=missing-reservation` on the reservation pool's, and
-`bench/tf/fleet/defects-b.tf` `seeded-role=no-surge` on the no-surge pool's — so
-five of the roles are called one thing by the catalogue and another by the Terraform that plants
+zonal pool's, `seeded-role=missing-reservation` and `seeded-role=missing-reservation-autoscaled`
+on the reservation pools', `seeded-role=boot-disk-log-flood` on `log-flood-pool`'s label and
+taint, and `bench/tf/fleet/defects-b.tf` `seeded-role=no-surge` on the no-surge pool's — so
+several roles are called one thing by the catalogue and another by the Terraform that plants
 them. They are
 different mechanisms and both are load-bearing: the label and taint are scheduling
 constraints that keep other workloads off those pools, and the role slug is what the
