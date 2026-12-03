@@ -4067,6 +4067,13 @@ SHADOW_STREAM_KEY = "shadow_stream"
 SHADOW_SUMMARY_KEY = "shadow_summary"
 # The run record's mark that `start` began a shadow run.
 RUN_RECORD_SHADOW_KEY = "shadow"
+# `start --search-delegated` (#7950): the run's declared-intent search is not
+# the harness's own. A fleet-audit profile task's credential reads no
+# repository, so the search runs elsewhere, and this run's record says so:
+# `searched` is empty, the record carries this key, and `finish` withholds
+# every repository's postures until a search result is joined.
+SEARCH_DELEGATED_FLAG = "--search-delegated"
+RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 # What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
 # as one, so a spelling the runtime didn't mean as false can't publish live.
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
@@ -20138,6 +20145,7 @@ def write_run_record(
     sources: list[dict] | None = None,
     decision: LedgerDecision | None = None,
     shadow: bool = False,
+    search_delegated: bool = False,
 ) -> str:
     """Record which repositories this run's declared-intent step must search.
 
@@ -20172,6 +20180,7 @@ def write_run_record(
                 RUN_RECORD_SOURCES_KEY: list(sources or []),
                 RUN_RECORD_STARTED_KEY: datetime.now(timezone.utc).strftime(RUN_TIMESTAMP_FORMAT),
                 **({RUN_RECORD_SHADOW_KEY: True} if shadow else {}),
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 **(
                     {
                         RUN_RECORD_UNREACHABLE_KEY: {"repo": unreachable[0], "reason": unreachable[1]},
@@ -23929,6 +23938,12 @@ def handle_start(args: argparse.Namespace) -> None:
     shadow = shadow_mode(args, "start")
     if shadow and getattr(args, "repo", None):
         raise ValidationError(f"--repo: a shadow run ({STORE_ONLY_FLAG}) publishes to no repository.")
+    if getattr(args, "search_delegated", False) and not shadow:
+        # A live run's search is the harness's own: a live run that skipped it
+        # would withhold every declarable posture from a published report.
+        raise ValidationError(
+            f"{SEARCH_DELEGATED_FLAG}: only a shadow run ({STORE_ONLY_FLAG}) hands its declared-intent search elsewhere."
+        )
     run_id = new_run_id()
     claim_in_flight(audit_id, run_id)
     try:
@@ -24039,12 +24054,26 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # `.kube-agents/intent.yaml` names, and each one read completely recorded
     # as `owner/name@sha`. Nothing in it raises; a repository it could not
     # read is left out and `finish` withholds that repository's postures.
-    declarations, searched, sources = discover_declarations(
-        audit_id, repo, root, context_entries
-    )
+    #
+    # With --search-delegated nothing is read here: the run's credential reads
+    # no repository, and the record says the search is owed by another task.
+    search_delegated = bool(getattr(args, "search_delegated", False))
+    if search_delegated:
+        declarations, searched, sources = [], [], []
+    else:
+        declarations, searched, sources = discover_declarations(
+            audit_id, repo, root, context_entries
+        )
     declarations_path = write_declarations(audit_id, repo, declarations)
     write_run_record(
-        audit_id, repo, context, searched=searched, sources=sources, decision=decision, shadow=shadow
+        audit_id,
+        repo,
+        context,
+        searched=searched,
+        sources=sources,
+        decision=decision,
+        shadow=shadow,
+        search_delegated=search_delegated,
     )
 
     print(
@@ -24121,6 +24150,9 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
                 # itself.
                 DECLARED_INTENT_SEARCHED_KEY: searched,
                 DECLARED_INTENT_SOURCES_KEY: sources,
+                # Said outright, so a worker never reads the empty `searched`
+                # above as a search that found nothing to read.
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 # The complement, as `{repo, ref}`: what the worker copies
                 # itself, at the branch the entry pins. Printed because the
                 # pin appears nowhere else the worker can read — `context_repos`
@@ -29604,6 +29636,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "A shadow run: no forge, ledger or chat; finish keeps the report in the "
             f"store alone. Required when {SHADOW_TASK_ENV}=true, refused when it is false."
+        ),
+    )
+    start_parser.add_argument(
+        SEARCH_DELEGATED_FLAG,
+        dest="search_delegated",
+        action="store_true",
+        help=(
+            "The declared-intent search runs in another task: start reads no repository and its "
+            "record says the search is owed, so finish withholds every declarable posture until a "
+            f"search result is joined. Shadow runs ({STORE_ONLY_FLAG}) only."
         ),
     )
 

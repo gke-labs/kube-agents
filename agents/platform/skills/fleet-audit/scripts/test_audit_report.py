@@ -36827,6 +36827,46 @@ class TestShadowRun(BaseTestCase):
         with patch.object(audit_report, "resolve_repo_or_no_forge", side_effect=audit_report.NoGitOpsRepo("several")):
             self.assertEqual(audit_report.shadow_store_repo(AUDIT), audit_report.NO_FORGE_REPO)
 
+    def test_a_delegated_search_start_reads_no_repository_and_records_the_search_owed(self):
+        # A fleet-audit profile task's credential reads no repository (#7950):
+        # its start searches nothing, and its record and output say the
+        # search is owed by another task, so finish withholds rather than
+        # reading an empty `searched` as a search that found nothing.
+        with patch.object(audit_report, "discover_declarations") as discover:
+            out = self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        discover.assert_not_called()
+        self.assertEqual(self.only_search_clones(), [])
+        self.assertTrue(out[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertEqual(out[audit_report.DECLARED_INTENT_SEARCHED_KEY], [])
+        self.assertIn("acme/gitops", out[audit_report.DECLARED_INTENT_REPOS_KEY])
+        raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
+        self.assertTrue(raw[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertEqual(raw[audit_report.RUN_RECORD_SEARCHED_KEY], [])
+        record = audit_report.read_run_record(AUDIT)
+        self.assertIsNotNone(record)
+        self.assertEqual(record[audit_report.RUN_RECORD_SEARCHED_KEY], [])
+        declarations = json.loads(Path(out[audit_report.DECLARATIONS_PATH_KEY]).read_text(encoding="utf-8"))
+        self.assertEqual(declarations[audit_report.DECLARATIONS_KEY], [])
+
+    def test_a_start_without_the_flag_still_searches(self):
+        with patch.object(audit_report, "discover_declarations", return_value=([], [], [])) as discover:
+            out = self.start(audit_report.STORE_ONLY_FLAG)
+        discover.assert_called_once()
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, out)
+        raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, raw)
+
+    def test_a_live_start_refuses_a_delegated_search(self):
+        # A live run's search is the harness's own; skipping it would withhold
+        # every declarable posture from a published report.
+        os.environ[audit_report.SHADOW_TASK_ENV] = "false"
+        with patch.object(audit_report, "discover_declarations") as discover:
+            code = self.run_main(["start", "--audit", AUDIT, audit_report.SEARCH_DELEGATED_FLAG])
+        self.assertNotEqual(code, 0)
+        self.assertIn(audit_report.SEARCH_DELEGATED_FLAG, self.err)
+        discover.assert_not_called()
+        self.assertFalse(Path(audit_report.run_record_path_for(AUDIT)).exists())
+
     def test_a_shadow_start_owes_the_gitops_repositorys_declared_intent_search(self):
         out = self.start(audit_report.STORE_ONLY_FLAG)
         self.assertIn("acme/gitops", out[audit_report.DECLARED_INTENT_REPOS_KEY])
