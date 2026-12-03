@@ -132,7 +132,9 @@ _REAL_AGENT_SHELL = harness._agent_shell
 def no_cluster_exec(monkeypatch) -> list[str]:
     """No test execs into an agent's pod through the harness.
     `KubeAgentsHarness.run` reads the pod's clock before each run, and after it
-    settles the cards: it reads their files and then deletes them. Each step
+    settles the cards: it reads their files and then deletes them. With
+    `KUBE_AGENTS_TIMING_FILE` set it also reads the front door's model time
+    once the run returns. Each step
     goes through `harness._agent_shell`, which starts `kubectl exec`. Each test
     gets a stand-in that answers as `_agent_shell` does when `kubectl` finds no
     cluster: with no text. Returns the scripts that would have run. A test of

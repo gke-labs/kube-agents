@@ -21,3 +21,6 @@ alert-history-overnight-from-ledger
 cron-run-output-answered-from-saved-run
 # Added 2026-12-02 when the case joined the nightly: the shortest chain then.
 obtainability-pdb-overlapping-broad-budget
+# nap-multifamily-node-affinity (#2566): per-run NAP Standard cluster plus full
+# stockout audit, 1200s, into the shortest chain at the time.
+nap-multifamily-node-affinity

@@ -253,6 +253,6 @@ one, its task credential, both read from their files on every request. It
 refuses any URL outside the broker's own `/v1/mcp/` route and follows no
 redirect. That is defence in depth: what keeps the credentials in the pod is
 the profile namespace's NetworkPolicy, which lets a worker reach only DNS, the
-bus, LiteLLM and the broker, since a model with a shell can read the token
+bus, LiteLLM and the broker (and kube-proxy once it admits profile workers), since a model with a shell can read the token
 files itself. The broker's `mcp_policy` still decides what a profile
 worker may call.
