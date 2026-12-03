@@ -597,6 +597,32 @@ SIMILAR_FILES_KEY = "similar_files"
 # content is written `...\nINVENTORY.md`, with a word character before it.
 DROPPED_FILE_BEFORE = r"(?:(?<![\w.-])|(?<=\\[ntr]))"
 DROPPED_FILE_AFTER = r"(?![\w-]|\.\w)"
+# The fleet audit's `start` finds the stream's ledger by label (audit_report.py
+# `_open_ledgers_labelled`, logged `[FLEET-AUDIT] forge issue-list <repo>`) and,
+# when that listing comes back empty, reads the ledgers the report store
+# remembers, highest first, until one is open and labelled or a read fails
+# (`_ledger_the_listing_left_out`), logging
+# `[FLEET-AUDIT] forge issue-view <repo> #<n>` for each. The numbers, and how many
+# there are, come from the install's run history, so they differ between
+# otherwise identical runs. What the reads found stays in the key: the output's
+# `issue` field, the "left out #<n>" WARNING, a `FAILED:` line and "could not
+# read #<n>". So the run of `issue-view` log lines straight after an
+# `issue-list` log line for the same repository is dropped from the key (the
+# forwarded request is unchanged); any other `issue-view` line stays. A number
+# only those lines held is never served: an answer that holds it with no digit
+# beside it is not saved (Mapping.answer_repeats_bare_number). A number the
+# rest of the text keeps as a ledger (`#<n>`, or `"issue": <n>`: the found
+# ledger's) is keyed there and stays allowed.
+FLEET_AUDIT_LOG_PREFIX = r"(?:\[[^\]\n\\]*\] )?\[FLEET-AUDIT\] "
+FLEET_AUDIT_REPO = r"[\w.⟦⟧-]+/[\w.⟦⟧-]+"
+LEDGER_PROBE_RUN_RE = re.compile(
+    r"(?m)^(" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-list (" + FLEET_AUDIT_REPO + r"))"
+    r"((?:\n" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-view \2 #\d+)+)$")
+LEDGER_PROBE_NUMBER_RE = re.compile(r"#(\d+)$", re.M)
+LEDGER_PROBE_MARKER = "[FLEET-AUDIT] forge issue-view"
+# How the kept text names a ledger: `#<n>`, or the output's `issue` field
+# (its quotes may be backslash-escaped). The number follows.
+LEDGER_KEPT_BEFORE = r'(?:#|\bissue\\*"\s*:\s*)'
 # The front door's kanban_create result carries `"queued": true, "queue":
 # {"running": N, "limit": M}` when the new card's class has no free dispatcher
 # slot at that moment, and neither key otherwise; being queued doesn't change the
@@ -982,6 +1008,9 @@ class Mapping:
     # Whether a kanban_create result the key dropped `queued` from was queued
     # (without_queue_fields), which an answer must not talk about.
     create_queued: bool = False
+    # Ledger numbers only the dropped fleet-audit probe lines held
+    # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
+    dropped_ledger_numbers: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1010,7 +1039,8 @@ class Mapping:
         return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued)
+                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
+                       set(self.dropped_ledger_numbers))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1222,6 +1252,9 @@ class Mapping:
                 return True
         # Any length, anywhere: `PR #175`, `pull/175` and `proposal view 175` all name it.
         for value in self.proposal_numbers:
+            if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
+                return True
+        for value in self.dropped_ledger_numbers:
             if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
                 return True
         return self.answer_repeats_dropped_count(text)
@@ -1451,6 +1484,7 @@ class Normalizer:
         self.mapping.dates |= other.dates
         self.mapping.today_dates |= other.today_dates
         self.mapping.proposal_numbers |= other.proposal_numbers
+        self.mapping.dropped_ledger_numbers |= other.dropped_ledger_numbers
 
     def note_counts(self, payload: Any, key: Optional[str] = None) -> None:
         """Every integer in a dropped event's payload, with the key it sat under (Mapping.answer_repeats_dropped_count)."""
@@ -1488,6 +1522,21 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+
+    def ledger_probes_dropped(self, text: str) -> str:
+        """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
+        if LEDGER_PROBE_MARKER not in text:
+            return text
+        numbers: Set[str] = set()
+
+        def drop(m: "re.Match[str]") -> str:
+            numbers.update(LEDGER_PROBE_NUMBER_RE.findall(m.group(3)))
+            return m.group(1)
+
+        kept = LEDGER_PROBE_RUN_RE.sub(drop, text)
+        self.mapping.dropped_ledger_numbers.update(
+            n for n in numbers if not re.search(LEDGER_KEPT_BEFORE + re.escape(n) + PROPOSAL_NUMBER_AFTER, kept))
+        return kept
 
     def beside(self, flag: bool, walk: Callable[[], Any]) -> Any:
         """Run `walk` with time_beside also set when `flag` is, then restore the enclosing value.
@@ -1601,6 +1650,7 @@ class Normalizer:
         if strip:
             self.digest_guards(text)
             text = strip_recent_work(text)
+        text = self.ledger_probes_dropped(text)
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
