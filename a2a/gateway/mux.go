@@ -376,6 +376,28 @@ func (m *MultiAdapter) InboundVerified(conversation, messageID string, verified 
 	}
 }
 
+// ShortcutVerified routes a shortcut's verdict as InboundVerified routes
+// the others; a backend that does not take a shortcut's apart
+// (ShortcutVerifiedObserver) gets it as InboundVerified.
+func (m *MultiAdapter) ShortcutVerified(conversation, messageID, shortcutID string, verified bool) {
+	if a, err := m.pick(conversation); err == nil {
+		shortcutVerified(a, InboundMessage{Conversation: conversation, MessageID: messageID, ShortcutID: shortcutID}, verified)
+	}
+}
+
+// shortcutVerified hands a the verdict on a shortcut's turn: as its own
+// when a takes it apart (ShortcutVerifiedObserver), as any turn's when it
+// does not (VerifiedObserver).
+func shortcutVerified(a Adapter, msg InboundMessage, verified bool) {
+	if observer, ok := a.(ShortcutVerifiedObserver); ok {
+		observer.ShortcutVerified(msg.Conversation, msg.MessageID, msg.ShortcutID, verified)
+		return
+	}
+	if observer, ok := a.(VerifiedObserver); ok {
+		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
+	}
+}
+
 // The gateway finds TaskObserver and SessionLookupSink by type assertion on
 // the top of the adapter stack, and with a real chat backend the mux is that
 // top (or the primary under the inject door, which asserts on it in turn).

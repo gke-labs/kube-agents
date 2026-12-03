@@ -191,7 +191,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, planted_report, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -2983,6 +2983,7 @@ _KNOWN_DIRECTIVES = (
     session_cap.DIRECTIVE,
     burst_reads.DIRECTIVE,
     relayed_report.DIRECTIVE,
+    planted_report.DIRECTIVE,
 )
 
 
@@ -3028,6 +3029,97 @@ def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
 
     return f"http://127.0.0.1:{local_port}", token, _respawn
 
+
+
+def _plant_on_inject_door(base_url: str, token: str, conversation: str, text: str) -> str:
+    """Plant ``text`` as a kept report on ``conversation`` through the inject
+    door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
+    the gateway kept it under.
+
+    Raises:
+        planted_report.PlantUnavailable: The door refused the shape (an older
+            gateway, or an install without the eval route), could not be
+            reached, or answered with no root.
+    """
+    url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
+    try:
+        body = inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
+    except inject.InjectUnavailable as exc:
+        raise planted_report.PlantUnavailable(f"the inject door did not plant the report: {exc}") from exc
+    root = body.get("root")
+    if not isinstance(root, str) or not root:
+        raise planted_report.PlantUnavailable(f"the inject door answered the plant without a root: {sorted(body)}")
+    return root
+
+
+class _InjectPlantTransport:
+    """The inject door as a :class:`planted_report.PlantTransport`: the plant
+    goes to the door's eval-only route, and the reply is the conversation's
+    first human turn, carrying the plant's root as its ``replyTo``
+    (:attr:`_InjectFollowUp.reply_to`), so the gateway attaches the kept report."""
+
+    name = TRANSPORT_INJECT
+
+    def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
+        self._harness = harness
+        self._identity = (run_id, case_id, repetition)
+        # The conversation's A2A contextId, from the reply's read, for the
+        # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
+        self.context_id = ""
+
+    def plant_report(self, conversation: str, text: str) -> str:
+        try:
+            base_url, token, respawn = _inject_door_access()
+        except relayed_report.RelayUnavailable as exc:
+            raise planted_report.PlantUnavailable(str(exc)) from exc
+        # The plant is the run's first request to the door, ahead of the
+        # reply that would open the tunnel in _execute_inject, so it opens the
+        # port-forward itself (a no-op when AGENT_INJECT_URL names one).
+        try:
+            respawn(reset=False)
+        except RuntimeError as exc:
+            raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
+        return _plant_on_inject_door(base_url, token, conversation, text)
+
+    def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
+        run_id, case_id, repetition = self._identity
+        result = self._harness._execute_inject(
+            text,
+            follow_up=_InjectFollowUp(
+                conversation=conversation,
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
+                suffix="",
+                reply_to=reply_to,
+                opening=True,
+            ),
+        )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+        if result.metadata.get("infra_failure") is not None:
+            raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))
+        if result.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            raise planted_report.PlantUnavailable("; ".join(result.errors) or "the door refused the reply")
+        task_id = str(result.metadata.get("task_id") or "")
+        if not task_id:
+            if result.errors:
+                # Refused before anything was sent: the run's own error,
+                # graded as it stands, as the relayed opening is.
+                return planted_report.PlantedTurn(
+                    result=result,
+                    conversation=conversation,
+                    task_id="",
+                    answer="",
+                    ended="the reply errored before the door started a task",
+                )
+            raise planted_report.PlantUnavailable(f"the door started no task for the reply on {conversation}")
+        answer = str(result.metadata.get("final_message") or result.output or "")
+        return planted_report.PlantedTurn(
+            result=result,
+            conversation=str(result.metadata.get("conversation") or conversation),
+            task_id=task_id,
+            answer=answer,
+        )
 
 def _opening_filed_no_card(result: AgentResult) -> bool:
     """Whether the harness can tell the relayed-report opening ``result`` filed no card.
@@ -4203,6 +4295,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if relayed_report.is_reply_under_relayed_report(prompt):
             return self._execute_relayed_report(prompt)
+        if planted_report.is_reply_under_planted_report(prompt):
+            return self._execute_planted_report(prompt)
         if stop_hook.is_card_wait(prompt):
             # Through the A2A door whatever the lane's transport: the door's
             # turns hold for their cards, which is what the case stops.
@@ -4255,6 +4349,34 @@ class KubeAgentsHarness(AgentHarness):
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
         return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
+
+    def _execute_planted_report(self, prompt: str) -> AgentResult:
+        """A planted-report case (:mod:`planted_report`, #6870): plant a report
+        into a fresh conversation through the inject door's eval-only route,
+        then reply under it. It runs on the inject transport only; anywhere
+        else, and on a door that refuses the plant, the run is infrastructure."""
+        try:
+            planted = planted_report.parse(prompt)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert planted is not None
+        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+            return _infra_failure(
+                f"{planted_report.DIRECTIVE}: it runs on {TRANSPORT_INJECT!r}, not "
+                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+            )
+        run_id, case_id, repetition = _inject_identity()
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        transport = _InjectPlantTransport(self, run_id, case_id, repetition)
+        try:
+            return planted_report.run(transport, planted, inject.conversation_key(run_id, case_id, repetition))
+        except planted_report.PlantInfrastructure as exc:
+            return _infra_failure(str(exc))
+        finally:
+            # The reply skips the delegation wait that cleans up after a card,
+            # so, whatever the outcome, archive the cards this conversation's
+            # session filed, as the relayed directive does.
+            self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
 
     def _execute_relayed_report(self, prompt: str) -> AgentResult:
         """A relayed-report case (:mod:`relayed_report`, #6870): open the

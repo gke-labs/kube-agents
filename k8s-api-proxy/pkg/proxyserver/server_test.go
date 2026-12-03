@@ -176,6 +176,49 @@ func TestRegisterFlagsReadsBridgeEnvVars(t *testing.T) {
 	}
 }
 
+func TestParseFlagsRedactsSecretsByDefault(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		unset bool
+		want  bool
+	}{
+		{name: "unset", unset: true, want: true},
+		{name: "empty", value: "", want: true},
+		{name: "whitespace", value: "  ", want: true},
+		{name: "unparseable", value: "maybe", want: true},
+		{name: "off spelled oddly", value: "off", want: true},
+		{name: "numeric two", value: "2", want: true},
+		{name: "true", value: "true", want: true},
+		{name: "explicit false", value: "false", want: false},
+		{name: "explicit zero", value: "0", want: false},
+		{name: "explicit no", value: "NO", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProxyEnv(t)
+			t.Setenv(redactSecretsEnv, tc.value)
+			if tc.unset {
+				if err := os.Unsetenv(redactSecretsEnv); err != nil {
+					t.Fatalf("Unsetenv: %v", err)
+				}
+			}
+			cfg := parseTestFlags(t)
+			if cfg.redactSecrets != tc.want {
+				t.Errorf("%s=%q (unset=%v): redactSecrets = %v, want %v", redactSecretsEnv, tc.value, tc.unset, cfg.redactSecrets, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseFlagsRedactSecretsFlagOverridesEnv(t *testing.T) {
+	clearProxyEnv(t)
+	t.Setenv(redactSecretsEnv, "false")
+	if cfg := parseTestFlags(t, "--redact-secrets=true"); !cfg.redactSecrets {
+		t.Error("--redact-secrets=true with env false: redactSecrets = false, want true")
+	}
+}
+
 func TestParseFlagsTracksExplicitListenAddrForAuthModeNone(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 
