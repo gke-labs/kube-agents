@@ -180,7 +180,7 @@ class AgeTest(unittest.TestCase):
 
     def test_last_seen_column(self):
         table = "LAST SEEN   TYPE      REASON\n12m         Warning   BackOff\n"
-        self.assertEqual(norm(table), "LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧    Warning   BackOff\n")
+        self.assertEqual(norm(table), "⟦⟧ LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧    Warning   BackOff\n")
 
     def test_describe_events_age_column(self):
         table = (
@@ -285,7 +285,7 @@ class TablePaddingTest(unittest.TestCase):
     def test_columns_are_padded_to_the_normalized_cells(self):
         self.assertEqual(
             norm("NAME    IP            NODE\nweb-1   10.4.13.170   n1\n"),
-            "NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1\n",
+            "⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1\n",
         )
 
     def test_cell_text_stays_distinct(self):
@@ -321,7 +321,7 @@ class TablePaddingTest(unittest.TestCase):
         )
         self.assertEqual(
             norm(table),
-            "  Type      Reason    Age        From      Message\n"
+            "⟦⟧   Type      Reason    Age        From      Message\n"
             "  ----      ------    ----       ----      -------\n"
             "  Warning   BackOff   ⟦AGEm_1⟧   kubelet   Back-off  restarting ⟦IP_1⟧",
         )
@@ -336,7 +336,7 @@ class TablePaddingTest(unittest.TestCase):
     def test_an_all_caps_letter_row_is_read_against_the_header_above(self):
         self.assertNotEqual(norm("NAME   A   B\nX          Z\ny          w"), norm("NAME   A   B\nX      Z\ny      w"))
         out = norm("NAME    IP            NODE\nWEB-A   NONE          N-B\nweb-2   10.4.13.170   n2")
-        self.assertEqual(out, "NAME    IP       NODE\nWEB-A   NONE     N-B\nweb-2   ⟦IP_1⟧   n2")
+        self.assertEqual(out, "⟦⟧ NAME    IP       NODE\nWEB-A   NONE     N-B\nweb-2   ⟦IP_1⟧   n2")
 
     def test_a_numeric_line_is_not_a_header(self):
         self.assertNotEqual(norm("TOTAL      5\nweb        2"), norm("TOTAL   5\nweb     2"))
@@ -347,7 +347,7 @@ class TablePaddingTest(unittest.TestCase):
 
     def test_a_header_under_a_line_without_gaps_is_read(self):
         out = norm('  resourceVersion: ""\nNAME    IP            NODE\nweb-1   10.4.13.170   n1')
-        self.assertEqual(out, '  resourceVersion: ""\nNAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1')
+        self.assertEqual(out, '  resourceVersion: ""\n⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1')
 
     def test_a_header_alone_stays(self):
         self.assertEqual(norm("NAME      STATUS"), "NAME      STATUS")
@@ -366,6 +366,22 @@ class TablePaddingTest(unittest.TestCase):
         raw = "NAME   STATUS   MESSAGE\nab     Run      Back-off  x"
         text = "NAME   STATUS   MESSAGE\na  b   Run      Back-off  x"
         self.assertEqual(normalizer.realign_tables(raw, text), text)
+
+    def test_a_table_left_as_written_never_keys_like_a_re_padded_one(self):
+        # `b` has A blank and B `2   3`, so it stays as written; renamed, it reads
+        # like `a` re-padded (A `2`, B `3`) but for the marker.
+        a = "NAME         A   B\n10.4.1.170   2   3\nabcdefghij   x   y"
+        b = "NAME         A   B\n10.4.1.170       2   3\nabcdefghij   x   y"
+        self.assertNotEqual(norm(a), norm(b))
+        self.assertTrue(norm(a).startswith(normalizer.TABLE_MARKER))
+        self.assertFalse(norm(b).startswith(normalizer.TABLE_MARKER))
+
+    def test_the_marker_is_no_placeholder(self):
+        self.assertEqual(normalizer.PLACEHOLDER_RE.findall(normalizer.TABLE_MARKER), [])
+
+    def test_text_before_the_header_indent_leaves_the_table_as_written(self):
+        table = "  TYPE     REASON\nabWarning  BackOff"
+        self.assertEqual(norm(table), table)
 
     def test_whitespace_outside_tables_stays(self):
         text = "a  b    c\nnot  A  TABLE"
