@@ -208,6 +208,16 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -758,6 +768,64 @@ def progress_lines_last(text: str) -> str:
     if not rest:
         return text
     return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if DASH_RULE_RE.match(line) or not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    starts = [m.start() for m in HEADER_CELL_RE.finditer(line)]
+    return starts if len(starts) >= TABLE_MIN_COLUMNS else []
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip():
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def realign_tables(raw: str, text: str) -> str:
+    """Re-pad each table in `text` (`raw` normalized, line for line) to its normalized cells.
+
+    A table is a header line and the lines after it up to a blank line or the
+    next header; it is left as it is unless every line fits the header's
+    column starts in `raw` (row_fits) and splits into as many cells in `text`.
+    Only the spaces between cells change, so which cell a value sits in stays.
+    """
+    raw_lines = raw.split("\n")
+    lines = text.split("\n")
+    if len(raw_lines) != len(lines):
+        return text
+    index = 0
+    while index < len(raw_lines):
+        starts = table_header_starts(raw_lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(raw_lines) and raw_lines[end].strip() and not table_header_starts(raw_lines[end]):
+            end += 1
+        rows = range(index, end)
+        indent = starts[0]
+        if all(row_fits(raw_lines[k], starts) and not lines[k][:indent].strip() for k in rows):
+            cells = [TABLE_CELL_GAP_RE.split(lines[k][indent:].rstrip(), maxsplit=len(starts) - 1) for k in rows]
+            if all(len(row) == len(starts) for row in cells):
+                widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+                for k, row in zip(rows, cells):
+                    lines[k] = " " * indent + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        index = end
+    return "\n".join(lines)
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -1648,7 +1716,8 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1658,6 +1727,7 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        raw = text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1679,7 +1749,7 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        return realign_tables(raw, text)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""

@@ -180,7 +180,7 @@ class AgeTest(unittest.TestCase):
 
     def test_last_seen_column(self):
         table = "LAST SEEN   TYPE      REASON\n12m         Warning   BackOff\n"
-        self.assertEqual(norm(table), "LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧         Warning   BackOff\n")
+        self.assertEqual(norm(table), "LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧    Warning   BackOff\n")
 
     def test_describe_events_age_column(self):
         table = (
@@ -266,6 +266,69 @@ class AgeColumnTest(unittest.TestCase):
         out = norm("\n".join((header, row, line)))
         self.assertIn('"uid":"⟦UID_1⟧"', out)
         self.assertRegex(out, r"⟦AGEm_\d+⟧")
+
+
+class TablePaddingTest(unittest.TestCase):
+    HEADER = "NAME                                READY   STATUS    RESTARTS   AGE   IP{ip_pad}NODE                                      NOMINATED NODE   READINESS GATES"
+    ROW = "checkout-gateway-568bd768b4-{pod}   1/1     Running   {restarts}{restart_pad}37d   {ip}   gke-seeded-a-default-pool-6ce9d765-4dbf   <none>           <none>"
+
+    def wide(self, ip, pod="g7vgx", restarts="0"):
+        width = max(len("IP"), len(ip)) + 3
+        restart_width = max(len("RESTARTS"), len(restarts)) + 3
+        header = self.HEADER.replace("RESTARTS   ", "RESTARTS".ljust(restart_width)).format(ip_pad=" " * (width - len("IP")))
+        row = self.ROW.format(pod=pod, ip=ip, restarts=restarts, restart_pad=" " * (restart_width - len(restarts)))
+        return header + "\n" + row
+
+    def test_ips_of_different_lengths_key_alike(self):
+        self.assertEqual(norm(self.wide("10.4.4.17")), norm(self.wide("10.4.13.170")))
+
+    def test_columns_are_padded_to_the_normalized_cells(self):
+        self.assertEqual(
+            norm("NAME    IP            NODE\nweb-1   10.4.13.170   n1\n"),
+            "NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1\n",
+        )
+
+    def test_cell_text_stays_distinct(self):
+        self.assertNotEqual(norm(self.wide("10.4.4.17", restarts="0")), norm(self.wide("10.4.4.17", restarts="1")))
+        self.assertNotEqual(norm(self.wide("10.4.4.17", pod="g7vgx")), norm(self.wide("10.4.4.17", pod="hbwvd")).replace("POD_1", "POD_2"))
+
+    def test_restarts_with_a_space_inside_realign(self):
+        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (9m ago)")))
+
+    def test_a_blank_cell_leaves_the_table_as_written(self):
+        # Which column is blank is the information: re-splitting on gaps would shift cells left.
+        table = "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   10.4.13.170   443"
+        self.assertEqual(norm(table), "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   ⟦IP_1⟧   443")
+
+    def test_a_blank_cell_beside_a_spaced_message_leaves_the_table_as_written(self):
+        # Split on gaps, this row has three cells too, with `Back-off` moved under STATUS.
+        table = "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting 10.4.13.170"
+        self.assertEqual(norm(table), "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting ⟦IP_1⟧")
+
+    def test_a_row_off_the_header_columns_leaves_the_table_as_written(self):
+        table = "NAME   STATUS   IP\nweb  1 Running   10.4.13.170"
+        self.assertEqual(norm(table), "NAME   STATUS   IP\nweb  1 Running   ⟦IP_1⟧")
+
+    def test_a_line_after_the_table_that_is_not_a_row_leaves_it_as_written(self):
+        table = "NAME   IP\nweb    10.4.13.170\nerror: something went wrong"
+        self.assertEqual(norm(table), "NAME   IP\nweb    ⟦IP_1⟧\nerror: something went wrong")
+
+    def test_describe_events_keep_their_indent_and_message(self):
+        table = (
+            "  Type     Reason   Age   From     Message\n"
+            "  ----     ------   ----  ----     -------\n"
+            "  Warning  BackOff  2m    kubelet  Back-off  restarting 10.4.13.170"
+        )
+        self.assertEqual(
+            norm(table),
+            "  Type      Reason    Age        From      Message\n"
+            "  ----      ------    ----       ----      -------\n"
+            "  Warning   BackOff   ⟦AGEm_1⟧   kubelet   Back-off  restarting ⟦IP_1⟧",
+        )
+
+    def test_whitespace_outside_tables_stays(self):
+        text = "a  b    c\nnot  A  TABLE"
+        self.assertEqual(norm(text), text)
 
 
 class TimeOccurrenceTest(unittest.TestCase):
