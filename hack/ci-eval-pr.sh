@@ -5330,6 +5330,9 @@ unit_cost_hint() {
     upgrades-retrospective-failclosed-webhook | upgrades-retrospective-multi-process-container) echo 600 ;;
     upgrades-retrospective-network-policy-enforcement | upgrades-retrospective-stale-client-skew) echo 600 ;;
     upgrades-retrospective-log-volume-gate | upgrades-rollout-family-held-by-canary-gate) echo 600 ;;
+    # Stockout-prevention §3.16 (#2566): per-run one-node NAP-enabled Standard
+    # cluster create/destroy (~6-8 min) plus full stockout audit (~3-4 min).
+    tpu-nap-limit-unset) echo 1200 ;;
     *) echo 200 ;;
   esac
 }

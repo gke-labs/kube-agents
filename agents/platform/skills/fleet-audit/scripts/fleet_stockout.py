@@ -7,19 +7,19 @@ which `audit_report.py finish --manifest-file` cross-checks the published
 document against; the checks it runs are defined in
 governance/stockout_prevention_sop.md.
 
-**All sixteen checks are converted.** Fourteen read structures this repository's
+**All seventeen checks are converted.** Fifteen read structures this repository's
 other collectors already read with confidence — a `ComputeClass`/`Deployment`/
 `StatefulSet`/`StorageClass`/`Node` dump, a separate chunked `CapacityBuffer`
-read (`capacitybuffers.autoscaling.x-k8s.io`), the node pools (the discovery
-`clusters list` item's `nodePools`, else `gcloud container node-pools list`),
-`gcloud compute reservations list`, `gcloud compute regions describe
---format=json(quotas)`: `ccc-missing-fallbacks`, `ccc-no-ondemand-floor`,
-`ccc-large-vm-scarcity`, `ccc-priority-starvation`,
-`ccc-mixed-disk-generations`, `ccc-hyperdisk-incompatible`,
-`ccc-unbacked-manual-fallback`, `capacity-buffer-not-ready`,
-`quota-exhaustion-risk`, `single-zone-nodepool`, `reservation-mismatch-risk`,
-`dangling-compute-class`, `gpu-pool-missing-taint`,
-`nap-multifamily-node-affinity`.
+read (`capacitybuffers.autoscaling.x-k8s.io`), the cluster listing's
+`autoscaling.resourceLimits`, the node pools (the discovery `clusters list`
+item's `nodePools`, else `gcloud container node-pools list`), `gcloud compute
+reservations list`, `gcloud compute regions describe --format=json(quotas)`:
+`ccc-missing-fallbacks`, `ccc-no-ondemand-floor`, `ccc-large-vm-scarcity`,
+`ccc-priority-starvation`, `ccc-mixed-disk-generations`,
+`ccc-hyperdisk-incompatible`, `ccc-unbacked-manual-fallback`,
+`capacity-buffer-not-ready`, `quota-exhaustion-risk`, `single-zone-nodepool`,
+`reservation-mismatch-risk`, `dangling-compute-class`, `gpu-pool-missing-taint`,
+`nap-multifamily-node-affinity`, `tpu-nap-limit-unset`.
 
 The other two — `spot-scarcity-risk`, off the beta Spot capacity-advice API
 (`gcloud beta compute advice capacity-history`), and
@@ -385,6 +385,98 @@ NAP_MULTIFAMILY_EXCERPT = (
     "required nodeAffinity lists multiple {label} values ({values}) on a NAP-enabled "
     "Standard cluster without selecting a ComputeClass"
 )
+# §3.17: Standard cluster with cluster-level NAP enabled where a direct TPU
+# workload lacks a sufficient NAP TPU resource limit, or an auto-creating TPU
+# ComputeClass has an explicit NAP TPU resource limit set below its slice size.
+TPU_NAP_LIMIT_UNSET = "tpu-nap-limit-unset"
+CLUSTER_LIST_FORMAT = (
+    "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,"
+    "autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,"
+    "autoscaling.resourceLimits,addonsConfig.configConnectorConfig.enabled,"
+    "resourceLabels,nodePools)"
+)
+TPU_RESOURCE = "google.com/tpu"
+TPU_ACCELERATOR_LABEL = "cloud.google.com/gke-tpu-accelerator"
+TPU_TOPOLOGY_LABEL = "cloud.google.com/gke-tpu-topology"
+RESTART_POLICY_ALWAYS = "Always"
+# Canonical GCE TPU machine-type prefix -> GKE `cloud.google.com/gke-tpu-accelerator`
+# / NAP `autoscaling.resourceLimits[].resourceType` identifier. Live `Node`
+# labels take precedence; this map is the fallback for scaled-to-zero TPU pools.
+TPU_MACHINE_PREFIX_TO_TYPE: dict[str, str] = {
+    "ct3": "tpu-v3-device",
+    "ct3p": "tpu-v3-slice",
+    "ct4l": "tpu-v4-lite-device",
+    "ct4p": "tpu-v4-podslice",
+    "ct5l": "tpu-v5-lite-device",
+    "ct5lp": "tpu-v5-lite-podslice",
+    "ct5p": "tpu-v5p-slice",
+    "ct6e": "tpu-v6e-slice",
+    "tpu7x": "tpu7x",
+    "tpu7": "tpu7",
+}
+# Default single-host slice topology implied when a scaled-to-zero TPU node pool
+# omits `placementPolicy.tpuTopology`, keyed by `(tpu_type, chips_per_node)`.
+TPU_SINGLE_HOST_TOPOLOGIES: dict[tuple[str, int], str] = {
+    ("tpu-v4-podslice", 4): "2x2x1",
+    ("tpu-v5-lite-podslice", 1): "1x1",
+    ("tpu-v5-lite-podslice", 4): "2x2",
+    ("tpu-v5-lite-podslice", 8): "2x4",
+    ("tpu-v5-lite-device", 1): "1x1",
+    ("tpu-v5-lite-device", 4): "2x2",
+    ("tpu-v5-lite-device", 8): "2x4",
+    ("tpu-v5p-slice", 4): "2x2x1",
+    ("tpu-v6e-slice", 1): "1x1",
+    ("tpu-v6e-slice", 4): "2x2",
+    ("tpu-v6e-slice", 8): "2x4",
+    ("tpu7x", 4): "2x2x1",
+}
+TPU_MACHINE_CHIPS_RE = re.compile(r"-(\d+)t$")
+TPU_TOPOLOGY_DELIMITER = "x"
+TPU_TOPOLOGY_DIM_RE = re.compile(r"^[1-9]\d*$")
+TPU_TOPOLOGY_MIN_DIMS = 2
+TPU_NAP_LIMIT_SEVERITY = "major"
+TPU_NAP_LIMIT_IMPACT = (
+    "Node Auto-Provisioning cannot create a TPU node pool for this workload or "
+    "ComputeClass because the cluster's `autoscaling.resourceLimits` omits the "
+    "requested TPU type or caps its maximum below the required chip count, "
+    "leaving TPU pods Pending."
+)
+TPU_NAP_AUTOPILOT_REASON = (
+    "GKE Autopilot: GKE manages TPU provisioning automatically and does not "
+    "gate TPU workloads on user-configured cluster NAP `autoscaling.resourceLimits`."
+)
+TPU_NAP_NO_NAP_REASON = (
+    "Cluster-level Node Auto-Provisioning (NAP) is disabled on this Standard cluster, "
+    "so cluster `autoscaling.resourceLimits` do not govern TPU node pool creation."
+)
+TPU_NAP_POOLS_UNREAD_REASON = (
+    "direct TPU workload(s) ({workloads}) require checking existing TPU node pools, "
+    "and the node pools were not read: {failure}"
+)
+TPU_NAP_POOLS_UNREAD_LIMITATION = (
+    f"{TPU_NAP_LIMIT_UNSET} could not verify existing TPU node pools for direct TPU "
+    "workload(s) ({workloads}): the node pools were not read"
+)
+TPU_WORKLOAD_OMITTED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits omits {tpu_type}"
+)
+TPU_WORKLOAD_CAPPED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits sets {tpu_type} maximum={limit} "
+    "(< {required_chips} chip{req_plural})"
+)
+TPU_CC_CAPPED_CLAUSE = (
+    "{tpu_type}{topology_clause} ({requirement}), but cluster NAP "
+    "autoscaling.resourceLimits explicitly caps {tpu_type} maximum={limit}"
+)
+TPU_CC_ZERO_CLAUSE = (
+    "{tpu_type}{topology_clause}, but cluster NAP "
+    "autoscaling.resourceLimits explicitly sets {tpu_type} maximum={limit}"
+)
+TPU_CC_EXCERPT_PREFIX = "nodePoolAutoCreation is enabled with TPU priority "
 # The name GKE gives the cluster-level default ComputeClass.
 CLUSTER_DEFAULT_CLASS = "default"
 # §3.14: CapacityBuffer readiness check (autoscaling.x-k8s.io/v1beta1, GKE 1.35.2+).
@@ -919,6 +1011,7 @@ IMPACT = {
     "autoscaler-out-of-resources": "Autoscaler has actively failed scale-up attempts due to physical cloud stockouts, quota exhaustion, or pod subnet IP exhaustion.",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_IMPACT,
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_IMPACT,
+    TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_IMPACT,
 }
 SEVERITY = {
     "ccc-missing-fallbacks": "critical",
@@ -937,6 +1030,7 @@ SEVERITY = {
     "autoscaler-out-of-resources": "critical",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_SEVERITY_CRITICAL,  # overridden to major for ReadyForProvisioning=False, partial LimitedByQuotas=True, and Provisioning=False
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_SEVERITY,
+    TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_SEVERITY,
 }
 
 
@@ -1343,7 +1437,7 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
     # so explicit primary/DR cluster pairings are resolved with no second read.
     listing_argv = [
         "gcloud", "container", "clusters", "list", "--project", project,
-        "--format", "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,addonsConfig.configConnectorConfig.enabled,resourceLabels,nodePools)",
+        "--format", CLUSTER_LIST_FORMAT,
     ]
     result = run(listing_argv)
     if result.rc != 0:
@@ -1379,6 +1473,7 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
             # The zones auto-created node pools land in -- see `cluster_zone_span`.
             "locations": c.get("locations") or [],
             "autoprovisioning_locations": (c.get("autoscaling") or {}).get("autoprovisioningLocations") or [],
+            "nap_resource_limits": (c.get("autoscaling") or {}).get("resourceLimits") or [],
             "resource_labels": c.get("resourceLabels") or {},
             # Read first by the Config Connector read after the sweep.
             kcc_health.ADDON_FIELD: kcc_health.addon_enabled(c),
@@ -2511,6 +2606,344 @@ def check_nap_multifamily_node_affinity(workload: dict) -> dict | None:
             label=MACHINE_FAMILY_LABEL,
             values=OPTION_LIST_SEPARATOR.join(multi_values),
         ),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 3.17 tpu-nap-limit-unset
+# --------------------------------------------------------------------------- #
+
+
+class TpuPoolCapability(NamedTuple):
+    """Existing non-ComputeClass TPU node-pool capability on a cluster."""
+
+    tpu_type: str
+    topology: str
+    chips_per_node: int | None
+
+
+def _nap_resource_limits_map(resource_limits: Sequence[dict] | None) -> dict[str, int]:
+    """Map NAP `autoscaling.resourceLimits[].resourceType` -> integer `maximum`.
+
+    GKE serialises `int64` `maximum` as a JSON string and omits it when proto3's
+    default (`0`) is set, so an entry naming `resourceType` without `maximum`
+    means `maximum == 0`. Entries with unparseable non-null `maximum` are skipped.
+    """
+    limits: dict[str, int] = {}
+    for entry in resource_limits or []:
+        if not isinstance(entry, dict):
+            continue
+        rtype = str(entry.get("resourceType") or "").strip()
+        if not rtype:
+            continue
+        raw_max = entry.get("maximum")
+        maximum = 0 if raw_max is None else _gce_int(raw_max, default=None)
+        if maximum is not None:
+            limits[rtype] = max(limits[rtype], maximum) if rtype in limits else maximum
+    return limits
+
+
+def _parse_tpu_topology_chips(topology: object) -> int | None:
+    """Multiply `x`-delimited positive dimensions of a TPU topology (`2x4` -> 8)."""
+    if not isinstance(topology, str):
+        return None
+    parts = [part.strip() for part in topology.strip().lower().split(TPU_TOPOLOGY_DELIMITER)]
+    if len(parts) < TPU_TOPOLOGY_MIN_DIMS or not all(TPU_TOPOLOGY_DIM_RE.fullmatch(p) for p in parts):
+        return None
+    chips = 1
+    for part in parts:
+        chips *= int(part)
+    return chips
+
+
+def _parse_tpu_quantity(quantity: object) -> int | None:
+    """Parse a `google.com/tpu` quantity: `0` for declared zero, positive int, or None."""
+    if quantity is None or isinstance(quantity, bool):
+        return None
+    if declares_none(quantity):
+        return 0
+    if isinstance(quantity, int):
+        return quantity if quantity > 0 else None
+    raw = str(quantity).strip()
+    if TPU_TOPOLOGY_DIM_RE.fullmatch(raw):
+        return int(raw)
+    return None
+
+
+def _container_tpu_chips(container: dict) -> int:
+    """TPU chips requested by one container (`requests` or `limits`, max of both)."""
+    resources = container.get("resources") or {}
+    chips = 0
+    for field in CONTAINER_RESOURCE_FIELDS:
+        parsed = _parse_tpu_quantity((resources.get(field) or {}).get(TPU_RESOURCE))
+        if parsed and parsed > chips:
+            chips = parsed
+    return chips
+
+
+def _pod_tpu_chips(template_spec: dict) -> int:
+    """Effective `google.com/tpu` chip request across containers and initContainers."""
+    regular_sum = sum(
+        _container_tpu_chips(container)
+        for container in (template_spec.get("containers") or [])
+        if isinstance(container, dict)
+    )
+    init_max = 0
+    for container in template_spec.get("initContainers") or []:
+        if not isinstance(container, dict):
+            continue
+        chips = _container_tpu_chips(container)
+        if container.get("restartPolicy") == RESTART_POLICY_ALWAYS:
+            regular_sum += chips
+        elif chips > init_max:
+            init_max = chips
+    return max(regular_sum, init_max)
+
+
+def _pod_single_node_label(template_spec: dict, key: str) -> str:
+    """Return a single required value for `key` from `nodeSelector` or single-term `nodeAffinity`."""
+    node_selector = template_spec.get("nodeSelector")
+    selector_val = node_selector.get(key) if isinstance(node_selector, dict) else None
+    if selector_val is not None and str(selector_val).strip():
+        return str(selector_val).strip()
+    terms = _required_node_selector_terms(template_spec)
+    if len(terms) != 1:
+        return ""
+    matched: set[str] = set()
+    for expr in terms[0].get("matchExpressions") or []:
+        if not isinstance(expr, dict) or expr.get("key") != key:
+            continue
+        if expr.get("operator") != NODE_AFFINITY_IN_OPERATOR:
+            return ""
+        values = [str(v).strip() for v in (expr.get("values") or []) if str(v).strip()]
+        if len(values) != 1:
+            return ""
+        matched.add(values[0])
+    return next(iter(matched)) if len(matched) == 1 else ""
+
+
+def _existing_tpu_pools(
+    node_pools: Sequence[dict],
+    nodes: Sequence[dict],
+    live_node_count_by_pool: dict[str, int],
+) -> frozenset[TpuPoolCapability]:
+    """Discover existing non-ComputeClass TPU pools from live `Node` labels first,
+    then fall back to `nodePools[].config.machineType` for scaled-to-zero pools."""
+    caps: set[TpuPoolCapability] = set()
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        labels = (node.get("metadata") or {}).get("labels") or {}
+        if labels.get(COMPUTE_CLASS_LABEL):
+            continue
+        tpu_type = str(labels.get(TPU_ACCELERATOR_LABEL) or "").strip()
+        if not tpu_type:
+            continue
+        topology = str(labels.get(TPU_TOPOLOGY_LABEL) or "").strip()
+        status = node.get("status") or {}
+        chips = _parse_tpu_quantity((status.get("capacity") or {}).get(TPU_RESOURCE)) or _parse_tpu_quantity(
+            (status.get("allocatable") or {}).get(TPU_RESOURCE)
+        )
+        caps.add(TpuPoolCapability(tpu_type, topology, chips if (chips and chips > 0) else None))
+
+    for pool in node_pools:
+        if not isinstance(pool, dict):
+            continue
+        config = pool.get("config") or {}
+        pool_labels = config.get("labels") or {}
+        if pool_labels.get(COMPUTE_CLASS_LABEL):
+            continue
+        pool_name = str(pool.get("name") or "")
+        autoscaling_on = bool((pool.get("autoscaling") or {}).get("enabled"))
+        has_live = live_node_count_by_pool.get(pool_name, 0) > 0
+        initial = _gce_int(pool.get("initialNodeCount"), 0) or 0
+        if not (autoscaling_on or has_live or initial > 0):
+            continue
+        machine_type = str(config.get("machineType") or "").strip().lower()
+        prefix = machine_type.split("-", 1)[0] if machine_type else ""
+        tpu_type = str(pool_labels.get(TPU_ACCELERATOR_LABEL) or "").strip() or TPU_MACHINE_PREFIX_TO_TYPE.get(
+            prefix, ""
+        )
+        if not tpu_type:
+            continue
+        chips_match = TPU_MACHINE_CHIPS_RE.search(machine_type)
+        chips = int(chips_match.group(1)) if chips_match else None
+        topology = str(
+            (pool.get("placementPolicy") or {}).get("tpuTopology")
+            or pool_labels.get(TPU_TOPOLOGY_LABEL)
+            or ""
+        ).strip()
+        if not topology and chips is not None:
+            topology = TPU_SINGLE_HOST_TOPOLOGIES.get((tpu_type, chips), "")
+        caps.add(TpuPoolCapability(tpu_type, topology, chips))
+    return frozenset(caps)
+
+
+def _tpu_pool_matches_workload(
+    existing_pools: frozenset[TpuPoolCapability],
+    tpu_type: str,
+    topology: str,
+    pod_chips: int,
+) -> bool:
+    """Whether any existing non-ComputeClass TPU pool can schedule this workload."""
+    req_topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+    for cap in existing_pools:
+        if cap.tpu_type != tpu_type:
+            continue
+        if topology:
+            if cap.topology == topology:
+                return True
+            if not cap.topology and cap.chips_per_node is not None and req_topo_chips == cap.chips_per_node:
+                return True
+        else:
+            pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None
+            is_multihost = (
+                pool_topo_chips is not None
+                and cap.chips_per_node is not None
+                and pool_topo_chips > cap.chips_per_node
+            )
+            if not is_multihost and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
+                return True
+    return False
+
+
+def check_tpu_nap_limit_unset_workload(
+    workload: dict,
+    nap_limits: dict[str, int],
+    *,
+    existing_tpu_pools: frozenset[TpuPoolCapability] = frozenset(),
+) -> dict | None:
+    """§3.17 Arm 1: direct TPU Deployment/StatefulSet blocked by missing or
+    insufficient cluster NAP `autoscaling.resourceLimits`.
+
+    Workloads selecting a `ComputeClass` (`cloud.google.com/compute-class`) route
+    through ComputeClass provisioning rather than direct NAP TPU generation, so
+    Arm 1 exempts them and Arm 2 evaluates auto-creating TPU ComputeClasses.
+    """
+    spec = workload.get("spec")
+    if not isinstance(spec, dict):
+        return None
+    template = spec.get("template")
+    template_spec = template.get("spec") if isinstance(template, dict) else None
+    if not isinstance(template_spec, dict):
+        template_spec = spec
+    node_selector = template_spec.get("nodeSelector")
+    if isinstance(node_selector, dict) and node_selector.get(COMPUTE_CLASS_LABEL):
+        return None
+    if _selects_compute_class_via_affinity(_required_node_selector_terms(template_spec)):
+        return None
+    pod_chips = _pod_tpu_chips(template_spec)
+    if pod_chips <= 0:
+        return None
+    tpu_type = _pod_single_node_label(template_spec, TPU_ACCELERATOR_LABEL)
+    if not tpu_type:
+        return None
+    topology = _pod_single_node_label(template_spec, TPU_TOPOLOGY_LABEL)
+    if _tpu_pool_matches_workload(existing_tpu_pools, tpu_type, topology, pod_chips):
+        return None
+    topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+    required_chips = max(topo_chips or 0, pod_chips)
+    limit = nap_limits.get(tpu_type)
+    if limit is not None and limit > 0 and limit >= required_chips:
+        return None
+
+    meta = workload.get("metadata") or {}
+    namespace = meta.get("namespace", "")
+    kind = workload.get("kind") or ""
+    name = meta.get("name") or ""
+    if not kind or not name:
+        return None
+    obj = f"{kind}/{name}"
+    topology_clause = f" (topology {topology})" if topology else ""
+    pod_plural = "" if pod_chips == 1 else "s"
+    req_plural = "" if required_chips == 1 else "s"
+    if limit is None:
+        excerpt = TPU_WORKLOAD_OMITTED_EXCERPT.format(
+            pod_chips=pod_chips,
+            resource=TPU_RESOURCE,
+            pod_plural=pod_plural,
+            tpu_type=tpu_type,
+            topology_clause=topology_clause,
+            required_chips=required_chips,
+            req_plural=req_plural,
+        )
+    else:
+        excerpt = TPU_WORKLOAD_CAPPED_EXCERPT.format(
+            pod_chips=pod_chips,
+            resource=TPU_RESOURCE,
+            pod_plural=pod_plural,
+            tpu_type=tpu_type,
+            topology_clause=topology_clause,
+            required_chips=required_chips,
+            req_plural=req_plural,
+            limit=limit,
+        )
+    return {"namespace": namespace, "object": obj, "excerpt": excerpt}
+
+
+def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]) -> dict | None:
+    """§3.17 Arm 2: auto-creating TPU `ComputeClass` blocked by an *explicit*
+    cluster NAP TPU resource limit set to `<= 0` or below the slice chip count.
+
+    Live verification on GKE 1.36.4 confirmed that a `ComputeClass` with
+    `nodePoolAutoCreation.enabled: true` and explicit `priorities[].tpu`
+    bypasses NAP's omitted-TPU-key gate (`ResourceLimiter.GetMax` treats omitted
+    keys as unconstrained) and is only blocked when `autoscaling.resourceLimits`
+    explicitly lists that TPU type below its required chip count.
+    """
+    spec = cc.get("spec") or {}
+    if (spec.get("autopilot") or {}).get("enabled") is True:
+        return None
+    if (spec.get("nodePoolAutoCreation") or {}).get("enabled") is not True:
+        return None
+    blocked_clauses: list[str] = []
+    seen: set[tuple[str, str, int, int]] = set()
+    for priority in spec.get("priorities") or []:
+        if not isinstance(priority, dict):
+            continue
+        tpu = priority.get("tpu")
+        if not isinstance(tpu, dict):
+            continue
+        tpu_type = str(tpu.get("type") or "").strip()
+        if not tpu_type or tpu_type not in nap_limits:
+            continue
+        limit = nap_limits[tpu_type]
+        topology = str(tpu.get("topology") or "").strip()
+        topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+        raw_count = _gce_int(tpu.get("count"))
+        count = raw_count if (raw_count is not None and raw_count > 0) else 0
+        required_chips = max(topo_chips or 0, count)
+        if limit > 0 and (required_chips == 0 or limit >= required_chips):
+            continue
+        key = (tpu_type, topology, required_chips, limit)
+        if key in seen:
+            continue
+        seen.add(key)
+        topology_clause = f" (topology {topology})" if topology else ""
+        if required_chips > 0:
+            req_plural = "" if required_chips == 1 else "s"
+            blocked_clauses.append(
+                TPU_CC_CAPPED_CLAUSE.format(
+                    tpu_type=tpu_type,
+                    topology_clause=topology_clause,
+                    requirement=f"{required_chips} chip{req_plural} required",
+                    limit=limit,
+                )
+            )
+        else:
+            blocked_clauses.append(
+                TPU_CC_ZERO_CLAUSE.format(
+                    tpu_type=tpu_type,
+                    topology_clause=topology_clause,
+                    limit=limit,
+                )
+            )
+    if not blocked_clauses:
+        return None
+    name = (cc.get("metadata") or {}).get("name", "")
+    return {
+        "object": f"ComputeClass/{name}",
+        "excerpt": f"{TPU_CC_EXCERPT_PREFIX}{EXCERPT_SEPARATOR.join(blocked_clauses)}",
     }
 
 
@@ -4812,6 +5245,12 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
                 "reason": GPU_POOL_AUTOPILOT_REASON,
             }
         )
+        not_applicable.append(
+            {
+                "check": TPU_NAP_LIMIT_UNSET,
+                "reason": TPU_NAP_AUTOPILOT_REASON,
+            }
+        )
     elif pools_readable:
         # Recorded even when the cluster holds no pools. Zero pools is a real
         # answer to "is any pool single-zone" -- no -- and dropping the check
@@ -4951,6 +5390,60 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             )
         else:
             commands[UNBACKED_MANUAL_FALLBACK] = dump_record
+
+    if not autopilot:
+        if not has_nap:
+            not_applicable.append({"check": TPU_NAP_LIMIT_UNSET, "reason": TPU_NAP_NO_NAP_REASON})
+        else:
+            nap_limits = _nap_resource_limits_map(cluster.get("nap_resource_limits"))
+            listing_argv = cluster.get(collector_run.LISTING_ARGV_KEY)
+            cluster_limits_command = (
+                shlex.join(listing_argv)
+                if isinstance(listing_argv, list) and listing_argv
+                else shlex.join(
+                    ["gcloud", "container", "clusters", "list", "--project", project, "--format", CLUSTER_LIST_FORMAT]
+                )
+            )
+            cc_tpu_command = f"{cluster_limits_command}{CHAIN_SEPARATOR}{class_read_command}"
+            for cc in compute_classes:
+                hit = check_tpu_nap_limit_unset_compute_class(cc, nap_limits)
+                if hit:
+                    candidates.append(_emit(TPU_NAP_LIMIT_UNSET, {**hit, "command": cc_tpu_command}))
+
+            live_nodes = [item for item in items if item.get("kind") == "Node"]
+            existing_tpu_pools = _existing_tpu_pools(
+                node_pools if pools_readable else [], live_nodes, live_node_count_by_pool
+            )
+            tpu_cmd_parts = [cluster_limits_command, dump_record["command"]]
+            if pools_readable and pools_record is not None and pools_record["command"] != cluster_limits_command:
+                tpu_cmd_parts.append(pools_record["command"])
+            tpu_limits_command = CHAIN_SEPARATOR.join(tpu_cmd_parts)
+            tpu_arm1_unread: list[str] = []
+            for workload in workloads:
+                hit = check_tpu_nap_limit_unset_workload(
+                    workload, nap_limits, existing_tpu_pools=existing_tpu_pools
+                )
+                if not hit:
+                    continue
+                if pools_readable:
+                    candidates.append(_emit(TPU_NAP_LIMIT_UNSET, {**hit, "command": tpu_limits_command}))
+                else:
+                    label = f"{hit['namespace']}/{hit['object']}" if hit.get("namespace") else hit["object"]
+                    tpu_arm1_unread.append(label)
+            if tpu_arm1_unread:
+                unread_text = OPTION_LIST_SEPARATOR.join(tpu_arm1_unread)
+                unevaluated[TPU_NAP_LIMIT_UNSET] = TPU_NAP_POOLS_UNREAD_REASON.format(
+                    workloads=unread_text, failure=pools_failure
+                )
+                limitations.append(TPU_NAP_POOLS_UNREAD_LIMITATION.format(workloads=unread_text))
+            else:
+                limits_json = json.dumps(cluster.get("nap_resource_limits") or [], sort_keys=True)
+                pools_digest = pools_record["output_sha256"] if (pools_readable and pools_record is not None) else ""
+                digest_payload = f"{limits_json}\n{dump_record['output_sha256']}\n{pools_digest}"
+                commands[TPU_NAP_LIMIT_UNSET] = _record(
+                    tpu_limits_command,
+                    Run(result.argv, 0, digest_payload, "", dump_record["duration_s"]),
+                )
 
     if span_decides:
         # §3.1 with the zone span unread: these classes vary too few

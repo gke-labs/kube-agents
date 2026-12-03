@@ -3039,6 +3039,7 @@ class CollectClusterTest(unittest.TestCase):
                 fs.UNBACKED_MANUAL_FALLBACK,
                 fs.GPU_POOL_MISSING_TAINT,
                 fs.NAP_MULTIFAMILY_NODE_AFFINITY,
+                fs.TPU_NAP_LIMIT_UNSET,
             },
         )
         self.assertIn("Autopilot", declared["single-zone-nodepool"])
@@ -4034,7 +4035,7 @@ class NodePoolsFromTheDiscoveryListingTest(unittest.TestCase):
             projection,
             "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,"
             "autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,"
-            "addonsConfig.configConnectorConfig.enabled,resourceLabels,nodePools)",
+            "autoscaling.resourceLimits,addonsConfig.configConnectorConfig.enabled,resourceLabels,nodePools)",
         )
         self.assertNotIn("masterauth", " ".join(argv).lower())
 
@@ -8053,6 +8054,506 @@ class NapMultifamilyNodeAffinityTest(unittest.TestCase):
         self.assertIn(audit_report.CHECK_PHRASES[self.SLUG].format(object="<object>"), remediation_line)
         self.assertIn(self.SLUG, audit_report.AUDITS["stockout-prevention"].checks)
         self.assertNotIn(self.SLUG, audit_report.UNNAMESPACED_CHECKS)
+
+
+class TpuNapLimitUnsetTest(unittest.TestCase):
+    """§3.17 (`tpu-nap-limit-unset`): direct TPU workloads and auto-creating
+    TPU ComputeClasses gated by cluster NAP `autoscaling.resourceLimits`."""
+
+    CLUSTER = {**CollectClusterTest.CLUSTER, "has_nap": True}
+    run_with = CollectClusterTest.run_with
+
+    @staticmethod
+    def _tpu_workload(
+        name="tpu-unset",
+        *,
+        kind="Deployment",
+        namespace="tpu-nap",
+        tpu_type="tpu-v5-lite-podslice",
+        topology="2x2",
+        tpu_qty="4",
+        requests_only=False,
+        limits_only=False,
+        compute_class=None,
+        use_affinity=False,
+        replicas=1,
+        extra_labels=None,
+    ):
+        resources = {}
+        if tpu_qty is not None:
+            if not limits_only:
+                resources["requests"] = {fs.TPU_RESOURCE: tpu_qty}
+            if not requests_only:
+                resources["limits"] = {fs.TPU_RESOURCE: tpu_qty}
+        pod_spec = {
+            "containers": [{"name": "trainer", "image": "registry.k8s.io/pause:3.10", "resources": resources}],
+        }
+        if use_affinity:
+            exprs = []
+            if tpu_type:
+                exprs.append({"key": fs.TPU_ACCELERATOR_LABEL, "operator": "In", "values": [tpu_type]})
+            if topology:
+                exprs.append({"key": fs.TPU_TOPOLOGY_LABEL, "operator": "In", "values": [topology]})
+            if compute_class:
+                exprs.append({"key": fs.COMPUTE_CLASS_LABEL, "operator": "In", "values": [compute_class]})
+            pod_spec["affinity"] = {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [{"matchExpressions": exprs}]
+                    }
+                }
+            }
+        else:
+            selector = {}
+            if tpu_type:
+                selector[fs.TPU_ACCELERATOR_LABEL] = tpu_type
+            if topology:
+                selector[fs.TPU_TOPOLOGY_LABEL] = topology
+            if compute_class:
+                selector[fs.COMPUTE_CLASS_LABEL] = compute_class
+            if selector:
+                pod_spec["nodeSelector"] = selector
+        return {
+            "kind": kind,
+            "metadata": {"name": name, "namespace": namespace, "labels": extra_labels or {}},
+            "spec": {"replicas": replicas, "template": {"spec": pod_spec}},
+        }
+
+    @staticmethod
+    def _tpu_cc(
+        name="tpu-cc",
+        *,
+        auto_create=True,
+        autopilot_cc=False,
+        priorities=None,
+    ):
+        spec = {}
+        if auto_create is not None:
+            spec["nodePoolAutoCreation"] = {"enabled": auto_create}
+        if autopilot_cc:
+            spec["autopilot"] = {"enabled": True}
+        spec["priorities"] = (
+            priorities
+            if priorities is not None
+            else [
+                {
+                    "tpu": {"type": "tpu-v5-lite-podslice", "count": 4, "topology": "2x2"},
+                    "spot": False,
+                    "location": {"zones": ["us-central1-a", "us-central1-b"]},
+                }
+            ]
+        )
+        return {"kind": "ComputeClass", "metadata": {"name": name}, "spec": spec}
+
+    def test_enumerate_clusters_captures_nap_resource_limits(self):
+        listing = [
+            {
+                "name": "nap-tpu",
+                "location": "us-central1-a",
+                "status": "RUNNING",
+                "autoscaling": {
+                    "enableNodeAutoprovisioning": True,
+                    "resourceLimits": [
+                        {"resourceType": "cpu", "minimum": "1", "maximum": "8"},
+                        {"resourceType": "tpu-v4-podslice", "minimum": "0", "maximum": "8"},
+                    ],
+                },
+            }
+        ]
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            seen.append(list(argv))
+            return run_of(0, json.dumps(listing))
+
+        running, _ = fs.enumerate_clusters("acme", run=fake_run)
+        self.assertIn("autoscaling.resourceLimits", seen[0][-1])
+        self.assertEqual(len(running), 1)
+        self.assertEqual(
+            running[0]["nap_resource_limits"],
+            [
+                {"resourceType": "cpu", "minimum": "1", "maximum": "8"},
+                {"resourceType": "tpu-v4-podslice", "minimum": "0", "maximum": "8"},
+            ],
+        )
+
+    def test_nap_resource_limits_map_parses_strings_proto3_zeros_and_skips_garbage(self):
+        parsed = fs._nap_resource_limits_map(
+            [
+                "not-a-dict",
+                {"resourceType": ""},
+                {"resourceType": "cpu", "maximum": "16"},
+                {"resourceType": "tpu-v4-podslice", "maximum": 8},
+                {"resourceType": "tpu-v4-podslice", "maximum": "4"},
+                {"resourceType": "tpu-v5-lite-podslice"},
+                {"resourceType": "tpu-v6e-slice", "maximum": "not-an-int"},
+            ]
+        )
+        self.assertEqual(parsed, {"cpu": 16, "tpu-v4-podslice": 8, "tpu-v5-lite-podslice": 0})
+
+    def test_parse_tpu_topology_chips_and_quantities(self):
+        for raw, expected in (
+            ("1x1", 1),
+            ("2x2", 4),
+            ("2x4", 8),
+            ("2x2x1", 4),
+            ("2X2X2", 8),
+            ("4x4x4", 64),
+            ("4", None),
+            ("0x4", None),
+            ("-2x4", None),
+            ("2xbad", None),
+            ("", None),
+            (None, None),
+        ):
+            with self.subTest(topology=raw):
+                self.assertEqual(fs._parse_tpu_topology_chips(raw), expected)
+
+        for qty, expected in (
+            ("4", 4),
+            (8, 8),
+            ("0", 0),
+            (0, 0),
+            ("0m", 0),
+            ("0.0", 0),
+            (None, None),
+            (True, None),
+            (-1, None),
+            ("bad", None),
+        ):
+            with self.subTest(quantity=qty):
+                self.assertEqual(fs._parse_tpu_quantity(qty), expected)
+
+    def test_pod_tpu_chips_handles_limits_only_multi_container_and_init_containers(self):
+        limits_only = {
+            "containers": [
+                {"name": "a", "resources": {"limits": {fs.TPU_RESOURCE: "4"}}},
+                {"name": "b", "resources": {"requests": {fs.TPU_RESOURCE: "2"}, "limits": {fs.TPU_RESOURCE: "2"}}},
+                "ignored",
+            ],
+            "initContainers": [
+                {"name": "sidecar", "restartPolicy": "Always", "resources": {"requests": {fs.TPU_RESOURCE: "2"}}},
+                {"name": "setup", "resources": {"requests": {fs.TPU_RESOURCE: "1"}}},
+                "ignored",
+            ],
+        }
+        self.assertEqual(fs._pod_tpu_chips(limits_only), 8)
+        init_dominant = {
+            "containers": [{"name": "a", "resources": {"requests": {fs.TPU_RESOURCE: "1"}}}],
+            "initContainers": [{"name": "big-init", "resources": {"limits": {fs.TPU_RESOURCE: "4"}}}],
+        }
+        self.assertEqual(fs._pod_tpu_chips(init_dominant), 4)
+
+    def test_pod_single_node_label_affinity_edge_cases(self):
+        # Multi-term nodeAffinity is an OR, not a single deterministic value.
+        multi_term = {
+            "affinity": {
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {"matchExpressions": [{"key": fs.TPU_ACCELERATOR_LABEL, "operator": "In", "values": ["tpu-v5-lite-podslice"]}]},
+                            {"matchExpressions": [{"key": fs.TPU_ACCELERATOR_LABEL, "operator": "In", "values": ["tpu-v6e-slice"]}]},
+                        ]
+                    }
+                }
+            }
+        }
+        self.assertEqual(fs._pod_single_node_label(multi_term, fs.TPU_ACCELERATOR_LABEL), "")
+        # Non-In operator or multi-value In returns empty.
+        for expr in (
+            {"key": fs.TPU_ACCELERATOR_LABEL, "operator": "Exists"},
+            {"key": fs.TPU_ACCELERATOR_LABEL, "operator": "In", "values": ["tpu-v5-lite-podslice", "tpu-v6e-slice"]},
+        ):
+            spec = {
+                "affinity": {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [{"matchExpressions": [expr]}]
+                        }
+                    }
+                }
+            }
+            self.assertEqual(fs._pod_single_node_label(spec, fs.TPU_ACCELERATOR_LABEL), "")
+
+    def test_arm1_direct_workload_omitted_zero_and_too_low_limits(self):
+        wl = self._tpu_workload()
+        hit = fs.check_tpu_nap_limit_unset_workload(wl, {"cpu": 8, "memory": 32, "tpu-v4-podslice": 8})
+        self.assertIsNotNone(hit)
+        self.assertEqual((hit["namespace"], hit["object"]), ("tpu-nap", "Deployment/tpu-unset"))
+        self.assertIn("omits tpu-v5-lite-podslice", hit["excerpt"])
+        self.assertIn("google.com/tpu", hit["excerpt"])
+
+        # Multi-host 2x4 requires 8 chips even though each pod requests 4.
+        sts = self._tpu_workload("train-2x4", kind="StatefulSet", topology="2x4", tpu_qty="4", limits_only=True)
+        hit_low = fs.check_tpu_nap_limit_unset_workload(sts, {"tpu-v5-lite-podslice": 4})
+        self.assertIsNotNone(hit_low)
+        self.assertEqual(hit_low["object"], "StatefulSet/train-2x4")
+        self.assertIn("8 chips required", hit_low["excerpt"])
+        self.assertIn("maximum=4 (< 8 chips)", hit_low["excerpt"])
+
+        # Explicit zero cap.
+        hit_zero = fs.check_tpu_nap_limit_unset_workload(wl, {"tpu-v5-lite-podslice": 0})
+        self.assertIsNotNone(hit_zero)
+        self.assertIn("maximum=0 (< 4 chips)", hit_zero["excerpt"])
+
+        # Single-chip workload with no topology label and affinity selection.
+        single = self._tpu_workload("single-tpu", topology="", tpu_qty="1", use_affinity=True)
+        hit_one = fs.check_tpu_nap_limit_unset_workload(single, {})
+        self.assertIsNotNone(hit_one)
+        self.assertIn("1 google.com/tpu chip", hit_one["excerpt"])
+        self.assertIn("1 chip required", hit_one["excerpt"])
+
+    def test_arm1_exemptions_covered_cpu_zero_computeclass_and_existing_pools(self):
+        # Covered by sufficient NAP limit.
+        covered = self._tpu_workload("tpu-covered", tpu_type="tpu-v4-podslice", topology="2x2x1", tpu_qty="4")
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(covered, {"tpu-v4-podslice": 8}))
+
+        # CPU-only or declared zero google.com/tpu.
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(self._tpu_workload("cpu-only", tpu_type="", topology="", tpu_qty=None), {}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(self._tpu_workload("zero-tpu", tpu_qty="0"), {}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(self._tpu_workload("no-accel", tpu_type="", topology=""), {}))
+
+        # Workload selecting a ComputeClass is exempt from Arm 1.
+        cc_wl = self._tpu_workload("via-cc", compute_class="tpu-cc-auto")
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(cc_wl, {}))
+
+        # Live Node labels recognize even a future TPU generation without the prefix map.
+        future_node = {
+            "kind": "Node",
+            "metadata": {
+                "name": "tpu9-node-0",
+                "labels": {
+                    fs.TPU_ACCELERATOR_LABEL: "tpu9-future",
+                    fs.TPU_TOPOLOGY_LABEL: "2x2",
+                },
+            },
+            "status": {"allocatable": {fs.TPU_RESOURCE: "4"}},
+        }
+        cc_node = {
+            "kind": "Node",
+            "metadata": {
+                "name": "cc-tpu-node-0",
+                "labels": {
+                    fs.COMPUTE_CLASS_LABEL: "tpu-cc",
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v5-lite-podslice",
+                    fs.TPU_TOPOLOGY_LABEL: "2x2",
+                },
+            },
+        }
+        caps = fs._existing_tpu_pools([], [future_node, cc_node, "bad"], {})
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("future", tpu_type="tpu9-future", topology="2x2"), {}, existing_tpu_pools=caps
+            )
+        )
+        # ComputeClass-owned node does NOT cover a direct workload.
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(), {}, existing_tpu_pools=caps)
+        )
+
+        # Scaled-to-zero TPU node pools: default single-host topology and explicit tpuTopology.
+        pools = [
+            "not-a-dict",
+            {"name": "plain", "autoscaling": {"enabled": True}, "config": {"machineType": "e2-small"}},
+            {
+                "name": "cc-owned-tpu",
+                "autoscaling": {"enabled": True},
+                "config": {"machineType": "ct5lp-hightpu-4t", "labels": {fs.COMPUTE_CLASS_LABEL: "other"}},
+            },
+            {
+                "name": "dead-static-tpu",
+                "initialNodeCount": 0,
+                "config": {"machineType": "ct5lp-hightpu-4t"},
+            },
+            {
+                "name": "v5e-single-host",
+                "autoscaling": {"enabled": True},
+                "config": {"machineType": "ct5lp-hightpu-4t"},
+            },
+            {
+                "name": "v6e-multihost",
+                "autoscaling": {"enabled": True},
+                "config": {"machineType": "ct6e-standard-4t"},
+                "placementPolicy": {"type": "COMPACT", "tpuTopology": "2x4"},
+            },
+            {
+                "name": "v3-no-topo",
+                "autoscaling": {"enabled": True},
+                "config": {"machineType": "ct3-hightpu-4t"},
+            },
+        ]
+        pool_caps = fs._existing_tpu_pools(pools, [], {})
+        # Single-host ct5lp-hightpu-4t covers 2x2 and untopologied 4-chip requests, but NOT 2x4.
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(topology="2x2"), {}, existing_tpu_pools=pool_caps)
+        )
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(topology=""), {}, existing_tpu_pools=pool_caps)
+        )
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(topology="2x4"), {}, existing_tpu_pools=pool_caps)
+        )
+        # Multi-host v6e 2x4 pool covers 2x4, but NOT a single-host untopologied v6e request.
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload(tpu_type="tpu-v6e-slice", topology="2x4"), {}, existing_tpu_pools=pool_caps
+            )
+        )
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload(tpu_type="tpu-v6e-slice", topology=""), {}, existing_tpu_pools=pool_caps
+            )
+        )
+        # Single-host pool with no topology string (ct3-hightpu-4t) matches 4-chip single-host topology.
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload(tpu_type="tpu-v3-device", topology="2x2", tpu_qty="4"),
+                {},
+                existing_tpu_pools=pool_caps,
+            )
+        )
+
+    def test_arm2_compute_class_only_flags_explicit_low_or_zero_cap(self):
+        cc = self._tpu_cc("tpu-cc-auto")
+        # Omitted TPU key MUST stay silent (live-verified GKE 1.36.4 ComputeClass behavior).
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc, {"cpu": 8, "memory": 32, "tpu-v4-podslice": 8}))
+        # Explicit sufficient cap stays silent.
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc, {"tpu-v5-lite-podslice": 4}))
+        # Explicit cap below slice chips fires.
+        hit = fs.check_tpu_nap_limit_unset_compute_class(cc, {"tpu-v5-lite-podslice": 2})
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["object"], "ComputeClass/tpu-cc-auto")
+        self.assertIn("explicitly caps tpu-v5-lite-podslice maximum=2", hit["excerpt"])
+        # Duplicate priorities (On-Demand + Spot with same TPU slice) deduplicate to one clause.
+        dup_cc = self._tpu_cc(
+            "tpu-cc-dup",
+            priorities=[
+                "ignored",
+                {"machineFamily": "n4"},
+                {"tpu": {"type": "tpu-v5-lite-podslice", "count": 4, "topology": "2x2"}, "spot": False},
+                {"tpu": {"type": "tpu-v5-lite-podslice", "count": 4, "topology": "2x2"}, "spot": True},
+            ],
+        )
+        hit_dup = fs.check_tpu_nap_limit_unset_compute_class(dup_cc, {"tpu-v5-lite-podslice": 2})
+        self.assertIsNotNone(hit_dup)
+        self.assertEqual(hit_dup["excerpt"].count("tpu-v5-lite-podslice"), 2)
+        # Fallback to tpu.count when topology is omitted; zero cap when neither count nor topology is set.
+        count_only = self._tpu_cc("count-only", priorities=[{"tpu": {"type": "tpu-v5-lite-device", "count": 4}}])
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(count_only, {"tpu-v5-lite-device": 2}))
+        bare_tpu = self._tpu_cc("bare-tpu", priorities=[{"tpu": {"type": "tpu-v5-lite-device"}}])
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(bare_tpu, {"tpu-v5-lite-device": 1}))
+        hit_bare_zero = fs.check_tpu_nap_limit_unset_compute_class(bare_tpu, {"tpu-v5-lite-device": 0})
+        self.assertIsNotNone(hit_bare_zero)
+        self.assertIn("explicitly sets tpu-v5-lite-device maximum=0", hit_bare_zero["excerpt"])
+        # Manual-only or Autopilot-mode ComputeClasses are skipped.
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(self._tpu_cc(auto_create=False), {"tpu-v5-lite-podslice": 0}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(self._tpu_cc(autopilot_cc=True), {"tpu-v5-lite-podslice": 0}))
+
+    def test_collect_cluster_not_applicable_on_autopilot_and_standard_without_nap(self):
+        ap_entry = self.run_with(cluster={**CollectClusterTest.CLUSTER, "autopilot": True, "has_nap": True})
+        ap_na = {e["check"]: e["reason"] for e in ap_entry.get("checks_not_applicable") or []}
+        self.assertEqual(ap_na[fs.TPU_NAP_LIMIT_UNSET], fs.TPU_NAP_AUTOPILOT_REASON)
+        self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, {c["check"] for c in ap_entry["commands"]})
+
+        no_nap_entry = self.run_with(cluster={**CollectClusterTest.CLUSTER, "has_nap": False})
+        no_nap_na = {e["check"]: e["reason"] for e in no_nap_entry.get("checks_not_applicable") or []}
+        self.assertEqual(no_nap_na[fs.TPU_NAP_LIMIT_UNSET], fs.TPU_NAP_NO_NAP_REASON)
+        self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, {c["check"] for c in no_nap_entry["commands"]})
+
+    def test_collect_cluster_nap_end_to_end_and_digest_tracks_limits(self):
+        items = [
+            self._tpu_workload("tpu-unset"),
+            self._tpu_workload("tpu-covered", tpu_type="tpu-v4-podslice", topology="2x2x1", tpu_qty="4"),
+            self._tpu_workload("cpu-only", tpu_type="", topology="", tpu_qty=None),
+            self._tpu_workload("scaled-zero", replicas=0),
+            self._tpu_workload("exempt-wl", extra_labels={fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}),
+            self._tpu_cc("tpu-cc-auto"),
+            self._tpu_cc("tpu-cc-capped", priorities=[{"tpu": {"type": "tpu-v6e-slice", "count": 4, "topology": "2x2"}}]),
+        ]
+        limits_a = [
+            {"resourceType": "cpu", "minimum": "1", "maximum": "8"},
+            {"resourceType": "tpu-v4-podslice", "minimum": "0", "maximum": "8"},
+            {"resourceType": "tpu-v6e-slice", "minimum": "0", "maximum": "2"},
+        ]
+        limits_b = [
+            {"resourceType": "cpu", "minimum": "1", "maximum": "8"},
+            {"resourceType": "tpu-v4-podslice", "minimum": "0", "maximum": "8"},
+            {"resourceType": "tpu-v6e-slice", "minimum": "0", "maximum": "8"},
+        ]
+        entry_a = self.run_with(
+            dump_items=items,
+            pools=[{"name": "default-pool", "locations": ["us-central1-a"], "config": {"machineType": "e2-small"}}],
+            cluster={**self.CLUSTER, "nap_resource_limits": limits_a},
+        )
+        hits = [c for c in entry_a["candidates"] if c["check"] == fs.TPU_NAP_LIMIT_UNSET]
+        self.assertEqual({(h["namespace"], h["object"]) for h in hits}, {("tpu-nap", "Deployment/tpu-unset"), ("", "ComputeClass/tpu-cc-capped")})
+        for h in hits:
+            self.assertEqual(h["severity"], fs.TPU_NAP_LIMIT_SEVERITY)
+            self.assertIn("gcloud container clusters list", h["command"])
+        rec_a = next(c for c in entry_a["commands"] if c["check"] == fs.TPU_NAP_LIMIT_UNSET)
+        self.assertIn("gcloud container node-pools list", rec_a["command"])
+
+        entry_b = self.run_with(
+            dump_items=items,
+            pools=[{"name": "default-pool", "locations": ["us-central1-a"], "config": {"machineType": "e2-small"}}],
+            cluster={
+                **self.CLUSTER,
+                "nap_resource_limits": limits_b,
+                fs.collector_run.LISTING_ARGV_KEY: [
+                    "gcloud", "container", "clusters", "list", "--project", "acme", "--format", fs.CLUSTER_LIST_FORMAT
+                ],
+                fs.collector_run.LISTED_NODE_POOLS_KEY: [
+                    {"name": "default-pool", "locations": ["us-central1-a"], "config": {"machineType": "e2-small"}}
+                ],
+            },
+        )
+        rec_b = next(c for c in entry_b["commands"] if c["check"] == fs.TPU_NAP_LIMIT_UNSET)
+        self.assertNotEqual(rec_a["output_sha256"], rec_b["output_sha256"])
+        # When nodePools came from the discovery listing, the listing command is not duplicated.
+        self.assertEqual(rec_b["command"].count("gcloud container clusters list"), 1)
+        self.assertNotIn("gcloud container node-pools list", rec_b["command"])
+
+    def test_collect_cluster_pools_unreadable_marks_unevaluated_only_for_unverified_arm1(self):
+        # Unverified direct TPU workload + confirmed Arm 2 capped ComputeClass.
+        items = [
+            self._tpu_workload("tpu-unset"),
+            self._tpu_cc("tpu-cc-capped", priorities=[{"tpu": {"type": "tpu-v6e-slice", "count": 4, "topology": "2x2"}}]),
+        ]
+        cluster = {
+            **self.CLUSTER,
+            "nap_resource_limits": [{"resourceType": "tpu-v6e-slice", "minimum": "0", "maximum": "2"}],
+        }
+        entry = self.run_with(dump_items=items, pools_rc=1, pools_stderr="PERMISSION_DENIED", cluster=cluster)
+        uneval = {e["check"]: e["reason"] for e in entry.get("checks_unevaluated") or []}
+        self.assertIn(fs.TPU_NAP_LIMIT_UNSET, uneval)
+        self.assertIn("tpu-nap/Deployment/tpu-unset", uneval[fs.TPU_NAP_LIMIT_UNSET])
+        self.assertIn("tpu-nap/Deployment/tpu-unset", entry.get("limitations", ""))
+        self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, {c["check"] for c in entry["commands"]})
+        hits = [c for c in entry["candidates"] if c["check"] == fs.TPU_NAP_LIMIT_UNSET]
+        self.assertEqual([h["object"] for h in hits], ["ComputeClass/tpu-cc-capped"])
+
+        # With no unverified direct TPU workloads, pools_readable=False still records the check cleanly.
+        clean_entry = self.run_with(
+            dump_items=[self._tpu_workload("cpu-only", tpu_type="", topology="", tpu_qty=None)],
+            pools_rc=1,
+            pools_stderr="PERMISSION_DENIED",
+            cluster=cluster,
+        )
+        self.assertIn(fs.TPU_NAP_LIMIT_UNSET, {c["check"] for c in clean_entry["commands"]})
+        self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, {e["check"] for e in clean_entry.get("checks_unevaluated") or []})
+
+    def test_sop_and_audit_report_contract_match(self):
+        import audit_report  # noqa: PLC0415
+
+        spec = audit_report.AUDITS["stockout-prevention"]
+        self.assertIn(fs.TPU_NAP_LIMIT_UNSET, spec.checks)
+        cluster_scope = dict(spec.scopes)["cluster"]
+        self.assertIn(fs.TPU_NAP_LIMIT_UNSET, cluster_scope)
+        self.assertIn(fs.TPU_NAP_LIMIT_UNSET, audit_report.CHECK_PHRASES)
+        self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, audit_report.UNNAMESPACED_CHECKS)
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md").read_text(encoding="utf-8")
+        self.assertIn(f"(`{fs.TPU_NAP_LIMIT_UNSET}`)", sop)
+        self.assertIn(f'"{fs.IMPACT[fs.TPU_NAP_LIMIT_UNSET]}"', sop)
 
 
 if __name__ == "__main__":
