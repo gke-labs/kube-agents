@@ -195,8 +195,7 @@ def test_two_facts_one_of_which_carries_the_other_are_refused(fact1, fact2):
 
 def test_a_reply_that_errored_before_any_task_is_graded_as_it_stands():
     """A reply refused before anything was sent (a budget below the gateway's
-    floor, a non-numeric setting) is the run's own error, graded as it stands,
-    as the relayed directive grades its opening."""
+    floor, a non-numeric setting) is the run's own error, graded as it stands."""
 
     @dataclass
     class _Ended(_Fake):
@@ -245,7 +244,7 @@ def test_the_reply_notes_the_conversation_context(monkeypatch):
 
 def test_the_run_cleans_the_conversations_cards_whatever_its_outcome(monkeypatch):
     """The reply skips the delegation wait, so cards the session filed are
-    archived after the run, as the relayed directive does."""
+    archived after the run."""
     cleaned: list[str] = []
     monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
     monkeypatch.setattr(harness, "_write_eval_run", lambda record: None)

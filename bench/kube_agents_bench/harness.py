@@ -5472,8 +5472,6 @@ class KubeAgentsHarness(AgentHarness):
         directive: str,
         suffix_base: str,
         retry_seconds: float,
-        *,
-        reply_to: str = "",
     ) -> tuple[AgentResult | None, AgentResult | None]:
         """Send a two-turn replay's reply on the opening turn's conversation.
 
@@ -5486,8 +5484,6 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_PUSHED_REPLY_ATTEMPTS` times in all, ``retry_seconds`` apart;
         a reply still refused after that is infrastructure, as is any other
         refusal and a reply whose exchange was lost in transport.
-        ``reply_to`` goes on every attempt as the POST's ``replyTo``
-        (:attr:`_InjectFollowUp.reply_to`).
         """
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
             suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
@@ -5499,7 +5495,6 @@ class KubeAgentsHarness(AgentHarness):
                     case_id=str(opening.metadata.get("case_id") or ""),
                     repetition=str(opening.metadata.get("repetition") or ""),
                     suffix=suffix,
-                    reply_to=reply_to,
                 ),
             )
             absorbed = (
