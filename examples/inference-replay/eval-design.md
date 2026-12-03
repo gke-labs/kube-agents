@@ -294,6 +294,10 @@ The rules that keep this safe:
   placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
   anywhere is served with this run's commit. One that holds a longer or shorter form of it than
   the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  A container's runtime id (`containerd://<64 hex>`, or `docker://`, `cri-o://`), new at every
+  container start, is bound the same way, numbered by first appearance so whether two reads name the
+  same container stays in the key; a runtime version (`containerd://1.7.34`), an image
+  digest and the restart count stay literal.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
