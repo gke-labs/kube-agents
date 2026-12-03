@@ -600,7 +600,10 @@ class OpeningTurnSecondsTest(unittest.TestCase):
         self.assertIn("B slower on 1 of 1 case timed on both", out)
 
     def test_a_run_without_timing_lines_prints_no_time_columns(self) -> None:
-        code, out = self.run_ab_with_seconds({"c": [5.0]}, {})
+        # B graded the case but its log has no timing line for it.
+        code, out = self.run_ab_with_seconds({"c": [5.0]}, {"c": []})
+        self.assertEqual(code, 0)
+        self.assertIn("| `c` | same | 3/3 | 3/3 |", out)
         self.assertNotIn("A s", out)
         self.assertNotIn("Opening turn:", out)
 
