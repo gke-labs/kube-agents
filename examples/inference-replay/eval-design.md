@@ -137,7 +137,8 @@ The rules that keep this safe:
   they are ("minutes ago", "days ago", "in the future", and so on), and an expired certificate never
   matches a valid one. Anything in the last hour is one token and anything in the next hour
   another, so run-to-run timing jitter (a card read 50 or 70 seconds after it was claimed) doesn't change the
-  key. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
+  key. The time on an `ls -la` line for `..` is one fixed token: it is the parent directory's
+  mtime, which tracks how long the install has been up. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
   05, 2026" line Hermes puts in the system prompt, becomes how many calendar days it is from the
   request's own day instead ("today", "yesterday", "days ago", ...), counted in the time zone
   written after it, so a nightly recorded on Wednesday still matches a presubmit on Thursday. A

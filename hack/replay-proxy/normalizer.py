@@ -246,6 +246,14 @@ RFC1123_RE = re.compile(
 OPENSSL_TS_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})(?: GMT)?\b")
 # `Nov  2 04:13` and `Nov  2  2025` (ls -l).
 LS_DATE_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) {1,2}(?:(\d{2}):(\d{2})|(\d{4}))\b")
+# The `..` entry of `ls -la` shows the parent directory's mtime, which tracks
+# how long the install has been up, not anything a case asks about: its time
+# keys as one fixed token (Normalizer.ls_time), still noted for answers. The
+# line before the date (mode, links, owner, group, size, `-h`'s too) and the name after it
+# must be a directory's `..` entry exactly; `.` and every other entry bucket.
+LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+(?:[.,]\d+)?[KMGTP]?\s+$")
+LS_PARENT_ENTRY_TAIL = " .."
+TIME_LS_PARENT = f"{OPEN}{TIME_CLASS}_ls_parent{CLOSE}"
 # `Thursday, November 05, 2026 (UTC, UTC+00:00)`: the date Hermes writes into
 # the system prompt as "Conversation started". It has no time of day, so it
 # becomes how many calendar days it is from the request's own day (in the
@@ -719,6 +727,15 @@ def sorted_skill_listings(text: str) -> str:
     if tail is not None:
         return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
     return json.dumps(parsed, ensure_ascii=False) if moved else text
+
+
+def ls_parent_entry(m: "re.Match[str]") -> bool:
+    """Whether an LS_DATE_RE match is the date of an `ls -l` line for `..` (LS_PARENT_ENTRY_HEAD_RE)."""
+    text = m.string
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -1764,7 +1781,8 @@ class Normalizer:
                 )
         except ValueError:
             return m.group(0)
-        return self.timestamp(m.group(0), when)
+        token = self.timestamp(m.group(0), when)
+        return TIME_LS_PARENT if ls_parent_entry(m) else token
 
     def age_columns(self, text: str) -> str:
         """Replace ages in a table's AGE / LAST SEEN / Age column, by column position."""
