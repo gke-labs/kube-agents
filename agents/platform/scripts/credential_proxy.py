@@ -3994,8 +3994,8 @@ def report_credential_permits(method: str, path: str) -> bool:
 # the profile audience ("a profile caller may present only the profile
 # audience"), so no profile worker holds the shell role; and nothing a caller
 # sends, its task credential included, moves the role once it is read. A
-# principal with no role (NullAuthenticator behind a Unix socket, or a broker
-# with no audience split) is refused here: it is no identity this can name.
+# principal with no role (NullAuthenticator behind a Unix socket, the only
+# authenticator that yields one) is refused here: it is no identity this can name.
 
 # The operator renders it on every install, reserved against spec.deployment.env
 # (audit_report_store.go): the AgentProfiles whose tasks may use the store,
