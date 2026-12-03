@@ -170,7 +170,10 @@ ASM_COMPACT_REV_RE = re.compile(
 )
 DASH_REV_RE = re.compile(r"(?:^|(?<!\d)[-_/])(1)-(\d{1,2})(?:-(\d+))?(?:$|[^0-9])")
 PROXY_CONFIG_DISCOVERY_RE = re.compile(r'["\']?discoveryAddress["\']?\s*:\s*["\']?([^\s,}\]\'"]+)')
-PROXY_CONFIG_REV_RE = re.compile(r"istiod-([a-z0-9-]+)\.(?:istio-system|asm-system)", re.IGNORECASE)
+PROXY_CONFIG_REV_RE = re.compile(
+    r"(?<![a-z0-9-])istiod(?:-([a-z0-9-]+))?\.(?:istio-system|asm-system)",
+    re.IGNORECASE,
+)
 
 ENVOY_XDS_REJECT_RE = re.compile(
     r"gRPC config for type\.googleapis\.com/envoy\.config\."
@@ -349,7 +352,7 @@ def parse_proxy_config_revision(annotation: str | None) -> str:
     if not discovery:
         return ""
     rev = PROXY_CONFIG_REV_RE.search(discovery.group(1))
-    return rev.group(1) if rev else ""
+    return (rev.group(1) or DEFAULT_REVISION_NAME) if rev else ""
 
 
 def _managed_channel_for(revision: str) -> str | None:

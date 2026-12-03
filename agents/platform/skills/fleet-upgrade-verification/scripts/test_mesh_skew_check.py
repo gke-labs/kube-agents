@@ -54,9 +54,8 @@ def _sidecar_pod(
     proxy_state: dict | None = None,
     proxy_config: str | None = None,
     rev_annotation: str | None = None,
-    extra_labels: dict | None = None,
 ) -> dict:
-    labels = {**({"istio.io/rev": rev} if rev else {}), **(extra_labels or {})}
+    labels = {"istio.io/rev": rev} if rev else {}
     annotations = {}
     if rev_annotation is not None:
         annotations["istio.io/rev"] = rev_annotation
@@ -1522,6 +1521,97 @@ class CollectAndCliTest(unittest.TestCase):
                 rc_ok = msc.main(["--input-json", str(ok_path), "--format", "text"])
             self.assertEqual(rc_ok, msc.EXIT_OK)
             self.assertIn("preflight warning:", ok_buf.getvalue())
+
+    def test_proxy_config_bare_istiod_discovery_address_binds_to_default_revision(self):
+        self.assertEqual(
+            msc.parse_proxy_config_revision('{"discoveryAddress": "istiod.istio-system.svc:15012"}'),
+            msc.DEFAULT_REVISION_NAME,
+        )
+        self.assertEqual(
+            msc.parse_proxy_config_revision('{"discoveryAddress": "istiod.asm-system.svc.cluster.local:15012"}'),
+            msc.DEFAULT_REVISION_NAME,
+        )
+        self.assertEqual(
+            msc.parse_proxy_config_revision('{"discoveryAddress": "istiod-1-19.istio-system.svc:15012"}'),
+            "1-19",
+        )
+        self.assertEqual(
+            msc.parse_proxy_config_revision('{"discoveryAddress": "custom-istiod.istio-system.svc:15012"}'),
+            "",
+        )
+
+        # Bare istiod upgraded in place to 1.20 alongside canary 1-19 (1.19);
+        # namespace is labelled 1-19, but the 1.20 pod pins discoveryAddress to
+        # bare istiod. Must bind to bare istiod (1.20) and stay ok.
+        bare_120 = {
+            "metadata": {"name": "istiod", "namespace": "istio-system", "labels": {}},
+            "spec": {
+                "replicas": 2,
+                "template": {"spec": {"containers": [{"name": "discovery", "image": "docker.io/istio/pilot:1.20.3"}]}},
+            },
+        }
+        cps_ok = msc.extract_control_plane_records(
+            deployments=[
+                bare_120,
+                _istiod_deployment(name="istiod-1-19", image="docker.io/istio/pilot:1.19.5", rev="1-19"),
+            ]
+        )
+        ns_revs_119 = msc.extract_namespace_revisions(
+            [{"metadata": {"name": "payments", "labels": {"istio.io/rev": "1-19"}}}]
+        )
+        sidecars_ok = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="bare-pinned-pod",
+                    namespace="payments",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                    proxy_config='{"discoveryAddress": "istiod.istio-system.svc:15012"}',
+                )
+            ],
+            namespace_revs=ns_revs_119,
+        )
+        self.assertEqual(sidecars_ok[0].proxy_config_rev, msc.DEFAULT_REVISION_NAME)
+        report = msc.analyze_mesh_skew(control_planes=cps_ok, sidecars=sidecars_ok)
+        self.assertEqual(report["status"], msc.STATUS_OK)
+        self.assertEqual(report["findings"], [])
+
+        # Reverse: bare istiod is 1.19 while namespace moved to 1-20 (1.20);
+        # a 1.20 sidecar still pinned to bare istiod must report critical skew.
+        bare_119 = {
+            "metadata": {"name": "istiod", "namespace": "istio-system", "labels": {}},
+            "spec": {
+                "replicas": 2,
+                "template": {"spec": {"containers": [{"name": "discovery", "image": "docker.io/istio/pilot:1.19.5"}]}},
+            },
+        }
+        cps_rev = msc.extract_control_plane_records(
+            deployments=[
+                bare_119,
+                _istiod_deployment(name="istiod-1-20", image="docker.io/istio/pilot:1.20.3", rev="1-20"),
+            ]
+        )
+        ns_revs_120 = msc.extract_namespace_revisions(
+            [{"metadata": {"name": "payments", "labels": {"istio.io/rev": "1-20"}}}]
+        )
+        sidecars_rev = msc.extract_sidecar_records(
+            [
+                _sidecar_pod(
+                    name="bare-pinned-skewed",
+                    namespace="payments",
+                    image="docker.io/istio/proxyv2:1.20.3",
+                    rev="",
+                    proxy_config='{"discoveryAddress": "istiod.istio-system.svc:15012"}',
+                )
+            ],
+            namespace_revs=ns_revs_120,
+        )
+        reverse_report = msc.analyze_mesh_skew(control_planes=cps_rev, sidecars=sidecars_rev)
+        self.assertEqual(reverse_report["status"], msc.STATUS_FINDINGS)
+        self.assertEqual(
+            [f["check"] for f in reverse_report["findings"]],
+            [msc.CHECK_CP_OLDER_THAN_SIDECAR],
+        )
 
 
 if __name__ == "__main__":
