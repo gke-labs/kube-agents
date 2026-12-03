@@ -5973,34 +5973,37 @@ def render_chat_report(
         )
     else:
         head = findings_headline(name, findings, new, resolved, delta_known)
-    lines = [head]
+    def _one_line(text: object) -> str:
+        return " ".join(str(text).split())
+
+    lines = [_one_line(head)]
     since = since_scheduled_line(payload, delta_known)
     if since:
-        lines.append(f"- {since}")
+        lines.append(f"- {_one_line(since)}")
     for label, key in (
         ("Pull requests opened", "prs_opened"),
         ("Pull requests waiting for review", "prs_still_open"),
         ("Pull requests closed", "prs_closed"),
     ):
-        urls = [str(url) for url in payload.get(key) or []]
+        urls = [_one_line(url) for url in payload.get(key) or [] if _one_line(url)]
         if urls:
             lines.append(f"- {label}: " + ", ".join(urls))
     gaps = list(payload.get("coverage_gaps") or [])
     if gaps:
-        lines.append("- Coverage is incomplete: " + "; ".join(redact_secrets(gap) for gap in gaps))
+        lines.append("- Coverage is incomplete: " + "; ".join(_one_line(redact_secrets(gap)) for gap in gaps))
     under_gap = list(payload.get(UNREPORTED_UNDER_GAP_KEY) or [])
     if under_gap:
         lines.append(
             f"- {len(under_gap)} finding(s) are no longer reported while a coverage gap stays "
-            f"(not resolved): " + ", ".join(under_gap)
+            f"(not resolved): " + ", ".join(_one_line(item) for item in under_gap)
         )
     if unaccounted:
-        lines.append("- Not accounted for: " + ", ".join(unaccounted))
+        lines.append("- Not accounted for: " + ", ".join(_one_line(item) for item in unaccounted))
     retired = list(payload.get(RETIRED_UNLISTED_KEY) or [])
     if retired:
         lines.append(
             f"- {len(retired)} finding(s) retired with the ledger, not confirmed fixed: their "
-            "cluster is no longer in the fleet listing: " + ", ".join(retired)
+            "cluster is no longer in the fleet listing: " + ", ".join(_one_line(item) for item in retired)
         )
     dropped = list(payload.get(UNPUBLISHED_CANDIDATES_KEY) or [])
     if dropped:
@@ -6010,7 +6013,7 @@ def render_chat_report(
     # A noted object that cleared: the notes list below names only what is
     # still noted, so the run that speaks for the clear says which object
     # is visible again (`noted_cleared_ids`).
-    cleared = [str(fid) for fid in payload.get(NOTED_CLEARED_KEY) or []]
+    cleared = [_one_line(fid) for fid in payload.get(NOTED_CLEARED_KEY) or []]
     if cleared:
         shown_cleared, left_cleared = _capped_notes(cleared)
         lines.append(
@@ -6023,7 +6026,7 @@ def render_chat_report(
     # the store — and a run whose noted set changed is not silent
     # (`noted_set_changed`), so the change reaches the channel once. Capped
     # (`_capped_notes`), so sixty long notes do not flood the channel.
-    notes = scope_notes(data)
+    notes = [_one_line(note) for note in scope_notes(data)]
     if notes:
         shown, left = _capped_notes(notes)
         lines.append(
@@ -6032,7 +6035,7 @@ def render_chat_report(
             + (f"; {MORE_NOTES_ROW.format(more=left)}" if left else "")
         )
     if payload.get("issue_url"):
-        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=payload["issue_url"]))
+        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=_one_line(payload["issue_url"])))
     return "\n".join(lines)
 
 
