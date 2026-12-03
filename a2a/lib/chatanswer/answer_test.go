@@ -170,6 +170,35 @@ func TestVisibleText(t *testing.T) {
 	}
 }
 
+// heldStepTail holds back a last line that may still become a step line,
+// and nothing else: a delta split inside "[next:" or inside its label waits
+// for the rest, and so does one cut right after a line break.
+func TestHeldStepTail(t *testing.T) {
+	type split struct{ head, tail string }
+	for in, want := range map[string]split{
+		"Up.\n\n[":                   {"Up.\n\n", "["},
+		"Up.\n\n[ne":                 {"Up.\n\n", "[ne"},
+		"Up.\n\n[NEXT:":              {"Up.\n\n", "[NEXT:"},
+		"Up.\n\n[next: raise the li": {"Up.\n\n", "[next: raise the li"},
+		"Up.\n\n  [next: raise":      {"Up.\n\n", "  [next: raise"},
+		"[next: raise":               {"", "[next: raise"},
+		"Up.\n\n[next: raise it]":    {"Up.\n\n[next: raise it]", ""},
+		"Up.\n\n[see the docs":       {"Up.\n\n[see the docs", ""},
+		"Up. [next":                  {"Up. [next", ""},
+		"Up.\n":                      {"Up.\n", ""},
+		"Up.":                        {"Up.", ""},
+		"":                           {"", ""},
+	} {
+		head, tail := heldStepTail(in)
+		if head != want.head || tail != want.tail {
+			t.Errorf("heldStepTail(%q) = (%q, %q), want (%q, %q)", in, head, tail, want.head, want.tail)
+		}
+		if head+tail != in {
+			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
+		}
+	}
+}
+
 // withNote puts a note above a declared step's line, which has to stay last,
 // and after the answer when it declares none.
 func TestWithNote(t *testing.T) {

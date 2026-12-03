@@ -540,6 +540,11 @@ type adapter struct {
 	// harnessModel is the model the harness named at init, carried onto
 	// each turn's usage part.
 	harnessModel string
+	// progressTail is the end of a streamed progress piece held back
+	// because it may still become a step line (chatanswer.HeldStepTail): it
+	// goes in front of the next piece, or out on its own at the turn's next
+	// tool call or result (flushProgressTail).
+	progressTail string
 	// costSeen is the last result line's total_cost_usd, and costKnown
 	// whether one has been read: the harness reports a running total for
 	// the process, so a turn's cost is the difference from the line before
@@ -1625,15 +1630,22 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						// last text block repeats on progress, where a reader
 						// takes its last line, so it goes there without it
 						// (chatanswer.VisibleText), as the result's text does.
-						if text := chatanswer.VisibleText(a.scrub(ev.Text)); text != "" {
-							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+						// A streamed piece can end partway into a step line
+						// that the next piece finishes, so an open one at its end
+						// waits for it.
+						piece := ev.Text
+						if ev.Delta {
+							piece, a.progressTail = chatanswer.HeldStepTail(a.progressTail + piece)
 						}
+						a.publishProgress(ctx, piece)
 					case EventActivity:
+						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
+						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
 						// one all read tokens.
@@ -2226,6 +2238,28 @@ func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 // are the load-bearing publishes, not the telemetry.
 func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part lib.Part, last bool) {
 	a.publishArtifactChunks(ctx, name, []lib.Part{part}, last)
+}
+
+// publishProgress publishes a piece of the model's prose as progress,
+// scrubbed and without a step line at its end (chatanswer.VisibleText), as
+// the result's text is: the step line is the result's button, and a reader
+// of progress takes its last line.
+func (a *adapter) publishProgress(ctx context.Context, piece string) {
+	if piece == "" {
+		return
+	}
+	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+	}
+}
+
+// flushProgressTail publishes a held progress tail on its own, at the turn's
+// next tool call or result: a step line held whole comes off there, and any
+// other line goes out as it was written.
+func (a *adapter) flushProgressTail(ctx context.Context) {
+	tail := a.progressTail
+	a.progressTail = ""
+	a.publishProgress(ctx, tail)
 }
 
 // publishArtifactChunks is publishArtifactChunk for a chunk of several parts

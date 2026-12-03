@@ -687,6 +687,29 @@ func visibleText(answer string) string {
 	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), isPySpace)
 }
 
+// stepLineOpen is how a step line opens, matched without regard to case as
+// nextStepLine is.
+const stepLineOpen = "[next:"
+
+// heldStepTail is text cut before its last line when that line, trimmed on
+// the left, is a step line still open: a prefix of "[next:" or a line that
+// opens with it and has no "]" yet. A harness that streams prose in deltas
+// can split a step line across two of them, and each piece stripped on its
+// own (visibleText) would let both halves through; the caller holds tail and
+// puts it in front of the next piece. Any other text comes back whole, with
+// an empty tail.
+func heldStepTail(text string) (string, string) {
+	cut := strings.LastIndexByte(text, '\n') + 1
+	last := strings.ToLower(strings.TrimLeftFunc(text[cut:], isPySpace))
+	if last == "" {
+		return text, ""
+	}
+	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) {
+		return text[:cut], text[cut:]
+	}
+	return text, ""
+}
+
 // stepShaped is slack_moments._step_shaped: whether line, trimmed as the
 // whole answer is, is a step line.
 func stepShaped(line string) bool {
