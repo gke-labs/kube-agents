@@ -554,5 +554,76 @@ class PairsTest(unittest.TestCase):
         self.assertIn("--length-gate", err.getvalue())
 
 
+
+class OpeningTurnSecondsTest(unittest.TestCase):
+    """The opening turn's seconds on each side, recorded and never gated (#6538)."""
+
+    def run_ab_with_seconds(
+        self, a_secs: dict[str, list[float]], b_secs: dict[str, list[float]], *extra: str
+    ) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a"), Path(tmp, "b")
+            for d, secs in ((a, a_secs), (b, b_secs)):
+                d.mkdir()
+                log = []
+                for case, reps in secs.items():
+                    write_case(d, case, 3, 3)
+                    log.append(f"Task {case} Result: [PASSED]")
+                    for i, s in enumerate(reps):
+                        log += [
+                            f"  rep {i + 1}: pass -- ok",
+                            f"  rep {i + 1} timing: agent_s={s + 30:.1f} turn1_s={s:.1f} llm_s=4.0",
+                        ]
+                (d / ab.GRADING_LOG).write_text("\n".join(log) + "\n", encoding="utf-8")
+            (b / ab.FRONT_DOOR_FILE).write_text("session\n", encoding="utf-8")
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = ab.main([*extra, str(a), str(b)])
+            return code, out.getvalue()
+
+    def test_each_side_s_median_is_a_column_and_the_summary_counts_slower_cases(self) -> None:
+        code, out = self.run_ab_with_seconds(
+            {"cold": [10.0, 12.0, 11.0], "warm": [20.0, 20.0, 20.0]},
+            {"cold": [40.0, 45.0, 41.0], "warm": [18.0, 18.5, 19.0]},
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("| A s | B s |", out)
+        self.assertIn("| `cold` | same | 3/3 | 3/3 | 11.0 | 41.0 |", out)
+        self.assertIn("| `warm` | same | 3/3 | 3/3 | 20.0 | 18.5 |", out)
+        self.assertIn("Opening turn: B slower on 1 of 2 cases timed on both", out)
+        self.assertIn("A 11.0s, B 18.5s", out)
+        self.assertIn("recorded, not gated", out)
+
+    def test_a_much_slower_b_never_changes_the_exit_code(self) -> None:
+        code, out = self.run_ab_with_seconds({"c": [5.0]}, {"c": [500.0]})
+        self.assertEqual(code, 0)
+        self.assertIn("B slower on 1 of 1 case timed on both", out)
+
+    def test_a_run_without_timing_lines_prints_no_time_columns(self) -> None:
+        code, out = self.run_ab_with_seconds({"c": [5.0]}, {})
+        self.assertNotIn("A s", out)
+        self.assertNotIn("Opening turn:", out)
+
+    def test_infra_repetitions_are_left_out_of_the_seconds_too(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / ab.GRADING_LOG).write_text(
+                "Task c Result: [PASSED]\n"
+                "  rep 1: pass -- ok\n  rep 1 timing: agent_s=40.0 turn1_s=12.0\n"
+                "  rep 2: infra -- cut short\n  rep 2 timing: agent_s=900.0 turn1_s=600.0\n"
+                "  rep 3: pass -- ok\n  rep 3 timing: agent_s=40.0 turn1_s=14.0\n"
+                "  rep 4: fail -- missed\n  rep 4 timing: agent_s=30.0 llm_s=3.0\n"
+                "  rep 9 report: quoted text with rep 1 timing: turn1_s=99999\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(ab.read_turn_seconds(d), {"c": 12.0})
+
+    def test_a_case_timed_on_one_side_only_shows_a_dash_and_is_not_counted(self) -> None:
+        code, out = self.run_ab_with_seconds({"both": [10.0], "a_only": [3.0]}, {"both": [12.0]})
+        self.assertEqual(code, 0)
+        self.assertIn("B slower on 1 of 1 case timed on both", out)
+        self.assertIn("| 3.0 | - |", out)
+
+
 if __name__ == "__main__":
     unittest.main()
