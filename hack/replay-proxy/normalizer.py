@@ -379,8 +379,9 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # head of the install's GitOps repository, `publish`'s new commit,
 # `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
 # when the branch has not moved, so the guard above covers it). Every
-# `revision` in agents/ scripts is a commit or a git object id; a Kubernetes
-# or Helm revision is a number and never 40 hex.
+# `revision` in agents/ scripts is a commit or a git object id. Helm and
+# Deployment revisions are numbers; Argo CD's sync revision is a GitOps commit
+# and binding it is intended.
 SHA_KEYS = ("sha", "revision")
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
