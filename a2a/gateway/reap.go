@@ -342,7 +342,9 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 //
 // It also returns the people behind every turn it replays (each turn's
 // requester and steer authors), the mark when one of them is no longer on
-// record, and the oldest turn's start. The pod reads what they said, so a
+// record, and the oldest replayed turn's start: with turns dropped to fit,
+// that is the opening turn's, so the set's AskTTL clock starts there. The
+// pod reads what they said, so a
 // delegation from it is checked against them too (seedSessionAuthors, in
 // ensureSessionPod), exactly as a wake carries its parent's set. Task-stream retention bounds how far back this
 // reaches, deliberately: a three-day-silent thread restarting with fresh

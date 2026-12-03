@@ -556,9 +556,10 @@ reached the session's current incarnation, requesters and steerers of every turn
 sixteen and cleared with the requester copy at `A2A_ASK_TTL` - a cleared or overflowed set refuses
 rather than admits. That third check is load-bearing: one incarnation serves every turn while
 its pod is live (Session lifecycle, "Stream") and keeps what each turn told it, and an incarnation
-started cold reads the transcript primer (below, "Rehydrate"), which carries every earlier turn
-the stream still holds. So when the pod is started, the requesters and steer authors of every turn
-the primer replays join the set, and each later turn the live pod takes adds its own. The set
+started cold reads the transcript primer (below, "Rehydrate"), which carries the earlier turns
+the stream still holds, up to its cap. So when the pod is started, the requesters and steer authors of every turn
+the primer replays join the set, and the set's age is that of the oldest turn it replays (the opening
+turn, once turns are dropped to fit), and each later turn the live pod takes adds its own. The set
 grows for the pod's life; one that overflows or reaches `A2A_ASK_TTL` refuses delegation until
 the next cold start, which fails closed. A turn whose requester is no longer on
 record (cleared at `A2A_ASK_TTL`, with its text) is left out of the primer whole, so the pod never

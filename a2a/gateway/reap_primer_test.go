@@ -217,6 +217,22 @@ func TestThePrimerKeepsAnOpeningFactPastThreeFullTurns(t *testing.T) {
 	}
 }
 
+// The primer carries every turn while header plus turns fit primerCap,
+// with no omitted note, and drops one the byte they don't.
+func TestThePrimerFitsExactlyAtTheCap(t *testing.T) {
+	room := primerCap - len(primerHeader)
+	first := "\n" + strings.Repeat("f", room/2)
+	second := "\n" + strings.Repeat("s", room-len(first)-1)
+	got, kept := primerFromTurns([]string{first, second})
+	if len(got) != primerCap || len(kept) != 2 || strings.Contains(got, primerOmitted) {
+		t.Fatalf("turns filling the cap exactly: %d bytes, kept %v, omitted note %v", len(got), kept, strings.Contains(got, primerOmitted))
+	}
+	got, kept = primerFromTurns([]string{first, second + "!"})
+	if len(got) > primerCap || len(kept) == 2 || !strings.Contains(got, primerOmitted) {
+		t.Fatalf("one byte past the cap: %d bytes, kept %v", len(got), kept)
+	}
+}
+
 // An opening turn too large to sit beside the newest turn is dropped like
 // any other: the newest turns fill the cap, as before.
 func TestThePrimerDropsAnOpeningTurnTooLargeToKeep(t *testing.T) {
