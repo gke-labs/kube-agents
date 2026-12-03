@@ -41,7 +41,7 @@ so `make mirror-images` copies them. The chart sets their env vars (`A2A_NATS_IM
 `A2A_PROVISION_IMAGE`, `A2A_NATS_RELOADER_IMAGE` and `A2A_NATS_EXPORTER_IMAGE`) from its
 `a2aBus.images` values, the same way it sets `FLUENT_BIT_IMAGE`. One exception: `operator.extraEnv` that sets `A2A_NATS_IMAGE` and not `A2A_NATS_EXPORTER_IMAGE` keeps the chart's exporter pin out of the operator's environment, so an install set up before the exporter existed stays without the sidecar (below). Under
 `global.thirdPartyImageRegistry` they render from the mirror, so a mirrored chart install pulls
-the four with nothing more to do. The two pinned by digest render under the prefix by tag alone,
+the four with nothing more to do. Each, pinned by digest, renders under the prefix by tag alone,
 which is the copy `make mirror-images` pushes.
 
 An upgrade with `helm upgrade --reuse-values` from a release before `a2aBus.images` existed
@@ -112,7 +112,7 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `litellm` | `ghcr.io/berriai/litellm` | `v1.108.6` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
 | `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.1.5` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
 | `nats` | `docker.io/library/nats` | `2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. |
-| `nats-box` | `docker.io/natsio/nats-box` | `0.14.5` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
+| `nats-box` | `docker.io/natsio/nats-box` | `0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
 | `k8s` | `docker.io/alpine/k8s` | `1.36.6` | — | The chart's pre-delete cleanup hook Job. |

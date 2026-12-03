@@ -244,6 +244,8 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		a2aBridgeUser:   {"$JS.ACK.TASKS.>"},
 		a2aAgentBusUser: nil,
 		"provision":     nil,
+		// The compact's watch is an ordered consumer, which acks nothing.
+		a2aKVCompactUser: nil,
 		// The session's grants are derived, so it holds no listed grant of
 		// any kind, ack included. What it actually gets at mint time is
 		// also ack-free: its three consumers are ack-none pulls, and an ack
@@ -1149,6 +1151,7 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{"app": "test-agent-a2a-dispatcher"},
 		{labelPartOf: a2aPartOf, "app.kubernetes.io/component": "a2a-session"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
+		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "seed"},
 	}
@@ -1960,6 +1963,7 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"dispatcher", "buildA2ADispatcherDeployment", dispatcher.Spec.Template.Spec},
 		{"nats", "buildA2ANATSStatefulSet", sts.Spec.Template.Spec},
 		{"provision", "buildA2AProvisionJob", job.Spec.Template.Spec},
+		{"kv-compact", "buildA2ASessionStateCompactJob", buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec},
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
@@ -2073,6 +2077,12 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
 			imageWorkDir: "/root", usable: []string{a2aProvisionWritablePath}, wantWritable: true},
+		// The operator image (k8s-operator/Dockerfile): distroless static
+		// nonroot with WORKDIR /, which is 0755, and the compact writes
+		// nothing, so traversable is enough.
+		{render: "kv-compact", builder: "buildA2ASessionStateCompactJob", container: a2aKVCompactContainerName,
+			spec:         buildA2ASessionStateCompactJob(agent, time.Time{}).Spec.Template.Spec,
+			imageWorkDir: "/", traversable: true},
 		// distroless static nonroot -- WORKDIR /home/nonroot, drwx------
 		// owned by 65532, and the pod runs as 1000. Latent rather than broken
 		// because the gateway binary never stats ".". It writes nothing, so
@@ -4350,6 +4360,12 @@ func a2aGrantStream(subject string) (stream, verb string, accountLevel bool) {
 	case at(0) == "$JS" && at(1) == "ACK":
 		return at(2), "ACK", false
 
+	// Push flow control's reply on one stream's consumers, as verb FC. The
+	// bare $JS.FC.> is not placed: it names no stream, and the invariant
+	// test admits it by spelling.
+	case at(0) == "$JS" && at(1) == "FC" && at(2) != "" && at(2) != "*" && at(2) != ">":
+		return at(2), "FC", false
+
 	case at(0) == "$JS" && at(1) == "API":
 		switch {
 		case subject == "$JS.API.INFO",
@@ -4400,6 +4416,7 @@ func TestA2AGrantStream(t *testing.T) {
 		{"$JS.API.CONSUMER.DURABLE.CREATE.TASKS.x", "TASKS", "CONSUMER.DURABLE.CREATE", false},
 		{"$JS.API.DIRECT.GET.TOPICS-JOURNAL.>", "TOPICS-JOURNAL", "DIRECT.GET", false},
 		{"$JS.ACK.TASKS.>", "TASKS", "ACK", false},
+		{"$JS.FC.KV_session-state.>", "KV_session-state", "FC", false},
 		{"$KV.session-state.>", "KV_session-state", "KV", false},
 		// Wildcards in the stream position come back as themselves, so
 		// they match no row.
@@ -4675,8 +4692,8 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 				// ACK, and the only $JS. entry outside those.
 				continue
 			}
-			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") {
-				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor %s", user, section, g, flowControl)
+			if isJS && !strings.HasPrefix(g, "$JS.API.") && !strings.HasPrefix(g, "$JS.ACK.") && !strings.HasPrefix(g, "$JS.FC.") {
+				t.Errorf("%s %s holds %q, a $JS. subject that is neither API nor ACK nor flow control", user, section, g)
 				continue
 			}
 			stream, verb, accountLevel := a2aGrantStream(g)
@@ -4844,6 +4861,15 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				return m
 			}(),
 			accountLevel: []string{"$JS.API.INFO", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST"},
+		},
+		// The session-state compact, on that one bucket and nothing else:
+		// the bind, the watch's ordered consumer and its flow control, and
+		// the purge (kvCompactIdentity). No account-level request.
+		a2aKVCompactUser: {
+			callout: true,
+			streams: map[string][]string{
+				kvSessionState: {"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.DELETE", "FC", "STREAM.PURGE"},
+			},
 		},
 		"session": {
 			// sessionIdentity lists nothing: the callout derives each

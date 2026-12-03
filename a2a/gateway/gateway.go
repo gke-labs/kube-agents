@@ -1526,7 +1526,8 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 		// counted as notified, so their first real ask still gets the notice.
 		//
 		// Nor for a shortcut: the conversation is a thread under someone
-		// else's message, and the adapter tells the clicker privately
+		// else's message. The Slack adapter tells the clicker privately;
+		// a Teams clicker has the receiver's confirmation and no more
 		// (InboundMessage.Shortcut).
 		//
 		// Nor for a press of a Stop button, Slack's, Google Chat's or
@@ -3428,8 +3429,13 @@ func (g *Gateway) observeMessageDropped(conversation, authorID string) {
 }
 
 // observeInboundVerified tells a VerifiedObserver whether a message passed
-// sender verification. See VerifiedObserver.
+// sender verification. A shortcut's turn goes to a ShortcutVerifiedObserver
+// when the adapter is one. See VerifiedObserver.
 func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
+	if msg.Shortcut {
+		shortcutVerified(g.adapter, msg, verified)
+		return
+	}
 	if observer, ok := g.adapter.(VerifiedObserver); ok {
 		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
 	}

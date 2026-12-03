@@ -176,7 +176,7 @@ nats:
   tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
 natsBox:
   repository: docker.io/natsio/nats-box
-  tag: "0.14.5"
+  tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
 configReloader:
   repository: docker.io/natsio/nats-server-config-reloader
   tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -390,6 +390,61 @@ which is the NetworkPolicy API's own reading of it.
 {{- $excepts := list -}}
 {{- range .except -}}
 {{- $excepts = append $excepts (include "kube-agents.cidrWithHostPrefix" .) -}}
+{{- end -}}
+{{- with $excepts -}}
+{{- $_ := set $block "except" . -}}
+{{- end -}}
+{{- $peers = append $peers (dict "ipBlock" $block) -}}
+{{- end -}}
+{{- $rule := dict "to" $peers -}}
+{{- with .ports -}}
+{{- $ports := list -}}
+{{- range . -}}
+{{- $ports = append $ports (dict "port" .port "protocol" .protocol) -}}
+{{- end -}}
+{{- $_ := set $rule "ports" $ports -}}
+{{- end -}}
+{{- $rules = append $rules $rule -}}
+{{- end -}}
+{{- toYaml $rules -}}
+{{- end }}
+
+{{/*
+platformAgent.proxy.egress as NetworkPolicyEgressRule items, one YAML list,
+for a policy the chart renders (the token minter's). The entries are written
+as given: values.schema.json holds the list to the rules the PlatformAgent
+CRD holds spec.proxy.egress to (a peer in every rule, the /12 and /48 floors,
+a port from 1 to 65535, TCP, UDP or SCTP), so what reaches this helper is
+what the operator reads for the policies it manages. A bare address, as a
+peer or an except, is written out as a /32 or /128, as the operator
+canonicalises one; the NetworkPolicy API rejects an ipBlock without a prefix.
+The pattern is not an address parser: a malformed address it lets through,
+and an except that is not inside its peer, are written as given and the API
+server refuses the policy, where the operator drops such an entry. One kind
+of peer the pattern admits fails here, because the API server would take it:
+an IPv6 peer or except whose first group is zero (0000::/16). That range holds the
+IPv4-mapped blocks, which the operator rewrites as the IPv4 block they map
+and then holds to the IPv4 floor; they have many spellings, and no proxy
+listens in the rest of the range.
+Takes the list.
+*/}}
+{{- define "kube-agents.proxyEgressRules" -}}
+{{- $rules := list -}}
+{{- range . -}}
+{{- $peers := list -}}
+{{- range .to -}}
+{{- $cidr := include "kube-agents.cidrWithHostPrefix" .cidr -}}
+{{- if regexMatch "^(::|0{1,4}:)" $cidr -}}
+{{- fail (printf "platformAgent.proxy.egress peer %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $cidr) -}}
+{{- end -}}
+{{- $block := dict "cidr" $cidr -}}
+{{- $excepts := list -}}
+{{- range .except -}}
+{{- $except := include "kube-agents.cidrWithHostPrefix" . -}}
+{{- if regexMatch "^(::|0{1,4}:)" $except -}}
+{{- fail (printf "platformAgent.proxy.egress except %q is in the IPv6 range 0000::/16, which holds the IPv4-mapped addresses: write an IPv4-mapped block as the IPv4 block it maps." $except) -}}
+{{- end -}}
+{{- $excepts = append $excepts $except -}}
 {{- end -}}
 {{- with $excepts -}}
 {{- $_ := set $block "except" . -}}
@@ -3148,11 +3203,48 @@ quoted. The caller indents it under its `resources:` key with nindent. Takes the
 {{- end }}
 
 {{/*
+The proxy variables of platformAgent.proxy as env entries, for a container the
+chart renders; nothing when no proxy is set. NO_PROXY holds the defaults the
+operator sets on its own pods (proxyEnv in
+k8s-operator/internal/controller/platformagent_proxy.go; tests/test_chart_proxy.py
+holds the two lists equal), then extraNoProxy, then platformAgent.proxy.noProxy.
+Takes (dict "root" $ "extraNoProxy" <list of hosts>).
+*/}}
+{{- define "kube-agents.proxyVariables" -}}
+{{- $proxy := .root.Values.platformAgent.proxy | default dict -}}
+{{- if or $proxy.httpProxy $proxy.httpsProxy -}}
+{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- range concat (.extraNoProxy | default list) ($proxy.noProxy | default list) -}}
+{{- if not (has . $noProxy) -}}
+{{- $noProxy = append $noProxy . -}}
+{{- end -}}
+{{- end -}}
+{{- with $proxy.httpProxy }}
+- name: HTTP_PROXY
+  value: {{ . | quote }}
+- name: http_proxy
+  value: {{ . | quote }}
+{{- end }}
+{{- with $proxy.httpsProxy }}
+- name: HTTPS_PROXY
+  value: {{ . | quote }}
+- name: https_proxy
+  value: {{ . | quote }}
+{{- end }}
+- name: NO_PROXY
+  value: {{ join "," $noProxy | quote }}
+- name: no_proxy
+  value: {{ join "," $noProxy | quote }}
+{{- end -}}
+{{- end }}
+
+{{/*
 The proxy variables platformAgent.proxy sets on the LiteLLM container, as env
 entries; nothing when no proxy is set. The operator renders the same variables
 on the pods it owns (proxyEnv in
 k8s-operator/internal/controller/platformagent_proxy.go), and
-tests/test_chart_proxy.py holds the NO_PROXY defaults here equal to its list:
+tests/test_chart_proxy.py holds the NO_PROXY defaults in
+kube-agents.proxyVariables equal to its list:
 the loopback names, the cluster's DNS suffixes, the metadata server under its
 name and both addresses, and the Kubernetes API's Service address, which the
 kubelet expands from the container's service environment.
@@ -3178,7 +3270,7 @@ variables that may point at an address its policy blocks.
 {{- if and .Values.litellm.networkPolicy (not (and .Values.platformAgent.enabled .Values.operator.enabled)) -}}
 {{- fail "platformAgent.proxy is set, but the operator-managed litellm-policy is off (platformAgent.enabled or operator.enabled is false): the chart's static litellm-policy takes no rule for the proxy, so LiteLLM may not reach it. Enable both, set litellm.networkPolicy=false, or unset platformAgent.proxy." -}}
 {{- end -}}
-{{- $noProxy := list "localhost" "127.0.0.1" "::1" ".svc" ".cluster.local" "metadata.google.internal" "169.254.169.254" "169.254.169.252" "$(KUBERNETES_SERVICE_HOST)" -}}
+{{- $extra := list -}}
 {{- $apiBase := "" -}}
 {{- if eq (.Values.litellm.modelProvider | default "" | toString) "openai_compatible" -}}
 {{- if include "kube-agents.openaiCompatibleEgress" . -}}
@@ -3192,31 +3284,11 @@ variables that may point at an address its policy blocks.
 {{- $host = regexFind "^\\[[^\\]]*\\]" $hostport | trimPrefix "[" | trimSuffix "]" -}}
 {{- end -}}
 {{- $host = lower $host -}}
-{{- if and $host (not (has $host $noProxy)) -}}
-{{- $noProxy = append $noProxy $host -}}
+{{- if $host -}}
+{{- $extra = append $extra $host -}}
 {{- end -}}
 {{- end -}}
-{{- range $proxy.noProxy | default list -}}
-{{- if not (has . $noProxy) -}}
-{{- $noProxy = append $noProxy . -}}
-{{- end -}}
-{{- end -}}
-{{- with $proxy.httpProxy }}
-- name: HTTP_PROXY
-  value: {{ . | quote }}
-- name: http_proxy
-  value: {{ . | quote }}
-{{- end }}
-{{- with $proxy.httpsProxy }}
-- name: HTTPS_PROXY
-  value: {{ . | quote }}
-- name: https_proxy
-  value: {{ . | quote }}
-{{- end }}
-- name: NO_PROXY
-  value: {{ join "," $noProxy | quote }}
-- name: no_proxy
-  value: {{ join "," $noProxy | quote }}
+{{- include "kube-agents.proxyVariables" (dict "root" . "extraNoProxy" $extra) -}}
 {{- end -}}
 {{- end }}
 
@@ -3399,11 +3471,11 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          default of 1; an explicit 0 means 0, and the CRD allows it. */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
   {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
-         gateway, the provisioning Job, the hermes-bridge container in the agent pod and
+         gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
          the JetStream claims) sits in footprint.yaml beside the rest of the operator's
          workloads, and the generator refuses a golden without it. A footprint missing one
          of those entries would count the stack as zero, so each is required here. */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}
@@ -3885,13 +3957,29 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
   {{- end -}}
   {{- if and $policy $members -}}
     {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
+    {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
+    {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
+    {{- $spMemLim := $sp.memoryBytesLimit | default 0 | int64 -}}
+    {{- $spEphReq := $sp.ephemeralStorageBytesRequest | default 0 | int64 -}}
+    {{- $spEphLim := $sp.ephemeralStorageBytesLimit | default 0 | int64 -}}
+    {{- if include "kube-agents.gkeAutopilot" . -}}
+      {{- $spCpuReq = max (include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spCpuReq) 250.0)) 250.0) | int64) 250 | int64 -}}
+      {{- $spMemReq = max $spMemReq 536870912 | int64 -}}
+      {{- $memFloor := include "kube-agents.clampInt64" (ceil (divf (mulf (float64 $spCpuReq) 1073741824.0) 1000.0)) | int64 -}}
+      {{- $spMemReq = max $spMemReq $memFloor | int64 -}}
+      {{- $cpuFloor := include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spMemReq) 1744830464.0)) 250.0) | int64 -}}
+      {{- $spCpuReq = max $spCpuReq $cpuFloor | int64 -}}
+      {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
+      {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
+    {{- end -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
-    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n ($sp.cpuMillisRequest | default 0 | int64))) | int64 -}}
-    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n ($sp.cpuMillisLimit | default 0 | int64))) | int64 -}}
-    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n ($sp.memoryBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n ($sp.memoryBytesLimit | default 0 | int64))) | int64 -}}
-    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n ($sp.ephemeralStorageBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n ($sp.ephemeralStorageBytesLimit | default 0 | int64))) | int64 -}}
+    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
+    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
+    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n $spMemReq)) | int64 -}}
+    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n $spMemLim)) | int64 -}}
+    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n $spEphReq)) | int64 -}}
+    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n $spEphLim)) | int64 -}}
   {{- end -}}
   {{- /* The A2A gateway's standby: the operator runs it at two replicas under the
          election (on unless operator.extraEnv sets A2A_GATEWAY_ELECTION to "false"),
