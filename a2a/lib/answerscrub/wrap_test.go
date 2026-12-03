@@ -122,6 +122,11 @@ func TestScrubKeepsTheLineAfterAnUnwrappedToken(t *testing.T) {
 			want: "Token: [redacted]\nnode-1 is affected.",
 		},
 		{
+			name: "token ending in a hyphen, then a long word with no digit",
+			in:   "Token: AIzaSyD-SYNTHETIC0123456789abcdefghi-\nnotification settings changed.",
+			want: "Token: [redacted]\nnotification settings changed.",
+		},
+		{
 			name: "token ending in a dot, then a numbered step",
 			in:   "Use ya29.a0SyntheticAccessToken0123.\n2. Restart the pod.",
 			want: "Use [redacted]\n2. Restart the pod.",
@@ -176,6 +181,9 @@ func TestCollectToolResultTracksAroundAWrap(t *testing.T) {
 
 	var w Seen
 	w.CollectToolResult(terminalResult(t, "slack-bot-token: xoxb-SYNTHETIC-WRAP-\n  00-NOT-A-TOKEN\n"))
+	if !w.Has("xoxb-SYNTHETIC-WRAP-") {
+		t.Fatalf("the wrapped token's head was not tracked; seen holds %q", w.Values())
+	}
 	if !w.Has("xoxb-SYNTHETIC-WRAP-00-NOT-A-TOKEN") {
 		t.Fatalf("the wrapped token was not tracked joined; seen holds %q", w.Values())
 	}
