@@ -1431,10 +1431,15 @@ type injectCounts struct {
 	starts        int
 	accepted      int
 	publishFailed int
-	// entries is the conversation's last sequence, not a count: numbering
-	// starts at the serving base (seqBase), and a wait compares it with a
-	// later reading.
-	entries          int
+	// entries counts the conversation's entries the turns made, the
+	// relayed ones (PostNotifyFrame) left out, so a wait comparing it with a
+	// later reading wakes on a turn's own entries alone. Numbering starts at
+	// the serving base (seqBase). It is not a cursor: see lastSeq.
+	entries int
+	// lastSeq is the conversation's last sequence, relayed entries
+	// included: the cursor a reply reads the entries after (snapshot), so
+	// a relayed entry before a POST doesn't pull earlier entries into it.
+	lastSeq          int
 	drops            int
 	turns            int
 	cancelsPublished int
@@ -1452,6 +1457,7 @@ func countsOf(conv *injectConversation) injectCounts {
 		accepted:         conv.accepted.total,
 		publishFailed:    conv.publishFailed.total,
 		entries:          conv.nextSeq - 1 - conv.relayed,
+		lastSeq:          conv.nextSeq - 1,
 		drops:            conv.drops,
 		turns:            conv.turns,
 		cancelsPublished: conv.cancelsPublished,
@@ -1759,7 +1765,7 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
 	matched := note == injectMatchedNote
-	since := prior.entries
+	since := prior.lastSeq
 	if matched {
 		// The answer is an earlier attempt's, so the whole transcript, as an
 		// in-memory duplicate is answered (answerDuplicate).
@@ -1903,7 +1909,7 @@ func (a *InjectAdapter) handleCancel(w http.ResponseWriter, r *http.Request, key
 		a.log.Info("inject: the door published no cancel for a cancel request",
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
-	entries, _, _ := a.snapshot(key, prior.entries, "")
+	entries, _, _ := a.snapshot(key, prior.lastSeq, "")
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		MessageID:              messageID,

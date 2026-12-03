@@ -602,6 +602,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -10967,10 +10970,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]

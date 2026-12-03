@@ -343,3 +343,40 @@ func TestAnInjectReplyCannotReachAnotherConversationsKeptReport(t *testing.T) {
 		t.Fatalf("B's kept report = %q (%v)", got, ok)
 	}
 }
+
+// A relayed entry is left out of a turn's count but still holds a sequence
+// number, so the cursor a POST's reply reads from is the conversation's last
+// sequence, not that count: a POST after a relayed entry returns none of the
+// transcript that was there before it.
+func TestAPostAfterARelayedEntryReturnsNoEarlierEntries(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	const conv = injectKeyPrefix + "eval-cursor-1"
+	if _, err := r.adapter.PostMessage(conv, OutMessage{Text: "an earlier turn's post"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.adapter.PostNotifyFrame(conv, "", "card report", "task-7", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.adapter.PostMessage(conv, OutMessage{Text: "another earlier post"}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := r.adapter.snapshot(conv, 0, "")
+	last := before[len(before)-1].Seq
+	status, out := r.postInject(t, injectRequest{Conversation: "eval-cursor-1", Author: injectTestAuthor, Text: "a new turn"})
+	if status != http.StatusOK {
+		t.Fatalf("POST = %d", status)
+	}
+	for _, e := range out.Entries {
+		if e.Seq <= last {
+			t.Errorf("the POST's reply carries an earlier entry: seq %d %q (last before it %d)", e.Seq, e.Text, last)
+		}
+	}
+	// The relayed entry still isn't the turn's own: the count leaves it out.
+	r.adapter.mu.Lock()
+	c := countsOf(r.adapter.conversationLocked(conv))
+	r.adapter.mu.Unlock()
+	if c.lastSeq-c.entries < 1 {
+		t.Fatalf("counts entries=%d lastSeq=%d: the relayed entry is counted as the turn's", c.entries, c.lastSeq)
+	}
+}

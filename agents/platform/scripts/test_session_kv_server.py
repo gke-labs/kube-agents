@@ -11969,6 +11969,21 @@ class TestCardStop(unittest.TestCase):
         self.assertEqual(self.stopped_ids(body), ["t_console", "t_console_bare"])
         self.assertEqual(self.status("t_other_tab"), "running")
 
+    def test_an_inject_card_whose_thread_names_its_turn_is_found(self):
+        # An eval install's inject card carries its turn's task the same way
+        # ("inject:<key>#<taskId>", or a bare "#" with none), so the seed
+        # matches it by the key before the separator too.
+        conversation = "inject:eval-1"
+        self.card("t_inject", "running", session=None)
+        self.subscribe("t_inject", thread_id=conversation + "#task-7")
+        self.card("t_inject_no_task", "running", session=None)
+        self.subscribe("t_inject_no_task", thread_id=conversation + "#")
+        self.card("t_other_case", "running", session=None)
+        self.subscribe("t_other_case", thread_id="inject:eval-10#task-8")
+        body = self.stop(conversation=conversation).json()
+        self.assertEqual(self.stopped_ids(body), ["t_inject", "t_inject_no_task"])
+        self.assertEqual(self.status("t_other_case"), "running")
+
     def test_link_children_that_inherited_our_subscription_are_left_alone(self):
         """Hermes copies our card's subscription onto every link child, from
         create_task(parents=...) and from link_tasks; the copy does not make a
