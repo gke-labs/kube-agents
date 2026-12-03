@@ -1096,6 +1096,72 @@ class NetworkHostSubnetTest(unittest.TestCase):
         with patch.object(networking_audit, "run_gcloud_json", side_effect=warned):
             self.assertEqual(networking_audit.read_attached_projects(cmd), ([], "WARNING: Some requests did not respond"))
 
+    def test_an_attachment_row_with_no_readable_id_or_type_fails_closed(self):
+        cmd = networking_audit.host_subnet_commands("host")["attached"]
+        for row in (None, "svc", ["svc", "PROJECT"], {"type": "PROJECT"}, {"id": "", "type": "PROJECT"}, {"id": "svc", "type": 5},
+                    {"id": 7, "type": "PROJECT"}, {"resource": "svc-a"}):
+            with self.subTest(row=row), \
+                    patch.object(networking_audit, "run_gcloud_json", return_value=([*attached("svc"), row], None)):
+                ids, error = networking_audit.read_attached_projects(cmd)
+                self.assertEqual(ids, [])
+                self.assertIn("returned a row this run cannot read", error)
+        # A well-formed listing passes, other resource types left out.
+        rows = [*attached("svc-b", "svc-a"), *attached("x", kind="RESOURCE_TYPE_UNSPECIFIED")]
+        with patch.object(networking_audit, "run_gcloud_json", return_value=(rows, None)):
+            self.assertEqual(networking_audit.read_attached_projects(cmd), (["svc-a", "svc-b"], None))
+        # And an unreadable row makes the host subnet's count a floor.
+        _, _, active, _ = self.sweep(host={"attached": [None]}, svc=self.svc_reads(ips=(2,)))
+        self.assertIn("returned a row this run cannot read", active[0]["limitations"])
+
+    def host_with_svc_range(self, **host):
+        """A host subnet whose `svc-pods` range only svc's clusters report on."""
+        subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("svc-pods", "10.8.0.0/20")],
+                          project="host")]
+        return {"subnets": subnets, **host}
+
+    def svc_with(self, **failed):
+        svc = self.svc_reads(ips=(2,))
+        svc["clusters"] = [gke_cluster("svc-c", "shared", "svc-pods", 0.5, subnet_project="host")]
+        for role in failed:
+            svc[role] = (None, f"{role} list failed (1): PERMISSION_DENIED")
+        return svc
+
+    def test_a_failed_clusters_read_is_a_range_gap_not_a_primary_floor(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=self.svc_with(clusters=True))
+        limitations = active[0]["limitations"]
+        self.assertNotIn(networking_audit.NETWORK_HOST_FLOOR_LIMITATION.split("{")[0], limitations)
+        self.assertIn(networking_audit.NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+            names="pods, svc-pods", count=1, projects="svc"), limitations)
+        self.assertNotIn("notes", active[0])
+
+    def test_a_failed_compute_read_is_a_primary_floor_and_no_range_gap(self):
+        svc = self.svc_with(addresses=True)
+        svc["clusters"] = [gke_cluster("svc-c", "shared", "svc-pods", 0.5, subnet_project="host"),
+                           gke_cluster("svc-d", "shared", "pods", 0.5, subnet_project="host")]
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=svc)
+        limitations = active[0]["limitations"]
+        self.assertIn(networking_audit.NETWORK_HOST_UNREAD.format(count=1, names="svc"), limitations)
+        self.assertNotIn("carry no Pod-range report", limitations)
+
+    def test_both_reads_failing_give_the_floor_and_the_range_gap(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=self.svc_with(clusters=True, addresses=True))
+        limitations = active[0]["limitations"]
+        self.assertIn(networking_audit.NETWORK_HOST_UNREAD.format(count=1, names="svc"), limitations)
+        self.assertIn(networking_audit.NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+            names="pods, svc-pods", count=1, projects="svc"), limitations)
+
+    def test_a_swept_projects_failed_clusters_read_counts_when_the_attachments_are_unknown(self):
+        host = self.host_with_svc_range(attached=(None, "list-associated-resources failed (1): PERMISSION_DENIED"))
+        _, _, active, _ = self.sweep(host=host, svc=self.svc_with(clusters=True))
+        self.assertIn("service project(s) attached to this host failed or was partial, so a Pod range their "
+                      "clusters take here was not measured: svc", active[0]["limitations"])
+
+    def test_an_unattached_projects_failed_clusters_read_is_no_range_gap(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(attached=attached("other")),
+                                     svc=self.svc_with(clusters=True))
+        self.assertNotIn("carry no Pod-range report", active[0].get("limitations", ""))
+        self.assertIn("svc-pods", active[0]["notes"])
+
     def test_a_secondary_range_no_swept_cluster_reports_on_is_a_note_not_a_gap(self):
         """The host's own cluster's Pod range is used by no project in scope:
         named in `notes`, which finish never counts, so the entry is not

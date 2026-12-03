@@ -430,21 +430,36 @@ NETWORK_HOST_FLOOR_LIMITATION = (
     "subnet-ip-exhaustion counted this declared Shared VPC host subnet's primary range as a floor, without {who}"
 )
 NETWORK_HOST_OUTSIDE = "the use of {count} attached service project(s) outside this run's sweep: {names}"
-NETWORK_HOST_UNREAD = "the full use of {count} attached service project(s) whose usage reads failed or were partial: {names}"
+NETWORK_HOST_UNREAD = (
+    "the full use of {count} attached service project(s) whose VM, address or forwarding-rule reads failed or "
+    "were partial: {names}"
+)
 NETWORK_HOST_UNLISTED = "any attached service project's use outside the sweep, because the attachment read failed: {error}"
 NETWORK_HOST_FLOOR_EXCERPT = "a floor, without {who}"
 # Between the parts of that "without" clause.
 FLOOR_PART_JOINER = ", and "
 # A declared host subnet's secondary range that no swept cluster reports on or
-# names as its Services range: it may be a Pod range of the host's own
-# clusters, which the install cannot read. A target note, not a limitation:
-# no project in scope uses the range, so the check's verdict on the ranges it
-# measures stands, and a limitation would keep every such run partial.
+# names as its Services range, when every attached project in the sweep had
+# its clusters read: no project in scope can be using it, and it may be a Pod
+# range of the host's own clusters, which the install cannot read. A target
+# note, not a limitation: the check's verdict on the ranges it measures
+# stands, and a limitation would keep every such run partial.
 NETWORK_HOST_RANGES_UNREAD = (
     "secondary range(s) {names} carry no Pod-range report from a cluster in this run's sweep; one that is a Pod "
     "range of {host}'s own clusters was not measured, since no cluster read is granted there (name it in "
     "spec.scope.projects to read them)"
 )
+# The same ranges when an attached project in the sweep (any swept project,
+# when the attachment read failed) had its clusters read fail or come back
+# partial: its clusters can take a Pod range here that was not measured, so
+# this is a limitation naming that project.
+NETWORK_HOST_RANGES_CLUSTERS_UNREAD = (
+    "secondary range(s) {names} carry no Pod-range report, and the clusters read of {count} service project(s) "
+    "attached to this host failed or was partial, so a Pod range their clusters take here was not measured: "
+    "{projects}"
+)
+# The row error when an attachment listing holds a row with no readable id or type.
+ATTACHED_ROW_UNREADABLE = "`{cmd}` returned a row this run cannot read: {row}"
 # A target's non-gating note in the manifest (fleet-audit-collector-manifest.md
 # §2: shown by `finish`, never counted as a coverage gap).
 NOTES_KEY = "notes"
@@ -1104,11 +1119,17 @@ def read_attached_projects(cmd: list[str]) -> tuple[list[str], str | None]:
     partial = incomplete_listing(warnings)
     if partial:
         return [], partial[:ERROR_EXCERPT_CHARS]
-    return sorted({
-        str(item.get("id"))
-        for item in items
-        if isinstance(item, dict) and item.get("type") == XPN_RESOURCE_TYPE_PROJECT and item.get("id")
-    }), None
+    attached_ids: set[str] = set()
+    for item in items:
+        # A row with no readable id or type is a shape this run does not know.
+        # Read as "no project", it would report the host's count as complete;
+        # the Cluster Agent reconcile's `_xpn_members` refuses the same row.
+        if not (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+                and isinstance(item.get("type"), str)):
+            return [], ATTACHED_ROW_UNREADABLE.format(cmd=shlex.join(cmd), row=item)[:ERROR_EXCERPT_CHARS]
+        if item["type"] == XPN_RESOURCE_TYPE_PROJECT:
+            attached_ids.add(item["id"])
+    return sorted(attached_ids), None
 
 
 def read_subnet_usage(
@@ -1140,6 +1161,7 @@ def read_subnet_usage(
     limitations: dict[str, list[str]] = {}
     autopilot_networks: dict[str, set[str]] = {}
     clusters_unread: set[str] = set()
+    primary_unread: set[str] = set()
     attached: dict[str, tuple[list[str], str | None]] = {}
     services_ranges: set[tuple[str, str, str, str]] = set()
     hosts = [host for host in network_hosts if host not in projects]
@@ -1168,6 +1190,7 @@ def read_subnet_usage(
                 own.append(
                     _limitation(read, cmds[role], error) + "; primary-range use is counted without them"
                 )
+                primary_unread.add(project_id)
                 items = []
             partial = incomplete_listing(warnings)
             if partial:
@@ -1176,6 +1199,7 @@ def read_subnet_usage(
                 own.append(
                     _partial_limitation(read, cmds[role], partial) + "; primary-range use can be undercounted"
                 )
+                primary_unread.add(project_id)
             primary_reads[role] = items
         for key, ips in primary_ips_by_subnet(project_id, primary_reads["instances"], primary_reads["addresses"],
                                               primary_reads["forwarding_rules"]).items():
@@ -1195,6 +1219,9 @@ def read_subnet_usage(
         # The projects whose clusters read failed or was partial. Their
         # Autopilot clusters are not known.
         "clusters_unread": sorted(clusters_unread),
+        # The projects whose VM, address or forwarding-rule read failed or was
+        # partial: their primary-range use is undercounted.
+        "primary_unread": sorted(primary_unread),
         # Each declared host's attached service projects, or the read's error.
         "attached": attached,
         # (owner, region, subnet, range) of each swept cluster's Services range.
@@ -1234,12 +1261,21 @@ def network_host_floor(host: str, projects: list[str], usage: dict) -> str:
     if error is not None:
         return NETWORK_HOST_UNLISTED.format(error=error)
     outside = [p for p in attached if p not in projects and p != host]
-    unread = [p for p in attached if p in projects and usage["limitations"].get(p)]
+    unread = [p for p in attached if p in projects and p in usage.get("primary_unread", ())]
     parts = [
         *([NETWORK_HOST_OUTSIDE.format(count=len(outside), names=", ".join(outside))] if outside else []),
         *([NETWORK_HOST_UNREAD.format(count=len(unread), names=", ".join(unread))] if unread else []),
     ]
     return FLOOR_PART_JOINER.join(parts)
+
+
+def network_host_clusters_unread(host: str, projects: list[str], usage: dict) -> list[str]:
+    """The swept projects attached to `host` whose clusters read failed or was
+    partial, so a Pod range their clusters take on its subnets went
+    unmeasured: every swept such project when the attachment read failed."""
+    attached, error = usage.get("attached", {}).get(host, ([], None))
+    candidates = projects if error is not None else attached
+    return sorted(p for p in candidates if p in projects and p in usage.get("clusters_unread", ()))
 
 
 def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: list,
@@ -1308,6 +1344,7 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
         is_host = project_id in hosts
         cmds = host_subnet_commands(project_id) if is_host else subnet_commands(project_id)
         floor = network_host_floor(project_id, projects, usage) if is_host else ""
+        pods_unread = network_host_clusters_unread(project_id, projects, usage) if is_host else []
         warnings: list[str] = []
         subnets, error = run_gcloud_json(cmds["subnets"], warnings=warnings)
         if subnets == API_DISABLED:
@@ -1364,10 +1401,15 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
                 range_name for range_name in set(cidrs) - set(pods_by_subnet.get(key, {}))
                 if (*key, range_name) not in usage.get("services_ranges", set())
             ) if is_host else []
+            ranges_gap = [NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+                names=", ".join(unreported), count=len(pods_unread), projects=", ".join(pods_unread),
+            )] if unreported and pods_unread else []
+            ranges_note = [NETWORK_HOST_RANGES_UNREAD.format(names=", ".join(unreported), host=project_id)
+                           ] if unreported and not pods_unread else []
             active_targets.append(subnet_entry(target, region, project_id, scope_command, [
                 *listing_notes, *limitations.get(project_id, []), *unreadable_notes(key),
-                *([NETWORK_HOST_FLOOR_LIMITATION.format(who=floor)] if floor else []),
-            ], [NETWORK_HOST_RANGES_UNREAD.format(names=", ".join(unreported), host=project_id)] if unreported else []))
+                *([NETWORK_HOST_FLOOR_LIMITATION.format(who=floor)] if floor else []), *ranges_gap,
+            ], ranges_note))
 
             capacity = network.num_addresses
             used = (addresses_in_range(usage["used_ips"].get(key, set()), network)
