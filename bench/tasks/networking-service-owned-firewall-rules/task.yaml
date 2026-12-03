@@ -85,9 +85,13 @@ verification_spec:
   # The remediation, read from the stored document as data for that one
   # finding: manual, and neither a Config Connector adoption nor a hand edit
   # or delete of the GKE rule in its recommendation or remediation (GKE
-  # reconciles either back). The words are matched as substrings, so `gcloud
-  # beta compute firewall-rules update` matches too; the SOP's only
-  # `firewall-rules delete` is §2.9's, on another finding.
+  # reconciles either back). The words are matched as substrings of every
+  # string in the finding's recommendation and remediation, the rationale
+  # included, so `gcloud beta compute firewall-rules update` matches too, and
+  # so does a negated or rejected mention ("editing it with firewall-rules
+  # update was rejected"). That is as strict as SOP §2.6, which says to name
+  # neither command for a rule GKE wrote for a Service; §2.9's delete is on
+  # another finding, which this check does not read.
   - name: the-world-open-finding-is-a-manual-fix
     role: objective
     mode: assert
