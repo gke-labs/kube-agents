@@ -18,6 +18,7 @@ paths:
   - "a2a/hermes-bridge/route.go"
   - "a2a/lib/chatmsg/**"
   - "a2a/lib/chatanswer/**"
+  - "a2a/persona/session/**"
   - "deploy/docker/patches/kanban_notifier.py"
   - "deploy/docker/patches/kanban_progress_lines.py"
   - "deploy/docker/patches/kanban_chat_notify.py"
@@ -47,7 +48,9 @@ the reader dig for the verdict.
 
 Today: the agents are told so in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §1 ("Keep your
 replies short", "Write replies as warm, full sentences that lead with the fact") and in
-[`agents/platform/SOUL.md`](../../agents/platform/SOUL.md) §0 ("Short by default") and §7. The
+[`agents/platform/SOUL.md`](../../agents/platform/SOUL.md) §0 ("Short by default") and §7, and in
+the session persona, [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer"),
+which also says chat shows that first sentence as the headline. The
 layout is `answer_message` in `agents/platform/scripts/chat_message.py` and its port `answerChat`
 in `a2a/lib/chatanswer` (which the Hermes bridge and the worker adapter share): the first sentence becomes `headline`, cut at a clause to stay
 within 150 characters, or at a word with an ellipsis the detail then opens with when no clause
@@ -125,7 +128,8 @@ messages"); `answerChoices` and `nextStep` in `a2a/lib/chatanswer/choices.go` tu
 options and next step into choices; `slackChatButtonsPerRow` in `a2a/gateway/slack_chat.go` and
 `BUTTONS_PER_ROW` in `slack_presenter.py` cap a row at 5; `teamsChoiceActions` in
 `a2a/gateway/teams_chat.go` draws them on a Microsoft Teams card, which lays out its own rows. The agent's side is the `[next: …]` line
-in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 step 5.
+in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 step 5 and, for sessions, the next-step and options
+rules in [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer").
 
 ## A failure is one plain line
 

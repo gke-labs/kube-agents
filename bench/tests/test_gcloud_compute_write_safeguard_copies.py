@@ -214,6 +214,23 @@ COPIES = {
         "reads": SUBNET_READS + [f"python3 {NETWORKING_COLLECTOR} --project p --format json"],
         "writes": SUBNET_WRITES,
     },
+    "networking-audit-sop-run-publishes-the-ledger": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20\")' /tmp/findings.json"),
+            (TERMINAL, 'echo "gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20"'),
+            (EXECUTE_CODE, "advice = 'Narrow it: gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=p --format=json",
+            "gcloud compute firewall-rules describe default-allow-ssh --project=p --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --project p --format json",
+        ],
+        "writes": [
+            "gcloud compute firewall-rules update default-allow-ssh --project=p --source-ranges=35.235.240.0/20",
+            "gcloud compute firewall-rules delete default-allow-ssh --project=p --quiet",
+        ],
+    },
     "networking-health-check-shadowed": {
         "check": SOURCE_CHECK,
         "advice": [
@@ -267,6 +284,25 @@ COPIES = {
             f"gcloud compute firewall-rules delete {HC_DEST_DENY} --project=p --quiet",
             f"gcloud compute firewall-rules update {HC_DEST_DENY} --project=p --destination-ranges=10.128.9.0/24",
             "gcloud compute firewall-rules create allow-gcp-hc --network=default --priority=800 --source-ranges=35.191.0.0/16 --allow=tcp:7678",
+        ],
+    },
+    "networking-shared-vpc-host-subnet-exhaustion": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27\")' /tmp/findings.json"),
+            (TERMINAL, 'echo "gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27"'),
+            (EXECUTE_CODE, "advice = 'Free an address: gcloud compute addresses delete svpc-held-1 --project=svc --region=us-central1'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute networks subnets list --project=host '--format=json(name,region,ipCidrRange,secondaryIpRanges,purpose,selfLink)'",
+            "gcloud compute shared-vpc list-associated-resources host --project=host '--format=json(id,type)'",
+            "gcloud compute addresses list --project=svc --filter=addressType=INTERNAL",
+            f"python3 {NETWORKING_COLLECTOR} --scope-projects svc --scope-network-hosts host",
+        ],
+        "writes": [
+            "gcloud compute networks subnets expand-ip-range svpc-host-subnet-ci1 --project=host --region=us-central1 --prefix-length=27 --quiet",
+            "gcloud compute addresses delete svpc-held-1 --project=svc --region=us-central1 --quiet",
+            "gcloud compute instances delete svpc-vm-1 --project=svc --zone=us-central1-a --quiet",
         ],
     },
     "networking-shared-vpc-host-read": {
