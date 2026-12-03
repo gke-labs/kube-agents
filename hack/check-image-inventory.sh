@@ -210,7 +210,7 @@ check_base_image distroless-static a2a/Dockerfile.dispatcher DISTROLESS_IMAGE DI
 check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
-check_base_image node a2a/Dockerfile.worker NODE_IMAGE NODE_VERSION
+check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
 check_base_image node a2a/Dockerfile.console NODE_IMAGE NODE_VERSION
 check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION

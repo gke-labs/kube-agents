@@ -20,8 +20,8 @@
 # the bases like any other.
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27-alpine
-ARG NODE_IMAGE=node
-ARG NODE_VERSION=24-slim
+ARG DEBIAN_IMAGE=debian
+ARG DEBIAN_VERSION=trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # --- adapter build stage ---
 FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
@@ -59,7 +59,24 @@ RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
     /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
 
 # --- runtime ---
-FROM ${NODE_IMAGE}:${NODE_VERSION}
+FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
+
+# The worker's user. Debian, not the node image the worker used to be built
+# on: nothing in the image runs Node (the worker adapter and the core-agent
+# harness are Go binaries, and each MCP server the harness starts is the worker
+# adapter itself), so the image carries no Node runtime and no npm. That image
+# supplied this user, and the name, the ids and the home are kept as it had
+# them: the session spawner runs the pod as UID 1000 (a2a/gateway/spawn.go,
+# workerRunAsUser), and the operator runs profile workers as 1000 with a volume
+# at /home/node (k8s-operator/internal/controller/agentprofile_pool.go). The
+# home's mode is set because Debian 13's useradd makes it 0700, where the
+# image before this one had 0755.
+RUN groupadd --gid 1000 node \
+    && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \
+    && chmod 0755 /home/node \
+    && test "$(id -u node):$(id -g node)" = 1000:1000 \
+    && test "$(getent passwd node | cut -d: -f6)" = /home/node \
+    && test "$(stat -c '%U:%G %a' /home/node)" = 'node:node 755'
 
 WORKDIR /app
 # The image's agent harness is core-agent (core-agent-harness, copied in
@@ -112,7 +129,11 @@ COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# The upgrade takes the fixes Debian has published since the base image was
+# built. The base is pinned by digest, so without it the image keeps that
+# build's package versions until the pin moves.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -c 'import yaml' \
@@ -302,6 +323,13 @@ RUN mkdir -p /opt/credential-proxy/bin \
            echo "unexpected credential-aware CLI in the worker image: ${binary}" >&2; exit 1; \
          fi; \
        done
+# No Node runtime and no JavaScript package manager, checked after every
+# package install above: none of them may bring one in as a dependency.
+RUN for program in node nodejs npm npx corepack yarn yarnpkg; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "unexpected JavaScript runtime or package manager in the worker image: ${program}" >&2; exit 1; \
+      fi; \
+    done
 ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
@@ -315,8 +343,9 @@ RUN printf '%s\n' \
       "npm packages: the license files in each package under /usr/local/lib/node_modules." \
       >> /usr/share/licenses/kube-agents/README
 
-# Non-root as the stock node user (UID 1000, matching the spawner's
-# runAsUser); the harness keeps its state under a writable HOME.
+# Non-root as the node user created at the top of this stage (UID 1000,
+# matching the spawner's runAsUser); the harness keeps its state under a
+# writable HOME.
 RUN mkdir -p /scratch \
     && chown -R node:node /home/node /app /scratch
 # A core-agent session pod's persona: the session persona and skills, with
