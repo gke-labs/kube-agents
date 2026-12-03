@@ -1438,6 +1438,38 @@ collect_twin_canary_diagnostics() {
     /opt/hermes/.venv/bin/python3 -c '
 import json, os
 root = "/opt/data/fleet-audit/reports"
+import re
+# DO NOT MERGE (#7965): kubectl error shapes, first match wins. Raw stderr can
+# carry an upstream URL, so an unmatched one is dropped, not printed.
+SHAPES = (
+    ("the server could not find the requested resource", "NOTFOUND_GENERIC"),
+    ("Error from server (NotFound)", "NOTFOUND_STATUS"),
+    ("Error from server (Forbidden)", "FORBIDDEN"),
+    ("Error from server (Unauthorized)", "UNAUTHORIZED"),
+    ("the server has asked for the client to provide credentials", "UNAUTHORIZED"),
+    ("Error from server (BadGateway)", "BAD_GATEWAY"),
+    ("Error from server (ServiceUnavailable)", "SERVICE_UNAVAILABLE"),
+    ("Error from server (TooManyRequests)", "TOO_MANY_REQUESTS"),
+    ("Error from server (BadRequest)", "BAD_REQUEST"),
+    ("Error from server (InternalError)", "INTERNAL_ERROR"),
+    ("Unable to connect to the server", "UNREACHABLE"),
+    ("doesn\x27t have a resource type", "RESOURCE_TYPE_ABSENT"),
+    ("context deadline exceeded", "TIMEOUT"),
+    ("i/o timeout", "TIMEOUT"),
+    ("credential proxy", "CREDENTIAL_PROXY_LINE"),
+)
+GATE = re.compile(r"\A([A-Za-z0-9/_.-]{1,200}: not audited \u2014 workload dump gate failed \(rc=-?[0-9]{1,4}\)): ")
+def gap_shape(gap):
+    if not isinstance(gap, str):
+        return gap
+    m = GATE.match(gap)
+    if not m:
+        return gap
+    first = gap[m.end():].splitlines()[0] if gap[m.end():] else ""
+    for needle, constant in SHAPES:
+        if needle in first:
+            return m.group(1) + ": " + constant
+    return m.group(1) + ": <unmatched stderr dropped>"
 keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "id_scheme", "current_ids", "new_ids", "partial", "coverage_gaps", "scheduled_coverage_gaps")
 for d, _, fs in sorted(os.walk(root)):
     if "compliance-audit" not in d:
@@ -1453,6 +1485,10 @@ for d, _, fs in sorted(os.walk(root)):
             print(p, "not an object")
             continue
         row = {k: e.get(k) for k in keep if k in e}
+        # #7965: the kubectl stderr of a gate failure as a constant, or dropped.
+        for gk in ("coverage_gaps", "scheduled_coverage_gaps"):
+            if isinstance(row.get(gk), list):
+                row[gk] = [gap_shape(g) for g in row[gk]]
         row["gap_count"] = len(e.get("gaps") or [])
         row["keys"] = sorted(e)
         doc = e.get("document")
@@ -1475,6 +1511,45 @@ print(json.dumps({"state": d.get("state"), "resolvedAt": d.get("resolvedAt"), "p
   # Pod names only: the workers' raw logs are not dumped, since presubmit
   # artifacts are public and those logs pass through no scrubber.
   "${kctl[@]}" get pods -n "${pns}" -o name > "${artifact_dir}/${prefix}twin-canary-profile-pods.txt" 2>&1 || true
+  collect_twin_7965_diagnostics "${artifact_dir}" "${prefix}" "${ns}" "${pns}" "${kctl[@]}"
+  return 0
+}
+
+# DO NOT MERGE: twin-only, #7965 (the cluster child's workload dump answered
+# 404). Which route each worker's kubectl takes and what each layer answered,
+# metadata only through hack/twin_7965_filter.py: kube-proxy's audit events
+# (method, path without query, cluster, status, outcome; never the error
+# text), the brokers' kubectl tool records and endpoint-decision lines as
+# constants, worker-adapter's loopback lines as constants with their path,
+# the worker pods' route, and the broker's kubectl client version.
+collect_twin_7965_diagnostics() {
+  local artifact_dir="$1" prefix="$2" ns="$3" pns="$4"
+  shift 4
+  local kctl=("$@")
+  local filter out="${artifact_dir}/${prefix}twin-7965"
+  filter="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/twin_7965_filter.py"
+  # -l defaults to the last 10 lines; --tail=-1 reads each pod's whole log.
+  "${kctl[@]}" logs -n "${ns}" -l "app=platform-agent-kube-proxy" -c kube-proxy \
+    --tail=-1 --prefix --max-log-requests=10 2>/dev/null \
+    | python3 -I "${filter}" kube-proxy > "${out}-kube-proxy-audit.txt" 2>&1 || true
+  {
+    "${kctl[@]}" logs -n "${ns}" "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" \
+      --tail=-1 2>/dev/null || true
+    "${kctl[@]}" logs -n "${ns}" -l "app=platform-agent-credential-proxy-exec-tier" \
+      -c "${CREDENTIAL_PROXY_CONTAINER}" --tail=-1 --prefix --max-log-requests=10 2>/dev/null || true
+  } | python3 -I "${filter}" broker > "${out}-broker.txt" 2>&1 || true
+  local pod n=0
+  for pod in $("${kctl[@]}" get pods -n "${pns}" -o name 2>/dev/null); do
+    (( n++ < 20 )) || break
+    echo "== ${pod//[^A-Za-z0-9.\/_-]/_}"
+    "${kctl[@]}" logs -n "${pns}" "${pod}" -c worker --tail=-1 2>/dev/null \
+      | python3 -I "${filter}" adapter 2>&1 || true
+  done > "${out}-adapter.txt" 2>&1 || true
+  "${kctl[@]}" get pods -n "${pns}" -o json 2>/dev/null \
+    | python3 -I "${filter}" pods > "${out}-worker-routes.txt" 2>&1 || true
+  "${kctl[@]}" exec -n "${ns}" "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" -- \
+    kubectl version --client 2>/dev/null | grep -m1 '^Client Version: v[0-9][0-9.a-z-]*$' \
+    > "${out}-broker-kubectl-version.txt" || true
   return 0
 }
 
