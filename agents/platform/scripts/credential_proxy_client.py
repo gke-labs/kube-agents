@@ -1980,8 +1980,9 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
     writes it here.
 
     Falls back to `$KUBECONFIG`, which is where a Cluster Agent profile's pin
-    lives when the caller did not name one; not in task mode, where KUBECONFIG
-    is not honoured (`ignored_task_environment`).
+    lives when the caller did not name one. In task mode KUBECONFIG is not
+    honoured (`ignored_task_environment`), except for a worker routed through
+    kube-proxy, where `task_kubeconfig_landing` says when it is.
     """
     stripped: list[str] = []
     destination: str | None = None
@@ -2005,7 +2006,51 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
             and _is_default_sandbox_kubeconfig(env_kc)
         ):
             destination = env_kc
+    if destination is None and task_mode():
+        landing = task_kubeconfig_landing()
+        if landing is not None:
+            return stripped, landing
     return stripped, Path(destination) if destination else None
+
+
+def task_kubeconfig_landing() -> Path | None:
+    """Where a profile task's get-credentials files its kubeconfig, or None.
+
+    A task's kubectl normally goes to the broker, which ignores KUBECONFIG, so
+    the file is not filed. A worker routed through kube-proxy (KUBE_PROXY_URL)
+    runs stock kubectl, which does read KUBECONFIG. A collector that fetches
+    into a per-cluster file and then runs kubectl with KUBECONFIG naming that
+    file would otherwise run against a file that was never written. kubectl
+    then falls back to localhost:8080, which is the worker's own status port,
+    and every read answers 404 (#7965).
+
+    So with KUBE_PROXY_URL set, the file lands where KUBECONFIG names it, but
+    only directly in the kubeconfig directory (`kubeconfig_dir`, the scratch
+    directory the worker empties after each task), with the directory resolved
+    through any symlink, and never at a path that is itself a symlink. Any
+    other path is ignored as before. The file is the loopback kubeconfig for
+    the cluster the broker chose (`rewrite_kubeconfig_for_kube_proxy`) and
+    carries no credential, so the variable picks where the file goes, never
+    which cluster it names.
+    """
+    if not os.environ.get("KUBE_PROXY_URL", "").strip():
+        return None
+    env_kc = os.environ.get("KUBECONFIG", "").strip()
+    if not env_kc or os.pathsep in env_kc:
+        return None
+    candidate = Path(env_kc)
+    if not candidate.is_absolute() or _is_default_sandbox_kubeconfig(candidate):
+        return None
+    try:
+        directory = kubeconfig_dir().resolve(strict=True)
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if parent != directory or candidate.is_symlink():
+        return None
+    if candidate.exists() and not candidate.is_file():
+        return None
+    return parent / candidate.name
 
 
 def _refusal_payload(exc: urllib.error.HTTPError) -> dict | None:
@@ -2399,6 +2444,9 @@ def execute(
     in_task = task_mode()
     if in_task:
         ignored = ignored_task_environment()
+        if is_get_credentials(argv) and task_kubeconfig_landing() is not None:
+            # Honoured for this one command: the file lands there.
+            ignored = [name for name in ignored if name != "KUBECONFIG"]
         if ignored:
             print(
                 f"credential proxy: {', '.join(ignored)} not honoured for a profile task; "
