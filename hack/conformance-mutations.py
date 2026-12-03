@@ -3845,6 +3845,25 @@ Mutation(
         "then delegate under the chat backends' absent-list rule, everyone",
     ),
     Mutation(
+        "C1-door-list-env-renamed-on-the-operator-side",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('a2aTargetAllowedUsersA2AGoogleEnvVar = "A2A_TARGET_ALLOWED_USERS_A2A_GOOGLE"',
+         'a2aTargetAllowedUsersA2AGoogleEnvVar = "A2A_TARGET_ALLOWED_USERS_GOOGLE"'),
+        "test_C1_the_a2a_doors_delegation_list_env_names_agree_across_the_module_boundary",
+        "rename the Google class's delegation list in the module that renders "
+        "it; the gateway reads no list for the class and refuses every listed "
+        "caller, with both Go suites green",
+    ),
+    Mutation(
+        "C1-door-list-render-swaps-two-classes",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{a2aDoorGoogleBackend, a2aTargetAllowedUsersA2AGoogleEnvVar},\n\t\t{a2aDoorEntraBackend, a2aTargetAllowedUsersA2AEntraEnvVar},',
+         '{a2aDoorGoogleBackend, a2aTargetAllowedUsersA2AEntraEnvVar},\n\t\t{a2aDoorEntraBackend, a2aTargetAllowedUsersA2AGoogleEnvVar},'),
+        "test_C1_the_a2a_doors_delegation_list_env_names_agree_across_the_module_boundary",
+        "render the Google class's entries into the Entra variable and back: "
+        "the names still agree, but each class is checked against the other's ids",
+    ),
+    Mutation(
         "C1-relay-spells-the-delegate-artifact-by-hand",
         "a2a/gateway/relay.go",
         ('case lib.ArtifactDelegate:', 'case "delegate":'),

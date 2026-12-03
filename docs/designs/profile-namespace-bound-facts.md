@@ -271,7 +271,7 @@ checked in the code and what was not. Nothing here is a proposal.
   own that covers every target.
 - A chat backend cannot address a profile; no chat form names one. The A2A console's frame, the
   MCP server and the inject door can. The A2A door sets no profile, and a delegation from the door
-  is refused unless the caller is on its class's list, which nothing renders yet.
+  is refused unless the caller is on its class's list, `spec.integration.a2aDoor.delegateAllowedUsers`.
 - In chat a person reaches a profile through a session and its delegate tool. The session
   offers each profile whose card lists the authors' tier, and the model in the session chooses
   the task's parameters.

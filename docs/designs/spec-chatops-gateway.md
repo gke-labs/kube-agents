@@ -553,9 +553,10 @@ incarnation rule). Entries are in each class's vocabulary: the eval class's call
 principal-map key without `a2a:`), a Google-verified email, an Entra object id, each keyed the
 way tier membership keys that class, and compared exactly: an entry matches only the spelling the
 caller's token carries, where the door's sign-in allowlists admit any case. A target's own
-`AllowedUsers` never admits a door caller. Nothing renders the door's lists yet, and the operator
-re-asserts the gateway Deployment it owns, so outside a hand-run gateway a door turn cannot
-delegate yet. The inject door is deliberately not held to that rule: it exists only where
+`AllowedUsers` never admits a door caller. The operator renders the lists from the PlatformAgent's
+`spec.integration.a2aDoor.delegateAllowedUsers`, one `{backend, user}` entry per caller, and only
+on an install whose door it renders; a class with no entry there renders no variable, which is
+nobody. The inject door is deliberately not held to that rule: it exists only where
 an operator arms it on a dev or eval install, its principal map already names who may use it, and
 live runs and evals delegate through it. The target's `AllowedUsers`
 is checked three times before a mint: against the turn's own

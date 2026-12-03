@@ -2123,6 +2123,35 @@ class C1IsolationIsStructural(unittest.TestCase):
                 self.assertIn(backend, classes, "%s fell out of the door's rule" % backend)
         self.assertNotIn("injectBackend", classes, "the inject door is deliberately not held to the door's rule")
 
+    def test_C1_the_a2a_doors_delegation_list_env_names_agree_across_the_module_boundary(self) -> None:
+        """The A2A door's delegation lists cross the operator-gateway boundary.
+
+        The operator renders spec.integration.a2aDoor.delegateAllowedUsers as
+        A2A_TARGET_ALLOWED_USERS_A2A, _A2A_GOOGLE and _A2A_ENTRA, and the
+        gateway reads the same three names. A rename on one side fails
+        closed (the gateway reads no list, and no list on the door is
+        nobody), so nobody is exposed, but every listed caller is silently
+        refused and both Go suites stay green. The spellings are pinned
+        equal here, each beside the class it belongs to on both sides.
+        """
+        a2a_manifests = h.text("a2a_session_fence")
+        allowlist = h.text("a2a_gateway_allowlist")
+        config = h.text("a2a_gateway_config")
+        for op_const, gw_const, op_backend, gw_backend in (
+            ("a2aTargetAllowedUsersA2AEnvVar", "EnvTargetAllowedUsersA2A", "a2aDoorEvalBackend", "a2aBackend"),
+            ("a2aTargetAllowedUsersA2AGoogleEnvVar", "EnvTargetAllowedUsersA2AGoogle", "a2aDoorGoogleBackend", "a2aGoogleBackend"),
+            ("a2aTargetAllowedUsersA2AEntraEnvVar", "EnvTargetAllowedUsersA2AEntra", "a2aDoorEntraBackend", "a2aEntraBackend"),
+        ):
+            with self.subTest(pair=op_const):
+                rendered = self._one_match(r'%s\s*=\s*"([^"]+)"' % op_const, a2a_manifests, "the operator's %s" % op_const)
+                read = self._one_match(r'%s\s*=\s*"([^"]+)"' % gw_const, allowlist, "the gateway's %s" % gw_const)
+                self.assertEqual(rendered, read, "the operator renders %r and the gateway reads %r: every listed door "
+                                 "caller is refused on an install whose Go suites are green" % (rendered, read))
+                self._one_match(r"\{%s,\s*%s\}" % (op_backend, op_const), a2a_manifests,
+                                "the operator's render of %s for %s" % (op_const, op_backend))
+                self._one_match(r"%s:\s*%s," % (gw_backend, gw_const), config,
+                                "the gateway's read of %s for %s" % (gw_const, gw_backend))
+
     def test_C1_the_tier_membership_env_name_agrees_across_the_module_boundary(self) -> None:
         """Tier membership crosses the same boundary (#3659).
 
