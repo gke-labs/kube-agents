@@ -110,7 +110,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
       arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
       *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.53.3/yq_linux_${ARCH}" && \
+    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.53.6/yq_linux_${ARCH}" && \
     chmod +x /usr/local/bin/yq && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
