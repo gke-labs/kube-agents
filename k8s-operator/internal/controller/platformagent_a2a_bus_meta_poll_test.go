@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -160,9 +161,11 @@ func TestAnUnknownOrDownVerdictLeavesTheCondition(t *testing.T) {
 	}
 }
 
+// A one-server bus reports no meta leader, which on a bigger bus would read
+// as every server outside; it has no meta group to judge.
 func TestASingleServerBusHasNoMetaCondition(t *testing.T) {
 	rig := newBusMetaRig(t, 1)
-	rig.views(nil)
+	rig.views([]a2aBusServerView{{Pod: "test-agent-a2a-nats-0"}})
 	rig.poll()
 	rig.poll()
 	if c := rig.metaCondition(); c != nil {
@@ -273,6 +276,29 @@ func TestABusServerOutsideSetsDegradedWhileKeepingReadyTrue(t *testing.T) {
 	}
 	if d := meta.FindStatusCondition(stored.Status.Conditions, degradedConditionType); d == nil || d.Reason == conditionReasonA2ABusServerOutsideMetaGroup {
 		t.Fatalf("Degraded after the server came back = %+v, want the resource refusal", d)
+	}
+
+	// Below a Slack connection failure, which is lost function.
+	fresh := &agentv1alpha1.PlatformAgent{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(stored), fresh); err != nil {
+		t.Fatal(err)
+	}
+	fresh.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{Slack: &agentv1alpha1.SlackSpec{Enabled: ptr.To(true)}}
+	if err := r.Update(ctx, fresh); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
+		Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside, Message: outsideMsg,
+	})
+	meta.SetStatusCondition(&fresh.Status.Conditions, metav1.Condition{
+		Type: slackConnectedConditionType, Status: metav1.ConditionFalse, Reason: slackConnectedReasonFailed,
+		Message: slackConnectedFailedMessage, ObservedGeneration: fresh.Generation,
+	})
+	if _, _, err := r.updateStatusReady(ctx, fresh, "", otlpSourceNone, r.resolveNetpolProfile(ctx, fresh), state); err != nil {
+		t.Fatal(err)
+	}
+	if d := meta.FindStatusCondition(fresh.Status.Conditions, degradedConditionType); d == nil || d.Reason != conditionReasonSlackConnectionFailed {
+		t.Fatalf("Degraded with Slack down = %+v, want %s to outrank %s", d, conditionReasonSlackConnectionFailed, conditionReasonA2ABusServerOutsideMetaGroup)
 	}
 }
 

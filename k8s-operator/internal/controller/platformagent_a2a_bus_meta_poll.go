@@ -86,10 +86,9 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 		return err
 	}
 	v := judgeA2ABusMeta(views, replicas)
-	if !v.Known || len(v.Down) > 0 {
-		streak.metaOutside = nil
-		return nil
-	}
+	// An unknown verdict, or one with a server not running, has no Outside,
+	// so the record below is rebuilt empty: the clock stops and nothing is
+	// written.
 	if v.Formed {
 		streak.metaOutside = nil
 		return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
