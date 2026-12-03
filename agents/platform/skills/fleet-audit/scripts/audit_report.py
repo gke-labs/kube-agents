@@ -491,10 +491,11 @@ AUDITS: dict[str, AuditSpec] = {
             "firewall-world-open-ingress",
             "missing-nodelocal-dnscache",
             "firewall-health-check-shadowed",
+            "firewall-orphaned-cluster-rule",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # seven. This stream enumerates no clusters.
+        # eight. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -507,6 +508,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "firewall-world-open-ingress",
                     "missing-nodelocal-dnscache",
                     "firewall-health-check-shadowed",
+                    "firewall-orphaned-cluster-rule",
                 ),
             ),
         ),
@@ -514,13 +516,13 @@ AUDITS: dict[str, AuditSpec] = {
         # sets, each peered network's MTU, and reads nothing live, so the only
         # one a repository declaration may keep off the ledger (a jumbo-frame
         # network peered with a 1460 one on purpose). One arm, one object kind
-        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other seven are
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other eight are
         # faults no declaration excuses: a range under 15% free, a VM at its
         # NAT port ceiling, a rejected PSC connection, a preview or duplicate
         # Cloud Armor rule on a production backend, a management port open to
         # the internet on a live external address, a Standard cluster without
         # NodeLocal DNSCache, a DENY that blocks the health-check probes of
-        # live backends.
+        # live backends, a GKE rule left by a deleted cluster.
         declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
@@ -681,6 +683,21 @@ COMMAND_UNCOMPARED_MARKS = ("<", "$", "{", "…", "/")
 # The names of the carry rules, as the run log prints them.
 CARRY_RULE_OTHER_CLUSTER = "a command for another cluster"
 CARRY_RULE_OWNER_VALUE = "a literal value where the SOP leaves the value to the owner"
+CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote for a Service"
+# The networking collector's excerpt clause for a finding whose own rule GKE
+# wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
+# `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
+# GKE reconciles such a rule back, so SOP §2.6 fixes the Service instead.
+SERVICE_OWNED_RULE_PHRASE = "the rule written by GKE for Service(s) "
+# The checks whose fix for that rule is the Service. §2.8 names the Service
+# behind the shadowed allows, not the finding's own rule (a DENY a person
+# owns); §2.9 carries the same clause, but deleting a confirmed orphan is its
+# fix.
+SERVICE_OWNED_RULE_CHECKS = ("firewall-world-open-ingress",)
+# The finding object of a firewall rule, and the gcloud words that change one.
+FIREWALL_RULE_OBJECT_PREFIX = "FirewallRule/"
+FIREWALL_RULES_GROUP = "firewall-rules"
+FIREWALL_RULE_WRITE_VERBS = ("delete", "update")
 
 # Every finding must carry all three. The hint is quoted back in the rejection,
 # because "recommendation.rationale is required" does not tell the model what
@@ -1425,6 +1442,7 @@ CHECK_PHRASES = {
     "firewall-world-open-ingress": "{object} firewall rule is open to the internet",
     "missing-nodelocal-dnscache": "{object} cluster runs without NodeLocal DNSCache",
     "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
+    "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
@@ -9476,12 +9494,37 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
     return False
 
 
+def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
+    """Whether `command` deletes or updates the firewall rule a §2.6 finding
+    names, when the finding's excerpt says GKE wrote that rule for a Service.
+    GKE reconciles the rule back, so the fix is the Service's
+    `spec.loadBalancerSourceRanges`. False for any other check, a finding
+    whose excerpt does not say so, and a command `shlex` cannot read."""
+    if str(finding.get("check") or "") not in SERVICE_OWNED_RULE_CHECKS:
+        return False
+    evidence = finding.get("evidence")
+    excerpt = str(evidence.get("excerpt") or "") if isinstance(evidence, dict) else ""
+    obj = str(finding.get("object") or "")
+    if SERVICE_OWNED_RULE_PHRASE not in excerpt or not obj.startswith(FIREWALL_RULE_OBJECT_PREFIX):
+        return False
+    rule = obj.removeprefix(FIREWALL_RULE_OBJECT_PREFIX)
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if FIREWALL_RULES_GROUP not in argv:
+        return False
+    rest = argv[argv.index(FIREWALL_RULES_GROUP) + 1:]
+    return bool(rest) and rest[0] in FIREWALL_RULE_WRITE_VERBS and rule in rest[1:]
+
+
 # One row per rule on a carried remediation: its name in the run log, and
 # whether one gcloud command fails it for a finding. A rule answers False
 # where it cannot tell, so a command it cannot read is never refused.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
     (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),
+    (CARRY_RULE_SERVICE_OWNED_RULE, _command_changes_service_owned_rule),
 )
 
 
