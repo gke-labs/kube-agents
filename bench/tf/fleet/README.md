@@ -71,7 +71,8 @@ it prints it once per boot, and the serial buffer of about 1 MiB rotates it out 
 weeks. A state read that fails is recorded as `startup_fail_reset` with result `failed`, and no reset
 is tried; an interrupted project is not reset. A reset that fails is a warning on that project's
 outcome, not a failure;
-`--no-fixture-refresh` turns it off. The scheduled reset never touches the `serial-flood`
+`--no-fixture-refresh` turns it off. An `--all` run also adds the required APIs and platform GSA
+roles a project lacks (`docs/ci-pool-projects.md` §6.2). The scheduled reset never touches the `serial-flood`
 VM (`google_compute_instance.serial_flood`, the `rotated-console-vm` role): that fixture's
 healthy state is a console whose boot lines have rotated out, which the VM's own daily
 flood pass renews, so the daily reconcile must not reset it. A one-off hand reset is
