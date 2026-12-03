@@ -1477,6 +1477,67 @@ class SpentProposalTest(unittest.TestCase):
         self.assertFalse(recorded.answer_repeats_bare_number("git show 3ef98c4e29cf"))
 
 
+FLEET_REPO = "gke-agentic/kube-agents-evals-9-infra"
+
+
+def audit_start(*probes, listings=2, after='{"issue": null, "mode": "content"}', repo=FLEET_REPO):
+    """audit_report.py `start` output: the label listings, then one read per ledger the report store names."""
+    lines = [f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-list {repo}"] * listings
+    lines += [f"[2026-12-03 02:56:5{i}] [FLEET-AUDIT] forge issue-view {repo} #{n}" for i, n in enumerate(probes)]
+    return json.dumps({"output": "\n".join(lines + [after]), "exit_code": 0, "error": None})
+
+
+class LedgerProbeTest(unittest.TestCase):
+    def test_the_probed_ledgers_key_alike_whatever_their_numbers_and_count(self):
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start(2190)))
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start()))
+        self.assertNotIn("issue-view", json.loads(norm(audit_start(2181)))["output"])
+
+    def test_what_the_probes_found_still_counts(self):
+        found = audit_start(2181, after="[2026-12-03 02:56:51] [FLEET-AUDIT] WARNING: the label listing for "
+                            "audit:compliance-audit left out #2181\n" + '{"issue": 2181}')
+        self.assertNotEqual(norm(found), norm(audit_start(2181)))
+        self.assertNotEqual(norm(found), norm(found.replace("2181", "2190")))
+        unread = audit_start(2181, after=f"[2026-12-03 02:56:51] [FLEET-AUDIT] FAILED: forge issue-view {FLEET_REPO} "
+                             "[unavailable]: refused\n" + '{"issue": null}')
+        self.assertNotEqual(norm(unread), norm(audit_start(2181)))
+
+    def test_other_issue_view_lines_stay(self):
+        for raw in (f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-create {FLEET_REPO}\n"
+                    f"[2026-12-03 02:56:50] [FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view other/repo #2181",
+                    f"forge issue-list {FLEET_REPO}\nforge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181 extra",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO} --state closed\n"
+                    f"[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181"):
+            with self.subTest(raw=raw):
+                self.assertIn("#2181", norm(raw))
+        mixed = norm(f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181\n"
+                     f"[FLEET-AUDIT] forge label-ensure {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2178")
+        self.assertNotIn("#2181", mixed)
+        self.assertIn("#2178", mixed, "only the run straight after the listing goes")
+
+    def test_an_answer_naming_a_dropped_ledger_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(audit_start(2181, 2178)), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181", "2178"})
+        for answer in ("the store named #2181", "vcs.py issue view 2178", "https://github.com/x/y/issues/2181"):
+            with self.subTest(answer=answer):
+                self.assertTrue(mapping.answer_repeats_bare_number(answer))
+                self.assertEqual(mapping.apply_to_answer(answer), answer, "a ledger number is never swapped in")
+        for answer in ("#21810", "12181 bytes", "no open ledger"):
+            with self.subTest(answer=answer):
+                self.assertFalse(mapping.answer_repeats_bare_number(answer))
+
+    def test_a_number_the_rest_of_the_output_keys_stays_allowed(self):
+        found = audit_start(2181, 2178, after="[FLEET-AUDIT] WARNING: the label listing left out #2178\n"
+                            '{"issue": 2178}')
+        mapping = normalizer.normalize_request(request(found), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181"})
+        self.assertFalse(mapping.answer_repeats_bare_number("updated ledger #2178"))
+        bytes_only = normalizer.normalize_request(request(audit_start(2181, after='{"bundleBytes": 2181}')), NOW).mapping
+        self.assertEqual(bytes_only.dropped_ledger_numbers, {"2181"}, "only a ledger-shaped mention keys the number")
+
+
 class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
