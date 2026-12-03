@@ -4373,6 +4373,18 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertIn("gcloud compute instances list --project=p1", record["command"])
         self.assertIn("instance templates are not read", found[0]["excerpt"])
 
+    def test_the_own_instances_read_survives_the_clip_on_a_ten_project_fleet(self):
+        """The command is clipped at MAX_COMMAND_CHARS; the hit project's own
+        reads come before the other projects' so the clip cuts those."""
+        others = {f"p{n}": project_answers() for n in range(2, 11)}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+        }), **others})["project/p1"]
+        command = self.orphan_candidates(target)[0]["command"]
+        self.assertIn("more read(s) of the same shape", command)
+        self.assertIn("gcloud compute instances list --project=p1 ", command)
+        self.assertIn("gcloud container clusters list --project=p1 ", command)
+
     def test_a_partial_listing_still_names_its_node_pools_as_carriers(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
         moved = live_cluster(name="other", cluster_id="ab5cec81" + "0" * 56,

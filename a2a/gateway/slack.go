@@ -425,12 +425,13 @@ func toMrkdwn(text string) string {
 }
 
 var (
-	_ Adapter           = (*SlackAdapter)(nil)
-	_ TaskObserver      = (*SlackAdapter)(nil)
-	_ SessionLookupSink = (*SlackAdapter)(nil)
-	_ MarkObserver      = (*SlackAdapter)(nil)
-	_ StatusShower      = (*SlackAdapter)(nil)
-	_ VerifiedObserver  = (*SlackAdapter)(nil)
+	_ Adapter                  = (*SlackAdapter)(nil)
+	_ TaskObserver             = (*SlackAdapter)(nil)
+	_ SessionLookupSink        = (*SlackAdapter)(nil)
+	_ MarkObserver             = (*SlackAdapter)(nil)
+	_ StatusShower             = (*SlackAdapter)(nil)
+	_ VerifiedObserver         = (*SlackAdapter)(nil)
+	_ ShortcutVerifiedObserver = (*SlackAdapter)(nil)
 )
 
 // SetSessionLookup receives the gateway's session registry as a read, and

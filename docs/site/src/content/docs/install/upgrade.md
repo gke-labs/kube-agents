@@ -163,6 +163,7 @@ Each path is a `jq` path on `values.json`.
 | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `PLATFORM_AGENT_PERMISSION_SET`, `PLATFORM_AGENT_CUSTOM_ROLES`                              | The state output `agent_project_roles`. If it is not the [`read-only` set](/kube-agents/reference/security-and-iam/#roles-per-set), write `custom` and the roles.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `ENABLE_GKE_BACKUP_PLAN`                                                                    | The state output `backup_plan_name`. A value means `true`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `ENABLE_CALENDAR_MODE_ADVICE`                                                               | The state output `calendar_mode_advice_role`. A value means `true`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `TF_VAR_drift_pubsub_topic`, `TF_VAR_drift_pubsub_subscription`, `TF_VAR_drift_pubsub_sink` | The state outputs `drift_pubsub_topic` and `drift_pubsub_subscription`. The sink has no output: `gcloud storage cat <STATE_PATH> \| jq -r '.resources[] \| select(.type=="google_logging_project_sink" and .name=="drift_audit") \| .instances[0].attributes.name'`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `VERTEX_MANAGE_SERVING_PROJECT`                                                             | On a `vertex_ai` install, `false` when this prints `0`: `gcloud storage cat <STATE_PATH> \| jq '[.resources[] \| select(.name=="litellm_vertex_user")] \| length'`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `CHAT_MANAGE_PROJECT`                                                                       | On a Google Chat install, `false` when this prints `0`: `gcloud storage cat <STATE_PATH> \| jq '[.resources[] \| select(.type=="google_pubsub_topic" and .name=="chat_events")] \| length'`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -259,6 +260,7 @@ Before a move across several releases:
 The release notes list pull request titles only. A `!` before the colon marks a breaking change.
 0.10.0 and 0.11.0 have no `!` changes. The table also lists changes with no `!` that turn on something new for an existing install.
 A row labelled `pending` is for a change that had not shipped in a release when the row was written; the row is relabelled with the release number after the release ships. Rows run newest first, with `pending` rows on top, so the top of the table is what the newest release changed.
+After an upgrade whose row says the A2A bus rolls or restarts, check that every server rejoined it ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
 
 <!-- For contributors: put a new `pending` row where its Change text sorts among the other `pending` rows,
 ignoring case, backticks and a `#<number>: ` prefix, not at the very top. Changes open at the same time then
@@ -515,6 +517,46 @@ namespace; an install that set `NAMESPACE` in `install.env` uses that one. `plat
 chart's default `platformAgent.name` value.
 
 The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-report.json`.
+
+### After an upgrade that rolls the bus
+
+<!-- TODO(#7907): once the operator reports a server outside the meta group on every pass (a Degraded reason), switch this check from each server's /jsz to that condition. -->
+
+An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
+one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
+server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
+and on a bus that has been provisioned the operator never restarts a server for this. So check the
+bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or restarts, or the
+pods' age shows it. Wait for the roll to finish first, then read each server's own view:
+
+```bash
+kubectl rollout status statefulset/platform-agent-a2a-nats -n kubeagents-system
+for i in 0 1 2; do
+  echo "nats-$i: $(kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
+    wget -qO- http://127.0.0.1:8222/jsz |
+    jq -c '{leader: .meta_cluster.leader, current: [.meta_cluster.replicas[]? | {(.name): (.current and (.offline | not))}]}')"
+done
+```
+
+All three servers name the same leader, and the leader's line lists the other two as `true`: the
+bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only on a pass
+that creates the bus's provisioning Job, so its absence doesn't show that every server rejoined
+([`status`](/kube-agents/operator/platformagent-crd/#status)).
+
+A server is out when it names no leader or another leader, when the leader lists it as `false` or
+doesn't list it, or when its line printed nothing. Act only when exactly one server is out and the
+other two agree on the leader. If that server is still out 10 minutes after the roll finished,
+delete its pod, with `N` its number:
+
+```bash
+kubectl delete pod platform-agent-a2a-nats-N -n kubeagents-system
+```
+
+The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so run
+the check again a minute or two after the pod is `Ready`. Delete it once only. If it is still out,
+or more than one server is out, or the servers don't agree on a leader, leave the pods as they are:
+deleting more servers takes the streams' other copies away. Open an issue with each server's `/jsz`
+output. A one-server bus has no meta group and needs no check.
 
 ### Slack
 
