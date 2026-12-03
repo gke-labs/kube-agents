@@ -570,7 +570,7 @@ func TestReconcileRBAC_DisallowSecretsReadAndExistingInstallPreservation(t *test
 	scheme := setupScheme()
 	roleName := "kubeagents:minimal:test-ns:test-agent"
 
-	t.Run("new install with unset DisallowSecretsRead grants secrets", func(t *testing.T) {
+	t.Run("new install with unset DisallowSecretsRead omits secrets", func(t *testing.T) {
 		agent := &agentv1alpha1.PlatformAgent{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
 		}
@@ -583,8 +583,52 @@ func TestReconcileRBAC_DisallowSecretsReadAndExistingInstallPreservation(t *test
 		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
 			t.Fatalf("Get ClusterRole failed: %v", err)
 		}
+		if clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected new install ClusterRole to omit secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("new install with DisallowSecretsRead=false grants secrets", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+			Spec: agentv1alpha1.PlatformAgentSpec{
+				AgentSpec: agentv1alpha1.AgentSpec{
+					Security: &agentv1alpha1.SecuritySpec{
+						DisallowSecretsRead: ptr.To(false),
+					},
+				},
+			},
+		}
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
 		if !clusterRoleGrantsCoreSecrets(&role) {
-			t.Fatalf("expected new install ClusterRole to grant secrets, got %v", role.Rules[0].Resources)
+			t.Fatalf("expected DisallowSecretsRead=false to grant secrets on a new install, got %v", role.Rules[0].Resources)
+		}
+	})
+
+	t.Run("existing install with secrets keeps secrets when DisallowSecretsRead is unset", func(t *testing.T) {
+		agent := &agentv1alpha1.PlatformAgent{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+		}
+		existingRole := buildMinimalPlatformRoleWithSecrets(agent, true)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, existingRole).WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+		if err := r.reconcileRBAC(context.Background(), agent); err != nil {
+			t.Fatalf("reconcileRBAC failed: %v", err)
+		}
+		var role rbacv1.ClusterRole
+		if err := cl.Get(context.Background(), client.ObjectKey{Name: roleName}, &role); err != nil {
+			t.Fatalf("Get ClusterRole failed: %v", err)
+		}
+		if !clusterRoleGrantsCoreSecrets(&role) {
+			t.Fatalf("expected existing ClusterRole with secrets to keep secrets when DisallowSecretsRead is unset, got %v", role.Rules[0].Resources)
 		}
 	})
 

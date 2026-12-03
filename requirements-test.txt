@@ -42,6 +42,11 @@
 # change to the console's requirements cannot silently break it.
 fastapi
 
+# tests/test_chart_custom_profiles.py validates the AgentProfiles the chart
+# renders against the CRD's schema. mcp already brings jsonschema in; the line
+# is here so that test does not depend on mcp keeping it.
+jsonschema
+
 # This one mirrors the image rather than standing in for it, and it is the
 # reason the paragraph above can claim what it claims.
 #

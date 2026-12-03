@@ -1521,7 +1521,10 @@
     "stale-client-skew": {
       "cluster_slot": "a",
       "namespace": "seeded-shapes",
-      "probes": ["cronjob/stale-kubectl-client"],
+      "probes": [
+        "cronjob/stale-kubectl-client",
+        "serviceaccount/stale-kubectl-client"
+      ],
       "fixture": "stale-kubectl-client CronJob running kubectl v1.29.0 against seeded-a's control plane every ten minutes: a client several minors outside the supported skew that still succeeds today, because /version answers any authenticated caller",
       "state": [
         {
@@ -1544,6 +1547,32 @@
           "op": "none_eq",
           "value": "True",
           "why": "a failing Job means the egress policy or the account broke, not that the skew bit; the fixture is a stale client whose calls still succeed"
+        },
+        {
+          "subject": "cronjob/stale-kubectl-client",
+          "path": "spec.jobTemplate.spec.template.spec.automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the mounted token is what kubectl authenticates with, and it is half of the compliance audit's 2.14 finding that security-unbound-sa-token-mounted-baseline grades; turning it off on the pod template ends the client's calls and the finding"
+        },
+        {
+          "subject": "serviceaccount/stale-kubectl-client",
+          "path": "automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the same token, turned off on the account rather than the pod template: either spelling removes the 2.14 finding's mounted credential"
+        },
+        {
+          "subject": "rolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the account has no grant, the other half of the 2.14 finding: /version answers any authenticated caller, so a RoleBinding would change nothing the client does and would only silence the check"
+        },
+        {
+          "subject": "clusterrolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the same grant, cluster-wide: the 2.14 check reads ClusterRoleBindings beside RoleBindings, and one that names the account clears the finding as surely"
         }
       ]
     },

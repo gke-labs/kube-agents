@@ -3401,8 +3401,19 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
     def test_a_zero_grace_period_truncates_any_hook(self):
         self.assertIsNotNone(self.check([self.container({"sleep": {"seconds": 1}})], grace=0))
 
+    def test_the_impact_covers_a_zero_grace_period(self):
+        """A grace period of 0 is flagged (any hook truncates). On a delete,
+        which is every case the Impact names, the hook gets about a second
+        there (the pod worker raises 0 to 1). An in-place restart has no such
+        floor and may use a probe's own grace period, so the published
+        sentence speaks of deletes only, and names no restart."""
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
+        self.assertIn("On a delete", spec.impact)
+        self.assertIn("about a second when it is 0", spec.impact)
+        self.assertNotIn("restart", spec.impact)
+
     def test_the_finding_is_minor_and_names_the_two_second_drain(self):
-        """#7905: the kubelet waits out the grace period on the hook and then
+        """#7905: on a delete the kubelet waits out the grace period on the hook, then
         stops the container inside its two-second minimum window, SIGTERM then
         SIGKILL, so what a truncated hook costs is the drain after SIGTERM, not
         3.13's race. The finding is `minor`, its impact says so, and the SOP's
@@ -4144,6 +4155,19 @@ class TestServicePortUnresolved(unittest.TestCase):
             {"name": n, "containerPort": 8080} for n in port_names
         ]
         return dep
+
+    def test_the_impact_says_get_endpoints_shows_none_and_matches_the_sop(self):
+        """#7906: the v1 Endpoints controller skips the unresolved port as the
+        slice controller does, so `kubectl get endpoints` shows no address on a
+        one-port Service. The impact must not say every read looks healthy,
+        and the SOP's Impact line is the same sentence."""
+        impact = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "service-port-unresolved").impact
+        self.assertNotIn("every check anyone would run", impact)
+        self.assertNotIn("kube-proxy", impact)
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
+        section = sop.split("#### 3.17 ", 1)[1].split("#### 3.18 ", 1)[0]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertEqual(impact_line, f'- **Impact:** "{impact}"')
 
     def test_a_named_target_missing_from_the_slice_is_flagged(self):
         hits = self.hits(self.svc(), endpointslice("api", ports=[]), self.backend("grpc"))
