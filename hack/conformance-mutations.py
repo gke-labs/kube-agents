@@ -2724,7 +2724,7 @@ Mutation(
     ),
     Mutation(
         "D1-platform-role-reaches-secrets",
-        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-scoped-sa.yaml",
         (
             "      - serviceaccounts\n      - secrets\n    verbs:\n      - get\n      - list\n      - watch",
             "      - serviceaccounts\n      - secrets\n    verbs:\n      - get\n      - list\n      - watch\n      - patch",
