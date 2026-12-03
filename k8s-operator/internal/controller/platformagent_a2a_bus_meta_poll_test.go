@@ -424,3 +424,78 @@ func TestTheFloorAllowsAPollThatLandsEarly(t *testing.T) {
 		t.Fatalf("condition = %+v after a gap a second short of the floor, want False", c)
 	}
 }
+
+// setReady sets the bus StatefulSet's ready count, as a roll does.
+func (rig *busStreamsRig) setReady(n int32) {
+	rig.t.Helper()
+	sts := &appsv1.StatefulSet{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats"}, sts); err != nil {
+		rig.t.Fatal(err)
+	}
+	sts.Status.ReadyReplicas = n
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		rig.t.Fatal(err)
+	}
+}
+
+// The outside clock lives in the poller's memory, but a standing report is on
+// the agent: an operator restart must not read a server still outside as back.
+// The report keeps naming it, from when the report says it left.
+func TestAStandingReportSurvivesAnOperatorRestart(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	firstSeen := rig.now
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v, want False before the restart", c)
+	}
+	rig.poller.streaks = map[types.UID]*busStreamStreak{} // a new operator process
+	rig.poll()
+	c := rig.metaCondition()
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, "test-agent-a2a-nats-2") {
+		t.Fatalf("condition = %+v after an operator restart, want False still naming test-agent-a2a-nats-2", c)
+	}
+	if want := firstSeen.UTC().Format(time.RFC3339); !strings.Contains(c.Message, want) {
+		t.Errorf("message lost the time the server left (%s): %s", want, c.Message)
+	}
+}
+
+// A poll that finds the bus unsettled restarts the clock, but a server a
+// standing report names that is still outside once the bus settles stays
+// named.
+func TestAStandingReportSurvivesAnUnsettledPoll(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	rig.setReady(2)
+	rig.poll()
+	rig.setReady(3)
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, "test-agent-a2a-nats-2") {
+		t.Fatalf("condition = %+v after an unsettled poll, want False still naming test-agent-a2a-nats-2", c)
+	}
+}
+
+// More than one server outside under an agreed leader is not one stray to
+// restart: deleting pods takes the streams' other copies away, so the
+// message gives no delete command.
+func TestTwoServersOutsideGetNoRestartAdvice(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews())
+	rig.poll()
+	rig.poll()
+	c := rig.metaCondition()
+	if c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v, want False", c)
+	}
+	for _, want := range []string{"test-agent-a2a-nats-0", "test-agent-a2a-nats-2", "leave the pods"} {
+		if !strings.Contains(c.Message, want) {
+			t.Errorf("message lacks %q: %s", want, c.Message)
+		}
+	}
+	if strings.Contains(c.Message, "delete pod") {
+		t.Errorf("message advises a delete with two servers out: %s", c.Message)
+	}
+}

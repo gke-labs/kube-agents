@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -77,6 +78,14 @@ const (
 	// conditionReasonA2ABusServerOutsideMetaGroup is Degraded's reason
 	// while A2ABusServersCurrent names a server outside.
 	conditionReasonA2ABusServerOutsideMetaGroup = "A2ABusServerOutsideMetaGroup"
+	// busMetaOutsideAnnotation records, while A2ABusServersCurrent names
+	// servers outside, each one named and when it was first seen outside
+	// (JSON, pod to RFC 3339 time). The clock itself is in the poller's
+	// memory, which an operator restart or an unsettled poll empties; the
+	// record keeps a server that is still outside named instead of reading
+	// it as back. It is read only while the condition is False, so a record
+	// a failed write left behind changes nothing.
+	busMetaOutsideAnnotation = "kubeagents.x-k8s.io/a2a-bus-meta-outside"
 )
 
 // pollBusMeta judges the meta group of a settled, provisioned bus and writes
@@ -87,7 +96,10 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	replicas := int(busServers(sts))
 	if replicas < 2 {
 		streak.metaOutside = nil
-		return p.removeConditionOf(ctx, agent, busMetaCurrentConditionType)
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
+		return p.writeBusMetaOutside(ctx, agent, nil)
 	}
 	views, err := p.r.readA2ABusServerViews(ctx, agent, sts)
 	if err != nil {
@@ -108,14 +120,26 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	}
 	if v.Formed {
 		streak.metaOutside = nil
-		return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
-			Message: fmt.Sprintf("All %d servers agree on the JetStream meta leader %s, which lists every other server as current.", replicas, v.Leader)})
+		if err := p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
+			Message: fmt.Sprintf("All %d servers agree on the JetStream meta leader %s, which lists every other server as current.", replicas, v.Leader)}); err != nil {
+			return err
+		}
+		return p.writeBusMetaOutside(ctx, agent, nil)
+	}
+	// A server the standing report names, still outside, keeps the time the
+	// report gives it when the poller's own memory of it is gone.
+	var recorded map[string]time.Time
+	if busMetaOutsideCondition(agent) != nil {
+		recorded = busMetaOutsideRecord(agent)
 	}
 	seen := map[string]time.Time{}
 	for _, pod := range v.Outside {
 		since, ok := streak.metaOutside[pod]
 		if !ok {
 			since = now
+			if at, named := recorded[pod]; named {
+				since = at
+			}
 		}
 		seen[pod] = since
 	}
@@ -133,16 +157,78 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	if len(named) == 0 {
 		// Nobody has been outside long enough. A False naming a server that
 		// has since rejoined (while another left a moment ago) gives way.
+		// Every server it named is back: none is in the record and still
+		// outside, or it would have been named above.
 		if cond := busMetaOutsideCondition(agent); cond != nil {
-			return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonNoneOutsideLong,
+			if err := p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonNoneOutsideLong,
 				Message: fmt.Sprintf("No server has been outside the JetStream meta group for %s; %s left it at the last poll and is named if it is still outside after that.",
-					busMetaOutsideAfter, strings.Join(v.Outside, ", "))})
+					busMetaOutsideAfter, strings.Join(v.Outside, ", "))}); err != nil {
+				return err
+			}
 		}
-		return nil
+		return p.writeBusMetaOutside(ctx, agent, nil)
 	}
 	slices.Sort(named)
+	// The record goes first: a condition written without it would be lost
+	// to the next restart, while a record without the condition is never
+	// read.
+	record := make(map[string]time.Time, len(named))
+	for _, pod := range named {
+		record[pod] = seen[pod]
+	}
+	if err := p.writeBusMetaOutside(ctx, agent, record); err != nil {
+		return err
+	}
 	return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside,
 		Message: busMetaOutsideMessage(agent, v, named, earliest)})
+}
+
+// busMetaOutsideRecord reads busMetaOutsideAnnotation; a missing or
+// unreadable record is empty, which only restarts the clock.
+func busMetaOutsideRecord(agent *agentv1alpha1.PlatformAgent) map[string]time.Time {
+	raw := agent.Annotations[busMetaOutsideAnnotation]
+	if raw == "" {
+		return nil
+	}
+	var stored map[string]time.Time
+	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
+		return nil
+	}
+	return stored
+}
+
+// writeBusMetaOutside stores record on busMetaOutsideAnnotation, or removes
+// it when record is empty, skipping a write that would change nothing.
+func (p *BusStreamPoller) writeBusMetaOutside(ctx context.Context, agent *agentv1alpha1.PlatformAgent, record map[string]time.Time) error {
+	raw := ""
+	if len(record) > 0 {
+		utc := make(map[string]time.Time, len(record))
+		for pod, at := range record {
+			utc[pod] = at.UTC().Truncate(time.Second)
+		}
+		b, err := json.Marshal(utc)
+		if err != nil {
+			return err
+		}
+		raw = string(b)
+	}
+	if agent.Annotations[busMetaOutsideAnnotation] == raw || agent.DeletionTimestamp != nil {
+		return nil
+	}
+	base := agent.DeepCopy()
+	if raw == "" {
+		delete(agent.Annotations, busMetaOutsideAnnotation)
+	} else {
+		if agent.Annotations == nil {
+			agent.Annotations = map[string]string{}
+		}
+		agent.Annotations[busMetaOutsideAnnotation] = raw
+	}
+	if err := p.r.Patch(ctx, agent, client.MergeFrom(base)); err != nil {
+		agent.Annotations = base.Annotations
+		return err
+	}
+	return nil
 }
 
 // busMetaOutsideMessage names the servers outside, since when, and what to do.
@@ -151,6 +237,10 @@ func busMetaOutsideMessage(agent *agentv1alpha1.PlatformAgent, v a2aBusMetaVerdi
 	if v.Leader == "" {
 		return fmt.Sprintf("The A2A bus's servers (%s) have agreed on no JetStream meta leader since %s: the bus can't place or change streams until they do, and a server outage now stops it. This isn't one stray to restart; read each server's log for its meta-group votes.",
 			who, since.UTC().Format(time.RFC3339))
+	}
+	if len(named) > 1 {
+		return fmt.Sprintf("%s have been outside the JetStream meta group led by %s since %s: the leader lists none of them as current. With more than one server out this isn't a stray to restart, so leave the pods as they are: deleting them takes the streams' other copies away. Read each server's log, and open an issue with each server's /jsz output.",
+			who, v.Leader, since.UTC().Format(time.RFC3339))
 	}
 	cmds := make([]string, 0, len(named))
 	for _, pod := range named {
