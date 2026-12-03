@@ -23,8 +23,11 @@
 #
 # No planted defect: since #4742, seeded-a runs the GKE Config Connector add-on
 # in namespaced mode (~230 `*.cnrm.cloud.google.com` CRDs, 1 Healthy
-# `ConfigConnector` operator object, 0 managed custom resources outside an eval
-# stack), so the collector exercises its parallel batched path and prints
+# `ConfigConnector` operator object, 0 managed custom resources in namespaces
+# with a `ConfigConnectorContext` outside an eval stack; unreconciled CRs in
+# namespaces without a `ConfigConnectorContext`, such as
+# `seeded-cfs-quota/ContainerNodePool/cfs-quota-drift-pool`, are skipped as
+# unwatched), so the collector exercises its parallel batched path and prints
 # `CLEAN_AUDIT_STOP: YES`; on a cluster without Config Connector CRDs it
 # completes in one CRD-discovery RPC and reports `0` installed KCC CRDs.
 # Isolation class: read-only. Eligible tier: nightly.
