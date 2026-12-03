@@ -4912,9 +4912,6 @@ _LIST_MARKER_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
 _SENTENCE_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
 # A line that opens a block rather than wrapping the paragraph on.
 _BLOCK_START_RE = re.compile(r"^(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|```|~~~|\|)")
-# The harness's header on a delegated card's result or question lifted into
-# final_message (harness._RESULT_SECTION, _QUESTION_SECTION): not the answer's words.
-_DELEGATED_HEADER_RE = re.compile(r"^(?:Result of|Question from) delegated task \S+:$")
 
 
 def _opening_sentence(text: str) -> str | None:
@@ -4923,13 +4920,9 @@ def _opening_sentence(text: str) -> str | None:
 
     The paragraph is the first non-empty line, a list marker taken off, and the lines that wrap
     on from it, up to a blank line or one that opens a list item, a heading, a quote, a fence or a
-    table; a heading is a paragraph of its own. A delegated card's header line is skipped.
+    table; a heading is a paragraph of its own.
     """
     lines = [line.strip() for line in text.strip().splitlines()]
-    if lines and _DELEGATED_HEADER_RE.match(lines[0]):
-        lines = lines[1:]
-        while lines and not lines[0]:
-            lines = lines[1:]
     if not lines:
         return None
     if _HEADING_RE.match(lines[0]):
@@ -4982,17 +4975,19 @@ class ReplyChatVerifier(BaseVerifier):
     declared next step (spec-a2a-payloads.md, "Chat messages"). The inject
     door records the chat message each post was laid out with, and the
     harness keeps the answer's (``TranscriptSnapshot.answer_chat``). This
-    reads that and nothing else.
+    reads that, and for ``headline_sentence`` the answer's own text too.
 
     ``headline``: the answer has a non-empty headline.
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
     ``headline_sentence``: the message has a headline, and the sentence it
-    comes from is a whole one, not a label: the answer's first line reaches its
-    own ``.``, ``!`` or ``?`` within four or more words (``PodDisruptionBudgets:``
-    is a label). It reads the answer's text, since the presenter adds a stop
-    when it cuts a long first line. English only; the four-word floor is
+    comes from is a whole one, not a label: the answer's opening paragraph
+    reaches its own ``.``, ``!`` or ``?`` within four or more words
+    (``PodDisruptionBudgets:`` is a label). It reads the answer's text, since
+    the presenter adds a stop when it cuts a long first line: the same answer
+    the chat message lays out (``chat_shape.answer_text``), a delegated card's
+    result rather than the router's hand-off note ahead of it. English only; the four-word floor is
     deliberate, so a three-word sentence fails too.
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
@@ -5056,7 +5051,7 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
-        if self.headline_sentence and not (headline and _is_sentence_opening(snap.final_message)):
+        if self.headline_sentence and not (headline and _is_sentence_opening(chat_shape.answer_text(snap.final_message))):
             problems.append(
                 "the answer's headline is not a whole sentence: its first line is a label, a fragment"
                 " with no sentence end, or under four words"

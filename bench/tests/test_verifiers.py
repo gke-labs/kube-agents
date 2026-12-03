@@ -15440,6 +15440,9 @@ def test_reply_chat_headline_sentence_reads_the_answers_own_first_sentence():
         "Yes, e.g. by setting maxUnavailable to 1.",
         "The pods restart. kubectl shows it.",
         "1. Drain the node first, then cordon it.",
+        # A delegated run: the chat message is the card's result, so its text is graded, not
+        # the router's hand-off note ahead of it, however short.
+        "Handed off.\n\nResult of delegated task t-abc:\npayments-api is OOMKilled on start.",
         "Result of delegated task t-abc:\npayments-api is OOMKilled on start.",
         # A sentence wrapped onto a second line of its paragraph.
         "payments-api is crash-looping on\nits 64Mi limit.",
@@ -15469,6 +15472,7 @@ def test_reply_chat_headline_sentence_refuses_a_label_or_fragment():
         "Options for `kubectl drain. --force` here:",
         "## Rollout options\nCanary is safest for the fleet.",
         "Result of delegated task t-abc:\nScale it.",
+        "I've handed this to a worker to check.\n\nResult of delegated task t-abc:\nPodDisruptionBudgets:\n\n- none",
         # A list under a label ends the opening paragraph; its items' stops are not the label's.
         "Two pools can go first\n- pool-a is idle.\n- pool-b is half full.",
         # The presenter cuts this past its cap and adds a stop; the model wrote none.
