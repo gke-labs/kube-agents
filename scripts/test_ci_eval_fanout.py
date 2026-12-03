@@ -245,6 +245,7 @@ class DelegationCeilingTest(unittest.TestCase):
             "gce-startup-script-failure",
             "gce-rotated-console-notes",
             "networking-world-open-ingress",
+            "networking-audit-sop-run-publishes-the-ledger",
             "networking-health-check-shadowed",
             "networking-health-check-shadowed-partial",
             "networking-health-check-shadowed-destination",
