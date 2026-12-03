@@ -500,7 +500,7 @@ from the route's `childCount`, which counts a repeated addressee each time where
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+choices; `any_of_patterns`, at least one regular expression matches the message's words (every text it carries, normalized as `report_contains` normalizes its patterns' text, searched without regard to case), and `forbidden_patterns`, none does; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -684,8 +684,7 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door
-recorded it, never its words.
+route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door recorded it, never the delivered card results `report_contains` reads with it.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below

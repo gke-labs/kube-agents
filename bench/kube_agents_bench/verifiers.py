@@ -4895,6 +4895,36 @@ _NO_ANSWER_CHAT_REASON = (
 )
 
 
+def _reply_chat_words(chat: dict[str, Any]) -> str:
+    """Every text a kube-agents.chat/v1 message carries, one per line, as a
+    backend renders it (a2a/lib/chatmsg/message.go): the headline, note and
+    detail; each row's text and detail; the after lines; the fold's title,
+    text and table; each choice's and link's label; and the plan's title and
+    each item's title, steps, note and result."""
+
+    def dicts(key: str, parent: dict[str, Any] = chat) -> list[dict[str, Any]]:
+        return [item for item in parent.get(key) or [] if isinstance(item, dict)]
+
+    texts: list[Any] = [chat.get(key) for key in ("headline", "note", "detail")]
+    texts += [row.get(key) for row in dicts("rows") for key in ("text", "detail")]
+    texts += list(chat.get("after") or [])
+    fold = chat.get("fold")
+    if isinstance(fold, dict):
+        texts += [fold.get("title"), fold.get("text")]
+        table = fold.get("table")
+        if isinstance(table, dict):
+            texts += list(table.get("columns") or [])
+            texts += [cell for row in table.get("rows") or [] if isinstance(row, list) for cell in row]
+    texts += [item.get("text") for item in dicts("choices") + dicts("links")]
+    plan = chat.get("plan")
+    if isinstance(plan, dict):
+        texts.append(plan.get("title"))
+        for item in dicts("items", plan):
+            texts += [item.get("title"), item.get("note"), item.get("result")]
+            texts += list(item.get("steps") or [])
+    return "\n".join(str(t) for t in texts if t)
+
+
 @VERIFIERS.register("reply_chat")
 class ReplyChatVerifier(BaseVerifier):
     """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
@@ -4910,6 +4940,15 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
+    ``any_of_patterns``: at least one regular expression matches the
+    message's words. ``forbidden_patterns``: none does. The words are every
+    text the message carries (``_reply_chat_words``), one per line,
+    normalized as ``report_contains`` normalizes its pattern surface
+    (``pattern_surface``: Markdown emphasis dropped, whitespace collapsed,
+    lowercased) and searched without regard to case. They are the answer's
+    own words alone: ``report_contains`` reads the delivered card results
+    with them, and so can't tell what the session said from what a card's
+    report said after it.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4923,11 +4962,29 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
+    any_of_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
-        if not self.headline and not self.next_step and self.min_choices is None:
-            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        if (
+            not self.headline
+            and not self.next_step
+            and self.min_choices is None
+            and not self.any_of_patterns
+            and not self.forbidden_patterns
+        ):
+            raise ValueError(
+                "reply_chat needs at least one of headline, next_step, min_choices, "
+                "any_of_patterns, forbidden_patterns"
+            )
+        for pattern in self.any_of_patterns + self.forbidden_patterns:
+            if not pattern.strip():
+                raise ValueError("reply_chat patterns must not be empty")
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(f"reply_chat pattern {pattern!r} does not compile: {err}") from err
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4959,6 +5016,14 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        # The surface report_contains searches its patterns over: Markdown
+        # emphasis dropped and whitespace collapsed, line by line.
+        words = pattern_surface(_reply_chat_words(chat))
+        if self.any_of_patterns and not any(re.search(p, words, re.IGNORECASE) for p in self.any_of_patterns):
+            problems.append("the answer's words match none of any_of_patterns")
+        banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
+        if banned:
+            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
