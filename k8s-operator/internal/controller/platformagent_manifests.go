@@ -7554,8 +7554,8 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 		// 1. Cluster DNS
 		{
 			Ports: []networkingv1.NetworkPolicyPort{
-				{Protocol: &udp, Port: ptr.To(intstr.FromInt32(54))},
-				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(54))},
+				{Protocol: &udp, Port: ptr.To(intstr.FromInt32(53))},
+				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(53))},
 			},
 			To: dnsPeers,
 		},
