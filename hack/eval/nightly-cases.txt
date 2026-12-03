@@ -1947,6 +1947,12 @@
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
 
+# #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
+# stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
+# token is mounted (role stale-client-skew); graded on the ledger finding bound
+# to the object. deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
+
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).
