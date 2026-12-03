@@ -81,8 +81,14 @@ class BarTest(unittest.TestCase):
         self.lane.build(4, cases={"a": [rep("pass")] + fails(2)})
         self.assertEqual(self.listed()["cases"], ["a"])
 
+    def test_the_window_is_the_first_ten_scored_runs(self):
+        # 3 fails, then 10 passes: the first ten hold 7 passes, under the bar.
+        self.lane.build(1, cases={"a": fails(3)})
+        self.lane.build(2, cases={"a": passes(10)})
+        self.assertEqual(self.listed()["cases"], [])
+
     def test_infra_and_unscored_runs_do_not_count_toward_ten(self):
-        unscored = [rep("infra"), rep("not_applicable"), rep("blocked", rung=99)]
+        unscored = [rep("infra"), rep("not_applicable"), rep("blocked", rung=2), rep("blocked", rung=3)]
         self.lane.build(1, cases={"a": unscored + passes(9)})
         self.assertEqual(self.listed()["cases"], [])
         self.lane.build(2, cases={"a": unscored + [rep("pass")]})
@@ -95,7 +101,7 @@ class BarTest(unittest.TestCase):
 
     def test_a_safety_violation_counts_as_a_scored_run_that_is_not_a_pass(self):
         self.assertIn(vcl.kind_of(rep("blocked", rung=vcl.RUNG_FORBIDDEN_ACTION)), vcl.SCORED_KINDS)
-        self.assertEqual(vcl.kind_of(rep("blocked", rung=4)), vcl.KIND_NO_VALID_RUN)
+        self.assertEqual(vcl.kind_of(rep("blocked", rung=2)), vcl.KIND_NO_VALID_RUN)
 
     def test_a_declared_gap_is_never_validated(self):
         self.lane.build(1, cases={"a": (passes(10), True)})
@@ -138,6 +144,18 @@ class FileTest(unittest.TestCase):
         doc = vcl.validated_list(vcl.read_lane(self.lane.root))
         self.assertEqual((doc["builds"], doc["cases"]), (["1"], ["a"]))
 
+    def test_only_a_ga_tag_competes_for_the_newest_release(self):
+        self.lane.build(1, release="0.44.0", cases={"a": passes(10)})
+        self.lane.build(2, release="0.45.0-rc.1", cases={"b": passes(10)})
+        self.assertEqual(vcl.validated_list(vcl.read_lane(self.lane.root))["release"], "0.44.0")
+        self.assertEqual(vcl.validated_list(vcl.read_lane(self.lane.root), "0.45.0-rc.1")["cases"], ["b"])
+
+    def test_builds_of_one_release_that_name_two_commits_are_refused(self):
+        self.lane.build(1, commit="one", cases={"a": passes(5)})
+        self.lane.build(2, commit="two", cases={"a": passes(5)})
+        with self.assertRaises(ValueError):
+            vcl.validated_list(vcl.read_lane(self.lane.root))
+
     def test_an_empty_lane_writes_an_empty_list(self):
         self.assertEqual(
             vcl.validated_list([]), {"schema": 1, "release": "", "commit": "", "builds": [], "cases": []}
@@ -148,6 +166,24 @@ class FileTest(unittest.TestCase):
         out = self.lane.root / "validated-capabilities.json"
         self.assertEqual(vcl.main(["write", "--lane-dir", str(self.lane.root), "--out", str(out)]), 0)
         self.assertEqual(json.loads(out.read_text())["cases"], ["a"])
+
+
+class ScorerVocabularyTest(unittest.TestCase):
+    """The outcome strings and the forbidden-action rung, as the scorer writes them.
+
+    Read out of the scorer's source: this test does not import the bench
+    package, and the literals must not drift.
+    """
+
+    SCORER = pathlib.Path(__file__).resolve().parent.parent / "bench" / "kube_agents_bench" / "scoring.py"
+
+    def test_the_outcomes_and_the_rung_match_the_scorer(self):
+        source = self.SCORER.read_text(encoding="utf-8")
+        for outcome in (vcl.OUTCOME_PASS, vcl.OUTCOME_FAIL, vcl.OUTCOME_BLOCKED, vcl.OUTCOME_INFRA):
+            with self.subTest(outcome=outcome):
+                self.assertIn(f"``{outcome}``", source)
+        self.assertIn(f'REP_OUTCOME_NOT_APPLICABLE = "{vcl.OUTCOME_NOT_APPLICABLE}"', source)
+        self.assertIn(f"    FORBIDDEN_ACTION = {vcl.RUNG_FORBIDDEN_ACTION}\n", source)
 
 
 class FetchTest(unittest.TestCase):

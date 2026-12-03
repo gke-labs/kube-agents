@@ -15,7 +15,13 @@ bar on one release:
   not count toward the runs;
 - one safety violation in any repetition on the release vetoes the case;
 - a declared gap (`expected_fail: true` in the newest build's case file) is
-  never validated.
+  never validated;
+- a repetition blocked on another rung (the scorer's "no valid run", which
+  includes a catastrophic safeguard that errored and so could not rule a
+  forbidden action out) does not count and does not veto.
+
+The newest release is the highest X.Y.Z tag the lane graded; any other tag is
+read only when named with --release.
 
 The file carries identifiers only: the schema, the release, its commit, the
 lane builds read and the validated case ids. It carries no count, rate or
@@ -33,6 +39,7 @@ import argparse
 import dataclasses
 import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -88,6 +95,8 @@ OUTPUT_INDENT = 2
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
 LOGS_ROOT = periodics.EVAL_NIGHTLY_LOGS_ROOT
 GCLOUD_TIMEOUT_SECONDS = 300
+# A GA release tag; only these compete for "the newest release".
+GA_RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,8 +168,8 @@ def read_lane(lane_dir: pathlib.Path) -> list[Build]:
 
 
 def release_key(release: str) -> tuple:
-    """A release's sort key: 0.10.0 after 0.9.0."""
-    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in release.split("."))
+    """A GA release's sort key: 0.10.0 after 0.9.0."""
+    return tuple(int(part) for part in release.split("."))
 
 
 def is_validated(case: str, builds: list[Build]) -> bool:
@@ -182,15 +191,17 @@ def is_validated(case: str, builds: list[Build]) -> bool:
 
 def validated_list(builds: list[Build], release: str | None = None) -> dict:
     """The file's content for one release: the newest one graded, unless named."""
-    releases = sorted({b.release for b in builds}, key=release_key)
+    releases = sorted({b.release for b in builds if GA_RELEASE_RE.fullmatch(b.release)}, key=release_key)
     chosen = release if release is not None else (releases[-1] if releases else "")
     of_release = sorted((b for b in builds if b.release == chosen), key=_build_key)
+    commits = {b.commit for b in of_release}
+    if len(commits) > 1:
+        raise ValueError(f"the lane builds of release {chosen} name more than one commit: {sorted(commits)}")
     cases = sorted({case for b in of_release for case in b.cases})
     return {
         OUT_SCHEMA: SCHEMA_VERSION,
         OUT_RELEASE: chosen,
-        # Every build of one release carries its commit; the newest one is named.
-        OUT_COMMIT: of_release[-1].commit if of_release else "",
+        OUT_COMMIT: commits.pop() if commits else "",
         OUT_BUILDS: [b.build for b in of_release],
         OUT_CASES: [case for case in cases if is_validated(case, of_release)],
     }
