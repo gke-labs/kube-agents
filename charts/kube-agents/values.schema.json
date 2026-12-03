@@ -1765,6 +1765,30 @@
             "evalRunTags": {
               "type": "boolean"
             },
+            "autonomyPilot": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "admins": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[UW][A-Z0-9]{2,20}$"
+                  }
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": ["practice", "on"]
+                },
+                "maxRisk": {
+                  "type": "string",
+                  "enum": ["", "off", "low", "medium"]
+                }
+              }
+            },
             "credentialProxy": {
               "type": "object",
               "additionalProperties": false,
