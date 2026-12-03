@@ -131,7 +131,6 @@ CONTINUATION_PREFIXES = (" ", "\t")
 # (progress_lines_last) only when the rest is JSON documents and blank lines;
 # the location it names stays in the key.
 GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
-JSON_OPENERS = "{["
 # Hermes' skill_view result lists a skill's files per support directory as
 # glob/rglob returns them, in directory order, which differs from pod to pod:
 # `linked_files` (tools/skills_tool.py `_skill_linked_files`) and, when the
