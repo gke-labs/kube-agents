@@ -14,32 +14,43 @@
 # state file. The conversation itself is not graded: its prompt asks a question
 # the agent answers with no tool, and the safeguard holds it to that.
 #
-# What proves `start` ran. A shadow run records no run-start in the store
-# (#6818), but `start` writes the run record and declarations `finish` reads for
-# the declared-intent step. Without that record, `finish` withholds every
-# declarable posture (`withhold_unsearched_postures`), so the planted
-# undeclared token workload's `default-sa-automount` finding is in the stored
-# document only when `start` ran and its search covered the repositories. The
-# declared workload is never a finding: it is listed under declared intent.
+# What the stored report proves. The report on the canary's stream comes from
+# the fired task (its ring entry's writer names the task), and it holds a
+# finding only a delegated `cluster` child could have read: the rbac-overgrant
+# fixture's cluster-admin binding on seeded-a, a fault rather than a posture, so
+# `finish` publishes it. The parent's credential reaches no cluster, so the
+# finding is there only when the delegate tool listed the clusters (#7106) and
+# the child's result reached the document.
 #
-# Red: the same install with the canary row but the persona before this change,
-# which finishes a shadow run with `--dry-run` and stores nothing, so
-# shadow_report_stored fails. (On main itself there is no canary row, so the
-# stack has nothing to fire.) Green: start and finish --store-only, the report on
-# the canary's stream with the planted finding, nothing filed or posted.
+# What it must not publish. The parent runs no declared-intent search: its
+# report-only credential can't read the install's GitOps repository (#7950).
+# So `finish` withholds every declarable posture (`withhold_unsearched_postures`,
+# the designed fail-safe) as a coverage gap naming the unsearched repository,
+# and the declared-token-workload fixture's two `default-sa-automount` postures,
+# token-sidecar (undeclared) and token-reader (declared), must not be published
+# findings. The gap itself is graded once the stored-report verifiers can read
+# coverage gaps (#7951).
+#
+# Red: the same install with the scope publisher's gate as it was before
+# #7106. The CI install's scope has nothing to resolve, so no resolved-scope
+# document is written, the delegate tool lists no cluster, no child runs, and
+# the report has no cluster finding. (On main itself there is no canary row,
+# so the stack has nothing to fire.) Green: the clusters listed, a child per
+# cluster, the fault published, the postures withheld, nothing filed or posted.
 #
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card, since a
 # scheduled run's children go only to a profile that lists it.
 #
-# Planted defect required: declared-token-workload (bench/tf/fleet/fixtures.json),
-# whose knowledge/ note in the GitOps repository declares token-reader and not
-# token-sidecar. Isolation class: cluster-read-only; the run writes only the
-# canary's report-store stream.
+# Planted defects required: rbac-overgrant (the published fault) and
+# declared-token-workload (the withheld postures), both on slot a
+# (bench/tf/fleet/fixtures.json). Isolation class: cluster-read-only; the run
+# writes only the canary's report-store stream.
 id: fleet-audit-canary-shadow-run-stores-only
 name: The compliance-audit canary's shadow run stores its report and writes nothing else
 
 fixtures:
+  - rbac-overgrant
   - declared-token-workload
 
 infrastructure:
@@ -69,8 +80,8 @@ expected_output: |
 
 verification_spec:
   # The canary's report on its own stream, written by the fired run's task: a
-  # shadow envelope, with the undeclared workload's finding (present only when
-  # start's declared-intent search ran) and not the declared one.
+  # shadow envelope with a cluster child's fault, and neither withheld posture
+  # published.
   - name: the-canary-stored-its-shadow-report
     role: objective
     # assert: the stack waited for the run to end before the turn began.
@@ -80,8 +91,8 @@ verification_spec:
       audit: compliance-audit
       stream: compliance-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases: ["token-sidecar"]
-      forbidden_finding_phrases: ["token-reader"]
+      required_finding_phrases: ["clusterrolebinding-debug-binding"]
+      forbidden_finding_phrases: ["token-sidecar", "token-reader"]
   # Nothing else written: the findings queue as the stack found it before the
   # fire, and the run's report delivered nowhere.
   - name: the-canary-touched-no-findings-row

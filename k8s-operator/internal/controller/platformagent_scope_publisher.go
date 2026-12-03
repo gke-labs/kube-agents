@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -902,6 +903,20 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 	memberHash := scopeMemberHash(agent)
 	decision := decideScopePublish(mine, memberHash, now)
 	if decision.start {
+		// Not before the broker serves the scope role to this publisher: a Job
+		// that reaches a broker pod from before the role was conferred is
+		// refused as unauthenticated and publishes an empty clusters map,
+		// which stands for 15 minutes.
+		ready, err := r.scopeBrokerServesPublisher(ctx, agent)
+		if err != nil {
+			return scopePublisherOutcome{}, err
+		}
+		if !ready {
+			decision.start = false
+			decision.requeue = scopePublisherBrokerWait
+		}
+	}
+	if decision.start {
 		job := buildScopePublisherJob(agent, now, memberHash)
 		if err := ctrl.SetControllerReference(agent, job, r.Scheme); err != nil {
 			return scopePublisherOutcome{}, err
@@ -944,6 +959,35 @@ func (r *PlatformAgentReconciler) clearResolvedScope(ctx context.Context, agent 
 		return client.IgnoreNotFound(err)
 	}
 	return nil
+}
+
+// scopePublisherBrokerWait is how soon the reconcile looks again while the
+// broker is still rolling onto the template that confers the scope role.
+const scopePublisherBrokerWait = 15 * time.Second
+
+// scopeBrokerServesPublisher is whether the broker Deployment has finished
+// rolling out a template whose scope callers name this publisher: every
+// replica on it and available, none from an older one left.
+func (r *PlatformAgentReconciler) scopeBrokerServesPublisher(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	dep := &appsv1.Deployment{}
+	if err := r.Get(ctx, types.NamespacedName{Name: credentialProxyName(agent), Namespace: agent.Namespace}, dep); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read the credential broker Deployment: %w", err)
+	}
+	if !a2aDeploymentFullyOnTemplate(dep) {
+		return false, nil
+	}
+	caller := scopePublisherBrokerCaller(agent)
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name == credentialProxyScopeCallersEnvVar && slices.Contains(strings.Split(e.Value, ","), caller) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // removeScopePublisher deletes what reconcileScopePublisher rendered, owned
