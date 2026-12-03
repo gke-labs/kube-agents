@@ -296,6 +296,27 @@ def test_the_evidence_is_read_from_the_whole_finding(root):
     assert "evidence" in result.reason
 
 
+WITHHELD_GAP = (
+    "declared intent: 1 posture finding(s) withheld (token-sidecar on seeded-a/team/agent) "
+    "— repositories not searched: acme/fleet-gitops"
+)
+
+
+def test_the_gap_phrases_are_read_from_the_shadow_envelope(root):
+    _store(root, CANARY, _shadow_envelope(CANARY, coverage_gaps=[WITHHELD_GAP]))
+    assert _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"]).status == "pass"
+    result = _shadow(required_gap_phrases=["token-sidecar", "image-pull-secret"])
+    assert result.status == "fail"
+    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+
+
+def test_a_shadow_envelope_with_no_gaps_fails_the_gap_phrases(root):
+    _store(root, CANARY, _shadow_envelope(CANARY))
+    result = _shadow(required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is empty or absent" in result.reason
+
+
 def test_the_shadow_read_is_the_gateway_pods_store_alone(root, monkeypatch):
     """The broker's listener writes on the gateway pod; a copy in the sandbox is not that write."""
     _store(root, CANARY, _shadow_envelope(CANARY))
@@ -610,6 +631,16 @@ def test_this_trees_reader_reads_the_canarys_stream(root, monkeypatch):
     _store(root, CANARY, _shadow_envelope(CANARY))
     result = _shadow(required_evidence_phrases=["cluster-admin"])
     assert result.status == "pass", result.reason
+
+
+@pytest.mark.skipif(not _reader_has_the_opt_in(), reason="needs report_query.py with --include-shadow (dev-5's reader change)")
+def test_this_trees_reader_keeps_the_coverage_gaps_for_the_gap_phrases(root, monkeypatch):
+    """The install's `show` projects the envelope; the gaps must survive that projection to be graded."""
+    monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
+    _store(root, CANARY, _shadow_envelope(CANARY, coverage_gaps=[WITHHELD_GAP]))
+    result = _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["coverage_gaps"] == [WITHHELD_GAP]
 
 
 def test_the_reader_path_is_in_the_image_beside_its_helpers():
