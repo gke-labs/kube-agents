@@ -299,10 +299,38 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil); derr != nil {
 				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
 			}
+			// The abandoned restore is still open on the server until its
+			// stall timer fires, and that cleanup removes whatever
+			// stream holds the name by then: a restore of the same name
+			// started sooner would be deleted under its caller.
+			if werr := waitOutAbandonedRestore(ctx); werr != nil {
+				return 0, werr
+			}
 		}
 		return 0, fmt.Errorf("stream %s: %w", cfg.Name, err)
 	}
 	return consumers, verifyOrDelete(ctx, nc, policy)
+}
+
+// abandonedRestoreWait is how long a restore the client stopped sending
+// stays open on the server: nats-server gives up on a restore after 5s with
+// no chunk (processStreamRestore's activity interval), plus margin for the
+// clustered path's answer. A stream restored under the same name within that
+// window can be deleted when the abandoned one is cleaned up: measured on
+// 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus, and seen on
+// 2.15.3 in CI (TestAFailedThreeToOneRunIsUndone).
+const abandonedRestoreWait = 7 * time.Second
+
+// waitOutAbandonedRestore waits abandonedRestoreWait, or until ctx ends.
+func waitOutAbandonedRestore(ctx context.Context) error {
+	t := time.NewTimer(abandonedRestoreWait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func digestOf(open Opener) (string, error) {

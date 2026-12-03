@@ -307,6 +307,9 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 	var warnings []string
 	// Each stream's durables from its snapshot, for the settle wait.
 	durables := map[string][]DurableSpec{}
+	// When a restore attempt last failed: its server-side restore may still
+	// be open, and its cleanup can delete a later attempt's stream.
+	var lastAbandoned time.Time
 	for _, name := range streams {
 		want, ok := run.Digests[name]
 		policy, hasPolicy := policies[name]
@@ -378,6 +381,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 				break
 			}
 			fmt.Fprintf(restoreLog, "stream %s: attempt %d: %v\n", name, attempt, err)
+			lastAbandoned = time.Now()
 			if isRestoreNameInUse(err) {
 				// The name is held by something that is not this snapshot's
 				// stream (alreadyRestored said so): an earlier attempt's
@@ -388,6 +392,11 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 				// the name and try again.
 				if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, name), nil, nil); derr != nil && !isStreamNotFound(derr) {
 					fmt.Fprintf(restoreLog, "stream %s: freeing the name: %v\n", name, derr)
+				}
+				// That earlier restore may still be open on the server, and
+				// its cleanup would delete the next attempt's stream.
+				if err := waitOutAbandonedRestore(ctx); err != nil {
+					return warnings, 0, err
 				}
 			}
 			select {
@@ -416,7 +425,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		}
 	}
 	if replicas <= 1 {
-		return warnings, 0, nil
+		return warnings, 0, verifyRestoredStreams(ctx, nc, streams, abandonedUntil(lastAbandoned))
 	}
 	// Into three servers: the raised streams settle (replicas current, the
 	// restored durables up on their leaders) before the run releases the
@@ -434,7 +443,44 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		}
 		fmt.Fprintf(restoreLog, "restore-window: %s R%d current and %d durables up after %s\n", name, replicas, len(durables[name]), took.Round(time.Millisecond))
 	}
-	return warnings, time.Since(start), nil
+	took := time.Since(start)
+	return warnings, took, verifyRestoredStreams(ctx, nc, streams, abandonedUntil(lastAbandoned))
+}
+
+// abandonedUntil is when a restore attempt that failed at abandoned can no
+// longer be cleaned up on the server; zero when no attempt failed.
+func abandonedUntil(abandoned time.Time) time.Time {
+	if abandoned.IsZero() {
+		return time.Time{}
+	}
+	return abandoned.Add(abandonedRestoreWait)
+}
+
+// verifyRestoredStreams waits until until (a run with no failed attempt
+// passes zero and doesn't wait), then checks every restored stream is still
+// on the bus. The server's cleanup of an abandoned restore deletes
+// the stream that holds its name by then, so a retried restore can vanish
+// after it succeeded; the run fails on it, and keeps its snapshot, rather
+// than release the bus without the stream.
+func verifyRestoredStreams(ctx context.Context, nc *nats.Conn, streams []string, until time.Time) error {
+	if d := time.Until(until); d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	for _, name := range streams {
+		if _, err := streamInfo(ctx, nc, name); err != nil {
+			if isStreamNotFound(err) {
+				return fmt.Errorf("stream %s vanished after its restore, most likely deleted by the server's cleanup of an earlier abandoned attempt; the snapshot is kept: %w", name, err)
+			}
+			return fmt.Errorf("stream %s: checking it is still there after the restore: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // alreadyRestored reports the stream already there as this snapshot built
