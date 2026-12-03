@@ -20412,6 +20412,35 @@ class TestHostpathMountPropagation(unittest.TestCase):
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
 
 
+
+class KubeletLogTimeBoundTest(unittest.TestCase):
+    """The kubelet log read names its cluster in the filter, and gcloud and the
+    relay add no time bound to a filter that holds the word timestamp."""
+
+    def issued_filter(self, cluster_name):
+        issued = []
+
+        def run(argv, **kwargs):
+            issued.append(list(argv))
+            return collect.Run(argv, 0, "[]", "", 0.01) if hasattr(collect, "Run") else None
+
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None):
+            try:
+                collect._read_kubelet_rotation_logs("proj-1", cluster_name, "us-central1", run=run)
+            except Exception:  # noqa: BLE001 -- only the argv matters here
+                pass
+        (argv,) = [a for a in issued if a[1:3] == ["logging", "read"]]
+        return argv[3]
+
+    def test_a_cluster_named_with_the_time_word_gets_its_own_bound(self):
+        self.assertTrue(self.issued_filter("prod-timestamp-authority").startswith('timestamp>="'))
+
+    def test_another_cluster_keeps_the_filter_as_it_was(self):
+        self.assertEqual(
+            self.issued_filter("prod"),
+            collect.KUBELET_LOG_FILTER_TEMPLATE.format(cluster="prod", location="us-central1"),
+        )
+
 if __name__ == "__main__":
     unittest.main()
 
