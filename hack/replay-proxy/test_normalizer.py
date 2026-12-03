@@ -769,6 +769,10 @@ class TimeTest(unittest.TestCase):
         self.assertEqual(fp(request(listing.format("11:30"))), fp(request(listing.format("06:00"))))
         self.assertEqual(norm(listing.format("06:00")).split("\n")[2], "drwxr-xr-x 15 agent agent 4096 ⟦TIME_ls_parent⟧ ..")
 
+    def test_ls_lah_parent_entry_time_keys_alike(self):
+        line = "drwxr-xr-x 15 agent agent 4.0K Nov  3 {} .."
+        self.assertEqual(norm(line.format("06:00")), norm(line.format("11:30")))
+
     def test_ls_parent_entry_time_is_put_back_from_this_request(self):
         n = normalizer.normalize_request(request("drwxr-xr-x 15 agent agent 4096 Nov  3 06:00 .."), NOW)
         token = n.mapping.apply_to_answer("parent changed Nov  3 06:00")

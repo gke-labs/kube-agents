@@ -236,9 +236,9 @@ LS_DATE_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) {1,2}(?:(\d{2}):
 # The `..` entry of `ls -la` shows the parent directory's mtime, which tracks
 # how long the install has been up, not anything a case asks about: its time
 # keys as one fixed token (Normalizer.ls_time), still noted for answers. The
-# line before the date (mode, links, owner, group, size) and the name after it
+# line before the date (mode, links, owner, group, size, `-h`'s too) and the name after it
 # must be a directory's `..` entry exactly; `.` and every other entry bucket.
-LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+\s+$")
+LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+(?:[.,]\d+)?[KMGTP]?\s+$")
 LS_PARENT_ENTRY_TAIL = " .."
 TIME_LS_PARENT = f"{OPEN}{TIME_CLASS}_ls_parent{CLOSE}"
 # `Thursday, November 05, 2026 (UTC, UTC+00:00)`: the date Hermes writes into
