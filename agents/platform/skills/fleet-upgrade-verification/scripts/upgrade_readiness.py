@@ -603,7 +603,7 @@ POOL_TEXT_KEYS = (TEXT_KEY, DETAIL_KEY, REASON_KEY)
 POOL_PREFIX = "pool "
 POOL_HYPHEN = "-"
 POOL_TOKEN_BOUNDARY_FORMAT = r"(?<![A-Za-z0-9_-]){name}(?![A-Za-z0-9_-])"
-POOL_EXPLICIT_REF_FORMAT = r"(?:\bpool(?:\(s\))?\s+|^(?:[a-z0-9-]+:\s+)?){name}(?![A-Za-z0-9_-])"
+POOL_EXPLICIT_REF_FORMAT = r"(?:\bpool(?:\(s\))?\s+(?:[A-Za-z0-9_-]+(?:\s*\([^)]*\))?,\s+)*|^(?:[a-z0-9-]+:\s+)?){name}(?![A-Za-z0-9_-])"
 POOL_NOTE_SEPARATOR = "; "
 
 
@@ -2215,6 +2215,8 @@ def _finding_pools(entry, known_pools: list[str]) -> list[str]:
                         matched.append(norm)
         if matched:
             return matched
+        if POOL_FINDING_KEY in entry and entry.get(POOL_FINDING_KEY) is None:
+            return []
         texts = [str(entry[key]) for key in POOL_TEXT_KEYS if isinstance(entry.get(key), str) and entry.get(key)]
     elif isinstance(entry, str):
         texts = [entry]

@@ -2391,6 +2391,53 @@ class NodePoolReadinessTest(unittest.TestCase):
         # Pool "default" matches only the note that explicitly says "pool default", not "disabled by default".
         self.assertEqual(rows["default"]["notes"], ["container-runtime: pool default (cos_containerd) runs containerd 2"])
 
+    def test_multi_pool_lists_match_every_unhyphenated_pool_and_explicit_none_pool_stays_cluster_scoped(self):
+        pools = [
+            {"name": "alpha", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "beta", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "default-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "cluster-status-age",
+                    "entry": 23,
+                    "pool": None,
+                    "text": "cluster prod is DEGRADED with no RUNNING operation (newest operation: op-1 (UPGRADE_NODES on default-pool, DONE, started 2026-09-14T14:00:00Z))",
+                }
+            ],
+            "risks": [],
+            "unknown": [
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "can_block": True,
+                    "reason": "pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                    "text": "surge-capacity: pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "can_block": True,
+                    "reason": "Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                    "text": "removed-node-label: Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                },
+            ],
+            "notes": [
+                "node-image-coupled-agent: DaemonSet kube-system/agent: pool(s) alpha, beta are below the target and get a new node image in this upgrade",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        for name in ("alpha", "beta"):
+            self.assertEqual(rows[name]["status"], r.READINESS_UNKNOWN)
+            self.assertEqual([u["rule"] for u in rows[name]["unknown"]], ["surge-capacity", "removed-node-label"])
+            self.assertEqual(len(rows[name]["notes"]), 1)
+        # Cluster-scoped finding with `"pool": None` is not attributed to default-pool despite its name appearing in `newest`.
+        self.assertEqual(rows["default-pool"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["default-pool"]["blocking"], [])
+
     def test_check_compute_class_pool_taint_is_exported_and_registered(self):
         self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
         self.assertIn(r.compute_class_pool_taint, r.EXTRA_RULES)
