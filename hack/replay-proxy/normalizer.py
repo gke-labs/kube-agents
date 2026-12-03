@@ -413,6 +413,7 @@ SPENT_PROPOSAL_RE = re.compile(r"was the source of https?://[^\s,]+/(?:pull|-/me
 SPENT_REVISION_RE = re.compile(
     r"(?:That proposal's last revision, |(?:held|holds) the branch at |Deleted the spent branch at )" + COMMIT_HEX)
 PROPOSAL_NUMBER_BEFORE = r"(?<!\d)"
+PROPOSAL_NUMBER_AFTER = r"(?!\d)"
 # A container's runtime id as a pod's status and `kubectl describe` give it:
 # `containerID: containerd://<64 hex>` (or `docker://`, `cri-o://`). A new one
 # is made at every container start, so it differs between otherwise identical
@@ -427,7 +428,6 @@ CONTAINER_ID_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?:containerd|docker|cri-o)://([0-9a-f]{" + str(CONTAINER_ID_HEX) + r"})(?![0-9A-Za-z])")
 # Classes an answer may shorten to a leading run of hex (identifier_left_literal).
 HEX_PREFIX_CLASSES = (COMMIT_CLASS, CONTAINER_CLASS)
-PROPOSAL_NUMBER_AFTER = r"(?!\d)"
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
