@@ -201,13 +201,13 @@ def _node_prefix(cluster: str) -> str:
     return cluster[:NODE_NAME_CLUSTER_CHARS]
 
 
-def _spelled(name: str) -> str:
+def spelled(name: str) -> str:
     """A name as a regex that matches it and does not hold FILTER_TIME_WORD."""
     return name.replace(FILTER_TIME_WORD, FILTER_TIME_WORD_SPELLED)
 
 
 def _node_prefixes(triples: frozenset[tuple[str, str, str]]) -> str:
-    return LOG_REGEX_OR.join(sorted({_spelled(_node_prefix(cluster)) for _, _, cluster in triples}))
+    return LOG_REGEX_OR.join(sorted({spelled(_node_prefix(cluster)) for _, _, cluster in triples}))
 
 
 def _node_name_regex(triples: frozenset[tuple[str, str, str]]) -> str:
@@ -228,7 +228,7 @@ def _log_clause(triples: frozenset[tuple[str, str, str]]) -> str:
     held to the GKE name grammar by _parse_cluster_refs, so they need no
     escaping in the regex or the quotes. An entry with neither label passes
     both terms, as a negated comparison on a missing field does."""
-    names = sorted({_spelled(cluster) for _, _, cluster in triples})
+    names = sorted({spelled(cluster) for _, _, cluster in triples})
     cluster_term = (
         f'{LOG_CLAUSE_NOT}{LOG_CLUSTER_LABEL}{LOG_REGEX_MATCH}"{LOG_REGEX_OPEN}{LOG_REGEX_OR.join(names)}{LOG_REGEX_CLOSE}"'
     )
