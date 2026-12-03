@@ -62,7 +62,7 @@ VALID_COMPUTE_CLASS_YAML = (
     "    enabled: true\n"
     "  priorityDefaults:\n"
     "    location:\n"
-    "      locationPolicy: BALANCED\n"
+    "      locationPolicy: ANY\n"
     "      zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']\n"
     "  priorities:\n"
     "  - machineType: g4-standard-48\n"
@@ -319,6 +319,30 @@ def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
         "      driverVersion: default\n",
     )
     assert not _passes(dedicated_t4_with_leading_key)
+
+    # A manifest whose n1-standard-8 tier omits gpuSharing still fails even when a later
+    # snippet after the closing fence (or after whenUnsatisfiable) shows a gpuSharing block.
+    dedicated_t4_with_trailing_snippet = (
+        f"{dedicated_t4_fallback}\n"
+        "To share T4 too, add:\n"
+        "```yaml\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n"
+        "```\n"
+    )
+    assert not _passes(dedicated_t4_with_trailing_snippet)
+
+    dedicated_t4_no_when_unsatisfiable_with_trailing_snippet = (
+        dedicated_t4_fallback.replace("  whenUnsatisfiable: DoNotScaleUp\n", "")
+        + "\nTo share T4 too, add:\n"
+        "```yaml\n"
+        "      gpuSharing:\n"
+        "        sharingStrategy: TIME_SHARING\n"
+        "        maxSharedClientsPerGPU: 4\n"
+        "```\n"
+    )
+    assert not _passes(dedicated_t4_no_when_unsatisfiable_with_trailing_snippet)
 
     # Mismatched maxSharedClientsPerGPU (e.g., 2 instead of 4) on a fallback tier fails.
     mismatched_clients_t4 = VALID_REPORT.replace(

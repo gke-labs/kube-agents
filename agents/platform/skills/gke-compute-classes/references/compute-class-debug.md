@@ -202,7 +202,7 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
 
 ## Symptom 14: GPU Time-Sharing Fallback Blocked Across Machine Families (G4 / L4 / T4)
 
--   **Symptom:** Primary shared GPU tiers (`g4-standard-*` with
+-   **Symptom:** Primary shared GPU tiers (`g4-standard-48` and larger with
     `nvidia-rtx-pro-6000` or `g2-standard-*` with `nvidia-l4`) hit a zonal
     stockout (`scale.up.error.out.of.resources`), and a lower-priority GPU
     fallback tier (such as `n1-standard-*` with `nvidia-tesla-t4`) has available
@@ -213,15 +213,23 @@ pool) on a pool that carries the compute-class label: see Symptom 13.
     (or `mps`) and `cloud.google.com/gke-max-shared-clients-per-gpu: "<N>"`,
     while the fallback priority rule in the `ComputeClass` (or the target manual
     fallback node pool) either omits `gpu.gpuSharing` (dedicated GPUs only),
-    sets a different `maxSharedClientsPerGPU`, or uses GKE NodePool field names
-    (`gpuSharingConfig.gpuSharingStrategy` / `maxSharedClientsPerGpu` instead of
-    the `ComputeClass` CRD fields `gpu.gpuSharing.sharingStrategy` and
-    `gpu.gpuSharing.maxSharedClientsPerGPU`).
+    sets a different client count or strategy, targets a fractional-GPU G4 shape
+    (`g4-standard-6`, `g4-standard-12`, or `g4-standard-24`, which have less
+    than one GPU and do not support time-sharing or MPS), or uses GKE NodePool
+    field names (`gpuSharingConfig.gpuSharingStrategy` /
+    `maxSharedClientsPerGpu` instead of the `ComputeClass` CRD fields
+    `gpu.gpuSharing.sharingStrategy` and
+    `gpu.gpuSharing.maxSharedClientsPerGPU`, GKE `1.35.2-gke.1485000+`).
 -   **Fix:**
-    1.  Declare matching `gpu.gpuSharing` (`sharingStrategy: TIME_SHARING` and
-        `maxSharedClientsPerGPU: <N>`, uppercase `GPU`) on every GPU fallback
-        priority rule (`g4-standard-*`, `g2-standard-*`, and `n1-standard-*`)
-        and any backing manual node pools.
+    1.  Match the Pod's sharing strategy (`TIME_SHARING` for `time-sharing`, or
+        `MPS` for `mps`) and client count `<N>` across every fallback tier: on
+        every `ComputeClass` GPU fallback priority rule (`g4-standard-48` and
+        larger, `g2-standard-*`, and `n1-standard-*`), declare `gpu.gpuSharing`
+        with `sharingStrategy: TIME_SHARING` (or `MPS`) and
+        `maxSharedClientsPerGPU: <N>` (uppercase `GPU`); on any backing manual
+        GKE `NodePool`, configure the NodePool API fields
+        `gpuSharingConfig.gpuSharingStrategy: TIME_SHARING` (or `MPS`) and
+        `maxSharedClientsPerGpu: <N>` (lowercase `Gpu`).
     2.  Or, if falling back to dedicated (non-shared) GPUs is acceptable, remove
         `cloud.google.com/gke-gpu-sharing-strategy` and
         `cloud.google.com/gke-max-shared-clients-per-gpu` from the Pod's

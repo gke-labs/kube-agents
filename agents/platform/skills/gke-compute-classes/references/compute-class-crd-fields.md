@@ -81,8 +81,8 @@ Applied to pools created by the autoscaler.
 -   `reservations`: `affinity: Specific`, `AnyBestEffort` or `None`; `AnyThenFail` from GKE 1.36.0-gke.3204000.
 -   `flexStart`: `{ enabled: true }` for DWS queued provisioning.
 -   `gpu` / `tpu`: Accelerator requests (`count`, `type`, `driverVersion`,
-    `gpuSharing` with `sharingStrategy` and `maxSharedClientsPerGPU`; TPU
-    `count`, `type`, `topology`).
+    `gpuSharing` with `sharingStrategy` and `maxSharedClientsPerGPU` on GKE
+    `1.35.2-gke.1485000+`; TPU `count`, `type`, `topology`).
 -   `nodepools`: (Standard Only) List of manual pool names to target.
 -   `nodeSystemConfig`:
     -   `linuxNodeConfig`: `sysctls` (e.g., `net.ipv4.tcp_tw_reuse: true`,
@@ -100,6 +100,8 @@ Applied to pools created by the autoscaler.
 
 ### `priorities[].gpu` & `gpu.gpuSharing` Schema
 
+`gpu.gpuSharing` requires GKE version `1.35.2-gke.1485000` or later.
+
 ```yaml
 priorities:
 - machineType: g4-standard-48
@@ -113,13 +115,13 @@ priorities:
 ```
 
 -   `gpu.type` and machine-family pairings:
-    -   `nvidia-rtx-pro-6000`: `g4-standard-*` (e.g., `g4-standard-48`).
+    -   `nvidia-rtx-pro-6000`: `g4-standard-48` and larger (e.g., `g4-standard-48`; GPU time-sharing and MPS require at least one whole GPU and cannot be enabled on fractional-GPU `g4-standard-6`, `g4-standard-12`, or `g4-standard-24` shapes).
     -   `nvidia-l4`: `g2-standard-*` (e.g., `g2-standard-8`, `g2-standard-24`).
     -   `nvidia-tesla-t4`: `n1-standard-*` (e.g., `n1-standard-8`).
 -   `gpu.count`: Unquoted integer accelerator count per node (e.g., `1`, `2`).
 -   `gpu.driverVersion`: `default` or `latest`.
--   `gpu.gpuSharing.sharingStrategy`: `TIME_SHARING` or `MPS`.
--   `gpu.gpuSharing.maxSharedClientsPerGPU`: Unquoted integer (`2`–`48`).
+-   `gpu.gpuSharing.sharingStrategy` (GKE `1.35.2-gke.1485000+`): `TIME_SHARING` or `MPS`.
+-   `gpu.gpuSharing.maxSharedClientsPerGPU` (GKE `1.35.2-gke.1485000+`): Unquoted integer (`2`–`48`).
     **CRD vs. GKE NodePool field names:** The `ComputeClass` CRD uses
     `gpu.gpuSharing.sharingStrategy` and `gpu.gpuSharing.maxSharedClientsPerGPU`
     (uppercase `GPU`), whereas GKE NodePool resources use
