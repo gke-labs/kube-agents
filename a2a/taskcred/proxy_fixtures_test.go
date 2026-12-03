@@ -558,6 +558,11 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	mintedReportRunClaims.ReportRun = &reportRun
 	add(proxyFixture{Name: "a report run minted by taskcred.Mint", Token: mintedReportRun, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedReportRunClaims})
 	add(proxyFixture{Name: "a null report run", Token: withRun(`,"report_run":null`), Now: fixtureNow, GoOK: true})
+	// Beside a permit: no rule pairs them, so both verifiers take it.
+	reportRunPermitClaims := reportRunClaims
+	reportRunPermitClaims.Permits = []Permit{PermitVCSProposalCreate}
+	add(proxyFixture{Name: "a report run with a permit", Token: withRun(`,` + reportRunJSON + `,"permits":["vcs:proposal-create"]`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &reportRunPermitClaims})
 	for _, c := range []struct{ name, claims string }{
 		{"a report run with a trigger", `,` + reportRunJSON + `,` + scheduleTriggerJSON},
 		{"a report run with a requester", `,` + reportRunJSON + `,` + requesterJSON},
@@ -575,6 +580,7 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		{"a camelCase reportRun claim", `,"reportRun":{"task":"task-1","stream":"compliance-audit"}`},
 		{"a report run that is a string", `,"report_run":"task-1"`},
 		{"a duplicate report run", `,` + reportRunJSON + `,` + reportRunJSON},
+		{"a report run with a duplicate task", `,"report_run":{"task":"task-1","task":"task-2","stream":"compliance-audit"}`},
 	} {
 		add(refused(c.name, withRun(c.claims)))
 	}

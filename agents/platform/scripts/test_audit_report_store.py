@@ -1433,6 +1433,45 @@ class DeclaredRecordTests(StoreTestCase):
         for run in runs[:4]:
             self.assertNotIn(f"{run}.json", kept)
 
+    def test_a_record_is_written_once(self) -> None:
+        first = self.record()
+        self.assertEqual(204, self.put(self.RUN, first).status_code)
+        # A retried write of the same bytes is answered as done.
+        self.assertEqual(204, self.put(self.RUN, first).status_code)
+        # Other bytes for the same run are refused, and the first stands.
+        other = self.record(searched=["acme/gitops@fedcba9"])
+        self.assertEqual(409, self.put(self.RUN, other).status_code)
+        self.assertEqual(first, (self.records / f"{self.RUN}.json").read_bytes())
+
+    def test_the_prune_skips_what_it_cannot_remove_and_drops_strays(self) -> None:
+        self.assertEqual(204, self.put("task-0").status_code)
+        (self.records / "a-directory").mkdir()
+        (self.records / "task-link.json").symlink_to(self.records / "task-0.json")
+        (self.records / "stray").write_text("x")
+        stale = self.records / ".task-9.json.0011223344556677.tmp"
+        stale.write_text("x")
+        old = time.time() - store.DECLARED_STALE_TEMP_SECONDS - 60
+        os.utime(stale, (old, old))
+        young = self.records / ".task-8.json.8899aabbccddeeff.tmp"
+        young.write_text("x")
+        runs = [f"task-{i}" for i in range(1, store.DECLARED_HISTORY + 3)]
+        for i, run in enumerate(runs):
+            self.assertEqual(204, self.put(run).status_code)
+            os.utime(self.records / f"{run}.json", ns=((i + 1) * 10**9, (i + 1) * 10**9))
+        os.utime(self.records / "task-0.json", ns=(0, 0))
+        self.assertEqual(204, self.put("task-last").status_code)
+        names = {p.name for p in self.records.iterdir()}
+        self.assertIn("a-directory", names)
+        self.assertIn(young.name, names)
+        for gone in ("task-link.json", "stray", stale.name, "task-0.json", "task-1.json"):
+            self.assertNotIn(gone, names)
+        self.assertEqual(store.DECLARED_HISTORY, len([n for n in names if n.endswith(".json") and not n.startswith(".")]))
+
+    def test_an_oversized_stored_record_is_not_served(self) -> None:
+        self.assertEqual(204, self.put(self.RUN).status_code)
+        (self.records / f"{self.RUN}.json").write_bytes(b"{" + b" " * store.DECLARED_MAX_BYTES + b"}")
+        self.assertEqual(409, self.call("GET", f"{STREAM}/runs/declared-{self.RUN}").status_code)
+
     def test_a_writer_header_is_checked_and_not_kept(self) -> None:
         self.assertEqual(400, self.put(self.RUN, writer="nobody:x").status_code)
         self.assertEqual(204, self.put(self.RUN, writer="shell").status_code)

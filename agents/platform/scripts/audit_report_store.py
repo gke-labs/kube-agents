@@ -94,7 +94,10 @@ run and stream write it (credential_proxy.report_declared_permitted), and
 stream list never reads it, and a run that publishes nothing (a shadow run's
 preview) still has its record. So a PUT creates the directories it needs. A
 record is a JSON object (DECLARED_MAX_BYTES) whose `run_id` is the name's;
-what else it says is `finish`'s to check. Each store keeps the newest
+what else it says is `finish`'s to check. It is written once: a PUT of the
+same bytes again (a retried write) is answered 204, and a PUT of other bytes
+for a run that has its record is refused 409, so nothing written later
+replaces the search result `finish` reads. Each store keeps the newest
 DECLARED_HISTORY, by modification time, a bound on disk. The writer header is
 checked as on a ring entry's PUT and not kept: the record is no report.
 
@@ -1290,12 +1293,27 @@ def _handle_declared(
     name = f"{run_id}.json"
     if method == "GET":
         with _DirChain(root, parts, create=False) as chain, _locked(chain.fd):
-            return 200, _read_at(chain.fd, name), None
+            data = _read_at(chain.fd, name)
+        if len(data) > DECLARED_MAX_BYTES:
+            # Only a file written straight to the volume can be this large.
+            raise Refused(409, f"the stored declared-intent record is over {DECLARED_MAX_BYTES} bytes")
+        return 200, data, None
     if method == "PUT":
         # Checked as on a ring entry's PUT; not kept, since the record is no report.
         _validated_writer(writer, audit_id)
         data = _validated_declared(body, run_id)
         with _DirChain(root, parts, create=True) as chain, _locked(chain.fd):
+            # Written once, under the lock: the same bytes again is a retry.
+            try:
+                existing = _read_at(chain.fd, name)
+            except Refused as exc:
+                if exc.status != 404:
+                    raise
+                existing = None
+            if existing is not None:
+                if existing != data:
+                    raise Refused(409, "this run's declared-intent record is written already")
+                return 204, None, None
             _write_at(chain.fd, name, data)
             try:
                 _prune_declared(chain.fd)
@@ -1305,23 +1323,46 @@ def _handle_declared(
     raise Refused(405, "method not allowed")
 
 
+# A temp file _write_at left behind (a crash between create and rename) is
+# dropped by the prune once it is this old; a younger one may be a write in
+# flight in another listener.
+DECLARED_STALE_TEMP_SECONDS = 3600
+
+
 def _prune_declared(dir_fd: int) -> None:
-    """Keep the newest DECLARED_HISTORY records by modification time; drop every other file."""
+    """Keep the newest DECLARED_HISTORY records by modification time; drop every other file.
+
+    Each entry is decided on its own, so one that can't be removed (a
+    directory, or a race with another prune) doesn't stop the rest. A
+    directory is never removed; a record-named symlink or other non-regular
+    file is dropped as a stray; a dot-named temp file only once it is stale.
+    """
     records = []
+    now = time.time()
     for entry in _listdir(dir_fd):
         stem = entry[: -len(".json")] if entry.endswith(".json") else None
         try:
             info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
+        if stat.S_ISDIR(info.st_mode):
+            continue
         if stem is not None and RUN_ID_RE.match(stem) and stat.S_ISREG(info.st_mode):
             records.append((info.st_mtime_ns, entry))
-        elif not entry.startswith("."):
-            # Nothing else belongs here; a temp file (dot-named) is _write_at's own.
-            os.unlink(entry, dir_fd=dir_fd)
+            continue
+        if entry.startswith(".") and now - info.st_mtime < DECLARED_STALE_TEMP_SECONDS:
+            continue
+        _unlink_quietly(dir_fd, entry)
     records.sort()
     for _, entry in records[:-DECLARED_HISTORY]:
-        os.unlink(entry, dir_fd=dir_fd)
+        _unlink_quietly(dir_fd, entry)
+
+
+def _unlink_quietly(dir_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except OSError as exc:
+        LOGGER.warning("declared-intent prune could not remove %s: %s", name, exc)
 
 
 def _run_start_id(name: str) -> str | None:

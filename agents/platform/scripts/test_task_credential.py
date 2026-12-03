@@ -353,6 +353,7 @@ REPORT_RUN_REFUSED = (
     ("a camelCase reportRun claim", "unknown key 'reportRun'"),
     ("a report run that is a string", "report_run is not an object"),
     ("a duplicate report run", "appears twice"),
+    ("a report run with a duplicate task", "appears twice"),
     ("a report run at the unattended tier", "at tier 'unattended'"),
     ("a report run on the nats audience", "may appear only on"),
     ("no target and a report run", "names no target"),
@@ -444,7 +445,7 @@ class RunClaimsTest(unittest.TestCase):
 
     def test_a_report_run_is_read_out(self):
         want = task_credential.TaskReportRun("task-0123456789abcdef0123456789abcdef", "compliance-audit")
-        for name in ("a report run alone", "a report run minted by taskcred.Mint"):
+        for name in ("a report run alone", "a report run minted by taskcred.Mint", "a report run with a permit"):
             with self.subTest(case=name):
                 claims = self.verify(name)
                 self.assertEqual(want, claims.report_run)

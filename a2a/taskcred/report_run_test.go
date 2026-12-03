@@ -105,6 +105,7 @@ func TestMintRefusesABadReportRun(t *testing.T) {
 		"with a scheduled run": func(c *Claims) { c.ReportRun, c.ScheduledRun = &testReportRun, &testScheduledRun },
 		"a bad stream":         func(c *Claims) { c.ReportRun = &ReportRun{Task: "task-1", Stream: "A"} },
 		"a bad task":           func(c *Claims) { c.ReportRun = &ReportRun{Task: "", Stream: "a"} },
+		"at the report tier":   func(c *Claims) { c.ReportRun, c.Tier = &testReportRun, ReportTier },
 	} {
 		c := proxyClaims(now)
 		edit(&c)
