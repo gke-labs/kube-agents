@@ -233,8 +233,9 @@ type Config struct {
 	CapabilityOptional bool
 
 	// StopOnWriteRefusal stops the harness at the first definitive write
-	// refusal the broker client recorded in WriteRefusalFile (refusal.go)
-	// and ends the task failed with the refused verb, and the rule where
+	// refusal, or kubectl write attempt, the broker client recorded in
+	// WriteRefusalFile (refusal.go) and ends the task failed with the
+	// refused verb, and the rule where
 	// the reason names one. No tool output is read for it. applyDefaults sets
 	// it for a profile pod (ProfileExecutor) and for a session pod with a
 	// WriteRefusalDir; a test sets it directly.
@@ -1592,7 +1593,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// SIGTERM to the process group, SIGKILL after
 							// KillGrace. The loop still drains its stdout and
 							// reaps it before the terminal below.
-							log.Info("the broker refused a write; stopping the harness",
+							log.Info("a write was refused or attempted and not made; stopping the harness",
 								"task", a.taskID, "rule", refused.rule, "verb", refused.verb)
 							proc.closeStdin()
 							proc.kill(a.cfg.KillGrace)
@@ -2128,7 +2129,7 @@ func (a *adapter) endRefused(r *writeRefusal) (Result, error) {
 	// failed, not rejected: work ran before the refusal, and rejected means
 	// refused before the start (spec-a2a-payloads.md).
 	state := lib.StateFailed
-	return Result{State: state}, a.finalize(state, writeRefusedReason(r), "")
+	return Result{State: state}, a.finalize(state, writeRefusedReason(r, a.cfg.WriteRefusalDir != ""), "")
 }
 
 // completeWith publishes the deliverable and the completed terminal: the

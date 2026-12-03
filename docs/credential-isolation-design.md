@@ -135,7 +135,9 @@ kubectl cost table the shell's admission charges, which the operator passes only
 lowercase word, before either reaches that Pod. The tier also goes, normalised the same way, to
 the A2A gateway, which sets it on the session Pods it starts under the cluster view, since their
 kubectl runs the same admission, and to the credential broker (stateful and exec tiers), whose
-kubectl admission charges profile workers' cluster-wide reads from the same table; it is reserved
+kubectl admission charges the cluster-wide reads of profile workers whose kubectl it runs from the
+same table (a worker routed through kube-proxy runs the admission in its own pod, at the default
+tier: the operator sets the variable on no worker pod); it is reserved
 there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_PROXY`,
 `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, and `no_proxy` entries from
 `spec.deployment.env` (`a2aGatewayProxyEnvNames` in
