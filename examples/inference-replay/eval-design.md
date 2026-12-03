@@ -360,8 +360,9 @@ inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies, and the hashes in GKE instance group, pod range
-and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay lane. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
+lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the

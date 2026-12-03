@@ -1472,9 +1472,14 @@ class Normalizer:
         """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
-        if pattern is STAMP_RE and not self.stamp_recent(value):
-            self.mapping.literal_stamps.add(value)
-            return value
+        if pattern is STAMP_RE:
+            if not self.stamp_recent(value):
+                self.mapping.literal_stamps.add(value)
+                return value
+            # The placeholder hides the stamp's day, so an answer restating it
+            # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
+            when = datetime.strptime(value, STAMP_FORMAT).date()
+            self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
         return self.mapping.placeholder(cls, value)
 
     def stamp_recent(self, value: str) -> bool:

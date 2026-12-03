@@ -1837,13 +1837,22 @@ class CompactStampTest(unittest.TestCase):
         mapping = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
         self.assertTrue(mapping.identifier_left_literal(mapping.apply_to_answer("eval-spent-" + self.RECORDED[:12])))
         self.assertTrue(mapping.has_identifier(mapping.apply_to_answer("eval-spent-" + stamp_at(NOW - 5))))
+        # The placeholder hides the stamp's day, so restating it in another shape is not saved either.
+        self.assertTrue(mapping.answer_repeats_date(mapping.apply_to_answer("created 2026-11-03")))
+        self.assertTrue(mapping.answer_repeats_date("findings for November 3"))
+        self.assertFalse(mapping.answer_repeats_date("created 2026-11-04"))
+
+    def test_clock_drift_allowance_after_the_request(self):
+        self.assertIn("⟦STAMP_1⟧", norm(stamp_at(NOW + 5)))
+        self.assertEqual(norm(stamp_at(NOW + 15)), stamp_at(NOW + 15))
 
     def test_stamps_outside_the_hour_before_the_request_stay(self):
         old = stamp_at(NOW - 61 * 60)
         for raw in (old, stamp_at(NOW + 5 * 60), "20261131115500", "20261103245500", "2026110311550",
                     "202611031155001", "v" + self.RECORDED, self.RECORDED + "Z", self.RECORDED + ".500+0200",
                     self.RECORDED + "-0500", "abc%sdef" % self.RECORDED, "1." + self.RECORDED,
-                    "20261103_115500_791a68"):
+                    "20261103_115500_791a68", ":" + self.RECORDED, self.RECORDED + ":00", "+" + self.RECORDED,
+                    self.RECORDED + "+0200"):
             with self.subTest(raw=raw):
                 self.assertNotIn("STAMP", norm(raw))
         # An old stamp the key kept literal may be repeated by an answer: the key holds it.
