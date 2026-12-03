@@ -858,32 +858,38 @@ class PreflightDecisionTest(unittest.TestCase):
             with self.subTest(sets=sets):
                 self.assertEqual(self._requirements(sets)[key] - base[key], delta)
 
+    def _without_publisher(self, sets: list[str] | None = None, extra_args: list[str] | None = None) -> dict:
+        """_requirements_without_sessions with the gateway pod policy off, so the scope
+        publisher's Job pod (counted on every scope since #7106, at Autopilot's minimums on
+        Autopilot) doesn't move a total that a test about another workload compares."""
+        return self._requirements_without_sessions(["admissionPolicy.enabled=false", *(sets or [])], extra_args=extra_args)
+
     def test_credential_proxy_on_autopilot_counts_the_autopilot_requests(self) -> None:
         # On Autopilot the operator requests 2 CPU and 2Gi (credentialProxyAutopilot*), and a
         # CPU request the override does not set stays at one CPU per GiB of memory or under.
         autopilot = ["--api-versions", _AUTOPILOT_API]
-        base = self._requirements_without_sessions()
-        on = self._requirements_without_sessions(extra_args=autopilot)
+        base = self._without_publisher()
+        on = self._without_publisher(extra_args=autopilot)
         self.assertEqual(on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
         self.assertEqual(on["requestsMemory"] - base["requestsMemory"], (2048 - 1024) * 1024**2)
         self.assertEqual(on["limitsCpu"], base["limitsCpu"])
-        lowered = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=1536Mi"], extra_args=autopilot)
+        lowered = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=1536Mi"], extra_args=autopilot)
         self.assertEqual(lowered["requestsMemory"] - base["requestsMemory"], (1536 - 1024) * 1024**2)
         self.assertEqual(lowered["requestsCpu"] - base["requestsCpu"], 1500 - 500)
         # Standard does not hold the CPU request to the band.
-        small = self._requirements_without_sessions([f"{_PROXY_VALUE}.requests.memory=256Mi"])
+        small = self._without_publisher([f"{_PROXY_VALUE}.requests.memory=256Mi"])
         self.assertEqual(small["requestsCpu"], base["requestsCpu"])
-        small_on = self._requirements_without_sessions([f"{_PROXY_VALUE}.requests.memory=256Mi"], extra_args=autopilot)
+        small_on = self._without_publisher([f"{_PROXY_VALUE}.requests.memory=256Mi"], extra_args=autopilot)
         self.assertEqual(small_on["requestsCpu"] - base["requestsCpu"], 250 - 500)
         # A cluster serving the resource at v1beta1 only is Autopilot to the operator too.
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", _AUTOPILOT_API_V1BETA1]), on)
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", _AUTOPILOT_API_V2]), on)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", _AUTOPILOT_API_V1BETA1]), on)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", _AUTOPILOT_API_V2]), on)
         # Another resource in the group is not Autopilot: Standard serves auto.gke.io too.
-        self.assertEqual(self._requirements_without_sessions(extra_args=["--api-versions", "auto.gke.io/v1/WorkloadAllowlist"]), base)
+        self.assertEqual(self._without_publisher(extra_args=["--api-versions", "auto.gke.io/v1/WorkloadAllowlist"]), base)
         # Just under 2Gi rounds the CPU request down to the 250m step, as the operator does.
-        under = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=2147483647"], extra_args=autopilot)
+        under = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=2147483647"], extra_args=autopilot)
         self.assertEqual(under["requestsCpu"] - base["requestsCpu"], 1750 - 500)
-        at_floor = self._requirements_without_sessions([f"{_PROXY_VALUE}.limits.memory=544Mi"], extra_args=autopilot)
+        at_floor = self._without_publisher([f"{_PROXY_VALUE}.limits.memory=544Mi"], extra_args=autopilot)
         self.assertEqual(at_floor["requestsCpu"] - base["requestsCpu"], 500 - 500)
 
     def test_credential_proxy_cpu_written_as_a_float_is_counted(self) -> None:
@@ -1024,18 +1030,18 @@ class PreflightDecisionTest(unittest.TestCase):
         small one: medium requests 2 CPU and 4Gi (the Standard medium row requests 1 CPU),
         fleet 4 CPU and 8Gi. The limits are the row's, as on Standard."""
         autopilot = ["--api-versions", _AUTOPILOT_API]
-        base = self._requirements_without_sessions()
-        small_on = self._requirements_without_sessions(extra_args=autopilot)
-        medium = self._requirements_without_sessions([f"{_SIZING_VALUE}=medium"])
-        medium_on = self._requirements_without_sessions([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
+        base = self._without_publisher()
+        small_on = self._without_publisher(extra_args=autopilot)
+        medium = self._without_publisher([f"{_SIZING_VALUE}=medium"])
+        medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
         self.assertEqual(medium_on["requestsCpu"] - base["requestsCpu"], 2000 - 500)
         self.assertEqual(medium_on["requestsCpu"] - medium["requestsCpu"], 2000 - 1000)
         self.assertEqual(medium_on["requestsMemory"] - base["requestsMemory"], 3 * 1024**3)
         self.assertEqual(medium_on["requestsMemory"] - small_on["requestsMemory"], 2 * 1024**3)
         self.assertEqual(medium_on["limitsCpu"], medium["limitsCpu"])
         self.assertEqual(medium_on["limitsMemory"], medium["limitsMemory"])
-        fleet = self._requirements_without_sessions([f"{_SIZING_VALUE}=fleet"])
-        fleet_on = self._requirements_without_sessions([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
+        fleet = self._without_publisher([f"{_SIZING_VALUE}=fleet"])
+        fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
         self.assertEqual(fleet_on["requestsCpu"] - base["requestsCpu"], 4000 - 500)
         self.assertEqual(fleet_on["requestsMemory"] - base["requestsMemory"], 7 * 1024**3)
         self.assertEqual(fleet_on["limitsCpu"], fleet["limitsCpu"])
@@ -1677,10 +1683,9 @@ class PreflightDecisionTest(unittest.TestCase):
             "memoryBytesRequest": max(sp["memoryBytesRequest"], 512 * 1024**2),
             "memoryBytesLimit": max(sp["memoryBytesLimit"], 512 * 1024**2),
         }
-        for field in sp["scopeMembers"]:
-            with self.subTest(field):
-                delta = self._scope_delta({"platformAgent": {"scope": {field: ["x"]}}}, extra_args=autopilot)
-                self._assert_counts(delta, want)
+        for name, values in self._SCOPES:
+            with self.subTest(name):
+                self._assert_counts(self._policy_delta(values, extra_args=autopilot), want)
 
     def test_the_scope_publishers_job_pod_is_not_counted_when_it_cannot_run(self) -> None:
         for name, values, extra in (
