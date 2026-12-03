@@ -2013,6 +2013,12 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
     return stripped, Path(destination) if destination else None
 
 
+def _get_credentials_names_kubeconfig(argv: list[str]) -> bool:
+    """Whether a get-credentials argv names its own `--kubeconfig`, read as
+    `get_credentials_destination` reads it (any position, either spelling)."""
+    return any(a == "--kubeconfig" or a.startswith("--kubeconfig=") for a in argv)
+
+
 def task_kubeconfig_landing() -> Path | None:
     """Where a profile task's get-credentials files its kubeconfig, or None.
 
@@ -2444,8 +2450,13 @@ def execute(
     in_task = task_mode()
     if in_task:
         ignored = ignored_task_environment()
-        if is_get_credentials(argv) and task_kubeconfig_landing() is not None:
-            # Honoured for this one command: the file lands there.
+        if (
+            is_get_credentials(argv)
+            and not _get_credentials_names_kubeconfig(argv)
+            and task_kubeconfig_landing() is not None
+        ):
+            # Honoured for this one command: the file lands there (or the
+            # shim says below why it didn't).
             ignored = [name for name in ignored if name != "KUBECONFIG"]
         if ignored:
             print(
@@ -2459,11 +2470,12 @@ def execute(
         context = ""
         if is_get_credentials(argv):
             get_credentials = True
+            explicit = _get_credentials_names_kubeconfig(argv)
             argv, destination = get_credentials_destination(argv)
             implicit_destination = destination is None
-            # The routed task's landing (task_kubeconfig_landing), not a
+            # The routed task's landing (task_kubeconfig_landing), never a
             # destination the caller named with --kubeconfig.
-            landed = in_task and destination is not None and destination == task_kubeconfig_landing()
+            landed = in_task and not explicit and destination is not None and destination == task_kubeconfig_landing()
         elif argv and argv[0] in KUBECONFIG_AWARE:
             flag_pinned = names_kubeconfig_flag(argv)
             argv = resolve_kubeconfig_flags(argv)
@@ -2626,9 +2638,13 @@ def execute(
         rewritten = generated != original
     if landed and generated and not rewritten:
         # Only the loopback file lands: one whose context couldn't be read
-        # would be gcloud's own, naming the real endpoint, so it is reported
-        # as a task's fetch always was and not filed.
-        report_task_kubeconfig(generated)
+        # would be gcloud's own, naming the real endpoint, so it is not filed,
+        # and the shim says so: a kubectl reading KUBECONFIG next finds no file.
+        print(
+            f"credential proxy: KUBECONFIG not honoured for a profile task: the fetched kubeconfig "
+            f"names no GKE context the kube-proxy loopback can route, so nothing was filed at {destination}",
+            file=sys.stderr,
+        )
         landed = False
         destination = None
     if implicit_destination and generated:
