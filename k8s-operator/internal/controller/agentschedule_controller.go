@@ -138,6 +138,14 @@ var ErrScheduleRateLimited = errors.New("the gateway refused the submission unde
 // anything else is dropped here rather than failing the status write.
 var runReasonShape = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// deliveryReasonShape is the CRD's pattern for a run's DeliveryReason: the
+// shape of the gateway's fixed tokens (lower-case words joined by '_'). A
+// token of this shape is stored as it is, so one a newer gateway adds shows
+// in status without an operator upgrade; the shape admits no spaces or
+// punctuation, so an error's text never passes. Anything else is dropped
+// rather than failing the status write.
+var deliveryReasonShape = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
 // ScheduleSubmission is one run, as the reconciler hands it to the gateway.
 type ScheduleSubmission struct {
 	IdempotencyKey string
@@ -168,6 +176,9 @@ type ScheduleTaskState struct {
 	// Delivery is how its report was delivered (an AgentScheduleReport*
 	// value), or empty while the gateway has no record of it.
 	Delivery string
+	// DeliveryReason is why the report was not posted, beside a Delivery of
+	// post_failed or post_unknown: the gateway's bare token, or empty.
+	DeliveryReason string
 	// Reason is why it ended when Terminal: the gateway's bare reason
 	// token, or empty.
 	Reason string
@@ -639,7 +650,7 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	case state.Found && state.Terminal:
 		taskID := st.ActiveTaskID
 		r.settle(pass, sched, state.Outcome, state.Reason, state.CompletedAt)
-		recordDelivery(st, taskID, state.Delivery)
+		recordDelivery(st, taskID, state.Delivery, state.DeliveryReason)
 	case !state.Found:
 		r.settle(pass, sched, agentv1alpha1.AgentScheduleOutcomeLost, "", now)
 	case st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) > deadline+agentScheduleLostGrace:
@@ -674,14 +685,16 @@ func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *ag
 			logf.FromContext(ctx).Error(err, "reading a scheduled run's delivery", "schedule", sched.Name, "task", st.RecentRuns[i].TaskID)
 			return
 		}
-		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery)
+		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason)
 	}
 }
 
 // recordDelivery stores delivery on taskID's run when it is final and one the
 // status's enum admits, once, counting post_failed and post_unknown. posting, empty or an
-// unknown spelling leaves the run as it was.
-func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery string) {
+// unknown spelling leaves the run as it was. reason is stored beside a
+// post_failed or post_unknown alone, when it has the CRD's shape
+// (knownDeliveryReason).
+func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) {
 	switch delivery {
 	case agentv1alpha1.AgentScheduleReportNone, agentv1alpha1.AgentScheduleReportLocal, agentv1alpha1.AgentScheduleReportSilent,
 		agentv1alpha1.AgentScheduleReportStoredNoHome, agentv1alpha1.AgentScheduleReportPosted, agentv1alpha1.AgentScheduleReportPostFailed,
@@ -695,11 +708,21 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery stri
 			switch delivery {
 			case agentv1alpha1.AgentScheduleReportPostFailed:
 				st.PostFailed++
+				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			case agentv1alpha1.AgentScheduleReportPostUnknown:
 				st.PostUnknown++
+				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			}
 		}
 	}
+}
+
+// knownDeliveryReason is reason when it has the CRD's shape, else empty.
+func knownDeliveryReason(reason string) string {
+	if deliveryReasonShape.MatchString(reason) {
+		return reason
+	}
+	return ""
 }
 
 // knownOutcome is outcome when the status's enum admits it, else Failed: an

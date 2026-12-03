@@ -97,6 +97,36 @@ const (
 	AgentScheduleReportPostUnknown  = "post_unknown"
 )
 
+// Why a run's report was not posted (post_failed) or may not have been
+// (post_unknown), as the gateway classes the failure: its fixed reason
+// tokens (the bus library's ScheduleReport* reasons), never an error's text.
+const (
+	// AgentScheduleReportReasonChannelRefused: the chat platform refused the
+	// channel. The bot is not a member, or the channel is archived or not
+	// found.
+	AgentScheduleReportReasonChannelRefused = "channel_refused"
+	// AgentScheduleReportReasonRateLimited: the chat platform rate-limited
+	// the post.
+	AgentScheduleReportReasonRateLimited = "rate_limited"
+	// AgentScheduleReportReasonPlatformUnavailable: the chat platform could
+	// not be reached, timed out, or answered with a server error.
+	AgentScheduleReportReasonPlatformUnavailable = "platform_unavailable"
+	// AgentScheduleReportReasonRouteUnavailable: the gateway's own notify
+	// route did not take the post.
+	AgentScheduleReportReasonRouteUnavailable = "route_unavailable"
+	// AgentScheduleReportReasonNoAnswer: the post was started and no answer
+	// came back in time.
+	AgentScheduleReportReasonNoAnswer = "no_answer"
+	// AgentScheduleReportReasonOutcomeLost: a post started and its outcome
+	// was never recorded, as when the gateway stopped mid-post.
+	AgentScheduleReportReasonOutcomeLost = "outcome_lost"
+	// AgentScheduleReportReasonRecordUnavailable: the gateway could not read
+	// or write the report's record.
+	AgentScheduleReportReasonRecordUnavailable = "record_unavailable"
+	// AgentScheduleReportReasonOther: a failure in none of the classes above.
+	AgentScheduleReportReasonOther = "other"
+)
+
 // AgentScheduleProfileRef names the AgentProfile a schedule's runs go to.
 type AgentScheduleProfileRef struct {
 	// Name is the AgentProfile's name, in the schedule's namespace.
@@ -274,6 +304,22 @@ type AgentScheduleRun struct {
 	// +kubebuilder:validation:Enum=no_delivery;local;silent;stored_no_home;posted;post_failed;post_unknown
 	// +optional
 	Delivery string `json:"delivery,omitempty"`
+	// DeliveryReason is why the report was not posted, beside a Delivery of
+	// post_failed or post_unknown: one of the gateway's fixed tokens, and
+	// never the chat platform's error text, which stays in the gateway's log
+	// and its record of the report. channel_refused: the platform refused
+	// the channel (the bot is not a member, or the channel is archived or
+	// not found). rate_limited: the platform rate-limited the post.
+	// platform_unavailable: the platform could not be reached, timed out or
+	// answered with a server error. route_unavailable: the gateway's notify
+	// route did not take the post. no_answer: the post was started and no
+	// answer came back in time. outcome_lost: a post started and its outcome
+	// was never recorded. record_unavailable: the gateway could not read or
+	// write the report's record. other: none of these. Empty on any other
+	// Delivery, and when the gateway sends none.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
+	// +optional
+	DeliveryReason string `json:"deliveryReason,omitempty"`
 	// Reason is why the run's task ended, as the gateway names it: the
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never

@@ -385,6 +385,23 @@ spec:
                           - post_failed
                           - post_unknown
                         type: string
+                      deliveryReason:
+                        description: |-
+                          DeliveryReason is why the report was not posted, beside a Delivery of
+                          post_failed or post_unknown: one of the gateway's fixed tokens, and
+                          never the chat platform's error text, which stays in the gateway's log
+                          and its record of the report. channel_refused: the platform refused
+                          the channel (the bot is not a member, or the channel is archived or
+                          not found). rate_limited: the platform rate-limited the post.
+                          platform_unavailable: the platform could not be reached, timed out or
+                          answered with a server error. route_unavailable: the gateway's notify
+                          route did not take the post. no_answer: the post was started and no
+                          answer came back in time. outcome_lost: a post started and its outcome
+                          was never recorded. record_unavailable: the gateway could not read or
+                          write the report's record. other: none of these. Empty on any other
+                          Delivery, and when the gateway sends none.
+                        pattern: ^[a-z][a-z0-9_]{0,63}$
+                        type: string
                       outcome:
                         description: Outcome is how it ended.
                         type: string
