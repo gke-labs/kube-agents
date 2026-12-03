@@ -775,6 +775,11 @@ func New(o Options) (*Gateway, error) {
 	if sink, ok := o.Adapter.(TaskLocatorSink); ok {
 		sink.SetTaskLocator(g.reg.LocateDoorTask)
 	}
+	// The record's delegation chain under a task, for the A2A door's
+	// tasks/get: see ChainReader.
+	if sink, ok := o.Adapter.(ChainReaderSink); ok {
+		sink.SetChainReader(g.readChain)
+	}
 	// The record's task list, for a door that rebuilds a conversation it
 	// didn't hold (a handover): see ConversationTasks.
 	if sink, ok := o.Adapter.(ConversationTasksSink); ok {
@@ -2805,6 +2810,21 @@ func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 		out = append(out, t.Addressee)
 	}
 	return out
+}
+
+// readChain is the ChainReader: the record's chain under taskID's root, read
+// from conversation's record alone, owned the way probeConversation owns a
+// named task (TaskRefFor in that record). No record, or a record that
+// doesn't list taskID, is nil names and a nil count.
+func (g *Gateway) readChain(ctx context.Context, conversation, taskID string) ([]string, *int, error) {
+	rec, err := g.reg.Get(ctx, conversation)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session lookup: %w", err)
+	}
+	if rec == nil {
+		return nil, nil, nil
+	}
+	return chainChildAddressees(rec, taskID), chainChildCount(rec, taskID), nil
 }
 
 // chainChildCount is how many child tasks the delegation chain rooted at

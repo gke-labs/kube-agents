@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -191,4 +192,60 @@ func (d *A2ADoor) heldOrRecovered(ctx context.Context, taskID, caller string) (*
 		return nil, false
 	}
 	return d.taskFor(taskID, caller)
+}
+
+// SetChainReader receives the record's chain read (ChainReaderSink).
+func (d *A2ADoor) SetChainReader(read ChainReader) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.readChain = read
+}
+
+// a2aChainReadTimeout bounds readChainOnce's record read: one KV get, so a
+// tasks/get on a store that doesn't answer waits this long, not the turn
+// timeout, before it answers without the chain.
+const a2aChainReadTimeout = 5 * time.Second
+
+// readChainOnce reads, once a task has ended, whom its delegation chain
+// delegated to and how many child tasks it minted, for tasks/get's metadata
+// (childAddressees, childCount): how a client, the bench among them, sees
+// which agents a door turn chose, as the inject door's read route shows it.
+// task is the caller's own (heldOrRecovered checked it), the read names only
+// its conversation, and only its own caller's renders carry what is read:
+// the same scope as the task's artifacts. Names and a count only.
+//
+// Read from the session record alone (ChainReader), after the end, when the
+// chain has minted every child it will, and kept: a client polling a running
+// task costs no read, and one re-reading a finished task costs one. A failed
+// read is not kept, so the next tasks/get tries again; until one succeeds the
+// metadata carries neither key. A record that doesn't list the task is kept
+// as read, with neither key.
+func (d *A2ADoor) readChainOnce(ctx context.Context, task *a2aTask) {
+	if task == nil || !task.terminal || task.chainRead || task.key == "" {
+		return
+	}
+	d.mu.Lock()
+	read := d.readChain
+	d.mu.Unlock()
+	if read == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, a2aChainReadTimeout)
+	defer cancel()
+	names, count, err := read(ctx, task.key, task.id)
+	if err != nil {
+		d.log.Warn("the A2A door could not read a task's delegation chain", "taskId", task.id, "err", err)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// The same task, still ended: taskFor's copy can't be compared by
+	// pointer, so the fields a re-minted or re-held task would differ in.
+	held := d.tasks[task.id]
+	if held == nil || held.chainRead || !held.terminal || held.caller != task.caller || held.key != task.key || !held.created.Equal(task.created) {
+		return
+	}
+	held.chainRead = true
+	held.childAddressees = slices.Clone(names)
+	held.childCount = count
 }

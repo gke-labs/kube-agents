@@ -1613,7 +1613,7 @@ not be silent about it.
   arrival order per artifact, which is stream order for an executor that appends to one artifact
   id, present as `[]` when the executor called nothing and absent when no stream was
   read, because the relay never posts that artifact and this is the harness's only view of it, newest 1000 entries when a run has more, with `activityDropped` counting the rest)
-  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's alone), how many child tasks the chain minted (`childCount`, every delegation counted, so a repeated addressee counts each time: `0` when nothing was delegated and `null` when the read had no task to look at, also the inject door's alone), the install's front door (`route`, `session` or `platform`) and the session pod that ran the read's task (`sessionPod`: its name, `""` when the task ran on none, `null` when the read had no task to look at; a warm-pool pod carries no session-key annotation, so this is how a caller names it, #7653; both the inject door's alone, so no chat surface, the console or the A2A door reports a pod name), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
+  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's, and the A2A door's `tasks/get` once a task has ended), how many child tasks the chain minted (`childCount`, every delegation counted, so a repeated addressee counts each time: `0` when nothing was delegated and `null` when the read had no task to look at, carried where `childAddressees` is), the install's front door (`route`, `session` or `platform`) and the session pod that ran the read's task (`sessionPod`: its name, `""` when the task ran on none, `null` when the read had no task to look at; a warm-pool pod carries no session-key annotation, so this is how a caller names it, #7653; both the inject door's alone, so no chat surface, the console or the A2A door reports a pod name), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
   child tasks' usage artifacts summed; `usagePartial` when a link's stream could not be read, so
   the sums are short of it; and `usage`, the usage
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
@@ -3733,7 +3733,15 @@ past it the oldest tasks are gone whole, the protocol's `not found`, as under th
 A turn's reply is assembled from a per-conversation log bounded in bytes too, and a reply whose
 head fell off it says so in `metadata.postsEvicted`. A completed task the relay
 handed nothing for (a non-text result) renders no artifact. `metadata.terminalSource` carries whose word the terminal
-is, for the reason the inject door's read route carries it. A2A clients read exactly `status`,
+is, for the reason the inject door's read route carries it. Once a task has ended, `tasks/get`
+also carries `metadata.childAddressees` and `metadata.childCount`: whom the chain under it
+delegated to, by name (a profile or `platform`), and how many child tasks it minted, read once
+from the session record alone (no stream read) and kept. Any later render of the task to its
+caller (a retried `message/send`, `tasks/cancel`) carries them once read. They answer only the task's
+own caller, under the same check as its artifacts; another caller's `tasks/get` is the `not found`
+an unknown id gets. Names and a count only, no child task ids, results or errors: caller-visible,
+low-sensitivity metadata, there so a harness can grade which agent a door turn chose. A running
+task carries neither, and a task the record doesn't list carries neither. A2A clients read exactly `status`,
 `artifacts` and `history`, so nothing here is invented for them. Not mapped yet: an executor's
 non-final `input-required` reaches `history` as the relay's ask line, not `status.state`, which
 stays `working`; no executor in this tree publishes it, and the streaming change carries status
