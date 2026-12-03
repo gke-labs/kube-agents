@@ -354,9 +354,12 @@ func TestDedupSnapshotMatchesJSONMarshal(t *testing.T) {
 	}
 
 	// Guard against adding a field to dedupEntry without updating writeDedupEntryJSON:
-	// every field on fullEntry must be non-zero so the parity check below covers it.
+	// every exported field on fullEntry must be non-zero so the parity check below covers it.
 	rv := reflect.ValueOf(*fullEntry)
 	for i := 0; i < rv.NumField(); i++ {
+		if !rv.Type().Field(i).IsExported() {
+			continue
+		}
 		if rv.Field(i).IsZero() {
 			t.Fatalf("dedupEntry.%s is zero in fullEntry fixture; update fullEntry and writeDedupEntryJSON", rv.Type().Field(i).Name)
 		}
@@ -821,21 +824,64 @@ func TestDedupSnapshotWriteErrorResetsDirty(t *testing.T) {
 	}
 }
 
+func assertDedupLRUInvariants(t *testing.T, c *dedupCache) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		if c.head != nil || c.tail != nil {
+			t.Fatalf("empty map has non-nil LRU endpoints: head=%v tail=%v", c.head, c.tail)
+		}
+		return
+	}
+	if c.head == nil || c.tail == nil {
+		t.Fatalf("non-empty map (%d) has nil LRU endpoint: head=%v tail=%v", len(c.entries), c.head, c.tail)
+	}
+	if c.head.prev != nil {
+		t.Fatalf("head.prev != nil")
+	}
+	if c.tail.next != nil {
+		t.Fatalf("tail.next != nil")
+	}
+	count := 0
+	var prev *dedupEntry
+	for cur := c.head; cur != nil; cur = cur.next {
+		if cur.prev != prev {
+			t.Fatalf("broken prev link at %+v", cur.key)
+		}
+		if mapped, ok := c.entries[cur.key]; !ok || mapped != cur {
+			t.Fatalf("LRU node %+v does not match map entry", cur.key)
+		}
+		prev = cur
+		count++
+		if count > len(c.entries) {
+			t.Fatalf("cycle detected in LRU list")
+		}
+	}
+	if prev != c.tail {
+		t.Fatalf("LRU traversal did not end at tail")
+	}
+	if count != len(c.entries) {
+		t.Fatalf("LRU node count = %d; want len(entries) = %d", count, len(c.entries))
+	}
+}
+
 func TestDedupEvictionAtCapAndInPlaceReuse(t *testing.T) {
-	// Deterministic check when c.max == dedupEvictSample: every entry is sampled,
-	// so the exact oldest entry must be evicted and its struct slot cleanly zeroed.
-	t.Run("SampledEvictionExactWhenSizeAtSample", func(t *testing.T) {
+	// Deterministic check at cap > 8: the exact oldest entry must be evicted and
+	// its struct slot cleanly zeroed and reused in place.
+	t.Run("ExactOldestEvictionAndReuseAtCap", func(t *testing.T) {
 		c, err := newDedupCache(24*time.Hour, "")
 		if err != nil {
 			t.Fatalf("newDedupCache: %v", err)
 		}
-		c.max = dedupEvictSample
+		const capLimit = 32
+		c.max = capLimit
 		base := time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC)
 		cur := base
 		c.now = func() time.Time { return cur }
 
 		oldestKey := EventKey{UID: "pod-0", Reason: "OOMKilled"}
-		for i := 0; i < dedupEvictSample; i++ {
+		for i := 0; i < capLimit; i++ {
 			cur = base.Add(time.Duration(i) * time.Second)
 			k := EventKey{UID: fmt.Sprintf("pod-%d", i), Reason: "OOMKilled"}
 			c.Observe(k, "", cur)
@@ -845,6 +891,7 @@ func TestDedupEvictionAtCapAndInPlaceReuse(t *testing.T) {
 			c.MarkQuietNotified(k)
 			c.MarkPolicyFiltered(k, "")
 		}
+		oldestPtr := c.entries[oldestKey]
 
 		cur = base.Add(time.Minute)
 		freshKey := EventKey{UID: "pod-fresh", Reason: "OOMKilled"}
@@ -852,16 +899,19 @@ func TestDedupEvictionAtCapAndInPlaceReuse(t *testing.T) {
 		if res.Kind != dedupNewIncident || res.Count != 1 {
 			t.Fatalf("fresh Observe = %+v; want new incident count=1", res)
 		}
-		if got := c.Len(); got != dedupEvictSample {
-			t.Fatalf("Len() = %d; want %d", got, dedupEvictSample)
+		if got := c.Len(); got != capLimit {
+			t.Fatalf("Len() = %d; want %d", got, capLimit)
 		}
 		if _, stillPresent := c.entries[oldestKey]; stillPresent {
-			t.Errorf("expected oldest entry %+v to be evicted when len == dedupEvictSample", oldestKey)
+			t.Errorf("expected oldest entry %+v to be evicted at cap", oldestKey)
 		}
-		// Reused struct slot must have zeroed optional fields.
+		// Reused struct slot must be the evicted pointer with zeroed optional fields.
 		fresh := c.entries[freshKey]
 		if fresh == nil {
 			t.Fatalf("fresh entry missing")
+		}
+		if fresh != oldestPtr {
+			t.Errorf("expected evicted *dedupEntry slot to be reused in place")
 		}
 		if fresh.SessionID != "" || fresh.PolicyFiltered || fresh.Reopened ||
 			fresh.Namespace != "" || fresh.Kind != "" || fresh.Name != "" ||
@@ -869,11 +919,98 @@ func TestDedupEvictionAtCapAndInPlaceReuse(t *testing.T) {
 			fresh.FollowupSupported || fresh.QuietNotified || !fresh.LastDelivered.IsZero() {
 			t.Errorf("reused entry leaked stale fields: %+v", fresh)
 		}
+		assertDedupLRUInvariants(t, c)
 	})
 
-	// High-volume cap enforcement, Case-2 in-place overwrite at cap, and over-cap trim.
-	t.Run("CapInvariantCase2AndOverCapTrim", func(t *testing.T) {
-		c, err := newDedupCache(5*time.Minute, "")
+	// At cap well above any sample size, expired entries must always be evicted
+	// before any in-window entry, and an actively failing pod whose LastSeen
+	// advances (Case 3) must retain its bound session and quiet follow-up.
+	t.Run("ExpiredEvictedBeforeInWindowAndActivePodSurvives", func(t *testing.T) {
+		const (
+			capLimit = 64
+			window   = 5 * time.Minute
+			quiet    = 2 * time.Minute
+		)
+		c, err := newDedupCache(window, "")
+		if err != nil {
+			t.Fatalf("newDedupCache: %v", err)
+		}
+		c.max = capLimit
+		base := time.Date(2026, 12, 2, 14, 30, 0, 0, time.UTC)
+		cur := base
+		c.now = func() time.Time { return cur }
+
+		// Insert 1 entry that will expire, then later insert an actively failing
+		// pod A so that when expiredKey ages past window, podA is still in-window.
+		expiredKey := EventKey{UID: "pod-expired", Reason: "CrashLoopBackOff"}
+		c.Observe(expiredKey, "", cur)
+
+		podA := EventKey{UID: "pod-active-a", Reason: "CrashLoopBackOff"}
+		cur = base.Add(3 * time.Minute)
+		c.Observe(podA, "", cur)
+		c.BindSession(podA, "", "sess-pod-a")
+		c.BindObject(podA, "", "prod", "Pod", "pod-a", cur, 3)
+		c.MarkFollowupSupported(podA, "")
+
+		// Advance past window for expiredKey (5m30s > 5m) while podA is still
+		// in-window (2m30s < 5m), refresh podA (Case 3), and fill remaining slots.
+		cur = base.Add(window + 30*time.Second)
+		if res := c.Observe(podA, "", cur); res.Kind != dedupDuplicate || res.SessionID != "sess-pod-a" {
+			t.Fatalf("podA Case 3 Observe = %+v; want duplicate with sess-pod-a", res)
+		}
+		for i := 2; i < capLimit; i++ {
+			cur = cur.Add(time.Second)
+			k := EventKey{UID: fmt.Sprintf("pod-live-%03d", i), Reason: "CrashLoopBackOff"}
+			c.Observe(k, "", cur)
+			c.BindSession(k, "", fmt.Sprintf("sess-live-%03d", i))
+		}
+		if got := c.Len(); got != capLimit {
+			t.Fatalf("Len() = %d; want %d", got, capLimit)
+		}
+
+		// Trigger one eviction at cap: the single expired entry must be evicted,
+		// leaving every in-window entry (including podA) intact.
+		cur = cur.Add(time.Second)
+		c.Observe(EventKey{UID: "pod-trigger-1", Reason: "OOMKilled"}, "", cur)
+		if _, present := c.entries[expiredKey]; present {
+			t.Fatalf("expired entry %+v remained while an in-window entry was evicted", expiredKey)
+		}
+		if _, present := c.entries[podA]; !present {
+			t.Fatalf("in-window podA was evicted while expired entry existed")
+		}
+
+		// Now all capLimit entries are in-window. Keep podA actively failing while
+		// capLimit/2 new incidents arrive: podA's Case 3 refresh keeps it near the
+		// tail so it is never re-alerted and its bound session + quiet follow-up survive.
+		for i := 0; i < capLimit/2; i++ {
+			cur = cur.Add(time.Second)
+			if res := c.Observe(podA, "", cur); res.Kind != dedupDuplicate || res.SessionID != "sess-pod-a" {
+				t.Fatalf("step %d: podA re-alerted or lost session: %+v", i, res)
+			}
+			cur = cur.Add(time.Second)
+			c.Observe(EventKey{UID: fmt.Sprintf("pod-churn-%03d", i), Reason: "OOMKilled"}, "", cur)
+		}
+
+		// Once podA goes quiet for the quiet period, QuietIncidents must still find it.
+		quietNow := cur.Add(quiet + time.Second)
+		var foundPodA bool
+		for _, q := range c.QuietIncidents(quietNow, quiet) {
+			if q.Key == podA && q.SessionID == "sess-pod-a" {
+				foundPodA = true
+				break
+			}
+		}
+		if !foundPodA {
+			t.Errorf("quiet follow-up for podA was lost after cap pressure")
+		}
+		assertDedupLRUInvariants(t, c)
+	})
+
+	// High-volume cap enforcement, Case-2 in-place overwrite at cap, Forget,
+	// ReopenIfPolicyFiltered, MarkPolicyFiltered delete, over-cap trim, and post-restore order.
+	t.Run("CapInvariantCase2RestoreAndMutations", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "dedup.json")
+		c, err := newDedupCache(5*time.Minute, path)
 		if err != nil {
 			t.Fatalf("newDedupCache: %v", err)
 		}
@@ -895,35 +1032,89 @@ func TestDedupEvictionAtCapAndInPlaceReuse(t *testing.T) {
 		if got := c.Len(); got != capLimit {
 			t.Fatalf("Len() after fill = %d; want %d", got, capLimit)
 		}
+		assertDedupLRUInvariants(t, c)
 
-		// Case 2 (cooldown expired on an existing key at cap): must overwrite in place
-		// without evicting an unrelated entry and must clear stale fields.
-		var existingKey EventKey
-		for k := range c.entries {
-			existingKey = k
-			break
+		// Verify the surviving entries are the exact newest capLimit keys.
+		for i := 0; i < capLimit*2; i++ {
+			k := EventKey{UID: fmt.Sprintf("uid-%04d", i), Reason: "CrashLoopBackOff"}
+			if _, ok := c.entries[k]; ok {
+				t.Fatalf("older key %+v survived past cap", k)
+			}
 		}
-		c.MarkFollowupSupported(existingKey, "")
-		c.MarkQuietNotified(existingKey)
+		oldestSurviving := EventKey{UID: fmt.Sprintf("uid-%04d", capLimit*2), Reason: "CrashLoopBackOff"}
+
+		// Case 2 (cooldown expired on the oldest key at cap): must overwrite in place
+		// without evicting an unrelated entry, clear stale fields, and move to tail.
+		c.MarkFollowupSupported(oldestSurviving, "")
+		c.MarkQuietNotified(oldestSurviving)
 		cur = cur.Add(10 * time.Minute)
-		res := c.Observe(existingKey, "", cur)
+		res := c.Observe(oldestSurviving, "", cur)
 		if res.Kind != dedupNewIncident || res.Count != 1 {
 			t.Fatalf("Case 2 Observe = %+v; want new incident count=1", res)
 		}
 		if got := c.Len(); got != capLimit {
 			t.Fatalf("Case 2 at cap changed Len() to %d; want %d", got, capLimit)
 		}
-		if e := c.entries[existingKey]; e.SessionID != "" || e.FollowupSupported || e.QuietNotified {
+		if e := c.entries[oldestSurviving]; e.SessionID != "" || e.FollowupSupported || e.QuietNotified {
 			t.Errorf("Case 2 in-place overwrite left stale fields: %+v", e)
 		}
+		if c.tail == nil || c.tail.key != oldestSurviving {
+			t.Errorf("Case 2 entry should be at LRU tail, got %+v", c.tail)
+		}
+		assertDedupLRUInvariants(t, c)
+
+		// Snapshot and restore: restored LRU order must evict the exact oldest
+		// LastSeen entry first (not oldestSurviving which was just refreshed).
+		if err := c.Snapshot(); err != nil {
+			t.Fatalf("Snapshot: %v", err)
+		}
+		restored, err := newDedupCache(5*time.Minute, path)
+		if err != nil {
+			t.Fatalf("restore: %v", err)
+		}
+		restored.max = capLimit
+		restored.now = func() time.Time { return cur }
+		assertDedupLRUInvariants(t, restored)
+		expectedOldestAfterRestore := EventKey{UID: fmt.Sprintf("uid-%04d", capLimit*2+1), Reason: "CrashLoopBackOff"}
+		cur = cur.Add(time.Second)
+		restored.Observe(EventKey{UID: "uid-post-restore", Reason: "OOMKilled"}, "", cur)
+		if _, ok := restored.entries[expectedOldestAfterRestore]; ok {
+			t.Errorf("expected oldest restored entry %+v to be evicted first", expectedOldestAfterRestore)
+		}
+		if _, ok := restored.entries[oldestSurviving]; !ok {
+			t.Errorf("recently refreshed entry %+v was evicted after restore", oldestSurviving)
+		}
+		assertDedupLRUInvariants(t, restored)
+
+		// Exercise ReopenIfPolicyFiltered, MarkPolicyFiltered delete, and Forget.
+		reopenKey := EventKey{UID: fmt.Sprintf("uid-%04d", capLimit*2+2), Reason: "CrashLoopBackOff"}
+		restored.MarkPolicyFiltered(reopenKey, "")
+		cur = cur.Add(time.Second)
+		if !restored.ReopenIfPolicyFiltered(reopenKey, "", cur) {
+			t.Fatalf("ReopenIfPolicyFiltered(%+v) = false; want true", reopenKey)
+		}
+		assertDedupLRUInvariants(t, restored)
+		restored.MarkPolicyFiltered(reopenKey, "") // reopened entry is deleted
+		if _, ok := restored.entries[reopenKey]; ok {
+			t.Errorf("expected reopened key %+v to be deleted by MarkPolicyFiltered", reopenKey)
+		}
+		assertDedupLRUInvariants(t, restored)
+
+		forgetKey := EventKey{UID: fmt.Sprintf("uid-%04d", capLimit*2+3), Reason: "CrashLoopBackOff"}
+		restored.Forget(forgetKey, "")
+		if _, ok := restored.entries[forgetKey]; ok {
+			t.Errorf("expected forgotten key %+v to be deleted", forgetKey)
+		}
+		assertDedupLRUInvariants(t, restored)
 
 		// Lower cap below current len (simulating restoring a larger snapshot) and verify trim.
-		c.max = 16
+		restored.max = 16
 		cur = cur.Add(time.Second)
-		c.Observe(EventKey{UID: "uid-trim-trigger", Reason: "OOMKilled"}, "", cur)
-		if got := c.Len(); got != 16 {
+		restored.Observe(EventKey{UID: "uid-trim-trigger", Reason: "OOMKilled"}, "", cur)
+		if got := restored.Len(); got != 16 {
 			t.Fatalf("Len() after over-cap trim = %d; want 16", got)
 		}
+		assertDedupLRUInvariants(t, restored)
 	})
 }
 

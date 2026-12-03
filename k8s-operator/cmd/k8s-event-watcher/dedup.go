@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +32,6 @@ const (
 	// maxDedupEntries caps active deduplication entries per cluster to bound
 	// resident memory.
 	maxDedupEntries = 10_000
-	// dedupEvictSample is the number of entries inspected in Go's randomized
-	// map iteration order when evicting at capacity (O(1) sampled oldest).
-	dedupEvictSample = 8
 	// dedupInitialMapCap is the initial map capacity allocated lazily on first
 	// entry insertion so idle clusters hold a nil map.
 	dedupInitialMapCap = 8
@@ -155,6 +153,12 @@ type dedupEntry struct {
 	// the scale-up hold) is still being sighted. Written by Sighted, read by
 	// QuietIncidents beside LastSeen.
 	LastDelivered time.Time `json:"last_delivered,omitzero"`
+
+	// Intrusive doubly-linked LRU links ordered by LastSeen ascending
+	// (head = oldest, tail = newest). Unexported so JSON snapshots ignore them.
+	key  EventKey
+	prev *dedupEntry
+	next *dedupEntry
 }
 
 // quietIncident is an incident whose alert went out and whose object has
@@ -197,7 +201,8 @@ const (
 // dedupCache is an in-memory store that suppresses repeat alerts for the same failure
 // within a rolling time window (e.g., 5 minutes). To prevent the program from running out
 // of memory, the cache is limited to a maximum of 10,000 active incidents. If this limit
-// is reached, an entry is evicted via O(1) sampled oldest selection to make room.
+// is reached, the least-recently-seen entry (earliest LastSeen) is evicted in O(1) via an
+// intrusive doubly-linked list to make room.
 type dedupCache struct {
 	mu sync.Mutex
 	// writeMu serialises Snapshot's encode-write-rename: the snapshot loop and
@@ -205,6 +210,8 @@ type dedupCache struct {
 	// would interleave into a file neither wrote.
 	writeMu       sync.Mutex
 	entries       map[EventKey]*dedupEntry
+	head          *dedupEntry // oldest LastSeen
+	tail          *dedupEntry // newest LastSeen
 	dirty         bool
 	persistedOnce bool
 	window        time.Duration
@@ -280,9 +287,11 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 		var reused *dedupEntry
 		if c.max > 0 && len(c.entries) >= c.max {
 			for len(c.entries) > c.max {
-				c.evictOneSampled()
+				if c.evictOldest() == nil {
+					break
+				}
 			}
-			reused = c.evictOneSampled()
+			reused = c.evictOldest()
 		}
 		if reused == nil {
 			reused = &dedupEntry{}
@@ -292,11 +301,13 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
+			key:         key,
 		}
 		if c.entries == nil {
 			c.entries = make(map[EventKey]*dedupEntry, dedupInitialMapCap)
 		}
 		c.entries[key] = reused
+		c.lruPushBack(reused)
 		c.dirty = true
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
@@ -309,12 +320,15 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 	now := c.clock()
 	if now.Sub(entry.LastSeen) > c.window {
 		// Case 2: Cooldown expired. Overwrite the existing entry in place to avoid allocation.
+		c.lruUnlink(entry)
 		*entry = dedupEntry{
 			FirstSeen:   now,
 			LastSeen:    now,
 			EventLastTS: eventLastTS,
 			Count:       1,
+			key:         key,
 		}
+		c.lruPushBack(entry)
 		c.dirty = true
 		return dedupResult{Kind: dedupNewIncident, Count: 1}
 	}
@@ -322,6 +336,7 @@ func (c *dedupCache) Observe(key EventKey, message string, eventLastTS time.Time
 	entry.Count++
 	entry.LastSeen = now
 	entry.EventLastTS = eventLastTS
+	c.lruMoveToBack(entry)
 	c.dirty = true
 	return dedupResult{Kind: dedupDuplicate, SessionID: entry.SessionID, Count: entry.Count}
 }
@@ -477,6 +492,7 @@ func (c *dedupCache) MarkPolicyFiltered(key EventKey, message string) {
 		return
 	}
 	if entry.Reopened {
+		c.lruUnlink(entry)
 		delete(c.entries, key)
 		c.dirty = true
 		return
@@ -521,13 +537,16 @@ func (c *dedupCache) ReopenIfPolicyFiltered(key EventKey, message string, eventL
 		return false
 	}
 	now := c.clock()
+	c.lruUnlink(entry)
 	*entry = dedupEntry{
 		FirstSeen:   now,
 		LastSeen:    now,
 		EventLastTS: eventLastTS,
 		Count:       1,
 		Reopened:    true,
+		key:         key,
 	}
+	c.lruPushBack(entry)
 	c.dirty = true
 	return true
 }
@@ -544,7 +563,7 @@ func (c *dedupCache) ReopenIfPolicyFiltered(key EventKey, message string, eventL
 // to chat, so a failure after that point is beyond what any caller here
 // can observe. Observe writes the entry before CreateSession or Inject
 // is attempted, and nothing else
-// removes entries — capacity eviction (evictOneSampled) is capacity-driven and
+// removes entries — capacity eviction (evictOldest) is capacity-driven and
 // there is no expiry sweep — so without this an entry created for an alert that
 // never went out stays live, and every later sighting of that failure
 // takes Case 3 and slides LastSeen forward. Case 2 is then the only
@@ -563,33 +582,58 @@ func (c *dedupCache) Forget(key EventKey, message string) {
 	key.Reason = canonicalizeReason(key.Reason, message)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.entries[key]; ok {
+	if entry, ok := c.entries[key]; ok {
+		c.lruUnlink(entry)
 		delete(c.entries, key)
 		c.dirty = true
 	}
 }
 
-// evictOneSampled is called under lock. It inspects up to dedupEvictSample
-// entries in Go's randomized map iteration order, deletes the one with the
-// earliest LastSeen timestamp, and returns its *dedupEntry for in-place reuse.
-func (c *dedupCache) evictOneSampled() *dedupEntry {
-	var oldestKey EventKey
-	var oldestEntry *dedupEntry
-	sampled := 0
-	for k, e := range c.entries {
-		if oldestEntry == nil || e.LastSeen.Before(oldestEntry.LastSeen) {
-			oldestKey = k
-			oldestEntry = e
-		}
-		sampled++
-		if sampled >= dedupEvictSample {
-			break
-		}
+func (c *dedupCache) lruPushBack(e *dedupEntry) {
+	e.prev = c.tail
+	e.next = nil
+	if c.tail != nil {
+		c.tail.next = e
+	} else {
+		c.head = e
 	}
-	if oldestEntry != nil {
-		delete(c.entries, oldestKey)
+	c.tail = e
+}
+
+func (c *dedupCache) lruUnlink(e *dedupEntry) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if c.head == e {
+		c.head = e.next
 	}
-	return oldestEntry
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if c.tail == e {
+		c.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func (c *dedupCache) lruMoveToBack(e *dedupEntry) {
+	if c.tail == e {
+		return
+	}
+	c.lruUnlink(e)
+	c.lruPushBack(e)
+}
+
+// evictOldest is called under lock. It removes the least-recently-seen entry
+// (head of the intrusive LRU list) in O(1) and returns its *dedupEntry for
+// in-place reuse.
+func (c *dedupCache) evictOldest() *dedupEntry {
+	oldest := c.head
+	if oldest == nil {
+		return nil
+	}
+	c.lruUnlink(oldest)
+	delete(c.entries, oldest.key)
+	return oldest
 }
 
 // Len returns the current cache size. Test / metrics helper.
@@ -886,7 +930,26 @@ func (c *dedupCache) restore() {
 			continue // silently skip malformed keys
 		}
 		e := entry
+		e.key = key
 		c.entries[key] = &e
+	}
+	if len(c.entries) > 0 {
+		ordered := make([]*dedupEntry, 0, len(c.entries))
+		for _, e := range c.entries {
+			ordered = append(ordered, e)
+		}
+		slices.SortFunc(ordered, func(a, b *dedupEntry) int {
+			if cmp := a.LastSeen.Compare(b.LastSeen); cmp != 0 {
+				return cmp
+			}
+			if cmp := strings.Compare(a.key.UID, b.key.UID); cmp != 0 {
+				return cmp
+			}
+			return strings.Compare(a.key.Reason, b.key.Reason)
+		})
+		for _, e := range ordered {
+			c.lruPushBack(e)
+		}
 	}
 	c.persistedOnce = true
 	c.dirty = false
