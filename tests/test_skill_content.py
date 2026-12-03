@@ -1018,6 +1018,10 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             "largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2",
             "smallest_zone_gpu_nodes = 0",
             "whenUnsatisfiable: ScheduleAnyway",
+            "location.locationPolicy: ANY",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
+            "g4-standard-6",
             "24 GB",
             "4 GB",
             "priorities[].gpu.gpuSharing",
@@ -1036,9 +1040,13 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             "CapacityBuffer",
         ):
             self.assertIn(expected, skill_md, f"gke-compute-classes/SKILL.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", skill_md)
 
         for expected in (
             "gpu.gpuSharing",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
+            "g4-standard-6",
             "sharingStrategy: TIME_SHARING",
             "maxSharedClientsPerGPU: 4",
             "nvidia-rtx-pro-6000",
@@ -1048,6 +1056,7 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             "maxSharedClientsPerGpu",
         ):
             self.assertIn(expected, crd_fields, f"compute-class-crd-fields.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", crd_fields)
 
         # Parse the ComputeClass YAML block in compute-class-prioritization.md to verify
         # its three priorities align gpu.gpuSharing across G4, L4, and T4.
@@ -1060,6 +1069,10 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             None,
         )
         self.assertIsNotNone(shared_cc, "shared-gpu-inference ComputeClass example missing from compute-class-prioritization.md")
+        self.assertEqual(
+            shared_cc["spec"]["priorityDefaults"]["location"]["locationPolicy"],
+            "ANY",
+        )
         priorities = shared_cc["spec"]["priorities"]
         self.assertEqual(
             [(p["machineType"], p["gpu"]["type"]) for p in priorities],
@@ -1081,18 +1094,27 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
             "smallest_zone_gpu_nodes = 0",
             "whenUnsatisfiable: ScheduleAnyway",
+            "location.locationPolicy: ANY",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
             "24 GB",
             "4 GB",
         ):
             self.assertIn(expected, prioritization, f"compute-class-prioritization.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", prioritization)
 
         for expected in (
             "cloud.google.com/gke-gpu-sharing-strategy: time-sharing",
             "cloud.google.com/gke-max-shared-clients-per-gpu",
             "gpu.gpuSharing.sharingStrategy",
             "gpu.gpuSharing.maxSharedClientsPerGPU",
+            "`g4-standard-48` and larger",
+            "gpuSharingConfig.gpuSharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGpu: <N>",
+            "`MPS` for `mps`",
         ):
             self.assertIn(expected, debug_md, f"compute-class-debug.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", debug_md)
 
 
 if __name__ == "__main__":
