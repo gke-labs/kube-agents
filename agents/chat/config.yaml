@@ -215,7 +215,7 @@ toolsets:
 # Kanban chat-transparency machinery (both default True upstream; pinned so a
 # future default change can't silently disable delegated-progress in chat).
 kanban:
-  dispatch_in_gateway: true
+  dispatch_in_gateway: false
   auto_subscribe_on_create: true
   # Dispatcher tick. Upstream defaults to 60s, which added a 0-60s (median ~38s)
   # dead wait to every delegation before the worker was claimed.

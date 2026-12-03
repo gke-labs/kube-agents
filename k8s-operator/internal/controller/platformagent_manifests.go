@@ -1756,7 +1756,7 @@ func memoryMiB(list corev1.ResourceList) (int, bool) {
 // here would be one operator setting on two routes (see buildConfigMapData).
 func frontDoorKanban() map[string]any {
 	return map[string]any{
-		"dispatch_in_gateway":            false,
+		"dispatch_in_gateway":            true,
 		"auto_subscribe_on_create":       true,
 		"dispatch_interval_seconds":      kanbanDispatchIntervalSeconds,
 		"dispatch_stale_timeout_seconds": kanbanDispatchStaleTimeoutSeconds,
