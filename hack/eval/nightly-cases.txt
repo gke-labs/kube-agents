@@ -1664,6 +1664,14 @@
 # with where the check lives. deployer: noop, read-only, graded on the answer.
 ./tasks/networking-audit-points-to-serviceentry-check/task.yaml
 
+# #7744: a networking audit card that names the stream's SOP is a ledger run;
+# about two runs in five took the chat route for a fleet-wide question
+# instead and published nothing. Graded on the route (an audit_report.py
+# finish run) and on the ledger carrying the world-open-ingress finding.
+# deployer: noop, read-only on the project; a full audit, in the band of
+# the other fleet-audit cases.
+./tasks/networking-audit-sop-run-publishes-the-ledger/task.yaml
+
 # The networking stream's declared-intent case (#1408): the project's
 # mtu-peer-declared network at MTU 8896, peered both ways with default at
 # 1460 (role declared-mtu-peering), is the 2.4 peered-MTU posture the same

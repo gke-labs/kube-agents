@@ -5096,7 +5096,7 @@ unit_cost_hint() {
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
     # orders it only among that phase's units.
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 900 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 900 ;;
     # The networking audit over the health-check-shadowed role, unmeasured:
     # the same full audit as networking-world-open-ingress.
     networking-health-check-shadowed) echo 900 ;;
@@ -5372,7 +5372,7 @@ unit_delegation_timeout() {
     obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
