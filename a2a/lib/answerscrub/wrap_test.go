@@ -68,6 +68,16 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "Use [redacted] for the bot.",
 		},
 		{
+			name: "rest with a dash and no digit or capital, mid-sentence",
+			in:   "Use xoxb-SYNTHETIC-WRAP-\nnotatoken-xyz for the bot.",
+			want: "Use [redacted] for the bot.",
+		},
+		{
+			name: "rest with digits only besides lower case, mid-sentence",
+			in:   "Use xoxb-SYNTHETIC-WRAP-\nabcd1234efgh for the bot.",
+			want: "Use [redacted] for the bot.",
+		},
+		{
 			name: "fine-grained GitHub token wrapped at an underscore",
 			in:   "token github_pat_11SYNTHETIC0123_\nabcdefghijklmnopQRSTUV",
 			want: "token [redacted]",
@@ -145,6 +155,11 @@ func TestScrubKeepsTheLineAfterAnUnwrappedToken(t *testing.T) {
 			name: "token ending in a hyphen, then a long word with no digit",
 			in:   "Token: AIzaSyD-SYNTHETIC0123456789abcdefghi-\nnotification settings changed.",
 			want: "Token: [redacted]\nnotification settings changed.",
+		},
+		{
+			name: "token ending in a hyphen, then a capitalised word",
+			in:   "Token: AIzaSyD-SYNTHETIC0123456789abcdefghi-\nKubernetes upgrades are paused.",
+			want: "Token: [redacted]\nKubernetes upgrades are paused.",
 		},
 		{
 			name: "token ending in a dot, then a numbered step",
