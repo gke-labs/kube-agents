@@ -362,10 +362,37 @@ class TablePaddingTest(unittest.TestCase):
         table = "NAME   STATUS   MESSAGE\nweb-1 xRunning  Back-off  restarting"
         self.assertEqual(norm(table), table)
 
-    def test_a_gap_the_normalized_text_gained_leaves_the_table_as_written(self):
-        raw = "NAME   STATUS   MESSAGE\nab     Run      Back-off  x"
-        text = "NAME   STATUS   MESSAGE\na  b   Run      Back-off  x"
-        self.assertEqual(normalizer.realign_tables(raw, text), text)
+    def test_a_cell_of_other_whitespace_leaves_the_table_as_written(self):
+        # A lone `\r` read as a cell, then stripped, once wrote the name into STATUS too.
+        self.assertNotEqual(norm("NAME   STATUS\nweb-1  \r"), norm("NAME   STATUS\nweb-1  web-1"))
+        self.assertEqual(norm("NAME   STATUS\nweb-1  \r"), "NAME   STATUS\nweb-1  \r")
+        self.assertEqual(norm("NAME   A   B\nweb-1  \r  \t"), "NAME   A   B\nweb-1  \r  \t")
+        self.assertEqual(norm("NAME   STATUS\nweb\t1  Running"), "NAME   STATUS\nweb\t1  Running")
+
+    def test_a_date_in_the_last_cell_re_pads_however_it_is_spaced(self):
+        header = "  Type     Reason   Age   From     Message\n"
+        row = "  Warning  BackOff  2m    kubelet  Back-off since {}"
+        one, two = norm(header + row.format("Oct  9 10:42")), norm(header + row.format("Oct 19 10:42"))
+        self.assertEqual(one, two)
+        self.assertTrue(one.startswith(normalizer.TABLE_MARKER))
+
+    def test_no_rule_reads_across_two_cells(self):
+        # `5m` and `ago` sit in different columns, so `5m` is no age here.
+        self.assertEqual(norm("NAME   WHEN   NOTE\nweb    5m     ago"), "⟦⟧ NAME   WHEN   NOTE\nweb    5m     ago")
+
+    def test_a_line_break_a_rule_takes_leaves_the_table_as_written(self):
+        out = norm("November\n05, 2026\n\nNAME   IP\nweb    10.4.13.170")
+        self.assertEqual(out, "⟦TIME_future_days⟧\n\nNAME   IP\nweb    ⟦IP_1⟧")
+
+    def test_text_holding_the_cell_mark_leaves_the_table_as_written(self):
+        table = "NAME    IP            NODE\nweb\x001   10.4.13.170   n1"
+        self.assertEqual(norm(table), "NAME    IP            NODE\nweb\x001   ⟦IP_1⟧   n1")
+
+    def test_a_header_a_rule_shortened_leaves_the_table_as_written(self):
+        # No rule changes an all-caps header today; the check keeps a future one from splitting it wrong.
+        regions = [(0, 2, [0, 7])]
+        text = "NAME A\nweb" + normalizer.CELL_START_MARK + " x"
+        self.assertEqual(normalizer.realign_tables(text, regions), "NAME A\nweb  x")
 
     def test_a_table_left_as_written_never_keys_like_a_re_padded_one(self):
         # `b` has A blank and B `2   3`, so it stays as written; renamed, it reads
