@@ -326,6 +326,47 @@ class TablePaddingTest(unittest.TestCase):
             "  Warning   BackOff   ⟦AGEm_1⟧   kubelet   Back-off  restarting ⟦IP_1⟧",
         )
 
+    def test_an_all_caps_row_is_read_against_the_header_above(self):
+        # Read as a header of its own, `X` would key alike whether its 2 sat under A or B.
+        under_b = norm("NAME   A   B\nX          2\ny          2")
+        under_a = norm("NAME   A   B\nX      2\ny      2")
+        self.assertNotEqual(under_b, under_a)
+        self.assertEqual(under_b, "NAME   A   B\nX          2\ny          2")
+
+    def test_an_all_caps_letter_row_is_read_against_the_header_above(self):
+        self.assertNotEqual(norm("NAME   A   B\nX          Z\ny          w"), norm("NAME   A   B\nX      Z\ny      w"))
+        out = norm("NAME    IP            NODE\nWEB-A   NONE          N-B\nweb-2   10.4.13.170   n2")
+        self.assertEqual(out, "NAME    IP       NODE\nWEB-A   NONE     N-B\nweb-2   ⟦IP_1⟧   n2")
+
+    def test_a_numeric_line_is_not_a_header(self):
+        self.assertNotEqual(norm("TOTAL      5\nweb        2"), norm("TOTAL   5\nweb     2"))
+
+    def test_a_header_shaped_row_under_an_unread_header_is_not_a_header(self):
+        # `cpu` keeps the first line from reading as a header; `XY` is its row, not a new header.
+        self.assertNotEqual(norm("Name   cpu   mem\nXY           Z\npq           r"), norm("Name   cpu   mem\nXY     Z\npq     r"))
+
+    def test_a_header_under_a_line_without_gaps_is_read(self):
+        out = norm('  resourceVersion: ""\nNAME    IP            NODE\nweb-1   10.4.13.170   n1')
+        self.assertEqual(out, '  resourceVersion: ""\nNAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1')
+
+    def test_a_header_alone_stays(self):
+        self.assertEqual(norm("NAME      STATUS"), "NAME      STATUS")
+
+    def test_a_gap_inside_a_cell_leaves_the_table_as_written(self):
+        # Split on gaps, `a  b` would be NAME `a`, STATUS `b`, keying like a real `a`, `b` row.
+        table = "NAME     STATUS    MESSAGE\na  b     Running   Back-off"
+        self.assertEqual(norm(table), table)
+
+    def test_a_cell_running_into_the_next_leaves_the_table_as_written(self):
+        # `web-1 x` runs into STATUS with one space; split on gaps it shifts Back-off under STATUS.
+        table = "NAME   STATUS   MESSAGE\nweb-1 xRunning  Back-off  restarting"
+        self.assertEqual(norm(table), table)
+
+    def test_a_gap_the_normalized_text_gained_leaves_the_table_as_written(self):
+        raw = "NAME   STATUS   MESSAGE\nab     Run      Back-off  x"
+        text = "NAME   STATUS   MESSAGE\na  b   Run      Back-off  x"
+        self.assertEqual(normalizer.realign_tables(raw, text), text)
+
     def test_whitespace_outside_tables_stays(self):
         text = "a  b    c\nnot  A  TABLE"
         self.assertEqual(norm(text), text)

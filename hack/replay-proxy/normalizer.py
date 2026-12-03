@@ -218,6 +218,8 @@ TABLE_MIN_COLUMNS = 2
 TABLE_MIN_GAP = 2
 TABLE_COLUMN_GAP = 3
 TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -772,8 +774,10 @@ def table_header_starts(line: str) -> List[int]:
     """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
     if DASH_RULE_RE.match(line) or not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
         return []
-    starts = [m.start() for m in HEADER_CELL_RE.finditer(line)]
-    return starts if len(starts) >= TABLE_MIN_COLUMNS else []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
 
 
 def row_fits(line: str, starts: List[int]) -> bool:
@@ -798,10 +802,14 @@ def row_fits(line: str, starts: List[int]) -> bool:
 def realign_tables(raw: str, text: str) -> str:
     """Re-pad each table in `text` (`raw` normalized, line for line) to its normalized cells.
 
-    A table is a header line and the lines after it up to a blank line or the
-    next header; it is left as it is unless every line fits the header's
-    column starts in `raw` (row_fits) and splits into as many cells in `text`.
-    Only the spaces between cells change, so which cell a value sits in stays.
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header. The table is left as it is unless every line fits the header's
+    column starts in `raw` (row_fits), and holds as many gaps in `text` as in
+    `raw`, so no gap appeared inside a cell. Each line then has one non-blank
+    cell per column, and only the spaces between cells change: which column a
+    value sits in stays in the key.
     """
     raw_lines = raw.split("\n")
     lines = text.split("\n")
@@ -809,16 +817,24 @@ def realign_tables(raw: str, text: str) -> str:
         return text
     index = 0
     while index < len(raw_lines):
-        starts = table_header_starts(raw_lines[index])
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = raw_lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(raw_lines[index])
         end = index + 1
         if not starts:
             index = end
             continue
-        while end < len(raw_lines) and raw_lines[end].strip() and not table_header_starts(raw_lines[end]):
+        while end < len(raw_lines) and raw_lines[end].strip():
             end += 1
         rows = range(index, end)
         indent = starts[0]
-        if all(row_fits(raw_lines[k], starts) and not lines[k][:indent].strip() for k in rows):
+        if len(rows) > 1 and all(
+            row_fits(raw_lines[k], starts)
+            and not lines[k][:indent].strip()
+            and len(TABLE_CELL_GAP_RE.findall(lines[k].strip())) == len(TABLE_CELL_GAP_RE.findall(raw_lines[k].strip()))
+            for k in rows
+        ):
             cells = [TABLE_CELL_GAP_RE.split(lines[k][indent:].rstrip(), maxsplit=len(starts) - 1) for k in rows]
             if all(len(row) == len(starts) for row in cells):
                 widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
