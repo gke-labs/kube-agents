@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Compare each recent canary run of a fleet audit with the live run beside it.
+
+A built-in canary row (for example `compliance-audit-canary`) runs a fleet
+audit in shadow beside the live job it may replace. This reads the canary's
+AgentSchedule `status.recentRuns`, and for each run asks the install's own
+report reader (`report_query.py compare`, in the gateway's agent container) to
+compare the ring entry that run's task wrote with the live stream's run nearest
+it in time. A run whose task wrote no entry died before `finish`, or never
+ran, and is reported as that, never as a match.
+
+Read-only: `kubectl get` and `kubectl exec` of the reader, nothing else.
+
+    scripts/dev/audit_canary_compare.py --context <kube context> \\
+        [--schedule compliance-audit-canary] [--against compliance-audit] [--json]
+
+Exit 0 when every run was read, 1 when any run could not be compared (died,
+no pair, an unreadable store), 2 when the schedule itself could not be read.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from typing import Callable
+
+DEFAULT_NAMESPACE = "kubeagents-system"
+DEFAULT_SCHEDULE = "compliance-audit-canary"
+DEFAULT_AGAINST = "compliance-audit"
+SCHEDULE_RESOURCE = "agentschedules.kubeagents.x-k8s.io"
+# The agent Service and container the bench reads the report store through
+# (bench/kube_agents_bench/onboarding.py DEFAULT_AGENT_SERVICE and
+# DEFAULT_AGENT_CONTAINER).
+AGENT_TARGET = "svc/platform-agent"
+AGENT_CONTAINER = "platform-agent"
+# The root-owned image copy of the reader, so a model-edited profile copy
+# can't answer (bench/kube_agents_bench/shadow_run.py READER_PATH).
+READER_PATH = "/opt/platform-template/skills/fleet-audit-reports/scripts/report_query.py"
+# report_status.REPORTS_DIR: the store on the agent PVC.
+REPORTS_ROOT = "/opt/data/fleet-audit/reports"
+INCLUDE_SHADOW_FLAG = "--include-shadow"
+DEFAULT_LIMIT = 20
+KUBECTL_TIMEOUT_S = 120
+
+EXIT_ALL_READ = 0
+EXIT_SOME_UNREAD = 1
+EXIT_NO_SCHEDULE = 2
+
+# report_query.py COMPARE_* reasons. Only `missed` says the other run looked.
+MISSED = "missed"
+WITHHELD = "withheld"
+NOT_AUDITED = "cluster_not_audited"
+
+Runner = Callable[[list[str]], subprocess.CompletedProcess]
+
+
+def run_kubectl(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=KUBECTL_TIMEOUT_S, check=False)
+
+
+def kubectl_base(args: argparse.Namespace) -> list[str]:
+    return ["kubectl", "--context", args.context, "-n", args.namespace]
+
+
+def recent_runs(args: argparse.Namespace, run: Runner) -> list[dict]:
+    """The schedule's `status.recentRuns`, oldest slot first. Raises RuntimeError."""
+    done = run([*kubectl_base(args), "get", SCHEDULE_RESOURCE, args.schedule, "-o", "json"])
+    if done.returncode != 0:
+        raise RuntimeError(f"kubectl get {args.schedule} failed: {done.stderr.strip()}")
+    schedule = json.loads(done.stdout)
+    runs = (schedule.get("status") or {}).get("recentRuns") or []
+    return sorted((r for r in runs if isinstance(r, dict)), key=lambda r: str(r.get("slotTime", "")))
+
+
+def compare_run(args: argparse.Namespace, task: str, run: Runner) -> dict:
+    """The reader's `compare` answer for one canary task, or `{"error": ...}`."""
+    reader = ["python3", READER_PATH, "compare", "--root", REPORTS_ROOT, INCLUDE_SHADOW_FLAG,
+              "--task", task, "--against", args.against, "--limit", str(args.limit)]
+    if args.repo:
+        reader += ["--repo", args.repo]
+    done = run([*kubectl_base(args), "exec", AGENT_TARGET, "-c", AGENT_CONTAINER, "--", *reader, "--", args.schedule])
+    lines = done.stdout.strip().splitlines()
+    try:
+        payload = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        tail = (done.stderr.strip().splitlines() or ["no output"])[-1]
+        return {"error": f"the reader exited {done.returncode}: {tail}"}
+    return payload if isinstance(payload, dict) else {"error": "the reader printed no JSON object"}
+
+
+def verdict(run: dict, payload: dict | None) -> str:
+    """One word per slot: running, no-task, died, unread, match, or differs."""
+    if not run.get("completionTime"):
+        return "running"
+    if not run.get("taskID"):
+        return "no-task"
+    if payload is None:
+        return "unread"
+    if payload.get("died"):
+        return "died"
+    if payload.get("error"):
+        return "unread"
+    missed = payload["live_only"][MISSED]["total"] + payload["canary_only"][MISSED]["total"]
+    silent = payload["clean"]["canary"] == payload["clean"]["live"]
+    return "match" if missed == 0 and silent and payload.get("id_scheme_match") else "differs"
+
+
+def row(run: dict, payload: dict | None) -> dict:
+    """A slot's line in the table: the run's own record, and the comparison's counts."""
+    line = {
+        "slot": run.get("slotTime"),
+        "task": run.get("taskID"),
+        "outcome": run.get("outcome"),
+        "delivery": run.get("delivery"),
+        "verdict": verdict(run, payload),
+    }
+    if payload and not payload.get("error"):
+        live_only, canary_only = payload["live_only"], payload["canary_only"]
+        line.update(
+            live_run=payload["live"]["run"],
+            in_both=payload["in_both"],
+            canary_missed=live_only[MISSED]["total"],
+            canary_extra=canary_only[MISSED]["total"],
+            withheld_by_canary=live_only[WITHHELD]["total"],
+            not_audited_by_canary=live_only[NOT_AUDITED]["total"],
+            canary_clusters_not_audited=payload["canary"]["clusters_not_audited"],
+            clean=payload["clean"],
+        )
+    elif payload:
+        line["error"] = payload["error"]
+    return line
+
+
+def markdown(rows: list[dict]) -> str:
+    head = "| Slot | Task | Outcome | Verdict | In both | Canary missed | Canary extra | Withheld | Not audited | Note |"
+    lines = [head, "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+    for r in rows:
+        note = r.get("error") or ", ".join(r.get("canary_clusters_not_audited") or [])
+        cells = [r["slot"], r["task"], r["outcome"], r["verdict"], r.get("in_both", ""),
+                 r.get("canary_missed", ""), r.get("canary_extra", ""), r.get("withheld_by_canary", ""),
+                 r.get("not_audited_by_canary", ""), note]
+        lines.append("| " + " | ".join("" if c is None else str(c) for c in cells) + " |")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None, run: Runner = run_kubectl) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--context", required=True, help="the kube context; always pinned")
+    parser.add_argument("--namespace", default=DEFAULT_NAMESPACE)
+    parser.add_argument("--schedule", default=DEFAULT_SCHEDULE, help="the canary's AgentSchedule and stream")
+    parser.add_argument("--against", default=DEFAULT_AGAINST, help="the live audit's stream")
+    parser.add_argument("--repo", help="the store key, when a stream has several")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="findings listed per reason")
+    parser.add_argument("--json", action="store_true", help="print every comparison whole")
+    args = parser.parse_args(argv)
+    try:
+        runs = recent_runs(args, run)
+    except (RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_NO_SCHEDULE
+    results = []
+    for r in runs:
+        payload = compare_run(args, r["taskID"], run) if r.get("completionTime") and r.get("taskID") else None
+        results.append((r, payload))
+    rows = [row(r, p) for r, p in results]
+    if args.json:
+        print(json.dumps([{"run": r, "comparison": p} for r, p in results], indent=2, sort_keys=True))
+    else:
+        print(markdown(rows))
+    unread = any(r["verdict"] in ("died", "unread", "no-task") for r in rows)
+    return EXIT_SOME_UNREAD if unread else EXIT_ALL_READ
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -513,6 +513,17 @@ for an answer to a person. A stream is a shadow run's when its newest envelope c
 which is enough because a shadow run never writes to a live audit's stream. The broker's raw routes
 don't filter; a reader that goes around these two must check the key itself.
 
+`report_query.py compare` is that comparison, and `--help` does not list it. It reads one canary run, found by
+its task: the ring entry whose writer sidecar names `builtin-schedule:<stream>:<task>` and holds the
+digest of the entry's bytes. A shadow run records no run start, so a canary that died before `finish`
+leaves `latest` on an older run, and only the task tells the two apart. The canary run is compared
+with the live stream's run that started nearest it, within `--window-hours`, or the run
+`--against-run` names. A finding that one run holds and the other lacks is grouped by why. The other
+run may have withheld it pending a declared-intent search, not audited its cluster, found the check
+inapplicable there, or not run the check. Only `missed` means the other run ran the check on that
+cluster and found nothing. A slot whose task wrote no entry is reported as a died run.
+`scripts/dev/audit_canary_compare.py` runs it for each of a canary AgentSchedule's `recentRuns`.
+
 ## 7. Rejected alternatives
 
 - **A ConfigMap.** Findings documents at 60,000-character scale, times every stream, times history,

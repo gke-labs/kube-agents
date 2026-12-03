@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """report_query.py — bounded answers out of the fleet-audit report store.
 
-Seven subcommands, one small JSON document each, so that a question about a
+Eight subcommands, one small JSON document each, so that a question about a
 past run costs a number instead of a findings document. Design of record:
 docs/designs/fleet-audit-report-store.md.
 
-One rule holds all seven together: **every output is bounded and the full
+One rule holds all eight together: **every output is bounded and the full
 document is opt-in.** `latest.json` embeds the whole findings document,
 deliberately un-clipped, so it can run past the 60k characters the ledger body
 is held to — times every stream and repository, times a fourteen-run ring. An agent that
@@ -36,6 +36,11 @@ about one of its runs is refused, unless `--include-shadow` asks for it: the
 flag is for the canary's comparison and its eval, never for an answer to a
 person.
 
+`compare` is that comparison (#5620): one canary run, found by the task that
+wrote it, against the live audit's run nearest it in time. `--help` doesn't
+list it, as it doesn't list the flag, because it is for the comparison and not for an
+answer to a person.
+
 Exit 0 means answered. Exit 2 means the question could not be answered, and
 stdout still carries one JSON object whose `error` says why — an absent or
 unlistable store, an absent stream, an absent stamp, a file that would not
@@ -46,11 +51,13 @@ parse. **A missing
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import stat
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 # The reading helpers live in the sibling writer skill. Both bundles are
@@ -87,6 +94,45 @@ DEFAULT_LIMIT = 100
 # How many ids a "no such finding" answer offers back. A typo wants candidates,
 # not the roster it just failed to match against.
 MAX_ID_HINTS = 20
+
+# What `--help` names. `compare` works but isn't listed: it's for the canary's
+# comparison, not an answer to a person.
+PUBLIC_SUBCOMMANDS = "{streams,show,findings,finding,checks,diff,runs}"
+
+# audit_report_store.py: REPORT_WRITER_SUFFIX and REPORT_WRITER_BUILTIN. The
+# broker stamps each ring entry a profile task writes with a sidecar
+# `runs/<stamp>.writer` holding `{"writer": "builtin-schedule:<stream>:<task>",
+# "sha256": <the entry's own digest>}`; `compare` finds a canary run by it.
+WRITER_SUFFIX = ".writer"
+WRITER_BUILTIN = "builtin-schedule"
+
+# audit_report.py: POSTURES_WITHHELD_KEY. A run with no complete declared-intent
+# search files its posture findings here instead of in `findings`.
+POSTURES_WITHHELD_KEY = "postures_withheld"
+
+# How far from the canary run's start the live run may have started and still
+# be its pair. The canary row runs at the live job's own time, so both start
+# within minutes; a few hours absorbs a slow model and a missed window without
+# reaching the day before or after.
+DEFAULT_PAIR_WINDOW_HOURS = 3
+SECONDS_PER_HOUR = 3600
+
+# `compare`'s reasons a finding one run holds is absent from the other, in the
+# order they are tested. Only `missed` says the other run looked and saw
+# nothing; every other reason says it didn't look, so the A/B can't count it
+# against that run.
+COMPARE_WITHHELD = "withheld"
+COMPARE_NOT_AUDITED = "cluster_not_audited"
+COMPARE_NOT_APPLICABLE = "check_not_applicable"
+COMPARE_NOT_RUN = "check_not_run"
+COMPARE_MISSED = "missed"
+COMPARE_REASONS = (
+    COMPARE_WITHHELD,
+    COMPARE_NOT_AUDITED,
+    COMPARE_NOT_APPLICABLE,
+    COMPARE_NOT_RUN,
+    COMPARE_MISSED,
+)
 
 
 class QueryError(Exception):
@@ -812,6 +858,246 @@ def cmd_runs(args: argparse.Namespace) -> dict:
     }
 
 
+def run_written_by(root: str, audit_id: str, repo: str, task: str) -> str:
+    """The ring entry `task` wrote to `audit_id`'s ring for `repo`. Raises QueryError.
+
+    The entry whose writer sidecar names `builtin-schedule:<audit_id>:<task>`
+    and holds the SHA-256 of the entry's own bytes, newest first, as the bench's
+    shadow check reads it. A sidecar whose digest doesn't match is another
+    entry's, or a torn write, and never counts. No entry is a run that died
+    before `finish`, or one that never ran: the comparison counts that slot as
+    a gap, never as a pass. The sidecar is on disk only, so the broker store
+    can't answer this.
+    """
+    if _is_broker(root):
+        raise QueryError(
+            "a run is found by its task through the writer sidecar on disk, which the "
+            "broker store doesn't serve: pass --root naming the store directory"
+        )
+    try:
+        runs_dir = os.path.join(report_status.store_path(root, audit_id, repo), report_status.RUNS_DIR)
+    except ValueError as exc:
+        raise QueryError(f"{audit_id} in {repo}: {_oneline(exc)}") from exc
+    wanted = f"{WRITER_BUILTIN}:{audit_id}:{task}"
+    for name in reversed(_ring(root, audit_id, repo)):
+        stem = name[: -len(".json")]
+        try:
+            with open(os.path.join(runs_dir, stem + WRITER_SUFFIX), "rb") as handle:
+                sidecar = json.loads(handle.read().decode("ascii"))
+            with open(os.path.join(runs_dir, name), "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+        except (OSError, ValueError):
+            continue
+        if isinstance(sidecar, dict) and sidecar.get("writer") == wanted and sidecar.get("sha256") == digest:
+            return name
+    raise QueryError(
+        f"{audit_id} has no ring entry for {repo} written by task {task}: the run died "
+        "before finish, never ran, or has left the ring",
+        task=task,
+        died=True,
+    )
+
+
+def _epoch_of(value: object) -> float | None:
+    """An envelope timestamp as epoch seconds, or None when it doesn't parse."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.timestamp()
+
+
+def _run_epoch(envelope: dict) -> float | None:
+    """When a run started, or when it finished if it doesn't say."""
+    started = _epoch_of(envelope.get("started_at"))
+    return started if started is not None else _epoch_of(envelope.get("finished_at"))
+
+
+def _nearest_run(
+    root: str, audit_id: str, repo: str, epoch: float, window_s: float
+) -> tuple[str, dict, list[str]]:
+    """The ring entry of `audit_id` that started nearest `epoch` within `window_s`.
+
+    Returns its name, its envelope, and the entries that couldn't be read. An
+    unreadable entry is named rather than skipped silently, since it may be the
+    pair. Raises QueryError when nothing readable is inside the window.
+    """
+    best: tuple[float, str, dict] | None = None
+    unreadable: list[str] = []
+    for name in _ring(root, audit_id, repo):
+        try:
+            _, envelope = load_envelope(root, audit_id, repo, name)
+        except QueryError:
+            unreadable.append(name)
+            continue
+        at = _run_epoch(envelope)
+        if at is None:
+            unreadable.append(name)
+            continue
+        distance = abs(at - epoch)
+        if distance <= window_s and (best is None or distance < best[0]):
+            best = (distance, name, envelope)
+    if best is None:
+        raise QueryError(
+            f"{audit_id} has no run for {repo} that started within {window_s / SECONDS_PER_HOUR:g}h "
+            "of the canary run",
+            unreadable_runs=unreadable,
+        )
+    return best[1], best[2], unreadable
+
+
+def _coverage(audit_id: str, name: str, envelope: dict) -> dict[str, dict]:
+    """Per cluster: whether the run audited it, and which checks ran or didn't apply."""
+    coverage: dict[str, dict] = {}
+    for cluster in _scope_clusters(audit_id, name, envelope):
+        where = str(cluster.get("name", ""))
+        coverage[where] = {
+            "skipped": False,
+            "ran": {str(e.get("check")) for e in cluster.get("checks_run") or [] if isinstance(e, dict)},
+            "na": {
+                str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)
+            },
+        }
+    scope = envelope["document"]["scope"]
+    for entry in scope.get("skipped") or []:
+        if isinstance(entry, dict):
+            coverage[str(entry.get("cluster", ""))] = {"skipped": True, "ran": set(), "na": set()}
+    return coverage
+
+
+def _withheld_of(envelope: dict) -> list[dict]:
+    """The posture findings a run withheld for want of a declared-intent search."""
+    block = envelope["document"].get(POSTURES_WITHHELD_KEY)
+    findings = block.get("findings") if isinstance(block, dict) else None
+    return [f for f in findings or [] if isinstance(f, dict)]
+
+
+def _absence_reason(finding: dict, other_withheld: set[str], other_coverage: dict[str, dict]) -> str:
+    """Why the other run doesn't hold `finding`: one of COMPARE_REASONS."""
+    if str(finding.get("id")) in other_withheld:
+        return COMPARE_WITHHELD
+    cluster = other_coverage.get(str(finding.get("cluster", "")))
+    if cluster is None or cluster["skipped"]:
+        return COMPARE_NOT_AUDITED
+    check = str(finding.get("check", ""))
+    if check in cluster["na"]:
+        return COMPARE_NOT_APPLICABLE
+    if check not in cluster["ran"]:
+        return COMPARE_NOT_RUN
+    return COMPARE_MISSED
+
+
+def _run_summary(audit_id: str, repo: str, name: str, envelope: dict, findings: list[dict], limit: int) -> dict:
+    coverage = _coverage(audit_id, name, envelope)
+    gaps = envelope.get("coverage_gaps")
+    gaps = [str(g) for g in gaps] if isinstance(gaps, list) else []
+    by_severity: dict[str, int] = {}
+    for finding in findings:
+        severity = str(finding.get("severity", "")).strip().lower()
+        by_severity[severity] = by_severity.get(severity, 0) + 1
+    return {
+        "audit_id": audit_id,
+        "repo": repo,
+        "run": name,
+        "started_at": envelope.get("started_at"),
+        "finished_at": envelope.get("finished_at"),
+        "status": envelope.get("status"),
+        "partial": bool(envelope.get("partial")),
+        "silent_ok": bool(envelope.get("silent_ok")),
+        "id_scheme": envelope.get("id_scheme"),
+        "findings": len(findings),
+        "by_severity": by_severity,
+        "postures_withheld": len(_withheld_of(envelope)),
+        "clusters_audited": sorted(c for c, v in coverage.items() if not v["skipped"]),
+        "clusters_not_audited": sorted(c for c, v in coverage.items() if v["skipped"]),
+        "coverage_gaps_total": len(gaps),
+        "coverage_gaps": gaps[:limit],
+    }
+
+
+def _absent_from(
+    held: list[dict], other_ids: set[str], other_withheld: set[str], other_coverage: dict[str, dict], limit: int
+) -> dict:
+    """The findings in `held` the other run lacks, grouped by why."""
+    grouped: dict[str, list[dict]] = {reason: [] for reason in COMPARE_REASONS}
+    for finding in sorted(held, key=_severity_key):
+        if str(finding.get("id")) not in other_ids:
+            grouped[_absence_reason(finding, other_withheld, other_coverage)].append(_identity(finding))
+    return {
+        reason: {"total": len(rows), "truncated": len(rows) > limit, "findings": rows[:limit]}
+        for reason, rows in grouped.items()
+    }
+
+
+def cmd_compare(args: argparse.Namespace) -> dict:
+    """One canary run against the live audit's run nearest it (#5620's A/B).
+
+    The canary run is the entry its task wrote (`run_written_by`), never the
+    stream's `latest`: a shadow run records no run-start, so a canary that died
+    before `finish` leaves `latest` on an older run and nothing flags it. Its
+    pair is the live stream's entry that started nearest it, inside
+    `--window-hours`, unless `--against-run` names one.
+
+    Findings match by id. A finding one run holds and the other lacks is
+    grouped by why (COMPARE_REASONS): withheld by the other run for want of a
+    declared-intent search, on a cluster the other didn't audit, a check that
+    didn't apply or didn't run there, or `missed`, the one reason that says the
+    other run looked and saw nothing. Lists are identity columns only, capped
+    at `--limit`, each with its total.
+    """
+    root = _root_of(args)
+    canary_repo = _resolve_repo(root, args.stream, args.repo)
+    live_repo = _resolve_repo(root, args.against, args.repo)
+    canary_name = run_written_by(root, args.stream, canary_repo, args.task)
+    _, canary = load_envelope(root, args.stream, canary_repo, canary_name, include_shadow=args.include_shadow)
+    if _stream_state_and_shadow(root, args.against)[2]:
+        raise QueryError(f"{args.against} is a shadow run's stream: --against names the live audit's")
+    unreadable: list[str] = []
+    if args.against_run:
+        live_name, live = load_envelope(root, args.against, live_repo, args.against_run)
+    else:
+        at = _run_epoch(canary)
+        if at is None:
+            raise QueryError(
+                f"{args.stream}/{canary_name} says neither when it started nor when it "
+                "finished, so it has no pair by time: name one with --against-run"
+            )
+        live_name, live, unreadable = _nearest_run(
+            root, args.against, live_repo, at, args.window_hours * SECONDS_PER_HOUR
+        )
+    canary_findings = _findings_of(args.stream, canary_name, canary)
+    live_findings = _findings_of(args.against, live_name, live)
+    canary_ids = {str(f.get("id")) for f in canary_findings}
+    live_ids = {str(f.get("id")) for f in live_findings}
+    canary_withheld = {str(f.get("id")) for f in _withheld_of(canary)}
+    live_withheld = {str(f.get("id")) for f in _withheld_of(live)}
+    return {
+        "root": root,
+        "task": args.task,
+        "window_hours": None if args.against_run else args.window_hours,
+        "canary": _run_summary(args.stream, canary_repo, canary_name, canary, canary_findings, args.limit),
+        "live": _run_summary(args.against, live_repo, live_name, live, live_findings, args.limit),
+        "unreadable_live_runs": unreadable,
+        # Ids compare only within one id scheme; a mismatch makes every
+        # difference below suspect, so it is said once, here.
+        "id_scheme_match": canary.get("id_scheme") == live.get("id_scheme"),
+        "in_both": len(canary_ids & live_ids),
+        "live_only": _absent_from(
+            live_findings, canary_ids, canary_withheld, _coverage(args.stream, canary_name, canary), args.limit
+        ),
+        "canary_only": _absent_from(
+            canary_findings, live_ids, live_withheld, _coverage(args.against, live_name, live), args.limit
+        ),
+        # A clean run posts nothing; both clean, or both not, is silence parity.
+        "clean": {"canary": not canary_findings, "live": not live_findings},
+        "error": None,
+    }
+
+
 def _positive(value: str) -> int:
     number = int(value)
     if number < 1:
@@ -852,7 +1138,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--run",
         help="a stamp from `runs` (with or without .json); default is the newest run",
     )
-    subcommands = parser.add_subparsers(dest="command", required=True)
+    # The metavar lists the subcommands a person or the agent may ask; `compare`
+    # (below) is left out of it, as INCLUDE_SHADOW_FLAG is left out of help.
+    subcommands = parser.add_subparsers(dest="command", required=True, metavar=PUBLIC_SUBCOMMANDS)
 
     streams = subcommands.add_parser(
         "streams", parents=[shared], help="one row per stream: last run, status, counts, liveness"
@@ -905,6 +1193,17 @@ def build_parser() -> argparse.ArgumentParser:
     runs = subcommands.add_parser("runs", parents=[shared, repo_flag], help="the stamps the ring holds")
     runs.add_argument("stream")
     runs.set_defaults(handler=cmd_runs)
+
+    # Not in PUBLIC_SUBCOMMANDS and no help line, as INCLUDE_SHADOW_FLAG has
+    # none: the canary's comparison, not an answer to a person.
+    compare = subcommands.add_parser("compare", parents=[shared, repo_flag])
+    compare.add_argument("stream", help="the canary's stream")
+    compare.add_argument("--task", required=True, help="the canary run's task id")
+    compare.add_argument("--against", required=True, help="the live audit's stream")
+    compare.add_argument("--against-run", help="the live run's stamp (default: the one nearest in time)")
+    compare.add_argument("--window-hours", type=_positive, default=DEFAULT_PAIR_WINDOW_HOURS)
+    compare.add_argument("--limit", type=_positive, default=DEFAULT_LIMIT)
+    compare.set_defaults(handler=cmd_compare)
     return parser
 
 
