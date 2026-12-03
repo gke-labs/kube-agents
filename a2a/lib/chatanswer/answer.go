@@ -111,7 +111,7 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 	// A step the gateway would act on as a command is no button. Its format
 	// characters go first (chatmsg.ButtonText), so the label shows what a
 	// click sends and the command check reads that.
-	step = chatmsg.ButtonText(step)
+	step = strings.Join(strings.Fields(chatmsg.ButtonText(step)), " ")
 	if step != "" && !chattext.IsCommand(step) {
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
 	}

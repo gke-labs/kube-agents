@@ -101,6 +101,19 @@ class ButtonTextTest(unittest.TestCase):
         msg = cm.answer_message("The pod is OOMKilled at its 64Mi limit.\n\n[next: raise the\u2060 memory limit]")
         self.assertEqual(msg["choices"], [{"text": "raise the memory limit", "next": True}])
 
+    def test_a_format_character_between_spaces_keeps_the_choice(self):
+        # The label's whitespace is collapsed, so the reply's is too: the reply still
+        # contains the label, and the needs-you options keep their buttons.
+        msg = cm.needs_you_message("Which way?\n\n1. Canary \u200b first\n2. All at once", card="K-12")
+        self.assertEqual([c["text"] for c in msg["choices"]], ["Canary first", "All at once"])
+        for c in msg["choices"]:
+            self.assertIn(c["text"], c.get("reply", c["text"]))
+
+    def test_a_link_label_drops_format_characters(self):
+        links = cm._links([("\U0001f9d1\u200d\U0001f4bb On-call runbook", "https://example.com/runbook"),
+                           ("Pro\u00adcedure", "https://example.com/p")])
+        self.assertEqual([l["text"] for l in links], ["\U0001f9d1\U0001f4bb On-call runbook", "Procedure"])
+
     def test_letters_emoji_and_punctuation_are_kept(self):
         for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
             with self.subTest(label=label):

@@ -214,6 +214,12 @@ func TestTheLayoutsButtonsCarryNoFormatCharacter(t *testing.T) {
 	if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise the memory limit" || !msg.Choices[0].Next {
 		t.Fatalf("answerChat = %+v, %v; want one clean next step", msg.Choices, ok)
 	}
+	// Removed from between two spaces, it leaves one space, as the options'
+	// labels do (and the Python port).
+	spaced := "Running.\n\n[next: raise \u200b limit]"
+	if msg, ok := answerChat(spaced); !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise limit" {
+		t.Fatalf("answerChat(%q) = %+v, %v; want the step %q", spaced, msg.Choices, ok, "raise limit")
+	}
 	for _, a := range []string{offer, step} {
 		if _, ok := resultChatPart(a); !ok {
 			t.Errorf("resultChatPart(%.40q) refused: the cleaned message should validate", a)
