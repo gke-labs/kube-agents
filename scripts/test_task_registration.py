@@ -765,10 +765,37 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertIn("matches no namespace created by stack", problems[0])
         self.assertIn("'seeded-drain-budgetz'", problems[0])
 
-        # Parked / unlanded case in fixture_not_ready is exempt
+        # Landed stack with a safeguard typo is rejected even if fixture_not_ready=True
         problems = []
         validator._stack_safeguard_namespaces(spec_typo, problems, fixture_not_ready=True)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+
+        # Unlanded stack whose directory does not exist is exempt when fixture_not_ready=True
+        spec_unlanded = {
+            "infrastructure": {
+                "stack": "prebuilt/nonexistent-future-stack-fixture",
+            },
+            "verification_spec": [
+                {
+                    "name": "safeguard-unlanded",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "future-workload",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_unlanded, problems, fixture_not_ready=True)
         self.assertEqual(problems, [])
+
+        # Unlanded stack without fixture_not_ready is rejected
+        problems = []
+        validator._stack_safeguard_namespaces(spec_unlanded, problems, fixture_not_ready=False)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
 
     def test_prebuilt_stacks_declare_namespace_parity(self):
         """Every prebuilt stack that declares a namespace or *_namespace variable

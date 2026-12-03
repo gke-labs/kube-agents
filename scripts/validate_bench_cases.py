@@ -2176,10 +2176,16 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
 
 
 @functools.lru_cache(maxsize=128)
-def _stack_declared_namespaces(stack_rel_path: str) -> dict[str, Any]:
+def _stack_dir(stack_rel_path: str) -> pathlib.Path:
     stack_dir = BENCH_TF_DIR / stack_rel_path
     if not stack_dir.is_dir() and not stack_rel_path.startswith("prebuilt/"):
         stack_dir = BENCH_TF_DIR / "prebuilt" / stack_rel_path
+    return stack_dir
+
+
+@functools.lru_cache(maxsize=128)
+def _stack_declared_namespaces(stack_rel_path: str) -> dict[str, Any]:
+    stack_dir = _stack_dir(stack_rel_path)
     ns_file = stack_dir / STACK_NAMESPACES_FILENAME
     if ns_file.is_file():
         try:
@@ -2234,16 +2240,21 @@ def _stack_safeguard_namespaces(
     the case's stack creates; a typo or foreign namespace makes the safeguard
     pass vacuously. Stacks declare static namespaces in namespaces.json
     (optionally keyed by task under tasks), or receive them via
-    infrastructure.variables (namespace or *_namespace)."""
-    if fixture_not_ready:
-        return
+    infrastructure.variables (namespace or *_namespace).
+
+    If fixture_not_ready is True and the stack has not landed yet (its directory
+    does not exist), the check is skipped. Landed stacks are always checked even
+    when the case is parked in FIXTURE_NOT_READY."""
     infrastructure = spec.get("infrastructure") if isinstance(spec, dict) else None
     if not isinstance(infrastructure, dict):
         return
     stack = infrastructure.get("stack")
     if not isinstance(stack, str) or not stack.strip():
         return
-    created = _stack_created_namespaces(stack.strip(), infrastructure.get("variables"))
+    stack_rel = stack.strip()
+    if fixture_not_ready and not _stack_dir(stack_rel).is_dir():
+        return
+    created = _stack_created_namespaces(stack_rel, infrastructure.get("variables"))
     entries = spec.get("verification_spec")
     if not isinstance(entries, list):
         return
