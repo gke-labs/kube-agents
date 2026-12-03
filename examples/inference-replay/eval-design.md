@@ -312,8 +312,10 @@ The rules that keep this safe:
   `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
   version-control verbs' clone head, published commit and remote branch tip), since each pool
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
-  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
-  and status stay literal. An uppercase or shorter value under either key stays literal, and so does a
+  and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal; and a Cloud Monitoring alert policy or condition id
+  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run,
+  with its `build-id` label keyed as a bare number. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
