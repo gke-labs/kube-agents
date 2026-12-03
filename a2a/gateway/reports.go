@@ -183,6 +183,11 @@ func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
 // anywhere else (a console turn with no reply, a whole-space or DM key)
 // carries none; the number is 0 for every turn but a thread's.
 func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedReport, uint64, bool) {
+	// DO-NOT-MERGE red twin mutation: an inject turn carries no kept report,
+	// so a reply under a planted or relayed report has nothing to answer from.
+	if strings.HasPrefix(rec.Key, injectKeyPrefix) {
+		return lib.PushedReport{}, 0, false
+	}
 	if replyTo == "" {
 		if !lib.ThreadKeyedConversation(rec.Key) {
 			return lib.PushedReport{}, 0, false
