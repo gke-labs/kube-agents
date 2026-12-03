@@ -1506,6 +1506,16 @@ class TestCompare(StoreTestCase):
         )
         self.assertIn("within 3h", payload["error"])
 
+    def test_an_unreadable_live_entry_that_may_be_the_pair_is_named_and_a_far_one_is_not(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062500.000000Z", [finding("a")])
+        runs = self.stream_dir(AUDIT) / "runs"
+        (runs / "20260826T062100.000000Z.json").write_text("{torn", encoding="utf-8")
+        (runs / "20260819T062100.000000Z.json").write_text("{torn", encoding="utf-8")
+        payload = self.compare("task-today")
+        self.assertEqual(payload["live"]["run"], "20260826T062500.000000Z.json")
+        self.assertEqual(payload["unreadable_live_runs"], ["20260826T062100.000000Z.json"])
+
     def test_against_run_names_the_pair_whatever_the_time(self):
         self.write_canary(self.TODAY, "task-today", [finding("a")])
         self.write_run(AUDIT, "20260820T062100.000000Z", [finding("a")])
@@ -1578,7 +1588,20 @@ class TestCompare(StoreTestCase):
         payload = self.compare("task-today")
         self.assertEqual(payload["canary"]["clusters_not_audited"]["items"], ["prod-us-east"])
 
+    def local_time_is_not_utc(self):
+        """Run under a zone west of UTC, so a naive timestamp read as local time is hours off."""
+        env = patch.dict(os.environ, {"TZ": "EST5EDT"})
+        env.start()
+        time.tzset()
+
+        def restore():
+            env.stop()
+            time.tzset()
+
+        self.addCleanup(restore)
+
     def test_the_pair_is_read_start_against_start(self):
+        self.local_time_is_not_utc()
         self.write_canary(self.TODAY, "task-today", [finding("a")], started_at="2026-08-26T06:20:00+00:00")
         # Started nearest, finished far later: start is what pairs.
         self.write_run(
@@ -1738,9 +1761,21 @@ class TestCompare(StoreTestCase):
 
             return call
 
-        mutators = ("replace", "rename", "remove", "unlink", "mkdir", "makedirs", "rmdir", "chmod", "write")
+        mutators = ("replace", "rename", "remove", "unlink", "mkdir", "makedirs", "rmdir", "chmod", "write", "truncate")
+        real_os_open = os.open
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+        def watching_os_open(path, flags, *args, **kwargs):
+            if flags & write_flags:
+                writes.append((path, flags))
+            return real_os_open(path, flags, *args, **kwargs)
+
         with contextlib.ExitStack() as stack:
             stack.enter_context(patch("builtins.open", watching_open))
+            stack.enter_context(patch("io.open", watching_open))
+            stack.enter_context(patch("os.open", watching_os_open))
+            for method in ("write_text", "write_bytes", "touch"):
+                stack.enter_context(patch.object(Path, method, refuse(f"Path.{method}")))
             for name in mutators:
                 stack.enter_context(patch(f"os.{name}", refuse(f"os.{name}")))
             stack.enter_context(patch("socket.socket.connect", refuse("socket.connect")))

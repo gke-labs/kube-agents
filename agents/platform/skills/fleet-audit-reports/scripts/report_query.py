@@ -121,6 +121,10 @@ SECONDS_PER_HOUR = 3600
 # What a canary run is paired by, in order: its start, else its finish. The
 # live run is read by the same field.
 PAIR_TIME_FIELDS = ("started_at", "finished_at")
+# An unreadable live entry says nothing about when it ran but its ring stamp,
+# which is written at finish. One stamped within this many windows of the
+# canary run may have been its pair, so it is reported as such.
+UNREADABLE_PAIR_WINDOWS = 2
 
 # `compare`'s reasons a finding one run holds is absent from the other, in the
 # order they are tested. Only `missed` says the writer holds that the other run
@@ -960,20 +964,34 @@ def _nearest_run(
     `field` is the canary's own (`started_at`, else `finished_at`), so like is
     compared with like: a run's start against a run's start. Returns the
     entry's name, its envelope, and the entries that couldn't be read or don't
-    carry `field`. Those are named, not skipped silently, since one may be the
-    pair. Raises QueryError when nothing readable is inside the window.
+    carry `field` and may have been the pair: stamped within
+    UNREADABLE_PAIR_WINDOWS windows of `epoch`, or with a stamp that doesn't
+    parse. Those are named, not skipped silently, and the comparison doesn't
+    read as clean beside them. Raises QueryError when nothing readable is
+    inside the window.
     """
     best: tuple[float, str, dict] | None = None
     unreadable: list[str] = []
+
+    def maybe_the_pair(name: str) -> bool:
+        try:
+            stamped = datetime.strptime(name[: -len(".json")], report_status.RUN_STAMP_FORMAT)
+        except ValueError:
+            return True
+        at = stamped.replace(tzinfo=timezone.utc).timestamp()
+        return abs(at - epoch) <= window_s * UNREADABLE_PAIR_WINDOWS
+
     for name in _ring(root, audit_id, repo):
         try:
             _, envelope = load_envelope(root, audit_id, repo, name)
         except QueryError:
-            unreadable.append(name)
+            if maybe_the_pair(name):
+                unreadable.append(name)
             continue
         at = _epoch_of(envelope.get(field))
         if at is None:
-            unreadable.append(name)
+            if maybe_the_pair(name):
+                unreadable.append(name)
             continue
         distance = abs(at - epoch)
         if distance <= window_s and (best is None or distance < best[0]):

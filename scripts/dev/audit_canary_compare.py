@@ -26,12 +26,19 @@ Each slot gets one verdict:
   its declared-intent search ships, every canary run is partial.
 - `partial-coverage`: nothing `missed`, but the canary audited fewer clusters or
   covered fewer checks than the live run, with or without a finding to show it.
-- `differs`: a finding is `missed` one way or the other, the canary called a
-  check inapplicable where the live run found something with it, or the id
-  schemes differ.
+- `differs`: a finding is `missed` one way or the other, one run called a check
+  inapplicable on a cluster where the other found something with it, or the
+  id schemes differ.
 - `died`: the task wrote no entry. `unread`: the comparison couldn't be made
   (no live run in the window, an unreadable store or entry, kubectl failed,
-  or a live run that audited no cluster, which leaves nothing to compare).
+  a live run that audited no cluster, which leaves nothing to compare, or an
+  unreadable live entry that may have been the pair).
+
+A posture only the canary withheld (its declared-intent search didn't run, and
+the live run has no such finding) is in no group: only the canary's
+`postures_withheld` count shows it. Until the canary runs that search, it
+withholds every finding of its declarable checks, so this comparison can't see
+a canary-only finding on those checks.
 - `no-task`, `running`: the run has no task yet, or hasn't ended.
 
 Exit 0 when every ended run was compared, 1 when any was `died`, `unread` or
@@ -147,8 +154,15 @@ def verdict(run: dict, payload: dict | None) -> str:
         return UNREAD
     if not payload["live"]["clusters_audited"]["total"]:
         return UNREAD
+    if payload.get("unreadable_live_runs"):
+        # The live entry that may have been the pair couldn't be read, so the
+        # one compared may not be it.
+        return UNREAD
     missed = payload["live_only"][MISSED]["total"] + payload["canary_only"][MISSED]["total"]
-    if missed or payload["live_only"][NOT_APPLICABLE]["total"] or not payload.get("id_scheme_match"):
+    # A finding on a check the other run called inapplicable there is a
+    # disagreement about the cluster, in either direction.
+    inapplicable = payload["live_only"][NOT_APPLICABLE]["total"] + payload["canary_only"][NOT_APPLICABLE]["total"]
+    if missed or inapplicable or not payload.get("id_scheme_match"):
         return DIFFERS
     short = (
         payload["canary"]["clusters_short"]["total"]

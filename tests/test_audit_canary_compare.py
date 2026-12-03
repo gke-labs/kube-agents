@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -204,6 +205,39 @@ class TestAuditCanaryCompare(unittest.TestCase):
         canary["document"]["declared"] = [{k: published[k] for k in ("check", "cluster", "namespace", "object")}]
         live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [published])
         self.assertEqual(self.verdict_of(canary, live), compare.MATCH)
+
+    def test_a_canary_finding_on_a_check_the_live_run_called_inapplicable_differs(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [finding("n")], shadow=True)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [], checks=("default-sa-automount",))
+        live["document"]["scope"]["clusters"][0]["checks_not_applicable"] = [{"check": "netpol-missing", "reason": "x"}]
+        self.assertEqual(self.verdict_of(canary, live), compare.DIFFERS)
+
+    def test_an_unreadable_live_entry_that_may_be_the_pair_is_unread(self):
+        runs = self.root / LIVE / STORE_KEY / "runs"
+        runs.mkdir(parents=True, exist_ok=True)
+        (runs / "20260826T062030.000000Z.json").write_text("{torn")
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
+        self.assertEqual(self.verdict_of(canary, live), compare.UNREAD)
+
+    def test_a_run_with_no_task_is_not_compared_and_exits_one(self):
+        self.schedule["status"]["recentRuns"].append(
+            {"slotTime": "2026-08-26T06:20:00Z", "completionTime": "2026-08-26T06:21:00Z", "outcome": "Lost"}
+        )
+        code, out = self.main()
+        self.assertEqual(code, compare.EXIT_SOME_UNREAD)
+        self.assertEqual(compare.row(out[0]["run"], out[0]["comparison"])["verdict"], compare.NO_TASK)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_run_kubectl_answers_a_timeout_and_a_missing_kubectl_as_failed_runs(self):
+        for raised, said in (
+            (subprocess.TimeoutExpired(["kubectl"], compare.KUBECTL_TIMEOUT_S), "timed out"),
+            (FileNotFoundError(2, "No such file or directory", "kubectl"), "could not run"),
+        ):
+            with self.subTest(said=said), unittest.mock.patch.object(compare.subprocess, "run", side_effect=raised):
+                done = compare.run_kubectl(["kubectl", "get", "x"])
+                self.assertEqual(done.returncode, 1)
+                self.assertIn(said, done.stderr)
 
     def test_a_failed_exec_is_unread_and_the_table_goes_on(self):
         self.add_run("t-26", "2026-08-26T06:20:00Z")
