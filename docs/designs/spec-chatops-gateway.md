@@ -3414,10 +3414,12 @@ up to five minutes old.
 shared channel or a group chat of the install's tenant can hold members of other tenants. An
 `allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
 nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
-personal chat, the adapter reads the sender's member record before it reads the activity as a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
 message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
 (Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
-for a thread and the activity's `from.id`. The broker returns the member's two ids and, when the
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
 record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
 to case; the tenant id stays in the broker, a record that names no tenant carries no flag
 (unknown is not another tenant), and an install with no tenant configured is refused the read. A
