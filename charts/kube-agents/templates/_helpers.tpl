@@ -3890,17 +3890,33 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
         {{- end -}}
       {{- end -}}
     {{- end -}}
-    {{- $spReqCpu = mul $n ($sp.cpuMillisRequest | default 0 | int64) -}}
-    {{- $spLimCpu = mul $n ($sp.cpuMillisLimit | default 0 | int64) -}}
-    {{- $spReqMem = mul $n ($sp.memoryBytesRequest | default 0 | int64) -}}
-    {{- $spLimMem = mul $n ($sp.memoryBytesLimit | default 0 | int64) -}}
+    {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
+    {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
+    {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
+    {{- $spMemLim := $sp.memoryBytesLimit | default 0 | int64 -}}
+    {{- $spEphReq := $sp.ephemeralStorageBytesRequest | default 0 | int64 -}}
+    {{- $spEphLim := $sp.ephemeralStorageBytesLimit | default 0 | int64 -}}
+    {{- if include "kube-agents.gkeAutopilot" . -}}
+      {{- $spCpuReq = max (include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spCpuReq) 250.0)) 250.0) | int64) 250 | int64 -}}
+      {{- $spMemReq = max $spMemReq 536870912 | int64 -}}
+      {{- $memFloor := include "kube-agents.clampInt64" (ceil (divf (mulf (float64 $spCpuReq) 1073741824.0) 1000.0)) | int64 -}}
+      {{- $spMemReq = max $spMemReq $memFloor | int64 -}}
+      {{- $cpuFloor := include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spMemReq) 1744830464.0)) 250.0) | int64 -}}
+      {{- $spCpuReq = max $spCpuReq $cpuFloor | int64 -}}
+      {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
+      {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
+    {{- end -}}
+    {{- $spReqCpu = mul $n $spCpuReq -}}
+    {{- $spLimCpu = mul $n $spCpuLim -}}
+    {{- $spReqMem = mul $n $spMemReq -}}
+    {{- $spLimMem = mul $n $spMemLim -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
-    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n ($sp.cpuMillisRequest | default 0 | int64))) | int64 -}}
-    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n ($sp.cpuMillisLimit | default 0 | int64))) | int64 -}}
-    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n ($sp.memoryBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n ($sp.memoryBytesLimit | default 0 | int64))) | int64 -}}
-    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n ($sp.ephemeralStorageBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n ($sp.ephemeralStorageBytesLimit | default 0 | int64))) | int64 -}}
+    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
+    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
+    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n $spMemReq)) | int64 -}}
+    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n $spMemLim)) | int64 -}}
+    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n $spEphReq)) | int64 -}}
+    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n $spEphLim)) | int64 -}}
   {{- end -}}
   {{- /* The A2A gateway's standby: the operator runs it at two replicas under the
          election (on unless operator.extraEnv sets A2A_GATEWAY_ELECTION to "false"),

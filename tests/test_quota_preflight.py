@@ -1665,6 +1665,23 @@ class PreflightDecisionTest(unittest.TestCase):
                 req = self._requirements(values=values)
                 self._assert_counts({key: req[key] - base[key] for key in base}, sp)
 
+    def test_the_scope_publishers_job_pod_on_autopilot_is_at_autopilots_per_pod_minimums(self) -> None:
+        """On GKE Autopilot the scope publisher's Job pod is admitted at Autopilot's per-Pod
+        minimums (250m CPU, 512Mi memory) where those exceed its configured request (#7849)."""
+        autopilot = ["--api-versions", _AUTOPILOT_API]
+        sp = self._scope_publisher()
+        want = {
+            **sp,
+            "cpuMillisRequest": 250,
+            "cpuMillisLimit": max(sp["cpuMillisLimit"], 250),
+            "memoryBytesRequest": max(sp["memoryBytesRequest"], 512 * 1024**2),
+            "memoryBytesLimit": max(sp["memoryBytesLimit"], 512 * 1024**2),
+        }
+        for field in sp["scopeMembers"]:
+            with self.subTest(field):
+                delta = self._scope_delta({"platformAgent": {"scope": {field: ["x"]}}}, extra_args=autopilot)
+                self._assert_counts(delta, want)
+
     def test_the_scope_publishers_job_pod_is_not_counted_when_it_cannot_run(self) -> None:
         for name, values, extra in (
             ("policy off", {**self._POLICY_OFF, "platformAgent": {"scope": {"folders": ["x"]}}}, None),
