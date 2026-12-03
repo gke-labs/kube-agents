@@ -203,6 +203,10 @@ const (
 	// confer the scope role (scopeBrokerRoleEnabled).
 	scopeResolvedReasonUnowned      = "UnownedServiceAccount"
 	scopeResolvedReasonNotConferred = "ScopeRoleNotConferred"
+	// scopeResolvedReasonBrokerNotReady: no current document, and the broker
+	// has not finished rolling out the template that confers the scope role,
+	// so no publisher Job starts (scopeBrokerServesPublisher).
+	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
 	// scopeDocumentQuoteLimit bounds a document value the condition message
 	// quotes: the publisher's ConfigMap is not trusted to keep the message
 	// under the CRD's limit, and a status write over it fails whole.
@@ -904,19 +908,17 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 	}
 	memberHash := scopeMemberHash(agent)
 	decision := decideScopePublish(mine, memberHash, now)
-	if decision.start {
-		// Not before the broker serves the scope role to this publisher: a Job
-		// that reaches a broker pod from before the role was conferred is
-		// refused as unauthenticated and publishes an empty clusters map,
-		// which stands for 15 minutes.
-		ready, err := r.scopeBrokerServesPublisher(ctx, agent)
-		if err != nil {
-			return scopePublisherOutcome{}, err
-		}
-		if !ready {
-			decision.start = false
-			decision.requeue = scopePublisherBrokerWait
-		}
+	// Not before the broker serves the scope role to this publisher: a Job
+	// that reaches a broker pod from before the role was conferred is refused
+	// as unauthenticated and publishes an empty clusters map, which stands for
+	// 15 minutes.
+	brokerReady, brokerWait, err := r.scopeBrokerServesPublisher(ctx, agent)
+	if err != nil {
+		return scopePublisherOutcome{}, err
+	}
+	if decision.start && !brokerReady {
+		decision.start = false
+		decision.requeue = scopePublisherBrokerWait
 	}
 	if decision.start {
 		job := buildScopePublisherJob(agent, now, memberHash)
@@ -938,6 +940,7 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 		return scopePublisherOutcome{}, fmt.Errorf("failed to read the resolved scope: %w", err)
 	}
 	condition, fresh := scopeResolvedCondition(agent, data, now)
+	condition = scopeBrokerWaitCondition(agent, condition, brokerReady, brokerWait)
 	outcome.condition = &condition
 	if fresh > 0 && fresh < outcome.requeue {
 		outcome.requeue = fresh
@@ -963,33 +966,54 @@ func (r *PlatformAgentReconciler) clearResolvedScope(ctx context.Context, agent 
 	return nil
 }
 
+// scopeBrokerWaitCondition is condition, except that with no current
+// document (Missing or Stale) while the broker isn't serving the publisher, it
+// says what the publisher waits on rather than only that there is none. A
+// current document keeps its reading: the wait only holds back the next Job.
+func scopeBrokerWaitCondition(agent *agentv1alpha1.PlatformAgent, condition metav1.Condition, brokerReady bool, brokerWait string) metav1.Condition {
+	if brokerReady || (condition.Reason != scopeResolvedReasonMissing && condition.Reason != scopeResolvedReasonStale) {
+		return condition
+	}
+	return *scopeNotRunCondition(agent, scopeResolvedReasonBrokerNotReady,
+		"waiting for the credential broker to finish rolling out the template that confers the scope role ("+brokerWait+"); no scope publisher Job starts until it does")
+}
+
 // scopePublisherBrokerWait is how soon the reconcile looks again while the
 // broker is still rolling onto the template that confers the scope role.
 const scopePublisherBrokerWait = 15 * time.Second
 
 // scopeBrokerServesPublisher is whether the broker Deployment has finished
 // rolling out a template whose scope callers name this publisher: every
-// replica on it and available, none from an older one left.
-func (r *PlatformAgentReconciler) scopeBrokerServesPublisher(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+// replica on it and available, none from an older one left. When not, it says
+// what is outstanding, for the ScopeResolved message.
+func (r *PlatformAgentReconciler) scopeBrokerServesPublisher(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, string, error) {
 	dep := &appsv1.Deployment{}
 	if err := r.Get(ctx, types.NamespacedName{Name: credentialProxyName(agent), Namespace: agent.Namespace}, dep); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return false, "Deployment " + credentialProxyName(agent) + " not found", nil
 		}
-		return false, fmt.Errorf("failed to read the credential broker Deployment: %w", err)
-	}
-	if !a2aDeploymentFullyOnTemplate(dep) {
-		return false, nil
+		return false, "", fmt.Errorf("failed to read the credential broker Deployment: %w", err)
 	}
 	caller := scopePublisherBrokerCaller(agent)
+	named := false
 	for _, c := range dep.Spec.Template.Spec.Containers {
 		for _, e := range c.Env {
 			if e.Name == credentialProxyScopeCallersEnvVar && slices.Contains(strings.Split(e.Value, ","), caller) {
-				return true, nil
+				named = true
 			}
 		}
 	}
-	return false, nil
+	if !named {
+		return false, "its template does not name the publisher yet", nil
+	}
+	if !a2aDeploymentFullyOnTemplate(dep) {
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		return false, fmt.Sprintf("%d of %d replicas updated, %d available, %d in all", dep.Status.UpdatedReplicas, desired, dep.Status.AvailableReplicas, dep.Status.Replicas), nil
+	}
+	return true, "", nil
 }
 
 // removeScopePublisher deletes what reconcileScopePublisher rendered, owned
