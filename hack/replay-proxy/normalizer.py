@@ -358,6 +358,9 @@ IPV4_OCTET_MAX = 255
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
+# Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
+# `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
+POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -523,7 +526,10 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
+    # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
+    # `\b` does not end at.
+    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
+                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
