@@ -1431,14 +1431,14 @@ collect_twin_canary_diagnostics() {
   shift 3
   local kctl=("$@") pns="${ns}-profiles"
   # Metadata only, since presubmit artifacts are public: each stored
-  # compliance-audit envelope's status, times, writer, finding ids and gap
-  # count, never its report text; and the resolved scope's project and
+  # compliance-audit envelope's status, times, writer, id scheme, finding
+  # ids and coverage gaps, never its report text; and the resolved scope's project and
   # cluster names with their listing times.
   "${kctl[@]}" exec -n "${ns}" "${AGENT_DIAG_DEPLOYMENT}" -c "${AGENT_DIAG_AGENT_CONTAINER}" -- \
     /opt/hermes/.venv/bin/python3 -c '
 import json, os
 root = "/opt/data/fleet-audit/reports"
-keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "finding_ids")
+keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "id_scheme", "current_ids", "new_ids", "partial", "coverage_gaps", "scheduled_coverage_gaps")
 for d, _, fs in sorted(os.walk(root)):
     if "compliance-audit" not in d:
         continue
@@ -1455,6 +1455,10 @@ for d, _, fs in sorted(os.walk(root)):
         row = {k: e.get(k) for k in keep if k in e}
         row["gap_count"] = len(e.get("gaps") or [])
         row["keys"] = sorted(e)
+        doc = e.get("document")
+        if isinstance(doc, dict):
+            row["document_finding_ids"] = [str(x.get("id")) for x in doc.get("findings") or [] if isinstance(x, dict)]
+            row["document_keys"] = sorted(doc)
         print(p, json.dumps(row, sort_keys=True))
 ' > "${artifact_dir}/${prefix}twin-canary-report-store.txt" 2>&1 || true
   "${kctl[@]}" get configmap platform-agent-resolved-scope -n "${ns}" -o jsonpath='{.data.resolved-scope\.json}' 2>/dev/null \
