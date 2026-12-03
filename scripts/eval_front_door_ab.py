@@ -96,7 +96,9 @@ ANSWER_WORDS = re.compile(r"^\s+rep (\d+) shape: .*\banswer_words=(\d+)")
 # opening that completed inside the deadline; a failed or timed-out opening,
 # and a value that rounds to zero, leave no `turn1_s`, so that repetition is
 # graded but untimed here (TurnSeconds).
-TURN_SECONDS = re.compile(r"^\s+rep (\d+) timing: .*\bturn1_s=(\d+(?:\.\d+)?)")
+# Any timing line matches, so a run whose openings all failed is told from one
+# with no timing lines; group 2 is None on a line without `turn1_s`.
+TURN_SECONDS = re.compile(r"^\s+rep (\d+) timing:(?:.*\bturn1_s=(\d+(?:\.\d+)?))?")
 INFRA_OUTCOME = "infra"
 # A case is wordier on B when its median answer runs longer than A's by more
 # than this share: 3 repetitions carry noise, so small differences aren't
@@ -347,6 +349,9 @@ def read_turn_seconds(directory: Path) -> dict[str, TurnSeconds]:
     Empty when the run has no log or its log has no timing lines."""
     values, graded = _rep_values(directory, TURN_SECONDS)
     if not values:
+        # No timing line at all: an older run, or one without the timing
+        # file. A run whose lines carry no `turn1_s` holds empty lists here
+        # and goes on, so its cases read `- (0/n)` rather than vanish.
         return {}
     return {
         c: TurnSeconds(_median(values[c]) if values.get(c) else None, len(values.get(c, [])), n)
@@ -382,7 +387,11 @@ def _rep_values(
             else:
                 graded[case] += 1
         elif case and (m := pattern.match(line)) and m.group(1) not in infra:
-            values.setdefault(case, []).append(float(m.group(2)))
+            # A line that matched without a value still marks the case as
+            # having lines of this kind (an untimed repetition).
+            values.setdefault(case, [])
+            if m.group(2) is not None:
+                values[case].append(float(m.group(2)))
     return values, graded
 
 

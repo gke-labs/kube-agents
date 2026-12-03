@@ -670,6 +670,33 @@ class OpeningTurnSecondsTest(unittest.TestCase):
             self.assertEqual(ab.read_answer_words(d), {"c": 100})
             self.assertEqual(ab.read_turn_seconds(d)["c"].median, 10.0)
 
+    def test_a_run_whose_every_opening_failed_still_shows_its_cells(self) -> None:
+        """Timing lines without one `turn1_s` are untimed repetitions, not a
+        run without timing: the columns and the untimed count stay."""
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a"), Path(tmp, "b")
+            for d in (a, b):
+                d.mkdir()
+                write_case(d, "c", 3, 3)
+            (a / ab.GRADING_LOG).write_text(
+                "Task c Result: [PASSED]\n"
+                + "".join(f"  rep {i}: pass -- ok\n  rep {i} timing: agent_s=40.0 turn1_s=10.0\n" for i in (1, 2, 3)),
+                encoding="utf-8",
+            )
+            (b / ab.GRADING_LOG).write_text(
+                "Task c Result: [FAILED]\n"
+                + "".join(f"  rep {i}: fail -- deadline\n  rep {i} timing: agent_s=900.0\n" for i in (1, 2, 3)),
+                encoding="utf-8",
+            )
+            (b / ab.FRONT_DOOR_FILE).write_text("session\n", encoding="utf-8")
+            self.assertEqual(ab.read_turn_seconds(b), {"c": ab.TurnSeconds(None, 0, 3)})
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                ab.main([str(a), str(b)])
+        self.assertIn("| 10.0 (3/3) | - (0/3) |", out.getvalue())
+        self.assertIn("no case timed on both", out.getvalue())
+        self.assertIn("A 0, B 3", out.getvalue())
+
     def test_a_case_with_no_timed_repetition_shows_a_dash_and_its_count(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
