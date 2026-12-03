@@ -3247,7 +3247,7 @@ def _plant_on_inject_door(
     With ``respawn``, a plant a gateway standby refused (a 503 naming a
     Retry-After, with two replicas) is sent again through a respawned tunnel,
     which finds the Lease holder (:func:`_transport_retrying`). Only a
-    standby's answer: a standby plants nothing. Any other failure may have
+    standby's answer is retried, because a standby plants nothing. Any other failure may have
     come after the gateway kept the report (a connection lost before the
     answer, or a 502 or 504 from a proxy in front of the door), and sending
     it again could plant it twice, so it is raised at once.
@@ -3255,7 +3255,8 @@ def _plant_on_inject_door(
     Raises:
         planted_report.PlantUnavailable: The door refused the shape (an older
             gateway, or an install without the eval route), could not be
-            reached, or answered with no root.
+            reached, stayed standby past the transport ceiling, or answered
+            with no root.
     """
     url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
 

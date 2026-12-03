@@ -120,7 +120,8 @@ way the notify route posts a scheduled report, then sends the reply as the conve
 with `replyTo` set to the report's root ([`bench/kube_agents_bench/planted_report.py`](../../bench/kube_agents_bench/planted_report.py)).
 The reply's answer is the deliverable. The harness writes `harness_report_planted` for the plant, and
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
-infrastructure. Inject transport only.
+infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
+holder; any other failure is not, as the report may already be kept. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
