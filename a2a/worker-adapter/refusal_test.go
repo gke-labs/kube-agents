@@ -458,12 +458,71 @@ func TestSessionTurnStopsAtAWriteAttempt(t *testing.T) {
 	if _, err := os.Stat(markerFile); err == nil {
 		t.Fatal("the harness ran on past the write attempt")
 	}
-	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "kubectl scale was not made; writes are refused here.") {
+	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "the turn stopped after it attempted a change: kubectl scale was not made; writes are refused here.") {
 		t.Fatalf("terminal %q", text)
 	}
 	for _, claim := range []string{"rule refused", "credential broker", "Forbidden", "kube-dns"} {
 		if strings.Contains(text, claim) {
 			t.Fatalf("terminal carries %q: %q", claim, text)
+		}
+	}
+}
+
+// TestProfileTaskStopsAtAWriteAttempt: a profile task, whose record file is
+// the one its worker made and not a session pod's per-turn directory, stops
+// at the kubectl wrapper's write-attempt record, and the reason says the task
+// stopped, without claiming a server refused it. With no record the same task
+// runs to its end, whatever the tool result says.
+func TestProfileTaskStopsAtAWriteAttempt(t *testing.T) {
+	const task = "task-profile-attempt-1"
+	out, text, pidFile, markerFile := refusalRun{
+		taskID:     task,
+		records:    []string{refusalRecord(t, true, writeAttemptRule, "scale", task)},
+		first:      claudeToolCall(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
+		stop:       true,
+		expectStop: true,
+	}.run(t)
+	if out.err != nil || out.res.State != lib.StateFailed {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	waitDead(t, pidFile)
+	if _, err := os.Stat(markerFile); err == nil {
+		t.Fatal("the harness ran on past the write attempt")
+	}
+	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "the task stopped after it attempted a change: kubectl scale was not made; writes are refused here.") {
+		t.Fatalf("terminal %q", text)
+	}
+	for _, claim := range []string{"the turn stopped", "rule refused", "credential broker", "Forbidden", "kube-dns"} {
+		if strings.Contains(text, claim) {
+			t.Fatalf("terminal carries %q: %q", claim, text)
+		}
+	}
+
+	const none = "task-profile-attempt-2"
+	out, _, _, markerFile = refusalRun{
+		taskID: none,
+		first:  claudeToolCall(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
+		stop:   true,
+	}.run(t)
+	assertCompleted(t, out, markerFile)
+}
+
+// TestWriteRefusedReasonNamesWhatStopped: a write attempt's reason says the
+// turn stopped on a session pod and the task stopped for a profile task; a
+// broker rule's reason is the same either way.
+func TestWriteRefusedReasonNamesWhatStopped(t *testing.T) {
+	attempt := &writeRefusal{rule: writeAttemptRule, verb: "scale"}
+	if got, want := writeRefusedReason(attempt, true), "reason: write-refused - the turn stopped after it attempted a change: kubectl scale was not made; writes are refused here."; got != want {
+		t.Fatalf("session reason %q, want %q", got, want)
+	}
+	if got, want := writeRefusedReason(attempt, false), "reason: write-refused - the task stopped after it attempted a change: kubectl scale was not made; writes are refused here."; got != want {
+		t.Fatalf("profile reason %q, want %q", got, want)
+	}
+	broker := &writeRefusal{rule: "kubernetes.read-only", verb: "scale"}
+	const want = "reason: write-refused - the task stopped after a write refusal: the credential broker's kubernetes.read-only rule refused the verb scale; the change was not made."
+	for _, sessionTurn := range []bool{true, false} {
+		if got := writeRefusedReason(broker, sessionTurn); got != want {
+			t.Fatalf("broker reason (sessionTurn=%v) %q, want %q", sessionTurn, got, want)
 		}
 	}
 }
@@ -598,6 +657,31 @@ func TestReadCountsOnlyTheStopRules(t *testing.T) {
 	}
 	if r, err := readWriteRefusal(path, "t1"); err != nil || r != nil {
 		t.Fatalf("read of skipped records = %+v, %v; want none", r, err)
+	}
+}
+
+// TestProfileReadCountsTheWriteAttemptBesideTheBrokerRules: a profile task's
+// read counts the kubectl wrapper's write attempt and still counts each of
+// the broker's two rules; a write attempt with a verb no kubectl write has is
+// skipped, and an empty file is no record.
+func TestProfileReadCountsTheWriteAttemptBesideTheBrokerRules(t *testing.T) {
+	path := filepath.Join(t.TempDir(), writeRefusalFileName)
+	for _, rule := range []string{writeAttemptRule, "kubernetes.read-only", "caller.kubectl-flag"} {
+		if err := os.WriteFile(path, []byte(refusalRecord(t, true, rule, "rollout restart", "t1")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := readWriteRefusal(path, "t1"); err != nil || r == nil || r.rule != rule || r.verb != "rollout restart" {
+			t.Fatalf("profile read of %s = %+v, %v; want its rollout restart", rule, r, err)
+		}
+	}
+	odd := refusalRecord(t, true, writeAttemptRule, "http://x.example/y", "t1")
+	for _, text := range []string{odd + "\n", ""} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := readWriteRefusal(path, "t1"); err != nil || r != nil {
+			t.Fatalf("profile read of %q = %+v, %v; want none", text, r, err)
+		}
 	}
 }
 

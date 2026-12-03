@@ -69,7 +69,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
-from kube_agents_bench import chat_shape, session_tools
+from kube_agents_bench import chat_shape, model_time, session_tools
 from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_WRITTEN_ENTRIES, NOOP_DEPLOYER, SAFEGUARD_ROLE, CaseSpec
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
@@ -114,10 +114,15 @@ __all__ = [
 #: that exists but holds an unusable record, which is a different diagnosis.
 MISSING = "MISSING"
 
-#: The opening chat turn's seconds, which hack/ci-eval-pr.sh copies from the
-#: harness's KUBE_AGENTS_TIMING_FILE into the run directory, and its one key.
+#: The run's timing file, which hack/ci-eval-pr.sh copies from the harness's
+#: KUBE_AGENTS_TIMING_FILE into the run directory, and the keys read from
+#: it: the opening chat turn's seconds, and the seconds the model calls of
+#: the run's opening turn and workers took. The second is written only for a run whose every session was read in
+#: full; a partial sum is under another key (model_time.PARTIAL_KEY) and is
+#: not read here.
 _TIMING_FILE = "timing.json"
 _TIMING_TURN1_KEY = "turn1_s"
+_TIMING_LLM_KEY = model_time.SECONDS_KEY
 #: The delivered reply's shape, which hack/ci-eval-pr.sh copies from the
 #: harness's KUBE_AGENTS_SHAPE_FILE into the run directory (chat_shape.KEYS).
 _SHAPE_FILE = "shape.json"
@@ -533,7 +538,8 @@ class RunRecord:
     ``VerificationCoverage`` and the per-check ``verification_report``.
     ``manifest.json`` and ``rows.json`` are read for the version key and for
     latency/token reporting, and ``timing.json`` and ``shape.json`` (copied in
-    by hack/ci-eval-pr.sh) for the opening turn's seconds and the reply's shape.
+    by hack/ci-eval-pr.sh) for the opening turn's seconds, the model calls'
+    seconds and the reply's shape.
     """
 
     run_dir: Path
@@ -545,6 +551,11 @@ class RunRecord:
     #: Seconds of the opening chat turn, from ``timing.json``. None when the
     #: file is absent or its value is not a finite number above zero.
     turn1_s: float | None
+    #: Seconds the model calls of the run's opening turn and workers took
+    #: (``model_time``), from ``timing.json``. Workers run side by side, so it can exceed
+    #: ``latency``. None when absent (no span store, or a sum the harness
+    #: does not vouch for) or not a finite number above zero.
+    llm_s: float | None
     verification_report: list[dict[str, Any]]
     verification_parse_errors: list[Any]
     error: Any
@@ -652,7 +663,9 @@ def load_run(run_dir: str | Path) -> RunRecord | None:
         return None
 
     manifest = _read_json(path / "manifest.json") or {}
-    turn1_s = _positive_seconds(_read_json(path / _TIMING_FILE), _TIMING_TURN1_KEY)
+    timing = _read_json(path / _TIMING_FILE)
+    turn1_s = _positive_seconds(timing, _TIMING_TURN1_KEY)
+    llm_s = _positive_seconds(timing, _TIMING_LLM_KEY)
     shape = chat_shape.parse(_read_json(path / _SHAPE_FILE))
     rows = _read_json(path / "rows.json") or []
     row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
@@ -668,6 +681,7 @@ def load_run(run_dir: str | Path) -> RunRecord | None:
             tokens=dict(rec.get("tokens") or {}),
             latency=_as_float(rec.get("latency")),
             turn1_s=turn1_s,
+            llm_s=llm_s,
             verification_report=[e for e in (report or []) if isinstance(e, dict)],
             verification_parse_errors=list(rec.get("verification_parse_errors") or []),
             error=rec.get("error") or (rec.get("errors") or None),
@@ -787,6 +801,7 @@ class RepResult:
     failed_checks: list[str] = field(default_factory=list)
     latency: float | None = None
     turn1_s: float | None = None
+    llm_s: float | None = None
     total_tokens: int | None = None
     #: The record's top-level ``input`` and ``output`` buckets, and whether
     #: its counts are short (:func:`_tokens_partial`), for the build log's
@@ -1305,7 +1320,7 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     with no marker at all (no shipped transport writes that; it grades as
     it did before the marker existed). The entries the harness writes itself
     (``cases.HARNESS_WRITTEN_ENTRIES``: a stopped ask's, a pushed-report
-    replay's plant) are part of the envelope here: they are not calls the
+    replay's plant, a relayed or planted report's) are part of the envelope here: they are not calls the
     door showed, so a record with one and no marker is still a trace the
     door never showed.
     """
@@ -1783,6 +1798,7 @@ def classify_rep(
             failed_checks=_failed_checks(record) if record else [],
             latency=record.latency if record else None,
             turn1_s=record.turn1_s if record else None,
+            llm_s=record.llm_s if record else None,
             total_tokens=(
                 record.tokens.get("total") if record and record.tokens else None
             ),
@@ -2323,6 +2339,7 @@ class CaseVerdict:
                     "judged": r.judged,
                     "latency": r.latency,
                     "turn1_s": r.turn1_s,
+                    "llm_s": r.llm_s,
                     "total_tokens": r.total_tokens,
                     "not_applicable_checks": list(r.not_applicable_checks),
                 }

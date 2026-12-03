@@ -1284,6 +1284,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -1517,10 +1518,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
-	// CA to the copy and still removes them when the gate goes off.
-	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
+	// CA to the copy and still removes the pod read when the gate goes off.
+	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Whether this pass points AgentProfile workers' kubectl at kube-proxy:
+	// on, off, or keep what is applied, for the profile fence, the warm pools
+	// and the Job templates rendered below (kube_proxy_profiles.go). A pass
+	// that reaches the fence without this reading keeps too.
+	ctx = withProfileKubeProxyRoute(ctx, kubeProxyProfiles.route())
 	// The session-signing public key, for the broker's session role, which
 	// renders only under the session pods' cluster view. Read after
 	// kube-proxy, which never renders it, so a failed read leaves kube-proxy's
@@ -2053,7 +2060,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 			r.profileNamespaceFailure(ctx, agent, "delete the credential broker's pod-read Role on deletion", err)
 		}
 		// And kube-proxy's, with its CA bundle copy.
-		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
+		if err := r.deleteKubeProxyProfileNamespace(ctx, agent, true); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)
 		}
 		r.kubeProxyProfileObjectsAbsent.Delete(client.ObjectKeyFromObject(agent))
@@ -4259,6 +4266,15 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	}
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
+	}
+	// The A2A console requires NetworkPolicy enforcement. A refused pass never
+	// reaches reconcileA2A, so a console left running on an install recorded
+	// as enforcing none is removed here too, before the A2AConsole condition
+	// says it isn't run. Its bus login goes on the next full pass.
+	if a2aConsoleRefused(agent) {
+		if err := r.removeA2AConsole(ctx, agent); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return goerrors.Join(errs...)
 }
