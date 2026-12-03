@@ -1065,6 +1065,40 @@ class RunNameTest(unittest.TestCase):
                          "gke-⟦EVALPROJECT_1⟧-default-pool-⟦NODE_1⟧ gke-seeded-a-pool-1-⟦NODE_2⟧")
         self.assertTrue(normalizer.Mapping().has_identifier("gke-⟦EVALPROJECT_1⟧-default-pool-abcdef12-x1y2"))
 
+    def test_gke_instance_group_and_pod_range_hashes_key_alike_across_installs(self):
+        url = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/instanceGroupManagers/"
+        a = f'"{url}gke-seeded-a-default-pool-5477da07-grp", "podRange": "gke-seeded-a-pods-98e91f16"'
+        b = f'"{url}gke-seeded-a-default-pool-6ce9d765-grp", "podRange": "gke-seeded-a-pods-a82bf1d1"'
+        self.assertEqual(norm(a), norm(b))
+        self.assertEqual(norm(a), f'"{url}gke-seeded-a-default-pool-⟦MIG_1⟧-grp", "podRange": "gke-seeded-a-pods-⟦PODRANGE_1⟧"')
+        self.assertEqual(norm("gk3-platform-agent-host-pool-1-b75c81cc-grp"), "gk3-platform-agent-host-pool-1-⟦MIG_1⟧-grp")
+
+    def test_each_instance_group_keeps_its_own_placeholder_and_its_pool(self):
+        two = norm("gke-c-default-pool-5477da07-grp gke-c-idle-pool-fbf17745-grp gke-c-default-pool-5477da07-grp")
+        self.assertEqual(two, "gke-c-default-pool-⟦MIG_1⟧-grp gke-c-idle-pool-⟦MIG_2⟧-grp gke-c-default-pool-⟦MIG_1⟧-grp")
+        # One group or two in a pool stays visible.
+        self.assertNotEqual(norm("gke-c-p-5477da07-grp gke-c-p-5477da07-grp"), norm("gke-c-p-5477da07-grp gke-c-p-fbf17745-grp"))
+
+    def test_autopilot_node_and_auto_provisioned_pool_names(self):
+        self.assertEqual(norm("gk3-platform-agent-host-nap-ecqiyonn-78409909-vhhm"),
+                         "gk3-platform-agent-host-nap-⟦NAP_1⟧-⟦NODE_1⟧")
+        self.assertEqual(norm("gk3-platform-agent-host-pool-1-b75c81cc-nl2v"), "gk3-platform-agent-host-pool-1-⟦NODE_1⟧")
+        self.assertEqual(norm("gk3-h-nap-clb9504h-20c9515c-grp"), "gk3-h-nap-⟦NAP_1⟧-⟦MIG_1⟧-grp")
+        self.assertEqual(norm("cloud.google.com/gke-nodepool=nap-ecqiyonn, nap-clb9504h, nap-ecqiyonn"),
+                         "cloud.google.com/gke-nodepool=nap-⟦NAP_1⟧, nap-⟦NAP_2⟧, nap-⟦NAP_1⟧")
+        self.assertEqual(norm("pool nap-ecqiyonn"), norm("pool nap-4pu76yto"))
+
+    def test_gke_hash_near_misses_stay_literal(self):
+        for raw in ("gke-c-p1-grp", "gke-prod-zero-grp", "gke-gpu-canary-pods", "gke-c-pool-5477da07-grp-a", "gke-c-pool-5477da07-grpxy",
+                    "gke-c-pods-98e91f16x", "gke-c-pods-98e91f1", "xgke-c-pool-5477da07-grp", "gk4-c-pool-5477da07-grp",
+                    "ac11-nap-location-any", "hermes-snap-71f7ba11963f", "nap-abcdefg", "nap-abcdefghi", "snap-abcdefgh",
+                    "nap-abcdefgh-other", "gk4-c-pool-1-b75c81cc-nl2v"):
+            with self.subTest(raw=raw):
+                self.assertEqual(norm(raw), raw)
+        # A pool named `pods` keeps its node and group shapes.
+        self.assertEqual(norm("gke-c-pods-5477da07-abcd gke-c-pods-5477da07-grp"),
+                         "gke-c-pods-⟦NODE_1⟧ gke-c-pods-⟦MIG_1⟧-grp")
+
     def test_a_tempfile_name_or_operation_after_a_dash_or_underscore_in_an_answer(self):
         # No pattern finds these shapes in the answer; the whole-token swap does,
         # because a suffix class may follow `-` or `_` (SUFFIX_CLASSES).
@@ -1550,6 +1584,26 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(mapping.apply_to_answer("drain gke-seeded-a-default-pool-1a2b3c4d-wxyz"),
                          "drain gke-seeded-a-default-pool-⟦NODE_1⟧")
         self.assertEqual(mapping.apply_to_answer("x7d4b9c8f6d-x2k9p"), "x7d4b9c8f6d-x2k9p")
+
+    def test_answer_names_and_restores_this_installs_gke_hashes(self):
+        recorded = normalizer.normalize_request(request(
+            "gke-seeded-a-idle-pool-fbf17745-grp gke-seeded-a-pods-98e91f16 gk3-h-nap-ecqiyonn-78409909-vhhm"), NOW).mapping
+        answer = recorded.apply_to_answer(
+            "resize gke-seeded-a-idle-pool-fbf17745-grp in gke-seeded-a-pods-98e91f16; drain gk3-h-nap-ecqiyonn-78409909-vhhm")
+        self.assertEqual(answer, "resize gke-seeded-a-idle-pool-⟦MIG_1⟧-grp in gke-seeded-a-pods-⟦PODRANGE_1⟧; "
+                                 "drain gk3-h-nap-⟦NAP_1⟧-⟦NODE_1⟧")
+        self.assertFalse(recorded.identifier_left_literal(answer))
+        # No pattern finds a group's hash without `-grp`; the whole-token swap does after its dash (SUFFIX_CLASSES).
+        self.assertEqual(recorded.apply_to_answer("template gke-seeded-a-idle-pool-fbf17745"),
+                         "template gke-seeded-a-idle-pool-⟦MIG_1⟧")
+        # A bare hash the answer repeats still counts as left literal.
+        self.assertTrue(recorded.identifier_left_literal("group fbf17745"))
+        current = normalizer.normalize_request(request(
+            "gke-seeded-a-idle-pool-67582b84-grp gke-seeded-a-pods-a82bf1d1 gk3-h-nap-clb9504h-20c9515c-bcwb"), NOW).mapping
+        restored, missing = current.restore(answer)
+        self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
+                                   "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
+        self.assertEqual(missing, [])
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping
