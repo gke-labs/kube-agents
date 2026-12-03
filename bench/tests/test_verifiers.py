@@ -15373,8 +15373,8 @@ _OFFER = {
 }
 
 
-def _chat(answer_chat):
-    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
+def _chat(answer_chat, text="ok"):
+    transcript.set(text, _TRAJECTORY, answer_chat=answer_chat)
 
 
 def test_reply_chat_passes_on_a_headline_and_one_next_step():
@@ -15424,22 +15424,49 @@ def test_reply_chat_needs_a_check():
         ReplyChatVerifier(type="reply_chat")
 
 
+def _sentence_check(text, headline=_CHAT["headline"]):
+    _chat(dict(_CHAT, headline=headline), text=text)
+    return ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0)
+
+
+def test_reply_chat_headline_sentence_reads_the_answers_own_first_sentence():
+    for text in (
+        "payments-api is crash-looping on its 64Mi limit.\n\nRaise it.",
+        "The fleet is fine.",
+        "**payments-api is OOMKilled on every start.** It restarts every 30s.",
+        "Is payments-api healthy right now? It is.",
+        # A sentence wrapped onto a second line of its paragraph.
+        "payments-api is crash-looping on\nits 64Mi limit.",
+        # A whole sentence too long for a headline is still the model's sentence.
+        "Scaling payments across every regional pool tonight requires draining each node in sequence "
+        "without breaking the disruption budget that guards the checkout path during peak traffic hours.",
+    ):
+        res = _sentence_check(text)
+        assert res.success, (text, res.reason)
+
+
 def test_reply_chat_headline_sentence_refuses_a_label_or_fragment():
-    _chat(_CHAT)
-    assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
-    _chat(dict(_CHAT, headline="The fleet is fine."))
-    assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
-    # Bold or a closing quote around a sentence still reads as a sentence.
-    _chat(dict(_CHAT, headline="**payments-api is OOMKilled on every start.**"))
-    assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
-    # The presenter ends a first sentence it cut at a word with an ellipsis.
-    _chat(dict(_CHAT, headline="Scaling payments across every regional pool tonight requires draining each node…"))
-    assert ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0).success
-    for label in ("🚀 Drain pool-a now.", "PodDisruptionBudgets:", "Rollout options for the fleet:", "Yes.", "payments-api is crash-looping", "   "):
-        _chat(dict(_CHAT, headline=label))
-        res = ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0)
-        assert not res.success and res.status != "error", label
-        assert "not a whole sentence" in res.reason, label
+    long_label = (
+        "Rollout options for the payments fleet across every regional pool, grouped by blast radius, "
+        "by the time each takes, and by what each one costs if it goes wrong:"
+    )
+    for text in (
+        "PodDisruptionBudgets:\n\n- payments has none.",
+        "Rollout options for the fleet:\n\n- canary",
+        "Yes.",
+        "🚀 Drain pool-a now.",
+        "payments-api is crash-looping\n\nbecause of its limit.",
+        # A list under a label ends the opening paragraph; its items' stops are not the label's.
+        "Two pools can go first\n- pool-a is idle.\n- pool-b is half full.",
+        # The presenter cuts this past its cap and adds a stop; the model wrote none.
+        long_label,
+        "",
+    ):
+        res = _sentence_check(text, headline=long_label[:120] + ".")
+        assert not res.success and res.status != "error", text
+        assert "not a whole sentence" in res.reason, text
+    # A sentence with no headline in the message (an answer opening on a code fence) fails too.
+    assert not _sentence_check("The fleet is fine.", headline="").success
 
 
 def test_reply_chat_max_option_words_reads_options_not_the_next_step():

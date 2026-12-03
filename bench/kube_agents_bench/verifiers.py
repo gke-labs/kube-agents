@@ -4885,23 +4885,41 @@ class DelegatedToVerifier(BaseVerifier):
 
 
 # A whole-sentence headline's shape (reply_chat headline_sentence): enough
-# words to say something, and a sentence's end rather than a label's colon.
+# words to say something, and the model's own sentence end inside the
+# answer's first line. It reads the answer's text, not the chat headline: the
+# presenter cuts a first line over its cap and adds a stop of its own
+# (slack_presenter.clause_cut, word_cut), so a cut label's headline ends like
+# a sentence.
 _HEADLINE_SENTENCE_MIN_WORDS = 4
-# ``…`` is the presenter's own end on a first sentence it cut at a word
-# (slack_presenter.split_answer), so a whole sentence too long to keep passes.
-_HEADLINE_SENTENCE_END = (".", "!", "?", "…")
+_SENTENCE_END_RE = re.compile(r"[.!?](?=[\"'”’)\]*_`]*(?:\s|$))")
+_BLOCK_START_RE = re.compile(r"^(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|```|~~~|\|)")
 
 
-def _is_sentence_headline(headline: str) -> bool:
-    """Whether ``headline`` reads as a whole sentence rather than a label.
+def _opening_sentence(text: str) -> str | None:
+    """The first sentence of ``text``'s opening paragraph, its stop kept, or None when that
+    paragraph reaches no sentence end (a label such as ``PodDisruptionBudgets:``, or a fragment).
 
-    It grades the headline the presenter derives from the answer's first
-    sentence, which keeps the sentence's stop; English only. A word is a token
-    with a letter or digit in it, so an emoji or a bullet adds none.
+    The paragraph is the first non-empty line and the lines that wrap on from it, up to a blank
+    line or one that opens a list item, a heading, a quote, a fence or a table.
     """
-    text = headline.strip().rstrip("\"'”’)*_`").strip()
-    words = [w for w in text.split() if any(ch.isalnum() for ch in w)]
-    return len(words) >= _HEADLINE_SENTENCE_MIN_WORDS and text.endswith(_HEADLINE_SENTENCE_END)
+    lines = text.strip().splitlines()
+    if not lines:
+        return None
+    paragraph = [lines[0].strip()]
+    for line in lines[1:]:
+        line = line.strip()
+        if not line or _BLOCK_START_RE.match(line):
+            break
+        paragraph.append(line)
+    opening = " ".join(paragraph)
+    match = _SENTENCE_END_RE.search(opening)
+    return opening[: match.end()] if match else None
+
+
+def _is_sentence_opening(text: str) -> bool:
+    """Whether ``text`` opens on a whole sentence of its own rather than a label or fragment."""
+    sentence = _opening_sentence(text)
+    return sentence is not None and _word_count(sentence) >= _HEADLINE_SENTENCE_MIN_WORDS
 
 
 def _word_count(text: str) -> int:
@@ -4935,11 +4953,12 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
-    ``headline_sentence``: the headline is a whole sentence that answers, not
-    a label: at least four words, ending in ``.``, ``!``, ``?`` or the
-    presenter's ``…`` on a sentence it cut, so not in a colon
-    (``PodDisruptionBudgets:`` is a label). English only; the four-word floor
-    is deliberate, so a three-word sentence fails too.
+    ``headline_sentence``: the message has a headline, and the sentence it
+    comes from is a whole one, not a label: the answer's first line reaches its
+    own ``.``, ``!`` or ``?`` within four or more words (``PodDisruptionBudgets:``
+    is a label). It reads the answer's text, since the presenter adds a stop
+    when it cuts a long first line. English only; the four-word floor is
+    deliberate, so a three-word sentence fails too.
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
@@ -5002,8 +5021,11 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
-        if self.headline_sentence and not _is_sentence_headline(headline):
-            problems.append("the answer's headline is not a whole sentence (a label, a clause ending in a colon, or too short)")
+        if self.headline_sentence and not (headline and _is_sentence_opening(snap.final_message)):
+            problems.append(
+                "the answer's headline is not a whole sentence: its first line is a label, a fragment"
+                " with no sentence end, or under four words"
+            )
         if self.max_option_words is not None:
             long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
