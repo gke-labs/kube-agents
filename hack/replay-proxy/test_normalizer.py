@@ -320,6 +320,41 @@ class StderrOrderTest(unittest.TestCase):
         self.assertEqual(norm(warning), warning)
 
 
+class GcloudProgressLineTest(unittest.TestCase):
+    PROGRESS = "Fetching server config for us-central1-a"
+    CLUSTER = '{\n  "currentMasterVersion": "1.35.8-gke.1975000"\n}'
+    CONFIG = '{\n  "channels": [{"channel": "STABLE", "defaultVersion": "1.35.8-gke.1796000"}]\n}'
+
+    def test_the_progress_line_between_or_after_the_documents_gives_one_key(self):
+        between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        before = self.PROGRESS + "\n" + self.CLUSTER + "\n" + self.CONFIG + "\n"
+        self.assertEqual(norm(between), norm(after))
+        self.assertEqual(norm(before), norm(after))
+        self.assertEqual(norm(json.dumps({"exit_code": 0, "output": between})),
+                         norm(json.dumps({"exit_code": 0, "output": after})))
+
+    def test_the_location_and_the_documents_still_count(self):
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        self.assertNotEqual(norm(after), norm(after.replace("us-central1-a", "us-east1-b")))
+        self.assertNotEqual(norm(self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG),
+                            norm(self.CONFIG + "\n" + self.PROGRESS + "\n" + self.CLUSTER))
+
+    def test_any_other_line_keeps_the_order(self):
+        error = "ERROR: (gcloud.container.get-server-config) PERMISSION_DENIED"
+        for other in (error, "Pod evicted", "42"):
+            between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + other
+            after = self.CLUSTER + "\n" + other + "\n" + self.PROGRESS
+            self.assertNotEqual(norm(between), norm(after), other)
+            self.assertEqual(norm(between), between)
+
+    def test_a_near_miss_line_is_not_moved(self):
+        for line in ("Fetching server config for us-central1-a.", "Fetching server config for US-CENTRAL1",
+                     "Fetching cluster endpoint and auth data.", "  Fetching server config for us-central1-a"):
+            self.assertNotEqual(norm(self.CLUSTER + "\n" + line + "\n" + self.CONFIG),
+                                norm(self.CLUSTER + "\n" + self.CONFIG + "\n" + line), line)
+
+
 def skill_result(references, scripts, **extra):
     """A skill_view result as Hermes writes one (tools/skills_tool.py), with its linked files in the order given."""
     result = {"success": True, "name": "fleet-audit", "tags": ["audit", "fleet"], "related_skills": ["submit-suggestion"],

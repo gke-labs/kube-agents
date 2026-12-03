@@ -126,6 +126,11 @@ LINE_BREAK = "\n"
 # A line that opens a JSON document, and an indented line continuing a warning.
 JSON_LINE_RE = re.compile(r"^[{\[]", re.M)
 CONTINUATION_PREFIXES = (" ", "\t")
+# gcloud's stderr progress line for get-server-config, which lands between or
+# after the JSON documents of a chained command run to run. Moved after them
+# (progress_lines_last) only when the rest is JSON documents and blank lines;
+# the location it names stays in the key.
+GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 # Hermes' skill_view result lists a skill's files per support directory as
 # glob/rglob returns them, in directory order, which differs from pod to pod:
 # `linked_files` (tools/skills_tool.py `_skill_linked_files`) and, when the
@@ -695,6 +700,31 @@ def warnings_last(text: str) -> str:
             return LINE_BREAK.join([text[opener.start(): end]] + before + after)
         return text
     return text
+
+
+def progress_lines_last(text: str) -> str:
+    """JSON documents with gcloud progress lines among them, as the documents and then those lines.
+
+    Any other line (an ERROR, plain output) keeps the whole text in its order.
+    """
+    lines = text.split(LINE_BREAK)
+    progress = [line for line in lines if GCLOUD_PROGRESS_LINE_RE.match(line)]
+    if not progress:
+        return text
+    rest = LINE_BREAK.join(line for line in lines if not GCLOUD_PROGRESS_LINE_RE.match(line)).strip()
+    decoder = json.JSONDecoder()
+    end = 0
+    while end < len(rest):
+        if rest[end] not in JSON_OPENERS:
+            return text
+        try:
+            _, end = decoder.raw_decode(rest, end)
+        except ValueError:
+            return text
+        end = len(rest) - len(rest[end:].lstrip())
+    if not rest:
+        return text
+    return LINE_BREAK.join([rest] + progress)
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -1564,7 +1594,7 @@ class Normalizer:
         positions. It binds nothing; a value it swaps is the placeholder the
         binding pass would have given it.
         """
-        text = warnings_last(text)
+        text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
         if nested is not None:
             return json.dumps(self.walk(nested), sort_keys=True, ensure_ascii=False)
