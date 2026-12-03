@@ -34,7 +34,7 @@ spec:
     image: registry.example.com/kube-agents/agent-worker:1.0
     model: model-default
     maxTurns: 50
-    # type: claude-code # optional; absent is claude-code, the only value accepted today
+    # type: core-agent # optional; absent is core-agent, the harness the worker image carries
   tools: # optional
     - name: jq # at most 24 characters
       image: registry.example.com/kube-agents/tools-jq:1.7
@@ -62,7 +62,7 @@ spec:
     limits: { cpu: "1", memory: 2Gi }
 ```
 
-`harness.type` names the harness the worker image runs. Absent is `claude-code`, which is also the only value the CRD accepts today. Leave it out for Claude Code. The operator passes it to the worker as `A2A_HARNESS` only when it is set, so a profile without it keeps the pods it had. On an older CRD that lacks the field, a client that validates fields strictly, as kubectl does by default, refuses a manifest that sets it, and so does any server-side apply. Another client applies it with the field dropped, so the profile runs as Claude Code.
+`harness.type` names the harness the worker image runs. Absent is `core-agent`, the harness the worker image carries; leave it out for core-agent. `claude-code` is still accepted so an existing profile validates, but the worker image no longer carries it, and the operator refuses such a profile with `IdentityReady=False` (`HarnessNotSupported`) until the field is removed or set to `core-agent`. The operator passes a set type to the worker as `A2A_HARNESS`. On an older CRD that lacks the field, a client that validates fields strictly, as kubectl does by default, refuses a manifest that sets it, and so does any server-side apply. Another client applies it with the field dropped, so the profile runs on the worker's default harness.
 
 The type is pod configuration only. It isn't on the profile's card, and no bus subject or permission depends on it. If a profile's type is one this operator doesn't render (an older, newer or edited CRD let it in), the operator refuses the profile: `IdentityReady` is False with reason `HarnessNotSupported`, and nothing is rendered for it.
 

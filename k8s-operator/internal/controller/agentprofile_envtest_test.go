@@ -69,6 +69,14 @@ func TestTheAgentProfileCRDRefusesWhatTheLoaderRefused(t *testing.T) {
 	if err := c.Create(ctx, explicit); err != nil {
 		t.Fatalf("an AgentProfile naming claude-code was refused: %v", err)
 	}
+	coreAgent := valid.DeepCopy()
+	coreAgent.ResourceVersion = ""
+	coreAgent.Name = "explicit-core-agent"
+	coreAgent.Spec.Bus.PublishTopics = []string{"agent.explicit-core-agent.findings"}
+	coreAgent.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessCoreAgent
+	if err := c.Create(ctx, coreAgent); err != nil {
+		t.Fatalf("an AgentProfile naming core-agent was refused: %v", err)
+	}
 
 	cases := map[string]func(*agentv1alpha1.AgentProfile){
 		"blank description":                  func(p *agentv1alpha1.AgentProfile) { p.Spec.Description = "   " },

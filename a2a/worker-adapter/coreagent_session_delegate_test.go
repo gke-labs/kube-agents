@@ -244,3 +244,70 @@ func TestWithDelegateGrantRefusesAServerItCannotRender(t *testing.T) {
 		t.Fatal("a server name toolgrant refuses rendered a grant")
 	}
 }
+
+// A delegating core-agent profile task, as cmd/worker-adapter's
+// profileModeConfig sets it up: the persona's own MCP servers (PersonaMCP),
+// the per-turn delegate server (DelegateMCP) and no session prompt. A task
+// that may delegate gets the persona's servers then the delegate server, with
+// the submission's targets, and the delegate tool's grant beside the
+// persona's; a task the delegate tool is off for (a via submission) gets the
+// persona's servers and grant alone, and the persona's servers are left as
+// they were.
+func TestACoreAgentProfileTaskGetsTheDelegateServerAndGrantOnlyWhenItMayDelegate(t *testing.T) {
+	personaGrant := coreagentwire.Policy{Tools: []string{"read_file"}, Allow: []string{"read_file:/workspace/*"}}
+	personaMCP := []persona.MCPServer{relayServer}
+	run := func(t *testing.T, taskID string, via bool) coreagentwire.Envelope {
+		t.Helper()
+		url := startServer(t)
+		c := testClient(t, url)
+		const profile = "cluster"
+		dir := t.TempDir()
+		sock := delegateSock(t)
+		if via {
+			submitWithAuthority(t, c, profile, taskID, "the delegation came back", authorityWithVia(t, c, taskID, profile))
+		} else {
+			part, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "tse", Description: "reads one cluster"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			submitWithParts(t, c, profile, taskID, "read it through tse", part)
+		}
+		cfg := adapterConfig(url, taskID, profile, recordingCoreAgentStub(t, dir))
+		cfg.DelegateSocket = sock
+		cfg.Driver = NewCoreAgentDriver(personaGrant, nil)
+		cfg.PersonaMCP = personaMCP
+		cfg.DelegateMCP = delegateTemplate(sock)
+		useRespawnScope(t)
+		waitOutcome(t, runAdapter(context.Background(), cfg), 60*time.Second)
+		return readEnvelope(t, dir, 1)
+	}
+
+	t.Run("may delegate", func(t *testing.T) {
+		env := run(t, "task-prof-1", false)
+		if len(env.MCP) != 2 || env.MCP[0].Name != relayServer.Name || env.MCP[1].Name != persona.ReservedServer {
+			t.Fatalf("servers = %+v, want the persona's then the delegate server", env.MCP)
+		}
+		var got lib.DelegateTargets
+		if err := json.Unmarshal([]byte(env.MCP[1].Env[EnvDelegateTargets]), &got); err != nil || len(got.Targets) != 1 || got.Targets[0].Name != "tse" {
+			t.Errorf("the delegate server's targets %q (%v), want the submission's", env.MCP[1].Env[EnvDelegateTargets], err)
+		}
+		if !hasDelegateAllow(env.Policy) || !slices.Contains(env.Policy.Allow, "read_file:/workspace/*") {
+			t.Errorf("allow rules = %v, want the persona's and the delegate tool's", env.Policy.Allow)
+		}
+		if slices.Contains(env.Instructions, delegatePromptMarker) {
+			t.Errorf("a profile turn got a delegate prompt: %q", env.Instructions)
+		}
+	})
+	t.Run("delegate off for the task", func(t *testing.T) {
+		env := run(t, "task-prof-2", true)
+		if s, g, _ := hasDelegateParts(env); s || g {
+			t.Errorf("a via task's delegate parts: server %v, grant %v; want neither", s, g)
+		}
+		if len(env.MCP) != 1 || env.MCP[0].Name != relayServer.Name || !slices.Contains(env.Policy.Allow, "read_file:/workspace/*") {
+			t.Errorf("a via task's servers %+v / allow %v, want the persona's alone", env.MCP, env.Policy.Allow)
+		}
+	})
+	if len(personaMCP) != 1 || personaMCP[0].Name != relayServer.Name || len(personaMCP[0].Env) != len(relayServer.Env) {
+		t.Errorf("the persona's servers changed: %+v", personaMCP)
+	}
+}
