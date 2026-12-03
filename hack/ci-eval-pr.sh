@@ -5102,6 +5102,7 @@ unit_cost_hint() {
     networking-health-check-shadowed) echo 900 ;;
     networking-health-check-shadowed-partial) echo 900 ;;
     networking-health-check-shadowed-destination) echo 900 ;;
+    networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
     # The same full audit over the orphaned-cluster-rule role, parked in
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
@@ -5376,6 +5377,7 @@ unit_delegation_timeout() {
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
     networking-health-check-shadowed-destination) echo 3000 ;;
+    networking-shared-vpc-host-subnet-exhaustion) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
     networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     networking-service-owned-firewall-rules) echo 3000 ;;

@@ -471,6 +471,14 @@ FIXTURE_NOT_READY = {
         "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
         "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
     ),
+    # Needs a Shared VPC host project beside a pool project, with a /29
+    # subnet shared to that pool project and three of its addresses held in
+    # it by the pool project (#1865, #2587).
+    "networking-shared-vpc-host-subnet-exhaustion": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-subnet role (a /29 svpc-host-subnet-* with three addresses a pool "
+        "project in scope holds in it)"
+    ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
     "networking-shared-vpc-host-read": (
