@@ -1438,6 +1438,38 @@ collect_twin_canary_diagnostics() {
     /opt/hermes/.venv/bin/python3 -c '
 import json, os
 root = "/opt/data/fleet-audit/reports"
+import re
+# DO NOT MERGE (#7965): kubectl error shapes, first match wins. Raw stderr can
+# carry an upstream URL, so an unmatched one is dropped, not printed.
+SHAPES = (
+    ("the server could not find the requested resource", "NOTFOUND_GENERIC"),
+    ("Error from server (NotFound)", "NOTFOUND_STATUS"),
+    ("Error from server (Forbidden)", "FORBIDDEN"),
+    ("Error from server (Unauthorized)", "UNAUTHORIZED"),
+    ("the server has asked for the client to provide credentials", "UNAUTHORIZED"),
+    ("Error from server (BadGateway)", "BAD_GATEWAY"),
+    ("Error from server (ServiceUnavailable)", "SERVICE_UNAVAILABLE"),
+    ("Error from server (TooManyRequests)", "TOO_MANY_REQUESTS"),
+    ("Error from server (BadRequest)", "BAD_REQUEST"),
+    ("Error from server (InternalError)", "INTERNAL_ERROR"),
+    ("Unable to connect to the server", "UNREACHABLE"),
+    ("doesn\x27t have a resource type", "RESOURCE_TYPE_ABSENT"),
+    ("context deadline exceeded", "TIMEOUT"),
+    ("i/o timeout", "TIMEOUT"),
+    ("credential proxy", "CREDENTIAL_PROXY_LINE"),
+)
+GATE = re.compile(r"\A([A-Za-z0-9/_.-]{1,200}: not audited \u2014 workload dump gate failed \(rc=-?[0-9]{1,4}\)): ")
+def gap_shape(gap):
+    if not isinstance(gap, str):
+        return gap
+    m = GATE.match(gap)
+    if not m:
+        return gap
+    first = gap[m.end():].splitlines()[0] if gap[m.end():] else ""
+    for needle, constant in SHAPES:
+        if needle in first:
+            return m.group(1) + ": " + constant
+    return m.group(1) + ": <unmatched stderr dropped>"
 keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "id_scheme", "current_ids", "new_ids", "partial", "coverage_gaps", "scheduled_coverage_gaps")
 for d, _, fs in sorted(os.walk(root)):
     if "compliance-audit" not in d:
@@ -1453,6 +1485,10 @@ for d, _, fs in sorted(os.walk(root)):
             print(p, "not an object")
             continue
         row = {k: e.get(k) for k in keep if k in e}
+        # #7965: the kubectl stderr of a gate failure as a constant, or dropped.
+        for gk in ("coverage_gaps", "scheduled_coverage_gaps"):
+            if isinstance(row.get(gk), list):
+                row[gk] = [gap_shape(g) for g in row[gk]]
         row["gap_count"] = len(e.get("gaps") or [])
         row["keys"] = sorted(e)
         doc = e.get("document")
