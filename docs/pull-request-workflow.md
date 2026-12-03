@@ -1126,3 +1126,5 @@ gh pr view <number> --repo gke-labs/kube-agents \
   --jq '{draft: .isDraft, mergeable, decision: .reviewDecision,
          requested: [.reviewRequests[].login]}'
 ```
+
+<!-- Throwaway line for #7973: validates pull-kube-agents-install-smoke. Not for merge. -->
