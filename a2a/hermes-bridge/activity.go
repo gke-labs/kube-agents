@@ -1741,7 +1741,7 @@ func (b *Bridge) publishArtifactParts(run *taskRun, name string, parts ...lib.Pa
 
 // publishArtifactPartsCtx is publishArtifactParts on the caller's context,
 // for a publish that has to share a budget (publishHandoff, inside
-// finalizeResult's result+terminal budget).
+// finalizeResult's result window).
 func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name string, parts ...lib.Part) bool {
 	a := run.act.Load()
 	payload, err := json.Marshal(lib.ArtifactUpdate{

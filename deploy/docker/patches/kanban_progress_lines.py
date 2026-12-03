@@ -311,7 +311,7 @@ STARTED_KIND = "heartbeat"
 
 #: The kind the ``pr_opened`` plugin (``agents/platform/plugins/pr_opened``)
 #: records on a worker's card when the broker opens a proposal for it: the
-#: forge's ``url``, ``number`` and ``title``. Claimed beside ``heartbeat`` and
+#: forge's ``url``, ``number``, ``title`` and optional ``state``. Claimed beside ``heartbeat`` and
 #: given no formatter, so it posts no line and wakes no one; with
 #: ``KAGE_SLACK_UX`` on, :func:`silent_event` posts the PR from it.
 PR_OPENED_KIND = "pr_opened"

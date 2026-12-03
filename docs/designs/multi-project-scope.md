@@ -180,7 +180,7 @@ Rules:
   firewall rules meet the service projects' instances, with the `roles/compute.viewer` the
   host already holds; its cluster check is not applicable there, and its subnets are
   swept against the use of the service projects in the sweep: one attached but outside it, or
-  unread, makes the count a floor that the subnet's `limitations` names, not a clean verdict. A run narrowed to one project reads no host. The other collectors accept the flag and ignore it. A cluster on a host the
+  unread, makes the count a floor that the subnet's `limitations` names, not a clean verdict. A run narrowed to one project reads no host. The stockout collector counts the hosts in the declared scope when it splits a shared reservation's consumers (#2588); the other collectors accept the flag and ignore it. A cluster on a host the
   scope does not declare gets a `limitations` line naming the host, and nothing reads the host:
   reading outside the declaration is what the boundary forbids.
 - **`exclude.clusters` bounds fleet answers and the per-cluster audits, not only the roster.** Decided 2026-10-15

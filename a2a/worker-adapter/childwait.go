@@ -139,8 +139,10 @@ type childWait struct {
 	// wait's round. A refusal for another round never reaches it
 	// (refusalEnds).
 	refusal *lib.DelegationRefusal
-	// delivered is set once the delivery turn is written: the next result
-	// is the deliverable, and nothing more is taken into the wait.
+	// delivered is set once the wait settles: its delivery is written, held
+	// for the turn boundary, or taken as the next process's prompt (respawn
+	// mode). The result of the turn that reads it is the deliverable, and
+	// nothing more is taken into the wait.
 	delivered bool
 }
 

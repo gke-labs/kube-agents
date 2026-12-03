@@ -5073,13 +5073,25 @@ unit_cost_hint() {
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 900 ;;
+    # The obtainability audit's 3.4 baseline over a per-run namespaced stack
+    # (a percentage minAvailable that blocks every eviction). About 8 minutes
+    # a repetition on a dev install (2026-12-01).
+    obtainability-blocking-pdb-percent-min-available) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.23 baseline over a per-run namespaced stack
+    # (two budgets over one Deployment). About 8 minutes a repetition on a
+    # dev install (2026-12-01); priced with the orphan-service case.
+    obtainability-pdb-overlapping-broad-budget) echo 900 ;;
     # The same full audit after a plant that waits eleven minutes, so that
     # the failed pulls it plants are older than the check's ten (3.28).
     # Measured at 1030-1174s a repetition, the stack's wait included, on the
     # main-e nightly (builds 2125379018969583616 and 2125741413462183936,
     # 2026-11-25 and 11-26).
     obtainability-image-pull-failing) echo 1200 ;;
+    # The obtainability audit's 3.17 baseline over a per-run namespaced stack
+    # that waits 120 s for pod addresses. About 12 minutes a repetition on a
+    # dev install (2026-12-01).
+    obtainability-service-port-name-unresolved) echo 900 ;;
     # Full audits of the same shape, registered 2026-11-06 unmeasured: SOP
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
@@ -5092,6 +5104,13 @@ unit_cost_hint() {
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
+    # The same full audit over the orphaned-cluster-rule role, parked in
+    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    networking-orphaned-cluster-firewall-rule) echo 900 ;;
+    networking-service-owned-firewall-rules) echo 900 ;;
+    # A full stockout audit over a hand-planted shared reservation, parked
+    # (#1865) and unmeasured: the audit band.
+    stockout-shared-reservation-consumers) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5350,13 +5369,19 @@ unit_delegation_timeout() {
     fleet-audit-unchanged-finding-keeps-wording) echo 3000 ;;
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
+    obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
+    obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
     gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
     networking-health-check-shadowed-destination) echo 3000 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 3000 ;;
     networking-shared-vpc-host-read) echo 3000 ;;
+    networking-orphaned-cluster-firewall-rule) echo 3000 ;;
+    networking-service-owned-firewall-rules) echo 3000 ;;
+    stockout-shared-reservation-consumers) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
