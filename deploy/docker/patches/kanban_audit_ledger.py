@@ -246,7 +246,7 @@ _EMPHASIS = r"(?:\*\*|__|\*|_)?"
 #: the ... SOP", "Run me through the audit per the ... SOP" and "Execute the
 #: remediation from the last audit per the ... SOP" do not.
 RUN_REQUEST_RE = re.compile(
-    r"\s*(?:>\s*)?(?:(?:[-*]|\d+[.)])\s+)?(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?(?:please\s+)?"
+    r"\s*(?:>\s*)?(?:(?:[-*+]|\d+[.)])\s+)?(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?(?:please\s+)?"
     + _EMPHASIS
     + r"(?:re-?run|run|perform|execute|do|conduct|carry\s+out|start|kick\s+off)"
     + _EMPHASIS
@@ -616,7 +616,7 @@ def requested_audit(title: str, body: str) -> str | None:
     question about a stream, a report request or a cron trigger that cites
     the SOP is not a run.
     """
-    text = f"{title}\n{body.split(FORMAT_MARKER, 1)[0]}"
+    text = f"{title}\n\n{body.split(FORMAT_MARKER, 1)[0]}"
     for sentence in SENTENCE_SPLIT_RE.split(text):
         sentence = sentence.strip()
         if not sentence or sentence.endswith(QUESTION_MARK) or NOT_A_RUN_RE.search(sentence):

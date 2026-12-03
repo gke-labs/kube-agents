@@ -990,6 +990,17 @@ class TestRequestedAudit(unittest.TestCase):
         self.assertIsNone(kal.requested_audit("", "Run the compliance audit now\n\nper the compliance-audit SOP."))
         self.assertIsNone(kal.requested_audit("", "Run the compliance audit\n- per the compliance-audit SOP."))
 
+    def test_a_title_without_closing_punctuation_stays_its_own_sentence(self):
+        body = "Run the GCP networking fabric audit following the gcp-networking-fabric-audit SOP."
+        self.assertEqual(kal.requested_audit("GCP networking fabric audit", body), "gcp-networking-fabric-audit")
+        # A title that names the schedule does not swallow the body's run request.
+        self.assertEqual(kal.requested_audit("Weekly scheduled networking audit", body), "gcp-networking-fabric-audit")
+
+    def test_a_plus_bullet_run_request_matches(self):
+        self.assertEqual(
+            kal.requested_audit("", "+ Run the compliance audit per the compliance-audit SOP."), "compliance-audit"
+        )
+
     def test_every_one_line_run_prompt_in_the_bench_is_a_run(self):
         """The bench's one-line "Run the X audit ..., following the <id> SOP" prompts,
         read as lines of the task files (no YAML parser here)."""
