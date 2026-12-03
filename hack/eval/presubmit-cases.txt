@@ -93,7 +93,6 @@
 
 # ── The domain probes ────────────────────────────────────────────────────────
 ./tasks/chat-reply-under-planted-report/task.yaml
-./tasks/chat-reply-under-relayed-report/task.yaml
 
 # The consistency domain's roster seat since 2026-10-26, moved in from
 # nightly-cases.txt on its record there after the domain's probe,

@@ -23,8 +23,9 @@
 #
 # DISPATCHER: the cluster child runs only where the AgentProfile dispatcher
 # does, with `profiles.cluster` enabled and the fleet's projects in scope.
-# Until #5394 turns the dispatcher on by default this case is
-# KNOWN_UNREGISTERED; it then joins the nightly stack.
+# The dispatcher is on by default since #5394, and every CI eval install
+# enables `profiles.cluster`, so the case runs in the nightly
+# (hack/eval/nightly-cases.txt).
 id: cluster-profile-names-the-oom-kill
 name: The cluster agent, asked through a session, names the OOM kill on the cluster it was given
 prompt: >-

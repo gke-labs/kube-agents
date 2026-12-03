@@ -56,9 +56,9 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
-It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a short-lived credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The A2A gateway mounts the seed. The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
+It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
-To rotate the session-signing key, delete the Secret. The operator generates a new one on its next pass, which can take up to its resync interval. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
+To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
 
 The bus runs [`harness.tuning.busReplicas`](/kube-agents/operator/platformagent-fields/#spec) NATS servers, three by default. They spread one per node with `DoNotSchedule`, so one drain takes one server. At three, the bus also has a routes Service and a PodDisruptionBudget of `maxUnavailable: 1`.
 
@@ -1361,6 +1361,13 @@ spec:
   cluster that shares an excluded cluster's name loses its entries too. It refuses a
   filter it can't add one to safely.
 
+  A node's own entries, such as its serial console log and the audit entries about it, carry no
+  cluster name. So the clause matches them by the node's instance name: `gke-` or `gk3-`, then the
+  cluster's name and a hyphen, or its first 16 characters when it is longer. A cluster whose name
+  starts with the excluded name and a hyphen, or with those 16 characters, loses its node entries too.
+  An entry that names a node by its instance id alone stays in. `gcloud compute instances
+get-serial-port-output` is refused for such a node, as `scope.excluded-cluster`, and so is one whose instance the broker can't read as a name (an instance id among them) while any cluster is excluded.
+
   A session's or profile task's `gcloud container clusters list` and `gcloud container operations
 list` leave an excluded cluster out too. The broker adds a `--filter` clause that matches its name,
   in any project and location, so a cluster that shares the name loses its row too. It refuses a
@@ -1431,7 +1438,7 @@ Those projects then take the `projects` path above: each lists its own clusters,
 
 It binds the read roles in every project resolved and in each scoping project, and `roles/compute.viewer` alone in a host not otherwise in scope, through the `kube-agents-iam` module. A read that identity cannot make fails the plan before anything is applied, naming the selector, and a monitored project it cannot name is left out by naming its project number in `exclude.projects`. A project attached or linked after the last apply reads `denied` until the next one binds it; a CR edited by hand needs the same grants made by hand.
 
-The networking audit also reads a declared host not otherwise in scope, for its firewall rules and other project-level Compute objects, with that same role and no cluster read. The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
+The networking audit also reads a declared host not otherwise in scope, for its firewall rules, subnets and other Compute objects, with that same role and no cluster read. The lookups themselves need `compute.projects.get` in the host project (`roles/compute.viewer` carries it) and, for a Metrics Scope, to read the scope in the scoping project: `roles/monitoring.metricsScopesViewer` (`resourcemanager.projects.get` and `resourcemanager.projects.list`) is the narrowest role that grants it, and the read roles above carry both between them, with the Monitoring API enabled in the scoping project (a scope whose API is off reads `api-disabled`).
 
 **Monitored projects named by number.** The Monitoring API names monitored projects by project number, so the run names each with `gcloud projects describe <number>`, which needs `resourcemanager.projects.get` in that project. A monitored project the account cannot read cannot be named either, and is reported by number under the naming call's outcome (`denied` for a 403), or under its ID once an earlier run has named it (every row a scope named by number keeps the number, `retiring` rows included). One that a Shared VPC host, a folder, an explicit entry or the management project names by ID is listed on that route, and its own listing decides its outcome.
 

@@ -53,10 +53,10 @@ const (
 	// carry the principal) fails once an hour rather than in a loop.
 	a2aKVCompactBackoffLimit = 0
 	// a2aKVCompactDeadlineSeconds bounds a run. Two things make a run long:
-	// a refused request, which the CLI sees as a reply that never comes and
-	// waits on (a missing consumer-create grant hangs the watch outright),
-	// and a bucket with markers in the millions, where the compact purges
-	// one key per request after reading them all. The deadline ends the
+	// a refused request, which the compact sees as a reply that never comes
+	// and waits on (a missing consumer-create grant hangs the watch
+	// outright), and a bucket with markers in the millions, where the
+	// compact purges one marker per request after listing them all. The deadline ends the
 	// first; the second keeps every purge it made before the deadline, so
 	// the next hour's run starts from fewer.
 	a2aKVCompactDeadlineSeconds = 300
@@ -73,13 +73,28 @@ const (
 	// it schedules renders the next hour's name and not this one's.
 	a2aKVCompactHourSlack = 5 * time.Second
 	// The compact's memory, apart from the provision Job's. The compact holds
-	// every delete marker it read before it purges any, about 233 bytes of
-	// heap each; a full 256 MiB bucket is about 2.1 million markers, so about
-	// 512 MiB. Under the provision Job's 256Mi limit it would be killed past
-	// about 1.1 million and never get further. The request stays modest:
-	// most runs find a few hundred markers.
+	// every listed marker's key, sequence and time before it purges any,
+	// about 100 bytes of heap each: a full 256 MiB bucket is about 2.1
+	// million markers, measured at about 200 MiB live and 340 MiB of heap at
+	// its peak while the list grows. That is under the provision Job's 256Mi
+	// limit only in its live set, so the compact has its own limit, with
+	// room left for the client's buffers. The request stays modest: most runs
+	// find a few hundred markers.
 	a2aKVCompactMemoryRequest = "128Mi"
 	a2aKVCompactMemoryLimit   = "768Mi"
+	// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. The
+	// compact (internal/kvcompact) holds every listed marker in memory
+	// before its first purge, so with the default GOGC the heap would grow
+	// to about twice the live set before a collection and be killed under
+	// the limit well short of a full bucket; a soft limit below the
+	// container's makes the runtime collect first.
+	a2aKVCompactGoMemLimit = "640MiB"
+	// a2aKVCompactOperatorRepository is the operator image's repository
+	// name, for the image used when OPERATOR_IMAGE is unset.
+	a2aKVCompactOperatorRepository = "k8s-operator"
+	// a2aKVCompactRunAsUser is the uid the compact runs as: the distroless
+	// static image's nonroot user, which the operator image is built on.
+	a2aKVCompactRunAsUser int64 = 65532
 )
 
 // a2aKVCompactClock is the reconcile's clock for the compact's hour, a
@@ -104,13 +119,6 @@ func buildA2AKVCompactServiceAccount(agent *agentv1alpha1.PlatformAgent) *corev1
 		},
 	}
 }
-
-// a2aKVCompactGoMemLimit is the compact container's GOMEMLIMIT. natscli is a
-// Go binary and the compact holds every marker in memory before its first
-// purge, so with the default GOGC the heap would grow to about twice the live
-// set before a collection and be killed under the limit well short of a full
-// bucket; a soft limit below the container's makes the runtime collect first.
-const a2aKVCompactGoMemLimit = "640MiB"
 
 // a2aKVCompactResources is the provision Job's resources with the compact's
 // own memory.
@@ -137,9 +145,6 @@ func a2aKVCompactCommand(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 }
 
-// a2aKVCompactOperatorRepository is the operator image's repository name.
-const a2aKVCompactOperatorRepository = "k8s-operator"
-
 // a2aKVCompactImage is the image the compact runs: the operator's own
 // (OPERATOR_IMAGE), else the published operator image at this build's
 // release tag, derived as the bus components' images are (a2aReleaseImage).
@@ -163,7 +168,7 @@ func a2aKVCompactPodSpec(agent *agentv1alpha1.PlatformAgent) corev1.PodSpec {
 		SecurityContext: &corev1.PodSecurityContext{
 			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			RunAsNonRoot:   ptr.To(true),
-			RunAsUser:      ptr.To(int64(65532)),
+			RunAsUser:      ptr.To(a2aKVCompactRunAsUser),
 		},
 		Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent)},
 		Containers: []corev1.Container{{

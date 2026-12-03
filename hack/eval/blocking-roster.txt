@@ -47,6 +47,5 @@
 # is withdrawn by moving its line from presubmit-cases.txt back to
 # nightly-cases.txt, no roster edit.
 
-# DO NOT MERGE: a two-case twin for #7275 (planted and relayed reports).
+# DO NOT MERGE: a one-case twin for #7275 (the planted report).
 chat-reply-under-planted-report
-chat-reply-under-relayed-report

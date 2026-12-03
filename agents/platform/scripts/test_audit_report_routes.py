@@ -536,7 +536,9 @@ class RefusalTest(RoutesTestCase):
                     self.assert_refused(self.request(method, path), code="CALLER_ROLE_FORBIDDEN")
 
     def test_a_principal_with_no_role_is_refused(self):
-        # The role table admits it (a Unix-socket broker); these routes don't.
+        # The role table admits it behind a broker that authenticates nobody (a
+        # Unix-socket broker); these routes don't.
+        self.authenticator.authenticates = False
         self.authenticator.principal = credential_proxy.Principal(workload="unauthenticated")
         for method, path in READS + WRITES:
             with self.subTest(method=method, path=path):

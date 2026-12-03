@@ -15406,6 +15406,9 @@ def test_reply_chat_counts_next_steps_and_options_apart():
 def test_reply_chat_fails_a_message_with_no_headline():
     _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
     assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+    # chatmsg accepts a headline of spaces; it is no headline a user reads.
+    _chat({"schema": "kube-agents.chat/v1", "headline": "   "})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
 
 
 def test_reply_chat_errors_when_the_run_could_not_say():
