@@ -27,6 +27,10 @@ const (
 		"superseded or rejected ones and warn when a record is still proposed."
 )
 
+// defaultRecallTypes are the memory types a recall searches when the query
+// names none: the decision bank's verbatim units.
+var defaultRecallTypes = []string{"world", "experience"}
+
 // HindsightClient manages the kube-agents-decisions bank over Hindsight's REST API.
 type HindsightClient struct {
 	apiRoot    string
@@ -43,6 +47,37 @@ type HindsightRecallResult struct {
 	Tags            []string `json:"tags"`
 	Untrusted       bool     `json:"untrusted,omitempty"`
 	UntrustedSource string   `json:"untrusted_source,omitempty"`
+	// Type is the memory unit's type (world, experience, observation).
+	Type string `json:"type,omitempty"`
+	// MentionedAt is when the memory was ingested, as Hindsight reports it.
+	MentionedAt string `json:"mentioned_at,omitempty"`
+}
+
+// RecallQuery is one recall against a bank: the query text, the tags a hit
+// may carry and how they match, the memory types to search, and the budget.
+// Zero fields take RecallBank's defaults.
+type RecallQuery struct {
+	Query     string
+	Tags      []string
+	TagsMatch string
+	Types     []string
+	Budget    string
+	MaxTokens int
+}
+
+// RetainItem is one memory to write: its text and the scope it is filed
+// under (tags, and the observation scopes Hindsight consolidates it within),
+// the bank's retain strategy to extract it with, and a document id that
+// makes a rewrite of the same item replace rather than duplicate it.
+type RetainItem struct {
+	Content           string
+	DocumentID        string
+	Context           string
+	Tags              []string
+	ObservationScopes [][]string
+	Strategy          string
+	Metadata          map[string]string
+	Timestamp         string
 }
 
 // HindsightDocument represents one document summary from GET /documents.
@@ -178,15 +213,28 @@ func (h *HindsightClient) RetainRecord(ctx context.Context, repoID string, rec R
 
 // ListDocuments returns all documents tagged scope:shared in the bank.
 func (h *HindsightClient) ListDocuments(ctx context.Context) ([]HindsightDocument, error) {
+	return h.ListDocumentsTagged(ctx, h.bankID, []string{SharedTag})
+}
+
+// ListDocumentsTagged returns every document in bankID carrying any of tags,
+// untagged documents excluded, paging until a short page.
+func (h *HindsightClient) ListDocumentsTagged(ctx context.Context, bankID string, tags []string) ([]HindsightDocument, error) {
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("list documents: no tags (refusing to list a whole bank)")
+	}
+	var tagQuery strings.Builder
+	for _, tag := range tags {
+		tagQuery.WriteString("&tags=" + url.QueryEscape(tag))
+	}
 	var all []HindsightDocument
 	offset := 0
 	for {
-		path := fmt.Sprintf("/documents?limit=%d&offset=%d&tags=%s&tags_match=any_strict",
-			documentsPageSize, offset, url.QueryEscape(SharedTag))
+		path := fmt.Sprintf("/documents?limit=%d&offset=%d%s&tags_match=any_strict",
+			documentsPageSize, offset, tagQuery.String())
 		var page struct {
 			Items []HindsightDocument `json:"items"`
 		}
-		if err := h.doJSON(ctx, http.MethodGet, path, nil, &page); err != nil {
+		if err := h.doBankJSON(ctx, bankID, http.MethodGet, path, nil, &page); err != nil {
 			return nil, err
 		}
 		all = append(all, page.Items...)
@@ -200,7 +248,51 @@ func (h *HindsightClient) ListDocuments(ctx context.Context) ([]HindsightDocumen
 
 // DeleteDocument deletes one document by document_id from the bank.
 func (h *HindsightClient) DeleteDocument(ctx context.Context, docID string) error {
-	return h.doJSON(ctx, http.MethodDelete, "/documents/"+url.PathEscape(docID), nil, nil)
+	return h.DeleteDocumentInBank(ctx, h.bankID, docID)
+}
+
+// DeleteDocumentInBank deletes one document by document_id from bankID.
+func (h *HindsightClient) DeleteDocumentInBank(ctx context.Context, bankID, docID string) error {
+	return h.doBankJSON(ctx, bankID, http.MethodDelete, "/documents/"+url.PathEscape(docID), nil, nil)
+}
+
+// RetainItems writes items to bankID. With async, Hindsight acknowledges
+// before extraction finishes.
+func (h *HindsightClient) RetainItems(ctx context.Context, bankID string, items []RetainItem, async bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+	body := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		if len(it.Tags) == 0 {
+			return fmt.Errorf("retain: an item with no tags (untagged memories are invisible to scoped recall)")
+		}
+		item := map[string]any{"content": it.Content, "tags": it.Tags}
+		if it.DocumentID != "" {
+			item["document_id"] = it.DocumentID
+			item["update_mode"] = "replace"
+		}
+		if it.Context != "" {
+			item["context"] = it.Context
+		}
+		if len(it.ObservationScopes) > 0 {
+			item["observation_scopes"] = it.ObservationScopes
+		}
+		if it.Strategy != "" {
+			item["strategy"] = it.Strategy
+		}
+		if len(it.Metadata) > 0 {
+			item["metadata"] = it.Metadata
+		}
+		if it.Timestamp != "" {
+			item["timestamp"] = it.Timestamp
+		}
+		body = append(body, item)
+	}
+	return h.doBankJSON(ctx, bankID, http.MethodPost, "/memories", map[string]any{
+		"items": body,
+		"async": async,
+	}, nil)
 }
 
 // Recall queries the client's configured Hindsight bank for records matching query and tag groups.
@@ -213,15 +305,34 @@ func (h *HindsightClient) RecallBank(ctx context.Context, bankID, query string, 
 	if len(tags) == 0 {
 		tags = []string{SharedTag}
 	}
+	return h.RecallScoped(ctx, bankID, RecallQuery{Query: query, Tags: tags, TagsMatch: tagsMatch})
+}
+
+// RecallScoped runs q against bankID. It refuses a query with no tags: an
+// unscoped recall would read every person's memories.
+func (h *HindsightClient) RecallScoped(ctx context.Context, bankID string, q RecallQuery) ([]HindsightRecallResult, error) {
+	if len(q.Tags) == 0 {
+		return nil, fmt.Errorf("recall: no tags (refusing an unscoped recall)")
+	}
+	tagsMatch, budget, maxTokens, types := q.TagsMatch, q.Budget, q.MaxTokens, q.Types
 	if tagsMatch == "" {
 		tagsMatch = "all_strict"
 	}
+	if budget == "" {
+		budget = defaultRecallBudget
+	}
+	if maxTokens <= 0 {
+		maxTokens = defaultRecallMaxTokens
+	}
+	if len(types) == 0 {
+		types = defaultRecallTypes
+	}
 	body := map[string]any{
-		"query":      query,
-		"budget":     defaultRecallBudget,
-		"max_tokens": defaultRecallMaxTokens,
-		"types":      []string{"world", "experience"},
-		"tags":       tags,
+		"query":      q.Query,
+		"budget":     budget,
+		"max_tokens": maxTokens,
+		"types":      types,
+		"tags":       q.Tags,
 		"tags_match": tagsMatch,
 	}
 	var resp struct {

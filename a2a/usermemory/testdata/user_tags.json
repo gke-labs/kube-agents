@@ -1,0 +1,102 @@
+[
+  {
+    "input": "hmac:0123456789abcdef0123456789abcdef",
+    "sanitized": "hmac-0123456789abcdef0123456789abcdef_1813d45aae42",
+    "tag": "user:hmac-0123456789abcdef0123456789abcdef_1813d45aae42"
+  },
+  {
+    "input": "hmac:ffffffffffffffffffffffffffffffff",
+    "sanitized": "hmac-ffffffffffffffffffffffffffffffff_a1bcecd9c0d9",
+    "tag": "user:hmac-ffffffffffffffffffffffffffffffff_a1bcecd9c0d9"
+  },
+  {
+    "input": "  hmac:0123456789abcdef0123456789abcdef  ",
+    "sanitized": "hmac-0123456789abcdef0123456789abcdef_1813d45aae42",
+    "tag": "user:hmac-0123456789abcdef0123456789abcdef_1813d45aae42"
+  },
+  {
+    "input": "alice.smith@corp.example",
+    "sanitized": "alice-smith-corp-example_b06a832f6b3b",
+    "tag": "user:alice-smith-corp-example_b06a832f6b3b"
+  },
+  {
+    "input": "alice-smith@corp.example",
+    "sanitized": "alice-smith-corp-example_de970575cf27",
+    "tag": "user:alice-smith-corp-example_de970575cf27"
+  },
+  {
+    "input": "alice+dev@corp.example",
+    "sanitized": "alice-dev-corp-example_d6f3af8bd729",
+    "tag": "user:alice-dev-corp-example_d6f3af8bd729"
+  },
+  {
+    "input": "alice/dev@corp.example",
+    "sanitized": "alice-dev-corp-example_d5d57440a35b",
+    "tag": "user:alice-dev-corp-example_d5d57440a35b"
+  },
+  {
+    "input": "alice@eng.corp.example",
+    "sanitized": "alice-eng-corp-example_6b54c8a9d4cb",
+    "tag": "user:alice-eng-corp-example_6b54c8a9d4cb"
+  },
+  {
+    "input": "alice.eng@corp.example",
+    "sanitized": "alice-eng-corp-example_878c85d4a6f6",
+    "tag": "user:alice-eng-corp-example_878c85d4a6f6"
+  },
+  {
+    "input": "--__weird__--",
+    "sanitized": "weird_30154c1e2bfd",
+    "tag": "user:weird_30154c1e2bfd"
+  },
+  {
+    "input": "@@@",
+    "sanitized": "2ec847d8a31a",
+    "tag": "user:2ec847d8a31a"
+  },
+  {
+    "input": "_",
+    "sanitized": "d2e2adf7177b",
+    "tag": "user:d2e2adf7177b"
+  },
+  {
+    "input": "-a-",
+    "sanitized": "a_a75a468f2ce5",
+    "tag": "user:a_a75a468f2ce5"
+  },
+  {
+    "input": "Ünïcödé@例え.jp",
+    "sanitized": "n-c-d-jp_f0606ff606fa",
+    "tag": "user:n-c-d-jp_f0606ff606fa"
+  },
+  {
+    "input": "tab\there",
+    "sanitized": "tab-here_5b8765931ded",
+    "tag": "user:tab-here_5b8765931ded"
+  },
+  {
+    "input": "\u001chmac:info-sep\u001f",
+    "sanitized": "hmac-info-sep_a7653cbc6bed",
+    "tag": "user:hmac-info-sep_a7653cbc6bed"
+  },
+  {
+    "input": " nbsp ",
+    "sanitized": "nbsp_95f2755fcc94",
+    "tag": "user:nbsp_95f2755fcc94"
+  },
+  {
+    "input": "",
+    "sanitized": "",
+    "tag": ""
+  },
+  {
+    "input": "   ",
+    "sanitized": "",
+    "tag": ""
+  },
+  {
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sanitized": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_9835fa6bf4e2",
+    "tag": "user:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_9835fa6bf4e2"
+  }
+]
