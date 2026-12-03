@@ -8182,6 +8182,10 @@ type a2aProvisionState struct {
 	// such a rollout, and the status writers carry it as
 	// a2aCalloutStalledConditionType so the wedged rollout is visible.
 	calloutStalled string
+	// busImageHeld is the A2ABusImageHeld message while the bus version guard
+	// renders the recorded image instead of the operator's own
+	// (guardA2ABusImage), "" otherwise.
+	busImageHeld string
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8609,7 +8613,15 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// removed or done draining reaches every bus server by a reload
 	// (planA2ABusReload) rather than a restart or a roll.
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
+	// The version guard: the bus never runs an older server than it has,
+	// and a newer one is recorded before the roll that starts it.
+	guard, err := r.guardA2ABusVersion(ctx, agent)
+	if err != nil {
+		return state, err
+	}
+	state.busImageHeld = guard.message
 	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {
 		return state, err
@@ -8640,17 +8652,21 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			r.recordEvent(agent, corev1.EventTypeWarning, a2aNATSExporterOmittedReason,
 				"the A2A bus runs without its metrics exporter: "+a2aNATSImageEnvVar+" is set and "+a2aNATSExporterImageEnvVar+" is not; set it to the mirrored prometheus-nats-exporter image")
 		}
-		if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
-			return state, err
-		}
-		if err := r.applyManaged(ctx, agent, sts); err != nil {
-			return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
-		}
 		state.busReloadRequeue = reload.requeue
-		// A pod that never became Ready on an earlier template blocks the
-		// rolling update this apply starts (replaceStuckA2ANATSPod).
-		if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
-			return state, err
+		// The version guard holds the StatefulSet when it would start an
+		// older server and none runs to keep (guardA2ABusVersion).
+		if guard.image != "" {
+			if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
+				return state, err
+			}
+			if err := r.applyManaged(ctx, agent, sts); err != nil {
+				return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
+			}
+			// A pod that never became Ready on an earlier template blocks the
+			// rolling update this apply starts (replaceStuckA2ANATSPod).
+			if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
+				return state, err
+			}
 		}
 	}
 	// The apply's response: the generation the provision Job's bus gate
