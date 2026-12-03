@@ -5133,6 +5133,10 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # Full stockout-prevention audit after provisioning a per-run one-node
+    # NAP-enabled Standard cluster and three minimal Deployments (#2566).
+    # Unmeasured: audit band plus per-run cluster apply/destroy.
+    nap-multifamily-node-affinity) echo 1200 ;;
     # Written to outrun the worker turn budget: about 150 trivial model calls,
     # twice (the dispatcher retries the timed-out card once), on the agent's
     # own cluster. 13-26 min a repetition at 90 turns on a dev install on
