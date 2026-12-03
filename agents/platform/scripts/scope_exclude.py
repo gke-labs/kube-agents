@@ -182,8 +182,8 @@ NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|ins
 NODE_NAME_CLUSTER_CHARS = 16
 # `gcloud logging read --freshness` adds its time bound only to a filter that
 # does not hold this word, and the broker adds its clause to the caller's
-# filter before gcloud reads it. A cluster named with the word would so take
-# the bound off every read. In a regex the last letter as a class of one
+# filter before gcloud reads it. A cluster or a profile namespace named with
+# the word would so take the bound off every read. In a regex the last letter as a class of one
 # matches the same names.
 FILTER_TIME_WORD = "timestamp"
 FILTER_TIME_WORD_SPELLED = "timestam[p]"
