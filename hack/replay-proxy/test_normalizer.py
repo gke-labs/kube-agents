@@ -1155,6 +1155,60 @@ class RunbookShaTest(unittest.TestCase):
                 self.assertEqual(norm(text), text)
 
 
+RECORDED_CONTAINER = "29d5bd42f6e09137d935dcf8a4f1f29c61249c6c8a667cfcd0c70d9f1cc23bfb"
+REPLAYED_CONTAINER = "2ee878a0" + "1" * 56
+OTHER_CONTAINER = "894ec2d09c9c771a4e06e6e24b4224f54068da76112161333cafd6d2294595df"
+
+
+def pod_status(current, previous):
+    """A crashlooping container's status as `kubectl get pod -o yaml` gives it."""
+    return (f"    - containerID: containerd://{current}\n      restartCount: 3\n      lastState:\n"
+            f"        terminated:\n          containerID: containerd://{previous}\n          exitCode: 137\n")
+
+
+class ContainerIdTest(unittest.TestCase):
+    def test_runs_differing_only_in_container_ids_key_alike(self):
+        self.assertEqual(fp(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER))),
+                         fp(request(pod_status(REPLAYED_CONTAINER, "f" * 64))))
+        for scheme in ("containerd", "docker", "cri-o"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(norm(f"{scheme}://{RECORDED_CONTAINER}"), f"{scheme}://⟦CONTAINER_1⟧")
+        self.assertEqual(norm(json.dumps({"containerID": f"containerd://{RECORDED_CONTAINER}"})),
+                         '{"containerID": "containerd://⟦CONTAINER_1⟧"}')
+
+    def test_the_same_container_and_a_new_one_key_apart(self):
+        # Two reads naming the same container and naming two are different findings.
+        self.assertIn("containerd://⟦CONTAINER_1⟧", norm(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER)))
+        self.assertNotIn("⟦CONTAINER_2⟧", norm(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER)))
+        self.assertNotEqual(fp(request(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER))),
+                            fp(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER))))
+
+    def test_an_answer_naming_the_container_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER)), NOW).mapping
+        replayed = normalizer.normalize_request(request(pod_status(REPLAYED_CONTAINER, "f" * 64)), NOW).mapping
+        stored = recorded.apply_to_answer(f"| `lastState.containerID` | `containerd://{OTHER_CONTAINER}` |")
+        self.assertEqual(stored, "| `lastState.containerID` | `containerd://⟦CONTAINER_2⟧` |")
+        self.assertEqual(replayed.restore(stored), (f"| `lastState.containerID` | `containerd://{'f' * 64}` |", []))
+        self.assertFalse(recorded.identifier_left_literal(stored))
+
+    def test_an_answer_abbreviating_the_container_is_never_served_stale(self):
+        mapping = normalizer.normalize_request(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER)), NOW).mapping
+        stored = mapping.apply_to_answer(f"container {RECORDED_CONTAINER[:12]} was OOMKilled")
+        self.assertTrue(mapping.identifier_left_literal(stored))
+
+    def test_other_hex_after_a_scheme_stays(self):
+        for text in ("containerRuntimeVersion: containerd://1.7.34",
+                     f"image: busybox@sha256:{RECORDED_CONTAINER}",
+                     f"imageID: docker://sha256:{RECORDED_CONTAINER}",
+                     f"containerd://{RECORDED_CONTAINER[:63]}",
+                     f"containerd://{RECORDED_CONTAINER}0",
+                     f"containerd://{RECORDED_CONTAINER.upper()}",
+                     f"xcontainerd://{RECORDED_CONTAINER}",
+                     "containerd://old"):
+            with self.subTest(text=text):
+                self.assertNotIn("CONTAINER", norm(text))
+
+
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
     """A read_file result for a missing file as Hermes writes one (tools/file_operations.py), `similar_files` left out when empty."""
     result = {"content": "", "total_lines": 0, "file_size": 0, "truncated": False, "is_binary": False,
