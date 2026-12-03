@@ -185,12 +185,12 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
 # after the start time is a reading of the clock when the card was polled
 # (`just now` under a minute, then `5m`/`3h`/`2d ago`), and the start time's
-# bucket already says how long ago in the same steps, so the age becomes one
+# bucket already says how long ago in equal or coarser steps, so the age becomes one
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
     r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
-    r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n)",
+    r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
 ATTEMPT_AGE_PLACEHOLDER = f"{OPEN}ATTEMPTAGE{CLOSE}"

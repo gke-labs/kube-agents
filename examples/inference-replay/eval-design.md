@@ -129,8 +129,8 @@ The rules that keep this safe:
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
   swapped any number ending in `m`; this rule replaces that.) One exception: the age after the start
   time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
-  becomes one token with no unit, since the start time's token already says how long ago in the
-  same steps, and an answer repeating it is not saved.
+  becomes one token with no unit, since the start time's token already says how long ago in
+  equal or coarser steps, and an answer repeating it is not saved.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now

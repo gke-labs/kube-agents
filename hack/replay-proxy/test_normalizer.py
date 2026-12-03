@@ -226,6 +226,13 @@ class AttemptHeadingAgeTest(unittest.TestCase):
         escaped = r"x\n### Attempt 2 — blocked ((unknown), 2026-11-03 11:58, {})\nwhich cluster?"
         self.assertEqual(norm(escaped.format("just now")), norm(escaped.format("3m ago")))
 
+    def test_escaped_heading_last_in_a_raw_json_string(self):
+        # A tool result that is not a parseable document holds the card view escaped,
+        # its last line ending at the string's closing quote.
+        raw = r'{{"worker_context": "x\n### Attempt 1 — completed (p, 2026-11-03 11:58, {})"'
+        self.assertEqual(norm(raw.format("just now")), norm(raw.format("3m ago")))
+        self.assertIn("⟦ATTEMPTAGE⟧", norm(raw.format("just now")))
+
     def test_what_the_heading_says_otherwise_stays_distinct(self):
         self.assertNotEqual(fp(self.card("just now")), fp(request(json.dumps(
             {"worker_context": self.HEADING.format(age="just now").replace("completed", "blocked")}))))
