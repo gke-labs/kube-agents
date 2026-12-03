@@ -399,10 +399,25 @@ starts nothing.
 Each kube-agents GitHub Release attaches the binary for Linux and macOS on amd64 and arm64
 (`k8s-api-proxy_<X.Y.Z>_<os>_<arch>.tar.gz`), for running the proxy outside a cluster; verify an
 archive against the release's signed `checksums.txt`. `k8s-api-proxy --version` prints the release an
-archive was built for; the `kube-proxy` image prints the commit it was built from, and a local build
-prints `dev`. The image runs [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server
-with the kube-agents task credential gate. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
+archive was built for; an image prints the commit it was built from, and a local build
+prints `dev`. Archives from releases before the flag existed have no `--version`. Releases published before the pipeline built
 it carry none.
+
+Two container images hold the proxy, and they are not the same binary:
+
+- `ghcr.io/gke-labs/kube-agents/k8s-api-proxy` runs `cmd/k8s-api-proxy`, the binary this README
+  describes, with no kube-agents code in it. Use it to run the proxy for another platform; the
+  [examples](examples/) do. Each publish run that completes on `main` pushes it under that commit's
+  SHA and `latest`, signed with Cosign; not every commit gets a run. A kube-agents release that
+  ships it tags it `X.Y.Z` and attaches its SBOM, `k8s-api-proxy-<X.Y.Z>.spdx.json`: look for that
+  asset on the release. A release without it has no image of this name, which covers releases cut
+  before the image joined the release and later patches on those lines. Until a release ships it,
+  pin a commit SHA tag.
+- `ghcr.io/gke-labs/kube-agents/kube-proxy` is the image a kube-agents install runs. It runs
+  [`kube-proxy/cmd/kube-proxy`](../kube-proxy/README.md), the same server with the kube-agents task
+  credential gate linked in, and is not meant for use outside an install.
+
+Both are for `linux/amd64`.
 
 For standalone sidecar or loopback bridge deployments outside a host cluster, `cmd/k8s-api-proxy`
 provides opt-in flags. `--auth-mode=none` (`KUBE_PROXY_AUTH_MODE`; default `token-review`)

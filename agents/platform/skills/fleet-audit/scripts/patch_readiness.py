@@ -156,6 +156,11 @@ SHARED_SCRIPT_DIRS = (
     "/opt/defaults/scripts",
     "/opt/data/scripts",
     *([str(Path(__file__).resolve().parents[3] / "scripts")] if len(Path(__file__).resolve().parents) > 3 else []),
+    *(
+        [str(Path(__file__).resolve().parents[2] / "fleet-upgrade-verification" / "scripts")]
+        if len(Path(__file__).resolve().parents) > 2
+        else []
+    ),
 )
 
 # The install's declared scope, handed in by the agent from the platform_control
@@ -179,6 +184,7 @@ import broker_admission  # noqa: E402
 # `manifest` fixes can edit Config Connector declarations, and `finish` says so
 # on a fix whose object Config Connector does not apply.
 import kcc_health  # noqa: E402
+import upgrade_readiness  # noqa: E402
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -230,6 +236,49 @@ FILTER_EXCLUDES_PREFIX = "pubsub filter excludes"
 # Joins `<project>/<location>/<name>`, the manifest's name for a cluster.
 QUALIFIED_TARGET_SEPARATOR = "/"
 
+# Cloud Recommender `google.container.DiagnosisInsight` corroboration. Read once per
+# distinct `(project, location)` across collected clusters with candidates, cached
+# for the run, and attached strictly as corroborating evidence on existing readiness
+# candidates (never creating new finding types). Permission denials, read failures,
+# and disabled-API caveats go into `notes` (non-gap collector notes adopted by
+# `finish`), never `limitations` (which turns the run into `partial: true` and blocks
+# finding resolution on existing installs without `roles/recommender.viewer`) and
+# never `scope.skipped`.
+DIAGNOSIS_INSIGHT_TYPE = upgrade_readiness.DIAGNOSIS_INSIGHT_TYPE
+DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK = upgrade_readiness.DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK
+DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API = upgrade_readiness.DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API
+DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL = upgrade_readiness.DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+SKIP_DIAGNOSIS_INSIGHTS_FLAG = "--skip-diagnosis-insights"
+CORROBORATION_KEY = "corroboration"
+DIAGNOSIS_INSIGHT_NOTES_KEY = "notes"
+DIAGNOSIS_INSIGHT_PERMISSION_DENIED_RE = collector_run.PERMISSION_DENIED_RE
+_append_entry_text = collector_run.append_entry_text
+DIAGNOSIS_INSIGHT_MIN_TIMEOUT_S = 1
+DIAGNOSIS_INSIGHT_NODE_POOL_OBJECT_PREFIX = "NodePool/"
+DIAGNOSIS_INSIGHT_STATUS_OK = "ok"
+DIAGNOSIS_INSIGHT_STATUS_DENIED = "denied"
+DIAGNOSIS_INSIGHT_STATUS_DISABLED = "disabled"
+DIAGNOSIS_INSIGHT_STATUS_FAILED = "failed"
+DIAGNOSIS_INSIGHT_DENIED_NOTE = (
+    "Cloud Recommender DiagnosisInsight read skipped for project {project}: "
+    "permission denied on recommender.containerDiagnosisInsights.list (grant roles/recommender.viewer)"
+)
+DIAGNOSIS_INSIGHT_FAILED_NOTE = "Cloud Recommender DiagnosisInsight read failed for project {project}: {why}"
+DIAGNOSIS_INSIGHT_DISABLED_NOTE = "Recommender API is disabled in project {project}; DiagnosisInsight corroboration skipped"
+DIAGNOSIS_INSIGHT_BUDGET_NOTE = "Cloud Recommender DiagnosisInsight read skipped for project {project}: fleet readiness budget spent"
+DIAGNOSIS_INSIGHT_BUDGET_PARTIAL_DETAIL = "fleet readiness budget spent before remaining DiagnosisInsight reads completed"
+CORROBORATION_ALL_CATEGORIES = (
+    DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+    DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+    DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL,
+)
+CORROBORATION_MASTER_CATEGORIES = (
+    DIAGNOSIS_INSIGHT_CATEGORY_WEBHOOK,
+    DIAGNOSIS_INSIGHT_CATEGORY_DEPRECATED_API,
+)
+CORROBORATION_POOL_CHECKS = ("pool-skew", "stale-image-type", "no-autoupgrade")
+CORROBORATION_FALLBACK_CHECKS = ("no-channel", "blocking-exclusion")
+
 VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-gke\.(\d+))?$")
 
 # §1.5's skip list, verbatim. A cluster in one of these states is not a
@@ -252,6 +301,9 @@ REPORT_NARROWED_KEY = "narrowed_to"
 # §3.3's spread finding attaches to the laggard after every project is in,
 # and names no upgrade of its own.
 MASTER_BEHIND_CHECK = "master-behind"
+CORROBORATION_TARGET_CHECKS = frozenset(
+    {UPGRADE_BLOCKED_CHECK, MASTER_BEHIND_CHECK, *CORROBORATION_POOL_CHECKS, *CORROBORATION_FALLBACK_CHECKS}
+)
 BEHIND_CHECKS = (MASTER_BEHIND_CHECK, "pool-skew")
 # One reporter run per behind cluster (`--cluster`) reads that cluster's
 # objects with `kubectl`, which is why none is issued for a current one. The
@@ -1237,7 +1289,7 @@ def check_surge_quota(
 
 
 def _emit(slug: str, hit: dict) -> dict:
-    return {
+    candidate = {
         "check": slug,
         "namespace": "",
         "object": hit["object"],
@@ -1250,6 +1302,9 @@ def _emit(slug: str, hit: dict) -> dict:
         "impact_authoritative": slug in ARM_SPECIFIC_IMPACT_CHECKS,
         "needs_triage": None,
     }
+    if hit.get(CORROBORATION_KEY):
+        candidate[CORROBORATION_KEY] = hit[CORROBORATION_KEY]
+    return candidate
 
 
 # The four node-pool checks used to be declared `checks_not_applicable` on
@@ -1797,7 +1852,7 @@ def _upgrade_blocked_hit(entry: dict, member: dict, report_path: str, due: Due) 
     cause = _readiness_cause(readiness, budget_applies=due.budget_applies, skew_applies=due.skew_applies, moves=due.moves)
     if cause is None:
         return None
-    return {
+    hit: dict[str, object] = {
         "object": f"Cluster/{entry['_bare_name']}",
         # Both texts are bounded under the ledger's clips; what they count
         # rather than name, the readiness report at `report_path` lists.
@@ -1805,6 +1860,13 @@ def _upgrade_blocked_hit(entry: dict, member: dict, report_path: str, due: Due) 
         "severity": CRITICAL,
         "impact": _bounded_impact(cause, entry["_bare_name"], due.lag, report_path),
     }
+    # Forward DiagnosisInsights when joining a standalone reporter output that
+    # omitted `--skip-diagnosis-insights`; `collect_fleet` passes that flag to
+    # per-cluster subprocesses and attaches insights in one cached fleet pass.
+    raw_insights = [item for item in (readiness.get("diagnosis_insights") or []) if isinstance(item, dict) and item.get("insight")]
+    if raw_insights:
+        hit[CORROBORATION_KEY] = raw_insights
+    return hit
 
 
 def _declared_scope_argv(project: str) -> list[str]:
@@ -2017,10 +2079,11 @@ def collect_upgrade_blocked(project: str, entries: list[dict], *, run: RunFn, de
             log(f"{project}/{entry['_bare_name']}: cannot clear {pending} ({exc}); upgrade-blocked unavailable there")
             _unevaluated(entry, UNEVALUATED_PENDING_FORMAT.format(path=pending, error=str(exc)[:UNEVALUATED_REPORT_MESSAGE_CHARS]), ran=False)
             continue
-        # What runs writes the per-run file; what the entry records names the
-        # path the report is moved onto, where a reader finds it and where a
-        # re-run of the command writes it.
-        argv = _reporter_argv(project, spec, pending, state_dir)
+        # What runs writes the per-run file and skips DiagnosisInsight inside
+        # each per-cluster reporter subprocess because `collect_fleet` runs one
+        # cached DiagnosisInsight pass per `(project, location)` across the
+        # whole fleet; what the entry records stays the standalone SOP command.
+        argv = [*_reporter_argv(project, spec, pending, state_dir), SKIP_DIAGNOSIS_INSIGHTS_FLAG]
         recorded = _reporter_argv(project, spec, output, state_dir)
         result = run(argv, timeout=timeout)
         # Stamped when the reporter was started, graded or not: a run that
@@ -2236,6 +2299,8 @@ def _join_readiness(project: str, behind: list[dict], argv: list[str], result: R
         # whatever another member did to the process exit code.
         record = _record(shlex.join(argv), result._replace(rc=0))
         entry["commands"].append({"check": UPGRADE_BLOCKED_CHECK, **record})
+        if readiness.get("diagnosis_insights_limitation"):
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, str(readiness["diagnosis_insights_limitation"]))
         hit = _upgrade_blocked_hit(entry, member, output, due)
         if hit is not None:
             entry["candidates"].append(_emit(UPGRADE_BLOCKED_CHECK, hit))
@@ -2248,6 +2313,280 @@ def _has_check_disposition(entry: dict, check: str) -> bool:
         any(c.get("check") == check for c in entry.get(field) or [])
         for field in ("commands", "checks_not_applicable", "checks_unevaluated")
     )
+
+
+def _diagnosis_insights_argv(project: str, location: str) -> list[str]:
+    return [
+        "gcloud",
+        "recommender",
+        "insights",
+        "list",
+        "--project",
+        project,
+        "--location",
+        location,
+        "--insight-type",
+        DIAGNOSIS_INSIGHT_TYPE,
+        "--format",
+        "json",
+    ]
+
+
+def _extract_cluster_diagnosis_insights(insights: list | None, location: str, cluster_name: str) -> list[dict]:
+    return upgrade_readiness.extract_cluster_diagnosis_insights(insights, location, cluster_name)
+
+
+def _candidate_node_pool_name(candidate: dict) -> str:
+    obj = str(candidate.get("object") or "").strip()
+    if obj.startswith(DIAGNOSIS_INSIGHT_NODE_POOL_OBJECT_PREFIX):
+        return obj[len(DIAGNOSIS_INSIGHT_NODE_POOL_OBJECT_PREFIX) :]
+    return ""
+
+
+def _entry_has_corroboratable_candidate(entry: dict) -> bool:
+    return any(
+        isinstance(c, dict) and c.get("check") in CORROBORATION_TARGET_CHECKS
+        for c in (entry.get("candidates") or [])
+    )
+
+
+def _merge_corroboration(candidate: dict, items: list[dict]) -> None:
+    if not items:
+        return
+    existing = candidate.get(CORROBORATION_KEY)
+    merged: list[dict] = []
+    seen: set[str] = set()
+    initial = existing if isinstance(existing, list) else ([existing] if isinstance(existing, dict) else [])
+    for item in [*initial, *items]:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("insight") or item.get("recommendation") or item.get("name") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    if merged:
+        candidate[CORROBORATION_KEY] = merged[0] if len(merged) == 1 else merged
+
+
+def _fetch_project_diagnosis_insights(
+    project: str,
+    locations: list[str],
+    *,
+    run: RunFn,
+    cache: dict[tuple[str, str], tuple[str, list[dict], str]],
+    deadline: float | None = None,
+) -> tuple[str, dict[str, list[dict]], str]:
+    """Fetch `google.container.DiagnosisInsight` once per `(project, location)`, cached for the run."""
+    by_location: dict[str, list[dict]] = {}
+    first_error = ""
+    any_ok = False
+    for location in sorted(set(loc for loc in locations if loc)):
+        key = (project, location)
+        if key not in cache:
+            timeout: int | None = None
+            if deadline is not None:
+                remaining = int(deadline - time.monotonic())
+                if remaining < DIAGNOSIS_INSIGHT_MIN_TIMEOUT_S:
+                    if not first_error:
+                        first_error = DIAGNOSIS_INSIGHT_BUDGET_PARTIAL_DETAIL
+                    break
+                timeout = min(DEFAULT_TIMEOUT_S, remaining)
+            argv = _diagnosis_insights_argv(project, location)
+            parsed, result = run_and_gate(argv, run=run, timeout=timeout)
+            if parsed is not None and isinstance(parsed, list):
+                cache[key] = (DIAGNOSIS_INSIGHT_STATUS_OK, parsed, "")
+            elif result.rc == 0 and not result.stdout.strip():
+                cache[key] = (DIAGNOSIS_INSIGHT_STATUS_OK, [], "")
+            elif any(marker in result.stderr for marker in API_DISABLED_MARKERS):
+                cache[key] = (DIAGNOSIS_INSIGHT_STATUS_DISABLED, [], _stderr_excerpt(result))
+            elif DIAGNOSIS_INSIGHT_PERMISSION_DENIED_RE.search(result.stderr):
+                cache[key] = (DIAGNOSIS_INSIGHT_STATUS_DENIED, [], _stderr_excerpt(result))
+            else:
+                detail = _stderr_excerpt(result) if result.rc != 0 else "non-list JSON output"
+                cache[key] = (DIAGNOSIS_INSIGHT_STATUS_FAILED, [], detail)
+        status, items, detail = cache[key]
+        if status == DIAGNOSIS_INSIGHT_STATUS_DISABLED:
+            if not any_ok:
+                return DIAGNOSIS_INSIGHT_STATUS_DISABLED, {}, detail
+            if not first_error:
+                first_error = detail
+            break
+        if status == DIAGNOSIS_INSIGHT_STATUS_DENIED:
+            if not any_ok:
+                return DIAGNOSIS_INSIGHT_STATUS_DENIED, {}, detail
+            if not first_error:
+                first_error = detail
+            continue
+        if status == DIAGNOSIS_INSIGHT_STATUS_FAILED:
+            if not first_error:
+                first_error = detail
+            continue
+        any_ok = True
+        by_location[location] = items
+    if first_error and not any_ok:
+        return DIAGNOSIS_INSIGHT_STATUS_FAILED, {}, first_error
+    return DIAGNOSIS_INSIGHT_STATUS_OK, by_location, first_error
+
+
+def _enrich_project_diagnosis_insights(
+    project: str,
+    project_entries: list[dict],
+    *,
+    run: RunFn,
+    deadline: float | None = None,
+) -> None:
+    candidate_entries = [e for e in project_entries if _entry_has_corroboratable_candidate(e)]
+    if not candidate_entries:
+        return
+    locations = sorted(
+        {str(e.get("location") or "").strip() for e in candidate_entries if str(e.get("location") or "").strip()}
+    )
+    if not locations:
+        return
+    if deadline is not None and time.monotonic() >= deadline:
+        note = DIAGNOSIS_INSIGHT_BUDGET_NOTE.format(project=project)
+        for entry in candidate_entries:
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+        return
+    cache: dict[tuple[str, str], tuple[str, list[dict], str]] = {}
+    status, by_location, detail = _fetch_project_diagnosis_insights(
+        project, locations, run=run, cache=cache, deadline=deadline
+    )
+    if status == DIAGNOSIS_INSIGHT_STATUS_DENIED:
+        note = DIAGNOSIS_INSIGHT_DENIED_NOTE.format(project=project)
+        for entry in candidate_entries:
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+        return
+    if status == DIAGNOSIS_INSIGHT_STATUS_DISABLED:
+        note = DIAGNOSIS_INSIGHT_DISABLED_NOTE.format(project=project)
+        for entry in candidate_entries:
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+        return
+    if status == DIAGNOSIS_INSIGHT_STATUS_FAILED:
+        note = DIAGNOSIS_INSIGHT_FAILED_NOTE.format(project=project, why=detail)
+        for entry in candidate_entries:
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+        return
+    if detail:
+        note = DIAGNOSIS_INSIGHT_FAILED_NOTE.format(project=project, why=detail)
+        for entry in candidate_entries:
+            _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+    for entry in candidate_entries:
+        candidates = entry.get("candidates") or []
+        location = str(entry.get("location") or "").strip()
+        bare_name = str(entry.get("_bare_name") or "").strip()
+        if not bare_name:
+            bare_name = str(entry.get("name") or "").rsplit(QUALIFIED_TARGET_SEPARATOR, 1)[-1]
+        matched = _extract_cluster_diagnosis_insights(by_location.get(location), location, bare_name)
+        if not matched:
+            continue
+        has_pool_candidate = any(isinstance(c, dict) and c.get("check") in CORROBORATION_POOL_CHECKS for c in candidates)
+        pool_candidate_names = {
+            name
+            for c in candidates
+            if isinstance(c, dict) and c.get("check") in CORROBORATION_POOL_CHECKS
+            for name in (_candidate_node_pool_name(c),)
+            if name
+        }
+        claimed_insights: set[str] = set()
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            check = candidate.get("check")
+            if check == UPGRADE_BLOCKED_CHECK:
+                _merge_corroboration(candidate, matched)
+                claimed_insights.update(str(item.get("insight") or "") for item in matched)
+            elif check == MASTER_BEHIND_CHECK:
+                relevant = [
+                    item
+                    for item in matched
+                    if item.get("category") in CORROBORATION_MASTER_CATEGORIES
+                    or (
+                        item.get("category") == DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+                        and not (
+                            has_pool_candidate
+                            and (not item.get("node_pools") or bool(pool_candidate_names & set(item["node_pools"])))
+                        )
+                    )
+                ]
+                if relevant:
+                    _merge_corroboration(candidate, relevant)
+                    claimed_insights.update(str(item.get("insight") or "") for item in relevant)
+            elif check in CORROBORATION_POOL_CHECKS:
+                pool_name = _candidate_node_pool_name(candidate)
+                relevant = [
+                    item
+                    for item in matched
+                    if item.get("category") == DIAGNOSIS_INSIGHT_CATEGORY_NODE_POOL
+                    and (not item.get("node_pools") or (pool_name and pool_name in item["node_pools"]))
+                ]
+                if relevant:
+                    _merge_corroboration(candidate, relevant)
+                    claimed_insights.update(str(item.get("insight") or "") for item in relevant)
+        unclaimed = [item for item in matched if str(item.get("insight") or "") not in claimed_insights]
+        if unclaimed:
+            for candidate in candidates:
+                if isinstance(candidate, dict) and candidate.get("check") in CORROBORATION_FALLBACK_CHECKS:
+                    _merge_corroboration(candidate, unclaimed)
+
+
+def enrich_entries_with_diagnosis_insights(
+    entries: list[dict],
+    *,
+    run: RunFn,
+    deadline: float | None = None,
+    max_workers: int | None = None,
+) -> None:
+    """Attach active GKE DiagnosisInsights (webhook, deprecated-API, node-pool) as corroboration.
+
+    Read-only, at most one cached `gcloud recommender insights list` call per
+    `(project, location)` with corroboratable candidates for the run. Permission
+    denials, read failures, unexpected per-project errors, and disabled
+    Recommender API caveats are recorded in `notes` on collected entries (never
+    `limitations` and never `scope.skipped`). Never emits new finding types.
+    """
+    by_project: dict[str, list[dict]] = {}
+    for entry in entries:
+        if entry.get("outcome") != OUTCOME_COLLECTED:
+            continue
+        project = str(entry.get("project") or "").strip()
+        if project:
+            by_project.setdefault(project, []).append(entry)
+    projects = [
+        project
+        for project in sorted(by_project)
+        if any(_entry_has_corroboratable_candidate(e) for e in by_project[project])
+    ]
+    if not projects:
+        return
+
+    def _record_project_crash(project: str, exc: Exception) -> None:
+        why = f"{type(exc).__name__}: {exc}"[:UNEVALUATED_REPORT_MESSAGE_CHARS]
+        note = DIAGNOSIS_INSIGHT_FAILED_NOTE.format(project=project, why=why)
+        for entry in by_project.get(project, []):
+            if _entry_has_corroboratable_candidate(entry):
+                _append_entry_text(entry, DIAGNOSIS_INSIGHT_NOTES_KEY, note)
+
+    workers = max(1, min(len(projects), max_workers or broker_admission.sweep_width()))
+    if workers == 1:
+        for project in projects:
+            try:
+                _enrich_project_diagnosis_insights(project, by_project[project], run=run, deadline=deadline)
+            except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                _record_project_crash(project, exc)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_enrich_project_diagnosis_insights, project, by_project[project], run=run, deadline=deadline): project
+            for project in projects
+        }
+        for future in as_completed(futures):
+            project = futures[future]
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 -- optional enrichment must not abort the fleet manifest
+                _record_project_crash(project, exc)
 
 
 def _has_disposition(entry: dict) -> bool:
@@ -2790,6 +3129,7 @@ def collect_fleet(project: str | None = None, *, run: RunFn = default_run, max_w
                         )
 
     entries = [entry for group in results for entry in group]
+    enrich_entries_with_diagnosis_insights(entries, run=run, deadline=deadline, max_workers=max_workers)
     attach_fleet_spread(entries)
     attach_incumbent_topic(entries)
 

@@ -143,6 +143,10 @@ The gate reads four environment variables, the ones the broker reads, in the sam
 | `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                         |
 | `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                           |
 
+The operator renders all four on `<agent>-kube-proxy` in an install with `AgentProfile` identities,
+with the values it gives the broker
+([`docs/designs/kube-proxy.md`](../docs/designs/kube-proxy.md#11-deployment-topology-in-kube-agents)).
+
 The worker limits are four more, which only this binary reads. Each is a non-negative integer;
 unset or blank is the default shown, and `0` removes that limit:
 

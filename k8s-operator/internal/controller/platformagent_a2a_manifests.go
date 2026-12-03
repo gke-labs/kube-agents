@@ -125,7 +125,10 @@ const (
 	a2aSessionStateBucket  = "session-state"
 	a2aFeedbackBucket      = "feedback"
 	a2aPeopleBucket        = "people"
-	a2aKVStreamPrefix      = "KV_"
+	// a2aScheduledReportsBucket is lib.ScheduledReportsBucket: a schedule
+	// trigger's finished runs, written by the gateway alone.
+	a2aScheduledReportsBucket = "SCHEDULED_REPORTS"
+	a2aKVStreamPrefix         = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -180,7 +183,7 @@ const (
 	defaultA2ANATSImage     = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
-	defaultA2AProvisionImage = "natsio/nats-box:0.14.5"
+	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
 	// prometheus-nats-exporter, the metrics sidecar in the NATS pod
 	// (a2aNATSExporterContainer); images.json carries it as
 	// prometheus-nats-exporter. Pinned by digest as well as tag, the OCI
@@ -543,13 +546,13 @@ const (
 	// the gateway under the same name: how many delegate requests one
 	// profile task may make (the gateway's delegation.rounds rule, #6789).
 	// The chart sets it from operator.delegation.roundsMax. Rendered
-	// explicitly at 1, the only value supported until a profile task's later
-	// rounds land: the operator refuses any other value, logging why at
+	// explicitly at 1, the only value supported for now (lifting it is a
+	// later change): the operator refuses any other value, logging why at
 	// startup (ValidateA2ADelegationRoundsMax) and rendering 1, and the
 	// gateway clamps one over 1 the same way.
 	a2aDelegationRoundsMaxEnvVar = "A2A_DELEGATION_ROUNDS_MAX"
 	// a2aDelegationRoundsSupported is the one value a2aDelegationRoundsMax
-	// renders until rounds past the first are supported.
+	// renders for now.
 	a2aDelegationRoundsSupported = 1
 	// a2aCardStopTimeout is the gateway's default wait for a card-stop
 	// control, rendered explicitly: above the bridge's worst case for one
@@ -726,17 +729,21 @@ const (
 	a2aGchatAllowedUsersEnvVar  = "A2A_GCHAT_ALLOWED_USERS"
 	a2aGchatAllowAllUsersEnvVar = "A2A_GCHAT_ALLOW_ALL_USERS"
 	// The Microsoft Teams backend the operator renders under mode: next when
-	// spec.integration.teams is enabled (a2aTeamsArmed). Names are the
+	// spec.integration.teams is enabled and the gateway is its backend
+	// (a2aTeamsArmed). Names are the
 	// gateway's (a2a/gateway/config.go, FromEnv); the relay is the broker's
 	// Teams queue and passthrough (credential_proxy.py, TeamsRelay), which
 	// the Hermes consumer reads as TEAMS_RELAY_URL when Teams stays on Hermes.
-	// a2aTeamsBackendEnvVar is the operator's own switch for the gateway's
-	// Teams backend (a2aTeamsArmed): "true" on the controller-manager
-	// Deployment arms it for every PlatformAgent with Teams enabled; unset,
-	// Teams stays on the Hermes consumer. A switch rather than a CR field
-	// while the backend is new: the Hermes path is what Teams customers
-	// run, and an upgrade must not move them without an operator's hand.
+	// a2aTeamsBackendEnvVar is the operator's own word on the gateway's
+	// Teams backend (a2aTeamsArmed) for a PlatformAgent that names none in
+	// spec.integration.teams.backend: "false" on the controller-manager
+	// Deployment keeps such an agent's Teams on the Hermes consumer; unset,
+	// or any other value, the gateway serves it. The field on the CR wins
+	// either way.
 	a2aTeamsBackendEnvVar = "A2A_TEAMS_BACKEND"
+	// The two values of spec.integration.teams.backend.
+	teamsBackendGateway = "gateway"
+	teamsBackendHermes  = "hermes"
 	// a2aNotifyPlatformTeams is Teams' name in A2A_NOTIFY_PLATFORM and
 	// A2A_NOTIFY_CONVERSATIONS, as Hermes spells it (`hermes send --to teams`).
 	a2aNotifyPlatformTeams = "teams"
@@ -748,18 +755,19 @@ const (
 	a2aTeamsTenantIDEnvVar      = "A2A_TEAMS_TENANT_ID"
 	a2aTeamsAdaptiveCardsEnvVar = "A2A_TEAMS_ADAPTIVE_CARDS"
 	// a2aTeamsAnswerFeedbackEnvVar turns answer feedback off on a gateway
-	// that holds the Teams backend: "false" on the controller-manager
-	// Deployment is carried to the gateway under the same name (a2a/gateway's
-	// envTeamsAnswerFeedback), and anything else renders nothing. An operator
-	// switch like a2aTeamsBackendEnvVar, since Teams has no answerFeedback
-	// field on the CR yet.
+	// that holds the Teams backend: "false" is carried to the gateway under
+	// this name (a2a/gateway's envTeamsAnswerFeedback) when
+	// spec.integration.teams.answerFeedback is false or the
+	// controller-manager Deployment carries the variable as "false", the
+	// install-wide switch from before the field; anything else renders
+	// nothing.
 	a2aTeamsAnswerFeedbackEnvVar = "A2A_TEAMS_ANSWER_FEEDBACK"
 	// a2aTeamsMessageMarksEnvVar turns the marks on a person's message off
 	// on a gateway that holds the Teams backend: "false" on the
 	// controller-manager Deployment is carried to the gateway under the
 	// same name (a2a/gateway's envTeamsMessageMarks), and anything else
-	// renders nothing, which leaves the marks on. An operator switch like
-	// a2aTeamsAnswerFeedbackEnvVar, for the same reason.
+	// renders nothing, which leaves the marks on. An operator switch: the
+	// marks have no field on the CR.
 	a2aTeamsMessageMarksEnvVar = "A2A_TEAMS_MESSAGE_MARKS"
 	// The gateway's rule for a Teams home conversation id
 	// (a2a/gateway/teams.go, teamsIsHomeConversationID): one of the two shapes
@@ -1692,8 +1700,8 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
-// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, with the gateway's
-// Teams backend armed, Teams allowlists for the gateway. An absent list, or
+// a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
+// serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
 // allowAllUsers switch), renders nothing: the gateway reads no var as "all authenticated users",
 // which is what the CR field promises. Any other list renders, even one that
@@ -1971,16 +1979,34 @@ func teamsEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // a2aTeamsArmed reports whether this install's Teams is consumed by the A2A
-// stack: the gateway's teams backend, on the broker's Teams relay, when the
-// operator runs with A2A_TEAMS_BACKEND=true and the CR enables Teams. Unlike
-// Chat and Slack, the arm is not the CR alone: spec.mode is "next" on every
-// stored object (the webhook rewrites the rest), so a mode test would move
-// every Teams install off the Hermes consumer on the upgrade that brings the
-// backend. One consumer per install either way: the broker's queue is one,
-// and two pullers would split its activities, so the Hermes env
-// (TEAMS_RELAY_URL) renders only while this is false (teamsOnHermes).
+// stack: the gateway's teams backend, on the broker's Teams relay. The CR
+// decides when it names a backend (spec.integration.teams.backend); a CR
+// that names none gets the gateway, unless the operator runs with
+// A2A_TEAMS_BACKEND=false, which keeps it on the Hermes consumer. One
+// consumer per install either way: the broker's queue is one, and two
+// pullers would split its activities, so the Hermes env (TEAMS_RELAY_URL)
+// renders only while this is false (teamsOnHermes).
 func a2aTeamsArmed(agent *agentv1alpha1.PlatformAgent) bool {
-	return teamsEnabled(agent) && os.Getenv(a2aTeamsBackendEnvVar) == "true"
+	if !teamsEnabled(agent) {
+		return false
+	}
+	switch agent.Spec.Integration.Teams.Backend {
+	case teamsBackendGateway:
+		return true
+	case teamsBackendHermes:
+		return false
+	}
+	return os.Getenv(a2aTeamsBackendEnvVar) != strconv.FormatBool(false)
+}
+
+// teamsAnswerFeedbackOff reports whether answer feedback is turned off for
+// the gateway's Teams backend: by the CR's answerFeedback, or by the
+// operator's install-wide switch from before the field.
+func teamsAnswerFeedbackOff(teams *agentv1alpha1.TeamsSpec) bool {
+	if teams != nil && teams.AnswerFeedback != nil && !*teams.AnswerFeedback {
+		return true
+	}
+	return os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false)
 }
 
 // teamsOnHermes reports a Teams integration served by the Hermes consumer:
@@ -2250,7 +2276,7 @@ var a2aWildcardListenHosts = map[string]bool{"": true, "0.0.0.0": true, "::": tr
 var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
-	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS",
+	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2521,6 +2547,13 @@ func a2aAgentJetStreamGrants() []string {
 //     CONSUMER.DELETE for the desk's watch and the purge's key list. Put and
 //     Delete are publishes on $KV.people.>.
 //
+//   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
+//     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
+//     DIRECT.GET for the run's record, read back before each write so a
+//     redelivered terminal never posts twice. No consumer verb: the gateway
+//     lists no keys. Create and Update are publishes on
+//     $KV.SCHEDULED_REPORTS.>.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2603,6 +2636,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvSessionState := a2aKVStreamPrefix + a2aSessionStateBucket
 	kvFeedback := a2aKVStreamPrefix + a2aFeedbackBucket
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
+	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2623,6 +2657,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvPeople + ".>",
 		"$JS.API.CONSUMER.CREATE." + kvPeople + ".>",
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
+		"$JS.API.STREAM.INFO." + kvScheduledReports,
+		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 	}
 }
 
@@ -3881,6 +3917,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: "provision",
 					}}},
+					// The session-state compact Job's pods, the
+					// kv-compact principal on an hourly schedule
+					// (platformagent_a2a_kv_compact.go).
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: a2aKVCompactComponent,
+					}}},
 					// The bus migration's Jobs and pods
 					// (platformagent_a2a_bus_migration.go). Reaching the port
 					// grants nothing: each authenticates as its run's
@@ -4397,6 +4440,20 @@ $NATS kv info people        >/dev/null 2>&1 || $NATS kv add people --history=1 -
 # dispatcher reads expiry from each record, so a restarted one can still read
 # every lease it has to re-adopt or fail.
 $NATS kv info PROFILE_LEASES >/dev/null 2>&1 || $NATS kv add PROFILE_LEASES --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864
+
+# SCHEDULED_REPORTS: one record per finished run of a schedule trigger, the
+# report and whether and where it was posted (a2a/gateway/scheduled_reports.go;
+# docs/designs/scheduling-on-profiles.md section 4). Written only by the
+# gateway, before any post, so a run is on record whether it posts or not.
+# History 1: each record moves through its statuses in place, and only the
+# last is read. It is the durable record later readers enumerate, so the max
+# age is long, 90 days, rather than none: KV is discard=new, and a bucket with
+# no age would fill and refuse every later run's record, which posts nothing.
+# The gateway cuts a report at 24KiB, and a value is capped at 256KiB, room
+# for that report's JSON escaping at its worst; a full-size record is about
+# 25KB, so 256MiB holds about ten thousand, over a hundred runs a day for the
+# 90 days.
+$NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=2160h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -5333,12 +5390,18 @@ const (
 	// pods (the callouts and verifiers roll together on the new operator's
 	// reconcile, each surge-first; the chart's own surges are in its count),
 	// one provisioning Job pod (at install, on any spec change and about daily
-	// after its TTL), the scope publisher's Job pods, and three for the
+	// after its TTL), the session-state compact's Job pod (hourly, never two
+	// at once, and able to overlap a provisioning run that starts while it
+	// is going), the scope publisher's Job pods, and three for the
 	// gateway's transient overshoot at the cap: a replacing turn's slot while
 	// its old pod is still going, and a gateway older than #6033, whose
 	// count-then-create race could pass a burst together (a2a/gateway/spawn.go,
 	// refuseAtSessionCap).
-	a2aQuotaTransientMargin = 2 + 1 + a2aScopePublisherJobPods + 3
+	a2aQuotaTransientMargin = 2 + 1 + a2aKVCompactJobPods + a2aScopePublisherJobPods + 3
+	// a2aKVCompactJobPods is the session-state compact's Job pods at once:
+	// one (reconcileA2ASessionStateCompact never starts a run while another
+	// is going, and a run never retries).
+	a2aKVCompactJobPods = 1
 	// a2aScopePublisherJobPods is the scope publisher's Job pods at once: one,
 	// started every scopePublishInterval and never while another is active
 	// (decideScopePublish). The margin counts it in next mode, the only mode
@@ -7403,8 +7466,9 @@ func buildA2AGatewayNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 // primitive spec-chatops-gateway.md, "The mapping table", keeps the table out
 // of a ConfigMap to avoid. The Secret is referenced, never rendered: it is the
 // install admin's to write, through the install path, and no product
-// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000
-// with no fsGroup, and a 0400 Secret file would be root's and unreadable.
+// ServiceAccount holds a verb on it. No DefaultMode: the pod runs as uid 1000,
+// and a 0400 file of this Secret is readable only through the pod's fsGroup,
+// which the session-signing seed's mount sets (sessionsigningkey.go).
 //
 // A gateway that also carries Chat reads the same Secret: the Chat backend
 // reads no principal map.
@@ -7670,6 +7734,12 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		homeVolumes = []corev1.Volume{homeChannelProjectionVolume(agent)}
 		homeMounts = []corev1.VolumeMount{homeChannelProjectionMount(a2aGatewayChatHomeDir)}
 	}
+	// The schedule destinations table, with any chat backend
+	// (platformagent_schedule_destinations.go).
+	if scheduleDestinationsMounted(agent) {
+		homeVolumes = append(homeVolumes, scheduleDestinationsVolume(agent))
+		homeMounts = append(homeMounts, scheduleDestinationsMount(a2aGatewayScheduleDestinationsDir))
+	}
 	var chatVolumes []corev1.Volume
 	if a2aChatArmed(agent) {
 		gchat := agent.Spec.Integration.GoogleChat
@@ -7745,9 +7815,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		if teams.AdaptiveCards != nil && !*teams.AdaptiveCards {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAdaptiveCardsEnvVar, Value: strconv.FormatBool(false)})
 		}
-		// Answer feedback is on unless the operator's switch turns it off;
-		// only the off is rendered, as on Chat and Slack.
-		if os.Getenv(a2aTeamsAnswerFeedbackEnvVar) == strconv.FormatBool(false) {
+		// Answer feedback is on unless the CR or the operator's switch turns
+		// it off; only the off is rendered, as on Chat and Slack.
+		if teamsAnswerFeedbackOff(teams) {
 			chatEnv = append(chatEnv, corev1.EnvVar{Name: a2aTeamsAnswerFeedbackEnvVar, Value: strconv.FormatBool(false)})
 		}
 		// The marks on a person's message are on unless the operator's
@@ -7992,7 +8062,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					TopologySpreadConstraints: a2aGatewayTopologySpread(agent),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(int64(1000)),
+						RunAsUser:      ptr.To(int64(a2aGatewayUID)),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
@@ -8041,6 +8111,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
+	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8162,6 +8235,11 @@ type a2aProvisionState struct {
 	// leaseRequeue is how long until a held-back recreate of the gateway's
 	// Lease is due (ensureA2AGatewayLease); zero when none is held.
 	leaseRequeue time.Duration
+	// kvCompactRequeue is when the next session-state compact Job is due
+	// (reconcileA2ASessionStateCompact): just past the hour, or sooner while
+	// an earlier run holds this one back. Zero when the bus isn't
+	// provisioned.
+	kvCompactRequeue time.Duration
 	// busPodRequeue is how long until a bus pod stuck on an old revision is
 	// due for replacement (replaceStuckA2ANATSPod); zero when none waits.
 	busPodRequeue time.Duration
@@ -8380,6 +8458,10 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	taskSigningKey, err := r.ensureA2ATaskSigningKeySecret(ctx, agent)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A task-signing key: %w", err)
+	}
+	// Before the gateway, which mounts its seed and can't start without it.
+	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 
 	// Before the config and every client: the server mounts the serving pair
@@ -8974,6 +9056,18 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to delete superseded A2A provision Jobs: %w", err)
 	}
 
+	// The hourly session-state compact (platformagent_a2a_kv_compact.go),
+	// only on a provisioned bus: the bucket exists, and no bus migration is
+	// taking the streams apart underneath. A completed provision Job says
+	// nothing about the identity map: its name digests its own spec, not the
+	// map, so on an upgrade the Job that completed may be the previous
+	// operator's, and the first compact can run before the callouts serve a
+	// map with the kv-compact principal. That run fails to authenticate,
+	// once, and the next hour's goes ahead. Best effort: it returns no error.
+	if a2aKVCompactWanted(agent, state.done) {
+		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
+	}
+
 	// Identity before workload: the gateway pod must not start before the
 	// ServiceAccount its pod spec names exists.
 	// The home-channel record and its projection ride with them: the Role
@@ -8987,6 +9081,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		buildA2AGatewayRoleBinding(agent),
 		buildHomeChannelRecord(agent),
 		buildHomeChannelProjection(agent, state.homeRecord),
+		// The schedule destinations table, which no Role names
+		// (platformagent_schedule_destinations.go).
+		buildScheduleDestinations(agent),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err

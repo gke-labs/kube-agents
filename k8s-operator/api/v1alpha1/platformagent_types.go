@@ -380,7 +380,14 @@ type ScopeExcludeSpec struct {
 	// by project number refuses its location and name in any project. A GCP
 	// metadata read that names it is refused too (a cluster describe, a
 	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
-	// list_node_pools), and a logging read leaves out its entries. A session's
+	// list_node_pools), and a logging read leaves out its entries. Its nodes'
+	// own entries (serial console logs, audit entries about the node) carry no
+	// cluster name and are matched by the node's instance name, which starts
+	// with the cluster's name, or its first 16 characters when longer: the
+	// nodes of a cluster whose name starts with the excluded name and a hyphen,
+	// or with those 16 characters, are left out too. An entry that names a node
+	// by instance id alone stays in. A read of its node's serial port is
+	// refused. A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
@@ -591,6 +598,28 @@ type TeamsSpec struct {
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
 
+	// Backend names what serves Teams: "gateway", the A2A chat gateway's
+	// Teams backend (cards with buttons, the Stop button, answer feedback,
+	// the typing indicator and marks on a person's message), or "hermes",
+	// the Hermes gateway's Teams adapter (text and Adaptive Card replies).
+	// One of the two reads the install's Teams queue. No schema default: the
+	// API server would write one into every stored object it reads, so the
+	// operator reads absent as "gateway", unless it runs with
+	// A2A_TEAMS_BACKEND=false, which keeps every agent that names no backend
+	// on "hermes".
+	// +kubebuilder:validation:Enum=gateway;hermes
+	// +optional
+	Backend string `json:"backend,omitempty"`
+
+	// AnswerFeedback draws thumbs-up and thumbs-down buttons under each
+	// final answer on Teams, when the gateway serves it, and keeps each
+	// rating with its question and answer (a thumbs-down with its note) on
+	// the install for the feedback bucket's max age (30 days as provisioned).
+	// False hides the buttons and keeps nothing.
+	// +kubebuilder:default=true
+	// +optional
+	AnswerFeedback *bool `json:"answerFeedback,omitempty"`
+
 	// AppIdSecretRef securely references a Secret containing the Microsoft App (Client) ID.
 	// +optional
 	AppIdSecretRef *corev1.SecretKeySelector `json:"appIdSecretRef,omitempty"`
@@ -610,7 +639,9 @@ type TeamsSpec struct {
 	// +optional
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
-	// AllowAllUsers allows any authenticated tenant user to interact with the bot.
+	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+	// The check is on the conversation's tenant, not each sender's, so in a shared channel or a
+	// group chat a member of another organization is admitted too.
 	// When false (default), users not listed in allowedUsers are rejected.
 	// +kubebuilder:default=false
 	// +optional
@@ -618,8 +649,8 @@ type TeamsSpec struct {
 
 	// HomeChannel is the Teams conversation the agent's proactive posts go
 	// to: on the Hermes path the default conversation for scheduled
-	// messages; with the gateway's Teams backend armed (the operator's
-	// A2A_TEAMS_BACKEND switch), the home its chat.notify route posts alerts
+	// messages; with the gateway serving Teams (backend "gateway"), the
+	// home its chat.notify route posts alerts
 	// and reports into. A conversation id: "19:..." (a channel ends in
 	// @thread.tacv2, a group or meeting chat in @thread.v2) or "a:..." (a
 	// personal chat), never a thread (no ";messageid="); the gateway refuses

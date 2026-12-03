@@ -17,7 +17,9 @@ repetition's final report under its grading line (`rep N report:`), the
 collector keeps it as `reps[].excerpt`, and the Brief and the run page show
 it beside the grader's reason (builds graded before 2026-09-15 carry none).
 In the same way, a `rep N timing:` line under each grading line carries the
-repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show,
+repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show
+(an `llm_s` the line can also carry, the seconds the model calls of the run's opening
+turn and workers took per `bench/kube_agents_bench/model_time.py`, is not collected),
 and a `rep N shape:` line the shape of the reply it delivered, from which the Nightly
 page shows how many repetitions opened on the answer, the apologies and the answer's
 median length ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md) defines them).
@@ -1434,8 +1436,7 @@ the compared scenarios' graded repetitions with its 90th percentile, "the
 slowest 10%"), and a fourth when the week has token counts (the median tokens
 per graded repetition and, when the week has a trend, its change from last
 week on the same scenarios, which the text says because it is not measured
-against that median; and its cache hit rate when at least 30 repetitions and at least half of the counted runs carry the prompt
-split); the tile says the figure is one repetition of one scenario, all agents, a "Needs attention" box, one row per area with
+against that median); the tile says the figure is one repetition of one scenario, all agents, a "Needs attention" box, one row per area with
 its `meaning:` from [`docs/designs/domains.yaml`](designs/domains.yaml) (no
 owners), how failures become bugs, and a footer naming the dates and the model
 the evidence store records for the counted nights' builds (`store.json`).
@@ -1448,10 +1449,7 @@ are left out of the median and their number is shown. The change compares
 the two weeks' figures over the scenarios with a full count in both weeks.
 Each such scenario's median is taken over its full counts in each week, and a
 week's figure is the median of those per-scenario medians, so every scenario
-weighs the same and its partial counts do not move it. When at least 30 full counts and at least half of the week's counted runs carry the prompt
-split (`TOKENS_CACHE_MIN_RUNS`, `TOKENS_CACHE_MIN_SHARE`; fewer or a small slice say little about suite-wide caching), the tile and the Chat line add the cache hit rate: their cache reads over their
-whole prompt (`cached / (input + cached + cache_write)`), summed over those repetitions so
-a long run weighs by its tokens; the tile also gives how many repetitions it covers. The
+weighs the same and its partial counts do not move it. The
 tokens tile and the Chat line are left out when no repetition the week compared carries a
 count.
 
@@ -1644,9 +1642,9 @@ read-only account, `seeded-fleet-reader@<project>.iam.gserviceaccount.com`
 impersonate it for the cluster listing, the credentials, the control-plane
 describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
-`gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
+`gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
 reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
-`declared-mtu-peering`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
+`declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the
 cluster roles `missing-reservation-pool` and `missing-reservation-autoscaled` (`compute.reservations.list`, in the same role), and `FLEET_READONLY_SA` makes the runner

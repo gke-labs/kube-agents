@@ -10,7 +10,8 @@ import (
 )
 
 // version is what the binary was built for: the release (X.Y.Z) for a release archive,
-// stamped by scripts/release/build_release_binaries.sh with -ldflags "-X main.version=...".
+// stamped by scripts/release/build_release_binaries.sh with -ldflags "-X main.version=...",
+// and the commit for the k8s-api-proxy image, stamped by deploy/k8s-api-proxy/Dockerfile.
 // A build without the stamp leaves it empty, which proxyserver reports as a development
 // build. The kube-proxy image runs another main package, kube-proxy/cmd/kube-proxy.
 var version string

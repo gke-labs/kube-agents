@@ -85,9 +85,10 @@ const defaultDelegationWidthMax = 10
 const delegationRoundsEnv = "A2A_DELEGATION_ROUNDS_MAX"
 
 // delegationRoundsSupportedMax is the most rounds New lets DelegationRoundsMax
-// keep: one, until a profile parent's later rounds (a new batch after the
-// first's ends are delivered) land. A higher setting is clamped to it, with a
-// warning, rather than advertised to a worker the gateway would then refuse.
+// keep: one for now. The gateway and the worker both take a profile
+// parent's later rounds (a new batch after the last one's ends are
+// delivered); lifting this is a later change. A higher setting is clamped to
+// it, with a warning.
 const delegationRoundsSupportedMax = 1
 
 // delegationWidthBuiltMax is the widest A2A_DELEGATION_WIDTH_MAX FromEnv
@@ -113,7 +114,8 @@ const envGchatHomeChannel = "A2A_GCHAT_HOME_CHANNEL"
 // backend's token by default), the allowlist and allow-all gates, the home
 // channel the chat.notify route posts to, the tenant it serves, and whether
 // replies render as Adaptive Cards. The operator renders them from
-// spec.integration.teams when it runs with A2A_TEAMS_BACKEND=true.
+// spec.integration.teams when the gateway serves Teams
+// (spec.integration.teams.backend).
 const (
 	envTeamsRelayURL      = "A2A_TEAMS_RELAY_URL"
 	envTeamsTokenPath     = "A2A_TEAMS_TOKEN_PATH" // #nosec G101 -- an environment variable name, not a credential
@@ -175,10 +177,11 @@ const (
 // off when "false" (feedback.go); the operator renders each only from its
 // backend's answerFeedback=false. The gateway keeps one switch for every
 // backend it holds, so either name turns feedback off on Chat and Slack
-// alike. envTeamsAnswerFeedback is the same switch under Teams's name; no
-// CRD field renders it yet, so the operator carries it from its own
-// environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the controller-manager,
-// the chart's operator.extraEnv) onto a gateway that holds Teams.
+// alike. envTeamsAnswerFeedback is the same switch under Teams's name: the
+// operator renders it from teams.answerFeedback=false, and also carries it
+// from its own environment (A2A_TEAMS_ANSWER_FEEDBACK=false on the
+// controller-manager, the chart's operator.extraEnv), onto a gateway that
+// holds Teams.
 const (
 	envSlackAnswerFeedback = "A2A_SLACK_ANSWER_FEEDBACK"
 	envGchatAnswerFeedback = "A2A_GOOGLE_CHAT_ANSWER_FEEDBACK"
@@ -402,8 +405,9 @@ type Config struct {
 	// PodName is its identity there. Empty runs the gateway unelected.
 	GatewayLease string
 	PodName      string
-	// AnswerFeedbackOff is the install's slack.answerFeedback=false or
-	// googleChat.answerFeedback=false, or A2A_TEAMS_ANSWER_FEEDBACK=false:
+	// AnswerFeedbackOff is the install's slack.answerFeedback=false,
+	// googleChat.answerFeedback=false or teams.answerFeedback=false, or the
+	// operator's A2A_TEAMS_ANSWER_FEEDBACK=false:
 	// no rating controls are drawn on any backend and nothing is kept,
 	// whatever the feedback bucket holds.
 	AnswerFeedbackOff bool
@@ -868,6 +872,9 @@ type Config struct {
 	// default, neither carries any, as before the claims. Nothing renders it
 	// yet: it is flipped only once every dispatcher and verifier an install
 	// can roll back to reads the claims, so an older reader never meets them.
+	// Should one meet them anyway, the task runs without them: a dispatcher
+	// that forwards none is allowed unchecked by the verifier's downgrade
+	// (capability.PermitsProfile), so it mints none, and is not refused.
 	MintRunClaims bool
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
@@ -958,9 +965,8 @@ type Config struct {
 	// advertises it when over one.
 	//
 	// Zero means 1. New clamps it to 1 to lib.DelegateRoundsCeiling, and
-	// then to delegationRoundsSupportedMax (1) with a warning, until rounds
-	// past the first are supported. FromEnv refuses a value that is not an
-	// integer.
+	// then to delegationRoundsSupportedMax (1, for now) with a warning.
+	// FromEnv refuses a value that is not an integer.
 	DelegationRoundsMax int
 
 	// ScopeFile is the rendered spec.scope a profile task's target is
@@ -1776,7 +1782,7 @@ var sessionHarnesses = map[string]bool{string(persona.ClaudeCode): true}
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a
 // value outside 1 to lib.DelegateRoundsCeiling is clamped into it, and any
 // value over delegationRoundsSupportedMax is clamped to that, with a warning
-// naming the variable, until rounds past the first are supported.
+// naming the variable.
 func clampDelegationRounds(n int, log *slog.Logger) int {
 	if n == 0 {
 		return 1

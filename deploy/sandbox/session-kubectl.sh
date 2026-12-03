@@ -15,8 +15,9 @@
 
 # /usr/local/bin/kubectl in the worker image (a2a/Dockerfile.worker).
 #
-# With KUBE_PROXY_URL (a session pod with the cluster view), stock kubectl runs
-# against <agent>-kube-proxy, in steps:
+# With KUBE_PROXY_URL (a session pod with the cluster view, or a profile worker
+# the operator routes through kube-proxy, where the URL is worker-adapter's
+# loopback), stock kubectl runs against <agent>-kube-proxy, in steps:
 #   1. the kubeconfig context is ensured, as before;
 #   2. on a pod where the admission can refuse nothing (all_fast below: not gVisor, and
 #      a memory limit at or above the figure the image build wrote for the tier the
@@ -31,7 +32,8 @@
 #      On a session pod it never refuses a command for being busy
 #      (KUBECTL_ADMIT_ON_BUSY=run); it refuses only a read larger than the pod
 #      could ever hold;
-#   3. when the gateway has said kube-proxy is read-only (KUBE_PROXY_MODE) and the
+#   3. when the pod has been told kube-proxy is read-only (KUBE_PROXY_MODE, which the
+#      gateway sets on a session pod and the operator on a routed profile worker) and the
 #      adapter has named a record file (CREDENTIAL_PROXY_REFUSAL_FILE), step 2's
 #      command runs as a child instead of being exec'd, on either path, and after a
 #      non-zero exit the broker client records a write attempt if the argv tried a
@@ -41,7 +43,8 @@
 # The wrapper exits with kubectl's code.
 #
 # Without KUBE_PROXY_URL, a broker URL sends kubectl to the broker (a profile
-# worker), and with neither kubectl runs as installed.
+# worker the operator has not routed through kube-proxy), and with neither
+# kubectl runs as installed.
 
 readonly REAL_KUBECTL=/usr/local/libexec/kubectl
 readonly CLIENT=/opt/credential-proxy/libexec/credential-proxy-exec

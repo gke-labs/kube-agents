@@ -68,6 +68,7 @@ from check_docs_links import (  # noqa: E402
     SKIP_PREFIXES,
     fragment_part,
     heading_slug,
+    is_site_target,
     line_links,
     link_target,
     strip_code_fences,
@@ -359,7 +360,7 @@ def validate_file_links(
             if fragment and fragment not in okf_page_anchors(path, anchors):
                 errors.append(f"line {lineno}: {MSG_BROKEN_ANCHOR_PREFIX} '{target}'")
             continue
-        if target.startswith(SKIP_PREFIXES) or target.startswith(REPO_BLOB_URL_PREFIXES):
+        if target.startswith(SKIP_PREFIXES) or target.startswith(REPO_BLOB_URL_PREFIXES) or is_site_target(target):
             continue
         candidate = link_target(path, target)
         if candidate is None:

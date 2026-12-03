@@ -38,6 +38,7 @@ import logging
 import socket
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -46,7 +47,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from kube_agents_bench import board, harness, transcript, worker_trajectory
+from kube_agents_bench import board, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import pushed_report, scoring, stop_hook
 from kube_agents_bench.harness import KubeAgentsHarness
@@ -355,6 +356,10 @@ class _StubGatewayServer(ThreadingHTTPServer):
     probe_child_addressees: list[str] | None = None
     # The read route's childCount on the same read; None leaves the key out.
     probe_child_count: int | None = None
+    # The session pod that ran the task (inject.PROBE_SESSION_POD_KEY), on a
+    # read that names it: "" for none. None leaves the key out, as a door
+    # older than the field does.
+    probe_session_pod: str | None = None
     probe_usage_partial: bool = False
 
     def poll_fails(self) -> bool:
@@ -410,6 +415,9 @@ class _StubGatewayServer(ThreadingHTTPServer):
         if self.probe_child_count is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["childCount"] = self.probe_child_count
+        if self.probe_session_pod is not None and task == self.task_id:
+            report["taskId"] = self.task_id
+            report[inject.PROBE_SESSION_POD_KEY] = self.probe_session_pod
         if self.probe_usage is not None and chain and task == self.task_id:
             report["taskId"] = self.task_id
             report["usage"] = dict(self.probe_usage)
@@ -596,6 +604,10 @@ def test_the_opening_task_is_timed_to_its_terminal(
     timing = json.loads(target.read_text(encoding="utf-8"))
     assert set(timing) == {"turn1_s"}
     assert 0 <= timing["turn1_s"] <= took
+    # And the stretch from asking the pod for its clock to that terminal is
+    # on the result, for the model-time read's ceiling: no shorter than the
+    # turn, which began after the clock was asked for.
+    assert timing["turn1_s"] <= result.metadata[harness._META_OPENING_AFTER_FLOOR] <= took
 
 
 def test_the_replys_shape_counts_the_tasks_posts(
@@ -4280,6 +4292,102 @@ def test_one_cap_counts_every_card_and_awaits_the_moving_ones_first(
 
 
 # --------------------------------------------------------------------------
+# The model time through the door (model_time.py). The write takes the
+# conversation's session and the door's word on who ran the turn off the
+# result _inject_result builds. These run that whole path, from the door's
+# reply to the timing file, with the front-door script under sh on planted
+# stores, so a key renamed at the writer or at the reader shows here.
+
+from test_model_time import (  # noqa: E402 -- the span store's layout lives with the read's tests
+    FLOOR as DOOR_POD_CLOCK,
+    NANOS,
+    _span,
+    _span_store,
+)
+
+# The opening turn as hermes and the plugin leave it in the front door's
+# stores: its user message and two model calls, each begun inside the second
+# after the pod's clock was read.
+DOOR_CALL_MS = 1105.0
+DOOR_CALL_STARTS_NS = (100_000_000, 300_000_000)
+DOOR_USER_MESSAGE_AFTER_CLOCK = 0.05
+DOOR_MODEL_SECONDS = 2.21
+DOOR_SESSION_POD = "chat-warm-1"
+
+
+@pytest.fixture
+def timed_door(api_executor: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Any:
+    """The timing file of a run through a door whose conversation's session holds one opening turn."""
+    build_session_store(tmp_path, created=[])
+    with sqlite3.connect(tmp_path / board.STORE_FILE) as conn:
+        conn.execute(
+            "UPDATE messages SET timestamp = ? WHERE role = 'user'",
+            (DOOR_POD_CLOCK + DOOR_USER_MESSAGE_AFTER_CLOCK,),
+        )
+    calls = []
+    for after in DOOR_CALL_STARTS_NS:
+        began = DOOR_POD_CLOCK * NANOS + after
+        calls.append(
+            _span(
+                "api.model-default",
+                API_SESSION,
+                DOOR_CALL_MS,
+                start_time_unix_nano=began,
+                end_time_unix_nano=began + int(DOOR_CALL_MS * 1e6),
+            )
+        )
+    _span_store(tmp_path / model_time.SPAN_STORE, calls)
+    cards = local_shell(tmp_path, monkeypatch)
+    monkeypatch.setattr(worker_trajectory, "DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(worker_trajectory, "HERMES_PYTHON", sys.executable)
+
+    def shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{DOOR_POD_CLOCK}\n"
+        if model_time.READ_PRESENT not in script:
+            return cards(script, timeout)
+        proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    monkeypatch.setattr(harness, "_agent_shell", shell)
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    return target
+
+
+@pytest.mark.parametrize(
+    ("session_pod", "child_count", "key", "why"),
+    [
+        ("", 0, model_time.SECONDS_KEY, None),
+        (None, 0, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+        ("", 1, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+        (DOOR_SESSION_POD, 0, model_time.PARTIAL_KEY, [harness._WHY_DOOR_SILENT]),
+    ],
+    ids=["the-platform-agent-alone", "a-door-that-does-not-say", "a-child-task", "a-session-pod"],
+)
+def test_a_turn_through_the_door_writes_its_model_time(
+    timed_door: Any,
+    api_executor: _StubGatewayServer,
+    session_pod: str | None,
+    child_count: int,
+    key: str,
+    why: list[str] | None,
+) -> None:
+    """As ``llm_s`` only on the door's own word that the platform agent ran the turn alone."""
+    api_executor.probe_session_pod = session_pod
+    api_executor.probe_child_count = child_count
+
+    result = KubeAgentsHarness().run("how long?")
+
+    assert not result.errors, result.errors
+    timing = json.loads(timed_door.read_text(encoding="utf-8"))
+    assert timing.pop("turn1_s") >= 0
+    assert timing.pop(model_time.WHY_KEY, None) == why
+    assert timing == {key: DOOR_MODEL_SECONDS, model_time.CALLS_KEY: len(DOOR_CALL_STARTS_NS)}
+
+
+# --------------------------------------------------------------------------
 # A stopped ask (stop_hook.py): the opening POST and the `stop` the harness
 # sends after it. _stop_after_first_card is replaced with a seam that sets
 # the stub up for the stop and calls send_stop, so these tests read what the
@@ -5331,3 +5439,176 @@ def test_a_queued_turn_given_up_on_is_taken_out_of_the_line(
     assert len(stub_gateway.cancels) == 1
     assert "taskId" not in stub_gateway.cancels[0]
     assert stub_gateway.cancels[0]["messageId"].endswith(inject.LEAVE_LINE_MESSAGE_ID_SUFFIX)
+
+
+# ------------------------------------------------------------ chat entries
+
+_ANSWER_CHAT = {"schema": "kube-agents.chat/v1", "headline": "The fleet is fine.", "choices": [{"text": "check pools", "next": True}]}
+
+
+def test_the_answers_chat_message_is_the_chat_entry_its_text_falls_back_to() -> None:
+    """A chat entry is kept apart from the posts, the reply is unchanged, and
+    the answer's chat message is the entry tagged with this task (answerTo)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The fleet is fine. All good.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The fleet is fine. All good.", messageId="inj-1"))
+    assert fold.deliverable == "The fleet is fine. All good."
+    assert fold.answer_chat == _ANSWER_CHAT
+    assert fold.malformed == 0
+
+
+def test_a_notice_beside_the_answer_is_not_the_answers_chat_message() -> None:
+    notice = {"schema": "kube-agents.chat/v1", "headline": "Heads up."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    # Not in the deliverable's text: a notice whose own text never posted.
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="Heads up: something else.", chat=notice))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_earlier_tasks_chat_message_is_not_this_answers() -> None:
+    fold = inject.Fold("task-two")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="same words", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="same words", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_TASK, taskId="task-two"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="same words", messageId="inj-2"))
+    assert fold.deliverable == "same words"
+    assert fold.answer_chat == {}
+
+
+def test_an_answer_with_no_chat_entry_has_no_chat_message() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="plain text answer", messageId="inj-1"))
+    assert fold.answer_chat == {}
+
+
+def test_a_chat_entry_without_a_chat_object_is_malformed() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_CHAT, text="x", chat="not an object"))
+    assert fold.malformed == 1
+    assert fold.chats == []
+
+
+def test_an_adopted_stream_result_still_reads_its_tagged_chat_entry() -> None:
+    """The answer posted, laid out, before the gateway restarted and lost
+    the terminal: the stream's result is adopted, and the tagged entry is
+    still the answer's layout."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_adopted_stream_result_with_no_tagged_entry_has_no_chat_message() -> None:
+    """The relay drew nothing, so nothing was laid out."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.stream_result = "answer"
+    assert fold.answer_chat == {}
+
+
+def test_the_answers_chat_message_reaches_the_record_and_the_transcript(stub_gateway: _StubGatewayServer) -> None:
+    """The fold's answer_chat reaches the record's metadata and the
+    verifiers' transcript, where reply_chat reads it."""
+    tid = stub_gateway.task_id
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=tid),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_CHAT, text="the fleet is green", chat=_ANSWER_CHAT, answerTo=tid),
+        entry(4, inject.ENTRY_POST, text="the fleet is green", messageId=RESULT_ID),
+        entry(5, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(6, inject.ENTRY_TERMINAL, taskId=tid, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == _ANSWER_CHAT
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_with_no_chat_entry_reaches_the_transcript_as_none_laid_out(stub_gateway: _StubGatewayServer) -> None:
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "the fleet is green")
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == {}
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == {}
+
+
+def test_a_split_answer_still_matches_its_chat_entry() -> None:
+    """A long answer the gateway posts in pieces, a code fence closed and
+    reopened at the cut (gateway/text.go, chatChunks), still reads its tagged
+    chat entry: the tag, not the posts' text, names the answer's layout."""
+    text = "payments-api is OOMKilled.\n\n```\nline one\nline two\n```\n\nRaise the limit."
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="⏳ submitted…", messageId="inj-1"))
+    fold.apply(entry(3, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="payments-api is OOMKilled.\n\n```\nline one\n```", messageId="inj-2"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="```\nline two\n```\n\nRaise the limit.", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_split_answer_does_not_fall_back_to_an_earlier_chat_entry() -> None:
+    """An acknowledgement's chat entry earlier in the window is not the answer's."""
+    ack = {"schema": "kube-agents.chat/v1", "headline": "Asking the cluster agent."}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Asking the cluster agent.", chat=ack))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Asking the cluster agent.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_CHAT, text="The answer.\n\n| a | b |\n|---|---|\n| 1 | 2 |", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(5, inject.ENTRY_POST, text="The answer.\n\n| a | b |\n|---|---|", messageId="inj-2"))
+    fold.apply(entry(6, inject.ENTRY_POST, text="| a | b |\n|---|---|\n| 1 | 2 |", messageId="inj-3"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_the_door_rebuilt_cannot_say() -> None:
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_POST, text="the answer", messageId="inj-1", recovered=True))
+    assert fold.answer_chat is None
+
+
+def test_a_cut_past_a_tables_first_row_still_matches() -> None:
+    """A table cut past its first row, its header repeated ahead of the rows
+    after the cut (gateway/text.go, tableHeadAtCut), still reads the tagged
+    chat entry."""
+    text = "Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |\n| n3 | NotReady |"
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text=text, chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Three nodes are NotReady.\n\n| node | state |\n|---|---|\n| n1 | NotReady |\n| n2 | NotReady |", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="| node | state |\n|---|---|\n| n3 | NotReady |", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_notice_posted_after_the_answer_does_not_hide_its_chat_message() -> None:
+    """The relay posts a deferred notice or a steer shortfall after the answer,
+    as text with no chat entry (gateway/relay.go, flushNotices)."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="The answer.", chat=_ANSWER_CHAT, answerTo="task-one"))
+    fold.apply(entry(3, inject.ENTRY_POST, text="The answer.", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="ℹ️ One of your messages arrived too late to apply.", messageId="inj-2"))
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_a_plain_final_answer_is_not_graded_with_an_earlier_layout() -> None:
+    """A question, a notice or an earlier turn's answer laid out before a
+    final answer posted as text alone is no answer's layout: their chat
+    entries carry no answerTo, so the answer reads as having none."""
+    question = {"schema": "kube-agents.chat/v1", "headline": "Which pool first?", "choices": [{"text": "pool-a"}, {"text": "pool-b"}]}
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.apply(entry(2, inject.ENTRY_CHAT, text="Which pool first?", chat=question))
+    fold.apply(entry(3, inject.ENTRY_POST, text="Which pool first?", messageId="inj-1"))
+    fold.apply(entry(4, inject.ENTRY_POST, text="Drained pool-a; pool-b is next.", messageId="inj-2"))
+    assert fold.answer_chat == {}

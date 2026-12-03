@@ -176,6 +176,10 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1}); err != nil {
 		t.Fatalf("create cap: %v", err)
 	}
+	// `nats kv add SCHEDULED_REPORTS`: a schedule trigger's runs.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.ScheduledReportsBucket, History: 1}); err != nil {
+		t.Fatalf("create %s: %v", lib.ScheduledReportsBucket, err)
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the
@@ -298,6 +302,9 @@ type fakeAdapter struct {
 	reactions []string
 	// verified records InboundVerified calls (verifiedCalls).
 	verified []string
+	// answerTos records every PostMessage's final-answer tag
+	// (OutMessage.AnswerTo), when it has one, with the text it carried.
+	answerTos []fakeAnswerTo
 	// feedbacks records every PostMessage's feedback mark, when it has one,
 	// and markedTexts the text each marked post carried.
 	feedbacks []string
@@ -378,6 +385,11 @@ func (a *fakeAdapter) Edit(conversation, messageID, text string) error {
 }
 
 func (a *fakeAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
+	if m.AnswerTo != "" {
+		a.mu.Lock()
+		a.answerTos = append(a.answerTos, fakeAnswerTo{task: m.AnswerTo, text: m.Text})
+		a.mu.Unlock()
+	}
 	if m.Feedback != "" {
 		a.mu.Lock()
 		a.feedbacks = append(a.feedbacks, m.Feedback)

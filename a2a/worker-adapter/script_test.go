@@ -420,6 +420,14 @@ func TestAScriptRunTaskRunsItsScriptOrIsRefused(t *testing.T) {
 				if text := artifactText(got, lib.ArtifactResult); text != "watched prod-east\n" {
 					t.Errorf("result %q, want the script's stdout", text)
 				}
+				// Tool output, not a model answer: no chat layout read off it.
+				if a := got.Artifact(lib.ArtifactResult); a != nil {
+					for _, p := range a.Parts {
+						if p.Kind == "data" {
+							t.Errorf("a script's result carries a data part %s, want its stdout alone", p.Data)
+						}
+					}
+				}
 			default:
 				if err == nil {
 					t.Error("a refused script ran")

@@ -389,7 +389,9 @@ type fakeVerifier struct {
 	refuseTarget map[capability.Scope]bool
 	// grantClaims, for a ref key in it, are the run claims that grant
 	// binds: a request claiming any others is refused, as the verifier
-	// holds each claim equal to the grant's, both ways.
+	// holds each claim equal to the grant's, both ways; a request claiming
+	// none at all is permitted unchecked, as the verifier's downgrade
+	// (capability.PermitsProfile) permits it.
 	grantClaims     map[string]capability.RunClaims
 	uncheckedClaims bool
 	calls           []string
@@ -409,6 +411,9 @@ func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, pr
 	// Compared field by field here, not with the dispatcher's own
 	// sameRunClaims, so a fault in that is not mirrored in the fake.
 	if want, ok := v.grantClaims[ref.Key]; ok && (!samePtr(want.Requester, claims.Requester) || want.Interactive != claims.Interactive || !samePtr(want.ScheduledRun, claims.ScheduledRun)) {
+		if claims.Requester == nil && !claims.Interactive && claims.ScheduledRun == nil {
+			return false, nil
+		}
 		return false, &capability.Refusal{Rule: "the run claims are not the grant's"}
 	}
 	return !v.uncheckedClaims, nil
