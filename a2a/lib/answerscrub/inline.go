@@ -526,35 +526,45 @@ var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.Strin
 // the ones a token's own alphabet holds besides letters and digits.
 const wrappedTokenJoiners = "-_."
 
-// wrappedTokenEnds is what may follow a wrapped value's rest on its line: a
-// closing quote or bracket, or a separator between values.
-const wrappedTokenEnds = "\"'`,;)]}>"
-
-// wrappedTokenRedacted says whether a match is a wrapped value. Its head
-// ends in a joiner, and its run is everything on its line up to a closing
-// quote or bracket, or a token's material followed by more text. A whole token may end in a joiner itself (a base64url
-// value does about one time in 32), so the next line must read as nothing
-// but the value's rest: not a key (the run would end at its ":" or "="),
-// a sentence, a command or a URL (the run would end at a space or a ":"),
-// or a list item.
+// wrappedTokenRedacted says whether a match is a wrapped value: its head
+// ends in a joiner, and its run is the value's rest. A whole token may end
+// in a joiner itself (a base64url value does about one time in 32), so the
+// run is not taken where it reads as the answer's own next line:
+//   - a key, a URL's scheme or a label: the run stops at a ":" or "=", whose
+//     value the key rules then judge (taking it would hide that value);
+//   - a word that starts a sentence, a command, a list number: the run is
+//     followed by a space and holds no token material (wrappedTokenRun).
+//
+// Anything else ends the rest (a line end, a quote, a bracket, emphasis, a
+// table's bar), so a value is not left half-exposed for want of a listed
+// terminator.
 func wrappedTokenRedacted(s string, m []int) bool {
 	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
 		return false
 	}
 	rest := s[m[1]:]
-	if rest == "" || rest[0] == '\n' || rest[0] == '\r' || strings.IndexByte(wrappedTokenEnds, rest[0]) >= 0 {
+	if rest == "" {
 		return true
 	}
-	// A wrap in the middle of a sentence: the run must read as a token's
-	// material (wrappedTokenRun), so a word that starts the line stays.
-	return (rest[0] == ' ' || rest[0] == '\t') && wrappedTokenRun(s[m[4]:m[5]])
+	switch rest[0] {
+	case ':', '=':
+		return false
+	case ' ', '\t':
+		return wrappedTokenRun(s[m[4]:m[5]])
+	}
+	return true
 }
 
 // wrappedTokenRun says whether a run followed by more text on its line is
-// a token's rest: eight or more characters holding a letter and a digit.
-// A word, a list number or a short name is not.
+// a token's rest: eight or more characters holding a digit, an upper-case
+// letter after its first, or a "-" or "_". A random tail lacks all of them
+// about one time in 1,500; a word ("notification", "Kubernetes"), a list
+// number or a short name ("node-1") is kept.
 func wrappedTokenRun(run string) bool {
-	return len(run) >= 8 && strings.ContainsAny(run, "0123456789") && strings.IndexFunc(run, unicode.IsLetter) >= 0
+	if len(run) < 8 {
+		return false
+	}
+	return strings.ContainsAny(run, "0123456789-_") || strings.IndexFunc(run[1:], unicode.IsUpper) >= 0
 }
 
 // scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,

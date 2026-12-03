@@ -53,6 +53,21 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "[redacted]\n[redacted]",
 		},
 		{
+			name: "rest closed by markdown emphasis",
+			in:   "**xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN**",
+			want: "**[redacted]**",
+		},
+		{
+			name: "rest in a markdown table cell",
+			in:   "| xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN | bot |",
+			want: "| [redacted] | bot |",
+		},
+		{
+			name: "rest with no digit, mid-sentence",
+			in:   "Use xoxb-SYNTHETIC-WRAP-\nNOTaTOKENxyz for the bot.",
+			want: "Use [redacted] for the bot.",
+		},
+		{
 			name: "fine-grained GitHub token wrapped at an underscore",
 			in:   "token github_pat_11SYNTHETIC0123_\nabcdefghijklmnopQRSTUV",
 			want: "token [redacted]",
@@ -95,6 +110,11 @@ func TestScrubKeepsTheLineAfterAnUnwrappedToken(t *testing.T) {
 			name: "token ending in an underscore, then a key line",
 			in:   "token: AIzaSyD-SYNTHETIC0123456789abcdefghij_\npassword: hunter2-synthetic",
 			want: "token: [redacted]\npassword: [redacted]",
+		},
+		{
+			name: "token ending in an underscore, then an env assignment",
+			in:   "GOOGLE_API_KEY=AIzaSyD-SYNTHETIC0123456789abcdefghij_\nDB_PASSWORD=hunter2-synthetic",
+			want: "GOOGLE_API_KEY=[redacted]\nDB_PASSWORD=[redacted]",
 		},
 		{
 			name: "token ending in a dot, then a JSON key line",
