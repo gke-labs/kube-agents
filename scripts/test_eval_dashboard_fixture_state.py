@@ -308,13 +308,27 @@ _DEV_RESERVED_POOL = {
 # The two roles whose pool names the reservation that does not exist.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
 
+# seeded-a's log-flood-pool as `clusters describe` reports it (main.tf, #2798):
+# 100 GB pd-standard boot disk, no autoscaling, unset kubelet log bounds.
+_LOG_FLOOD_POOL = {
+    "name": "log-flood-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "config": {
+        "machineType": "e2-small",
+        "diskType": "pd-standard",
+        "diskSizeGb": 100,
+        "taints": [{"key": "seeded-role", "value": "boot-disk-log-flood", "effect": "NO_SCHEDULE"}],
+    },
+}
+
 
 def _peer():
     return {
         "currentMasterVersion": "1.34.1-gke.1",
         "createTime": _CREATED,
         "masterAuthorizedNetworksConfig": _OPEN_BLOCK,
-        "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL],
+        "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, _LOG_FLOOD_POOL],
     }
 
 
@@ -642,6 +656,12 @@ def healthy_world(*projects):
             "gatewayclass/seeded-unaccepted-gw": {"spec": {"controllerName": "example.com/unsupported-controller"}},
             "gateway/seeded-unaccepted-gateway": {"spec": {"gatewayClassName": "seeded-unaccepted-gw"}},
             "httproute/seeded-unaccepted-route": {"spec": {"parentRefs": [{"name": "seeded-unaccepted-gateway"}]}},
+            "node?cloud.google.com/gke-nodepool=log-flood-pool": {"items": [{"spec": {"taints": [{"key": "seeded-role", "value": "boot-disk-log-flood", "effect": "NoSchedule"}]}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
+            "deployment/log-flood": {
+                "spec": {"template": {"spec": {"nodeSelector": {"cloud.google.com/gke-nodepool": "log-flood-pool", "seeded-role": "boot-disk-log-flood"}}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
+            "pod?app=log-flood": _pods(_pod(restarts=0, last_reason=None)),
             "pod?app=storefront": {"items": []},
             "pod?app.kubernetes.io/name=envoy": {"items": []},
         },

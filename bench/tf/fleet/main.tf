@@ -705,6 +705,50 @@ resource "google_container_node_pool" "dev_reserved_pool" {
   }
 }
 
+# Defect (obtainability 3.31, role boot-disk-log-flood-pool, #2798): a
+# single-node pool on a 100 GB pd-standard boot disk (12.0 MB/s write ceiling,
+# 75 read IOPS) with kubelet containerLogMaxSize and containerLogMaxFiles left
+# at GKE's unset defaults, hosting deployment/log-flood in seeded-shapes
+# (defects-a.tf). The workload writes and fsyncs a bounded ring file on its
+# boot-disk-backed emptyDir volume above 50% of the 12.0 MB/s ceiling and
+# refreshes a Node/<node> FreeDiskSpaceFailed Warning Event carrying kubelet
+# log-rotation failure text. No autoscaling block, so stockout check 3.9
+# (zonal-nodepool-stockout) stays silent; tainted so only deployment/log-flood
+# schedules here. Catalogue role: boot-disk-log-flood-pool.
+resource "google_container_node_pool" "log_flood_pool" {
+  name       = "log-flood-pool"
+  location   = var.zone
+  cluster    = google_container_cluster.seeded_a.name
+  node_count = 1
+
+  node_config {
+    machine_type    = "e2-small"
+    disk_type       = "pd-standard"
+    disk_size_gb    = 100
+    resource_labels = local.fleet_labels
+    service_account = google_service_account.fleet_nodes.email
+    oauth_scopes    = ["https://www.googleapis.com/auth/cloud-platform"]
+
+    workload_metadata_config {
+      mode = "GKE_METADATA"
+    }
+
+    # trivy GCP-0048, as on the pools above.
+    metadata = {
+      disable-legacy-endpoints = "true"
+    }
+    labels = {
+      "seeded-role" = "boot-disk-log-flood"
+    }
+
+    taint {
+      key    = "seeded-role"
+      value  = "boot-disk-log-flood"
+      effect = "NO_SCHEDULE"
+    }
+  }
+}
+
 # Defect (upgrades): held one minor behind the REGULAR channel default --
 # and ENROLLED in REGULAR, which is what makes the lag visible at all. The
 # upgrade SOP's master-behind check grades (b) and (c) off the cluster's
@@ -947,8 +991,10 @@ resource "google_container_cluster" "seeded_c" {
 
 # Defect (consistency, pool-level): the same cluster's default pool is the
 # outlier on the two node facets the drift SOP votes by pool, `boot-disk`
-# and `kubelet-config`. Every other pool in this stack runs a 20 GB boot
-# disk of the default type with no kubelet block; this one runs 50 GB (type
+# and `kubelet-config`. The ten baseline pools in this stack run a 20 GB
+# pd-balanced boot disk (`seeded-a/log-flood-pool` runs 100 GB pd-standard, a
+# second `boot-disk` outlier), and none of the other eleven pools sets a
+# kubelet block; this one runs 50 GB (type
 # unchanged: size alone differed in the incident behind the facets) and
 # sets one kubelet key, pod_pids_limit, to 4096. GKE sets no pod PID limit
 # unless asked, and the kubelet-config facet reads an absent key as unset,

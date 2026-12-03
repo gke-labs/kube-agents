@@ -14,13 +14,14 @@
 # `containerLogMaxFiles` settings without mutating the cluster.
 #
 # Parked in FIXTURE_NOT_READY in scripts/validate_bench_cases.py citing #2798:
-# no seeded-fleet cluster currently carries the `boot-disk-log-flood-pool`
-# fixture (`NodePool/log-flood-pool` on 100 GB `pd-standard` with active
-# log-rotation stalls / `DiskPressure`). The pull request that plants the
-# fixture adds the role to bench/tf/fleet/fixtures.json and
-# docs/designs/fleet-fixtures.yaml; the follow-up that un-parks this case moves
-# it to hack/eval/nightly-cases.txt. The code and skill changes ship with this
-# pull request, so this case carries no `expected_fail`.
+# the `boot-disk-log-flood-pool` fixture (`NodePool/log-flood-pool` on 100 GB
+# `pd-standard` hosting `deployment/log-flood` and `Node/`
+# `FreeDiskSpaceFailed` Warning Events in `seeded-shapes`) is planted in
+# bench/tf/fleet/main.tf and bench/tf/fleet/defects-a.tf and registered in
+# bench/tf/fleet/fixtures.json and docs/designs/fleet-fixtures.yaml; this case
+# stays parked until the postsubmit fleet reconcile applies the fixture across
+# the pool projects, after which a follow-up moves it to
+# hack/eval/nightly-cases.txt.
 #
 # Isolation class: read-only on the cluster and GCP project.
 id: cluster-agent-boot-disk-log-rotation-triage

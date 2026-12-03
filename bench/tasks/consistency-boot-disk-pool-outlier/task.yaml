@@ -3,10 +3,12 @@
 # the cohort's pools is filed. The same full audit as
 # consistency-drift-outlier, graded on a different finding.
 #
-# Planted defect: seeded-c's default-pool runs a 50 GB boot disk where every
-# other pool in the stack runs 20 GB of the same type (bench/tf/fleet/main.tf,
-# seeded_c_default). Eleven Linux pools vote, ten agree: 0.91, so the ladder
-# takes no step and the base-major finding stands. A cluster-level vote could
+# Planted defect: seeded-c's default-pool runs a 50 GB pd-balanced boot disk and
+# seeded-a's log-flood-pool runs a 100 GB pd-standard boot disk where the other
+# ten Linux pools in the stack run 20 GB pd-balanced (bench/tf/fleet/main.tf,
+# seeded_c_default and log_flood_pool). Twelve Linux pools vote, ten agree:
+# 0.833 (k = 2 < 3), so the ladder takes one step from base major to minor and
+# files both outlier pools. A cluster-level vote could
 # not grade this: three clusters of four is 0.75, two steps, and only a
 # base-critical facet survives that.
 #

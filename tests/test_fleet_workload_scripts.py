@@ -535,5 +535,164 @@ class CpuCycleScriptTest(unittest.TestCase):
         self.assertIn('(local.cpu_cycle_script_annotation) = sha256(kubernetes_config_map_v1.cpu_cycle.data["loop.py"])', block)
 
 
+class LogFloodScriptTest(unittest.TestCase):
+    """flood.py: writes and fsyncs CHUNKS_PER_SECOND chunks into a bounded
+    RING_CHUNKS ring file on emptyDir above 50% of a 100 GB pd-standard disk's
+    12.0 MB/s write ceiling, and refreshes a Node/<node> FreeDiskSpaceFailed
+    Warning Event in seeded-shapes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.flood = _script("flood.py")
+
+    def test_sustained_write_rate_exceeds_check_3_31_warn_threshold_and_ring_fits_emptydir(self):
+        collect_path = _REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "collect.py"
+        collect_text = collect_path.read_text(encoding="utf-8")
+        warn_ratio = float(re.search(r"^BOOT_DISK_THROUGHPUT_WARN_RATIO = ([0-9.]+)$", collect_text, re.M).group(1))
+        mb_per_gb = float(re.search(r"^PD_STANDARD_WRITE_MB_PER_GB = ([0-9.]+)$", collect_text, re.M).group(1))
+        ceiling_mb_s = 100 * mb_per_gb
+        write_mb_s = (self.flood.CHUNKS_PER_SECOND * self.flood.CHUNK_BYTES) / (1000 * 1000 * self.flood.SECOND_DURATION)
+        self.assertGreater(write_mb_s, warn_ratio * ceiling_mb_s)
+        self.assertLess(write_mb_s, ceiling_mb_s)
+        ring_mib = (self.flood.RING_CHUNKS * self.flood.CHUNK_BYTES) / (1024 * 1024)
+        self.assertLessEqual(ring_mib, 32)
+
+    def test_emit_node_warning_event_patches_existing_event(self):
+        import json
+
+        calls = []
+
+        def urlopen(request, **keywords):
+            calls.append((request, keywords))
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.status = 200
+            return resp
+
+        with tempfile.TemporaryDirectory() as folder:
+            bearer = pathlib.Path(folder) / "token"
+            ns = pathlib.Path(folder) / "namespace"
+            bearer.write_text("stub-bearer\n", encoding="utf-8")
+            ns.write_text("seeded-shapes\n", encoding="utf-8")
+            env = {
+                "KUBERNETES_SERVICE_HOST": "10.20.0.1",
+                "KUBERNETES_SERVICE_PORT": "443",
+                "NODE_NAME": "gke-seeded-a-log-flood-pool-1234",
+            }
+            with (
+                mock.patch.object(self.flood, "BEARER_FILE_PATH", str(bearer)),
+                mock.patch.object(self.flood, "NAMESPACE_PATH", str(ns)),
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("urllib.request.urlopen", urlopen),
+                mock.patch("ssl.create_default_context"),
+            ):
+                self.flood.emit_node_warning_event(3)
+        self.assertEqual(len(calls), 1)
+        req, kw = calls[0]
+        self.assertEqual(req.get_method(), "PATCH")
+        self.assertEqual(
+            req.full_url,
+            "https://10.20.0.1:443/api/v1/namespaces/seeded-shapes/events/"
+            + self.flood.EVENT_NAME
+            + "-gke-seeded-a-log-flood-pool-1234",
+        )
+        self.assertEqual(req.get_header("Authorization"), "Bearer stub-bearer")
+        self.assertEqual(kw["timeout"], self.flood.REQUEST_TIMEOUT_SECONDS)
+        body = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(body["count"], 3)
+        self.assertEqual(body["reason"], "FreeDiskSpaceFailed")
+        self.assertEqual(body["type"], "Warning")
+        self.assertIn("Failed to rotate log for container", body["message"])
+        self.assertIn("no space left on device", body["message"])
+        self.assertIn("DiskPressure on node gke-seeded-a-log-flood-pool-1234", body["message"])
+        self.assertLessEqual(len(body["message"]), 140)
+
+    def test_emit_node_warning_event_creates_on_404(self):
+        import json
+
+        calls = []
+
+        def urlopen(request, **keywords):
+            calls.append((request, keywords))
+            if request.get_method() == "PATCH":
+                raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)
+            resp = mock.MagicMock()
+            resp.__enter__.return_value.status = 201
+            return resp
+
+        with tempfile.TemporaryDirectory() as folder:
+            bearer = pathlib.Path(folder) / "token"
+            ns = pathlib.Path(folder) / "namespace"
+            bearer.write_text("stub-bearer\n", encoding="utf-8")
+            ns.write_text("seeded-shapes\n", encoding="utf-8")
+            env = {
+                "KUBERNETES_SERVICE_HOST": "10.20.0.1",
+                "KUBERNETES_SERVICE_PORT": "443",
+                "NODE_NAME": "gke-seeded-a-log-flood-pool-1234",
+            }
+            with (
+                mock.patch.object(self.flood, "BEARER_FILE_PATH", str(bearer)),
+                mock.patch.object(self.flood, "NAMESPACE_PATH", str(ns)),
+                mock.patch.dict(os.environ, env, clear=False),
+                mock.patch("urllib.request.urlopen", urlopen),
+                mock.patch("ssl.create_default_context"),
+            ):
+                self.flood.emit_node_warning_event(1)
+        self.assertEqual([r.get_method() for r, _ in calls], ["PATCH", "POST"])
+        post_req, _ = calls[1]
+        self.assertEqual(post_req.full_url, "https://10.20.0.1:443/api/v1/namespaces/seeded-shapes/events")
+        body = json.loads(post_req.data.decode("utf-8"))
+        self.assertEqual(
+            body["metadata"]["name"],
+            self.flood.EVENT_NAME + "-gke-seeded-a-log-flood-pool-1234",
+        )
+        self.assertEqual(body["involvedObject"], {"apiVersion": "v1", "kind": "Node", "name": "gke-seeded-a-log-flood-pool-1234", "uid": "gke-seeded-a-log-flood-pool-1234"})
+        self.assertEqual(body["reason"], "FreeDiskSpaceFailed")
+        self.assertEqual(body["type"], "Warning")
+        self.assertLessEqual(len(body["message"]), 140)
+
+    def test_main_writes_bounded_ring_chunks_and_emits_events_on_schedule(self):
+        events = []
+        seeks = []
+        writes = []
+        fsyncs = []
+        closed = []
+        clock = _SpinClock(start=0.0, steps=6)
+
+        with (
+            mock.patch.object(self.flood, "time", clock),
+            mock.patch.object(self.flood, "emit_node_warning_event", side_effect=events.append),
+            mock.patch("os.open", return_value=42),
+            mock.patch("os.lseek", side_effect=lambda fd, pos, how: seeks.append((fd, pos, how))),
+            mock.patch("os.write", side_effect=lambda fd, data: writes.append((fd, len(data)))),
+            mock.patch("os.fsync", side_effect=fsyncs.append),
+            mock.patch("os.close", side_effect=closed.append),
+            mock.patch("signal.signal") as registered,
+            self.assertRaises(_StopLoop),
+        ):
+            self.flood.main()
+        # Three full ticks (each tick reads monotonic() twice: tick_start and elapsed)
+        self.assertEqual(events, [1])
+        self.assertEqual(len(writes), 3 * self.flood.CHUNKS_PER_SECOND)
+        self.assertEqual(len(fsyncs), 3 * self.flood.CHUNKS_PER_SECOND)
+        self.assertTrue(all(pos < self.flood.RING_CHUNKS * self.flood.CHUNK_BYTES for _, pos, _ in seeks))
+        # Ring wraps around after RING_CHUNKS (16) chunks
+        self.assertEqual(seeks[self.flood.RING_CHUNKS][1], 0)
+        self.assertEqual(closed, [42])
+        self.assertEqual(registered.call_args_list[0].args[0], signal.SIGTERM)
+
+    def test_deployment_wires_script_hash_and_dependencies(self):
+        block = _resource_block("kubernetes_deployment_v1", "log_flood")
+        self.assertIn('command = ["python3", "/app/flood.py"]', block)
+        self.assertIn('(local.cpu_cycle_script_annotation) = sha256(kubernetes_config_map_v1.log_flood.data["flood.py"])', block)
+        self.assertIn("kubernetes_role_binding_v1.log_flood", block)
+        self.assertIn("kubernetes_network_policy_v1.log_flood_apiserver_egress", block)
+        idle_fraction = _collector_constant("IDLE_NODEPOOL_REQUEST_FRACTION")
+        self.assertIn('requests = { cpu = "250m", memory = "256Mi" }', block)
+        self.assertIn('limits = { memory = "256Mi" }', block)
+        self.assertNotIn('limits   = { cpu =', block)
+        self.assertGreater(250 / 940, idle_fraction)
+        self.assertGreater(256 / 1331.2, idle_fraction)
+
+
 if __name__ == "__main__":
     unittest.main()

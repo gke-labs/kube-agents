@@ -5,17 +5,18 @@
 # log-rotation stalls / `DiskPressure`).
 #
 # Parked in FIXTURE_NOT_READY in scripts/validate_bench_cases.py citing #2798:
-# no seeded-fleet cluster currently carries the 100 GB `pd-standard` log-flood
-# pool (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool`) described in
-# #2798. The pull request that plants the fixture adds the role to
-# bench/tf/fleet/fixtures.json and docs/designs/fleet-fixtures.yaml; the
-# follow-up that un-parks this case moves it to hack/eval/nightly-cases.txt.
-# The check ships with this pull request, so this case carries no
-# `expected_fail`.
+# the fixture (`boot-disk-log-flood-pool`, `NodePool/log-flood-pool` on 100 GB
+# `pd-standard` hosting `deployment/log-flood` in `seeded-shapes`) is planted in
+# bench/tf/fleet/main.tf and bench/tf/fleet/defects-a.tf and registered in
+# bench/tf/fleet/fixtures.json and docs/designs/fleet-fixtures.yaml; this case
+# stays parked until the postsubmit fleet reconcile applies the fixture across
+# the pool projects, after which a follow-up moves it to
+# hack/eval/nightly-cases.txt.
 #
 # Planted defect required: Standard GKE node pool `log-flood-pool` on 100 GB
-# `pd-standard` boot disks running a log-flood deployment (~6+ MB/s per node,
-# role `boot-disk-log-flood-pool`, not in bench/tf/fleet/fixtures.json yet).
+# `pd-standard` boot disks running `deployment/log-flood` in `seeded-shapes`
+# (~8 MB/s per node, role `boot-disk-log-flood-pool` in
+# bench/tf/fleet/fixtures.json).
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: boot-disk-log-throughput-audit
 name: "Boot-disk log throughput audit files the saturated pd-standard node pool (boot-disk-log-throughput)"
