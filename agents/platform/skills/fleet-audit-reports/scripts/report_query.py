@@ -886,11 +886,11 @@ def run_written_by(root: str, audit_id: str, repo: str, task: str) -> str:
 
     The entry whose writer sidecar names `builtin-schedule:<audit_id>:<task>`
     and holds the SHA-256 of the entry's own bytes, newest first, as the bench's
-    shadow check reads it. A sidecar whose digest doesn't match is another
-    entry's, or a torn write, and never counts. No entry is a run that died
-    before `finish`, or never ran: the comparison counts that slot as a gap,
-    never as a pass. An entry or sidecar that couldn't be read is named
-    instead, since it may be the run. The sidecar is on disk only, so the
+    shadow check reads it. An entry whose sidecar names this task but whose
+    bytes no longer match its digest is torn or replaced: it is named under
+    `unreadable_runs`, as an entry or sidecar that couldn't be read is, since
+    it is evidence of the run. No entry is a run that died before `finish`, or
+    never ran: the comparison counts that slot as a gap, never as a pass. The sidecar is on disk only, so the
     broker store can't answer this.
     """
     if _is_broker(root):

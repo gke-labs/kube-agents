@@ -162,7 +162,7 @@ class TestAuditCanaryCompare(unittest.TestCase):
         _, out = self.main()
         line = compare.row(out[0]["run"], out[0]["comparison"])
         self.assertEqual(line["verdict"], compare.PARTIAL_COVERAGE)
-        self.assertEqual(line["canary_clusters_not_audited"], ["prod-us-east"])
+        self.assertEqual(line["canary_clusters_short"], ["prod-us-east"])
 
     def verdict_of(self, canary, live):
         self.write(CANARY, "20260826T062000.000000Z", canary, task="t-26")
@@ -185,6 +185,17 @@ class TestAuditCanaryCompare(unittest.TestCase):
         canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=("netpol-missing",))
         live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
         self.assertEqual(self.verdict_of(canary, live), compare.PARTIAL_COVERAGE)
+
+    def test_a_check_the_canary_called_inapplicable_where_the_live_run_found_something_differs(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=("default-sa-automount",))
+        canary["document"]["scope"]["clusters"][0]["checks_not_applicable"] = [{"check": "netpol-missing", "reason": "x"}]
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [finding("n")])
+        self.assertEqual(self.verdict_of(canary, live), compare.DIFFERS)
+
+    def test_a_live_run_that_audited_no_cluster_is_unread(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, clusters=())
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [], clusters=())
+        self.assertEqual(self.verdict_of(canary, live), compare.UNREAD)
 
     def test_a_declared_finding_still_matches(self):
         canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True)

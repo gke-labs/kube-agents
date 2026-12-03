@@ -21,14 +21,17 @@ Each slot gets one verdict:
   both runs state one id scheme. Findings withheld for want of a
   declared-intent search, or declared intended, don't count against it, and
   neither does silence: a canary holding only withheld postures reads clean
-  beside a live run that published them. A cluster both runs skipped isn't a
-  shortfall. The canary's `partial` flag and coverage gaps aren't read: until
+  beside a live run that published them. A cluster both runs skipped doesn't
+  count as one the canary audited less. The canary's `partial` flag and coverage gaps aren't read: until
   its declared-intent search ships, every canary run is partial.
 - `partial-coverage`: nothing `missed`, but the canary audited fewer clusters or
   covered fewer checks than the live run, with or without a finding to show it.
-- `differs`: a finding is `missed` one way or the other, or the id schemes differ.
+- `differs`: a finding is `missed` one way or the other, the canary called a
+  check inapplicable where the live run found something with it, or the id
+  schemes differ.
 - `died`: the task wrote no entry. `unread`: the comparison couldn't be made
-  (no live run in the window, an unreadable store or entry, kubectl failed).
+  (no live run in the window, an unreadable store or entry, kubectl failed,
+  or a live run that audited no cluster, which leaves nothing to compare).
 - `no-task`, `running`: the run has no task yet, or hasn't ended.
 
 Exit 0 when every ended run was compared, 1 when any was `died`, `unread` or
@@ -71,6 +74,7 @@ WITHHELD = "withheld"
 DECLARED = "declared"
 NOT_AUDITED = "cluster_not_audited"
 NOT_RUN = "check_not_run"
+NOT_APPLICABLE = "check_not_applicable"
 
 MATCH = "match"
 PARTIAL_COVERAGE = "partial-coverage"
@@ -141,8 +145,10 @@ def verdict(run: dict, payload: dict | None) -> str:
         return DIED
     if payload.get("error"):
         return UNREAD
+    if not payload["live"]["clusters_audited"]["total"]:
+        return UNREAD
     missed = payload["live_only"][MISSED]["total"] + payload["canary_only"][MISSED]["total"]
-    if missed or not payload.get("id_scheme_match"):
+    if missed or payload["live_only"][NOT_APPLICABLE]["total"] or not payload.get("id_scheme_match"):
         return DIFFERS
     short = (
         payload["canary"]["clusters_short"]["total"]
@@ -172,7 +178,7 @@ def row(run: dict, payload: dict | None) -> dict:
             withheld_by_canary=live_only[WITHHELD]["total"],
             declared_by_canary=live_only[DECLARED]["total"],
             not_audited_by_canary=live_only[NOT_AUDITED]["total"],
-            canary_clusters_not_audited=payload["canary"]["clusters_not_audited"]["items"],
+            canary_clusters_short=payload["canary"]["clusters_short"]["items"],
             canary_checks_short=payload["canary"]["checks_short"]["items"],
             unreadable_live_runs=payload.get("unreadable_live_runs") or [],
             clean=payload["clean"],
@@ -187,8 +193,8 @@ def markdown(rows: list[dict]) -> str:
     lines = [head, "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in rows:
         notes = []
-        if r.get("canary_clusters_not_audited"):
-            notes.append("canary didn't audit " + ", ".join(r["canary_clusters_not_audited"]))
+        if r.get("canary_clusters_short"):
+            notes.append("canary didn't audit " + ", ".join(r["canary_clusters_short"]))
         if r.get("canary_checks_short"):
             notes.append("canary didn't cover " + ", ".join(r["canary_checks_short"]))
         if r.get("unreadable_live_runs"):
