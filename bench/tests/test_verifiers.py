@@ -15435,6 +15435,12 @@ def test_reply_chat_headline_sentence_reads_the_answers_own_first_sentence():
         "The fleet is fine.",
         "**payments-api is OOMKilled on every start.** It restarts every 30s.",
         "Is payments-api healthy right now? It is.",
+        # The presenter's rules: an abbreviation, a code span's stop and a lower-case word after a
+        # stop end no sentence; a list marker is no word of it; a delegated card's header is skipped.
+        "Yes, e.g. by setting maxUnavailable to 1.",
+        "The pods restart. kubectl shows it.",
+        "1. Drain the node first, then cordon it.",
+        "Result of delegated task t-abc:\npayments-api is OOMKilled on start.",
         # A sentence wrapped onto a second line of its paragraph.
         "payments-api is crash-looping on\nits 64Mi limit.",
         # A whole sentence too long for a headline is still the model's sentence.
@@ -15456,6 +15462,13 @@ def test_reply_chat_headline_sentence_refuses_a_label_or_fragment():
         "Yes.",
         "🚀 Drain pool-a now.",
         "payments-api is crash-looping\n\nbecause of its limit.",
+        "Rollout options for the fleet, e.g. canary and blue-green:",
+        "Fixes for pods vs. nodes:",
+        "Use a budget per app, e.g. PodDisruptionBudget objects, here:",
+        "Pin each zone at max. 3 replicas per pool:",
+        "Options for `kubectl drain. --force` here:",
+        "## Rollout options\nCanary is safest for the fleet.",
+        "Result of delegated task t-abc:\nScale it.",
         # A list under a label ends the opening paragraph; its items' stops are not the label's.
         "Two pools can go first\n- pool-a is idle.\n- pool-b is half full.",
         # The presenter cuts this past its cap and adds a stop; the model wrote none.

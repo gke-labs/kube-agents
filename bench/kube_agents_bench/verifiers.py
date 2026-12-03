@@ -4885,35 +4885,70 @@ class DelegatedToVerifier(BaseVerifier):
 
 
 # A whole-sentence headline's shape (reply_chat headline_sentence): enough
-# words to say something, and the model's own sentence end inside the
-# answer's first line. It reads the answer's text, not the chat headline: the
-# presenter cuts a first line over its cap and adds a stop of its own
+# words to say something, and the model's own sentence end in the answer's
+# opening paragraph. It reads the answer's text, not the chat headline: the
+# presenter cuts a first sentence over its cap and adds a stop of its own
 # (slack_presenter.clause_cut, word_cut), so a cut label's headline ends like
-# a sentence.
+# a sentence. The first sentence is found by the presenter's rules
+# (slack_presenter.split_lead, _first_sentence), mirrored here because the
+# bench does not import the platform's scripts.
 _HEADLINE_SENTENCE_MIN_WORDS = 4
-_SENTENCE_END_RE = re.compile(r"[.!?](?=[\"'”’)\]*_`]*(?:\s|$))")
+# slack_presenter.SENTENCE_END: a stop, perhaps inside a closing emphasis
+# marker, then space and anything but a lower-case letter.
+_SENTENCE_END_RE = re.compile(r"(?:(?<=[.!?])|(?<=[.!?][*_])|(?<=[.!?]\*\*)|(?<=[.!?]__))\s+(?=[^\sa-z])")
+# slack_presenter.ABBREVIATION_END, NUMBER_ABBREVIATION_END, ABBREVIATION_TAIL.
+_ABBREVIATION_END_RE = re.compile(
+    r"(?:^|[\s(\[])(?:e\.g|i\.e|vs|approx|incl|cf|etc|esp|ex|fig|rev|ver|cont|"
+    r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.$",
+    re.IGNORECASE,
+)
+_NUMBER_ABBREVIATION_END_RE = re.compile(r"(?:^|[\s(\[#])(?:no|max|min)\.$", re.IGNORECASE)
+_ABBREVIATION_TAIL = 16
+# A paragraph that ends on a stop, closing marks after it allowed.
+_PARAGRAPH_END_RE = re.compile(r"[.!?][\"'”’)\]*_`]*$")
+# slack_presenter.HEADING and LIST_MARKER; a code span's stop ends nothing.
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+_LIST_MARKER_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
+_SENTENCE_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
+# A line that opens a block rather than wrapping the paragraph on.
 _BLOCK_START_RE = re.compile(r"^(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|```|~~~|\|)")
+# The harness's header on a delegated card's result or question lifted into
+# final_message (harness._RESULT_SECTION, _QUESTION_SECTION): not the answer's words.
+_DELEGATED_HEADER_RE = re.compile(r"^(?:Result of|Question from) delegated task \S+:$")
 
 
 def _opening_sentence(text: str) -> str | None:
     """The first sentence of ``text``'s opening paragraph, its stop kept, or None when that
     paragraph reaches no sentence end (a label such as ``PodDisruptionBudgets:``, or a fragment).
 
-    The paragraph is the first non-empty line and the lines that wrap on from it, up to a blank
-    line or one that opens a list item, a heading, a quote, a fence or a table.
+    The paragraph is the first non-empty line, a list marker taken off, and the lines that wrap
+    on from it, up to a blank line or one that opens a list item, a heading, a quote, a fence or a
+    table; a heading is a paragraph of its own. A delegated card's header line is skipped.
     """
-    lines = text.strip().splitlines()
+    lines = [line.strip() for line in text.strip().splitlines()]
+    if lines and _DELEGATED_HEADER_RE.match(lines[0]):
+        lines = lines[1:]
+        while lines and not lines[0]:
+            lines = lines[1:]
     if not lines:
         return None
-    paragraph = [lines[0].strip()]
-    for line in lines[1:]:
-        line = line.strip()
-        if not line or _BLOCK_START_RE.match(line):
-            break
-        paragraph.append(line)
+    if _HEADING_RE.match(lines[0]):
+        paragraph = [_HEADING_RE.sub("", lines[0])]
+    else:
+        paragraph = [_LIST_MARKER_RE.sub("", lines[0])]
+        for line in lines[1:]:
+            if not line or _BLOCK_START_RE.match(line):
+                break
+            paragraph.append(line)
     opening = " ".join(paragraph)
-    match = _SENTENCE_END_RE.search(opening)
-    return opening[: match.end()] if match else None
+    masked = _SENTENCE_CODE_SPAN_RE.sub(lambda m: "x" * len(m.group(0)), opening)
+    for match in _SENTENCE_END_RE.finditer(masked):
+        stem = masked[: match.start()].rstrip("*_")
+        tail = max(0, len(stem) - _ABBREVIATION_TAIL)
+        numbered = _NUMBER_ABBREVIATION_END_RE.search(stem, tail) and masked[match.end() : match.end() + 1].isdigit()
+        if not (numbered or _ABBREVIATION_END_RE.search(stem, tail)):
+            return opening[: match.start()]
+    return opening if _PARAGRAPH_END_RE.search(masked) else None
 
 
 def _is_sentence_opening(text: str) -> bool:
