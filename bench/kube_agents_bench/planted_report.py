@@ -36,8 +36,8 @@ inject door (``harness._InjectPlantTransport``), whose eval-only route plants a
 report (``inject_transport.PLANT_REPORT_SUFFIX``). A door that refuses that
 shape (an older gateway, or an install without the eval route) is
 infrastructure, never a pass. A plant a gateway standby refused (with two
-replicas) is sent again once the tunnel finds the Lease holder; one whose
-reply was lost is not, since it may have planted the report already. On either front door the reply is graded: the
+replicas) is sent again once the tunnel finds the Lease holder; any other
+failure is not, since it may have come after the report was kept. On either front door the reply is graded: the
 gateway attaches the kept report on every route, where the hermes-bridge (the
 platform door) or the session worker (#7774, the session door) frames it.
 

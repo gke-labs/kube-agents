@@ -3244,13 +3244,13 @@ def _plant_on_inject_door(
     door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
     the gateway kept it under.
 
-    With ``respawn``, a plant the door answered with a retryable status (a
-    gateway standby's 503, with two replicas) is sent again through a
-    respawned tunnel, which finds the Lease holder (:func:`_transport_retrying`).
-    Only an answered failure: a door that answered with an error planted
-    nothing, while a connection lost before any answer may have planted the
-    report, and sending it again could plant it twice, so that is raised at
-    once.
+    With ``respawn``, a plant a gateway standby refused (a 503 naming a
+    Retry-After, with two replicas) is sent again through a respawned tunnel,
+    which finds the Lease holder (:func:`_transport_retrying`). Only a
+    standby's answer: a standby plants nothing. Any other failure may have
+    come after the gateway kept the report (a connection lost before the
+    answer, or a 502 or 504 from a proxy in front of the door), and sending
+    it again could plant it twice, so it is raised at once.
 
     Raises:
         planted_report.PlantUnavailable: The door refused the shape (an older
@@ -3262,15 +3262,16 @@ def _plant_on_inject_door(
     def _post() -> Any:
         return inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
 
-    def _unanswered_is_final(exc: inject.InjectUnavailable) -> None:
-        if not exc.answered:
+    def _only_a_standby_is_retried(exc: inject.InjectUnavailable) -> None:
+        if not exc.answered or exc.retry_after is None:
+            _log.warning("inject: the plant failed and is not sent again, as it may have landed: %s", exc)
             raise exc
 
     try:
         if respawn is None:
             body = _post()
         else:
-            body = _transport_retrying(_post, what="the plant", respawn=respawn, on_failure=_unanswered_is_final)
+            body = _transport_retrying(_post, what="the plant", respawn=respawn, on_failure=_only_a_standby_is_retried)
     except inject.InjectUnavailable as exc:
         raise planted_report.PlantUnavailable(f"the inject door did not plant the report: {exc}") from exc
     root = body.get("root")

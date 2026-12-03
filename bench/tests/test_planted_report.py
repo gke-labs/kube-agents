@@ -368,3 +368,22 @@ def test_a_door_that_stays_standby_is_unavailable_after_the_transport_ceiling(mo
     with pytest.raises(planted_report.PlantUnavailable):
         t.plant_report("inject:c", "the report")
     assert len(posts) == harness._MAX_TRANSPORT_FAILURES
+
+
+def test_an_answered_failure_that_is_not_a_standby_is_not_sent_again(monkeypatch):
+    """A 504 from a proxy in front of the door (AGENT_INJECT_URL) may come
+    after the gateway kept the report, so only a standby's answer, a 503 that
+    names a Retry-After, is sent again."""
+    posts: list[str] = []
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://127.0.0.1:1", "tok", lambda **kw: None))
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+
+    def _request(*a, **k):
+        posts.append("post")
+        raise inject.InjectUnavailable("HTTP 504: gateway timeout", answered=True)
+
+    monkeypatch.setattr(inject, "_request", _request)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable):
+        t.plant_report("inject:c", "the report")
+    assert posts == ["post"]
