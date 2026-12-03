@@ -14,8 +14,22 @@ Read-only: `kubectl get` and `kubectl exec` of the reader, nothing else.
     scripts/dev/audit_canary_compare.py --context <kube context> \\
         [--schedule compliance-audit-canary] [--against compliance-audit] [--json]
 
-Exit 0 when every run was read, 1 when any run could not be compared (died,
-no pair, an unreadable store), 2 when the schedule itself could not be read.
+Each slot gets one verdict:
+
+- `match`: no finding is `missed` either way, the canary read every cluster the
+  live run did and ran every check it did there, and both use one id scheme.
+  Findings withheld for want of a declared-intent search, or declared intended,
+  don't count against it, and neither does silence: a canary holding only
+  withheld postures reads clean beside a live run that published them.
+- `partial-coverage`: nothing `missed`, but the canary didn't audit a cluster or
+  run a check the live run did, so the match covers less than the live run.
+- `differs`: a finding is `missed` one way or the other, or the id schemes differ.
+- `died`: the task wrote no entry. `unread`: the comparison couldn't be made
+  (no live run in the window, an unreadable store or entry, kubectl failed).
+- `no-task`, `running`: the run has no task yet, or hasn't ended.
+
+Exit 0 when every ended run was compared, 1 when any was `died`, `unread` or
+`no-task`, 2 when the schedule itself could not be read.
 """
 
 from __future__ import annotations
@@ -51,13 +65,30 @@ EXIT_NO_SCHEDULE = 2
 # report_query.py COMPARE_* reasons. Only `missed` says the other run looked.
 MISSED = "missed"
 WITHHELD = "withheld"
+DECLARED = "declared"
 NOT_AUDITED = "cluster_not_audited"
+NOT_RUN = "check_not_run"
+
+MATCH = "match"
+PARTIAL_COVERAGE = "partial-coverage"
+DIFFERS = "differs"
+DIED = "died"
+UNREAD = "unread"
+NO_TASK = "no-task"
+RUNNING = "running"
+NOT_COMPARED = (DIED, UNREAD, NO_TASK)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess]
 
 
 def run_kubectl(argv: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, capture_output=True, text=True, timeout=KUBECTL_TIMEOUT_S, check=False)
+    """kubectl, with a timeout and no kubectl at all both answered as a failed run."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=KUBECTL_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 1, "", f"kubectl timed out after {KUBECTL_TIMEOUT_S}s")
+    except OSError as exc:
+        return subprocess.CompletedProcess(argv, 1, "", f"kubectl could not run: {exc}")
 
 
 def kubectl_base(args: argparse.Namespace) -> list[str]:
@@ -91,20 +122,26 @@ def compare_run(args: argparse.Namespace, task: str, run: Runner) -> dict:
 
 
 def verdict(run: dict, payload: dict | None) -> str:
-    """One word per slot: running, no-task, died, unread, match, or differs."""
+    """One word per slot; the module docstring says what each means."""
     if not run.get("completionTime"):
-        return "running"
+        return RUNNING
     if not run.get("taskID"):
-        return "no-task"
+        return NO_TASK
     if payload is None:
-        return "unread"
+        return UNREAD
     if payload.get("died"):
-        return "died"
+        return DIED
     if payload.get("error"):
-        return "unread"
+        return UNREAD
     missed = payload["live_only"][MISSED]["total"] + payload["canary_only"][MISSED]["total"]
-    silent = payload["clean"]["canary"] == payload["clean"]["live"]
-    return "match" if missed == 0 and silent and payload.get("id_scheme_match") else "differs"
+    if missed or not payload.get("id_scheme_match"):
+        return DIFFERS
+    short = (
+        payload["canary"]["clusters_not_audited"]["total"]
+        or payload["live_only"][NOT_AUDITED]["total"]
+        or payload["live_only"][NOT_RUN]["total"]
+    )
+    return PARTIAL_COVERAGE if short else MATCH
 
 
 def row(run: dict, payload: dict | None) -> dict:
@@ -124,8 +161,10 @@ def row(run: dict, payload: dict | None) -> dict:
             canary_missed=live_only[MISSED]["total"],
             canary_extra=canary_only[MISSED]["total"],
             withheld_by_canary=live_only[WITHHELD]["total"],
+            declared_by_canary=live_only[DECLARED]["total"],
             not_audited_by_canary=live_only[NOT_AUDITED]["total"],
-            canary_clusters_not_audited=payload["canary"]["clusters_not_audited"],
+            canary_clusters_not_audited=payload["canary"]["clusters_not_audited"]["items"],
+            unreadable_live_runs=payload.get("unreadable_live_runs") or [],
             clean=payload["clean"],
         )
     elif payload:
@@ -137,7 +176,12 @@ def markdown(rows: list[dict]) -> str:
     head = "| Slot | Task | Outcome | Verdict | In both | Canary missed | Canary extra | Withheld | Not audited | Note |"
     lines = [head, "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for r in rows:
-        note = r.get("error") or ", ".join(r.get("canary_clusters_not_audited") or [])
+        notes = []
+        if r.get("canary_clusters_not_audited"):
+            notes.append("canary didn't audit " + ", ".join(r["canary_clusters_not_audited"]))
+        if r.get("unreadable_live_runs"):
+            notes.append("unreadable live runs " + ", ".join(r["unreadable_live_runs"]))
+        note = r.get("error") or "; ".join(notes)
         cells = [r["slot"], r["task"], r["outcome"], r["verdict"], r.get("in_both", ""),
                  r.get("canary_missed", ""), r.get("canary_extra", ""), r.get("withheld_by_canary", ""),
                  r.get("not_audited_by_canary", ""), note]
@@ -169,7 +213,7 @@ def main(argv: list[str] | None = None, run: Runner = run_kubectl) -> int:
         print(json.dumps([{"run": r, "comparison": p} for r, p in results], indent=2, sort_keys=True))
     else:
         print(markdown(rows))
-    unread = any(r["verdict"] in ("died", "unread", "no-task") for r in rows)
+    unread = any(r["verdict"] in NOT_COMPARED for r in rows)
     return EXIT_SOME_UNREAD if unread else EXIT_ALL_READ
 
 

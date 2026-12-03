@@ -34,13 +34,11 @@ def finding(fid, check="netpol-missing", cluster="prod-us-east"):
     return {"id": fid, "severity": "major", "title": fid, "cluster": cluster, "check": check}
 
 
-def envelope(stream, finished_at, findings, *, shadow=False, withheld=None):
+def envelope(stream, finished_at, findings, *, shadow=False, withheld=None, clusters=("prod-us-east",)):
+    checks = [{"check": "netpol-missing"}, {"check": "default-sa-automount"}]
     document = {
         "audit": LIVE,
-        "scope": {
-            "clusters": [{"name": "prod-us-east", "checks_run": [{"check": "netpol-missing"}, {"check": "default-sa-automount"}]}],
-            "skipped": [],
-        },
+        "scope": {"clusters": [{"name": c, "checks_run": checks} for c in clusters], "skipped": []},
         "findings": findings,
     }
     if withheld is not None:
@@ -127,6 +125,54 @@ class TestAuditCanaryCompare(unittest.TestCase):
         self.assertEqual(code, compare.EXIT_ALL_READ)
         line = compare.row(out[0]["run"], out[0]["comparison"])
         self.assertEqual((line["verdict"], line["canary_missed"], line["withheld_by_canary"]), ("match", 0, 1))
+
+    def test_a_canary_holding_only_withheld_postures_matches(self):
+        posture = finding("w", check="default-sa-automount")
+        self.write(
+            CANARY, "20260826T062000.000000Z",
+            envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, withheld=[posture]), task="t-26",
+        )
+        self.write(LIVE, "20260826T062100.000000Z", envelope(LIVE, "2026-08-26T06:45:00+00:00", [posture]))
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        _, out = self.main()
+        self.assertEqual(compare.row(out[0]["run"], out[0]["comparison"])["verdict"], compare.MATCH)
+
+    def test_a_canary_that_audited_fewer_clusters_is_partial_coverage(self):
+        self.write(
+            CANARY, "20260826T062000.000000Z",
+            envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, clusters=()), task="t-26",
+        )
+        self.write(LIVE, "20260826T062100.000000Z", envelope(LIVE, "2026-08-26T06:45:00+00:00", []))
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        _, out = self.main()
+        line = compare.row(out[0]["run"], out[0]["comparison"])
+        self.assertEqual(line["verdict"], compare.PARTIAL_COVERAGE)
+        self.assertEqual(line["canary_clusters_not_audited"], ["prod-us-east"])
+
+    def test_a_failed_exec_is_unread_and_the_table_goes_on(self):
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        self.add_run("t-27", "2026-08-27T06:20:00Z")
+
+        def flaky(argv):
+            if argv[5] == "get":
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.schedule), "")
+            return subprocess.CompletedProcess(argv, 1, "", "kubectl timed out after 120s")
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = compare.main(["--context", "ctx", "--json"], run=flaky)
+        rows = [compare.row(i["run"], i["comparison"]) for i in json.loads(buffer.getvalue())]
+        self.assertEqual(code, compare.EXIT_SOME_UNREAD)
+        self.assertEqual([r["verdict"] for r in rows], [compare.UNREAD, compare.UNREAD])
+        self.assertIn("timed out", rows[0]["error"])
+
+    def test_repo_reaches_the_reader(self):
+        self.write(CANARY, "20260826T062000.000000Z", envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True), task="t-26")
+        self.write(LIVE, "20260826T062100.000000Z", envelope(LIVE, "2026-08-26T06:45:00+00:00", []))
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        _, out = self.main("--repo", STORE_KEY)
+        self.assertIn(["--repo", STORE_KEY], [self.calls[1][i : i + 2] for i in range(len(self.calls[1]))])
+        self.assertEqual(out[0]["comparison"]["canary"]["repo"], STORE_KEY)
 
     def test_a_run_still_going_is_not_read(self):
         self.add_run("t-28", "2026-08-28T06:20:00Z", done=False)
