@@ -50,6 +50,7 @@ import sys
 import tempfile
 import textwrap
 import types
+from typing import Any
 import unittest
 from unittest import mock
 import unittest.mock
@@ -740,6 +741,56 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("matches no namespace created by stack", problems[0])
 
+        # Variable defaults vs task overrides: overriding a variable drops the default
+        spec_override_default = {
+            "infrastructure": {
+                "stack": "prebuilt/autoops-incident",
+                "variables": {"incident_namespace": "eval-autoops-quiet"},
+            },
+            "verification_spec": [
+                {
+                    "name": "quiet-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "eval-autoops-quiet",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_override_default, problems)
+        self.assertEqual(problems, [])
+
+        # Safeguard naming the stack's default namespace after task overrides it is rejected
+        spec_override_vacuous = {
+            "infrastructure": {
+                "stack": "prebuilt/autoops-incident",
+                "variables": {"incident_namespace": "eval-autoops-quiet"},
+            },
+            "verification_spec": [
+                {
+                    "name": "vacuous-default-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "eval-autoops-incident",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_override_vacuous, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'eval-autoops-incident'", problems[0])
+
         spec_typo = {
             "infrastructure": {
                 "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
@@ -798,19 +849,68 @@ class TestTheValidatorItself(unittest.TestCase):
         self.assertIn("matches no namespace created by stack", problems[0])
 
     def test_prebuilt_stacks_declare_namespace_parity(self):
-        """Every prebuilt stack that declares a namespace or *_namespace variable
-        with a default, or creates a namespace, must have a namespaces.json covering it."""
+        """Every prebuilt stack directory must have a valid namespaces.json file
+        declaring all created namespaces and default namespace variables."""
         prebuilt_dir = REPO_ROOT / "bench" / "tf" / "prebuilt"
         self.assertTrue(prebuilt_dir.is_dir(), f"{prebuilt_dir} does not exist")
 
-        missing_or_uncovered: list[str] = []
+        problems: list[str] = []
 
         for stack_dir in sorted(prebuilt_dir.iterdir()):
             if not stack_dir.is_dir():
                 continue
 
-            expected_namespaces: set[str] = set()
+            ns_file = stack_dir / validator.STACK_NAMESPACES_FILENAME
+            if not ns_file.is_file():
+                problems.append(f"{stack_dir.name}: missing {validator.STACK_NAMESPACES_FILENAME}")
+                continue
 
+            try:
+                raw = json.loads(ns_file.read_text(encoding="utf-8"))
+            except Exception as e:
+                problems.append(f"{stack_dir.name}: invalid JSON in {validator.STACK_NAMESPACES_FILENAME}: {e}")
+                continue
+
+            if not isinstance(raw, (list, dict)):
+                problems.append(
+                    f"{stack_dir.name}: {validator.STACK_NAMESPACES_FILENAME} must parse to list or dict, got {type(raw).__name__}"
+                )
+                continue
+
+            declared_vars: dict[str, Any] = {}
+            declared_namespaces: set[str] = set()
+            declared_tasks: dict[str, list[str]] = {}
+
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        declared_namespaces.add(item.strip())
+            elif isinstance(raw, dict):
+                ns_list = raw.get("namespaces")
+                if ns_list is not None:
+                    if not isinstance(ns_list, list):
+                        problems.append(f"{stack_dir.name}: 'namespaces' must be a list in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        for item in ns_list:
+                            if isinstance(item, str) and item.strip():
+                                declared_namespaces.add(item.strip())
+
+                v_map = raw.get("variables")
+                if v_map is not None:
+                    if not isinstance(v_map, dict):
+                        problems.append(f"{stack_dir.name}: 'variables' must be a dict in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        declared_vars = v_map
+
+                t_map = raw.get("tasks")
+                if t_map is not None:
+                    if not isinstance(t_map, dict):
+                        problems.append(f"{stack_dir.name}: 'tasks' must be a dict in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        declared_tasks = t_map
+
+            # Check variable defaults from .tf files
+            stack_tf_vars: dict[str, set[str]] = {}
             for tf_file in stack_dir.glob("*.tf"):
                 text = tf_file.read_text(encoding="utf-8", errors="ignore")
                 pos = 0
@@ -833,53 +933,73 @@ class TestTheValidatorItself(unittest.TestCase):
                     if end_brace != -1:
                         body = text[start_brace + 1 : end_brace]
                         if (var_name == "namespace" or var_name.endswith("_namespace")) and var_name != validator.AGENT_NAMESPACE_VAR:
+                            defaults: set[str] = set()
                             dm = re.search(r'default\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', body)
                             if dm and dm.group(1).strip():
-                                expected_namespaces.add(dm.group(1).strip())
+                                defaults.add(dm.group(1).strip())
                             lm = re.search(r'default\s*=\s*\[(.*?)\]', body, re.DOTALL)
                             if lm:
                                 for item in re.finditer(r'["\']([a-zA-Z0-9_\-]+)["\']', lm.group(1)):
                                     if item.group(1).strip():
-                                        expected_namespaces.add(item.group(1).strip())
+                                        defaults.add(item.group(1).strip())
+                            if defaults:
+                                stack_tf_vars[var_name] = defaults
                         pos = end_brace + 1
                     else:
                         pos = start_brace + 1
 
+            # Check scripts for kubectl create namespace
+            script_namespaces: set[str] = set()
             for script_file in stack_dir.rglob("*.sh"):
                 text = script_file.read_text(encoding="utf-8", errors="ignore")
                 for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
-                    expected_namespaces.add(m.group(1))
+                    script_namespaces.add(m.group(1))
 
-            if not expected_namespaces:
-                continue
+            # 1. Any variable declared under declared_vars must actually exist in the stack .tf files
+            for declared_var in declared_vars:
+                if declared_var not in stack_tf_vars:
+                    problems.append(
+                        f"{stack_dir.name}: variable {declared_var!r} declared in {validator.STACK_NAMESPACES_FILENAME} "
+                        f"does not match any namespace variable in {stack_dir.name}/*.tf"
+                    )
 
-            validator._stack_declared_namespaces.cache_clear()
-            declared_data = validator._stack_declared_namespaces(stack_dir.name)
-            covered_namespaces: set[str] = set()
-            for ns in declared_data.get("namespaces") or []:
-                if isinstance(ns, str) and ns.strip():
-                    covered_namespaces.add(ns.strip())
-            tasks_map = declared_data.get("tasks")
-            if isinstance(tasks_map, dict):
-                for task_ns_list in tasks_map.values():
-                    if isinstance(task_ns_list, list):
-                        for ns in task_ns_list:
-                            if isinstance(ns, str) and ns.strip():
-                                covered_namespaces.add(ns.strip())
+            # 2. Any stack_tf_var must be declared under declared_vars (or namespaces)
+            for var_name, expected_defs in stack_tf_vars.items():
+                if var_name in declared_vars:
+                    val = declared_vars[var_name]
+                    covered = {val} if isinstance(val, str) else set(val) if isinstance(val, list) else set()
+                    missing = expected_defs - covered
+                    if missing:
+                        problems.append(
+                            f"{stack_dir.name}: variable {var_name!r} default {sorted(missing)} not covered in "
+                            f"{validator.STACK_NAMESPACES_FILENAME} variables: {val!r}"
+                        )
+                else:
+                    missing = expected_defs - declared_namespaces
+                    if missing:
+                        problems.append(
+                            f"{stack_dir.name}: variable {var_name!r} default {sorted(missing)} not declared under "
+                            f"'variables' or 'namespaces' in {validator.STACK_NAMESPACES_FILENAME}"
+                        )
 
-            uncovered = expected_namespaces - covered_namespaces
-            if uncovered:
-                missing_or_uncovered.append(
-                    f"{stack_dir.name}: expected namespaces {sorted(uncovered)} from variables/scripts "
-                    f"not covered in namespaces.json (covered: {sorted(covered_namespaces)})"
+            # 3. Any script namespaces must be covered in declared_namespaces or declared_tasks
+            all_covered = set(declared_namespaces)
+            for t_ns in declared_tasks.values():
+                if isinstance(t_ns, list):
+                    all_covered.update(t_ns)
+            missing_scripts = script_namespaces - all_covered
+            if missing_scripts:
+                problems.append(
+                    f"{stack_dir.name}: namespace(s) {sorted(missing_scripts)} created in scripts not covered in "
+                    f"{validator.STACK_NAMESPACES_FILENAME}"
                 )
 
         self.assertEqual(
-            missing_or_uncovered,
+            problems,
             [],
-            "\n\nPrebuilt stacks must declare their default and created namespaces in "
+            f"\n\nPrebuilt stacks must declare their default and created namespaces in "
             f"{validator.STACK_NAMESPACES_FILENAME} so safeguards resolve them without false rejections:\n  "
-            + "\n  ".join(missing_or_uncovered),
+            + "\n  ".join(problems),
         )
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):

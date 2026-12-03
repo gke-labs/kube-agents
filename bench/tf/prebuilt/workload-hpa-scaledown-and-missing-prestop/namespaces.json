@@ -1,3 +1,5 @@
-[
-  "seeded-autoscaling"
-]
+{
+  "variables": {
+    "namespace": "seeded-autoscaling"
+  }
+}

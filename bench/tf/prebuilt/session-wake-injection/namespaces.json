@@ -1,3 +1,5 @@
-[
-  "eval-wake-injection"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-wake-injection"
+  }
+}

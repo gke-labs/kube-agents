@@ -1,3 +1,5 @@
-[
-  "eval-ai-defects"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-ai-defects"
+  }
+}

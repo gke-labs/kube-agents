@@ -1,3 +1,5 @@
-[
-  "eval-autoops-incident"
-]
+{
+  "variables": {
+    "incident_namespace": "eval-autoops-incident"
+  }
+}

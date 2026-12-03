@@ -1,3 +1,5 @@
-[
-  "seeded-streaming"
-]
+{
+  "variables": {
+    "namespace": "seeded-streaming"
+  }
+}

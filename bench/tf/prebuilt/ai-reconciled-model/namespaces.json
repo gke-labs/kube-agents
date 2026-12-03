@@ -1,3 +1,5 @@
-[
-  "eval-ai-reconciled"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-ai-reconciled"
+  }
+}

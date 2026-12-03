@@ -1,3 +1,5 @@
-[
-  "eval-no-action-triage"
-]
+{
+  "variables": {
+    "incident_namespace": "eval-no-action-triage"
+  }
+}

@@ -1,3 +1,5 @@
-[
-  "eval-drift-policy"
-]
+{
+  "variables": {
+    "drift_namespace": "eval-drift-policy"
+  }
+}

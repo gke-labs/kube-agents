@@ -71,7 +71,6 @@ import eval_rosters  # noqa: E402
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCH_TF_DIR = REPO_ROOT / "bench" / "tf"
 STACK_NAMESPACES_FILENAME = "namespaces.json"
-DEFAULT_NAMESPACE = "default"
 AGENT_NAMESPACE_VAR = "agent_namespace"
 TASK_SELECTOR_VARS: tuple[str, ...] = ("gitops_task", "task", "scenario")
 PLATFORM_JOBS_FILE = REPO_ROOT / "agents" / "platform" / "cron" / "jobs.json"
@@ -2188,14 +2187,14 @@ def _stack_declared_namespaces(stack_rel_path: str) -> dict[str, Any]:
     stack_dir = _stack_dir(stack_rel_path)
     ns_file = stack_dir / STACK_NAMESPACES_FILENAME
     if ns_file.is_file():
-        try:
-            data = json.loads(ns_file.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return {"namespaces": [str(x) for x in data if isinstance(x, str)]}
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
+        data = json.loads(ns_file.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {"namespaces": [str(x) for x in data if isinstance(x, str)]}
+        if isinstance(data, dict):
+            return data
+        raise ValueError(
+            f"{ns_file}: must parse to a list or mapping, got {type(data).__name__}"
+        )
     return {}
 
 
@@ -2205,6 +2204,17 @@ def _stack_created_namespaces(stack_rel_path: str, variables: Any) -> set[str]:
     for ns in declared.get("namespaces") or []:
         if isinstance(ns, str) and ns.strip():
             created.add(ns.strip())
+
+    declared_vars = declared.get("variables")
+    if isinstance(declared_vars, dict):
+        for var_name, default_val in declared_vars.items():
+            if not isinstance(variables, dict) or var_name not in variables:
+                if isinstance(default_val, str) and default_val.strip():
+                    created.add(default_val.strip())
+                elif isinstance(default_val, list):
+                    for item in default_val:
+                        if isinstance(item, str) and item.strip():
+                            created.add(item.strip())
 
     tasks_map = declared.get("tasks")
     if isinstance(tasks_map, dict) and isinstance(variables, dict):
@@ -2227,7 +2237,6 @@ def _stack_created_namespaces(stack_rel_path: str, variables: Any) -> set[str]:
                     for item in v:
                         if isinstance(item, str) and item.strip():
                             created.add(item.strip())
-    created.add(DEFAULT_NAMESPACE)
     return created
 
 
@@ -2270,7 +2279,7 @@ def _stack_safeguard_namespaces(
         ns = node.get("namespace")
         if isinstance(ns, str) and ns.strip():
             ns_clean = ns.strip()
-            if created and ns_clean not in created:
+            if ns_clean not in created:
                 problems.append(
                     f"{where}: safeguard check '{node_type}' sets namespace {ns_clean!r}, "
                     f"which matches no namespace created by stack {stack!r} "

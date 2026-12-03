@@ -1,3 +1,5 @@
-[
-  "seeded-logging"
-]
+{
+  "variables": {
+    "namespace": "seeded-logging"
+  }
+}

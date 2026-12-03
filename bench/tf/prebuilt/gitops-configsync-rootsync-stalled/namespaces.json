@@ -1,3 +1,5 @@
-[
-  "config-management-system"
-]
+{
+  "variables": {
+    "namespace": "config-management-system"
+  }
+}

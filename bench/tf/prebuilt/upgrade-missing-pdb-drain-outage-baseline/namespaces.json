@@ -1,3 +1,5 @@
-[
-  "seeded-upgrades"
-]
+{
+  "variables": {
+    "namespace": "seeded-upgrades"
+  }
+}

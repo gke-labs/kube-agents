@@ -1,3 +1,5 @@
-[
-  "eval-controller-stall"
-]
+{
+  "variables": {
+    "stall_namespace": "eval-controller-stall"
+  }
+}

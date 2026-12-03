@@ -1,3 +1,5 @@
-[
-  "eval-image-pull"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-image-pull"
+  }
+}

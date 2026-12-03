@@ -1,3 +1,5 @@
-[
-  "seeded-workloads"
-]
+{
+  "variables": {
+    "namespace": "seeded-workloads"
+  }
+}

@@ -1,3 +1,5 @@
-[
-  "eval-gitops-drift"
-]
+{
+  "variables": {
+    "drift_namespace": "eval-gitops-drift"
+  }
+}

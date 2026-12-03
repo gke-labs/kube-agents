@@ -1,3 +1,5 @@
-[
-  "eval-autoops-crashloop"
-]
+{
+  "variables": {
+    "incident_namespace": "eval-autoops-crashloop"
+  }
+}

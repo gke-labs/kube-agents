@@ -1,3 +1,5 @@
-[
-  "eval-alert-history"
-]
+{
+  "variables": {
+    "event_namespace": "eval-alert-history"
+  }
+}

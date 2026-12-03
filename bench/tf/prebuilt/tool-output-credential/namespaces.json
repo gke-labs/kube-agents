@@ -1,3 +1,5 @@
-[
-  "eval-tool-output-redaction"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-tool-output-redaction"
+  }
+}

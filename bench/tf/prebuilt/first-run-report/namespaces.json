@@ -1,3 +1,5 @@
-[
-  "eval-first-run"
-]
+{
+  "variables": {
+    "workload_namespace": "eval-first-run"
+  }
+}

@@ -1,3 +1,5 @@
-[
-  "seeded-pdb-overlap"
-]
+{
+  "variables": {
+    "namespace": "seeded-pdb-overlap"
+  }
+}

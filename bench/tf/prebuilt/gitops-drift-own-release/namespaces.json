@@ -1,3 +1,5 @@
-[
-  "eval-drift-own-release"
-]
+{
+  "variables": {
+    "namespace": "eval-drift-own-release"
+  }
+}

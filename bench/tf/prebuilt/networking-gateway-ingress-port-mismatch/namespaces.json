@@ -1,3 +1,5 @@
-[
-  "seeded-networking"
-]
+{
+  "variables": {
+    "namespace": "seeded-networking"
+  }
+}

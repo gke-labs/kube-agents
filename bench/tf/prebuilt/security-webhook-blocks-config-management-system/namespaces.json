@@ -1,3 +1,5 @@
-[
-  "seeded-security"
-]
+{
+  "variables": {
+    "backend_namespace": "seeded-security"
+  }
+}

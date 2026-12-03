@@ -1,3 +1,5 @@
-[
-  "seeded-storage"
-]
+{
+  "variables": {
+    "namespace": "seeded-storage"
+  }
+}

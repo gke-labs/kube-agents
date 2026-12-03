@@ -1,3 +1,5 @@
-[
-  "eval-triage-burst"
-]
+{
+  "variables": {
+    "burst_namespace": "eval-triage-burst"
+  }
+}

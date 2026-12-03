@@ -1,3 +1,5 @@
-[
-  "eval-kcc-stalled"
-]
+{
+  "variables": {
+    "kcc_namespace": "eval-kcc-stalled"
+  }
+}

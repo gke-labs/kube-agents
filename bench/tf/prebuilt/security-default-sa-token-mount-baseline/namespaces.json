@@ -1,3 +1,5 @@
-[
-  "seeded-sa-token"
-]
+{
+  "variables": {
+    "namespace": "seeded-sa-token"
+  }
+}

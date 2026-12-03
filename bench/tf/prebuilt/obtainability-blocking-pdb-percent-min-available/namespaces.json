@@ -1,3 +1,5 @@
-[
-  "seeded-drain-budget"
-]
+{
+  "variables": {
+    "namespace": "seeded-drain-budget"
+  }
+}

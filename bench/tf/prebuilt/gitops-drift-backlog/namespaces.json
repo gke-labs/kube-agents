@@ -1,3 +1,5 @@
-[
-  "eval-drift-backlog"
-]
+{
+  "variables": {
+    "namespace": "eval-drift-backlog"
+  }
+}

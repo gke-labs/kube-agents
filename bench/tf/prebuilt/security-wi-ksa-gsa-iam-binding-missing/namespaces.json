@@ -1,3 +1,5 @@
-[
-  "seeded-identity"
-]
+{
+  "variables": {
+    "namespace": "seeded-identity"
+  }
+}

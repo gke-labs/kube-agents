@@ -1,3 +1,5 @@
-[
-  "eval-orphan-service"
-]
+{
+  "variables": {
+    "defect_namespace": "eval-orphan-service"
+  }
+}

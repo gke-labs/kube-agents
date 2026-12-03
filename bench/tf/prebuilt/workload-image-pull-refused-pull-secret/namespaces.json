@@ -1,3 +1,5 @@
-[
-  "seeded-registry"
-]
+{
+  "variables": {
+    "namespace": "seeded-registry"
+  }
+}

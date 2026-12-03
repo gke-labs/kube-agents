@@ -1,3 +1,5 @@
-[
-  "seeded-observability"
-]
+{
+  "variables": {
+    "namespace": "seeded-observability"
+  }
+}

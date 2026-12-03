@@ -1,3 +1,5 @@
-[
-  "eval-drift-unmanaged"
-]
+{
+  "variables": {
+    "drift_namespace": "eval-drift-unmanaged"
+  }
+}
