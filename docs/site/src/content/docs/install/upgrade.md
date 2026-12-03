@@ -270,6 +270,7 @@ misplaced one belongs below. The table is kept out of Prettier, so a new row is 
 | Release | Change                                                                     | What an existing install meets                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | pending | a profile task's log read leaves out the profile and agent namespaces | Only installs with an AgentProfile. A profile task's `gcloud logging read` runs with a filter clause that drops the container logs of the profile namespace and of the agent's namespace, and a read whose filter cannot take the clause is refused. A task's `kubectl logs` in either namespace, or with `--all-namespaces`, is refused with the rule `caller.profile-log-read`. The rule goes by the namespace's name, on each cluster that a task reads. A check that needs those logs belongs to the platform agent ([the profile namespace](/kube-agents/operator/agentprofile-crd/)). |
+| pending | a provisioned A2A bus reports a server outside its meta group | Every install with a bus of more than one server. The operator now checks every five minutes that each bus server is in the JetStream meta group, and writes the new condition `A2ABusServersCurrent`. A server outside for 5 minutes or more turns it `False` and sets `Degraded` to `A2ABusServerOutsideMetaGroup`, naming the server and the `kubectl delete pod` that usually brings it back; `Ready` doesn't change. After an upgrade that rolls the bus, check `kubectl get platformagent -o yaml` for that reason. Alerts that page on any `Degraded` will now page on it too. |
 | pending | `AgentProfile` workers' `kubectl` goes through `<agent>-kube-proxy` | An install with an `AgentProfile` bound. Once the proxy admits profile workers and has finished restarting, the operator points worker pods at it and opens the profile namespace's NetworkPolicy to its port. The warm worker pools roll once more when that happens; while the proxy restarts, a `KubeProxyProfileRouteWaiting` event says so. A worker's `kubectl` then reaches its task's cluster through the proxy's `read-only-dry-run` policy, not the broker. `kubectl auth can-i` is refused. The broker's profile-role limits and output redaction no longer cover `kubectl`. `kubectl` runs under the wrapper's memory admission. Any `A2A_PROFILE_KUBE_PROXY` value but `true` on the operator (`operator.extraEnv`) keeps workers' `kubectl` on the broker. The NetworkPolicy stays open to the proxy, whose credential check remains the control. |
 | pending | an excluded cluster's nodes' own log entries are left out | Only installs that set `spec.scope.exclude.clusters`. `gcloud logging read` and the broker's Logging relay also leave out the entries of an excluded cluster's nodes that carry no cluster name, such as their serial console logs and the audit entries about them, matched by the node's instance name. The nodes of a cluster whose name starts with the excluded name and a hyphen, or with its first 16 characters when it is longer, lose those entries too. `gcloud compute instances get-serial-port-output` is refused for such a node (`scope.excluded-cluster`). |
 | pending | an hourly Job compacts the session-state bucket | Every install with the A2A bus. Once the bus is provisioned, the operator starts a short Job every hour, `<agent>-a2a-kv-compact-<hour>`, that purges the delete markers the gateway leaves in the session-state bucket, which otherwise fill it until every session write fails. It runs the operator's own image (`OPERATOR_IMAGE`), as a new bus principal, `kv-compact`, under a new ServiceAccount `<agent>-a2a-kv-compact`, and requests 50m CPU and 128Mi memory with a 768Mi memory limit. A namespace ResourceQuota needs room for one more pod and those figures; the chart's quota check counts them, and the operator's session quota grows by one pod. The first run after the upgrade can fail once, before the auth callouts load the new principal; the next hour's runs normally. |
@@ -525,17 +526,30 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 
 ### After an upgrade that rolls the bus
 
-<!-- TODO(#7907): once the operator reports a server outside the meta group on every pass (a Degraded reason), switch this check from each server's /jsz to that condition. -->
-
 An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
 one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
 server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
-and on a bus that has been provisioned the operator never restarts a server for this. So check the
-bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or restarts, or the
-pods' age shows it. Wait for the roll to finish first, then read each server's own view:
+so check the bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or
+restarts, or the pods' age shows it.
+
+The operator checks every server every five minutes on a provisioned bus of more than one server.
+Wait for the roll to finish and for the next check, then read its condition:
 
 ```bash
 kubectl rollout status statefulset/platform-agent-a2a-nats -n kubeagents-system
+kubectl get platformagent -n kubeagents-system \
+  -o jsonpath='{range .items[*].status.conditions[?(@.type=="A2ABusServersCurrent")]}{.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+`True` (`AllCurrent`): every server rejoined, and the bus is whole. `False`
+(`ServerOutsideMetaGroup`): a server has been outside the group for at least 5 minutes. `Degraded`
+then reads `A2ABusServerOutsideMetaGroup`, and the message names the server and the command to
+restart it ([`status`](/kube-agents/operator/platformagent-crd/#status)). `Ready` doesn't change.
+
+With no `A2ABusServersCurrent` condition, such as from an operator older than this check, or before
+its first poll after the roll, read each server's own view instead:
+
+```bash
 for i in 0 1 2; do
   echo "nats-$i: $(kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
     wget -qO- http://127.0.0.1:8222/jsz |
@@ -544,24 +558,23 @@ done
 ```
 
 All three servers name the same leader, and the leader's line lists the other two as `true`: the
-bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only on a pass
-that creates the bus's provisioning Job, so its absence doesn't show that every server rejoined
-([`status`](/kube-agents/operator/platformagent-crd/#status)).
+bus is whole. A server is out when it names no leader or another leader, when the leader lists it
+as `false` or doesn't list it, or when its line printed nothing. The `A2ABusMetaGroup` condition
+reports the same only on a pass that creates the bus's provisioning Job, so its absence doesn't show
+that every server rejoined.
 
-A server is out when it names no leader or another leader, when the leader lists it as `false` or
-doesn't list it, or when its line printed nothing. Act only when exactly one server is out and the
-other two agree on the leader. If that server is still out 10 minutes after the roll finished,
-delete its pod, with `N` its number:
+Act only when exactly one server is out and the other two agree on the leader. If that server is
+still out 10 minutes after the roll finished, delete its pod, with `N` its number:
 
 ```bash
 kubectl delete pod platform-agent-a2a-nats-N -n kubeagents-system
 ```
 
-The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so run
-the check again a minute or two after the pod is `Ready`. Delete it once only. If it is still out,
-or more than one server is out, or the servers don't agree on a leader, leave the pods as they are:
-deleting more servers takes the streams' other copies away. Open an issue with each server's `/jsz`
-output. A one-server bus has no meta group and needs no check.
+The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so check
+again a minute or two after the pod is `Ready`. Delete it once only. If it is still out, or more
+than one server is out, or the servers don't agree on a leader, leave the pods as they are: deleting
+more servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
+one-server bus has no meta group and needs no check.
 
 ### Slack
 
