@@ -3402,16 +3402,18 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
         self.assertIsNotNone(self.check([self.container({"sleep": {"seconds": 1}})], grace=0))
 
     def test_the_impact_covers_a_zero_grace_period(self):
-        """A grace period of 0 is flagged (any hook truncates), and there the
-        hook gets about a second on a delete (the pod worker raises 0 to 1) or
-        none on a restart after a failed probe (`killContainer` runs it only
-        above 0). The published sentence has to hold for it too."""
+        """A grace period of 0 is flagged (any hook truncates). On a delete,
+        which is every case the Impact names, the hook gets about a second
+        there (the pod worker raises 0 to 1). An in-place restart has no such
+        floor and may use a probe's own grace period, so the published
+        sentence speaks of deletes only."""
         spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
-        self.assertIn("at a grace period of 0", spec.impact)
-        self.assertNotIn("waits for the hook until the grace period runs out", spec.impact)
+        self.assertIn("On a delete", spec.impact)
+        self.assertIn("about a second when it is 0", spec.impact)
+        self.assertNotIn("none on a restart", spec.impact)
 
     def test_the_finding_is_minor_and_names_the_two_second_drain(self):
-        """#7905: the kubelet waits out the grace period on the hook and then
+        """#7905: on a delete the kubelet waits out the grace period on the hook, then
         stops the container inside its two-second minimum window, SIGTERM then
         SIGKILL, so what a truncated hook costs is the drain after SIGTERM, not
         3.13's race. The finding is `minor`, its impact says so, and the SOP's

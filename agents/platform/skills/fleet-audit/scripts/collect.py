@@ -4391,8 +4391,8 @@ _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
     "This container declares a preStop hook that cannot finish inside the grace "
-    "period. The kubelet gives the hook at most the grace period (about a second "
-    "at a grace period of 0, none on a restart after a failed probe), then "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then "
     "sends SIGTERM and SIGKILL about two seconds later, so the process gets about "
     "two seconds to drain. Requests, streams or long polls it is still serving at "
     "that point are cut off on every rollout, node drain and preemption -- and "
@@ -4438,9 +4438,12 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
     kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
     period of 0 the hook still runs for about a second when the pod is deleted
-    (the kubelet's pod worker raises a zero grace period to 1), and is skipped
-    when the kubelet restarts the container after a failed probe (`killContainer`
-    runs the hook only when the grace period is above 0). The hook holds
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes, which is what rollouts, drains and
+    preemption are. The hook holds
     SIGTERM back for the grace period, so 3.13's endpoint race is covered
     wherever the grace period outlasts propagation; what is lost is the
     process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
