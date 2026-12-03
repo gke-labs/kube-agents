@@ -153,11 +153,20 @@ class PlantTest(unittest.TestCase):
             # plant matched this run's finding.
             self.assertEqual(finding["title"], f"{_MARK} authorized-networks Cluster/seeded-c")
 
-    def test_the_carry_asks_the_two_content_rules_the_cases_name(self):
-        """The cases' headers say two rules. A third rule changes what the
-        control's plant can show, and its header with it."""
+    def test_the_carry_asks_the_content_rules_the_cases_name(self):
+        """The cases' headers name these rules: two that can apply to the drift
+        finding, and the Service-owned-rule one that applies only to the
+        networking world-open finding. A new rule changes what the control's
+        plant can show, and its header with it."""
         names = [name for name, _rule in self.audit_report.CARRY_RULES]
-        self.assertEqual(names, [self.audit_report.CARRY_RULE_OTHER_CLUSTER, self.audit_report.CARRY_RULE_OWNER_VALUE])
+        self.assertEqual(
+            names,
+            [
+                self.audit_report.CARRY_RULE_OTHER_CLUSTER,
+                self.audit_report.CARRY_RULE_OWNER_VALUE,
+                self.audit_report.CARRY_RULE_SERVICE_OWNED_RULE,
+            ],
+        )
 
     def fill_the_ring_with_this_weeks_runs(self):
         runs = self.store() / "runs"

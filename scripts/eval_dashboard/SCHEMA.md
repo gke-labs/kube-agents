@@ -234,7 +234,7 @@ layout and are collected from the moment they start running.
       public, and all of it stays behind the run link.
     - `agent_s`, `turn1_s` — **optional, additive**: how long the
       repetition took, in seconds, from the
-      `rep N timing: agent_s=<x> turn1_s=<y>` line `bench-gate case` prints
+      `rep N timing: agent_s=<x> turn1_s=<y> [llm_s=<z>]` line `bench-gate case` prints
       right under the grading line (before any `rep N tokens:`,
       `rep N shape:` or `rep N report:` line), one
       decimal each. `agent_s`
@@ -249,7 +249,12 @@ layout and are collected from the moment they start running.
       without the relay's post, lost an opening POST's reply (the task may have started before the retry), or was lost to infrastructure. The collector consumes the
       line whole, like the report line; it keeps only these two keys, as
       floats, when the value is a finite number above zero, and skips an
-      unknown key or a value that does not parse. Each key is **absent**
+      unknown key or a value that does not parse. `llm_s`, the seconds the
+      model calls of the run's opening turn and workers took
+      (`bench/kube_agents_bench/model_time.py`), can be on the line (a run
+      whose model time was read in full) and is not collected: this data
+      carries no key for it.
+      Each key is **absent**
       when the line did not carry it, when the log has no such line (every
       build graded before it existed), or when the line follows no grading
       line of that repetition: absence means unknown.

@@ -45,14 +45,13 @@ const a2aKVCompactTestPublishBatch = 500
 // The operator's nats.conf, run by an embedded server, the streams
 // provisioned as the script provisions them; the gateway puts and deletes
 // session-state keys the way it does in production, leaving a delete marker
-// per deleted key; then provision runs what `nats kv compact session-state
-// -f` runs (natscli v0.1.5 wraps the legacy nats.KeyValue.PurgeDeletes) as
-// kv-compact, on a connection with the Job's inbox prefix.
+// per deleted key; then the compact runs as kv-compact, on a connection with
+// the Job's inbox prefix.
 //
-// Twice. First at the library's default threshold, which is the one natscli
-// passes: every marker is younger than thirty minutes, so every one survives
-// and the live keys are untouched. Then with the threshold off, which purges
-// every marker. Zero publish or subscription violations for kv-compact across
+// Twice. First kvcompact.Compact at the default threshold, the Job's: every
+// marker is younger than thirty minutes, so every one survives and the live
+// keys are untouched. Then the kv-compact subcommand itself with the
+// threshold off, which purges every marker. Zero publish or subscription violations for kv-compact across
 // both is the grant list being complete.
 //
 // The refusal half is read from the server's log: kv-compact may purge

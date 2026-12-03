@@ -204,9 +204,13 @@ RECORD_CELL_UNKNOWN = "--"
 # caps at the same figure, so the two never disagree about the cut.
 REPORT_EXCERPT_MAX_CHARS = 300
 # The keys of the `rep N timing:` line. The collector
-# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses the same two.
+# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses `agent_s` and `turn1_s`
+# and skips a key it does not know, so `llm_s` (the seconds the model calls
+# of the run's opening turn and workers took, kube_agents_bench.model_time)
+# stays in the build log and is not on the dashboard.
 REP_TIMING_AGENT_KEY = "agent_s"
 REP_TIMING_TURN1_KEY = "turn1_s"
+REP_TIMING_LLM_KEY = "llm_s"
 # The line's precision. A value that rounds to zero at it is left out, as the
 # collector reads `0.0` as unknown.
 REP_TIMING_DECIMALS = 1
@@ -583,11 +587,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
         judged = " ".join(f"{k}={v}" for k, v in sorted(rep.judged.items()))
         print(f"  rep {rep.index}: {rep.outcome} -- {rep.reason}" + (f" [{judged}]" if judged else ""))
         # The agent run's wall clock and its opening chat turn, for the
-        # dashboard's latency rollup. A missing value is left out, and no
-        # line at all when both are. `rep N timing:` does not match `rep N:`.
+        # dashboard's latency rollup, and the seconds the model calls of its
+        # opening turn and workers took, which the dashboard does not collect. A missing value is left out,
+        # and no line at all when all are. `rep N timing:` does not match `rep N:`.
         timing = " ".join(
             f"{key}={value:.{REP_TIMING_DECIMALS}f}"
-            for key, value in ((REP_TIMING_AGENT_KEY, rep.latency), (REP_TIMING_TURN1_KEY, rep.turn1_s))
+            for key, value in (
+                (REP_TIMING_AGENT_KEY, rep.latency),
+                (REP_TIMING_TURN1_KEY, rep.turn1_s),
+                (REP_TIMING_LLM_KEY, rep.llm_s),
+            )
             if value is not None and round(value, REP_TIMING_DECIMALS) > 0
         )
         if timing:

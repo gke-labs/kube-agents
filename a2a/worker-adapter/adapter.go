@@ -25,6 +25,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/askkind"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
@@ -233,8 +234,9 @@ type Config struct {
 	CapabilityOptional bool
 
 	// StopOnWriteRefusal stops the harness at the first definitive write
-	// refusal the broker client recorded in WriteRefusalFile (refusal.go)
-	// and ends the task failed with the refused verb, and the rule where
+	// refusal, or kubectl write attempt, the broker client recorded in
+	// WriteRefusalFile (refusal.go) and ends the task failed with the
+	// refused verb, and the rule where
 	// the reason names one. No tool output is read for it. applyDefaults sets
 	// it for a profile pod (ProfileExecutor) and for a session pod with a
 	// WriteRefusalDir; a test sets it directly.
@@ -1592,7 +1594,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// SIGTERM to the process group, SIGKILL after
 							// KillGrace. The loop still drains its stdout and
 							// reaps it before the terminal below.
-							log.Info("the broker refused a write; stopping the harness",
+							log.Info("a write was refused or attempted and not made; stopping the harness",
 								"task", a.taskID, "rule", refused.rule, "verb", refused.verb)
 							proc.closeStdin()
 							proc.kill(a.cfg.KillGrace)
@@ -1619,7 +1621,11 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						if text := a.scrub(ev.Text); text != "" {
+						// The step line is the result's button, not prose: the
+						// last text block repeats on progress, where a reader
+						// takes its last line, so it goes there without it
+						// (chatanswer.VisibleText), as the result's text does.
+						if text := chatanswer.VisibleText(a.scrub(ev.Text)); text != "" {
 							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
 						}
 					case EventActivity:
@@ -2128,15 +2134,23 @@ func (a *adapter) endRefused(r *writeRefusal) (Result, error) {
 	// failed, not rejected: work ran before the refusal, and rejected means
 	// refused before the start (spec-a2a-payloads.md).
 	state := lib.StateFailed
-	return Result{State: state}, a.finalize(state, writeRefusedReason(r), "")
+	return Result{State: state}, a.finalize(state, writeRefusedReason(r, a.cfg.WriteRefusalDir != ""), "")
 }
 
 // completeWith publishes the deliverable and the completed terminal: the
 // harness's clean result, a delegating turn's one-line result, or a script
 // run's output. The deliverable is scrubbed (publishResult). A result that
-// cannot be published fails the task with the publish error.
+// cannot be published fails the task with the publish error. A script run
+// takes no chat layout (completeWithLayout): its stdout is tool output, not a
+// model answer, so structure read off it would be invented.
 func (a *adapter) completeWith(resultText string) (Result, error) {
-	if err := a.publishResult(resultText); err != nil {
+	return a.completeWithLayout(resultText, true)
+}
+
+// completeWithLayout is completeWith, laying the answer out as a chat
+// message when layout is set.
+func (a *adapter) completeWithLayout(resultText string, layout bool) (Result, error) {
+	if err := a.publishResult(resultText, layout); err != nil {
 		state := lib.StateFailed
 		ferr := a.finalize(state, "reason: bus-publish-failed at result - "+err.Error(), "")
 		return Result{State: state}, ferr
@@ -2354,20 +2368,47 @@ func (a *adapter) scrubParameters(params map[string]string) map[string]string {
 
 // publishResult publishes the deliverable as the result artifact, scrubbed
 // (scrub) and then chunked. Empty output still yields one empty chunk:
-// completed must carry a result artifact (assertion 18).
-func (a *adapter) publishResult(text string) error {
+// completed must carry a result artifact (assertion 18). With layout, the
+// last chunk also carries the answer's kube-agents.chat/v1 message, read off
+// the scrubbed text (chatanswer.ResultPart), so every field it lays out is
+// text the scrub already passed; an answer it can't lay out goes as text
+// alone. A last chunk the bus refuses as too large with it goes out without
+// it: the text is the deliverable (spec-a2a-payloads, "Chat messages", Size).
+func (a *adapter) publishResult(text string, layout bool) error {
 	if a.failClosed() {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	chunks := chunkString(a.scrub(text), resultChunkSize)
+	scrubbed := a.scrub(text)
+	shown := scrubbed
+	var chat []lib.Part
+	if layout {
+		if part, ok := chatanswer.ResultPart(scrubbed); ok {
+			chat = []lib.Part{part}
+		}
+		// The text a person reads carries no step line: the step is the chat
+		// message's button, and a backend that shows the text alone shows no
+		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
+		shown = chatanswer.VisibleOr(scrubbed)
+	}
+	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
+		last := i == len(chunks)-1
+		parts := []lib.Part{{Kind: "text", Text: chunk}}
+		if last {
+			parts = append(parts, chat...)
+		}
 		// Acked: the result is a publish the task cannot end without, so a
 		// chunk whose ack is lost is sent again (publishAcked).
-		if err := a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, []lib.Part{{Kind: "text", Text: chunk}},
-			i > 0, i == len(chunks)-1); err != nil {
+		err := a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts, i > 0, last)
+		var refused *lib.A2AError
+		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
+			a.log.Warn("result too large with its chat message; published as text", "err", err)
+			err = a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts[:1], i > 0, last)
+		}
+		if err != nil {
 			return err
 		}
 	}

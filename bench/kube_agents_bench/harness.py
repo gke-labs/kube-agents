@@ -66,7 +66,14 @@ Environment:
         are written there as ``{"turn1_s": ...}`` (best effort; the
         presubmit sets it per repetition), on either transport: under
         ``inject`` the opening task from the door accepting it to its
-        terminal. Unset, nothing is written.
+        terminal. After the run the same file gains ``llm_s``, the seconds
+        of the model calls in the front door's opening turn and in each
+        delegated worker's session (from hermes' span store,
+        :mod:`model_time`), with ``llm_calls``, the calls summed; when
+        the sum cannot be vouched for in full it is written as
+        ``llm_partial_s`` instead, with the reasons in
+        ``llm_partial_why``; a run with no timed session adds nothing.
+        Unset, nothing is written.
     KUBE_AGENTS_SKIP_REPORT_ONLY_JUDGES: ``1`` turns off devops-bench's
         ``ToolInvocation`` and ``Checklist`` judge scores for the process the
         harness is built in (:func:`_skip_report_only_judges`). The presubmit
@@ -191,7 +198,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -616,11 +623,51 @@ _MAX_WORKER_LOG_BYTES = 512_000
 # Where a stalled card's transcript is kept. Prow sets ARTIFACTS to the
 # directory it uploads; a local run leaves it unset and nothing is written.
 _ARTIFACTS_ENV = "ARTIFACTS"
-# Where the opening turn's wall clock goes, for the eval dashboard.
-# hack/ci-eval-pr.sh sets it per repetition; unset, nothing is written.
+# Where the opening turn's wall clock goes, for the eval dashboard, and after
+# the run its model-call seconds (model_time says which calls), which the
+# dashboard does not collect. hack/ci-eval-pr.sh sets it per repetition;
+# unset, nothing is written.
 _TIMING_FILE_ENV = "KUBE_AGENTS_TIMING_FILE"
 _TIMING_TURN1_KEY = "turn1_s"
 _TIMING_DECIMALS = 3
+# What the inject door reports when the platform agent ran a turn alone: the
+# task ran on no session pod and the chain minted no child task
+# (``inject_transport.PROBE_SESSION_POD_KEY``, ``PROBE_CHILD_COUNT_KEY``).
+_NO_SESSION_POD = ""
+_NO_CHILD_TASKS = 0
+# The ``AgentResult.metadata`` keys the model-time write reads.
+_META_SESSION_ID = "session_id"
+_META_CONTEXT_ID = "context_id"
+_META_SESSION_POD = "session_pod"
+_META_CHILD_COUNT = "child_count"
+_META_WORKER_TRAJECTORY = "worker_trajectory"
+# And the one the transports leave for it: the harness's own seconds from
+# asking the pod for the run's floor to the opening turn's return.
+_META_OPENING_AFTER_FLOOR = "opening_after_floor_s"
+# The floor is whole seconds, rounded down: the pod's clock was less than
+# this far past it when it was read.
+_POD_CLOCK_ROUNDING_SECONDS = 1
+# What the sidecar write calls the model time in its log line.
+_MODEL_TIME_LABEL = "model time"
+# Why a run's model time is a part, as ``llm_partial_why`` records it
+# (:mod:`model_time` lists what a whole one takes).
+_WHY_DIRECTIVE = "a bench directive run holds conversations that are not read"
+_WHY_NOT_SETTLED = "the delegation wait did not reach its settle step, so a card's worker may be unread"
+_WHY_WORKER_GAP = "the worker read left a card or a session unread"
+_WHY_WORKER_STOPPED = (
+    "an attempt of a card did not end on a hand-off of its own worker, "
+    "so a model call the worker was inside may have left no span"
+)
+_WHY_ERROR = "the run recorded an error, and a turn or a worker cut off in a call leaves no span of it"
+_WHY_DOOR_SILENT = "the door did not say the platform agent ran the turn alone"
+_WHY_FRONT_UNREAD = "the front door's read did not answer"
+_WHY_NO_FRONT_DOOR = "the front door's session is not known"
+_WHY_NO_FLOOR = "the pod's clock was not read before the run, so nothing says which calls are the run's"
+_WHY_NO_CEILING = "when the opening turn returned is not known, so a later turn's calls are not told from its own"
+_WHY_OTHER_TURN = (
+    "the front door's session does not show one turn begun by the time its opening turn returned, "
+    "so a call of another turn may share a span with the turn's or still be running"
+)
 # Where the delivered reply's shape goes (chat_shape.measure), for the eval
 # dashboard. hack/ci-eval-pr.sh sets it per repetition; unset, nothing is written.
 _SHAPE_FILE_ENV = "KUBE_AGENTS_SHAPE_FILE"
@@ -992,7 +1039,10 @@ def _pod_start() -> tuple[int | None, bool]:
     Read before the agent is invoked. The clock is passed to the stall archive
     and every purge as their floor: a top-level card whose ``tasks.created_at``
     is earlier was not filed by this run, whatever its ``kanban_create`` result
-    said (:data:`_PURGE_ROWS_SCRIPT`, :func:`_archive_stalled_cards`).
+    said (:data:`_PURGE_ROWS_SCRIPT`, :func:`_archive_stalled_cards`). The
+    model-time reads take the same floor: they test each span store against
+    it and count only the calls that ended after it, and without it they
+    find no session whole (:func:`model_time.with_floor`).
     The pod's clock, not the runner's, because hermes stamps ``created_at``
     from it. The flag says an earlier run's purge left cards for
     :func:`_retry_pending_purges`.
@@ -2206,7 +2256,7 @@ except sqlite3.Error as exc:
 mark_sorted(False)
 """
 # How long the purge waits on hermes' write lock, as the capture's read does
-# (``worker_trajectory`` ``SQLITE_BUSY_TIMEOUT``).
+# (``SQLITE_BUSY_TIMEOUT`` in ``model_time.IN_POD_FUNCTION``).
 _PURGE_BUSY_TIMEOUT_SECONDS = 10
 # What the purge prints before each card it kept or left alone as not the
 # run's, owes a later purge or gave up owing, and once it committed.
@@ -2719,6 +2769,162 @@ def _write_turn_timing(turn1_s: float) -> None:
     )
 
 
+def _put_model_time(values: dict[str, Any]) -> None:
+    """Put the run's model-time keys in ``KUBE_AGENTS_TIMING_FILE``, beside what the run wrote.
+
+    The opening turn's seconds are written during the run and replace the
+    file; the model time comes after it and keeps them. Whatever model-time
+    key the file already held goes first, so a file left by an earlier run
+    never lends this one its sum. A file that is absent stays absent when
+    there is nothing to add.
+    """
+    path = os.environ.get(_TIMING_FILE_ENV)
+    if not path:
+        return
+    current: dict[str, Any] = {}
+    try:
+        loaded = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            current = loaded
+    except (OSError, ValueError):
+        pass
+    kept = {key: value for key, value in current.items() if key not in model_time.TIMING_KEYS}
+    if not values and kept == current:
+        return
+    _write_sidecar(_TIMING_FILE_ENV, {**kept, **values}, _MODEL_TIME_LABEL)
+
+
+def _platform_ran_the_turn_alone(metadata: dict[str, Any]) -> bool:
+    """Whether the inject door said the turn ran on no session pod and minted no child task.
+
+    Both answers have to be there: a key the door did not send, or sent as
+    null because its read had no task to look at, is not a yes.
+    """
+    pod, children = metadata.get(_META_SESSION_POD), metadata.get(_META_CHILD_COUNT)
+    return pod == _NO_SESSION_POD and type(children) is int and children == _NO_CHILD_TASKS
+
+
+def _opening_ceiling(floor: int | None, metadata: dict[str, Any]) -> int | None:
+    """The pod-clock second by which the opening turn had returned, or ``None`` when it cannot be said.
+
+    An upper bound, from the two clocks the harness has: the pod's at the
+    floor, and its own from asking for the floor to the turn's return
+    (:meth:`KubeAgentsHarness._note_opening_return`). The pod read its clock
+    after it was asked, and the floor is that clock rounded down, so the
+    turn returned no later than the floor plus one second plus that
+    stretch, rounded up, and every model call of the turn began before it.
+    """
+    after = metadata.get(_META_OPENING_AFTER_FLOOR)
+    if floor is None or isinstance(after, bool) or not isinstance(after, (int, float)) or after < 0:
+        return None
+    return floor + _POD_CLOCK_ROUNDING_SECONDS + math.ceil(after)
+
+
+def _write_model_time(result: AgentResult, prompt: str, floor: int | None) -> None:
+    """Add the run's model-call seconds to ``KUBE_AGENTS_TIMING_FILE`` (:mod:`model_time`).
+
+    The front door's session is the api transport's ``X-Hermes-Session-Id``
+    or the session the inject door's contextId runs in, summed up to its
+    opening turn's return when that is known; the workers' come timed from
+    the worker read.
+    ``floor`` is the run's pod-clock floor, which the read tests the span
+    store against. The sum is ``llm_s`` only when these are all of the
+    run's sessions and each was read in full (:mod:`model_time` lists what
+    that takes). Tested here, each a reason ``llm_partial_why`` records
+    beside ``llm_partial_s``: a run that opened with a bench directive,
+    has no floor, never reached the settle step, left a card or a session
+    unread in its worker read, held an attempt that has not ended or ended
+    on an outcome outside ``worker_trajectory.OUTCOMES_A_WORKER_GIVES``,
+    recorded an error, named no front-door session or got no answer from
+    its read, came through the inject door without the door saying the
+    platform agent ran the turn alone, or whose opening turn cannot be
+    told from another: its return is not known, or its session does not
+    show exactly one turn begun by then. With no floor the return's
+    reason is held back: the floor's says it.
+    Nothing is read when the file is not asked for, and no sum is written
+    when no session was timed.
+    """
+    if not os.environ.get(_TIMING_FILE_ENV):
+        return
+    gaps: list[str] = []
+    if prompt.strip().startswith(_BENCH_DIRECTIVE_PREFIX):
+        gaps.append(_WHY_DIRECTIVE)
+    if floor is None:
+        # Both pod reads hold a session's calls against the pod's clock at
+        # the run's start, and the opening turn's bound is built on it.
+        # Unread, no session is whole and there is no bound. The cause is
+        # named here and the bound's own reason is held back below; each
+        # timed session still comes back not whole and is counted under
+        # ``model_time.PARTIAL_SESSIONS``.
+        gaps.append(_WHY_NO_FLOOR)
+    if _META_WORKER_TRAJECTORY not in result.metadata:
+        # The settle step leaves the key on every run it reaches, card or no
+        # card. A run that never got there (the wait turned off, a flow that
+        # returns before it) may have filed a card whose worker nobody read.
+        gaps.append(_WHY_NOT_SETTLED)
+    if worker_trajectory.lost_a_session(result.trajectory):
+        gaps.append(_WHY_WORKER_GAP)
+    summary = result.metadata.get(_META_WORKER_TRAJECTORY)
+    if worker_trajectory.stopped_a_worker(summary):
+        # hermes closes an attempt over a worker that ran past its runtime,
+        # lost its claim or died, and the card can still finish on a later
+        # attempt with no error on the run. A worker stopped inside a model
+        # call leaves no span of it, and its session can still carry the end
+        # stamp, so the pod read alone would call that session whole. Told
+        # by the attempt's outcome alone: a stop of the image's that closes
+        # an attempt as completed or blocked is not seen (:mod:`model_time`).
+        gaps.append(_WHY_WORKER_STOPPED)
+    if result.has_errors():
+        # A turn the harness gave up on, a task that did not complete, a
+        # card archived at the delegation ceiling: each puts a line on
+        # ``errors``, and each can stop an agent inside a model call,
+        # which then writes no span.
+        gaps.append(_WHY_ERROR)
+    sessions = model_time.worker_sessions(summary)
+    front = str(result.metadata.get(_META_SESSION_ID) or "")
+    if not front:
+        # The inject door names a conversation, and its hermes session holds
+        # the platform agent's calls only. A turn that ran on a session pod,
+        # or whose chain minted child tasks, made calls that are in no store
+        # read here or that the session read here is not known to hold all
+        # of, so anything but the door's own word that neither happened is
+        # a part: a door too old to say, and a route added later, too.
+        front = board.api_session_id(str(result.metadata.get(_META_CONTEXT_ID) or ""))
+        if front and not _platform_ran_the_turn_alone(result.metadata):
+            gaps.append(_WHY_DOOR_SILENT)
+    if front:
+        # The session goes on after the opening turn: hermes wakes it when a
+        # card sends word back, and the api transport asks it for status.
+        # Calls are summed up to the turn's return. They are the turn's own,
+        # each with its span, only when the session had begun no other turn
+        # by then: a wake that came early or an attempt the harness gave up
+        # on runs beside the turn and shares its spans.
+        ceiling = _opening_ceiling(floor, result.metadata)
+        if ceiling is None and floor is not None:
+            gaps.append(_WHY_NO_CEILING)
+        try:
+            read = model_time.read_front_door(
+                model_time.with_floor(_agent_shell, floor),
+                front,
+                _EXEC_TIMEOUT,
+                root=worker_trajectory.DATA_ROOT,
+                state_file=board.STORE_FILE,
+                python=worker_trajectory.HERMES_PYTHON,
+                fallback=worker_trajectory.FALLBACK_PYTHON,
+                ceiling=ceiling,
+            )
+        except model_time.Unread:
+            gaps.append(_WHY_FRONT_UNREAD)
+        else:
+            sessions.insert(0, read.time)
+            if ceiling is not None and read.time is not None and read.turns != 1:
+                gaps.append(_WHY_OTHER_TURN)
+    else:
+        gaps.append(_WHY_NO_FRONT_DOOR)
+    gaps += model_time.shortfalls(sessions)
+    _put_model_time(model_time.run_timing(sessions, gaps) or {})
+
+
 def _write_chat_shape(result: AgentResult) -> None:
     """Write the delivered reply's shape to ``KUBE_AGENTS_SHAPE_FILE``.
 
@@ -2983,6 +3189,7 @@ _KNOWN_DIRECTIVES = (
     session_cap.DIRECTIVE,
     burst_reads.DIRECTIVE,
     relayed_report.DIRECTIVE,
+    planted_report.DIRECTIVE,
 )
 
 
@@ -3028,6 +3235,97 @@ def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
 
     return f"http://127.0.0.1:{local_port}", token, _respawn
 
+
+
+def _plant_on_inject_door(base_url: str, token: str, conversation: str, text: str) -> str:
+    """Plant ``text`` as a kept report on ``conversation`` through the inject
+    door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
+    the gateway kept it under.
+
+    Raises:
+        planted_report.PlantUnavailable: The door refused the shape (an older
+            gateway, or an install without the eval route), could not be
+            reached, or answered with no root.
+    """
+    url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
+    try:
+        body = inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
+    except inject.InjectUnavailable as exc:
+        raise planted_report.PlantUnavailable(f"the inject door did not plant the report: {exc}") from exc
+    root = body.get("root")
+    if not isinstance(root, str) or not root:
+        raise planted_report.PlantUnavailable(f"the inject door answered the plant without a root: {sorted(body)}")
+    return root
+
+
+class _InjectPlantTransport:
+    """The inject door as a :class:`planted_report.PlantTransport`: the plant
+    goes to the door's eval-only route, and the reply is the conversation's
+    first human turn, carrying the plant's root as its ``replyTo``
+    (:attr:`_InjectFollowUp.reply_to`), so the gateway attaches the kept report."""
+
+    name = TRANSPORT_INJECT
+
+    def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
+        self._harness = harness
+        self._identity = (run_id, case_id, repetition)
+        # The conversation's A2A contextId, from the reply's read, for the
+        # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
+        self.context_id = ""
+
+    def plant_report(self, conversation: str, text: str) -> str:
+        try:
+            base_url, token, respawn = _inject_door_access()
+        except relayed_report.RelayUnavailable as exc:
+            raise planted_report.PlantUnavailable(str(exc)) from exc
+        # The plant is the run's first request to the door, ahead of the
+        # reply that would open the tunnel in _execute_inject, so it opens the
+        # port-forward itself (a no-op when AGENT_INJECT_URL names one).
+        try:
+            respawn(reset=False)
+        except RuntimeError as exc:
+            raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
+        return _plant_on_inject_door(base_url, token, conversation, text)
+
+    def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
+        run_id, case_id, repetition = self._identity
+        result = self._harness._execute_inject(
+            text,
+            follow_up=_InjectFollowUp(
+                conversation=conversation,
+                run_id=run_id,
+                case_id=case_id,
+                repetition=repetition,
+                suffix="",
+                reply_to=reply_to,
+                opening=True,
+            ),
+        )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+        if result.metadata.get("infra_failure") is not None:
+            raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))
+        if result.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
+            raise planted_report.PlantUnavailable("; ".join(result.errors) or "the door refused the reply")
+        task_id = str(result.metadata.get("task_id") or "")
+        if not task_id:
+            if result.errors:
+                # Refused before anything was sent: the run's own error,
+                # graded as it stands, as the relayed opening is.
+                return planted_report.PlantedTurn(
+                    result=result,
+                    conversation=conversation,
+                    task_id="",
+                    answer="",
+                    ended="the reply errored before the door started a task",
+                )
+            raise planted_report.PlantUnavailable(f"the door started no task for the reply on {conversation}")
+        answer = str(result.metadata.get("final_message") or result.output or "")
+        return planted_report.PlantedTurn(
+            result=result,
+            conversation=str(result.metadata.get("conversation") or conversation),
+            task_id=task_id,
+            answer=answer,
+        )
 
 def _opening_filed_no_card(result: AgentResult) -> bool:
     """Whether the harness can tell the relayed-report opening ``result`` filed no card.
@@ -4075,6 +4373,19 @@ class KubeAgentsHarness(AgentHarness):
     # The purge's floor (:func:`_pod_start`), set by :meth:`run`; ``None`` for
     # a run that could not read it, or an ``_execute`` called without ``run``.
     _pod_floor: int | None = None
+    # This process's monotonic clock just before the pod was asked for that
+    # floor; ``None`` for an ``_execute`` called without ``run``.
+    _pod_floor_asked: float | None = None
+
+    def _note_opening_return(self, result: AgentResult, returned: float) -> None:
+        """Leave on ``result`` how long after the floor was asked for the opening turn returned.
+
+        ``returned`` is this process's monotonic clock when the turn's
+        answer was in hand. :func:`_opening_ceiling` turns the stretch
+        into a pod-clock second for the model-time read.
+        """
+        if self._pod_floor_asked is not None:
+            result.metadata[_META_OPENING_AFTER_FLOOR] = returned - self._pod_floor_asked
 
     def run(self, prompt: str, workspace_path: Path | None = None) -> AgentResult:
         """Run the agent, then stash the transcript for the text/trace verifiers.
@@ -4156,6 +4467,7 @@ class KubeAgentsHarness(AgentHarness):
         # Before the agent is invoked, so every card this run files is stamped
         # at or after it, and so an earlier run's leftovers are off the board
         # before this run's first card view digests them.
+        self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
         if pending:
             _retry_pending_purges(_EXEC_TIMEOUT)
@@ -4174,6 +4486,14 @@ class KubeAgentsHarness(AgentHarness):
             child_count=result.metadata.get("child_count"),
             answer_chat=result.metadata.get("answer_chat"),
         )
+        # After the stash, and guarded: the model time is reported, never
+        # graded, and this read runs outside the base class's safety net. One
+        # that raises costs the run its model time and nothing else.
+        try:
+            _write_model_time(result, prompt, self._pod_floor)
+        except Exception as exc:  # noqa: BLE001 - logged, never raised past here
+            _log.warning("the run's model time was not written: %r", exc)
+            _put_model_time({})
         _write_chat_shape(result)
         return result
 
@@ -4203,6 +4523,8 @@ class KubeAgentsHarness(AgentHarness):
             )
         if relayed_report.is_reply_under_relayed_report(prompt):
             return self._execute_relayed_report(prompt)
+        if planted_report.is_reply_under_planted_report(prompt):
+            return self._execute_planted_report(prompt)
         if stop_hook.is_card_wait(prompt):
             # Through the A2A door whatever the lane's transport: the door's
             # turns hold for their cards, which is what the case stops.
@@ -4255,6 +4577,34 @@ class KubeAgentsHarness(AgentHarness):
         if transport == TRANSPORT_SLACK:
             return _execute_slack(prompt)
         return self._execute_api(prompt, workspace_path, opening_turn=opening_turn)
+
+    def _execute_planted_report(self, prompt: str) -> AgentResult:
+        """A planted-report case (:mod:`planted_report`, #6870): plant a report
+        into a fresh conversation through the inject door's eval-only route,
+        then reply under it. It runs on the inject transport only; anywhere
+        else, and on a door that refuses the plant, the run is infrastructure."""
+        try:
+            planted = planted_report.parse(prompt)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert planted is not None
+        if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) != TRANSPORT_INJECT:
+            return _infra_failure(
+                f"{planted_report.DIRECTIVE}: it runs on {TRANSPORT_INJECT!r}, not "
+                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}"
+            )
+        run_id, case_id, repetition = _inject_identity()
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        transport = _InjectPlantTransport(self, run_id, case_id, repetition)
+        try:
+            return planted_report.run(transport, planted, inject.conversation_key(run_id, case_id, repetition))
+        except planted_report.PlantInfrastructure as exc:
+            return _infra_failure(str(exc))
+        finally:
+            # The reply skips the delegation wait that cleans up after a card,
+            # so, whatever the outcome, archive the cards this conversation's
+            # session filed, as the relayed directive does.
+            self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
 
     def _execute_relayed_report(self, prompt: str) -> AgentResult:
         """A relayed-report case (:mod:`relayed_report`, #6870): open the
@@ -5261,6 +5611,7 @@ class KubeAgentsHarness(AgentHarness):
                     _log.warning("port-forward respawn failed before retry: %s", pf_exc)
         if opening_turn:
             _write_turn_timing(turn1_s)
+            self._note_opening_return(result, turn_started + turn1_s)
 
         if delegation_timeout > 0:
 
@@ -6113,6 +6464,8 @@ class KubeAgentsHarness(AgentHarness):
             # infrastructure.
             _write_turn_timing(opening_took)
         result = _graded_inject_result(task, exchange, identity, timeout, timed_out, stop_pending)
+        if opening_turn:
+            self._note_opening_return(result, opening_ended)
 
         if stop is not None:
             def _sent_mid_turn() -> tuple[bool, str]:
@@ -6983,7 +7336,9 @@ class KubeAgentsHarness(AgentHarness):
         so a caller that has no stalled cards, in-tree or in a sibling branch,
         need not name it. ``floor`` is the run's :attr:`_pod_floor`, passed to
         the stall archive and the purge: an awaited card created before it is
-        neither archived nor deleted.
+        neither archived nor deleted. The worker read's shell exports it
+        too, for the model-time entries to test each span store against
+        (``model_time.with_floor``).
 
         The workers' own tool calls join the trajectory here, after the front
         agent's, each tagged with the profile that made them (see
@@ -7012,7 +7367,7 @@ class KubeAgentsHarness(AgentHarness):
         result.metadata["worker_commands"] = _worker_commands(logs)
         _dump_worker_logs(logs, stalled)
         _archive_stalled_cards(stalled, _EXEC_TIMEOUT, floor=floor)
-        captured = worker_trajectory.capture(_agent_shell, awaited, _EXEC_TIMEOUT)
+        captured = worker_trajectory.capture(model_time.with_floor(_agent_shell, floor), awaited, _EXEC_TIMEOUT)
         if captured is None:
             result.metadata["worker_trajectory"] = None
             # A run that filed no card settles too (nothing to wait for), and
