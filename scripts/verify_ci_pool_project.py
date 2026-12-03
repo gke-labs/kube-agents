@@ -333,7 +333,7 @@ REPAIR_CALENDAR_MODE_ROLE = (
     "gcloud iam roles undelete {role_id} --project={project_id} >/dev/null 2>&1; "
     "gcloud iam roles describe {role_id} --project={project_id} >/dev/null 2>&1 "
     "|| gcloud iam roles create {role_id} --project={project_id} "
-    '--title="Calendar Mode Advice (read-only)" --permissions={permission} --stage=GA; '
+    '--title="{title}" --permissions={permission} --stage=GA; '
     "gcloud iam roles update {role_id} --project={project_id} --stage=GA --permissions={permission} >/dev/null; "
     'gcloud projects add-iam-policy-binding {project_id} --member="{member}" --role={role} '
     "# docs/ci-pool-projects.md section 3"
@@ -635,6 +635,15 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_AP
 FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
 FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
+# The two roles the reconciler holds for its requirements backfill and not for
+# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
+# platform GSA's calendar-mode advice role and enabling a required API. Like
+# the gkehub grant, only the reconcile uses them, so a leased run passes
+# without them; unlike it, the fleet's re-apply does too, and only the
+# backfill warns.
+FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -1231,9 +1240,16 @@ FLEET_RECONCILER_ROLES = {
     # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
+    # iam.roleAdmin and serviceusage.serviceUsageAdmin
+    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
+    # requirements backfill creates the platform GSA's calendar-mode advice
+    # role and enables a REQUIRED_APIS entry a registered project lacks;
+    # projectIamAdmin binds, and does neither.
+    "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
+    "roles/serviceusage.serviceUsageAdmin",
     "roles/serviceusage.serviceUsageConsumer",
 }
 # On gs://<project>-tf-state, where the fleet's state lives beside the host
@@ -1296,11 +1312,16 @@ PLATFORM_GSA_ROLES = {
 # calendar-mode`, which no viewer role authorizes: without it the agent under
 # test blocks on the permission and the case fails every night on a credential
 # rather than on the agent's reasoning (#1833). A project provisioned before
-# the switch existed reports it missing here, with the hand repair below, since
-# section 8 of docs/ci-pool-projects.md forbids re-running the provisioning.
+# the switch existed reports it missing here; the reconcile's requirements
+# backfill creates and binds it on its next pass, and the hand repair below
+# does the same sooner, since section 8 of docs/ci-pool-projects.md forbids
+# re-running the provisioning.
 PLATFORM_GSA_CALENDAR_MODE_ROLE_ID = "kubeAgentsCalendarModeAdvice"
 PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE = "projects/{project_id}/roles/" + PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
 PLATFORM_GSA_CALENDAR_MODE_PERMISSION = "compute.advice.calendarMode"
+# The title the role is created with, here and by the reconcile's backfill;
+# the kube-agents-iam module gives the role it creates the same one.
+PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE = "Calendar Mode Advice (read-only)"
 
 
 class Finding:
@@ -2113,14 +2134,18 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                 details.append(
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
-                    "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
-                    f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
+                    + (
+                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
+                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
+                        else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
+                    )
+                    + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
                     f"on the state bucket and {FLEET_RECONCILER_BUCKET_ROLE} under its {FLEET_RECONCILER_STATE_PREFIX} "
                     "prefix, which this check does not read"
                 )
                 for role in sorted(reconciler_missing):
                     findings.append(Finding(
-                        f"iam/fleet-reconciler/missing/{role}",
+                        FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role),
                         f"The seeded-fleet reconciler is missing {role} on {project_id}",
                         _project_binding(project_id, FLEET_RECONCILER_MEMBER, role),
                     ))
@@ -2168,6 +2193,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     if role == calendar_mode_role:
                         finding_id = FINDING_PLATFORM_CALENDAR_MODE_ROLE
                         repair = REPAIR_CALENDAR_MODE_ROLE.format(
+                            title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
                             role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
                             project_id=project_id,
                             permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
@@ -2352,6 +2378,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     FINDING_PLATFORM_CALENDAR_MODE_ROLE,
                     f"{calendar_mode_role} on {project_id} is bound but cannot be read",
                     REPAIR_CALENDAR_MODE_ROLE.format(
+                        title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
                         role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
                         project_id=project_id,
                         permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
