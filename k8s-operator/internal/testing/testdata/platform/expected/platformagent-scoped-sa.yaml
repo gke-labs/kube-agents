@@ -3277,7 +3277,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "d6a342423e76b1d2",
+      "version": "6af9655c223e4909",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3331,6 +3331,24 @@ data:
             "subscribe": [
               "a2a.topics.>",
               "_INBOX.provision.>"
+            ]
+          }
+        },
+        {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-kv-compact",
+          "user": "kv-compact",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "$JS.API.STREAM.INFO.KV_session-state",
+              "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+              "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+              "$JS.FC.KV_session-state.>",
+              "$JS.API.STREAM.PURGE.KV_session-state",
+              "_INBOX.kv-compact.>"
+            ],
+            "subscribe": [
+              "_INBOX.kv-compact.>"
             ]
           }
         },
@@ -3505,7 +3523,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: d6a342423e76b1d2
+    kubeagents.x-k8s.io/a2a-authmap-version: 6af9655c223e4909
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3551,6 +3569,25 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
   name: platformagent-a2a-provision
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: kv-compact
+  name: platformagent-a2a-kv-compact
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -5194,6 +5231,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: kv-compact
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: bus-migration
         - podSelector:
             matchLabels:
@@ -5826,7 +5867,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "40"
+    pods: "41"
 status: {}
 ---
 apiVersion: v1

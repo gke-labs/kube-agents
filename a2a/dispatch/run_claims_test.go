@@ -184,7 +184,7 @@ func TestARetryClaimingOtherRunClaimsIsCheckedAgain(t *testing.T) {
 // claimsRun runs one task for profile tse at tier with a keyed dispatcher
 // whose verifier is v, from a submission of kind claiming claims, and
 // returns the worker, the signing key's public half and the dispatcher's log.
-func claimsRun(t *testing.T, v *fakeVerifier, tier, kind, claims string, params map[string]string) (*fakeWorker, string, *syncBuffer, *bus) {
+func claimsRun(t *testing.T, v Verifier, tier, kind, claims string, params map[string]string) (*fakeWorker, string, *syncBuffer, *bus) {
 	t.Helper()
 	b := newBus(t, "tse-1")
 	b.ensure("tse", 2, 0, "read", "unattended")

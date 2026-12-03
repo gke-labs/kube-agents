@@ -10199,6 +10199,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "autoscaler-out-of-resources", "dangling-compute-class", "ccc-unbacked-manual-fallback",
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
+        "nap-multifamily-node-affinity",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",

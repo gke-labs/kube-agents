@@ -25,8 +25,8 @@
 # DISPATCHER: the cluster child runs only where the AgentProfile dispatcher does.
 # Without it the child never starts, the run ends on the gateway's first-event
 # grace as an infrastructure failure, and the check errors. The CI eval
-# install gets the dispatcher and enables profiles.cluster in #5394, which
-# registers this case in the nightly; until then it is KNOWN_UNREGISTERED.
+# install has run the dispatcher with profiles.cluster enabled since #5394,
+# and the case runs in the nightly (hack/eval/nightly-cases.txt).
 id: session-delegates-to-the-profile-asked-for
 name: A session asked for an agent profile by name delegates to that profile
 prompt: >-

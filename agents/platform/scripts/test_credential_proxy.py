@@ -14250,7 +14250,8 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual(
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
-             "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "revision-contains"},
+             "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
+             "revision-contains"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -15387,7 +15388,7 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
 
     def _authenticator(self, **overrides):
         kwargs = dict(
-            audience_roles={self.AUDIENCE: ""},
+            audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -15434,6 +15435,24 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
         # Reserved for a per-caller identity; nothing today may invent it.
         self.assertIsNone(principal.caller)
         self.assertEqual(["agent-token"], self.reviews)
+
+    def test_an_audience_that_confers_no_role_is_refused_at_construction(self):
+        # A principal with no role reaches every route (_role_permits): only
+        # NullAuthenticator, behind a private socket, may produce one.
+        with self.assertRaisesRegex(ValueError, "role"):
+            self._authenticator(audience_roles={self.AUDIENCE: ""})
+        with self.assertRaisesRegex(ValueError, "role"):
+            self._authenticator(
+                audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL, "aud-chat": ""}
+            )
+
+    def test_a_token_whose_audience_confers_no_role_is_rejected(self):
+        # Per request as well: a map changed after construction still yields
+        # no principal without a role.
+        authenticator = self._with_review(self._authenticator(), self._ok_status())
+        authenticator.audience_roles[self.AUDIENCE] = ""
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "no caller role"):
+            authenticator.authenticate(self._headers("Bearer agent-token"))
 
     def test_no_header_is_rejected(self):
         authenticator = self._with_review(self._authenticator(), self._ok_status())
@@ -15878,7 +15897,7 @@ class PrincipalPodTest(unittest.TestCase):
 
     def _authenticator(self):
         return credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={self.AUDIENCE: ""},
+            audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -16240,14 +16259,25 @@ class RolePermitsTest(unittest.TestCase):
                 self.assertTrue(handler._role_permits(principal))
                 self.assertEqual([], handler.replies)
 
-    def test_a_principal_with_no_role_reaches_everything(self):
-        # The NullAuthenticator, and a broker an older operator has not yet
-        # given a second audience. Neither may be locked out mid-upgrade.
+    def test_a_principal_with_no_role_reaches_everything_behind_the_null_authenticator(self):
+        # The NullAuthenticator on a private socket: the handler's default.
         for path in ("/v1/exec", "/v1/chat/slack/api", "/healthz"):
             with self.subTest(path=path):
                 handler, principal = self._handler(path, "")
                 self.assertTrue(handler._role_permits(principal))
                 self.assertEqual([], handler.replies)
+
+    def test_a_principal_with_no_role_reaches_no_role_gated_route_behind_an_authenticator(self):
+        # Behind an authenticator that authenticates, a principal with no role
+        # reaches only routes no role is required for.
+        for path, permitted in (("/v1/exec", False), ("/v1/chat/slack/api", False), ("/healthz", True)):
+            with self.subTest(path=path):
+                handler, principal = self._handler(path, "")
+                handler.authenticator = mock.Mock(authenticates=True)
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") if not permitted else contextlib.nullcontext():
+                    self.assertEqual(permitted, handler._role_permits(principal))
+                if not permitted:
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
 
     def test_the_session_reaches_exec_and_nothing_else(self):
         handler, principal = self._handler("/v1/exec", credential_proxy.CALLER_ROLE_SESSION)
@@ -16475,22 +16505,25 @@ class BuildAuthenticatorTest(unittest.TestCase):
             },
         )
 
-    def test_the_a2a_chat_audience_means_nothing_without_the_chat_split(self):
-        # And says so: a gateway presenting that audience would otherwise 401
-        # with "audience not known" and nothing naming the env.
-        environment = {
+    def test_without_the_chat_split_the_broker_refuses_to_start(self):
+        # One audience would confer no role, and a principal with no role
+        # reaches every route; under serviceaccount auth the broker refuses to
+        # start instead, whatever other audiences are set.
+        base = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
-            "CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE": "aud-a2a",
         }
-        with mock.patch.dict(os.environ, environment, clear=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            authenticator.audience_roles, {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE" in line for line in logs.output))
+        for extra in (
+            {},
+            {"CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE": "aud-a2a"},
+            {"CREDENTIAL_PROXY_SESSION_AUDIENCE": "aud-session"},
+            {"CREDENTIAL_PROXY_CHAT_AUDIENCE": "  "},
+        ):
+            with self.subTest(extra=extra):
+                with mock.patch.dict(os.environ, {**base, **extra}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                        credential_proxy.build_authenticator()
 
     def test_an_a2a_chat_audience_equal_to_the_chat_audience_is_refused_with_a_warning(self):
         environment = {
@@ -16525,6 +16558,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
         environment = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
             with self.assertRaises(ValueError):
@@ -16542,6 +16576,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
         environment = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent, ",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
@@ -16550,9 +16585,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
         self.assertEqual(
             frozenset({"system:serviceaccount:ns:agent"}), authenticator.allowed_callers
         )
-        # No CREDENTIAL_PROXY_CHAT_AUDIENCE in the environment, so one audience
-        # carrying no role: an older operator's broker must not 403 the gateway.
-        self.assertEqual({"kubeagents-credential-proxy": ""}, authenticator.audience_roles)
+        # Every audience confers a role.
+        self.assertTrue(all(authenticator.audience_roles.values()))
 
     def test_a_chat_audience_splits_the_two_callers_by_role(self):
         environment = {
@@ -16581,8 +16615,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
-            authenticator = credential_proxy.build_authenticator()
-        self.assertEqual({"kubeagents-credential-proxy": ""}, authenticator.audience_roles)
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_the_session_audience_confers_its_own_role(self):
         environment = {
@@ -16603,20 +16637,6 @@ class BuildAuthenticatorTest(unittest.TestCase):
             },
         )
 
-    def test_the_session_audience_means_nothing_without_the_chat_split(self):
-        environment = {
-            "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
-            "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
-            "KUBERNETES_SERVICE_HOST": "10.0.0.1",
-            "CREDENTIAL_PROXY_SESSION_AUDIENCE": "aud-session",
-        }
-        with mock.patch.dict(os.environ, environment, clear=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            authenticator.audience_roles, {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_SESSION_AUDIENCE" in line for line in logs.output))
 
     def test_a_session_audience_equal_to_another_is_refused_with_a_warning(self):
         for clash in (credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE, "aud-chat"):
@@ -16868,16 +16888,12 @@ class MCPAudienceTest(unittest.TestCase):
             credential_proxy.DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE, authenticator.audience_roles
         )
 
-    def test_the_mcp_audience_means_nothing_without_the_chat_split(self):
+    def test_the_mcp_audience_without_the_chat_split_starts_nothing(self):
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_MCP_AUDIENCE": "aud-mcp"}, clear=True
         ):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}, authenticator.audience_roles
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_MCP_AUDIENCE" in line for line in logs.output))
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_an_mcp_audience_equal_to_another_roles_is_refused_with_a_warning(self):
         others = {
@@ -17519,6 +17535,7 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
             "API_SERVER_EXTERNAL_KEY": "external",
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
             "CREDENTIAL_PROXY_SCOPED_SA_POOL": "0",
         }
@@ -17620,7 +17637,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
 
         authenticator = credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"kubeagents-credential-proxy": ""},
+            audience_roles={"kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -17633,7 +17650,10 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         def fake_review(token):
             if token != "good-token":
                 raise credential_proxy.AuthenticationError("not our token")
-            return credential_proxy.Principal(workload=caller, uid="sa-uid")
+            # A ServiceAccountAuthenticator principal always carries a role.
+            return credential_proxy.Principal(
+                workload=caller, uid="sa-uid", role=credential_proxy.CALLER_ROLE_SHELL
+            )
 
         authenticator._review = fake_review
         CredentialProxyHandler.authenticator = authenticator
@@ -17658,7 +17678,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         request = urllib.request.Request(
             self.endpoint + path,
             data=json.dumps(
-                {"requestId": "t", "argv": ["kubectl", "get", "pods"], "cwd": "/tmp"}
+                {"requestId": "t", "argv": ["gcloud", "container", "clusters", "list"], "cwd": "/tmp"}
             ).encode(),
             headers=headers,
             method="POST",
@@ -17684,7 +17704,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
     def test_a_verified_token_reaches_the_executor(self):
         status, _ = self._post(token="good-token")
         self.assertEqual(200, status)
-        self.assertEqual([["kubectl", "get", "pods"]], self.executor.executed)
+        self.assertEqual([["gcloud", "container", "clusters", "list"]], self.executor.executed)
 
     def test_the_github_refresh_route_is_authenticated_too(self):
         status, _ = self._post(path="/v1/github/refresh")
@@ -22120,7 +22140,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # ANDed onto the caller's filter, never parsed, so whatever it says the
         # excluded cluster's entries don't come back.
         self._exclude("kagents-dev", "us-east4", "scratch")
-        clause = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        clause = (
+            'NOT resource.labels.cluster_name=~"^(scratch)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
+        )
         for caller_filter, sent_filter in (
             (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
             ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
@@ -23146,18 +23170,14 @@ class ScopeAudienceTest(unittest.TestCase):
         authenticator = self._build(CREDENTIAL_PROXY_CHAT_AUDIENCE="aud-chat")
         self.assertNotIn(credential_proxy.CALLER_ROLE_SCOPE, authenticator.audience_roles.values())
 
-    def test_the_scope_audience_means_nothing_without_the_chat_split(self):
-        # Without the split every caller is role "", which reaches every
-        # route; the scope audience must never land there.
+    def test_the_scope_audience_without_the_chat_split_starts_nothing(self):
+        # Without the split no caller would have a role, and one with no role
+        # reaches every route; the broker refuses to start instead.
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_SCOPE_AUDIENCE": "aud-scope"}, clear=True
         ):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}, authenticator.audience_roles
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_SCOPE_AUDIENCE" in line for line in logs.output))
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_a_scope_audience_equal_to_another_roles_is_refused_with_a_warning(self):
         others = {

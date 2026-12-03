@@ -1054,7 +1054,7 @@ a2aBus:
       tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5"
+      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -1670,6 +1670,54 @@ platformAgent:
     # entry for it fails the render while this key is set. The site's chatops
     # page, "One incident per workload", has the rules.
     incidentWorkloadDedupSeconds: 3600
+    # Earned Autonomy pilot preset. When enabled is true, expands into
+    # KUBEAGENTS_* entries in spec.deployment.env so a pilot does not have to
+    # set the raw switches by hand:
+    #
+    #   KUBEAGENTS_DIAL="on"
+    #   KUBEAGENTS_POST_MERGE_CHECK="report"
+    #   KUBEAGENTS_AUTOMERGE="<mode>"              # "practice" (default) or "on"
+    #   KUBEAGENTS_DIAL_ADMINS="<admins joined>"   # emitted only when admins is non-empty
+    #   KUBEAGENTS_AUTOMERGE_MAX_RISK="<maxRisk>"  # emitted only when maxRisk is non-empty
+    #
+    # Leave enabled false (the default) to render no entries. Multi-project
+    # fleets that also need GKE_PROJECTS for clusters/<cluster>/ environment
+    # resolution keep setting GKE_PROJECTS in env above.
+    #
+    # admins takes Slack member IDs (U... or W..., matching ^[UW][A-Z0-9]{2,20}$).
+    # Emails and display names are rejected. Leaving admins empty omits
+    # KUBEAGENTS_DIAL_ADMINS, so the operator pins it empty and the Slack Home
+    # tab dial panel stays read-only for everyone.
+    #
+    # mode selects KUBEAGENTS_AUTOMERGE: "practice" marks qualifying pull
+    # requests with kube-agents:would-auto-merge and performs no unattended
+    # merges; "on" enables auto-merge signals for your merge pipeline. Quote
+    # "on" and "off" in YAML files so YAML 1.1 parsers do not read them as
+    # booleans.
+    #
+    # maxRisk optionally sets KUBEAGENTS_AUTOMERGE_MAX_RISK ("", "off", "low",
+    # or "medium"). Empty (the default) omits the variable; "off" emits "off".
+    # The credential broker treats both unset and "off" as disabling risk-tier
+    # auto-merge even when mode is "on".
+    #
+    # An explicit entry with the same name in env above wins over the preset
+    # without creating duplicate env names. For KUBEAGENTS_DIAL,
+    # KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+    # non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+    # while enabled is true, because the operator forwards only literal values
+    # to the agent pod's managed .env and the shell sandbox. For
+    # KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides the preset
+    # because the credential broker receives valueFrom entries.
+    #
+    # Changing KUBEAGENTS_DIAL, KUBEAGENTS_POST_MERGE_CHECK, or
+    # KUBEAGENTS_AUTOMERGE rolls the agent, sandbox, and credential-broker
+    # pods; KUBEAGENTS_AUTOMERGE_MAX_RISK applies to the credential-broker pod,
+    # and KUBEAGENTS_DIAL_ADMINS applies to the agent pod.
+    autonomyPilot:
+      enabled: false
+      admins: []
+      mode: practice
+      maxRisk: ""
     # The credential-proxy container's requests and limits, forwarded to the CR as
     # spec.deployment.credentialProxy.resources when any key is set. Each key
     # merges over the operator's defaults (500m CPU and 1Gi requests, or 2 CPU
@@ -2020,7 +2068,7 @@ platformAgent:
   # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
   # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
   # A2A gateway, the Teams inbound receiver and kube-proxy, and this chart sets
-  # them on LiteLLM. The agent container and the GitHub token minter get none.
+  # them on LiteLLM and the GitHub token minter. The agent container gets none.
   # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
   # names, the metadata server and the Kubernetes API address, and on LiteLLM
   # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
@@ -2030,7 +2078,9 @@ platformAgent:
   # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
   # name a host, so the egress policies of the A2A gateway, the Teams inbound
   # receiver and LiteLLM reach a proxy on a private address only through these
-  # rules (the policies of the broker and kube-proxy limit no egress). A proxy
+  # rules (the policies of the broker and kube-proxy limit no egress). The
+  # token minter's policy, which this chart renders, gains the same rules as
+  # written; the values schema holds egress to the PlatformAgent's rules. A proxy
   # needs the operator and the PlatformAgent enabled, which manage LiteLLM's
   # policy, unless litellm.networkPolicy is off. A proxy URL
   # carries no credentials. Empty, the default, sets nothing; literal proxy
@@ -2044,7 +2094,8 @@ platformAgent:
   # holds that CA's private key can read and change those requests. It needs
   # httpsProxy. A pod reads the bundle when it starts: restart the credential
   # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
-  # kube-proxy and LiteLLM after creating or changing the Secret.
+  # kube-proxy, LiteLLM and the token minter after creating or changing the
+  # Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
@@ -2235,7 +2286,9 @@ platformAgent:
       # Bot Framework user IDs (from.id). An inbound Teams activity carries no UPN or email.
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
-      # Set to true to allow any authenticated user in the tenant to interact with the bot.
+      # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
+      # The check is on the conversation's tenant, not each sender's: in a shared channel or a
+      # group chat a member of another organization is admitted too.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
