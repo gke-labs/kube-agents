@@ -48,6 +48,9 @@ if len(args) < 3 or args[0] != "template":
 
 chart_dir = Path(args[2])
 namespace = "default"
+is_upgrade = False
+kube_version = ""
+skip_schema_validation = False
 values_paths = []
 i = 3
 while i < len(args):
@@ -57,6 +60,15 @@ while i < len(args):
     elif args[i] == "--values" and i + 1 < len(args):
         values_paths.append(Path(args[i + 1]))
         i += 2
+    elif args[i] == "--kube-version" and i + 1 < len(args):
+        kube_version = args[i + 1]
+        i += 2
+    elif args[i] == "--is-upgrade":
+        is_upgrade = True
+        i += 1
+    elif args[i] == "--skip-schema-validation":
+        skip_schema_validation = True
+        i += 1
     else:
         i += 1
 
@@ -178,12 +190,23 @@ tmpl_file = chart_dir / "templates" / "deployment.yaml"
 if tmpl_file.is_file() and "FORCE_HOST_NET_WHEN_PROD" in tmpl_file.read_text(encoding="utf-8"):
     tmpl_marker = "force_prod_hostnet"
 
+if merged.get("requireSkipSchema") and not skip_schema_validation:
+    sys.stderr.write("missing --skip-schema-validation\\n")
+    sys.exit(4)
+if merged.get("varyOnUpgrade") and is_upgrade:
+    merged["hostNetwork"] = True
+if merged.get("varyOnKubeVersion") and kube_version == "1.25.0":
+    merged["hostNetwork"] = True
+
 replicas = int(merged.get("replicas", 2))
 tag = str(merged.get("imageTag", "1.0.0"))
 host_net = bool(merged.get("hostNetwork", False))
 if tmpl_marker == "force_prod_hostnet" and merged.get("env") == "prod":
     host_net = True
-ns = str(merged.get("namespace", namespace))
+if merged.get("useReleaseNamespace"):
+    ns = namespace
+else:
+    ns = str(merged.get("namespace", namespace))
 
 doc = {
     "apiVersion": "apps/v1",
@@ -450,7 +473,7 @@ class HelmClassifierEndToEndTests(unittest.TestCase):
         self._td = tempfile.TemporaryDirectory()
         self.td = Path(self._td.name)
         self.fake_helm = _write_fake_helm(self.td)
-        self.server = hrs.make_server("127.0.0.1", 0, helm_bin=self.fake_helm, timeout_seconds=5.0)
+        self.server = hrs.make_server("127.0.0.1", 0, helm_bin=self.fake_helm, timeout_seconds=15.0)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -887,10 +910,10 @@ class HelmSecurityRegressionTests(unittest.TestCase):
                 },
             ),
             (
-                "release_var_assignment",
+                "release_var_assignment_conditional",
                 {
                     "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
-                    "chart/templates/d.yaml": b"{{- $ns := .Release.Namespace }}x\n",
+                    "chart/templates/d.yaml": b"{{- $ns := .Release.Namespace }}{{- if eq $ns \"prod\" }}x{{- end }}\n",
                 },
             ),
             (
@@ -1745,6 +1768,680 @@ class HelmBrokerStaleBaseTests(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_kustomize_only_passthrough_not_stale_and_root_chart_full_tree_staleness(self) -> None:
+        """Verify Kustomize-only PRs stay unaffected when Helm is off, and root charts trigger full-tree staleness."""
+        import test_risk_classifier_broker as trcb
+        import vcs_broker
+
+        # 1. Kustomize-only PR with KUBEAGENTS_HELM_RENDERER_URL unset: advancing main with an
+        # unrelated kustomization.yaml or a ConfigMap mentioning "Application" must NOT be stale_base.
+        harness = trcb.RiskBrokerIntegrationTests("test_stale_base_same_file_modification_withholds_automerge")
+        harness.setUp()
+        try:
+            kust_files = {
+                "apps/base/deployment.yaml": (
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: dev\n"
+                    "spec:\n  replicas: 2\n  selector:\n    matchLabels:\n      app: web\n"
+                    "  template:\n    metadata:\n      labels:\n        app: web\n"
+                    "    spec:\n      containers:\n        - name: web\n          image: gcr.io/example/web:1.0.0\n"
+                ),
+                "apps/base/kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - deployment.yaml\n",
+                "apps/overlays/dev/kustomization.yaml": (
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+                    "resources:\n  - ../../base\n"
+                    "images:\n  - name: gcr.io/example/web\n    newTag: '1.0.0'\n"
+                ),
+            }
+            for rel, content in kust_files.items():
+                p = harness.work / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            _git(harness.work, "add", "-A")
+            _git(harness.work, "commit", "-q", "-m", "add kustomize app")
+            _git(harness.work, "push", "-q", "origin", "main")
+            base_main = _git(harness.work, "rev-parse", "HEAD")
+
+            pr_sha = harness._push_branch(
+                "platform-agent/kust-dev-bump",
+                {
+                    "apps/overlays/dev/kustomization.yaml": (
+                        "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+                        "resources:\n  - ../../base\n"
+                        "images:\n  - name: gcr.io/example/web\n    newTag: '1.0.1'\n"
+                    )
+                },
+            )
+            harness.forge.proposals[911] = {
+                "number": 911,
+                "state": "open",
+                "author": "kube-agents-bot",
+                "source": "platform-agent/kust-dev-bump",
+                "sourceRepo": "acme/infra",
+                "sourceRevision": pr_sha,
+                "target": "main",
+                "labels": [],
+            }
+
+            for rel, content in [
+                (
+                    "unrelated/kustomization.yaml",
+                    "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: []\n",
+                ),
+                (
+                    "unrelated/cm.yaml",
+                    "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes\n  namespace: dev\ndata:\n  msg: Application started\n",
+                ),
+            ]:
+                with self.subTest(unrelated_main_change=rel):
+                    _git(harness.work, "checkout", "-q", "main")
+                    _git(harness.work, "reset", "--hard", "-q", base_main)
+                    p = harness.work / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+                    _git(harness.work, "add", "-A")
+                    _git(harness.work, "commit", "-q", "-m", f"add {rel}")
+                    _git(harness.work, "push", "-q", "--force", "origin", "main")
+                    harness.forge.proposals[911]["labels"] = []
+                    broker = harness._make_broker(switch="on")
+                    env_clean = {k: v for k, v in os.environ.items() if k != HELM_RENDERER_URL_ENV}
+                    with (
+                        mock.patch.dict(os.environ, env_clean, clear=True),
+                        mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                    ):
+                        res = harness._risk_label(broker, 911)
+                    self.assertEqual(res["risk_level"], "low", res)
+                    self.assertFalse(res["stale_base"], (rel, res))
+        finally:
+            harness.tearDown()
+
+        # 2. Root chart (`Chart.yaml` at repo root): advancing main on ANY unrelated non-YAML file
+        # MUST trigger full-tree staleness (`stale_base=True`).
+        with tempfile.TemporaryDirectory() as td:
+            fake_helm = _write_fake_helm(Path(td))
+            srv = hrs.make_server("127.0.0.1", 0, helm_bin=fake_helm, timeout_seconds=15.0)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            url = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                harness2 = trcb.RiskBrokerIntegrationTests("test_stale_base_same_file_modification_withholds_automerge")
+                harness2.setUp()
+                try:
+                    # Clean pre-existing harness manifests so the repo is a clean root-level chart.
+                    for existing in list(harness2.work.iterdir()):
+                        if existing.name == ".git":
+                            continue
+                        if existing.is_dir():
+                            shutil.rmtree(existing)
+                        else:
+                            existing.unlink()
+                    root_chart = {
+                        "Chart.yaml": "apiVersion: v2\nname: rootweb\nversion: 0.1.0\n",
+                        "values.yaml": "namespace: dev\nreplicas: 2\nimageTag: '1.0.0'\nhostNetwork: false\n",
+                        "values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 2\n",
+                        "templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL,
+                    }
+                    for rel, content in root_chart.items():
+                        p = harness2.work / rel
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(content, encoding="utf-8")
+                    _git(harness2.work, "add", "-A")
+                    _git(harness2.work, "commit", "-q", "-m", "add root helm chart")
+                    _git(harness2.work, "push", "-q", "origin", "main")
+                    base_root = _git(harness2.work, "rev-parse", "HEAD")
+
+                    pr_sha_r = harness2._push_branch(
+                        "platform-agent/root-helm-bump",
+                        {"values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"},
+                    )
+                    harness2.forge.proposals[912] = {
+                        "number": 912,
+                        "state": "open",
+                        "author": "kube-agents-bot",
+                        "source": "platform-agent/root-helm-bump",
+                        "sourceRepo": "acme/infra",
+                        "sourceRevision": pr_sha_r,
+                        "target": "main",
+                        "labels": [],
+                    }
+                    _git(harness2.work, "checkout", "-q", "main")
+                    _git(harness2.work, "reset", "--hard", "-q", base_root)
+                    (harness2.work / "docs").mkdir(parents=True, exist_ok=True)
+                    (harness2.work / "docs" / "notes.txt").write_text("unrelated note\n", encoding="utf-8")
+                    _git(harness2.work, "add", "-A")
+                    _git(harness2.work, "commit", "-q", "-m", "unrelated non-yaml on main")
+                    _git(harness2.work, "push", "-q", "--force", "origin", "main")
+                    broker2 = harness2._make_broker(switch="on")
+                    with (
+                        mock.patch.dict(os.environ, {HELM_RENDERER_URL_ENV: url}),
+                        mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True),
+                    ):
+                        res2 = harness2._risk_label(broker2, 912)
+                    self.assertEqual(res2["risk_level"], "low", res2)
+                    self.assertTrue(res2["stale_base"], res2)
+                finally:
+                    harness2.tearDown()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+class HelmReviewRegressionAndMutantTests(unittest.TestCase):
+    """Targeted regression tests for review findings and surviving guard mutants."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.td = Path(self._td.name)
+        self.fake_helm = _write_fake_helm(self.td)
+        self.server = hrs.make_server("127.0.0.1", 0, helm_bin=self.fake_helm, timeout_seconds=15.0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._td.cleanup()
+
+    def _base_chart_files(self) -> dict[str, str]:
+        return {
+            "charts/web/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n",
+            "charts/web/values.yaml": "namespace: dev\nreplicas: 2\nimageTag: '1.0.0'\nhostNetwork: false\n",
+            "charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 2\n",
+            "charts/web/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL,
+        }
+
+    def test_ast_scanner_blocks_all_review_bypasses_and_allows_helm_create(self) -> None:
+        from risk_classifier.go_template_audit import TemplateAuditError, audit_chart_templates
+
+        bypasses = {
+            "root_paren_alias_index": '{{ $root := (.) }}{{ if (index $root "Release").IsUpgrade }}hostNetwork: true{{ end }}',
+            "printf_root_contains": '{{ if contains "IsUpgrade:true" (printf "%v" .) }}hostNetwork: true{{ end }}',
+            "subcharts_release_index": '{{ if (index .Subcharts.sub "Release").IsUpgrade }}hostNetwork: true{{ end }}',
+            "define_captures_release_ns": (
+                '{{- define "ns" -}}{{ .Release.Namespace }}{{- end -}}'
+                '{{- if eq (include "ns" .) "kube-system" }}hostNetwork: true{{- end }}'
+            ),
+            "clock_now_unix_epoch": '{{ if gt (now | unixEpoch | int64) 1893456000 }}hostNetwork: true{{ end }}',
+            "clock_date_fallback": '{{ if eq (date "2006" "x") "2027" }}hostNetwork: true{{ end }}',
+            "fullname_bool_smuggle": '{{- if contains "prod" .Release.Name }}true{{ else }}false{{ end }}',
+            "fullname_trunc_zero": (
+                '{{- if contains "prod" .Release.Name }}{{- .Release.Name | trunc 0 }}'
+                '{{- else }}{{- printf "%s-%s" .Release.Name "x" | trunc 63 }}{{- end }}'
+            ),
+            "var_reassign_taint_escape": (
+                '{{- $x := .Values.a }}{{- if .Values.b }}{{- $x = .Release.Namespace }}{{- end }}'
+                '{{- if eq $x "kube-system" }}hostNetwork: true{{- end }}'
+            ),
+        }
+        for name, tmpl in bypasses.items():
+            with self.subTest(bypass=name):
+                with self.assertRaises(hrs.RenderValidationError):
+                    hrs.scan_template_for_offline_directives(tmpl, f"templates/{name}.yaml")
+                with self.assertRaises(TemplateAuditError):
+                    audit_chart_templates({f"templates/{name}.yaml": tmpl})
+
+        # Idiomatic helm create helpers + with .Values.* + toYaml . must pass both scanners.
+        idiomatic_chart = {
+            "templates/_helpers.tpl": (
+                '{{- define "mychart.name" -}}\n'
+                '{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}\n'
+                '{{- end }}\n'
+                '{{- define "mychart.fullname" -}}\n'
+                '{{- if .Values.fullnameOverride }}\n'
+                '{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}\n'
+                '{{- else }}\n'
+                '{{- $name := default .Chart.Name .Values.nameOverride }}\n'
+                '{{- if contains $name .Release.Name }}\n'
+                '{{- .Release.Name | trunc 63 | trimSuffix "-" }}\n'
+                '{{- else }}\n'
+                '{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}\n'
+                '{{- end }}\n'
+                '{{- end }}\n'
+                '{{- end }}\n'
+                '{{- define "mychart.labels" -}}\n'
+                'app.kubernetes.io/managed-by: {{ .Release.Service }}\n'
+                '{{- end }}\n'
+            ),
+            "templates/deployment.yaml": (
+                'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n'
+                '  name: {{ include "mychart.fullname" . }}\n'
+                '  labels:\n    {{- include "mychart.labels" . | nindent 4 }}\n'
+                'spec:\n  template:\n    metadata:\n'
+                '      {{- with .Values.podAnnotations }}\n'
+                '      annotations:\n        {{- toYaml . | nindent 8 }}\n'
+                '      {{- end }}\n'
+            ),
+        }
+        hrs.scan_chart_templates_for_offline_directives(idiomatic_chart)
+        audit_chart_templates(idiomatic_chart)
+
+        # If real `helm` binary is available, also verify all 9 files generated by `helm create`.
+        real_helm = shutil.which("helm")
+        if real_helm:
+            with tempfile.TemporaryDirectory() as htd:
+                subprocess.run([real_helm, "create", f"{htd}/mychart"], check=True, capture_output=True)
+                tmpls = {
+                    str(p.relative_to(htd)): p.read_text(encoding="utf-8")
+                    for p in sorted(Path(htd, "mychart", "templates").rglob("*"))
+                    if p.is_file()
+                }
+                self.assertGreaterEqual(len(tmpls), 9)
+                hrs.scan_chart_templates_for_offline_directives(tmpls)
+                audit_chart_templates(tmpls)
+
+    def test_dual_render_backstop_and_skip_schema_validation(self) -> None:
+        # 1. Server passes --skip-schema-validation to helm template.
+        ok_tar = _make_tar(
+            {
+                "chart/Chart.yaml": b"apiVersion: v2\nname: web\nversion: 0.1.0\n",
+                "chart/values.yaml": b"namespace: dev\nrequireSkipSchema: true\n",
+                "chart/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL.encode("utf-8"),
+            }
+        )
+        rendered = hrs.render_chart_archive(ok_tar, chart_dir="chart", helm_bin=self.fake_helm)
+        self.assertIn("kind: Deployment", rendered)
+
+        # 2. values.schema.json is rejected on the server directly.
+        schema_tar = _make_tar(
+            {
+                "chart/Chart.yaml": b"apiVersion: v2\nname: web\nversion: 0.1.0\n",
+                "chart/values.schema.json": b'{"$ref": "https://attacker.example/schema.json"}\n',
+                "chart/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL.encode("utf-8"),
+            }
+        )
+        with self.assertRaises(hrs.RenderValidationError):
+            hrs.render_chart_archive(schema_tar, chart_dir="chart", helm_bin=self.fake_helm)
+
+        # 3. Dual-render backstop rejects charts whose output differs under --is-upgrade or --kube-version.
+        for flag_key in ("varyOnUpgrade", "varyOnKubeVersion"):
+            with self.subTest(backstop=flag_key):
+                tar_b = _make_tar(
+                    {
+                        "chart/Chart.yaml": b"apiVersion: v2\nname: web\nversion: 0.1.0\n",
+                        "chart/values.yaml": f"namespace: dev\n{flag_key}: true\n".encode("utf-8"),
+                        "chart/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL.encode("utf-8"),
+                    }
+                )
+                with self.assertRaises(hrs.RenderValidationError) as ctx:
+                    hrs.render_chart_archive(tar_b, chart_dir="chart", helm_bin=self.fake_helm)
+                self.assertIn("upgrade state", str(ctx.exception))
+
+    def test_empty_rendered_diff_under_defaults_and_unknown_release_namespace_fail_closed(self) -> None:
+        # 1. Editing a chart template behind `{{ if .Values.debug }}` (when `debug: false` in defaults)
+        # produces an identical rendered manifest and MUST fail closed to `unknown` (`supported=False`).
+        with tempfile.TemporaryDirectory() as td:
+            files = {
+                "charts/web/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n",
+                "charts/web/values.yaml": "namespace: dev\nreplicas: 2\nimageTag: '1.0.0'\ndebug: false\n",
+                "charts/web/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL,
+            }
+            repo, base = _init_repo(Path(td), files)
+            head = _commit_changes(
+                repo,
+                {
+                    "charts/web/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL
+                    + "{{- if .Values.debug }}\n# hostPID: true\n{{- end }}\n"
+                },
+            )
+            res, _ = classify_git_range(repo, base, head, disable_gitattributes=True, helm_renderer_url=self.url)
+            self.assertFalse(res.supported, res.reasons)
+            self.assertEqual(res.risk_level, RISK_UNKNOWN)
+
+        # 2. Image bump on a chart whose objects interpolate `namespace: {{ .Release.Namespace }}`
+        # renders with the unknown sentinel namespace and MUST classify `unknown` (NOT `low`),
+        # while still escalating `hostNetwork: true` to `high`/`critical` (anti-masking).
+        with tempfile.TemporaryDirectory() as td:
+            files = {
+                "charts/web/Chart.yaml": "apiVersion: v2\nname: web\nversion: 0.1.0\n",
+                "charts/web/values.yaml": "useReleaseNamespace: true\nreplicas: 2\nimageTag: '1.0.0'\nhostNetwork: false\n",
+                "charts/web/templates/deployment.yaml": _REAL_HELM_DEPLOYMENT_TMPL,
+            }
+            repo, base = _init_repo(Path(td), files)
+            head_img = _commit_changes(
+                repo,
+                {
+                    "charts/web/values.yaml": "useReleaseNamespace: true\nreplicas: 2\nimageTag: '1.0.1'\nhostNetwork: false\n"
+                },
+            )
+            res_img, _ = classify_git_range(
+                repo, base, head_img, disable_gitattributes=True, helm_renderer_url=self.url
+            )
+            self.assertFalse(res_img.supported, res_img.reasons)
+            self.assertEqual(res_img.risk_level, RISK_UNKNOWN)
+            self.assertIn("UNKNOWN_NAMESPACE", {r.code for r in res_img.reasons})
+
+            head_hostnet = _commit_changes(
+                repo,
+                {
+                    "charts/web/values.yaml": "useReleaseNamespace: true\nreplicas: 2\nimageTag: '1.0.1'\nhostNetwork: true\n"
+                },
+            )
+            res_hn, _ = classify_git_range(
+                repo, base, head_hostnet, disable_gitattributes=True, helm_renderer_url=self.url
+            )
+            self.assertFalse(res_hn.supported)
+            self.assertEqual(res_hn.risk_level, RISK_HIGH)
+            self.assertIn("HOST_NAMESPACE_ACCESS", {r.code for r in res_hn.reasons})
+
+    def test_json_and_escaped_yaml_external_consumers_detected(self) -> None:
+        from risk_classifier.helm import target_advances_external_consumer
+
+        consumer_cases = [
+            (
+                "argocd_json",
+                "argocd/web-prod.json",
+                json.dumps(
+                    {
+                        "apiVersion": "argoproj.io/v1alpha1",
+                        "kind": "Application",
+                        "metadata": {"name": "web-prod"},
+                        "spec": {"source": {"path": "charts/web"}},
+                    }
+                ),
+            ),
+            (
+                "argocd_escaped_unicode_yaml",
+                "argocd/web-prod.yaml",
+                'apiVersion: argoproj.io/v1alpha1\nkind: "\\u0041pplication"\nspec:\n  source:\n    path: charts/web\n',
+            ),
+            (
+                "argocd_escaped_hex_yaml",
+                "argocd/web-prod.yaml",
+                'apiVersion: argoproj.io/v1alpha1\nkind: "\\x41pplication"\nspec:\n  source:\n    path: charts/web\n',
+            ),
+            (
+                "argocd_line_continuation_yaml",
+                "argocd/web-prod.yaml",
+                'apiVersion: argoproj.io/v1alpha1\nkind: "Appli\\\n  cation"\nspec:\n  source:\n    path: charts/web\n',
+            ),
+        ]
+        for label, rel, content in consumer_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                files = dict(self._base_chart_files())
+                files[rel] = content
+                repo, base = _init_repo(Path(td), files)
+                head = _commit_changes(
+                    repo, {"charts/web/values-dev.yaml": "env: dev\nnamespace: dev\nreplicas: 4\n"}
+                )
+                res, _ = classify_git_range(repo, base, head, disable_gitattributes=True, helm_renderer_url=self.url)
+                self.assertFalse(res.supported, (label, res.reasons))
+                # Also verify target_advances_external_consumer catches it on target_tip.
+                from risk_classifier.git_loader import _default_git_runner
+
+                self.assertTrue(
+                    target_advances_external_consumer(
+                        _default_git_runner, repo, head, [rel], Path(td), disable_gitattributes=True
+                    ),
+                    label,
+                )
+
+    def test_client_non_object_json_reply_and_post_302_redirect_refusal(self) -> None:
+        from risk_classifier.helm import _HelmUnsupported, _post_render
+
+        # 1. Non-object JSON replies ([], null, 42) must raise _HelmUnsupported, never AttributeError.
+        for body_bytes in (b"[]", b"null", b"42"):
+            with self.subTest(reply=body_bytes):
+                class _NonObjHandler(BaseHTTPRequestHandler):
+                    def do_POST(self) -> None:  # noqa: N802
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body_bytes)))
+                        self.end_headers()
+                        self.wfile.write(body_bytes)
+
+                    def log_message(self, fmt: str, *args: object) -> None:
+                        return
+
+                srv = HTTPServer(("127.0.0.1", 0), _NonObjHandler)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    with self.assertRaises(_HelmUnsupported):
+                        _post_render(
+                            f"http://127.0.0.1:{srv.server_port}",
+                            archive_bytes=b"abc",
+                            chart_dir="charts/web",
+                            values_files=(),
+                            timeout_seconds=3.0,
+                            overall_deadline=time.monotonic() + 5.0,
+                        )
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+        # 2. HTTP 302 on POST: urllib follows 302 on POST by default (unlike 307), so _NoRedirectHandler
+        # must actually intercept it and the target server must receive ZERO hits.
+        target_hits: list[str] = []
+
+        class _TargetHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                target_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        target_srv = HTTPServer(("127.0.0.1", 0), _TargetHandler)
+        target_t = threading.Thread(target=target_srv.serve_forever, daemon=True)
+        target_t.start()
+        target_url = f"http://127.0.0.1:{target_srv.server_port}/stolen"
+
+        class _Redirect302Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", target_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        redir_srv = HTTPServer(("127.0.0.1", 0), _Redirect302Handler)
+        redir_t = threading.Thread(target=redir_srv.serve_forever, daemon=True)
+        redir_t.start()
+        try:
+            with self.assertRaises(_HelmUnsupported) as ctx:
+                _post_render(
+                    f"http://127.0.0.1:{redir_srv.server_port}",
+                    archive_bytes=b"abc",
+                    chart_dir="charts/web",
+                    values_files=(),
+                    timeout_seconds=3.0,
+                    overall_deadline=time.monotonic() + 5.0,
+                )
+            self.assertIn("302", str(ctx.exception))
+            self.assertEqual(target_hits, [])
+        finally:
+            redir_srv.shutdown()
+            redir_srv.server_close()
+            target_srv.shutdown()
+            target_srv.server_close()
+
+    def test_server_slow_header_timeout_and_huge_content_length_digits(self) -> None:
+        # 1. Slow-drip header bytes must time out under a single monotonic deadline and release the slot.
+        srv = hrs.make_server(
+            "127.0.0.1",
+            0,
+            helm_bin=self.fake_helm,
+            timeout_seconds=3.0,
+            request_read_timeout_seconds=0.35,
+            max_concurrent=1,
+            max_connections=1,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            s = socket.create_connection(("127.0.0.1", srv.server_port), timeout=2.0)
+            try:
+                started = time.monotonic()
+                hdr = b"POST /v1/render HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: "
+                s.sendall(hdr)
+                # Drip 1 byte every 0.08s; without a monotonic header deadline this would never time out.
+                closed = False
+                for _ in range(15):
+                    time.sleep(0.08)
+                    try:
+                        s.sendall(b"a")
+                    except OSError:
+                        closed = True
+                        break
+                elapsed = time.monotonic() - started
+                self.assertTrue(closed or elapsed < 1.5, f"slow header was not terminated (elapsed={elapsed:.2f}s)")
+            finally:
+                s.close()
+
+            # Connection slot must be freed promptly so /healthz succeeds (retry briefly under CPU load).
+            healthz_ok = False
+            deadline_h = time.monotonic() + 5.0
+            while time.monotonic() < deadline_h:
+                try:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{srv.server_port}/healthz", timeout=2.0
+                    ) as resp:
+                        if resp.status == 200:
+                            healthz_ok = True
+                            break
+                except OSError:
+                    time.sleep(0.1)
+            self.assertTrue(healthz_ok, "connection slot was not freed after slow header timeout")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. 5,000-digit Content-Length must not crash int() (4300-digit Python DoS limit).
+        for cl_val, expected_status in [("9" * 5000, b"413"), ("0" * 5000, b"400")]:
+            with self.subTest(cl_prefix=cl_val[:4]):
+                s2 = socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5.0)
+                try:
+                    raw_req = (
+                        f"POST /v1/render HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        f"Content-Length: {cl_val}\r\n\r\n"
+                    ).encode("ascii")
+                    s2.sendall(raw_req)
+                    resp_line = s2.recv(4096)
+                    self.assertIn(expected_status, resp_line, resp_line)
+                finally:
+                    s2.close()
+
+    def test_kill_surviving_mutants_partial_chart_archive_size_and_omitted_member(self) -> None:
+        from risk_classifier.git_loader import _default_git_runner
+        from risk_classifier.helm import _HelmUnsupported, _archive_chart_dir, _list_tree
+
+        # 1. Partial chart mutant: when a chart has multiple targets (Chart.yaml + values-dev.yaml +
+        # values-prod.yaml) and the last target fails with HTTP 422, the ENTIRE chart must fall back
+        # to raw FileChange (`supported=False`), never emitting partial rendered results.
+        class _FailProdOverlayHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                vals = req.get("values_files") or []
+                if any("values-prod.yaml" in v for v in vals):
+                    body = json.dumps({"ok": False, "error": "prod overlay failed"}).encode("utf-8")
+                    self.send_response(422)
+                else:
+                    rendered = (
+                        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: dev\n"
+                        "spec:\n  replicas: 3\n  selector:\n    matchLabels:\n      app: web\n"
+                        "  template:\n    metadata:\n      labels:\n        app: web\n"
+                        "    spec:\n      containers:\n        - name: web\n          image: gcr.io/example/web:1.0.1\n"
+                    )
+                    body = json.dumps({"ok": True, "rendered": rendered}).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        partial_srv = HTTPServer(("127.0.0.1", 0), _FailProdOverlayHandler)
+        partial_t = threading.Thread(target=partial_srv.serve_forever, daemon=True)
+        partial_t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                files = dict(self._base_chart_files())
+                files["charts/web/values-prod.yaml"] = "env: prod\nnamespace: prod\nreplicas: 3\n"
+                repo, base = _init_repo(Path(td), files)
+                head = _commit_changes(
+                    repo,
+                    {"charts/web/values.yaml": "namespace: dev\nreplicas: 2\nimageTag: '1.0.1'\nhostNetwork: false\n"},
+                )
+                res, _ = classify_git_range(
+                    repo,
+                    base,
+                    head,
+                    disable_gitattributes=True,
+                    helm_renderer_url=f"http://127.0.0.1:{partial_srv.server_port}",
+                )
+                self.assertFalse(res.supported, res.reasons)
+                self.assertEqual(res.risk_level, RISK_UNKNOWN)
+        finally:
+            partial_srv.shutdown()
+            partial_srv.server_close()
+
+        # 2. Archive size check mutant: expected_total <= remaining_budget < actual tar st_size.
+        with tempfile.TemporaryDirectory() as td:
+            repo, base = _init_repo(Path(td), self._base_chart_files())
+            entries, _ = _list_tree(_default_git_runner, repo, base)
+            expected = {
+                p: (entries[p][2], entries[p][3])
+                for p in entries
+                if p.startswith("charts/web/")
+            }
+            expected_total = sum(sz for _, sz in expected.values())
+            # Tight budget: allows expected_total, but tar headers push st_size past remaining_budget.
+            tight_budget = [expected_total + 128]
+            with self.assertRaises(_HelmUnsupported) as ctx_sz:
+                _archive_chart_dir(
+                    _default_git_runner,
+                    repo,
+                    base,
+                    "charts/web",
+                    expected,
+                    frozenset(),
+                    Path(td),
+                    tight_budget,
+                )
+            self.assertIn("size cap", str(ctx_sz.exception))
+
+            # 3. Omitted-member check mutant: fake git archive writes a valid tar missing one expected file.
+            omitted_path = sorted(expected.keys())[-1]
+
+            def _omitting_git_runner(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+                out_arg = next(a for a in args if a.startswith("--output="))
+                out_file = Path(out_arg.split("=", 1)[1])
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:") as tf:
+                    for p in sorted(expected.keys()):
+                        if p == omitted_path:
+                            continue
+                        raw = (repo / p).read_bytes()
+                        ti = tarfile.TarInfo(name=p)
+                        ti.size = len(raw)
+                        tf.addfile(ti, io.BytesIO(raw))
+                out_file.write_bytes(buf.getvalue())
+                return subprocess.CompletedProcess(["git", *args], 0, stdout=b"", stderr=b"")
+
+            with self.assertRaises(_HelmUnsupported) as ctx_omit:
+                _archive_chart_dir(
+                    _omitting_git_runner,
+                    repo,
+                    base,
+                    "charts/web",
+                    expected,
+                    frozenset(),
+                    Path(td),
+                    [1024 * 1024],
+                )
+            self.assertIn("omitted expected files", str(ctx_omit.exception))
 
 
 if __name__ == "__main__":

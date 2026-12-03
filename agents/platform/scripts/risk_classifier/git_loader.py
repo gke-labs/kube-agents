@@ -387,6 +387,7 @@ def load_git_changes(
     disable_gitattributes: bool = False,
     helm_renderer_url: str | None = None,
     out_referenced_paths: set[str] | None = None,
+    out_helm_referenced_paths: set[str] | None = None,
 ) -> tuple[list[FileChange], list[str]]:
     """Load `FileChange` items and changed paths between `base_rev` and `head_rev`.
 
@@ -673,6 +674,7 @@ def load_git_changes(
                     renderer_url=eff_url,
                     disable_gitattributes=disable_gitattributes,
                     out_referenced_paths=out_referenced_paths,
+                    out_helm_referenced_paths=out_helm_referenced_paths,
                 )
             finally:
                 if helm_tmp is not None:
@@ -690,6 +692,7 @@ def classify_git_range(
     disable_gitattributes: bool = False,
     helm_renderer_url: str | None = None,
     out_referenced_paths: set[str] | None = None,
+    out_helm_referenced_paths: set[str] | None = None,
 ) -> tuple[ClassificationResult, list[str]]:
     """Classify all changes between `base_rev` and `head_rev` in a local/bare git repo."""
     from .kustomize import resolve_kustomize_changes
@@ -703,6 +706,7 @@ def classify_git_range(
         disable_gitattributes=disable_gitattributes,
         helm_renderer_url=helm_renderer_url,
         out_referenced_paths=out_referenced_paths,
+        out_helm_referenced_paths=out_helm_referenced_paths,
     )
     if changes:
         runner = git or _default_git_runner

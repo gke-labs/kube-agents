@@ -55,6 +55,8 @@ from typing import Any
 
 import yaml
 
+from .go_template_audit import TemplateAuditError, audit_chart_templates
+from .k8s_rules import UNKNOWN_RENDERED_NAMESPACE
 from .parser import (
     MAX_FILE_BYTES,
     MAX_TOTAL_BYTES,
@@ -77,7 +79,7 @@ ROOT_STALENESS_SENTINEL = ""
 ARCHIVE_TMP_PREFIX = "risk-helm-arch-"
 RENDER_PATH = "/v1/render"
 DEFAULT_RELEASE_NAME = "release"
-DEFAULT_NAMESPACE = "default"
+DEFAULT_NAMESPACE = UNKNOWN_RENDERED_NAMESPACE
 REGULAR_FILE_MODE = "100644"
 DEFAULT_KUSTOMIZE_CHART_HOME = "charts"
 
@@ -142,29 +144,9 @@ _NON_PATH_TOP_KEYS: frozenset[str] = frozenset(
     }
 )
 _SAFE_DEP_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_LOOKUP_CALL_RE = re.compile(r"(?<![.\w-])lookup\b")
-_TPL_CALL_RE = re.compile(r"(?<![.\w-])tpl\b")
-_CAPABILITIES_RE = re.compile(r"\.Capabilities\b")
-_DYNAMIC_ROOT_ACCESS_RE = re.compile(
-    r"\b(?:index|get|dig|pluck|values|keys|pick|omit|unset|merge|mergeOverwrite|"
-    r"deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b[^|]*?(?:^|[\s(])(?:\.|\$)(?=[\s)|]|$)"
-    r"|(?:^|[\s(])(?:\.|\$)\s*\|\s*(?:index|get|dig|pluck|values|keys|pick|omit|unset|"
-    r"merge|mergeOverwrite|deepCopy|toJson|toYaml|toPrettyJson|toRawJson)\b"
-    r"|(?::=|(?:^|[^=!<>])=(?!=))\s*(?:\.|\$)(?=[\s)|]|$)"
-    r"|\b(?:with|range)\s+(?:\.|\$)(?=[\s)|]|$)"
-)
-_RELEASE_ANY_RE = re.compile(r"\.Release\b")
-_RELEASE_UNSAFE_FIELD_RE = re.compile(r"\.Release(?!\.(?:Name|Namespace)\b)")
-_RELEASE_DISALLOWED_ACTION_RE = re.compile(
-    r":=|(?:^|[^=!<>])=(?!=)|\b(?:"
-    r"if|else|with|range|define|block|end|"
-    r"eq|ne|lt|le|gt|ge|and|or|not|ternary|coalesce|empty|default|"
-    r"contains|hasPrefix|hasSuffix|regexMatch|regexFind|regexFindAll|"
-    r"regexReplaceAll|regexReplaceAllLiteral|regexSplit|"
-    r"has|mustHas|index|get|dig|pick|omit|tpl|include|template|"
-    r"fromYaml|fromJson|toYaml|toJson|b64dec|b64enc"
-    r")\b"
-)
+# Matches YAML/JSON escape sequences that could spell out or split a consumer `kind`
+# (hex/unicode escapes or double-quoted line continuations) without containing literal ASCII markers.
+_ESCAPED_SCALAR_RE = re.compile(rb"\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|\r?\n)")
 
 MAX_HELM_CHARTS = 20
 MAX_CHART_FILES = 200
@@ -478,104 +460,11 @@ def _casefold_mapping_unique(mapping: Mapping[str, Any], *, context: str) -> dic
     return folded
 
 
-def _iter_go_template_actions(text: str, rel_path: str) -> list[str]:
-    """Lex Go `text/template` `{{ ... }}` actions while respecting string/raw/rune literals."""
-    actions: list[str] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        start = text.find("{{", i)
-        if start == -1:
-            break
-        j = start + 2
-        if j < n and text[j] == "-" and (j + 1 < n and text[j + 1].isspace()):
-            j += 1
-            while j < n and text[j].isspace():
-                j += 1
-        if text.startswith("/*", j):
-            end_comment = text.find("*/", j + 2)
-            if end_comment == -1:
-                raise _HelmUnsupported(f"unclosed Go template comment in {rel_path!r}")
-            k = end_comment + 2
-            while k < n and text[k].isspace():
-                k += 1
-            if k < n and text[k] == "-":
-                k += 1
-            if not text.startswith("}}", k):
-                raise _HelmUnsupported(f"malformed Go template comment in {rel_path!r}")
-            i = k + 2
-            continue
-        body_start = j
-        in_double = False
-        in_raw = False
-        in_rune = False
-        closed = False
-        while j < n:
-            ch = text[j]
-            if in_double:
-                if ch == "\\":
-                    j += 2
-                    continue
-                if ch == '"':
-                    in_double = False
-                j += 1
-                continue
-            if in_raw:
-                if ch == "`":
-                    in_raw = False
-                j += 1
-                continue
-            if in_rune:
-                if ch == "\\":
-                    j += 2
-                    continue
-                if ch == "'":
-                    in_rune = False
-                j += 1
-                continue
-            if ch == '"':
-                in_double = True
-                j += 1
-                continue
-            if ch == "`":
-                in_raw = True
-                j += 1
-                continue
-            if ch == "'":
-                in_rune = True
-                j += 1
-                continue
-            if ch == "}" and j + 1 < n and text[j + 1] == "}":
-                body = text[body_start:j].strip()
-                if body.endswith("-"):
-                    body = body[:-1].rstrip()
-                actions.append(body)
-                i = j + 2
-                closed = True
-                break
-            j += 1
-        if not closed:
-            raise _HelmUnsupported(f"unclosed Go template action in {rel_path!r}")
-    return actions
-
-
 def _scan_template_for_offline_directives(text: str, rel_path: str) -> None:
-    for trimmed in _iter_go_template_actions(text, rel_path):
-        if _LOOKUP_CALL_RE.search(trimmed):
-            raise _HelmUnsupported(f"offline-invisible Helm lookup in {rel_path!r}")
-        if _TPL_CALL_RE.search(trimmed):
-            raise _HelmUnsupported(f"dynamic Helm tpl directive in {rel_path!r}")
-        if _CAPABILITIES_RE.search(trimmed):
-            raise _HelmUnsupported(f"offline-invisible .Capabilities in {rel_path!r}")
-        if _DYNAMIC_ROOT_ACCESS_RE.search(trimmed):
-            raise _HelmUnsupported(f"dynamic root context access in {rel_path!r}")
-        if _RELEASE_ANY_RE.search(trimmed):
-            if _RELEASE_UNSAFE_FIELD_RE.search(trimmed):
-                raise _HelmUnsupported(f"offline-invisible .Release directive in {rel_path!r}")
-            if _RELEASE_DISALLOWED_ACTION_RE.search(trimmed):
-                raise _HelmUnsupported(
-                    f"conditional or derived .Release.Name/.Namespace in {rel_path!r}"
-                )
+    try:
+        audit_chart_templates({rel_path: text})
+    except TemplateAuditError as exc:
+        raise _HelmUnsupported(str(exc)) from exc
 
 
 def _validate_chart_rel_entry(
@@ -753,6 +642,7 @@ def _validate_archived_chart_contents(
             if vendored not in tree_entries:
                 raise _HelmUnsupported(f"unvendored dependency {dep_name!r} in {cy_path!r}")
 
+    chart_templates: dict[str, str] = {}
     for tmpl_path in template_files:
         raw = inspected_blobs.get(tmpl_path)
         if raw is None:
@@ -761,7 +651,12 @@ def _validate_archived_chart_contents(
             text = _decode_raw_utf8(raw)
         except ManifestParseError as exc:
             raise _HelmUnsupported(f"template {tmpl_path!r} is not valid UTF-8") from exc
-        _scan_template_for_offline_directives(text, tmpl_path)
+        chart_templates[tmpl_path] = text
+    if chart_templates:
+        try:
+            audit_chart_templates(chart_templates)
+        except TemplateAuditError as exc:
+            raise _HelmUnsupported(str(exc)) from exc
 
 
 def _is_clean_consumable_change(fc: FileChange) -> bool:
@@ -890,20 +785,20 @@ def _scan_external_consumers_for_rev(
     from .git_loader import _read_blobs_via_archive
 
     descriptor_paths: list[str] = []
-    other_yaml_paths: list[str] = []
+    other_manifest_paths: list[str] = []
     for p in sorted(tree_entries):
         base_low = posixpath.basename(p).lower()
         if base_low in _EXTERNAL_DESCRIPTOR_NAMES_LOWER:
             descriptor_paths.append(p)
-        elif base_low.endswith(_YAML_SUFFIXES):
-            other_yaml_paths.append(p)
+        elif base_low.endswith(_DATA_FILE_SUFFIXES):
+            other_manifest_paths.append(p)
 
     if len(descriptor_paths) > MAX_EXTERNAL_SCAN_FILES:
         raise _HelmUnsupported("too many external chart/kustomization/helmfile descriptors to scan")
-    if len(other_yaml_paths) > MAX_EXTERNAL_YAML_SCAN_FILES:
-        raise _HelmUnsupported("too many external YAML files to verify no Argo CD/Flux consumer")
+    if len(other_manifest_paths) > MAX_EXTERNAL_YAML_SCAN_FILES:
+        raise _HelmUnsupported("too many external YAML/JSON files to verify no Argo CD/Flux consumer")
 
-    all_to_read = descriptor_paths + other_yaml_paths
+    all_to_read = descriptor_paths + other_manifest_paths
     if not all_to_read:
         return []
 
@@ -969,18 +864,23 @@ def _scan_external_consumers_for_rev(
             results.append(_ExternalConsumerEntry(path=ext_path, refs=frozenset(refs)))
             continue
 
-        # Ordinary `.yaml`/`.yml`: only parse files that may declare an Argo CD / Flux consumer.
-        if not any(marker in raw for marker in _GITOPS_CONSUMER_MARKERS):
+        # Ordinary `.yaml`/`.yml`/`.json`: parse files that contain a consumer kind marker
+        # or YAML/JSON escape sequences that could spell/split a consumer `kind`.
+        if not any(marker in raw for marker in _GITOPS_CONSUMER_MARKERS) and not _ESCAPED_SCALAR_RE.search(raw):
             continue
         try:
             text = _decode_raw_utf8(raw)
-            _scan_yaml_events(text)
-            docs = [
-                d
-                for d in yaml.load_all(text, Loader=_StrictYAMLLoader)  # noqa: S506 — hardened SafeLoader
-                if d is not None
-            ]
-        except (ManifestParseError, yaml.YAMLError, ValueError):
+            if base_low.endswith(".json"):
+                parsed_json = json.loads(text)
+                docs = [parsed_json] if parsed_json is not None else []
+            else:
+                _scan_yaml_events(text)
+                docs = [
+                    d
+                    for d in yaml.load_all(text, Loader=_StrictYAMLLoader)  # noqa: S506 — hardened SafeLoader
+                    if d is not None
+                ]
+        except (ManifestParseError, yaml.YAMLError, json.JSONDecodeError, ValueError):
             results.append(_ExternalConsumerEntry(path=ext_path, refs=frozenset(), parse_failed=True))
             continue
         refs = set()
@@ -1047,15 +947,15 @@ def target_advances_external_consumer(
     if len(target_changed_paths) > MAX_EXTERNAL_YAML_SCAN_FILES:
         return True
 
-    yaml_candidates: list[str] = []
+    manifest_candidates: list[str] = []
     for p in target_changed_paths:
         base_low = posixpath.basename(p).lower()
         if base_low == GITATTRIBUTES_FILENAME or base_low in _EXTERNAL_DESCRIPTOR_NAMES_LOWER:
             return True
-        if base_low.endswith(_YAML_SUFFIXES):
-            yaml_candidates.append(p)
+        if base_low.endswith(_DATA_FILE_SUFFIXES):
+            manifest_candidates.append(p)
 
-    if not yaml_candidates:
+    if not manifest_candidates:
         return False
     try:
         with _temporary_disable_gitattributes(repo_dir, enabled=disable_gitattributes):
@@ -1069,7 +969,7 @@ def target_advances_external_consumer(
                 "-z",
                 target_rev,
                 "--",
-                *yaml_candidates,
+                *manifest_candidates,
             )
             sizes = _parse_ls_tree_sizes(_as_bytes(proc.stdout))
             present = sorted(sizes.keys())
@@ -1089,9 +989,27 @@ def target_advances_external_consumer(
             )
         if mismatch or oversized or len(blobs) != len(present):
             return True
-        for raw in blobs.values():
+        for p, raw in blobs.items():
             if any(marker in raw for marker in _GITOPS_CONSUMER_MARKERS):
                 return True
+            if _ESCAPED_SCALAR_RE.search(raw):
+                try:
+                    text = _decode_raw_utf8(raw)
+                    if p.lower().endswith(".json"):
+                        parsed_json = json.loads(text)
+                        docs = [parsed_json] if parsed_json is not None else []
+                    else:
+                        _scan_yaml_events(text)
+                        docs = [
+                            d
+                            for d in yaml.load_all(text, Loader=_StrictYAMLLoader)  # noqa: S506
+                            if d is not None
+                        ]
+                except (ManifestParseError, yaml.YAMLError, json.JSONDecodeError, ValueError):
+                    return True
+                for doc in docs:
+                    if isinstance(doc, Mapping) and doc.get("kind") in _GITOPS_CONSUMER_KINDS:
+                        return True
         return False
     except (ValueError, TimeoutError, OSError, subprocess.CalledProcessError):
         return True
@@ -1161,7 +1079,9 @@ def _post_render(
         body = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise _HelmUnsupported("helm renderer returned invalid JSON") from exc
-    if not isinstance(body, dict) or body.get("ok") is not True or not isinstance(body.get("rendered"), str):
+    if not isinstance(body, dict):
+        raise _HelmUnsupported("helm renderer returned non-object JSON")
+    if body.get("ok") is not True or not isinstance(body.get("rendered"), str):
         err_snip = str(body.get("error") or "unknown")[:MAX_RENDERER_ERROR_CHARS]
         raise _HelmUnsupported(f"helm renderer rejected chart: {err_snip}")
     rendered_bytes = body["rendered"].encode("utf-8")
@@ -1220,6 +1140,7 @@ def resolve_helm_changes(
     timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     disable_gitattributes: bool = False,
     out_referenced_paths: set[str] | None = None,
+    out_helm_referenced_paths: set[str] | None = None,
 ) -> list[FileChange]:
     """Replace safely rendered in-repo Helm chart changes with rendered manifest diffs.
 
@@ -1517,18 +1438,29 @@ def resolve_helm_changes(
 
         if not chart_rendered:
             continue
+        # Fail closed when a Helm chart edit renders to an identical/empty diff under chart
+        # defaults (e.g., adding `hostPID: true` behind `{{ if .Values.debug }}` when
+        # `debug: false` in defaults, since live release values live outside the repo).
+        if all(fc.before == fc.after for fc in chart_rendered):
+            continue
+        if all(
+            not (fc.before or b"").strip() and not (fc.after or b"").strip()
+            for fc in chart_rendered
+        ):
+            continue
         cumulative_rendered_bytes += chart_bytes
         consumed_indices.update(item.touched_indices)
         rendered_changes.extend(chart_rendered)
+        helm_refs: set[str] = set(item.base_files) | set(item.head_files) | set(item.external_paths)
+        helm_refs.add(GITATTRIBUTES_FILENAME)
+        if item.chart_dir:
+            helm_refs.add(item.chart_dir)
+        else:
+            helm_refs.add(ROOT_STALENESS_SENTINEL)
         if out_referenced_paths is not None:
-            out_referenced_paths.update(item.base_files)
-            out_referenced_paths.update(item.head_files)
-            out_referenced_paths.update(item.external_paths)
-            out_referenced_paths.add(GITATTRIBUTES_FILENAME)
-            if item.chart_dir:
-                out_referenced_paths.add(item.chart_dir)
-            else:
-                out_referenced_paths.add(ROOT_STALENESS_SENTINEL)
+            out_referenced_paths.update(helm_refs)
+        if out_helm_referenced_paths is not None:
+            out_helm_referenced_paths.update(helm_refs)
 
     if not rendered_changes:
         return raw_changes

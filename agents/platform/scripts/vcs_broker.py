@@ -4374,6 +4374,7 @@ class VcsBroker:
                 diff_head = head_sha
 
             referenced_paths: set[str] = set()
+            helm_referenced_paths: set[str] = set()
             verdict, changed_paths = risk_classifier.classify_git_range(
                 bare,
                 diff_base,
@@ -4382,6 +4383,7 @@ class VcsBroker:
                 scratch_dir=root,
                 disable_gitattributes=True,
                 out_referenced_paths=referenced_paths,
+                out_helm_referenced_paths=helm_referenced_paths,
             )
 
             # For open PRs, check if target branch advanced on any of the same paths
@@ -4444,7 +4446,7 @@ class VcsBroker:
                             if any(p for p in raw_adv.split(b"\x00") if p):
                                 stale_base = True
                                 break
-                if not stale_base and referenced_paths:
+                if not stale_base and helm_referenced_paths:
                     adv_all = bare_git(
                         bare,
                         "--literal-pathspecs",
