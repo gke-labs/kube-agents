@@ -2217,6 +2217,8 @@ def _finding_pools(entry, known_pools: list[str]) -> list[str]:
             return matched
         if POOL_FINDING_KEY in entry and entry.get(POOL_FINDING_KEY) is None:
             return []
+        if any(isinstance(entry.get(key), (list, tuple)) and not entry.get(key) for key in POOL_LIST_KEYS):
+            return []
         texts = [str(entry[key]) for key in POOL_TEXT_KEYS if isinstance(entry.get(key), str) and entry.get(key)]
     elif isinstance(entry, str):
         texts = [entry]

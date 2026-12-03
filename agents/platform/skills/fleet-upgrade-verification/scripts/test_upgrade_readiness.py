@@ -2406,9 +2406,22 @@ class NodePoolReadinessTest(unittest.TestCase):
                     "entry": 23,
                     "pool": None,
                     "text": "cluster prod is DEGRADED with no RUNNING operation (newest operation: op-1 (UPGRADE_NODES on default-pool, DONE, started 2026-09-14T14:00:00Z))",
-                }
+                },
+                {
+                    "rule": "lb-connection-draining",
+                    "entry": 25,
+                    "pools": [],
+                    "text": "backendService bs-1 (connectionDraining.drainingTimeoutSec=0) backs NEG neg-1 of Service prod/default-pool",
+                },
             ],
-            "risks": [],
+            "risks": [
+                {
+                    "rule": "retired-registry",
+                    "entry": 11,
+                    "pools_below_target": [],
+                    "text": "Deployment prod/default-pool pulls k8s.gcr.io/pause:3.6",
+                },
+            ],
             "unknown": [
                 {
                     "rule": "surge-capacity",
@@ -2434,9 +2447,10 @@ class NodePoolReadinessTest(unittest.TestCase):
             self.assertEqual(rows[name]["status"], r.READINESS_UNKNOWN)
             self.assertEqual([u["rule"] for u in rows[name]["unknown"]], ["surge-capacity", "removed-node-label"])
             self.assertEqual(len(rows[name]["notes"]), 1)
-        # Cluster-scoped finding with `"pool": None` is not attributed to default-pool despite its name appearing in `newest`.
+        # Cluster-scoped findings with `"pool": None` or an empty structured pool list (`"pools": []`, `"pools_below_target": []`) are not attributed to default-pool despite its name appearing in `text`.
         self.assertEqual(rows["default-pool"]["status"], r.READINESS_READY)
         self.assertEqual(rows["default-pool"]["blocking"], [])
+        self.assertEqual(rows["default-pool"]["risks"], [])
 
     def test_check_compute_class_pool_taint_is_exported_and_registered(self):
         self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
