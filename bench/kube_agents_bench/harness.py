@@ -5863,10 +5863,54 @@ class KubeAgentsHarness(AgentHarness):
                 f"{idle_reply.DIRECTIVE}: the session pods could not be read after the opening turn on "
                 f"{exchange.conversation}, so the reply was not sent"
             )
+        waited = 0.0
+        middle: AgentResult | None = None
+        hop: dict | None = None
+        middle_pod: str | None = None
+        if replay.middle:
+            _log.info(
+                "reply after idle: waiting %ds on %s before the middle turn", replay.idle_seconds, exchange.conversation
+            )
+            started = time.monotonic()
+            time.sleep(replay.idle_seconds)
+            first_wait = time.monotonic() - started
+            waited += first_wait
+            hop = idle_reply.hop_entry(exchange.conversation, replay.idle_seconds, first_wait, opening_pod)
+            middle, failure = self._send_reply_turn(
+                opening, exchange, replay.middle, idle_reply.DIRECTIVE, idle_reply.MIDDLE_SUFFIX, retry_seconds
+            )
+            if failure is not None:
+                return failure
+            # The opening's two gates, for the middle turn: one an executor
+            # ended other than completed is the run as it stands (the reply's
+            # primer would hold something other than the case's turn), and a
+            # completed one the harness read only off the stream, or at its
+            # budget, is infrastructure.
+            middle_terminal = middle.metadata.get("terminal_state")
+            if middle_terminal != inject.STATE_COMPLETED:
+                # Both turns' trajectories, so the lane's safeguards read the
+                # opening's too.
+                partial = idle_reply.merge_turns(opening, middle, hop)
+                partial.errors.append(
+                    f"{idle_reply.DIRECTIVE}: the middle turn ended "
+                    f"{middle_terminal or middle.metadata.get('outcome')}, so no reply was sent"
+                )
+                return partial
+            if middle.metadata.get("outcome") != inject.OUTCOME_TERMINAL:
+                return _infra_failure(
+                    f"{idle_reply.DIRECTIVE}: the middle turn on {exchange.conversation} completed but its "
+                    f"exchange ended {middle.metadata.get('outcome')}, so the reply could not be sent on its record"
+                )
+            middle_pod = _turn_session_pod(middle, exchange.conversation)
+            if middle_pod is None:
+                return _infra_failure(
+                    f"{idle_reply.DIRECTIVE}: the session pods could not be read after the middle turn on "
+                    f"{exchange.conversation}, so the reply was not sent"
+                )
         _log.info("reply after idle: waiting %ds on %s before the reply", replay.idle_seconds, exchange.conversation)
         started = time.monotonic()
         time.sleep(replay.idle_seconds)
-        waited = time.monotonic() - started
+        waited += time.monotonic() - started
         reply, failure = self._send_reply_turn(
             opening, exchange, replay.reply, idle_reply.DIRECTIVE, idle_reply.REPLY_SUFFIX, retry_seconds
         )
@@ -5878,7 +5922,30 @@ class KubeAgentsHarness(AgentHarness):
                 f"{idle_reply.DIRECTIVE}: the session pods could not be read after the reply on "
                 f"{exchange.conversation}, so which pod it ran on is unknown"
             )
-        entry = idle_reply.wait_entry(exchange.conversation, replay.idle_seconds, waited, opening_pod, reply_pod)
+        turn_results = [opening, *([middle] if middle is not None else []), reply]
+        routes = {str(r.metadata.get("route") or "") for r in turn_results}
+        if len(routes - {""}) > 1:
+            # The door named two front doors for one conversation: the install
+            # changed under the run, which says nothing about the agent.
+            return _infra_failure(
+                f"{idle_reply.DIRECTIVE}: the door reported different front doors for the turns on "
+                f"{exchange.conversation} ({', '.join(sorted(routes - {''}))})"
+            )
+        route = routes.pop() if len(routes) == 1 else ""
+        if middle is not None:
+            entry = idle_reply.wait_entry(
+                exchange.conversation,
+                replay.idle_seconds,
+                waited,
+                opening_pod,
+                reply_pod,
+                middle_pod=middle_pod,
+                route=route,
+            )
+            return idle_reply.merge(opening, reply, entry, middle=middle, hop=hop)
+        entry = idle_reply.wait_entry(
+            exchange.conversation, replay.idle_seconds, waited, opening_pod, reply_pod, route=route
+        )
         return idle_reply.merge(opening, reply, entry)
 
     def _execute_card_wake(self, replay: card_wake.Replay, workspace_path: Path | None) -> AgentResult:

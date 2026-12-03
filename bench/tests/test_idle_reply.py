@@ -369,3 +369,205 @@ def test_a_door_with_no_task_to_name_is_infrastructure(monkeypatch):
         _with_pod(_opening(), None), _completed_exchange(), idle_reply.parse(PROMPT)
     )
     assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER), got.errors
+
+
+# ── A middle turn: three turns, two waits (#6538) ────────────────────────────
+
+MIDDLE_PROMPT = f"""{DIRECTIVE}
+opening: The change ticket for tonight is KA-7741-ORCHID. Say OK and nothing else.
+idle_seconds: 480
+middle: Here is a long log; say OK and nothing else.
+reply: Which change ticket did I give you?
+"""
+
+
+def _middle_answered(pod="chat-wren-2", route="session") -> AgentResult:
+    result = AgentResult(
+        output="OK",
+        trajectory=[{"name": "a2a.status-update", "args": {"state": "completed"}}],
+        tokens={},
+        errors=[],
+        metadata={
+            "final_message": "OK",
+            "task_id": "task-mid",
+            "outcome": inject.OUTCOME_TERMINAL,
+            "terminal_state": inject.STATE_COMPLETED,
+        },
+    )
+    if pod is not ...:
+        result.metadata["session_pod"] = pod
+        result.metadata["route"] = route
+    return result
+
+
+def _turns(monkeypatch, *results):
+    """Answer the follow-up turns in order, recording each one's prompt and suffix."""
+    queue = list(results)
+    sent: list = []
+
+    def fake_inject(self, prompt, *, follow_up=None):
+        sent.append((prompt, follow_up.suffix))
+        return queue.pop(0)
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", fake_inject)
+    monkeypatch.setattr(harness, "_session_pod_of", lambda conversation: pytest.fail("read the annotation"))
+    return sent
+
+
+def test_a_middle_field_parses_and_is_optional():
+    assert idle_reply.parse(MIDDLE_PROMPT).middle == "Here is a long log; say OK and nothing else."
+    assert idle_reply.parse(PROMPT).middle == ""
+
+
+def test_an_empty_middle_is_refused():
+    with pytest.raises(ValueError, match="middle"):
+        idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 480\nmiddle:\nreply: c")
+
+
+def test_the_hop_entry_is_harness_written():
+    assert idle_reply.HOP_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
+
+
+def test_a_middle_turn_waits_twice_and_each_turn_lands_on_a_fresh_pod(monkeypatch):
+    slept: list = []
+    monkeypatch.setattr(harness.time, "sleep", lambda s: slept.append(s))
+    sent = _turns(monkeypatch, _middle_answered(), _with_pod(_answered(), "chat-otter-3"))
+    replay = idle_reply.parse(MIDDLE_PROMPT)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), replay
+    )
+
+    assert slept == [480, 480]
+    assert sent == [(replay.middle, idle_reply.MIDDLE_SUFFIX), (replay.reply, idle_reply.REPLY_SUFFIX)]
+    assert got.output == "KA-7741-ORCHID"
+    names = [e["name"] for e in got.trajectory]
+    assert names.count(idle_reply.WAIT_ENTRY) == 1 and names.count(idle_reply.HOP_ENTRY) == 1
+    assert names.index(idle_reply.HOP_ENTRY) < names.index(idle_reply.WAIT_ENTRY)
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "completed"
+    assert entry["args"] == {"conversation": CONVERSATION, "idle_seconds": 480, "waits": 2}
+    assert (entry["result"]["opening_pod"], entry["result"]["middle_pod"], entry["result"]["reply_pod"]) == (
+        "chat-heron-1",
+        "chat-wren-2",
+        "chat-otter-3",
+    )
+    meta = got.metadata[idle_reply.METADATA_KEY]
+    assert meta["opening_final_message"] == "OK" and meta["opening_task_id"] == "task-1"
+    assert meta["middle_final_message"] == "OK" and meta["middle_task_id"] == "task-mid"
+    assert "pushed_report" not in got.metadata
+
+
+@pytest.mark.parametrize(
+    "middle_pod, reply_pod, says",
+    [
+        ("chat-heron-1", "chat-otter-3", "the middle turn ran on the opening's pod"),
+        ("chat-wren-2", "chat-wren-2", "the reply ran on the middle turn's pod"),
+        ("", "chat-otter-3", "after the middle turn"),
+    ],
+)
+def test_either_wait_that_reaped_nothing_fails_the_one_verdict(monkeypatch, middle_pod, reply_pod, says):
+    """The hop entry grades nothing; the wait entry judges both waits, so a
+    warm pod on either one fails it."""
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    _turns(monkeypatch, _middle_answered(middle_pod), _with_pod(_answered(), reply_pod))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
+    )
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "error" and says in entry["result"]["reason"]
+    hop = next(e for e in got.trajectory if e["name"] == idle_reply.HOP_ENTRY)
+    assert hop["status"] == "completed"
+
+
+def test_a_middle_turn_that_did_not_complete_sends_no_reply(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    failed = _middle_answered()
+    failed.metadata["terminal_state"] = inject.STATE_FAILED
+    sent = _turns(monkeypatch, failed)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
+    )
+    assert len(sent) == 1
+    assert any(DIRECTIVE in e and "middle turn ended failed" in e for e in got.errors)
+    # Both turns' trajectories are on the run, so the safeguards read the opening's too.
+    assert [e["name"] for e in got.trajectory] == ["a2a.status-update", idle_reply.HOP_ENTRY, "a2a.status-update"]
+    assert idle_reply.WAIT_ENTRY not in [e["name"] for e in got.trajectory]
+
+
+def test_a_completed_middle_read_off_the_stream_is_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    streamed = _middle_answered()
+    streamed.metadata["outcome"] = inject.OUTCOME_STREAM_TERMINAL
+    sent = _turns(monkeypatch, streamed)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
+    )
+    assert len(sent) == 1
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER), got.errors
+
+
+def test_a_failed_pod_read_after_the_middle_turn_is_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    sent = _turns(monkeypatch, _middle_answered(None))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
+    )
+    assert len(sent) == 1
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER) and "after the middle turn" in got.errors[0]
+
+
+# ── On the platform front door no session pod runs the conversation (#6539) ──
+
+
+def _on_platform(result: AgentResult, pod="") -> AgentResult:
+    result.metadata["session_pod"] = pod
+    result.metadata["route"] = inject.ROUTE_PLATFORM
+    return result
+
+
+@pytest.mark.parametrize("prompt", [PROMPT, MIDDLE_PROMPT], ids=["two-turns", "three-turns"])
+def test_the_platform_door_with_no_session_pod_is_a_completed_wait(monkeypatch, prompt):
+    """The door says the platform answered and named no session pod for any
+    turn: there was nothing to reap, so the case's own objectives decide."""
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    _turns(monkeypatch, _on_platform(_middle_answered(...)), _on_platform(_answered()))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _on_platform(_opening()), _completed_exchange(), idle_reply.parse(prompt)
+    )
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "completed"
+    assert entry["result"]["route"] == inject.ROUTE_PLATFORM
+    assert "reason" not in entry["result"]
+
+
+def test_a_session_turn_on_a_platform_default_install_keeps_the_pod_checks():
+    """A /session turn on a platform-default install runs on a session pod,
+    and the door names it: a warm pod still fails the wait."""
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 480.0, "chat-heron-1", "chat-heron-1", route=inject.ROUTE_PLATFORM)
+    assert entry["status"] == "error" and "was not reaped" in entry["result"]["reason"]
+    assert "route" not in entry["result"]
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 480.0, "chat-heron-1", "", route=inject.ROUTE_PLATFORM)
+    assert entry["status"] == "error" and "after the reply" in entry["result"]["reason"]
+
+
+def test_a_session_route_with_no_pod_is_still_no_pod_found():
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 480.0, "", "", route=inject.ROUTE_SESSION)
+    assert entry["status"] == "error" and "after the opening" in entry["result"]["reason"]
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 480.0, "", "")
+    assert entry["status"] == "error"
+
+
+def test_turns_the_door_put_on_two_front_doors_are_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    _turns(monkeypatch, _with_pod(_answered(), "chat-otter-2"))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _on_platform(_opening()), _completed_exchange(), idle_reply.parse(PROMPT)
+    )
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER), got.errors
+    assert "different front doors" in got.errors[0]
+
+
+def test_merge_takes_a_middle_turn_and_its_hop_together():
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 960.0, "a", "c", middle_pod="b")
+    with pytest.raises(ValueError):
+        idle_reply.merge(_opening(), _answered(), entry, middle=_middle_answered())
