@@ -129,38 +129,45 @@ func TestTheTrajectoryCaps(t *testing.T) {
 		t.Fatalf("a long input = %v (%v), want the truncated shape", cut, err)
 	}
 
-	for i := 0; i < trajectoryCallsCap+3; i++ {
+	const testCallsCap = 5
+	store = newTrajectoryStoreWithCaps(trajectoryTasksKept, trajectoryStoreBytes, testCallsCap, trajectoryTaskBytes)
+	for i := 0; i < testCallsCap+3; i++ {
 		store.Record("task-many", "Bash", json.RawMessage(`{"command":"true"}`), nil, time.Now())
 	}
-	if got := store.Task("task-many"); len(got.Calls) != trajectoryCallsCap || got.Dropped != 3 {
-		t.Fatalf("calls %d dropped %d, want %d and 3", len(got.Calls), got.Dropped, trajectoryCallsCap)
+	if got := store.Task("task-many"); len(got.Calls) != testCallsCap || got.Dropped != 3 {
+		t.Fatalf("calls %d dropped %d, want %d and 3", len(got.Calls), got.Dropped, testCallsCap)
 	}
 
-	store = NewTrajectoryStore()
-	for i := 0; i < trajectoryTasksKept+2; i++ {
+	const testTasksKept = 3
+	store = newTrajectoryStoreWithCaps(testTasksKept, trajectoryStoreBytes, trajectoryCallsCap, trajectoryTaskBytes)
+	for i := 0; i < testTasksKept+2; i++ {
 		store.Record(fmt.Sprintf("task-%d", i), "Bash", json.RawMessage(`{"command":"true"}`), nil, time.Now())
 	}
 	if store.Task("task-0").Known || store.Task("task-1").Known {
 		t.Fatal("the oldest tasks were kept past the store's task cap")
 	}
-	if !store.Task(fmt.Sprintf("task-%d", trajectoryTasksKept+1)).Known {
+	if !store.Task(fmt.Sprintf("task-%d", testTasksKept+1)).Known {
 		t.Fatal("the newest task was evicted")
 	}
 
 	// Past the store's bytes, the oldest task goes, but never the one being
 	// recorded: an early task that records again after later tasks filled
 	// the store keeps its capture, and the next-oldest is evicted instead.
-	store = NewTrajectoryStore()
+	const (
+		testTaskBytes  = 200
+		testStoreBytes = 320
+	)
+	store = newTrajectoryStoreWithCaps(10, testStoreBytes, 5, testTaskBytes)
 	store.Record("task-early", "Bash", json.RawMessage(`{"command":"true"}`), nil, time.Now())
-	big := json.RawMessage(fmt.Sprintf(`{"c":%q}`, strings.Repeat("y", trajectoryInputCap-20)))
+	big := json.RawMessage(`{"c":"filler-value"}`)
 	for _, id := range []string{"task-f1", "task-f2", "task-f3", "task-f4"} {
-		for len(store.Task(id).Calls) < trajectoryCallsCap && store.Task(id).Dropped == 0 {
+		for len(store.Task(id).Calls) < 3 && store.Task(id).Dropped == 0 {
 			store.Record(id, "Bash", big, nil, time.Now())
 		}
 	}
 	// The early task is the oldest and the one recording: its own calls push
 	// the store over its bytes.
-	for i := 0; i < trajectoryCallsCap && store.Task("task-f1").Known && store.Task("task-early").Known; i++ {
+	for i := 0; i < 5 && store.Task("task-f1").Known && store.Task("task-early").Known; i++ {
 		store.Record("task-early", "Bash", big, nil, time.Now())
 	}
 	if !store.Task("task-early").Known {
@@ -169,8 +176,25 @@ func TestTheTrajectoryCaps(t *testing.T) {
 	if store.Task("task-f1").Known {
 		t.Fatal("the store kept every task past its byte cap")
 	}
-	if store.bytes > trajectoryStoreBytes {
-		t.Fatalf("store holds %d bytes, past its cap %d", store.bytes, trajectoryStoreBytes)
+	if store.bytes > testStoreBytes {
+		t.Fatalf("store holds %d bytes, past its cap %d", store.bytes, testStoreBytes)
+	}
+}
+
+// NewTrajectoryStore initializes with the production caps.
+func TestNewTrajectoryStoreDefaultCaps(t *testing.T) {
+	store := NewTrajectoryStore()
+	if store.capCalls() != trajectoryCallsCap {
+		t.Errorf("capCalls = %d, want %d", store.capCalls(), trajectoryCallsCap)
+	}
+	if store.capTaskBytes() != trajectoryTaskBytes {
+		t.Errorf("capTaskBytes = %d, want %d", store.capTaskBytes(), trajectoryTaskBytes)
+	}
+	if store.capTasksKept() != trajectoryTasksKept {
+		t.Errorf("capTasksKept = %d, want %d", store.capTasksKept(), trajectoryTasksKept)
+	}
+	if store.capStoreBytes() != trajectoryStoreBytes {
+		t.Errorf("capStoreBytes = %d, want %d", store.capStoreBytes(), trajectoryStoreBytes)
 	}
 }
 

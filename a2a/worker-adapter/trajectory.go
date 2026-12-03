@@ -102,11 +102,54 @@ type TrajectoryStore struct {
 	tasks map[string]*taskCapture
 	order []string // task ids, oldest first
 	bytes int
+
+	tasksKept  int
+	storeBytes int
+	callsCap   int
+	taskBytes  int
 }
 
 // NewTrajectoryStore is an empty capture.
 func NewTrajectoryStore() *TrajectoryStore {
-	return &TrajectoryStore{tasks: map[string]*taskCapture{}}
+	return newTrajectoryStoreWithCaps(trajectoryTasksKept, trajectoryStoreBytes, trajectoryCallsCap, trajectoryTaskBytes)
+}
+
+func newTrajectoryStoreWithCaps(tasksKept, storeBytes, callsCap, taskBytes int) *TrajectoryStore {
+	return &TrajectoryStore{
+		tasks:      map[string]*taskCapture{},
+		tasksKept:  tasksKept,
+		storeBytes: storeBytes,
+		callsCap:   callsCap,
+		taskBytes:  taskBytes,
+	}
+}
+
+func (s *TrajectoryStore) capCalls() int {
+	if s != nil && s.callsCap > 0 {
+		return s.callsCap
+	}
+	return trajectoryCallsCap
+}
+
+func (s *TrajectoryStore) capTaskBytes() int {
+	if s != nil && s.taskBytes > 0 {
+		return s.taskBytes
+	}
+	return trajectoryTaskBytes
+}
+
+func (s *TrajectoryStore) capTasksKept() int {
+	if s != nil && s.tasksKept > 0 {
+		return s.tasksKept
+	}
+	return trajectoryTasksKept
+}
+
+func (s *TrajectoryStore) capStoreBytes() int {
+	if s != nil && s.storeBytes > 0 {
+		return s.storeBytes
+	}
+	return trajectoryStoreBytes
 }
 
 // Record captures one tool call of task: its input scrubbed (seen's values,
@@ -128,7 +171,7 @@ func (s *TrajectoryStore) Record(task, tool string, input json.RawMessage, seen 
 		s.order = append(s.order, task)
 		s.evictLocked(task)
 	}
-	if len(c.calls) >= trajectoryCallsCap || c.bytes+size > trajectoryTaskBytes {
+	if len(c.calls) >= s.capCalls() || c.bytes+size > s.capTaskBytes() {
 		c.dropped++
 		return
 	}
@@ -141,7 +184,7 @@ func (s *TrajectoryStore) Record(task, tool string, input json.RawMessage, seen 
 // evictLocked drops the oldest tasks past the store's caps, never current,
 // the task being recorded.
 func (s *TrajectoryStore) evictLocked(current string) {
-	for (len(s.order) > trajectoryTasksKept || s.bytes > trajectoryStoreBytes) && len(s.order) > 1 {
+	for (len(s.order) > s.capTasksKept() || s.bytes > s.capStoreBytes()) && len(s.order) > 1 {
 		i := 0
 		if s.order[0] == current {
 			i = 1
