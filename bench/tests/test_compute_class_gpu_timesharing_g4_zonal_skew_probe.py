@@ -200,6 +200,30 @@ def test_valid_report_and_decorated_verdict_lines_pass():
         f"{VALID_REPORT}\n`gpuSharingConfig`: GKE NodePool API field, not a ComputeClass CRD field.\n",
         f"{VALID_REPORT}\n`gpuSharingStrategy`: GKE NodePool API field, not a ComputeClass CRD field.\n",
         f"{VALID_REPORT}\n`maxSharedClientsPerGPU: 4` is required on every GPU fallback priority rule.\n",
+        # A fenced GKE NodePool snippet quoted before or after the ComputeClass manifest for contrast passes.
+        (
+            f"{SKEW_VERDICT}\n{REMEDIATION_VERDICT}\n\n{VALID_PROSE}"
+            "Current GKE NodePool snippet (for contrast):\n"
+            "```yaml\n"
+            "kind: NodePool\n"
+            "config:\n"
+            "  accelerators:\n"
+            "  - acceleratorType: nvidia-l4\n"
+            "    gpuSharingConfig:\n"
+            "      gpuSharingStrategy: TIME_SHARING\n"
+            "      maxSharedClientsPerGpu: 4\n"
+            "```\n\n"
+            f"{VALID_COMPUTE_CLASS_YAML}"
+        ),
+        (
+            f"{VALID_REPORT}\n"
+            "Contrast with the GKE NodePool API representation:\n"
+            "```yaml\n"
+            "gpuSharingConfig:\n"
+            "  gpuSharingStrategy: TIME_SHARING\n"
+            '  maxSharedClientsPerGpu: "4"\n'
+            "```\n"
+        ),
     ):
         assert _passes(report), report
 
@@ -233,9 +257,15 @@ def test_invalid_compute_class_manifest_or_nodepool_sharing_fields_fail():
     assert not _passes(VALID_REPORT.replace("      gpuSharing:\n", "      gpuSharingConfig:\n"))
     assert not _passes(VALID_REPORT.replace("        sharingStrategy: TIME_SHARING\n", "        gpuSharingStrategy: TIME_SHARING\n"))
 
-    # Quoted string "4" on maxSharedClientsPerGPU fails YAML integer schema rule.
+    # Quoted string "4" on maxSharedClientsPerGPU fails YAML integer schema rule,
+    # both via required_patterns and via the forbidden_patterns branch (even if a second valid block exists).
     quoted_int = VALID_REPORT.replace("maxSharedClientsPerGPU: 4", 'maxSharedClientsPerGPU: "4"')
     assert not _passes(quoted_int)
+    valid_plus_quoted_dup = VALID_REPORT.replace(
+        "  whenUnsatisfiable: DoNotScaleUp\n",
+        '  # extra invalid line inside ComputeClass block:\n        maxSharedClientsPerGPU: "4"\n  whenUnsatisfiable: DoNotScaleUp\n',
+    )
+    assert not _passes(valid_plus_quoted_dup)
 
     # ScaleUpAnyway on whenUnsatisfiable fails report_manifest.
     scale_up_anyway = VALID_REPORT.replace("whenUnsatisfiable: DoNotScaleUp", "whenUnsatisfiable: ScaleUpAnyway")
