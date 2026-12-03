@@ -113,7 +113,7 @@ The tier applies to every cluster the install reads, so on a fleet that mixes la
 
 The operator passes the tier to the shell sandbox and, under the session cluster view, to the
 session Pods the A2A gateway starts. On the `default` tier at the default session memory limit
-(2 GiB), their kubectl runs with no admission. On the `fleet` tier, a session Pod runs the
+(2 GiB), their kubectl skips the admission, except under gVisor. On the `fleet` tier, a session Pod runs the
 admission against its own memory limit, and that limit defaults to 6 GiB rather than 2 GiB (the
 request stays 320 MiB).
 
@@ -124,8 +124,9 @@ the cluster's real size: read them per namespace or with a selector. A session P
 a read for being busy; it waits, then runs.
 
 [`harness.tuning.sessionResources`](/kube-agents/operator/platformagent-fields/#spec) still
-overrides the limit. The quota preflight counts the 6 GiB limit for each session Pod at the cap.
-On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
+overrides the limit. The default follows the tier alone, with or without the session cluster
+view, and the quota preflight counts 6 GiB of limits for each session Pod at the cap, on Autopilot
+too. On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
 takes effect there only with `sessionResources.requests.memory: 6Gi`, which Autopilot bills for
 every session Pod. The operator never raises the request itself. A `LimitRange` whose memory
 `maxLimitRequestRatio` is below 19.2 (6 GiB over 320 MiB) refuses fleet-tier session Pods; set

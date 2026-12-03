@@ -4145,12 +4145,13 @@ true
        operator's kubectlCostTier reads spec.deployment.env's first literal
        KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and lowercased, and on "fleet" the session
        pod's limit defaults to the footprint's memoryBytesLimitFleet
-       (ResolveSessionResourcesForTier). A valueFrom entry is never read. */ -}}
+       (ResolveSessionResourcesForTier). An entry with a valueFrom is never read; an empty
+       valueFrom counts as none, since the CR template drops it. */ -}}
 {{- $memoryLimit := $pod.memoryBytesLimit | int64 -}}
 {{- $tier := "" -}}
 {{- $tierSeen := false -}}
 {{- range $e := (((.Values.platformAgent | default dict).deployment | default dict).env | default list) -}}
-  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (hasKey $e "valueFrom")) -}}
+  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (index $e "valueFrom")) -}}
     {{- $tierSeen = true -}}
     {{- $tier = lower (trim (toString (index $e "value" | default ""))) -}}
   {{- end -}}

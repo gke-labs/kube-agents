@@ -610,6 +610,8 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertEqual(limit([{"name": "OTHER", "value": "fleet"}]), default)
         self.assertEqual(limit([{"name": name, "value": "default"}, {"name": name, "value": "fleet"}]), default)
         self.assertEqual(limit([{"name": name, "valueFrom": {"configMapKeyRef": {"name": "t", "key": "k"}}}]), default)
+        # An empty valueFrom is dropped by the CR template, so the literal value reaches the operator.
+        self.assertEqual(limit([{"name": name, "value": "fleet", "valueFrom": None}]), fleet)
 
     def test_a_limit_below_the_default_request_lowers_the_request_to_it(self) -> None:
         """ResolveSessionResources: per key, then a request above its limit drops to it."""
