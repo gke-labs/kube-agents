@@ -93,6 +93,7 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 		supervisor bool
 		message    string
 		wantReason string
+		wantCause  string // "" means the line has no cause key
 	}{
 		{name: "completed", state: lib.StateCompleted, wantReason: ""},
 		{name: "failed", state: lib.StateFailed,
@@ -102,6 +103,21 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 			message: "reason: capability-refused - the verifier could not be reached", wantReason: "capability-refused"},
 		{name: "failed-by-supervisor", state: lib.StateFailed, supervisor: true,
 			message: "reason: bridge-died-without-terminal-event", wantReason: "bridge-died-without-terminal-event"},
+		// #7966: a harness's API error reads "success" as its token, so the
+		// line also carries a cause classified from the detail: fixed words
+		// and a status code, never the executor's text.
+		{name: "failed-claude-api-error", state: lib.StateFailed,
+			message:    "reason: success\npartial output:\nAPI Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\nsecond line",
+			wantReason: "success", wantCause: "api-error-529-overloaded_error"},
+		{name: "failed-core-agent-cut-stream", state: lib.StateFailed,
+			message:    "reason: error_during_execution - gemini: the streamed answer ended before the model finished it\npartial output:\nhalf an answer",
+			wantReason: "error_during_execution", wantCause: "incomplete-stream"},
+		// Only the executor's own failed terminal gets a cause: a
+		// supervisor's words are the gateway's, and its token says it all.
+		{name: "failed-by-supervisor-no-cause", state: lib.StateFailed, supervisor: true,
+			message: "reason: bridge-died-without-terminal-event\nAPI Error: 529", wantReason: "bridge-died-without-terminal-event"},
+		{name: "canceled-no-cause", state: lib.StateCanceled,
+			message: "reason: success\nAPI Error: 529", wantReason: "success"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,6 +164,11 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 					t.Errorf("%s = %v, want %v (line %v)", k, line[k], v, line)
 				}
 			}
+			if c, has := line["cause"]; tc.wantCause == "" && has {
+				t.Errorf("cause = %v, want none (line %v)", c, line)
+			} else if tc.wantCause != "" && c != tc.wantCause {
+				t.Errorf("cause = %v, want %q (line %v)", c, tc.wantCause, line)
+			}
 			// The pairing the issue asks for: the same keys as ingress.
 			for _, k := range []string{"taskId", "conversation", "addressee"} {
 				if line[k] != ingress[0][k] {
@@ -160,8 +181,8 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 
 // The reason is the executor's, and the bus carries whatever a publisher
 // wrote: a forged token with a newline must not start a second log record,
-// and the detail (the bridge puts subprocess output there) must not reach
-// the log at all.
+// and the detail (the bridge puts subprocess output there) stays out of the
+// log: only a cause classified from it is (terminalCause).
 func TestTaskTerminalLogKeepsOnlyASafeReasonToken(t *testing.T) {
 	t.Parallel()
 	logs := &syncBuffer{}
@@ -199,8 +220,59 @@ func TestTaskTerminalLogKeepsOnlyASafeReasonToken(t *testing.T) {
 	if got[0]["reason"] != "spawn-failed" || got[0]["state"] != string(lib.StateFailed) {
 		t.Fatalf("line = %v, want reason spawn-failed and state failed", got[0])
 	}
+	// A detail that isn't a known harness error gives no cause.
+	if c, has := got[0]["cause"]; has {
+		t.Fatalf("cause = %v, want none for a detail that isn't a known harness error", c)
+	}
 	if strings.Contains(logs.String(), "sk-live") {
-		t.Fatalf("the reason's detail reached the log:\n%s", logs.String())
+		t.Fatalf("the reason's credential reached the log:\n%s", logs.String())
+	}
+}
+
+func TestTerminalCause(t *testing.T) {
+	cases := map[string]string{
+		"":                                   "",
+		"reason: success":                    "",
+		"reason: success\n":                  "",
+		"reason: success\npartial output:\n": "",
+		// Claude Code: the first line after the heading, if it is an API error.
+		"reason: success\npartial output:\nAPI Error: 529 overloaded_error\nmore":                                     "api-error-529-overloaded_error",
+		"reason: success\npartial output:\nAPI Error: 500 {\"type\":\"api_error\"}":                                   "api-error-500-api_error",
+		"reason: success\npartial output:\nAPI Error: Overloaded":                                                     "api-error",
+		"reason: success\npartial output:\nAPI Error: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}": "api-error-overloaded_error",
+		"reason: success\n\n  API Error: Request timed out.  ":                                                        "api-error-timeout",
+		"reason: success\npartial output:\nAPI Error: Connection error.":                                              "api-error-connection",
+		"reason: success\npartial output:\nthe model's partial answer\nAPI Error: 529":                                "",
+		"reason: success\npassword=hunter2-example":                                                                   "",
+		// Whatever follows "API Error" in model or tool text, only fixed
+		// words and a status code come out.
+		"reason: success\nAPI Error: password=hunter2-example sk-live-0123": "api-error",
+		"reason: success\nAPI Error: 4040 see https://evil.example/?k=v":    "api-error",
+		"reason: success\nAPI Error: Request timed out; token=sk-live-0123": "api-error-timeout",
+		// core-agent: its error is on the reason line after the token.
+		"reason: error_during_execution - gemini: the streamed answer ended before the model finished it":               "incomplete-stream",
+		"reason: error_during_execution - turn: Error 503, Message: The model is overloaded., Status: UNAVAILABLE":      "api-error-503",
+		"reason: error_during_execution - turn: context deadline exceeded":                                              "timeout",
+		"reason: error_during_execution - something else: password=hunter2-example":                                     "",
+		"reason: error_during_execution - retry: no response headers within the header timeout (30s): context canceled": "timeout",
+		// The core-agent shapes count on the reason line only.
+		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "",
+		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "",
+		// Claude Code's error_during_execution result falls through to its shape.
+		"reason: error_during_execution\npartial output:\nAPI Error: 529 overloaded_error": "api-error-529-overloaded_error",
+		// The type word that comes first on the line wins, whatever the list order.
+		"reason: success\nAPI Error: 400 {\"type\":\"invalid_request_error\",\"message\":\"api_error\"}": "api-error-400-invalid_request_error",
+		// core-agent's shapes count only under its token.
+		"reason: success - context deadline exceeded": "",
+	}
+	for in, want := range cases {
+		got := terminalCause(in)
+		if got != want {
+			t.Errorf("terminalCause(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(got, "hunter2") || strings.Contains(got, "sk-live") {
+			t.Errorf("terminalCause(%q) copied executor text: %q", in, got)
+		}
 	}
 }
 

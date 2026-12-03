@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -3281,8 +3282,12 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // The addressee is the one the task was published to, which is what ingress
 // logged; after a Delegate re-home rec.Addressee is not it, so each caller
 // passes the one it holds. Chat already showed the user the reason; the log
-// keeps only its token (reasonToken), so a failing install's log says how
-// each task ended without copying executor output into it.
+// keeps its token (reasonToken), and for an executor's failed terminal a
+// cause classified from its detail (terminalCause): fixed words and a status
+// code only, never the executor's text. Without it a failure whose token
+// says nothing on its own (a harness's API error reads "success", #7966)
+// can only be explained from the task store, which a torn-down install
+// doesn't keep.
 //
 // The state and reason are the ones the adapter and the read route report:
 // a session turn whose delegate request minted no child ends failed with
@@ -3294,14 +3299,106 @@ func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, 
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
-	g.log.Info("task terminal",
+	attrs := []any{
 		"taskId", taskID,
 		"conversation", rec.Key,
 		"addressee", addressee,
 		"state", state,
 		"source", source,
-		"reason", reasonToken(reason))
+		"reason", reasonToken(reason),
+	}
+	if state == lib.StateFailed && source == TerminalFromExecutor {
+		if c := terminalCause(reason); c != "" {
+			attrs = append(attrs, "cause", c)
+		}
+	}
+	g.log.Info("task terminal", attrs...)
 }
+
+var (
+	// claudeAPIErrorStatus is Claude Code's API error result line with a
+	// status code: "API Error: 529 ...".
+	claudeAPIErrorStatus = regexp.MustCompile(`^API Error: ([1-5][0-9]{2})\b`)
+	// genaiErrorStatus is a genai.APIError as core-models surfaces it in
+	// core-agent's error detail: "Error 500, Message: ...".
+	genaiErrorStatus = regexp.MustCompile(`\bError ([1-5][0-9]{2}), Message:`)
+	// providerErrorTypes are the error type words a harness's API error may
+	// carry (an Anthropic-format error event, a mid-stream one included,
+	// names one and no status code). Only these reach a cause.
+	providerErrorTypes = []string{"overloaded_error", "rate_limit_error", "api_error", "invalid_request_error",
+		"authentication_error", "permission_error", "not_found_error", "request_too_large", "timeout_error"}
+)
+
+// terminalCause classifies a failed executor terminal's message into a short
+// cause made only of fixed words and a status code, so the "task terminal"
+// line can say why a task failed (#7966: a harness's API error reads
+// "success" as its token) without copying executor text into a log CI
+// collects as public. It reads two shapes:
+//   - The token error_during_execution (core-agent's, and agy's) with its
+//     error on the reason line: core-models' cut stream gives
+//     "incomplete-stream" (a core-models release after v0.16.1 adds it),
+//     a genai.APIError gives "api-error-<status>", and an expired
+//     deadline or core-models' header timeout gives "timeout". Otherwise
+//     the next shape is tried, since Claude Code uses the token too.
+//   - Claude Code (the worker adapter puts the result text after a
+//     "partial output:" heading): if the first non-blank line after the
+//     reason line starts "API Error", the cause is "api-error", then the
+//     status code if one follows, then the known error type word that
+//     comes first on the line; "Request timed out" and "Connection error"
+//     give "api-error-timeout" and "api-error-connection".
+//
+// Anything else gives no cause.
+func terminalCause(message string) string {
+	first, rest, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		switch {
+		case strings.Contains(first, "streamed answer ended before the model finished it"):
+			return "incomplete-stream"
+		case genaiErrorStatus.MatchString(first):
+			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		case strings.Contains(first, "context deadline exceeded"),
+			strings.Contains(first, "no response headers within the header timeout"):
+			return "timeout"
+		}
+		// Claude Code also ends a turn with this token; its error, if any,
+		// is after the heading as below.
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "partial output:" {
+			continue
+		}
+		if !strings.HasPrefix(line, "API Error") {
+			return ""
+		}
+		switch {
+		case strings.HasPrefix(line, "API Error: Request timed out"):
+			return "api-error-timeout"
+		case strings.HasPrefix(line, "API Error: Connection error"):
+			return "api-error-connection"
+		}
+		cause := "api-error"
+		if m := claudeAPIErrorStatus.FindStringSubmatch(line); m != nil {
+			cause += "-" + m[1]
+		}
+		at, kind := -1, ""
+		for _, t := range providerErrorTypes {
+			if i := strings.Index(line, t); i >= 0 && (at < 0 || i < at) {
+				at, kind = i, t
+			}
+		}
+		if kind != "" {
+			cause += "-" + kind
+		}
+		return cause
+	}
+	return ""
+}
+
+// coreAgentFailedReason is the worker adapter's reason token for a core-agent
+// turn that failed (driver_coreagent.go), whose detail follows on the same
+// line.
+const coreAgentFailedReason = "error_during_execution"
 
 // observeDelivered, observeEnded and observeCancel are the three above as a
 // task of the record is announced: under its chain's root, and only for the
