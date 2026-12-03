@@ -1252,6 +1252,31 @@ set, needs `upgrade.sh --drop-undeclared-values`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#one-incident-per-workload)
 has the fold rules.
 
+`platformAgent.deployment.autonomyPilot` is a preset that expands into the Earned Autonomy pilot's
+`KUBEAGENTS_*` entries in `spec.deployment.env`. With `enabled: false` (the default), it renders no
+entries. Setting `enabled: true` emits `KUBEAGENTS_DIAL="on"`,
+`KUBEAGENTS_POST_MERGE_CHECK="report"`, and `KUBEAGENTS_AUTOMERGE` set to `mode` (`"practice"` by
+default, or `"on"`). Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
+`^[UW][A-Z0-9]{2,20}$`) and emits a comma-joined `KUBEAGENTS_DIAL_ADMINS` when non-empty; leaving
+`admins` empty omits the variable, so the operator pins it empty and the Slack Home tab dial stays
+read-only for everyone. Optional `maxRisk` accepts `""` (default, omits
+`KUBEAGENTS_AUTOMERGE_MAX_RISK`), `"off"`, `"low"`, or `"medium"`, emitting
+`KUBEAGENTS_AUTOMERGE_MAX_RISK` when non-empty (the credential broker treats unset and `"off"` the
+same). Quote `"on"` and `"off"` in YAML values files so YAML 1.1 parsers keep them as strings.
+Multi-project fleets that also need `GKE_PROJECTS` keep setting it in
+`platformAgent.deployment.env`. An explicit entry with the same name in
+`platformAgent.deployment.env` wins over the preset without creating duplicate env names. While
+`enabled` is `true`, a `valueFrom` entry for `KUBEAGENTS_DIAL`, `KUBEAGENTS_POST_MERGE_CHECK`,
+`KUBEAGENTS_AUTOMERGE`, or (when `admins` is non-empty) `KUBEAGENTS_DIAL_ADMINS` fails the render,
+because the operator forwards only literal values for those variables to the agent pod's managed
+`.env` and the shell sandbox. A `valueFrom` entry for `KUBEAGENTS_AUTOMERGE_MAX_RISK` overrides the
+preset, because only the credential broker reads it and the operator forwards `valueFrom` entries
+there. Both `values.schema.json` and the template reject invalid `mode`, `maxRisk`, and `admins`
+values. A re-tag to a chart that does not declare the key, after it was set, needs
+`upgrade.sh --drop-undeclared-values`. The
+[autonomy pilot runbook](https://gke-labs.github.io/kube-agents/deploy/autonomy-pilot/) covers
+prerequisites, `.kube-agents/automation.yaml`, and Phase 1/Phase 2 rollout steps.
+
 #### PlatformAgent annotations
 
 `platformAgent.annotations` is copied onto the CR's `metadata.annotations`, and

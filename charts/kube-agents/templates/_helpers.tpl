@@ -3399,11 +3399,11 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          default of 1; an explicit 0 means 0, and the CRD allows it. */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
   {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
-         gateway, the provisioning Job, the hermes-bridge container in the agent pod and
+         gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
          the JetStream claims) sits in footprint.yaml beside the rest of the operator's
          workloads, and the generator refuses a golden without it. A footprint missing one
          of those entries would count the stack as zero, so each is required here. */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}
@@ -3885,13 +3885,29 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
   {{- end -}}
   {{- if and $policy $members -}}
     {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
+    {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
+    {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
+    {{- $spMemLim := $sp.memoryBytesLimit | default 0 | int64 -}}
+    {{- $spEphReq := $sp.ephemeralStorageBytesRequest | default 0 | int64 -}}
+    {{- $spEphLim := $sp.ephemeralStorageBytesLimit | default 0 | int64 -}}
+    {{- if include "kube-agents.gkeAutopilot" . -}}
+      {{- $spCpuReq = max (include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spCpuReq) 250.0)) 250.0) | int64) 250 | int64 -}}
+      {{- $spMemReq = max $spMemReq 536870912 | int64 -}}
+      {{- $memFloor := include "kube-agents.clampInt64" (ceil (divf (mulf (float64 $spCpuReq) 1073741824.0) 1000.0)) | int64 -}}
+      {{- $spMemReq = max $spMemReq $memFloor | int64 -}}
+      {{- $cpuFloor := include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spMemReq) 1744830464.0)) 250.0) | int64 -}}
+      {{- $spCpuReq = max $spCpuReq $cpuFloor | int64 -}}
+      {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
+      {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
+    {{- end -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
-    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n ($sp.cpuMillisRequest | default 0 | int64))) | int64 -}}
-    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n ($sp.cpuMillisLimit | default 0 | int64))) | int64 -}}
-    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n ($sp.memoryBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n ($sp.memoryBytesLimit | default 0 | int64))) | int64 -}}
-    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n ($sp.ephemeralStorageBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n ($sp.ephemeralStorageBytesLimit | default 0 | int64))) | int64 -}}
+    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
+    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
+    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n $spMemReq)) | int64 -}}
+    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n $spMemLim)) | int64 -}}
+    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n $spEphReq)) | int64 -}}
+    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n $spEphLim)) | int64 -}}
   {{- end -}}
   {{- /* The A2A gateway's standby: the operator runs it at two replicas under the
          election (on unless operator.extraEnv sets A2A_GATEWAY_ELECTION to "false"),

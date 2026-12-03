@@ -4366,7 +4366,8 @@ func TestUsagePoller_EachTargetAsksForItsListenersReadings(t *testing.T) {
 }
 
 // usagePeopleTestAgent is a CR with Chat on and, when teams is set, Teams
-// too; Teams has no gateway backend and is served through Hermes.
+// too. The gateway serves Teams by default; a test that needs Teams on
+// Hermes sets the operator's opt-out itself.
 func usagePeopleTestAgent(created time.Time, teams bool) *agentv1alpha1.PlatformAgent {
 	agent := usageTestAgent(created)
 	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
