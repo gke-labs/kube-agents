@@ -41,11 +41,11 @@ const (
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
 	// the revocation process: "1" on a broker that verifies session
 	// credentials, absent everywhere else.
-	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS"
+	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
 
 	// credentialProxyNATSURLEnvVar is the bus address the revocation process
 	// dials (NATS_URL, as every bus client reads it).
-	credentialProxyNATSURLEnvVar = "NATS_URL"
+	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
 // sessionRevocationsIdentity is the broker's revocation process as a bus
