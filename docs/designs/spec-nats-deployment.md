@@ -1339,7 +1339,8 @@ synced, which can be the old one, so it confirms only when a load time later tha
 arrives, or when it started more than the kubelet's sync window (90 seconds: the sync period
 plus the Secret cache's lag) after the write. A new pod confirms when the API server created
 it after the write, by the operator's own managedFields entry on the live Secret (another manager's later edit doesn't move it). A change to the bus's TLS Secret while a reload is pending (a renewed certificate, which the reloader also acts on) folds every server, so the move that follows re-arms the wait. A reload sent by hand can't be told apart, and is left to whoever sends it. nats-server 2.10 serves no
-config digest to compare instead. A server it can't read, or can't show holds the newest
+config digest to compare instead; 2.11 does, but a rollback can still bring 2.10 back, so the check
+stays on load times until no supported rollback reaches 2.10. A server it can't read, or can't show holds the newest
 write, hasn't loaded the config: the reload stays pending, and so does the profile hold
 below, until every server is confirmed. A pod at an ordinal past what the StatefulSet asks
 for (a scale-down under way), or under a server's name but not the StatefulSet's (a Warning

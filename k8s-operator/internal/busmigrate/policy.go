@@ -310,7 +310,28 @@ func withoutPolicyFields(cfg nats.StreamConfig) nats.StreamConfig {
 	cfg.AllowRollup, cfg.DenyDelete, cfg.DenyPurge, cfg.AllowDirect = false, false, false, false
 	cfg.Replicas = 0
 	cfg.Sources, cfg.Mirror, cfg.RePublish = nil, nil, nil
+	cfg.Metadata = withoutServerMetadata(cfg.Metadata)
 	return cfg
+}
+
+// serverMetadataPrefix marks the metadata keys the server itself writes into
+// every stream config it returns from 2.11 on (its version and API level).
+const serverMetadataPrefix = "_nats."
+
+// withoutServerMetadata is md less the server's own keys, nil when nothing
+// else is left. It copies, so the caller's map is never changed.
+func withoutServerMetadata(md map[string]string) map[string]string {
+	var out map[string]string
+	for k, v := range md {
+		if strings.HasPrefix(k, serverMetadataPrefix) {
+			continue
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // freshStreamsJSON is every provisioned stream's config as a fresh install

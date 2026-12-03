@@ -122,6 +122,26 @@ func TestDriftOutsideThePolicyIsNamed(t *testing.T) {
 	}
 }
 
+// From 2.11 the server stamps its own version keys (_nats.ver, _nats.level,
+// _nats.req.level) into every stream config it returns. They are the server's,
+// not drift: a migration on 2.11 or later must not warn about each stream.
+// A metadata key anyone else set is still drift.
+func TestServerVersionMetadataIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Metadata = map[string]string{"_nats.ver": "2.11.17", "_nats.level": "1", "_nats.req.level": "0"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+		t.Errorf("server version metadata reported as drift: %v", d)
+	}
+	cfg.Metadata["owner"] = "someone"
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "owner") || strings.Contains(d[0], "_nats") {
+		t.Errorf("drift %v, want only the owner key named", d)
+	}
+}
+
 // Subject membership is string-exact: a wildcard that covers a policy
 // subject is refused, never read as a match, and so is an empty list; a
 // subset passes, with each missing subject named as a warning.
