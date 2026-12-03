@@ -258,6 +258,10 @@ const (
 	a2aAccountSys     = "SYS"
 )
 
+// a2aKVCompactUser is the session-state compact's bus principal
+// (kvCompactIdentity), and so its inbox prefix (_INBOX.kv-compact).
+const a2aKVCompactUser = "kv-compact"
+
 // The two principal names A5 split `worker` into. They are spelled once here
 // because each is used three times over — the identity's user field, the inbox
 // prefix its own grants carry, and (for the agent) the value the operator
@@ -572,6 +576,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	ids := []a2aIdentity{
 		gatewayIdentity(agent, ns),
 		provisionIdentity(agent, ns),
+		kvCompactIdentity(agent, ns),
 		sessionIdentity(agent, ns),
 		agentIdentity(agent, ns),
 		bridgeIdentity(),
@@ -904,6 +909,69 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"a2a.topics.>",
 			"_INBOX.provision.>",
 		},
+	}
+}
+
+// kv-compact: the hourly Job that purges session-state's delete markers
+// (platformagent_a2a_kv_compact.go), and nothing else.
+//
+// session-state keeps one message per key (history 1) and nothing ages out
+// (no max age), and the gateway deletes keys as a matter of course - a
+// task's, a door task's, a session's, a warm pod's - so every delete leaves a
+// marker that stays until something purges it, and DiscardNew means the
+// bucket refuses every write once markers fill it. The bus runs nats 2.10,
+// which has no marker TTL, so the only bound is a filtered purge.
+//
+// Its own principal rather than a verb on provision or the gateway: provision
+// creates every stream and holds no purge anywhere, which is what keeps it
+// from destroying what it made, and the gateway writes the bucket and holds no
+// purge either. What this principal can reach is exactly the compact.
+//
+// The grants are what `nats kv compact session-state -f` asks: measured with
+// the library it wraps against the rendered config
+// (TestKVCompactCompactsSessionStateOnARealServer, an embedded server), and
+// confirmed with natscli v0.1.5 itself against a nats 2.10.29 server holding
+// exactly this list (no permission violations; a control without the purge
+// grant is refused). natscli v0.1.5's compact is
+// the legacy nats.go KeyValue.PurgeDeletes. It binds the bucket (STREAM.INFO),
+// watches the whole bucket through an ordered push consumer (CONSUMER.CREATE
+// with the bucket as the filter; the consumer's name is random, hence the
+// wildcard), answers that consumer's flow control ($JS.FC), deletes it when
+// the watch ends (CONSUMER.DELETE, any name for the same reason), and then
+// purges each deleted key's subject (STREAM.PURGE), keeping a marker younger
+// than thirty minutes.
+//
+// The residue, which subject permissions cannot take away:
+//   - It reads every session-state value, the bounded copy of a task's ask
+//     included: the watch delivers values as well as markers into its inbox.
+//   - The purge's subject filter and keep count are request-body fields, so
+//     it can purge the whole bucket, live keys included, not only markers.
+//   - The consumer's deliver subject is a body field too, so its consumer
+//     create carries the deliver-subject residue every consumer-create grant
+//     on this bus does (spec-nats-deployment.md), and its delete reaches the
+//     gateway's consumers on this bucket - ephemeral key listings and
+//     watches, which end or re-create themselves.
+//
+// Nothing on any other stream, no topic, no account-level request.
+//
+// Spelled as literals, as provision's are, so the conformance reader
+// (tests/conformance) reads the list exactly.
+func kvCompactIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:           a2aKVCompactUser,
+		account:        a2aAccountControl,
+		comment:        "the hourly session-state compact: purges the bucket's old delete markers; nothing on any other stream",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, a2aKVCompactServiceAccountName(agent)),
+		publish: []string{
+			"$JS.API.STREAM.INFO.KV_session-state",
+			"$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+			"$JS.API.CONSUMER.DELETE.KV_session-state.*",
+			"$JS.FC.KV_session-state.>",
+			"$JS.API.STREAM.PURGE.KV_session-state",
+			"_INBOX.kv-compact.>",
+		},
+		subscribe: []string{"_INBOX.kv-compact.>"},
 	}
 }
 
