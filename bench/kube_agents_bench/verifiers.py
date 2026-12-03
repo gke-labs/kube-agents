@@ -11155,7 +11155,8 @@ def report_store_command(
     One JSON list after :data:`_REPORT_STORE_READ`: per repository directory,
     the envelope's ``status``, ``repo`` and ``finished_at``, its ``started_at`` when
     it has one (absent stays absent), each further top-level
-    key named in ``keys`` (a ``required_envelope`` key; absent reads ``null``),
+    key named in ``keys`` (a ``required_envelope`` key, or ``coverage_gaps``
+    for ``required_gap_phrases``; absent reads ``null``),
     and the ids of the findings in its ``document`` (this run's own, never ids it
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
@@ -11430,7 +11431,9 @@ def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
     """
     if not phrases:
         return ""
-    entries = [str(gap) for gap in gaps] if isinstance(gaps, list) else []
+    if gaps is not None and not isinstance(gaps, list):
+        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {phrases}"
+    entries = [str(gap) for gap in gaps or []]
     if any(all(phrase in entry for phrase in phrases) for entry in entries):
         return ""
     if not entries:
@@ -11448,8 +11451,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     reads (``_store_shells``, with ``_store_where`` naming them for a reason),
     the pod holding ``since_state_file`` (``_state_shell``), and any envelope
     keys it holds every envelope to beyond ``required_envelope``
-    (``_forced_envelope``). The window, the start bound and the finding and
-    evidence rules are the same for both; :class:`AuditReportStoredVerifier`
+    (``_forced_envelope``). The window, the start bound and the finding,
+    evidence and gap rules are the same for both; :class:`AuditReportStoredVerifier`
     documents them.
     """
 

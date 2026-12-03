@@ -297,7 +297,8 @@ def test_the_evidence_is_read_from_the_whole_finding(root):
 
 
 WITHHELD_GAP = (
-    "declared intent: 1 posture finding(s) withheld (token-sidecar on seeded-a/team/agent) "
+    "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+    "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
     "— repositories not searched: acme/fleet-gitops"
 )
 

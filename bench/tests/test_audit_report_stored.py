@@ -385,8 +385,10 @@ def test_required_envelope_is_checked_before_the_finding_phrases(root):
     assert "precheck" in result.reason
 
 
+# The shape `_declared_intent_gap` writes: "<check> on <cluster>/<ns>/<object>" in the withheld list.
 WITHHELD_GAP = (
-    "declared intent: 1 posture finding(s) withheld (token-sidecar on seeded-a/team/agent) "
+    "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+    "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
     "— repositories not searched: acme/fleet-gitops"
 )
 
@@ -407,7 +409,8 @@ def test_a_gap_phrase_in_no_entry_fails_naming_it(root):
 
 def test_gap_phrases_split_across_two_entries_fail(root):
     """A posture withheld in one gap and an unsearched repository named in another are not one record."""
-    gaps = ["declared intent: 1 posture finding(s) withheld (token-sidecar on seeded-a/team/agent) — no run record",
+    gaps = ["declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+            "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) — no run record from `start`",
             "repositories not searched: acme/other"]
     _store_with(root, {"coverage_gaps": gaps}, STARTED + timedelta(minutes=12))
     result = _verify_envelope(root, required_gap_phrases=["token-sidecar", "repositories not searched"])
@@ -415,12 +418,20 @@ def test_gap_phrases_split_across_two_entries_fail(root):
     assert "no one entry of its coverage_gaps holds all of" in result.reason
 
 
-@pytest.mark.parametrize("extra", [{}, {"coverage_gaps": []}, {"coverage_gaps": "token-sidecar"}])
+@pytest.mark.parametrize("extra", [{}, {"coverage_gaps": []}, {"coverage_gaps": None}])
 def test_no_gap_list_fails_the_gap_phrases(root, extra):
     _store_with(root, extra, STARTED + timedelta(minutes=12))
     result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
     assert result.status == "fail"
     assert "coverage_gaps is empty or absent" in result.reason
+
+
+def test_gaps_that_are_not_a_list_fail_saying_so(root):
+    """A string holding the phrase is not a gap list: the envelope is malformed, not met."""
+    _store_with(root, {"coverage_gaps": WITHHELD_GAP}, STARTED + timedelta(minutes=12))
+    result = _verify_envelope(root, required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is a str, not a list" in result.reason
 
 
 def test_gap_phrases_are_graded_after_the_finding_phrases(root):
