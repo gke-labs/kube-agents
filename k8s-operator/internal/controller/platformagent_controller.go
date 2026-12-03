@@ -5621,6 +5621,16 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonSlackConnectionFailed
 		degradedMsg = slackFailed.Message
+	} else if outside := busMetaOutsideCondition(agent); outside != nil {
+		// Degraded only, as the poller reasons above: the bus-stream poller
+		// owns A2ABusServersCurrent (platformagent_a2a_bus_meta_poll.go).
+		// Lost redundancy rather than lost function, since the other
+		// servers hold every stream's quorum, so it ranks below the reasons
+		// above and above the resource refusals, which leave workloads on
+		// defaults that still serve.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonA2ABusServerOutsideMetaGroup
+		degradedMsg = outside.Message
 	} else if reason, msg := specResourceDegraded(agent); reason != "" {
 		// The spec's resource, exec-tier, and admission refusals, last: the
 		// resource and exec checks leave workloads at the operator's defaults,

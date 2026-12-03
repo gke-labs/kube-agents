@@ -448,6 +448,11 @@ type busStreamStreak struct {
 	restartWarnedFor time.Time
 	// unknown counts polls in a row that had nothing to judge by.
 	unknown int
+	// metaOutside is when this poller first saw each server outside the
+	// JetStream meta group, cleared when it rejoins or a roll intervenes
+	// (pollBusMeta, #7907). In memory: an operator restart starts the clock
+	// again, which only delays the report.
+	metaOutside map[string]time.Time
 }
 
 // BusStreamPoller runs the check on the leader, off the reconcile path.
@@ -537,6 +542,9 @@ func (p *BusStreamPoller) streak(agent *agentv1alpha1.PlatformAgent) *busStreamS
 func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	if agent.DeletionTimestamp != nil || !busProvisioned(agent) {
 		delete(p.streaks, agent.UID)
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
 		return p.removeCondition(ctx, agent)
 	}
 	if a2aNATSExporterOmitted() {
@@ -573,7 +581,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		// the Job is about to create, or a server still joining, is not a
 		// loss. The run starts again afterwards.
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
+		streak.metaOutside = nil
 		return nil
+	}
+	if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
+		return err
 	}
 
 	readings := p.scrapeServers(ctx, agent, sts)
@@ -1220,14 +1232,20 @@ func (p *BusStreamPoller) writeRecord(ctx context.Context, agent *agentv1alpha1.
 // write the reconciler made since the read fails it rather than being
 // overwritten; the next poll writes it again.
 func (p *BusStreamPoller) writeCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, status metav1.ConditionStatus, reason, message string) error {
-	if existing := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType); existing != nil &&
+	return p.writeConditionOf(ctx, agent, busStreamsPresentConditionType, status, reason, message)
+}
+
+// writeConditionOf writes one of the poller's conditions, skipping a write
+// that would change nothing.
+func (p *BusStreamPoller) writeConditionOf(ctx context.Context, agent *agentv1alpha1.PlatformAgent, condType string, status metav1.ConditionStatus, reason, message string) error {
+	if existing := meta.FindStatusCondition(agent.Status.Conditions, condType); existing != nil &&
 		existing.Status == status && existing.Reason == reason && existing.Message == message {
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
 		base := agent.DeepCopy()
 		meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
-			Type:               busStreamsPresentConditionType,
+			Type:               condType,
 			Status:             status,
 			Reason:             reason,
 			Message:            message,

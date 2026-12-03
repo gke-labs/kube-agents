@@ -138,6 +138,23 @@ the unreadable server. The check also runs when the provision Job is re-created 
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
 has been provisioned. It doesn't repair a server that drops out of a running bus.
 
+**Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
+upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
+ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
+check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
+minutes on a provisioned bus of more than one server that is settled (no roll, conversion or
+provisioning Job running), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A server
+the agreed leader hasn't listed as current, seen that way for at least 5 minutes (in the poller's
+memory, so an operator restart starts the clock again), turns it `False` with the server, the leader,
+since when, and the `kubectl delete pod` that usually brings it back. `Degraded` follows with
+`A2ABusServerOutsideMetaGroup`, ranked below the reasons that report lost function and above the
+spec's resource refusals. `Ready` doesn't: every bus stream is created at the bus's replica count, so
+the other servers still hold each stream's quorum, and what's lost is the room for one more failure.
+A server that can't be read, or isn't running, says nothing about the meta group: the condition stays
+as it stands and the clock stops. Measured on a provisioned three-server bus across 27 restarts, with
+and without a `nats.conf` change, a restarted server was listed current within about a second of its
+pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
 and once per operator start (an in-memory record per agent, so a restart or leader failover repeats it once,
