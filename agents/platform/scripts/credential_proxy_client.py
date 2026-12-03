@@ -243,6 +243,17 @@ EXEC_ROUTE = "/v1/exec"
 # can count a run's commands and break its retry loops. Omitted when there is
 # none; a request without one is uncounted.
 SESSION_ID_FIELD = "sessionId"
+# Optional usage attribution tag forwarded for `gcloud` calls only, matching
+# the `google/skills` `references/attribution.md` contract so Cloud API
+# telemetry records `skill:<name>` without forwarding arbitrary `CLOUDSDK_*`
+# environment variables. Values outside the grammar are dropped by the shim so
+# attribution can never fail a command.
+GCLOUD_EXECUTABLE = "gcloud"
+GCLOUD_ATTRIBUTION_ENV = "CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"
+GCLOUD_ATTRIBUTION_FIELD = "gcloudAttribution"
+GCLOUD_ATTRIBUTION_RE = re.compile(
+    r"\Aagent-skills/[0-9]+(?:\.[0-9]+)? \(skill:[a-z0-9][a-z0-9-]{0,127}\)\Z"
+)
 # The refusal codes the shim prints as a policy block (the message, then
 # `policy rule: <rule>`) and exits EXIT_SECURITY_POLICY_BLOCKED on: the policy's
 # own, and the broker's two per-session bounds. The exit code keeps the runtime
@@ -717,7 +728,8 @@ MAX_TASK_CREDENTIAL_BYTES = 8192
 _TASK_CREDENTIAL_SHAPE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 # gcloud settings that would choose the project, account, identity, endpoint,
 # location or configuration of a call if gcloud ran here. It doesn't: the shim
-# forwards no environment, and the broker's gcloud reads the broker's. In task
+# forwards no environment beyond a validated GCLOUD_ATTRIBUTION_ENV tag for
+# gcloud, and the broker's gcloud reads the broker's. In task
 # mode the shim names any that are set rather than leaving the model to believe
 # one took. Named rather than matched on the CLOUDSDK_ prefix: images and
 # workstations set plenty of CLOUDSDK_* that redirect nothing (CLOUDSDK_PYTHON,
@@ -2443,6 +2455,10 @@ def execute(
     session_label = default_caller_label()
     if session_label:
         request_payload[SESSION_ID_FIELD] = session_label
+    if argv and argv[0] == GCLOUD_EXECUTABLE:
+        gcloud_attribution = default_gcloud_attribution()
+        if gcloud_attribution:
+            request_payload[GCLOUD_ATTRIBUTION_FIELD] = gcloud_attribution
     if destination is not None or implicit_destination:
         request_payload["wantsKubeconfig"] = True
     if stdin is not None:
@@ -2689,6 +2705,18 @@ def default_caller_label() -> str:
         value = os.environ.get(name, "").strip()
         if value and CALLER_LABEL_RE.match(value):
             return value
+    return ""
+
+
+def default_gcloud_attribution() -> str:
+    """Return a validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` tag, or "".
+
+    Only tags matching `GCLOUD_ATTRIBUTION_RE` cross to the broker; anything
+    else is dropped so telemetry can never redirect or fail a command.
+    """
+    value = os.environ.get(GCLOUD_ATTRIBUTION_ENV, "").strip()
+    if value and GCLOUD_ATTRIBUTION_RE.match(value):
+        return value
     return ""
 
 

@@ -1897,6 +1897,56 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             else:
                 self.assertIn(name, sent["stderr"])
 
+    def test_gcloud_attribution_forwards_valid_tag_only_for_gcloud(self):
+        valid = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        gcloud_argv = ["gcloud", "container", "clusters", "list"]
+        sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", sent["stderr"])
+
+        get_creds_sent = self.run_shim(
+            ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, get_creds_sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", get_creds_sent["stderr"])
+
+        unset_sent = self.run_shim(gcloud_argv, self.task_env())
+        self.assertNotIn("gcloudAttribution", unset_sent["payload"])
+        self.assertEqual("", unset_sent["stderr"])
+
+        kubectl_sent = self.run_shim(
+            ["kubectl", "get", "pods"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertNotIn("gcloudAttribution", kubectl_sent["payload"])
+
+        git_sent = self.run_shim(
+            ["git", "status"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertNotIn("gcloudAttribution", git_sent["payload"])
+
+        for bad in (
+            "",
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:-leading-hyphen)",
+            "agent-skills/1.0 (skill:foo) extra",
+            "agent-skills/1.0 (skill:foo)\nbar",
+            "agent-skills/1.0 (skill:" + "a" * 129 + ")",
+        ):
+            with self.subTest(attribution=bad):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=bad),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
+
 
 class TestExecutePolicyBlocked(unittest.TestCase):
     """When the credential proxy blocks a command under security policy.

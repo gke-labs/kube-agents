@@ -776,6 +776,12 @@ EXEC_SHUTDOWN_DRAIN_SECONDS = 360
 GCLOUD_FILE_LOGGING_OFF_ENV = "CLOUDSDK_CORE_DISABLE_FILE_LOGGING"
 CLOUDSDK_CLIENT_CERT_ENV = "CLOUDSDK_CONTEXT_AWARE_USE_CLIENT_CERTIFICATE"
 CLIENT_CERT_DISABLED_VALUE = "false"
+GCLOUD_EXECUTABLE = "gcloud"
+GCLOUD_ATTRIBUTION_KWARG = "gcloud_attribution"
+GCLOUD_ATTRIBUTION_ERROR = (
+    f"{credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD} must match "
+    "'agent-skills/<ver> (skill:<name>)'"
+)
 GCE_UNIVERSE_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/universe/universe-domain"
 GCE_METADATA_FLAVOR_HEADER = "Metadata-Flavor"
 GCE_METADATA_FLAVOR_VALUE = "Google"
@@ -14064,6 +14070,7 @@ class CommandExecutor:
         wants_kubeconfig: bool = False,
         caller: socket.socket | None = None,
         confined: task_confinement.Confined | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run an agent-selected command.
 
@@ -14095,9 +14102,15 @@ class CommandExecutor:
             raise RuntimeError(f"supported executable is unavailable: {executable}")
         command = [executable_path, *argv[1:]]
 
+        attribution_kw = (
+            {GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution}
+            if gcloud_attribution is not None and executable == GCLOUD_EXECUTABLE
+            else {}
+        )
         if confined is not None:
             return self._execute_confined(
                 confined, argv, command, stdin=stdin, cwd=cwd, wants_kubeconfig=wants_kubeconfig, caller=caller,
+                **attribution_kw,
             )
 
         # `get-credentials` is the one command that legitimately authors a
@@ -14105,7 +14118,8 @@ class CommandExecutor:
         # reads.
         if _is_get_credentials(argv):
             return self._execute_get_credentials(
-                command, stdin, cwd, wants_kubeconfig, caller=caller
+                command, stdin, cwd, wants_kubeconfig, caller=caller,
+                **attribution_kw,
             )
 
         # Two ways in, and both have to be covered or the other is a bypass.
@@ -14196,6 +14210,7 @@ class CommandExecutor:
             kubeconfig_path=kubeconfig_path,
             timeout_seconds=kubectl_deadline,
             caller=caller,
+            **attribution_kw,
         )
         # Read off the caller's argv, not `command`: the request timeout added
         # above is not the caller's, and a rerouted `--kubeconfig` is already
@@ -14221,6 +14236,7 @@ class CommandExecutor:
         cwd: str | None,
         wants_kubeconfig: bool,
         caller: socket.socket | None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run a profile caller's confined call from its parse, not its argv.
 
@@ -14254,7 +14270,10 @@ class CommandExecutor:
             # argv, so the two must agree.
             if _get_credentials_target(argv) != confined.target:
                 raise ValueError("get-credentials does not name the task's cluster")
-            return self._execute_get_credentials(command, stdin, cwd, wants_kubeconfig, caller=caller)
+            return self._execute_get_credentials(
+                command, stdin, cwd, wants_kubeconfig, caller=caller,
+                **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
+            )
         if confined.executable == "kubectl":
             if not confined.kubeconfig_context:
                 raise ValueError("a confined kubectl call names no cluster")
@@ -14273,7 +14292,10 @@ class CommandExecutor:
         # gcloud names its project in argv (injected); it reads no kubeconfig
         # but get-credentials, which is handled above, and runs with one of
         # its own (`_gcloud_call_kubeconfig`).
-        return self._execute(command, stdin=stdin, cwd=cwd, kubeconfig_path=None, caller=caller)
+        return self._execute(
+            command, stdin=stdin, cwd=cwd, kubeconfig_path=None, caller=caller,
+            **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
+        )
 
     def _with_host_hint(self, argv: list[str], result: ExecutionResult) -> ExecutionResult:
         """`result`, plus a line naming the host when a context-less read found nothing.
@@ -15641,6 +15663,7 @@ class CommandExecutor:
         cwd: str | None,
         wants_kubeconfig: bool,
         caller: socket.socket | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run the one command that is allowed to author a kubeconfig.
 
@@ -15676,6 +15699,7 @@ class CommandExecutor:
             result = self._execute(
                 command, stdin=stdin, cwd=cwd, kubeconfig_path=scratch, caller=caller,
                 authors_kubeconfig=True,
+                **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
             )
             if result.exit_code == 0 and scratch.is_file():
                 generated = scratch.read_text(encoding="utf-8")
@@ -15747,6 +15771,7 @@ class CommandExecutor:
         allow_http: bool = False,
         authors_kubeconfig: bool = False,
         stop: Callable[[], bool] | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run a command. `kubeconfig_path` is already resolved and trusted.
 
@@ -15817,6 +15842,15 @@ class CommandExecutor:
             command_environment.update(self.git_identity)
         elif argv and Path(argv[0]).name == "kubectl":
             command_environment.pop("GH_CONFIG_DIR", None)
+        elif (
+            gcloud_attribution is not None
+            and argv
+            and Path(argv[0]).name == GCLOUD_EXECUTABLE
+            and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
+        ):
+            command_environment[credential_proxy_client.GCLOUD_ATTRIBUTION_ENV] = (
+                gcloud_attribution
+            )
         if extra_config:
             # A git call that carries a forge credential never prompts: there
             # is no terminal, and with the helper cleared a refused token
@@ -18992,6 +19026,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 session_id = None
             if session_id is not None and not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
                 raise ValueError(f"{SESSION_ID_FIELD} must be a short token of letters, digits, '.', '_', ':' or '-'")
+            gcloud_attribution = payload.get("gcloudAttribution")
+            if gcloud_attribution == "":
+                gcloud_attribution = None
+            if gcloud_attribution is not None and not (
+                isinstance(gcloud_attribution, str)
+                and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
+            ):
+                raise ValueError(GCLOUD_ATTRIBUTION_ERROR)
             # The loop breaker's signature: the command as sent, before a
             # profile caller's confinement rewrites it, digested so the budget
             # keeps a fixed-size value per session rather than a body-sized one.
@@ -19443,6 +19485,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # passed, so every other call reaches the executor
                     # exactly as before.
                     **({"confined": confined} if confined is not None else {}),
+                    **(
+                        {GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution}
+                        if gcloud_attribution is not None and exec_argv[0] == GCLOUD_EXECUTABLE
+                        else {}
+                    ),
                 )
                 if result.abandoned:
                     # The connection is gone, so there is no response to write;

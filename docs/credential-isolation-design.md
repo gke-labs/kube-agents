@@ -423,6 +423,13 @@ proxy. The credential runtime directly executes the corresponding real CLI and
 returns output and exit status. It never evaluates an agent-supplied shell
 command.
 
+The wrapper sends no environment, with one exception. On a `gcloud` call it
+forwards `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` as the `gcloudAttribution`
+request field when the value matches `agent-skills/<ver> (skill:<name>)`. The
+proxy checks the same grammar, answers `400` to anything else, and sets the
+variable on the `gcloud` child only, so a skill's usage tag reaches Google
+Cloud and no other variable does.
+
 Only `gcloud` and `kubectl` are forwarded from the sandbox. The proxy also
 rejects known credential-disclosure, credential-replacement, and
 self-modification operations, and the GitHub **write** path: merging a pull request

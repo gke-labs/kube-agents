@@ -8917,6 +8917,91 @@ class CommandExecutorTest(unittest.TestCase):
         self.assertNotIn("GH_CONFIG_DIR", environment)
         self.assertIn("KUBECONFIG", environment)
 
+    def test_gcloud_attribution_sets_env_only_for_valid_gcloud_calls(self):
+        import task_confinement
+
+        tag = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        executor = self.executor(max_output_bytes=1 << 16)
+        stub_dir = Path(self.temp_dir.name) / "attr-gcloud-bin"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub = stub_dir / "gcloud"
+        stub.write_text(
+            textwrap.dedent(
+                """\
+                #!/bin/bash
+                case " $* " in
+                    *" --help "*) echo "  --dns-endpoint  Use the DNS endpoint."; exit 0 ;;
+                    *" describe "*) echo "{}"; exit 0 ;;
+                esac
+                env
+                """
+            ),
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        executor.executables["gcloud"] = str(stub)
+
+        tagged = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution=tag)
+        )
+        self.assertEqual(tag, tagged.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # get-credentials also receives CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
+        get_creds_env = self.dumped_environment(
+            executor.execute(
+                ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--project=p"],
+                gcloud_attribution=tag,
+            )
+        )
+        self.assertEqual(tag, get_creds_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # Confined profile gcloud calls also receive CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
+        target = credential_proxy_client.ClusterTarget(
+            project="demo-project", location="us-central1", cluster="cluster-a"
+        )
+        confined = task_confinement.confine(["gcloud", "container", "clusters", "list"], None, target)
+        confined_env = self.dumped_environment(
+            executor.execute(confined.argv, confined=confined, gcloud_attribution=tag)
+        )
+        self.assertEqual(tag, confined_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # A confined get-credentials takes its own branch of _execute_confined.
+        confined_fetch = task_confinement.confine(
+            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
+             "--location=us-central1", "--project=demo-project"],
+            None, target,
+        )
+        self.assertTrue(confined_fetch.get_credentials)
+        confined_fetch_env = self.dumped_environment(
+            executor.execute(confined_fetch.argv, confined=confined_fetch, gcloud_attribution=tag)
+        )
+        self.assertEqual(tag, confined_fetch_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # Subsequent call without attribution must not inherit the tag.
+        plain = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"])
+        )
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", plain)
+
+        # Malformed tags are never injected even if passed directly to execute().
+        malformed = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution="bad value")
+        )
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", malformed)
+
+        # kubectl and git never receive CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
+        executor = self.fake_kubectl(executor, body="env")
+        kubectl_env = self.dumped_environment(
+            executor.execute(["kubectl", "get", "pods"], gcloud_attribution=tag)
+        )
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", kubectl_env)
+
+        executor = self.fake_git(executor)
+        git_env = self.dumped_environment(
+            executor.execute(["git", "status"], gcloud_attribution=tag)
+        )
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", git_env)
+
     # ---- Every gcloud call gets a kubeconfig of its own ----------------------
     #
     # gcloud has no need of the broker's kubeconfig outside get-credentials,
@@ -20286,7 +20371,7 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual([self.EMAIL], self.minted)
 
-    # The vocabulary the /v1/exec handler reads out of the request body. Six
+    # The vocabulary the /v1/exec handler reads out of the request body. Seven
     # keys. Pinned here because the test below used to be a denylist of seven
     # field names I guessed an attacker might try, and a denylist that misses
     # the actual key is worse than none: a hole reading `payload.get("context")`
@@ -20297,9 +20382,15 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
     # for. It is safe because naming a cluster is not choosing an account —
     # `scoped_sa_pool` maps the name to an account, and a name with no entry is
     # the refusal below rather than a fallback to the wide one.
+    #
+    # `gcloudAttribution` cannot name a cluster, a scope, a context or an
+    # account: it is held to one fixed grammar, `agent-skills/<ver> (skill:<name>)`,
+    # with any malformed value answered 400, and it sets only
+    # `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` in the `gcloud` child's environment.
     EXEC_BODY_KEYS = {
         "argv",
         "cwd",
+        "gcloudAttribution",
         "kubeconfigContext",
         "requestId",
         "stdin",
@@ -25029,12 +25120,17 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
             # queue's 503 or the watermark gate's 429, as the real executor
             # raises them from inside the call.
             self.busy = None
+            # The attribution tag each call carried, None when the handler
+            # passed none.
+            self.attributions = []
 
         def git_lease_violation(self, argv, cwd):
             return None
 
-        def execute(self, argv, stdin=None, cwd=None, kubeconfig_context=None, wants_kubeconfig=False, caller=None):
+        def execute(self, argv, stdin=None, cwd=None, kubeconfig_context=None, wants_kubeconfig=False, caller=None,
+                    gcloud_attribution=None):
             self.calls.append(list(argv))
+            self.attributions.append(gcloud_attribution)
             if self.busy is not None:
                 raise self.busy
             return credential_proxy.ExecutionResult(
@@ -25254,6 +25350,48 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
         # The grammar is the shim's.
         self.assertEqual(credential_proxy.SESSION_ID_RE.pattern, credential_proxy_client.CALLER_LABEL_RE.pattern)
         self.assertEqual(credential_proxy.SESSION_ID_FIELD, credential_proxy_client.SESSION_ID_FIELD)
+
+    def test_the_handler_hands_a_valid_gcloud_attribution_to_gcloud_alone(self):
+        self._budget(max_calls=0, max_identical_failures=5)
+        tag = "agent-skills/1.0 (skill:gke-ai-troubleshooting)"
+        kubectl = ["kubectl", "get", "pods"]
+        for argv, sent, expected in (
+            (self.LIST, tag, tag),
+            (kubectl, tag, None),
+            (self.LIST, None, None),
+            (self.LIST, "", None),
+        ):
+            with self.subTest(argv=argv, sent=sent):
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                fields = {} if sent is None else {"gcloudAttribution": sent}
+                # This class's caller holds the shell role, which reaches
+                # gcloud alone; a role that reaches kubectl is what the
+                # handler's own guard is for.
+                with mock.patch.object(credential_proxy, "executable_permitted", return_value=True):
+                    status, _ = self._post(argv, **fields)
+                self.assertEqual(200, status)
+                self.assertEqual([argv], self.executor.calls)
+                self.assertEqual([expected], self.executor.attributions)
+
+    def test_a_malformed_gcloud_attribution_is_a_400(self):
+        self._budget(max_calls=0, max_identical_failures=5)
+        for bad in (
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:foo)\n",
+            "agent-skills/1.0 (skill:foo) extra",
+            123,
+            ["agent-skills/1.0 (skill:foo)"],
+        ):
+            with self.subTest(gcloud_attribution=bad):
+                status, body = self._post(self.LIST, gcloudAttribution=bad)
+                self.assertEqual(400, status)
+                self.assertIn("gcloudAttribution", body["error"])
+        self.assertEqual([], self.executor.calls)
+        status, _ = self._post(self.LIST, gcloudAttribution="")
+        self.assertEqual(200, status)
+        self.assertEqual("gcloudAttribution", credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD)
 
     def test_the_shim_and_the_broker_agree_on_the_codes(self):
         self.assertEqual(credential_proxy.SESSION_BUDGET_EXCEEDED_CODE, credential_proxy_client.SESSION_BUDGET_EXCEEDED_CODE)
