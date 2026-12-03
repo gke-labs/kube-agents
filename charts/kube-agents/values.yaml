@@ -1939,12 +1939,13 @@ platformAgent:
       serviceAccountEmail: ""
     # Omit core `secrets` (`get`, `list`, `watch`) from the reader ClusterRole
     # (`kubeagents:minimal:<ns>:<name>`).
-    # - `null` (unset): new installs grant `secrets` read access (`<name>-kube-proxy`
-    #   strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-    #   Existing installs keep the `secrets` permission their ClusterRole already holds.
+    # - `null` (unset): new installs omit `secrets`. Existing installs keep the
+    #   `secrets` permission their ClusterRole already holds; one whose ClusterRole
+    #   was deleted or renamed is treated as new.
     # - `true`: omit `secrets` from the reader ClusterRole.
-    # - `false`: grant `secrets` on the reader ClusterRole, including on upgraded
-    #   existing installs.
+    # - `false`: grant `secrets` on the reader ClusterRole, on new and existing
+    #   installs (`<name>-kube-proxy` strips secret payloads from every response
+    #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly

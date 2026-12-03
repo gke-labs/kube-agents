@@ -4691,7 +4691,10 @@ func (r *PlatformAgentReconciler) resolveMinimalRoleSecretsRead(ctx context.Cont
 	var existing rbacv1.ClusterRole
 	err := r.Get(ctx, client.ObjectKey{Name: minimalRoleName}, &existing)
 	if errors.IsNotFound(err) {
-		return true, nil
+		// A new install defaults to no `secrets` rule. An existing install whose
+		// minimal ClusterRole was deleted or renamed reads as new here and comes
+		// back without the rule; spec.security.disallowSecretsRead: false adds it.
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("failed to read minimal ClusterRole %s: %w", minimalRoleName, err)

@@ -1452,14 +1452,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 

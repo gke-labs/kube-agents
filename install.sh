@@ -1013,8 +1013,8 @@ Flags for AI Agents & Automation:
   --disallow-secrets-read[=true|false]
                                 Omit core secrets (get, list, watch) from the reader
                                 ClusterRole (kubeagents:minimal:<ns>:<name>); when unset,
-                                new installs grant secrets read access and existing installs
-                                keep their current ClusterRole permissions
+                                new installs omit secrets and existing installs keep
+                                their current ClusterRole permissions
   --user-profile-enabled=BOOL   Enable user profile persona extensions
                                 (default: DEFAULT_USER_PROFILE_ENABLED,
                                 currently false)
