@@ -35,15 +35,23 @@ import (
 // The credential broker trusts the public half for the session role alone,
 // and only for that shape (credential_proxy.py, SessionTurnGate).
 //
-// The A2A gateway mounts the seed: a file, read-only, mode 0400, with its
-// path in A2A_SESSION_SIGNING_SEED_FILE. Nothing in the gateway reads it yet.
+// The A2A gateway mounts the seed: a file, read-only, with its path in
+// A2A_SESSION_SIGNING_SEED_FILE, and gets the lifetime ceiling beside it, so
+// the credentials it mints (behind A2A_MINT_RUN_CLAIMS) never outlive what the
+// broker accepts. The volume's mode is 0400, and with the pod's FSGroup set the
+// kubelet adds group read, so the file is 0440. It reads the file afresh on
+// every mint.
 // The broker gets the public half as a plain value beside the session
 // audience, so it renders only where the session role does.
 //
-// Rotation is by deleting the Secret. The operator generates a new key on its
-// next pass, the broker's environment changes and the broker rolls, and the
-// gateway's mounted file follows the Secret. A session credential signed by
-// the old key is refused from then on; each lasts one turn.
+// Rotation is by deleting the Secret. The operator doesn't watch Secrets, so
+// it generates a new key on its next pass, up to the resync interval later;
+// the broker's environment changes and the broker rolls, and the gateway's
+// mounted file follows the Secret. The seed volume is not optional, so a
+// gateway pod scheduled in that window waits on the mount until the new
+// Secret exists. A session credential signed by the old key is refused once
+// the broker has rolled; until then it is bounded by the task credential
+// lifetime ceiling.
 const (
 	// a2aSessionSigningSeedKey and a2aSessionSigningPubKey are the Secret's
 	// data keys: the seed (SC...), and its public half (C...) for a human
@@ -101,8 +109,9 @@ func a2aSessionSigningSeedVolumeSource(agent *agentv1alpha1.PlatformAgent) corev
 }
 
 // withA2ASessionSigningSeed mounts the seed into the gateway container,
-// read-only, with its path in the environment, and sets the pod's FSGroup to
-// the gateway's user so the 0400 file is readable to it.
+// read-only, with its path and the credential lifetime ceiling in the
+// environment, and sets the pod's FSGroup to the gateway's user so the file
+// (0440 under the FSGroup) is readable to it.
 func withA2ASessionSigningSeed(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, container string) {
 	spec.Volumes = append(spec.Volumes, a2aSessionSigningSeedVolumeSource(agent))
 	if spec.SecurityContext == nil {
@@ -114,7 +123,8 @@ func withA2ASessionSigningSeed(agent *agentv1alpha1.PlatformAgent, spec *corev1.
 		if c.Name != container {
 			continue
 		}
-		c.Env = append(c.Env, corev1.EnvVar{Name: a2aSessionSigningSeedFileEnvVar, Value: a2aSessionSigningSeedMountPath + "/" + a2aSessionSigningSeedFile})
+		c.Env = append(c.Env, corev1.EnvVar{Name: a2aSessionSigningSeedFileEnvVar, Value: a2aSessionSigningSeedMountPath + "/" + a2aSessionSigningSeedFile},
+			a2aTaskCredentialMaxLifetimeEnv(agent))
 		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: a2aSessionSigningSeedVolume, MountPath: a2aSessionSigningSeedMountPath, ReadOnly: true})
 	}
 }

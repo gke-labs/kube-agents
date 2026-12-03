@@ -190,7 +190,7 @@ above and the platform worked profile below are design sketches from before the 
 
 ## How a profile becomes a pod
 
-**Amended 10/22 (#3655, #3660):** profile pods and their ServiceAccounts run in their own namespace, `<agent-ns>-profiles`, not the CR's, so profile work never takes a session slot. The chart creates it, and the operator renders its pod quota (the warm workers, a surge pod per warm pool, and `spec.harness.tuning.profiles.ceiling` for Jobs) and a fence that lets its pods reach DNS, the bus, LiteLLM and the credential broker's credentialed port only. The rest of this section describes the Job-per-task path and changes with the dispatcher PRs, as #3660's "Changes to companion specs" lists.
+**Amended 10/22 (#3655, #3660):** profile pods and their ServiceAccounts run in their own namespace, `<agent-ns>-profiles`, not the CR's, so profile work never takes a session slot. The chart creates it, and the operator renders its pod quota (the warm workers, a surge pod per warm pool, and `spec.harness.tuning.profiles.ceiling` for Jobs) and a fence that lets its pods reach DNS, the bus, LiteLLM and the credential broker's credentialed port only (and `<agent>-kube-proxy`'s port once that proxy admits profile workers). The rest of this section describes the Job-per-task path and changes with the dispatcher PRs, as #3660's "Changes to companion specs" lists.
 
 **Submission is a message, not an API call.** An orchestrator delegates by publishing a
 `kind: message` envelope to `a2a.tasks.{profile}.{taskId}.in` - the profile is the
@@ -365,13 +365,16 @@ What the operator renders per profile, as built (amended 10/6):
   first PR adds the task connection, and the pod connection keeps its profile-wide task
   reach. The worker PR moves the worker onto the task connection and removes that reach, and
   it has to land before #3659's tiers stronger than Read go live.
-- Proxy confinement (#3889). A worker's `kubectl` and `gcloud` are the credential-proxy
-  shim, and they reach the shared broker, not a proxy in the worker's pod (one there could
+- Proxy confinement (#3889). A worker's `gcloud` is the credential-proxy shim, and so is
+  its `kubectl` until the operator routes it through `<agent>-kube-proxy`. The shim reaches
+  the shared broker, not a proxy in the worker's pod (one there could
   ask the metadata server for the broker's Workload Identity token). `worker-adapter` also
   carries a loopback proxy that sends `kubectl` to `<agent>-kube-proxy`; it holds no
   upstream credential, and it starts only when the worker pod has `KUBE_PROXY_URL`, which
-  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
-  The operator already renders `<agent>-kube-proxy`'s side of that path from the values
+  the operator sets once `<agent>-kube-proxy`'s side below is applied and rolled out, unless its
+  `A2A_PROFILE_KUBE_PROXY` is set to anything but `true`; `kubectl` then goes through that proxy and `gcloud`
+  stays on the broker ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
+  The operator renders `<agent>-kube-proxy`'s side of that path from the values
   below: the audience, the identity map, the signing key and the max lifetime on its
   Deployment (the workers on neither of its own caller lists), the profile namespace on its
   fence, its pod read in the profile namespace and a copy of its CA bundle there. The broker gives the
@@ -550,15 +553,15 @@ chatter.
 
 **`artifact-update` carries the streams, as named artifacts.** Seven reserved names:
 
-| Artifact name | Content                                                                                   | Producer                                               | Default consumer                                                                              |
-| ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `result`      | The deliverable, chunked per A2A chunking rules                                           | harness output                                         | posted to the requester verbatim, as `kanban_complete`'s `result` field is today              |
-| `thinking`    | Thinking/reasoning deltas                                                                 | adapter, from the harness stream                       | debug views only                                                                              |
-| `activity`    | Tool-call trace: one entry per tool invocation                                            | adapter                                                | debug views; always in the audit replay                                                       |
-| `progress`    | Agent-authored milestones - the heartbeat-note replacement                                | an explicit progress tool exposed to the agent         | rendered to chat at zero model cost                                                           |
-| `delegate`    | A session's request to hand a task on: one data part (`lib.DelegateRequest`)              | adapter, from the harness's delegate tool              | the gateway, which mints the child or refuses; never rendered to chat                         |
-| `turn`        | One finished turn's answer on a task with more turns queued, chunked like `result`        | an executor that queues follow-ups (the hermes-bridge) | renderers post it as it completes; never the deliverable - the last turn's answer is `result` |
-| `notice`      | A post of its own, mid-task, optionally with a chat message (payload spec, Chat messages) | the executor                                           | the gateway, which posts it once                                                              |
+| Artifact name | Content                                                                                   | Producer                                               | Default consumer                                                                                                                            |
+| ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `result`      | The deliverable, chunked per A2A chunking rules                                           | harness output                                         | posted to the requester, laid out as a chat message where it has one (payload spec, Chat messages), with the step line left out of the text |
+| `thinking`    | Thinking/reasoning deltas                                                                 | adapter, from the harness stream                       | debug views only                                                                                                                            |
+| `activity`    | Tool-call trace: one entry per tool invocation                                            | adapter                                                | debug views; always in the audit replay                                                                                                     |
+| `progress`    | Agent-authored milestones - the heartbeat-note replacement                                | an explicit progress tool exposed to the agent         | rendered to chat at zero model cost                                                                                                         |
+| `delegate`    | A session's request to hand a task on: one data part (`lib.DelegateRequest`)              | adapter, from the harness's delegate tool              | the gateway, which mints the child or refuses; never rendered to chat                                                                       |
+| `turn`        | One finished turn's answer on a task with more turns queued, chunked like `result`        | an executor that queues follow-ups (the hermes-bridge) | renderers post it as it completes; never the deliverable - the last turn's answer is `result`                                               |
+| `notice`      | A post of its own, mid-task, optionally with a chat message (payload spec, Chat messages) | the executor                                           | the gateway, which posts it once                                                                                                            |
 
 This maps one-to-one onto what exists. Kanban heartbeat notes become `progress` updates:
 the gateway's notifier can render them into a rolling chat line without waking any model,
@@ -613,7 +616,8 @@ GC - replay is not tied to the pod's existence.
 
 **Stopped at a write refusal.** A profile task's adapter stops the harness at the first
 definitive write refusal the credential broker made, as the in-pod broker client recorded
-it, and never on a tool's output. The client appends a record to the task's
+it, or at the first write attempt the kubectl wrapper recorded on a worker routed through
+`<agent>-kube-proxy` (below), and never on a tool's output. The client appends a record to the task's
 `write-refusals` file (on the task token's tmpfs, named in `CREDENTIAL_PROXY_REFUSAL_FILE`)
 when the broker's 403 carries `write_refusal: true`;
 [the dispatch design](spec-profiles-dispatch.md) states which refusals those are. The
@@ -641,6 +645,12 @@ reached the proxy at all, so the reason says a change was attempted and not made
 writes are refused here, not that a server refused it. On a session pod the adapter counts
 only the wrapper's own rule, with a verb of one or two lowercase words, since the reason's
 verb is shown in chat and the record file is the harness's to write. A writable kube-proxy mode, or none, records nothing.
+A profile task's adapter counts the wrapper's rule too, beside the broker's two, and its
+reason then says the task stopped. The operator gives a worker pod `KUBE_PROXY_MODE` when it
+routes the worker's `kubectl` through `<agent>-kube-proxy`
+([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)), so the wrapper
+records there and the rule stops a routed worker's task; an unrouted worker's `kubectl` is
+the broker's, under its two rules.
 
 **Evicted.** Node drains, spot preemptions, and GKE upgrades deliver `SIGTERM` with a
 grace period, and the adapter MUST trap it: flush the pending output buffer, publish

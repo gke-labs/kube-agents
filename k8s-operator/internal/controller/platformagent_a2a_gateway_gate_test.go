@@ -924,7 +924,7 @@ func TestAHeldProvisionJobReadsProvisioningNamingTheCallout(t *testing.T) {
 		}
 	}
 	jobs := &batchv1.JobList{}
-	if err := cl.List(ctx, jobs, client.InNamespace(agent.Namespace)); err != nil {
+	if err := cl.List(ctx, jobs, client.InNamespace(agent.Namespace), client.MatchingLabels{a2aComponentLabel: a2aProvisionComponent}); err != nil {
 		t.Fatal(err)
 	}
 	if len(jobs.Items) != 0 {

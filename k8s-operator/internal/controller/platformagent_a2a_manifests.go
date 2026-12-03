@@ -186,7 +186,7 @@ const (
 	defaultA2ANATSImage     = "nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
 	a2aProvisionImageEnvVar = "A2A_PROVISION_IMAGE"
 	// nats-box carries the nats CLI the provisioning script drives.
-	defaultA2AProvisionImage = "natsio/nats-box:0.14.5"
+	defaultA2AProvisionImage = "natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
 	// prometheus-nats-exporter, the metrics sidecar in the NATS pod
 	// (a2aNATSExporterContainer); images.json carries it as
 	// prometheus-nats-exporter. Pinned by digest as well as tag, the OCI
@@ -3930,6 +3930,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: "provision",
 					}}},
+					// The session-state compact Job's pods, the
+					// kv-compact principal on an hourly schedule
+					// (platformagent_a2a_kv_compact.go).
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: a2aKVCompactComponent,
+					}}},
 					// The bus migration's Jobs and pods
 					// (platformagent_a2a_bus_migration.go). Reaching the port
 					// grants nothing: each authenticates as its run's
@@ -5405,12 +5412,18 @@ const (
 	// pods (the callouts and verifiers roll together on the new operator's
 	// reconcile, each surge-first; the chart's own surges are in its count),
 	// one provisioning Job pod (at install, on any spec change and about daily
-	// after its TTL), the scope publisher's Job pods, and three for the
+	// after its TTL), the session-state compact's Job pod (hourly, never two
+	// at once, and able to overlap a provisioning run that starts while it
+	// is going), the scope publisher's Job pods, and three for the
 	// gateway's transient overshoot at the cap: a replacing turn's slot while
 	// its old pod is still going, and a gateway older than #6033, whose
 	// count-then-create race could pass a burst together (a2a/gateway/spawn.go,
 	// refuseAtSessionCap).
-	a2aQuotaTransientMargin = 2 + 1 + a2aScopePublisherJobPods + 3
+	a2aQuotaTransientMargin = 2 + 1 + a2aKVCompactJobPods + a2aScopePublisherJobPods + 3
+	// a2aKVCompactJobPods is the session-state compact's Job pods at once:
+	// one (reconcileA2ASessionStateCompact never starts a run while another
+	// is going, and a run never retries).
+	a2aKVCompactJobPods = 1
 	// a2aScopePublisherJobPods is the scope publisher's Job pods at once: one,
 	// started every scopePublishInterval and never while another is active
 	// (decideScopePublish). The margin counts it in next mode, the only mode
@@ -8121,7 +8134,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
-	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	// mounted for the gateway alone, which signs session turn credentials
+	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
@@ -8244,6 +8258,11 @@ type a2aProvisionState struct {
 	// leaseRequeue is how long until a held-back recreate of the gateway's
 	// Lease is due (ensureA2AGatewayLease); zero when none is held.
 	leaseRequeue time.Duration
+	// kvCompactRequeue is when the next session-state compact Job is due
+	// (reconcileA2ASessionStateCompact): just past the hour, or sooner while
+	// an earlier run holds this one back. Zero when the bus isn't
+	// provisioned.
+	kvCompactRequeue time.Duration
 	// busPodRequeue is how long until a bus pod stuck on an old revision is
 	// due for replacement (replaceStuckA2ANATSPod); zero when none waits.
 	busPodRequeue time.Duration
@@ -9058,6 +9077,18 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// serves creates the current one.
 	if err := r.deleteA2AProvisionJobs(ctx, agent, job.Name); err != nil {
 		return state, fmt.Errorf("failed to delete superseded A2A provision Jobs: %w", err)
+	}
+
+	// The hourly session-state compact (platformagent_a2a_kv_compact.go),
+	// only on a provisioned bus: the bucket exists, and no bus migration is
+	// taking the streams apart underneath. A completed provision Job says
+	// nothing about the identity map: its name digests its own spec, not the
+	// map, so on an upgrade the Job that completed may be the previous
+	// operator's, and the first compact can run before the callouts serve a
+	// map with the kv-compact principal. That run fails to authenticate,
+	// once, and the next hour's goes ahead. Best effort: it returns no error.
+	if a2aKVCompactWanted(agent, state.done) {
+		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
 	}
 
 	// Identity before workload: the gateway pod must not start before the

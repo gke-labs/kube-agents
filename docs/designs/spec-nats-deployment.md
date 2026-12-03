@@ -329,8 +329,8 @@ Eight KV buckets ride the same JetStream deployment:
   gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
   in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
-  writer by grant, and since the 8/31 narrowing the only reader too: no other user
-  holds `$KV.session-state.>` on either side, and the web user's consumer-create route
+  writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact's
+  `kv-compact` principal below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the
   per-stream enumeration. One write route survives and is the deliver-subject residue
   recorded with the web user below, not an exception to it: a consumer created on a
@@ -340,6 +340,37 @@ Eight KV buckets ride the same JetStream deployment:
   is a statement about grants, not a property the subject list enforces. The residue's
   closes are the residue paragraph's: the callout, or a separate account with an
   export/import.
+
+  The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
+  as routine (a finished task, a door task, an ended session, a released warm pod), so
+  every delete leaves a delete marker that stays until something purges it. With
+  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
+  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
+  migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
+  last message, headers only, and purges each marker older than 30 minutes up to the
+  marker's own sequence, so a marker younger than that stays for a watcher that hasn't
+  caught up, and a key the gateway writes again while the compact runs keeps its new value
+  (a purge of the whole key, as `nats kv compact` does, took that value too). `kv-compact` holds
+  `STREAM.INFO`, a consumer create filtered to the whole bucket, consumer delete, flow
+  control and `STREAM.PURGE` on `KV_session-state`, and nothing on any other stream, no
+  topic and no account-level request. Neither `provision` nor the gateway holds a purge
+  anywhere. What its grants can't take away: it could read every value in the bucket, the
+  bounded copy of a task's ask included, since its consumer create can't be held to
+  headers only (the compact asks for headers only and reads no value); the purge's subject filter and keep count are body
+  fields, so it could purge the whole bucket, live keys included, not just markers; its
+  consumer delete takes any consumer name on `KV_session-state`, the gateway's own watchers
+  there included (they end, and the gateway makes them again); and its consumer create
+  carries the deliver-subject residue below. A run that fails is one
+  failed Job an hour: no retry, a five-minute deadline, removed an hour after it finishes.
+  The first run after an upgrade can be one: a completed provision Job doesn't show the
+  callouts serve a map with `kv-compact` in it yet. The compact holds every listed
+  marker's key and sequence in memory before it purges, so its pod has its own 768Mi memory limit
+  and a `GOMEMLIMIT` of 640MiB, so the Go runtime collects before the limit rather than
+  letting its heap reach twice the live set; in a bucket near full, a run purges until its
+  deadline and the next hour's carries on. No compact starts while a bus migration holds
+  provisioning; one already running then finishes or fails inside its five-minute deadline.
+
 - `cap` - capability entries per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`), which landed on KV-backed
   capabilities. **Armed 9/9**, and the one bucket here whose grant story is a read
@@ -745,8 +776,10 @@ Layout:
   its consumer names are derived from the pod the API server attested rather than chosen
   by the client, so the grant can name them exactly instead of by prefix. The two
   pre-created `TASKS` durables are the other case: their names are fixed, so a deny can name
-  them exactly too. The real close is a
-  separate account with an export/import, which stays open.
+  them exactly too. `kv-compact`'s consumer create on `KV_session-state` carries the same
+  residue: its name token is any (the compact's consumer name is random) and its deliver
+  subject is the body's, so it can aim a replay of the session registry anywhere. The real
+  close is a separate account with an export/import, which stays open.
 
   **The probe subject.** `a2a.topics.shared.probe` is provisioned into `TOPICS-STATE`
   with **no writer in any user's publish list** - the single deliberate exception to the
@@ -768,7 +801,7 @@ Layout:
   (the auth callout, the agent pod - whose sidecars, the Hermes bridge included, share
   its labels - the A2A gateway, the capability verifier, the AgentProfile dispatcher (when
   rendered), session pods by the spawner's
-  labels, the provision Job,
+  labels, the provision Job, the hourly session-state compact Job,
   and the hand-applied seed Job; **amended 10/6:** and the operator's own pod, by the
   `kubeagents.x-k8s.io/a2a-bus-client: operator` label from the operator's namespace,
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the

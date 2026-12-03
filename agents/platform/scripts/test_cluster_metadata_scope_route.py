@@ -39,7 +39,11 @@ del _Route
 
 SHELL_SA = "system:serviceaccount:kubeagents-system:platform-agent"
 OTHER = "other-cluster"
-CLAUSE = f'NOT resource.labels.cluster_name=~"^({OTHER})$"'
+CLAUSE = (
+    f'NOT resource.labels.cluster_name=~"^({OTHER})$"'
+    f' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-({OTHER}-)"'
+    f' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-({OTHER}-)"'
+)
 # The namespace of the profile caller's ServiceAccount (profile_tests.PROFILE_SA)
 # and the one the tests render as the platform namespace.
 PROFILE_NAMESPACE = "kubeagents-profiles"
