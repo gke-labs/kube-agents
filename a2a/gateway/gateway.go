@@ -3350,7 +3350,7 @@ var (
 // Anything else gives no cause.
 func terminalCause(message string) string {
 	first, rest, _ := strings.Cut(message, "\n")
-	if reasonToken(first) == coreAgentErrorToken {
+	if reasonToken(first) == coreAgentFailedReason {
 		switch {
 		case strings.Contains(first, "streamed answer ended before the model finished it"):
 			return "incomplete-stream"
@@ -3395,10 +3395,10 @@ func terminalCause(message string) string {
 	return ""
 }
 
-// coreAgentErrorToken is the worker adapter's reason token for a core-agent
+// coreAgentFailedReason is the worker adapter's reason token for a core-agent
 // turn that failed (driver_coreagent.go), whose detail follows on the same
 // line.
-const coreAgentErrorToken = "error_during_execution"
+const coreAgentFailedReason = "error_during_execution"
 
 // observeDelivered, observeEnded and observeCancel are the three above as a
 // task of the record is announced: under its chain's root, and only for the
