@@ -439,7 +439,7 @@ NAP_CLASS = "NAP"
 NAP_POOL_PREFIX = "nap-"
 NAP_POOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
-    r"(?=-[0-9a-f]{8}-(?:[a-z0-9]{4}|grp)" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+    r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the

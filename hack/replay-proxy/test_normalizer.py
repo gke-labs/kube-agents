@@ -1596,6 +1596,8 @@ class AnswerMappingTest(unittest.TestCase):
         # No pattern finds a group's hash without `-grp`; the whole-token swap does after its dash (SUFFIX_CLASSES).
         self.assertEqual(recorded.apply_to_answer("template gke-seeded-a-idle-pool-fbf17745"),
                          "template gke-seeded-a-idle-pool-⟦MIG_1⟧")
+        self.assertEqual(recorded.apply_to_answer("range pods-98e91f16, label pool_ecqiyonn"),
+                         "range pods-⟦PODRANGE_1⟧, label pool_⟦NAP_1⟧")
         # A bare hash the answer repeats still counts as left literal.
         self.assertTrue(recorded.identifier_left_literal("group fbf17745"))
         current = normalizer.normalize_request(request(

@@ -291,7 +291,10 @@ The rules that keep this safe:
   and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
+  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
+  the hash (zones come from node labels, which stay literal, and group-to-pool links from
+  `instanceGroupUrls`). An answer that quotes a bound commit
   anywhere is served with this run's commit. One that holds a longer or shorter form of it than
   the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
