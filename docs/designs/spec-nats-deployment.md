@@ -34,17 +34,24 @@ routes Service on 6222, authenticated to each other by mutual TLS under the bus 
 a hostname topology spread keep one drain to one server, and a lame-duck `preStop` moves
 clients off a stopping server rather than dropping them.
 
-**Amended 12/03 (#8031):** the bus never moves to an older NATS server than it has run. A newer
-server can change the stream store, and an older one isn't promised to read it. Before the
-operator applies a bus StatefulSet whose server image is newer than any it has rendered, it
-records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version` annotation on the
-PlatformAgent. It never applies an older image than the record, nor one whose tag doesn't start
-with a full server version: it keeps the image the bus StatefulSet already runs (with none, it
-doesn't apply one) and sets `A2ABusImageHeld`, with a Warning event. The record holds only a
-version, never an image: the annotation is anyone's to write who can edit the PlatformAgent, and
-the bus image comes only from the operator's environment. That makes an operator rollback safe once the bus has moved: the older operator
-leaves the newer server running. A later operator that steps the bus through several versions
-keeps the same record. Removing the annotation clears the guard.
+**Amended 12/03 (#8031):** the operator doesn't move the bus to an older NATS server than it has
+run. A newer server can change the stream store, and an older one isn't promised to read it.
+Before the operator applies a bus StatefulSet whose server image is newer than any it has
+rendered, it records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version`
+annotation on the PlatformAgent; with no record, the version the StatefulSet runs counts as one.
+It never applies an older image than the record, nor one whose tag doesn't start with a full
+server version. It keeps the image the StatefulSet already runs when that is the operator's own
+image repository at or above the record, and otherwise doesn't apply the StatefulSet; either way
+it sets `A2ABusImageHeld`, with a Warning event. An unreadable annotation is treated the same,
+and doesn't stop the rest of the A2A reconcile. The record holds only a version, never an image:
+the annotation is anyone's to write who can edit the PlatformAgent, so it can hold the bus but
+not choose what runs in it.
+
+This makes an operator rollback to this release or a later one safe once the bus has moved: the
+older operator leaves the newer server running. A rollback to an earlier release doesn't read
+the record. The guard sees the bus only through its record and its StatefulSet: a store left on
+a retained volume after both are deleted isn't protected. A later operator that steps the bus
+through several versions keeps the same record. Removing the annotation clears the guard.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's

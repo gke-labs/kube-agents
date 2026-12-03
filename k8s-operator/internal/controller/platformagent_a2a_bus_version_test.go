@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func TestTheBusImageVersionComesFromItsTag(t *testing.T) {
 		}
 	}
 	for _, image := range []string{
-		"nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927",
+		"nats@sha256:0000000000000000000000000000000000000000000000000000000000000000", // a digest it doesn't know
 		"nats:latest",
 		"nats:alpine",
 		"nats",
@@ -89,11 +90,11 @@ func guardRecord(t *testing.T, version string) *a2aBusVersionRecord {
 // starting an older server on stores a newer one wrote, and with none
 // running it holds the StatefulSet.
 func TestTheGuardKeepsANewerBus(t *testing.T) {
-	d := guardA2ABusImage(guardImage211, guardRecord(t, "2.14.10"), guardImage214)
+	d := guardA2ABusImage(guardImage211, guardRecord(t, "2.14.10"), nil, guardImage214)
 	if d.Image != guardImage214 || d.Refused != a2aBusImageOlder {
 		t.Fatalf("decision = %+v, want the running 2.14.10 image kept, refused as older", d)
 	}
-	d = guardA2ABusImage(guardImage211, guardRecord(t, "2.14.10"), "")
+	d = guardA2ABusImage(guardImage211, guardRecord(t, "2.14.10"), nil, "")
 	if d.Image != "" || d.Refused != a2aBusImageOlder {
 		t.Fatalf("no StatefulSet: %+v, want held (no image), refused as older", d)
 	}
@@ -102,11 +103,11 @@ func TestTheGuardKeepsANewerBus(t *testing.T) {
 // An image at or above the record is applied as it is, and one above it is
 // recorded before the roll that starts it.
 func TestTheGuardPassesASameOrNewerImage(t *testing.T) {
-	d := guardA2ABusImage(guardImage211, guardRecord(t, "2.11.17"), guardImage211)
+	d := guardA2ABusImage(guardImage211, guardRecord(t, "2.11.17"), nil, guardImage211)
 	if d.Image != guardImage211 || d.Refused != "" || d.Record != nil {
 		t.Errorf("same version: %+v, want applied as is and nothing to record", d)
 	}
-	d = guardA2ABusImage(guardImage211, guardRecord(t, "2.10.29"), guardImage210)
+	d = guardA2ABusImage(guardImage211, guardRecord(t, "2.10.29"), nil, guardImage210)
 	if d.Image != guardImage211 || d.Refused != "" || d.Record == nil || d.Record.Version.String() != "2.11.17" {
 		t.Errorf("newer: %+v, want applied and recorded as 2.11.17", d)
 	}
@@ -115,11 +116,11 @@ func TestTheGuardPassesASameOrNewerImage(t *testing.T) {
 // With no record (a fresh install, or one from before the guard), the image
 // is applied as it is, and a versioned one is recorded.
 func TestTheGuardWithNoRecord(t *testing.T) {
-	d := guardA2ABusImage(guardImage210, nil, "")
+	d := guardA2ABusImage(guardImage210, nil, nil, "")
 	if d.Image != guardImage210 || d.Refused != "" || d.Record == nil || d.Record.Version.String() != "2.10.29" {
 		t.Errorf("versioned image, no record: %+v", d)
 	}
-	d = guardA2ABusImage("mirror/nats:stable", nil, "")
+	d = guardA2ABusImage("mirror/nats:stable", nil, nil, "")
 	if d.Image != "mirror/nats:stable" || d.Refused != "" || d.Record != nil {
 		t.Errorf("unversioned image, no record: %+v, want applied, nothing recorded", d)
 	}
@@ -128,9 +129,15 @@ func TestTheGuardWithNoRecord(t *testing.T) {
 // An image whose tag doesn't say its version can't be checked against the
 // record, so once there is one it isn't applied: the running image stays.
 func TestTheGuardKeepsTheRunningImageOverAnUnversionedOne(t *testing.T) {
-	d := guardA2ABusImage("mirror/nats:stable", guardRecord(t, "2.11.17"), guardImage211)
+	d := guardA2ABusImage("nats:latest", guardRecord(t, "2.11.17"), nil, guardImage211)
 	if d.Image != guardImage211 || d.Refused != a2aBusImageUnversioned {
 		t.Errorf("decision = %+v, want the running image kept, refused as unversioned", d)
+	}
+	// From another repository the running image isn't the operator's to keep
+	// either: the StatefulSet is held, and the bus runs on untouched.
+	d = guardA2ABusImage("mirror/nats:stable", guardRecord(t, "2.11.17"), nil, guardImage211)
+	if d.Image != "" || d.Refused != a2aBusImageUnversioned {
+		t.Errorf("another repository: %+v, want held, refused as unversioned", d)
 	}
 }
 
@@ -330,20 +337,91 @@ func TestTheReconcileRecordsTheFirstImage(t *testing.T) {
 	}
 }
 
-// An unreadable record holds the bus's apply rather than drop the guard.
-func TestAnUnreadableRecordFailsTheReconcile(t *testing.T) {
-	t.Setenv(a2aNATSImageEnvVar, guardImage211)
-	agent := a2aTestAgent()
-	agent.Annotations = map[string]string{a2aBusVersionAnnotation: "not json"}
-	scheme := setupScheme()
-	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, discordBotSecret(agent)).
-		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
-		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(64), OperatorNamespace: agent.Namespace}
-	if _, err := r.reconcileA2A(context.Background(), agent, homeChannelRecord{}); err == nil || !strings.Contains(err.Error(), a2aBusVersionAnnotation) {
-		t.Fatalf("err = %v, want the record named", err)
+// An unreadable record doesn't stop the A2A reconcile: with no bus to keep,
+// the StatefulSet is held and the condition names the annotation.
+func TestAnUnreadableRecordHoldsTheBusAndSaysWhy(t *testing.T) {
+	g := newGuardRig(t, guardImage211, "not json", "")
+	if images := g.busImages(t); images != nil {
+		t.Fatalf("bus StatefulSet applied on %v past an unreadable record", images)
 	}
-	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, &appsv1.StatefulSet{}); err == nil {
-		t.Error("the bus StatefulSet was applied past an unreadable record")
+	if !strings.Contains(g.state.busImageHeld, a2aBusVersionAnnotation) {
+		t.Errorf("held message %q, want the annotation named", g.state.busImageHeld)
+	}
+}
+
+// With no record (lost with a re-created PlatformAgent, or stripped), the
+// guard still compares against the server the bus StatefulSet runs: an older
+// image isn't applied over it, and the live version becomes the record.
+func TestWithNoRecordTheGuardStillKeepsANewerLiveBus(t *testing.T) {
+	d := guardA2ABusImage(guardImage210, nil, nil, guardImage211)
+	if d.Image != guardImage211 || d.Refused != a2aBusImageOlder || d.Record == nil || d.Record.Version.String() != "2.11.17" {
+		t.Errorf("decision = %+v, want the live 2.11.17 kept and recorded", d)
+	}
+	d = guardA2ABusImage(guardImage211, nil, nil, guardImage210)
+	if d.Image != guardImage211 || d.Refused != "" || d.Record == nil || d.Record.Version.String() != "2.11.17" {
+		t.Errorf("upgrade with no record: %+v, want applied and recorded as 2.11.17", d)
+	}
+}
+
+// The live image is kept only when it is the operator's own repository with a
+// version at or above the record: a StatefulSet edited to another image is not
+// re-applied while the bus is held, the StatefulSet is held instead.
+func TestTheGuardKeepsOnlyAPlausibleLiveImage(t *testing.T) {
+	for name, live := range map[string]string{
+		"another repository": "attacker.example/nats:2.14.10",
+		"unversioned":        "nats:latest",
+		"older than record":  guardImage211,
+	} {
+		d := guardA2ABusImage(guardImage211, guardRecord(t, "2.14.10"), nil, live)
+		if d.Image != "" || d.Refused != a2aBusImageOlder {
+			t.Errorf("%s (%s): %+v, want the StatefulSet held", name, live, d)
+		}
+	}
+	d := guardA2ABusImage("mirror.example:5000/nats:2.11.17-alpine", guardRecord(t, "2.14.10"), nil, "mirror.example:5000/nats:2.14.10-alpine@sha256:abc")
+	if d.Image != "mirror.example:5000/nats:2.14.10-alpine@sha256:abc" {
+		t.Errorf("same mirrored repository: %+v, want the live image kept", d)
+	}
+}
+
+// An unreadable record is a refusal, not a failed reconcile: the rest of the
+// A2A stack keeps reconciling, and the bus stays as it is.
+func TestAnUnreadableRecordHoldsOnlyTheBus(t *testing.T) {
+	d := guardA2ABusImage(guardImage211, nil, errors.New("bad"), guardImage211)
+	if d.Image != guardImage211 || d.Refused != a2aBusRecordUnreadable || d.Record != nil {
+		t.Errorf("decision = %+v, want the live image kept, refused as unreadable, nothing written", d)
+	}
+	d = guardA2ABusImage(guardImage211, nil, errors.New("bad"), "")
+	if d.Image != "" || d.Refused != a2aBusRecordUnreadable {
+		t.Errorf("no StatefulSet: %+v, want held", d)
+	}
+}
+
+// A reference by digest alone has no tag to read, but a digest this operator
+// knows (the published images it pins) says its version: an install that pins
+// one of them by digest isn't refused.
+func TestAKnownDigestSaysItsVersion(t *testing.T) {
+	for image, want := range map[string]string{
+		"mirror.example/nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29",
+		"nats@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00":                "2.11.17",
+	} {
+		v, ok := a2aBusImageVersion(image)
+		if !ok || v.String() != want {
+			t.Errorf("a2aBusImageVersion(%q) = %v, %v; want %s", image, v, ok, want)
+		}
+	}
+	d := guardA2ABusImage("mirror.example/nats@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00", guardRecord(t, "2.11.17"), nil, guardImage211)
+	if d.Refused != "" {
+		t.Errorf("a known digest pinned alone was refused: %+v", d)
+	}
+}
+
+// An unknown digest alone is refused once there is a record, and the message
+// says how to fix it: put the version tag in front of the digest.
+func TestAnUnversionedImageMessageSaysHowToFixIt(t *testing.T) {
+	want := "mirror.example/nats@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	d := guardA2ABusImage(want, guardRecord(t, "2.11.17"), nil, "")
+	msg := a2aBusImageHeldMessage(want, d, guardRecord(t, "2.11.17"), nil)
+	if !strings.Contains(msg, "mirror.example/nats:2.11.17-alpine@sha256:") {
+		t.Errorf("message %q, want the tagged form of the same reference as the fix", msg)
 	}
 }
