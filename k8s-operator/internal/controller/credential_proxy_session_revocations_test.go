@@ -155,6 +155,10 @@ func TestACollidingBrokerServiceAccountLeavesTheRevocationEntryOut(t *testing.T)
 var (
 	confQuoted       = regexp.MustCompile(`"([^"]*)"`)
 	confExportImport = regexp.MustCompile(`\{\s*(?:stream|service):\s*"([^"]+)"`)
+	// An import is a nested map, `{ stream: { account: X, subject: "..." }, to: "..." }`:
+	// every quoted string on its line is a subject it carries (the import's own
+	// subject, or a `to:` remap), so each is checked.
+	confImport       = regexp.MustCompile(`\{\s*(?:stream|service):\s*\{[^\n]*`)
 	confListSubjects = func(s string) []string {
 		var out []string
 		for _, m := range confQuoted.FindAllStringSubmatch(s, -1) {
@@ -223,6 +227,17 @@ func TestOnlyTheGatewayMayPublishSessionTurnEnds(t *testing.T) {
 			}
 		case publishReaches(allow, deny):
 			t.Errorf("static user %q may publish %s (allow %q, deny %q)", user, a2aSessionTurnEndSubject, allow, deny)
+		}
+	}
+	imports := confImport.FindAllString(conf, -1)
+	if len(imports) == 0 {
+		t.Fatal("no account imports found in the rendered nats.conf; the import check would pass vacuously")
+	}
+	for _, line := range imports {
+		for _, q := range confQuoted.FindAllStringSubmatch(line, -1) {
+			if natsSubjectMatches(q[1], a2aSessionTurnEndSubject) {
+				t.Errorf("an account import line carries %s across accounts: %s", a2aSessionTurnEndSubject, line)
+			}
 		}
 	}
 	for _, m := range confExportImport.FindAllStringSubmatch(conf, -1) {

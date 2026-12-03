@@ -18,6 +18,7 @@ package controller
 
 import (
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -133,7 +134,14 @@ func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []
 // the bus CA into the broker container. The check socket needs no volume: it
 // is in the container's own credential-proxy-runtime emptyDir.
 func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec) {
-	spec.Volumes = append(spec.Volumes, a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent))
+	// The CA bundle is created later in the pass than this Deployment
+	// (ensureA2ANATSTLS, in reconcileA2A), so its volume is optional, as the
+	// platform-agent pod's is: on a pass that stops before the bus exists
+	// the broker still starts, and the revocation process can't verify the
+	// bus, so it stays unsubscribed and every session credential is refused.
+	ca := a2aNATSCABundleVolume(agent)
+	ca.ConfigMap.Optional = ptr.To(true)
+	spec.Volumes = append(spec.Volumes, a2aBusTokenVolumeSource(), ca)
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
 		if c.Name != credentialProxyContainerName {

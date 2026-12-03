@@ -7504,6 +7504,9 @@ SESSION_REVOCATIONS_SOCKET = "/var/run/credential-proxy/session-revocations.sock
 SESSION_REVOCATIONS_TIMEOUT_SECONDS = 1.0
 # The most of an answer read; the real one is a few dozen bytes.
 SESSION_REVOCATIONS_MAX_ANSWER_BYTES = 4096
+# The longest refusal reason taken from the revocation check's answer into
+# the broker's own refusal.
+SESSION_REVOCATIONS_MAX_REASON_CHARS = 200
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -7551,7 +7554,7 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
     except ValueError:
         answer = None
     if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
-        reason = answer["reason"][:200]
+        reason = answer["reason"][:SESSION_REVOCATIONS_MAX_REASON_CHARS]
     if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
         detail = f": {reason}" if reason else f" (status {status})"
         raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")

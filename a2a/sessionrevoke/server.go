@@ -141,6 +141,10 @@ type Config struct {
 	Now func() time.Time
 }
 
+// readHeaderTimeout bounds how long the check API waits for a request's
+// headers on its socket.
+const readHeaderTimeout = 2 * time.Second
+
 // Run subscribes to session turn ends and serves the check API until ctx
 // ends or the bus connection closes for good. The set starts not connected,
 // so every check is refused until the subscription is confirmed and the
@@ -157,7 +161,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.Socket, err)
 	}
-	srv := &http.Server{Handler: Handler(set), ReadHeaderTimeout: 2 * time.Second}
+	srv := &http.Server{Handler: Handler(set), ReadHeaderTimeout: readHeaderTimeout}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(l) }()
 	defer func() {
@@ -187,6 +191,10 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	opts := []nats.Option{
 		nats.Name("a2a-session-revocations"),
+		// The callout's TokenReview runs inside every connect and every
+		// grant-expiry reconnect; the client's 2s default leaves too little
+		// for it (lib.DialTimeout).
+		nats.Timeout(lib.DialTimeout),
 		nats.RetryOnFailedConnect(true),
 		nats.MaxReconnects(-1),
 		nats.ReconnectJitter(reconnectJitter, reconnectJitterTLS),

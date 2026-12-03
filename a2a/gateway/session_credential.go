@@ -318,6 +318,10 @@ func (g *Gateway) heartbeatsSessionTurnEnds() bool {
 	return g.client != nil && g.cfg.SessionSigningSeedFile != ""
 }
 
+// sessionTurnEndHeartbeatFallbackSource names a replica with neither a pod
+// name nor a host name.
+const sessionTurnEndHeartbeatFallbackSource = "gateway"
+
 // sessionTurnEndHeartbeatSource is the heartbeat's source: this replica's
 // pod name, else its host name.
 func (g *Gateway) sessionTurnEndHeartbeatSource() string {
@@ -327,7 +331,7 @@ func (g *Gateway) sessionTurnEndHeartbeatSource() string {
 	if h, err := os.Hostname(); err == nil && h != "" {
 		return h
 	}
-	return "gateway"
+	return sessionTurnEndHeartbeatFallbackSource
 }
 
 // sessionTurnEndHeartbeatLoop publishes the session turn end heartbeat

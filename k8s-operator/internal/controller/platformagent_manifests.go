@@ -5406,6 +5406,14 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// One that could set the revocation switch would start the
 		// revocation process on a broker the operator did not arm for it.
 		credentialProxySessionRevocationsEnvVar,
+		// The revocation process's bus client reads these too: one that
+		// could set the TLS server name would point its certificate check at
+		// a name the bus does not carry, and one that could set the token
+		// file would choose the bearer token it presents (the plugin env
+		// drops both for the same reason). NATS_URL and NATS_CA_FILE are
+		// already reserved through SensitiveEnvVars.
+		a2aNATSTLSServerNameEnv,
+		a2aBusTokenFileEnv,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;

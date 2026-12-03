@@ -1902,6 +1902,7 @@ spec:
                   path: token
         - configMap:
             name: platformagent-a2a-nats-ca-bundle
+            optional: true
           name: a2a-nats-ca
 status: {}
 ---

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -13,6 +12,10 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/sessionrevoke"
 )
+
+// natsURLEnv names the bus address the revocation process dials, as every
+// bus client reads it.
+const natsURLEnv = "NATS_URL"
 
 // runSessionRevocations is `a2a session-revocations`: the broker pod's
 // revocation process (a2a/sessionrevoke). start-services.sh runs it inside
@@ -33,9 +36,9 @@ func runSessionRevocations(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("session-revocations: unexpected arguments %q", fs.Args())
 	}
-	url := os.Getenv("NATS_URL")
+	url := os.Getenv(natsURLEnv)
 	if url == "" {
-		return errors.New("session-revocations: NATS_URL is not set")
+		return fmt.Errorf("session-revocations: %s is not set", natsURLEnv)
 	}
 	// Unusable is an error rather than the default: a ceiling someone set
 	// and got wrong is not the default ceiling.
