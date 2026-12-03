@@ -4707,7 +4707,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927
+          image: nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
           lifecycle:
             preStop:
               exec:
@@ -6729,7 +6729,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-7d1eaf2c
+  name: platformagent-a2a-provision-1e09ad23
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7173,7 +7173,7 @@ spec:
               and it could not be\" >&2\n  echo \"edited anyway: nats-server refuses a
               max_consumers change on a stream that exists,\" >&2\n  echo \"  \\\"stream
               configuration update can not change MaxConsumers\\\"\" >&2\n  echo \"and
-              the bus this operator renders is pinned to nats:2.10, where that refusal
+              the bus this operator renders is pinned to nats:2.11, where that refusal
               holds.\" >&2\n  fits=$(( (live_consumers - 80) / 3 ))\n  workers_fit=$((
               (live_consumers - 30 - 20) / 6 ))\n  if [ \"${fits}\" -ge 1 ]; then\n    echo
               \"So either lower spec.harness.tuning.maxSessions to at most ${fits} - the

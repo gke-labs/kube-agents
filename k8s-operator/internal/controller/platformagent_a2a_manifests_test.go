@@ -2364,7 +2364,7 @@ func TestA2AProvisionJobConditionsDriveStatus(t *testing.T) {
 				// max_consumers change on a stream that exists -
 				// "stream configuration update can not change
 				// MaxConsumers", in every release this operator's
-				// pinned nats:2.10 bus can be - so that remedy sent
+				// pinned nats:2.11 bus can be - so that remedy sent
 				// operators to a command that could only fail. The
 				// flag and not the command: the script's
 				// max_msgs_per_subject report names a `nats stream

@@ -344,8 +344,9 @@ Seven KV buckets ride the same JetStream deployment:
   The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
   as routine (a finished task, a door task, an ended session, a released warm pod), so
   every delete leaves a delete marker that stays until something purges it. With
-  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
-  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  `discard: new` a bucket full of markers refuses every write. The bus's nats 2.11 has a
+  marker TTL, but turning it on can't be undone on a stream, so it stays off until no
+  release that might roll back runs 2.10 (#8031). What keeps it bounded is an hourly Job the operator creates for itself
   (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
   migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
   last message, headers only, and purges each marker older than 30 minutes up to the
