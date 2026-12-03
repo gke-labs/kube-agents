@@ -230,7 +230,7 @@ def _store(
     return stamp
 
 
-def _shadow(**fields: Any):
+def _shadow(budget: float = 1.0, **fields: Any):
     check = {
         "type": "shadow_report_stored",
         "audit": AUDIT,
@@ -239,7 +239,7 @@ def _shadow(**fields: Any):
         "required_finding_phrases": ["debug-binding"],
         **fields,
     }
-    return ShadowReportStoredVerifier(**check).verify(1.0)
+    return ShadowReportStoredVerifier(**check).verify(budget)
 
 
 # ---------------------------------------------------------------- shadow_report_stored
@@ -630,7 +630,9 @@ def test_this_trees_reader_refuses_the_opt_in_until_the_readers_change_lands(roo
 def test_this_trees_reader_reads_the_canarys_stream(root, monkeypatch):
     monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
     _store(root, CANARY, _shadow_envelope(CANARY))
-    result = _shadow(required_evidence_phrases=["cluster-admin"])
+    # A zero budget is one pass whose read gets the library's 30-second floor: the
+    # real reader runs three subprocesses, which a one-second budget misses under load.
+    result = _shadow(0.0, required_evidence_phrases=["cluster-admin"])
     assert result.status == "pass", result.reason
 
 
@@ -639,7 +641,8 @@ def test_this_trees_reader_keeps_the_coverage_gaps_for_the_gap_phrases(root, mon
     """The install's `show` projects the envelope; the gaps must survive that projection to be graded."""
     monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
     _store(root, CANARY, _shadow_envelope(CANARY, coverage_gaps=[WITHHELD_GAP]))
-    result = _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"])
+    # The 30-second floor, as for the evidence read above.
+    result = _shadow(0.0, required_gap_phrases=["token-sidecar", "repositories not searched"])
     assert result.status == "pass", result.reason
     assert result.raw["stored"][0]["coverage_gaps"] == [WITHHELD_GAP]
 
