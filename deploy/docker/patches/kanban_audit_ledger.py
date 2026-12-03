@@ -234,7 +234,7 @@ NOT_IN_AN_AUDIT_NAME = (
 )
 #: At most this many words of the audit's name before "audit".
 AUDIT_NAME_MAX_WORDS = 10
-_NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")\b)[\w&/.'-]+"
+_NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")(?![\w&/.'-]))[\w&/.'-]+"
 _EMPHASIS = r"(?:\*\*|__|\*|_)?"
 #: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
 #: run, whose verb's direct object is the audit: a list marker, a blockquote
@@ -258,9 +258,10 @@ RUN_REQUEST_RE = re.compile(
 #: A sentence that names the schedule rather than a run here: form 2, which
 #: ``fleet-audit/references/on-demand.md`` says never to run inline.
 NOT_A_RUN_RE = re.compile(r"\b(?:cron|trigger\w*|schedul\w*)\b", re.IGNORECASE)
-#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``
-#: and at each line break.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n")
+#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``,
+#: at a blank line, and before a list item or blockquote. A single line break
+#: inside a sentence (hard-wrapped text) does not end it.
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)")
 QUESTION_MARK = "?"
 #: ``kanban_report_format.FORMAT_MARKER``: the stanza from it down is the
 #: image's, not the request, and is not read.

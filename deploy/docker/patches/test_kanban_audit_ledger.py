@@ -972,6 +972,24 @@ class TestRequestedAudit(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIsNone(kal.requested_audit("", body))
 
+    def test_a_hyphenated_modifier_starting_like_an_excluded_word_is_part_of_the_name(self):
+        for body in (
+            "Run the on-demand compliance audit, following the compliance-audit SOP.",
+            "Run the per-cluster compliance audit per the compliance-audit SOP.",
+            "Run the in-cluster compliance audit per the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), "compliance-audit")
+        # A standalone excluded word still ends the name.
+        self.assertIsNone(kal.requested_audit("", "Run the review on compliance audit per the compliance-audit SOP."))
+
+    def test_a_line_break_inside_a_sentence_does_not_split_it(self):
+        wrapped = "Run the GCP networking fabric audit, following the\ngcp-networking-fabric-audit SOP."
+        self.assertEqual(kal.requested_audit("", wrapped), "gcp-networking-fabric-audit")
+        # A blank line and a list item still start a new sentence.
+        self.assertIsNone(kal.requested_audit("", "Run the compliance audit now\n\nper the compliance-audit SOP."))
+        self.assertIsNone(kal.requested_audit("", "Run the compliance audit\n- per the compliance-audit SOP."))
+
     def test_every_one_line_run_prompt_in_the_bench_is_a_run(self):
         """The bench's one-line "Run the X audit ..., following the <id> SOP" prompts,
         read as lines of the task files (no YAML parser here)."""
