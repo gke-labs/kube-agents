@@ -151,7 +151,7 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
 | GKE Standard | 34 | 6136m | 18768Mi | 44250m | 55072Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
-| GKE Autopilot | 34 | 8636m | 21712Mi | 44250m | 55072Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
+| GKE Autopilot | 34 | 8836m | 22032Mi | 44250m | 55072Mi | 26560Mi / 26560Mi | 7 | 228Gi | 41 |
 | One NATS server, GKE Standard | 32 | 5516m | 17520Mi | 41150m | 52576Mi | 26304Mi / 26304Mi | 5 | 148Gi | 39 |
 | Hindsight and the GitHub minter, GKE Standard | 38 | 6986m | 21200Mi | 50250m | 60704Mi | 27712Mi / 27712Mi | 8 | 236Gi | 47 |
 
