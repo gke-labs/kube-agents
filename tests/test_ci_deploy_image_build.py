@@ -248,7 +248,7 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
         self.assertEqual(len(self._calls("builds log")), 2, self.calls.read_text())
         self.assertIn(_RETRY_BUILD_ID, result.stderr, "the error names the second build")
-        self.assertIn("again, on the one resubmit", result.stderr)
+        self.assertIn("again, after its 1 resubmit(s) (#3911)", result.stderr)
 
     def test_the_resubmit_repeats_the_first_submit_exactly(self):
         self._run("FAILURE", log_line=_FLIGHTCONTROL_LOG_LINE)
@@ -311,6 +311,42 @@ class CiDeployImageBuildTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(self._calls("builds submit")), 4, self.calls.read_text())
+
+    def test_a_log_with_both_lines_gets_the_rate_limit_backoff(self):
+        # A rate-limited pull that BuildKit also reports as flightcontrol is
+        # treated as the 429, so the resubmit waits out the limit.
+        both = f"{_RATE_LIMIT_LOG_LINE} {_FLIGHTCONTROL_LOG_LINE}"
+        start = time.monotonic()
+        result = self._run("FAILURE SUCCESS", log_line=f"{both}|{_LOG_LINE}", backoff_seconds=2)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertGreaterEqual(time.monotonic() - start, 2, "the resubmit waited the backoff")
+        warning = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:")]
+        self.assertEqual(len(warning), 1, result.stderr)
+        self.assertIn(_RATE_LIMIT_WARNING, warning[0])
+
+    def test_a_spent_rate_limit_budget_still_leaves_the_flightcontrol_resubmit(self):
+        result = self._run(
+            "FAILURE FAILURE FAILURE SUCCESS",
+            log_line=f"{_RATE_LIMIT_LOG_LINE}|{_RATE_LIMIT_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}|{_LOG_LINE}",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self._calls("builds submit")), 4, self.calls.read_text())
+        warnings = [ln for ln in result.stderr.splitlines() if ln.startswith("WARNING:")]
+        self.assertEqual(len(warnings), 3, result.stderr)
+        self.assertIn("resubmit 1 of 2", warnings[0])
+        self.assertIn("resubmit 2 of 2", warnings[1])
+        self.assertIn("resubmit 1 of 1", warnings[2])
+        self.assertIn(_RETRY_WARNING, warnings[2])
+
+    def test_a_second_flightcontrol_after_a_rate_limit_fails_the_run(self):
+        result = self._run(
+            "FAILURE",
+            log_line=f"{_RATE_LIMIT_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}|{_FLIGHTCONTROL_LOG_LINE}",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 3, self.calls.read_text())
+        self.assertIn(_THIRD_BUILD_ID, result.stderr)
+        self.assertIn("after its 1 resubmit(s) (#3911)", result.stderr)
 
     def test_the_default_rate_limit_backoff_outlasts_the_limit_window(self):
         self.assertIn(
