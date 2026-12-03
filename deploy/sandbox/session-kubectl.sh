@@ -200,17 +200,22 @@ if [ -n "${KUBE_PROXY_URL:-}" ]; then
     # plain 404, read back as "the server could not find the requested
     # resource" (#7965). Refused here with the real reason instead. Only when
     # nothing else can name a cluster: no --context (registered above) and no
-    # --kubeconfig. Not for the commands that read no cluster (config,
-    # completion, help, plugin, kustomize, options, version --client), and a
+    # --kubeconfig, --server or a mounted in-cluster token. Not for the
+    # commands that read no cluster (config, completion, help, plugin,
+    # kustomize, options, version --client, --local, --dry-run=client), and a
     # word that only looks like one of them leaves kubectl to run as before.
     case ${KUBECONFIG:-} in
     '' | *:*) ;;
     *)
       if [ ! -e "$KUBECONFIG" ]; then
         refuse=1
+        # kubectl's in-cluster config, where the pod mounts a token, is a cluster.
+        if [ -n "${KUBERNETES_SERVICE_HOST:-}" ] && [ -e /var/run/secrets/kubernetes.io/serviceaccount/token ]; then
+          refuse=''
+        fi
         for a do
           case $a in
-          --kubeconfig | --kubeconfig=* | config | completion | help | plugin | kustomize | options | --client | --client=* | -h | --help) refuse='' ;;
+          --kubeconfig | --kubeconfig=* | --server | --server=* | -s | -s?* | --local | --local=* | --dry-run=client | config | completion | help | plugin | kustomize | options | --client | --client=* | -h | --help) refuse='' ;;
           esac
         done
         if [ -n "$refuse" ]; then

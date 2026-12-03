@@ -121,6 +121,7 @@ class SessionKubectlWrapperTest(unittest.TestCase):
         self.assertIn(missing, result.stderr)
         self.assertIn("does not exist", result.stderr)
         self.assertFalse(self.kubectl_log.exists(), "kubectl never ran")
+        self.assertEqual([], self.client_calls(), "a refusal records no write attempt: nothing reached kube-proxy")
 
     def test_a_missing_kubeconfig_leaves_what_names_its_own_cluster_or_none(self):
         missing = str(self.tmp / "absent.yaml")
@@ -132,6 +133,15 @@ class SessionKubectlWrapperTest(unittest.TestCase):
             (("config", "view"), {"KUBECONFIG": missing}),
             (("version", "--client"), {"KUBECONFIG": missing}),
             (("--help",), {"KUBECONFIG": missing}),
+            (("-h",), {"KUBECONFIG": missing}),
+            (("help",), {"KUBECONFIG": missing}),
+            (("completion", "bash"), {"KUBECONFIG": missing}),
+            (("plugin", "list"), {"KUBECONFIG": missing}),
+            (("--server", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("-s", "https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("--server=https://kube-proxy", "version"), {"KUBECONFIG": missing}),
+            (("set", "image", "--local", "-o", "yaml"), {"KUBECONFIG": missing}),
+            (("create", "secret", "generic", "x", "--dry-run=client", "-o", "yaml"), {"KUBECONFIG": missing}),
             (("get", "pods"), {"KUBECONFIG": str(present)}),
             (("get", "pods"), {"KUBECONFIG": missing + ":" + str(present)}),
             (("get", "pods"), {}),
