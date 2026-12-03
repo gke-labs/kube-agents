@@ -92,7 +92,13 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			return homePost{}, fmt.Errorf("%s: %w", key, err)
 		}
 		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
-		return reporter.postHomeReport(ctx, home, "", report.Text)
+		post, err := reporter.postHomeReport(ctx, home, "", report.Text)
+		if err != nil {
+			return post, err
+		}
+		// Kept against the message it landed as, as every other post is.
+		g.keepIncident(ctx, post, report, logArgs)
+		return post, nil
 	}
 	if ctx.Err() != nil {
 		// The thread's reads used the post's time and nothing was queued:

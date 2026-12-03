@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -495,7 +496,7 @@ func TestAHomeChannelChangedTodayPostsANewMessage(t *testing.T) {
 // day's thread, never the report.
 func TestAPostThatCantComeBackPostsPastALiveClaim(t *testing.T) {
 	t.Parallel()
-	r, home, clock, _ := threadRig(t)
+	r, home, clock, incidents := threadRig(t)
 	key := scheduleThreadKey("compliance-audit", clock.now())
 	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
 		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
@@ -513,5 +514,9 @@ func TestAPostThatCantComeBackPostsPastALiveClaim(t *testing.T) {
 	}
 	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
 		t.Fatalf("the live claim was disturbed: %+v", got)
+	}
+	// Kept against the message it landed as, like every other post.
+	if kept := incidents.all(); len(kept) != 1 || !strings.HasSuffix(kept[0], "|Past the claim.") {
+		t.Fatalf("incidents = %+v, want the report kept once", kept)
 	}
 }
