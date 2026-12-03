@@ -100,6 +100,7 @@ func TestClassify(t *testing.T) {
 		{"a profile child", func(t *Turn) { t.Kind = TurnChild }, StateProfileChild, ReasonNoPerson},
 		{"a scheduled run", func(t *Turn) { t.Kind = TurnScheduled }, StateUnattended, ReasonNoPerson},
 		{"a turn kind it doesn't know", func(t *Turn) { t.Kind = TurnKind(99) }, StateProfileChild, ReasonNoPerson},
+		{"a turn built without a kind", func(t *Turn) { t.Kind = TurnKind(0) }, StateProfileChild, ReasonNoPerson},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

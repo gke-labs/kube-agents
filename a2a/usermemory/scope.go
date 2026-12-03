@@ -104,8 +104,12 @@ const (
 type TurnKind int
 
 const (
+	// turnUnset is the zero value: a Turn built without a Kind. It is
+	// reserved so that an omitted Kind fails closed instead of reading as
+	// a person's message.
+	turnUnset TurnKind = iota
 	// TurnHuman is a person's message.
-	TurnHuman TurnKind = iota
+	TurnHuman
 	// TurnWake is a session woken by a finished child.
 	TurnWake
 	// TurnChild is a task delegated to a profile.
