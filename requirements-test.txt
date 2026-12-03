@@ -16,9 +16,12 @@
 # tests/e2e/requirements.txt, neither of which pulls in anything below.
 #
 # Deliberately unpinned apart from the one constraint that matters. These stand
-# in for what the runtime image gets transitively from hermes-agent
+# in for what the agent image gets transitively from hermes-agent
 # (deploy/docker/Dockerfile), which is far too heavy to install for a unit-test
 # run, so pinning them here would be pinning a fiction rather than what ships.
+# The credential-proxy image is the other runtime, and its packages are pinned:
+# deploy/docker/credential-proxy-requirements.txt. This file does not install
+# that lock, so a test of the broker here runs on these versions, not on those.
 #
 # For mcp that stand-in is checked rather than assumed, and it holds on the
 # major line only: the floor below keeps this file on the same 2.x line as

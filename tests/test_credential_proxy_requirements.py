@@ -77,6 +77,23 @@ GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", re.MULTILINE)
 HASH_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
+COPY_RE = re.compile(r"^COPY (?:.*\\\n)*.*$", re.MULTILINE)
+# Where start-services.sh finds the programs it runs, and how it names one.
+BIN_DIR = "/usr/local/bin"
+PROGRAM_RE = re.compile(re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
+# A download a RUN writes straight into that directory: `curl ... -o <path>`.
+DOWNLOAD_RE = re.compile(r"-o\s+" + re.escape(BIN_DIR) + r"/([A-Za-z0-9_.-]+)")
+# What the python base image itself puts there.
+BASE_IMAGE_PROGRAMS = frozenset({"python3"})
+# Programs the image must carry whether or not start-services.sh names them on
+# this tree: the A2A bus CLI, which a broker-side process started from
+# start-services runs, and which the image used to get from the agent image.
+REQUIRED_PROGRAMS = frozenset({"a2a"})
+# The four the script has always run; a walk that finds fewer is stale.
+KNOWN_PROGRAMS = frozenset({"envoy", "k8s-event-watcher", "drift-detector", "python3"})
+# The line that copies the a2a binary, for the test that takes it away.
+A2A_SOURCE = "/workspace/bin/a2a"
+CONTINUATION = "\\\n"
 FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE)
 ARG_RE = r"^ARG {name}=(\S+)$"
 KUBECTL_ARGS = ("KUBECTL_VERSION", "KUBECTL_SHA256_AMD64", "KUBECTL_SHA256_ARM64")
@@ -277,6 +294,102 @@ class ImageInstallsTheLockTest(unittest.TestCase):
         check = step[step.index(PROXY_CHECK) : step.index("compileall")]
         self.assertNotIn("||", check)
         self.assertNotIn("; true", check)
+
+
+def _programs_run(script: str) -> set[str]:
+    """Every `/usr/local/bin/<name>` a shell script names outside a comment line."""
+    programs: set[str] = set()
+    for line in script.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        programs.update(PROGRAM_RE.findall(line))
+    return programs
+
+
+def _programs_provided(stage_bodies: list[str]) -> set[str]:
+    """Every name the given stages put into /usr/local/bin.
+
+    A COPY whose destination is the directory provides each source under its
+    own name; a COPY whose destination is a path in it provides that name; a
+    RUN that downloads with `-o` to a path in it provides that name.
+    """
+    provided: set[str] = set()
+    for body in stage_bodies:
+        for instruction in COPY_RE.findall(body):
+            words = [word for word in instruction.replace(CONTINUATION, " ").split()[1:] if not word.startswith("--")]
+            if len(words) < 2:
+                continue
+            *sources, destination = words
+            if destination == BIN_DIR + "/":
+                provided.update(source.rstrip("/").rsplit("/", 1)[-1] for source in sources)
+            elif destination.startswith(BIN_DIR + "/"):
+                provided.add(destination[len(BIN_DIR) + 1 :])
+        for instruction in RUN_RE.findall(body):
+            provided.update(DOWNLOAD_RE.findall(instruction))
+    return provided
+
+
+def _proxy_stage_bodies() -> list[str]:
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    return [_stage_body(text, PROXY_TOOLS_STAGE), _stage_body(text, PROXY_TARGET)]
+
+
+class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
+    """start-services.sh runs programs by absolute path; the image must hold each.
+
+    While the image was built on the agent image a program arrived by
+    inheritance, so a line added to start-services.sh needed nothing in the
+    Dockerfile. It needs a COPY or an install here now, and without one the
+    container that holds the credentials exits 127 on that line.
+    """
+
+    def test_every_program_start_services_runs_is_put_into_the_image(self) -> None:
+        run = _programs_run(START_SERVICES.read_text(encoding="utf-8"))
+        self.assertLessEqual(KNOWN_PROGRAMS, run, "the walk of start-services.sh is stale")
+        provided = _programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS
+        self.assertEqual(
+            sorted(run - provided),
+            [],
+            f"start-services.sh runs these from {BIN_DIR}, and no COPY or download in the "
+            "proxy-tools or credential-proxy stage puts them there",
+        )
+
+    def test_the_image_carries_the_programs_it_must_whatever_the_script_names(self) -> None:
+        self.assertLessEqual(REQUIRED_PROGRAMS, _programs_provided(_proxy_stage_bodies()))
+
+    def test_the_script_walk_reads_a_bare_invocation_and_skips_comments(self) -> None:
+        script = (
+            "# /usr/local/bin/commented-out is prose\n"
+            "      /usr/local/bin/a2a session-revocations || true\n"
+            'PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"\n'
+            "  /usr/local/bin/envoy --config-path x &\n"
+        )
+        self.assertEqual(_programs_run(script), {"a2a", "python3", "envoy"})
+
+    def test_a_program_the_script_gains_fails_until_the_dockerfile_copies_it(self) -> None:
+        # The proxy stages as they are, less the a2a COPY, against a script
+        # that runs a2a: the first test's subtraction must name it.
+        without = [
+            "\n".join(line for line in body.splitlines() if A2A_SOURCE not in line) for body in _proxy_stage_bodies()
+        ]
+        self.assertNotIn("a2a", _programs_provided(without))
+        run = _programs_run("/usr/local/bin/a2a session-revocations || true\n")
+        self.assertEqual(run - (_programs_provided(without) | BASE_IMAGE_PROGRAMS), {"a2a"})
+        self.assertEqual(run - (_programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS), set())
+
+    def test_the_dockerfile_walk_reads_each_form(self) -> None:
+        body = (
+            "COPY --from=builder --chmod=0755 /workspace/one /workspace/two /usr/local/bin/\n"
+            "COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services\n"
+            "COPY --chmod=0644 deploy/x.yaml /etc/x/x.yaml\n"
+            'RUN curl -fsSL -o /usr/local/bin/kubectl "https://example.invalid/kubectl" && \\\n'
+            "    chmod 0755 /usr/local/bin/kubectl\n"
+        )
+        self.assertEqual(_programs_provided([body]), {"one", "two", "start-services", "kubectl"})
+        provided = _programs_provided(_proxy_stage_bodies())
+        self.assertLessEqual({"envoy", "k8s-event-watcher", "drift-detector", "start-services", "kubectl", "a2a"}, provided)
+        # `curator` is copied into the agent image beside a2a, and not here.
+        self.assertNotIn("curator", provided)
 
 
 class KubectlPinTest(unittest.TestCase):

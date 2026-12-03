@@ -3099,7 +3099,7 @@ It builds on the `python` base image instead, the one the inventory already pins
 the shell sandbox. A `proxy-tools` stage adds what the proxy runs and nothing else:
 the Python packages `deploy/docker/credential-proxy-requirements.txt` pins by hash;
 `gcloud`, `kubectl`, `gh` and `git`, the first three at stated versions; the Envoy
-binary and its config; the `k8s-event-watcher` and `drift-detector` binaries; and the
+binary and its config; the `k8s-event-watcher`, `drift-detector` and `a2a` binaries; and the
 entrypoint. A final stage copies in the scripts directory. Nothing of Hermes is in
 the image. The broker's scripts name one Hermes module, in an import guarded for the
 agent pod, and the broker takes the fallback.
@@ -3118,7 +3118,7 @@ the deepest chain shipped, so `scripts/check_image_layers.py` measures that one.
 the proxy's package set is declared rather than inherited: an import the broker gains
 needs a line in `credential-proxy-requirements.in`, and
 `tests/test_credential_proxy_requirements.py` fails until it has one. The two images
-share no layer, so a node pulls the proxy's base and packages separately from the
+share no base layer, so a node pulls the proxy's base and packages separately from the
 agent image's.
 
 The federated credential path is written against the standard library alone. It was

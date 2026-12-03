@@ -377,7 +377,7 @@ RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/
 # allowlist refuses the feature, and Hermes' Telegram adapter and send path
 # still import without it and report the dependency as absent. This stage's
 # later installs could bring the package back as a dependency, so the last RUN
-# of `platform` and of `credential-proxy` looks for it again.
+# of `platform` looks for it again; `credential-proxy` checks its own install.
 COPY deploy/docker/patches/apply_no_telegram_lazy_install.py \
      deploy/docker/patches/patchlib.py \
      /tmp/no-telegram/
@@ -2476,7 +2476,7 @@ FROM agent-base AS platform
 # plugin tree's root-ownership barrier — so the ~150MB copy-up layer caches
 # across template edits; the staged repo plugins arrive root-owned via the
 # final RUN's cp -a. Skills stay in the final RUN with their provenance
-# manifest. Not in agent-base: credential-proxy carries neither.
+# manifest. Not in agent-base: only this stage carries them.
 #
 # /opt/hermes/hermes_cli is deliberately not on the list. The only files in it
 # whose mode is ever in question are the three modules the patch layers write,
@@ -3036,8 +3036,10 @@ ENV KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 #   - curl and procps: feedback_summary.py reads the broker's /metrics with
 #     curl through `kubectl exec`, and start-services signals its supervisors'
 #     children with pkill.
-# What it drops: the agent entrypoint, the a2a and curator binaries, the Hermes
-# ENV and WORKDIR, `VOLUME /opt/data`, and every other file of the Hermes image.
+#   - /usr/local/bin/a2a, the A2A bus CLI. The image carried it by inheritance,
+#     and start-services is where a broker-side process that runs it starts.
+# What it drops: the agent entrypoint, the curator binary, the Hermes ENV and
+# WORKDIR, `VOLUME /opt/data`, and every other file of the Hermes image.
 #
 # Order within this stage is cache order, not reading order: the CLI install is
 # first because it is the most expensive and the least likely to change, the
@@ -3053,7 +3055,9 @@ FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS proxy-tools
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
 
-# The credential-aware CLIs, each at a stated version.
+# The credential-aware CLIs, each at a stated version. Nothing bumps these
+# three pins: Dependabot maintains the Python lock below and has no view of an
+# ARG, so gcloud, kubectl and gh move only when someone edits this block.
 #
 # gcloud and its GKE auth plugin come from Google's apt repository at one
 # version; apt verifies them against the repository key, which is fetched as
@@ -3125,8 +3129,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #
 # pip goes once it has checked what it installed: nothing here installs a
 # package at run time, and the installer and the libraries it vendors are not
-# something the credential container needs to hold. The base image's layer
-# still carries the files; the image's filesystem does not.
+# something the credential container needs to hold. That is two removals: the
+# installed package, and the wheel the standard library's ensurepip bundles,
+# which `python3 <wheel>/pip` runs as it stands and /tmp is writable. Nothing
+# here calls ensurepip or makes a venv. The base image's layer still carries
+# the files; this interpreter's tree under /usr/local does not, and the checks
+# after the removal fail the build if a pip wheel is left there, if pip
+# imports, or if ensurepip can still install one. That is this interpreter
+# only: the google-cloud-cli package ships an interpreter of its own under
+# /usr/lib/google-cloud-sdk/platform, with its own pip, and this stage leaves
+# Google's package as Google ships it.
 #
 # Last, the package the Hermes copy leaves out for its licence (see the
 # no-telegram block in agent-base) is not here either.
@@ -3136,7 +3148,10 @@ RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
     python3 -m pip uninstall --yes --disable-pip-version-check --root-user-action ignore pip && \
+    rm -rf "$(python3 -c 'import ensurepip, os; print(os.path.join(os.path.dirname(ensurepip.__file__), "_bundled"))')" && \
+    test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
+    ! python3 -m ensurepip >/dev/null 2>&1 && \
     python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'" && \
@@ -3180,6 +3195,12 @@ COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # the gateway pod's agent-api-auth container. Static binaries; the agent image
 # carries the same two from the same builder stage.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+# The a2a CLI, from the stage that builds it for the agent image: the broker's
+# side of the A2A bus runs it from start-services. A static binary. Not
+# curator, which nothing here runs.
+# tests/test_credential_proxy_requirements.py holds every /usr/local/bin
+# program start-services runs to an instruction in these stages.
+COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
