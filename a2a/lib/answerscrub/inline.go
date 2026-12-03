@@ -491,9 +491,7 @@ var inlineScrubRules = []inlineScrubRule{
 	}},
 	// Before every rule that reads a value within one line, so none of them
 	// redacts a wrapped value's head and leaves its rest behind.
-	{"token-wrapped", func(s string, sink secretSink) string {
-		return redactSubmatchTo(wrappedTokenPattern, s, 0, wrappedTokenRedacted, sink)
-	}},
+	{"token-wrapped", scrubWrappedTokens},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -530,6 +528,39 @@ const wrappedTokenJoiners = "-_./+="
 
 func wrappedTokenRedacted(s string, m []int) bool {
 	return m[3] > m[2] && strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) >= 0
+}
+
+// scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole.
+// A match whose head is no wrap (wrappedTokenRedacted) is not taken, and the
+// search resumes at the end of that head, not of the match: the run a
+// rejected match read as a continuation may be the next token, wrapped too.
+func scrubWrappedTokens(s string, sink secretSink) string {
+	var sb strings.Builder
+	last, pos := 0, 0
+	for pos < len(s) {
+		m := wrappedTokenPattern.FindStringSubmatchIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		for i := range m {
+			if m[i] >= 0 {
+				m[i] += pos
+			}
+		}
+		if !wrappedTokenRedacted(s, m) {
+			pos = m[3]
+			continue
+		}
+		sb.WriteString(s[last:m[0]])
+		sb.WriteString(Redacted)
+		sink.emit(s[m[0]:m[1]])
+		last, pos = m[1], m[1]
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
 }
 
 // ScrubInline is the defence in depth on the text an executor

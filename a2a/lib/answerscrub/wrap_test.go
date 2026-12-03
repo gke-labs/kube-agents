@@ -41,6 +41,18 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "Use [redacted] for the bot.",
 		},
 		{
+			// The first token is whole, so its line break is no wrap; the
+			// search must still find the wrap that starts on the next line.
+			name: "a whole token, then a wrapped one on the next line",
+			in:   "bot: xoxb-SYNTHETIC-WHOLE-00-NOT-A-TOKEN\nxoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN",
+			want: "bot: [redacted]\n[redacted]",
+		},
+		{
+			name: "two wrapped tokens on consecutive lines",
+			in:   "xoxb-SYNTHETIC-ONE-\n00-NOT-A-TOKEN\nxoxb-SYNTHETIC-TWO-\n00-NOT-A-TOKEN",
+			want: "[redacted]\n[redacted]",
+		},
+		{
 			name: "GitHub token wrapped at an underscore",
 			in:   "token ghp_SyntheticWrap_\nFixture0123456789ab",
 			want: "token [redacted]",
