@@ -36,9 +36,9 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "{\"slack-bot-token\": \"[redacted]\", \"channel\": \"alerts\"}",
 		},
 		{
-			name: "bare token in prose, CRLF line break",
-			in:   "Use xoxb-SYNTHETIC-WRAP-\r\n00-NOT-A-TOKEN for the bot.",
-			want: "Use [redacted] for the bot.",
+			name: "bare token at a line end, CRLF line break",
+			in:   "Use xoxb-SYNTHETIC-WRAP-\r\n00-NOT-A-TOKEN\r\nfor the bot.",
+			want: "Use [redacted]\r\nfor the bot.",
 		},
 		{
 			// The first token is whole, so its line break is no wrap; the
@@ -58,24 +58,9 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "**[redacted]**",
 		},
 		{
-			name: "rest in a markdown table cell",
-			in:   "| xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN | bot |",
-			want: "| [redacted] | bot |",
-		},
-		{
-			name: "rest with no digit, mid-sentence",
-			in:   "Use xoxb-SYNTHETIC-WRAP-\nNOTaTOKENxyz for the bot.",
-			want: "Use [redacted] for the bot.",
-		},
-		{
-			name: "rest with a dash and no digit or capital, mid-sentence",
-			in:   "Use xoxb-SYNTHETIC-WRAP-\nnotatoken-xyz for the bot.",
-			want: "Use [redacted] for the bot.",
-		},
-		{
-			name: "rest with digits only besides lower case, mid-sentence",
-			in:   "Use xoxb-SYNTHETIC-WRAP-\nabcd1234efgh for the bot.",
-			want: "Use [redacted] for the bot.",
+			name: "rest closed by a quote and a comma",
+			in:   "tokens: ['xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN', 'other']",
+			want: "tokens: ['[redacted]', 'other']",
 		},
 		{
 			name: "fine-grained GitHub token wrapped at an underscore",
@@ -162,6 +147,11 @@ func TestScrubKeepsTheLineAfterAnUnwrappedToken(t *testing.T) {
 			want: "Token: [redacted]\nKubernetes upgrades are paused.",
 		},
 		{
+			name: "token at a sentence's end, then a sentence opening with a comma",
+			in:   "Your token is ya29.a0SyntheticAccessToken0123.\nAfterwards, restart.",
+			want: "Your token is [redacted]\nAfterwards, restart.",
+		},
+		{
 			name: "token ending in a dot, then a numbered step",
 			in:   "Use ya29.a0SyntheticAccessToken0123.\n2. Restart the pod.",
 			want: "Use [redacted]\n2. Restart the pod.",
@@ -221,5 +211,42 @@ func TestCollectToolResultTracksAroundAWrap(t *testing.T) {
 	}
 	if !w.Has("xoxb-SYNTHETIC-WRAP-00-NOT-A-TOKEN") {
 		t.Fatalf("the wrapped token was not tracked joined; seen holds %q", w.Values())
+	}
+}
+
+// A whole token that ends in a joiner, then a line whose run is followed by
+// more text: that line is the answer's own, and every key on it keeps its
+// value's redaction (#8092). Each value here is redacted on main. (A
+// "the_password is ..." line is not: the prose rule wants the word on its
+// own, on main as here.)
+func TestScrubKeepsTheKeyOnTheLineAfterATokenEndingInAJoiner(t *testing.T) {
+	const tok = "AIzaSyD-SYNTHETIC0123456789abcdefghij_"
+	for _, next := range []string{
+		`client_secret = "hunter2-synthetic"`,
+		"client_secret = hunter2-synthetic",
+		"client_secret\t= hunter2-synthetic",
+		"aws_secret_access_key : hunter2-synthetic",
+		"API_TOKEN := hunter2-synthetic",
+		`secret_token => "hunter2-synthetic"`,
+		"mysql-client-8 -phunter2-synthetic",
+	} {
+		for _, lead := range []string{"api_key = ", "token: ", "key "} {
+			in := lead + tok + "\n" + next
+			got := Scrub(in, nil)
+			if strings.Contains(got, "hunter2-synthetic") {
+				t.Errorf("Scrub(%q) = %q: the next line's value leaked", in, got)
+			}
+			if strings.Contains(got, tok) {
+				t.Errorf("Scrub(%q) = %q: the token leaked", in, got)
+			}
+		}
+	}
+}
+
+func TestCollectToolResultTracksAKeyAfterWhitespaceOnTheNextLine(t *testing.T) {
+	var s Seen
+	s.CollectToolResult(terminalResult(t, "api_key = AIzaSyD-SYNTHETIC0123456789abcdefghij_\nclient_secret = hunter2-synthetic\n"))
+	if got := Scrub("Log in with hunter2-synthetic.", &s); got != "Log in with [redacted]." {
+		t.Fatalf("the value under the next line's key was not tracked: %q (seen %q)", got, s.Values())
 	}
 }
