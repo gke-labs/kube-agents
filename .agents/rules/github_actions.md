@@ -119,7 +119,7 @@ the Kubernetes version the matrix tests, and that is a separate decision. Cloud 
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
 `tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal
-`FROM busybox:musl` lines still pull from Docker Hub.
+`FROM debian:trixie-slim` lines still pull from Docker Hub.
 
 ## Cap the Actions cache segment download wait
 
