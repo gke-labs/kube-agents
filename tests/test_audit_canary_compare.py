@@ -21,9 +21,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "dev" / "audit_canary_compare.py"
 READER = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit-reports" / "scripts" / "report_query.py"
 
+WRITER_DIR = REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit" / "scripts"
+
 spec = importlib.util.spec_from_file_location("audit_canary_compare", SCRIPT)
 compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
+
+def compare_ids_published(finding):
+    """The id validation stamps on a finding, from the writer itself."""
+    sys.path.insert(0, str(WRITER_DIR))
+    try:
+        import audit_report
+    finally:
+        sys.path.remove(str(WRITER_DIR))
+    return audit_report.published_id(finding)
+
 
 CANARY = "compliance-audit-canary"
 LIVE = "compliance-audit"
@@ -34,8 +46,11 @@ def finding(fid, check="netpol-missing", cluster="prod-us-east"):
     return {"id": fid, "severity": "major", "title": fid, "cluster": cluster, "check": check}
 
 
-def envelope(stream, finished_at, findings, *, shadow=False, withheld=None, clusters=("prod-us-east",)):
-    checks = [{"check": "netpol-missing"}, {"check": "default-sa-automount"}]
+def envelope(
+    stream, finished_at, findings, *, shadow=False, withheld=None, clusters=("prod-us-east",),
+    checks=("netpol-missing", "default-sa-automount"), id_scheme=2,
+):
+    checks = [{"check": c} for c in checks]
     document = {
         "audit": LIVE,
         "scope": {"clusters": [{"name": c, "checks_run": checks} for c in clusters], "skipped": []},
@@ -50,7 +65,7 @@ def envelope(stream, finished_at, findings, *, shadow=False, withheld=None, clus
         "partial": bool(withheld),
         "coverage_gaps": [],
         "silent_ok": not findings,
-        "id_scheme": 2,
+        "id_scheme": id_scheme,
         "repo": STORE_KEY,
         "document": document,
     }
@@ -148,6 +163,36 @@ class TestAuditCanaryCompare(unittest.TestCase):
         line = compare.row(out[0]["run"], out[0]["comparison"])
         self.assertEqual(line["verdict"], compare.PARTIAL_COVERAGE)
         self.assertEqual(line["canary_clusters_not_audited"], ["prod-us-east"])
+
+    def verdict_of(self, canary, live):
+        self.write(CANARY, "20260826T062000.000000Z", canary, task="t-26")
+        self.write(LIVE, "20260826T062100.000000Z", live)
+        self.add_run("t-26", "2026-08-26T06:20:00Z")
+        _, out = self.main()
+        return compare.row(out[0]["run"], out[0]["comparison"])["verdict"]
+
+    def test_a_canary_extra_differs(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [finding("c")], shadow=True)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
+        self.assertEqual(self.verdict_of(canary, live), compare.DIFFERS)
+
+    def test_an_id_scheme_mismatch_differs(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, id_scheme=1)
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
+        self.assertEqual(self.verdict_of(canary, live), compare.DIFFERS)
+
+    def test_fewer_checks_and_no_finding_is_partial_coverage(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True, checks=("netpol-missing",))
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [])
+        self.assertEqual(self.verdict_of(canary, live), compare.PARTIAL_COVERAGE)
+
+    def test_a_declared_finding_still_matches(self):
+        canary = envelope(CANARY, "2026-08-26T06:40:00+00:00", [], shadow=True)
+        published = dict(finding("x"), namespace="payments", object="Namespace/payments")
+        published["id"] = compare_ids_published(published)
+        canary["document"]["declared"] = [{k: published[k] for k in ("check", "cluster", "namespace", "object")}]
+        live = envelope(LIVE, "2026-08-26T06:45:00+00:00", [published])
+        self.assertEqual(self.verdict_of(canary, live), compare.MATCH)
 
     def test_a_failed_exec_is_unread_and_the_table_goes_on(self):
         self.add_run("t-26", "2026-08-26T06:20:00Z")

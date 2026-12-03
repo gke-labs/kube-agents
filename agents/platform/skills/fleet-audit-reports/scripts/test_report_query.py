@@ -1459,8 +1459,16 @@ class TestCompare(StoreTestCase):
         self.assertTrue(payload["died"])
         self.assertIn("task-gone", payload["error"])
 
-    def test_a_sidecar_whose_digest_does_not_match_its_entry_does_not_count(self):
+    def test_a_sidecar_whose_digest_does_not_match_its_entry_is_named_not_read(self):
         self.write_canary(self.TODAY, "task-today", [finding("a")], sidecar_digest="0" * 64)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused("compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG)
+        # The task wrote here and the bytes changed: a torn entry, not a death.
+        self.assertNotIn("died", payload)
+        self.assertEqual(payload["unreadable_runs"], [f"{self.TODAY}.json"])
+
+    def test_another_tasks_sidecar_never_counts(self):
+        self.write_canary(self.TODAY, "task-other", [finding("a")])
         self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
         payload = self.refused("compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG)
         self.assertTrue(payload["died"])
@@ -1601,6 +1609,75 @@ class TestCompare(StoreTestCase):
         self.assertNotIn("died", payload)
         self.assertEqual(payload["unreadable_runs"], [f"{self.TODAY}.json"])
 
+    def test_a_check_the_live_run_covered_and_the_canary_did_not_is_short_without_a_finding(self):
+        self.write_canary(
+            self.TODAY, "task-today", [], document=self.document([], [self.cluster("prod-us-east", ran=("netpol-missing",))])
+        )
+        live_doc = self.document(
+            [], [self.cluster("prod-us-east", ran=("netpol-missing", "hostpath-mount"), na=("host-namespace",))]
+        )
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(
+            payload["canary"]["checks_short"]["items"],
+            ["prod-us-east: host-namespace", "prod-us-east: hostpath-mount"],
+        )
+        self.assertEqual(payload["live"]["checks_short"]["total"], 0)
+
+    def test_a_cluster_both_runs_skipped_is_not_short(self):
+        skipped = [{"cluster": "dr-west", "reason": "unreachable"}]
+        self.write_canary(
+            self.TODAY, "task-today", [], document=self.document([], [self.cluster("prod-us-east")], skipped=skipped)
+        )
+        self.write_run(
+            AUDIT, "20260826T062100.000000Z", [], document=self.document([], [self.cluster("prod-us-east")], skipped=skipped)
+        )
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary"]["clusters_short"]["total"], 0)
+        self.assertEqual(payload["canary"]["clusters_not_audited"]["items"], ["dr-west"])
+
+    def test_a_finding_on_a_target_neither_run_lists_is_left_to_the_writer(self):
+        # The cost stream files unattributable disks under `project/<id>`, a
+        # target scope doesn't list; the writer counts it as checked.
+        canary_doc = self.document([finding("p", cluster="project/acme")], [self.cluster("prod-us-east")])
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=self.document([], [self.cluster("prod-us-east")]))
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_MISSED]["total"], 1)
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_NOT_AUDITED]["total"], 0)
+
+    def test_a_declared_entry_matches_a_published_id_clipped_for_length(self):
+        writer = report_query._writer_helpers()
+        long = finding("placeholder", check="hostpath-mount")
+        long["object"] = "Deployment/" + "a" * 150
+        long["id"] = writer.published_id(long)
+        self.assertNotEqual(long["id"], writer.derive_finding_id(long))
+        canary_doc = self.document([], [self.cluster("prod-us-east", ran=("hostpath-mount",))])
+        canary_doc["declared"] = [{k: long[k] for k in ("check", "cluster", "namespace", "object")}]
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        live_doc = self.document([long], [self.cluster("prod-us-east", ran=("hostpath-mount",))])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(payload["live_only"][report_query.COMPARE_DECLARED]["total"], 1)
+
+    def test_a_malformed_document_is_an_error_answer_not_a_traceback(self):
+        for field, value in (("declared", 5), ("postures_withheld", {"findings": 5}), ("postures_withheld", 5)):
+            with self.subTest(field=field, value=value):
+                canary_doc = self.document([], [self.cluster("prod-us-east")])
+                canary_doc[field] = value
+                self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+                self.write_run(AUDIT, "20260826T062100.000000Z", [])
+                payload = self.refused(
+                    "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+                )
+                self.assertIn(field, payload["error"])
+        canary_doc = self.document([], [{"name": "prod-us-east", "checks_run": 5}])
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertIn("checks_run", payload["error"])
+
     def test_a_live_withheld_posture_is_not_a_canary_extra(self):
         canary_doc = self.document([finding("w", check="default-sa-automount")], [self.cluster("prod-us-east")])
         self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
@@ -1627,6 +1704,11 @@ class TestCompare(StoreTestCase):
         payload = self.compare("task-today")
         self.assertEqual(payload["clean"], {"canary": True, "live": False})
         self.assertFalse(payload["id_scheme_match"])
+
+    def test_runs_that_state_no_id_scheme_are_not_known_to_match(self):
+        self.write_canary(self.TODAY, "task-today", [], id_scheme=None)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], id_scheme=None)
+        self.assertFalse(self.compare("task-today")["id_scheme_match"])
 
     def test_help_does_not_offer_it(self):
         out = io.StringIO()

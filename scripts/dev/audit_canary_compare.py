@@ -16,13 +16,16 @@ Read-only: `kubectl get` and `kubectl exec` of the reader, nothing else.
 
 Each slot gets one verdict:
 
-- `match`: no finding is `missed` either way, the canary read every cluster the
-  live run did and ran every check it did there, and both use one id scheme.
-  Findings withheld for want of a declared-intent search, or declared intended,
-  don't count against it, and neither does silence: a canary holding only
-  withheld postures reads clean beside a live run that published them.
-- `partial-coverage`: nothing `missed`, but the canary didn't audit a cluster or
-  run a check the live run did, so the match covers less than the live run.
+- `match`: no finding is `missed` either way, the canary audited every cluster
+  the live run did and covered every check the live run covered on each, and
+  both runs state one id scheme. Findings withheld for want of a
+  declared-intent search, or declared intended, don't count against it, and
+  neither does silence: a canary holding only withheld postures reads clean
+  beside a live run that published them. A cluster both runs skipped isn't a
+  shortfall. The canary's `partial` flag and coverage gaps aren't read: until
+  its declared-intent search ships, every canary run is partial.
+- `partial-coverage`: nothing `missed`, but the canary audited fewer clusters or
+  covered fewer checks than the live run, with or without a finding to show it.
 - `differs`: a finding is `missed` one way or the other, or the id schemes differ.
 - `died`: the task wrote no entry. `unread`: the comparison couldn't be made
   (no live run in the window, an unreadable store or entry, kubectl failed).
@@ -101,7 +104,12 @@ def recent_runs(args: argparse.Namespace, run: Runner) -> list[dict]:
     if done.returncode != 0:
         raise RuntimeError(f"kubectl get {args.schedule} failed: {done.stderr.strip()}")
     schedule = json.loads(done.stdout)
-    runs = (schedule.get("status") or {}).get("recentRuns") or []
+    status = schedule.get("status") if isinstance(schedule, dict) else None
+    if status is not None and not isinstance(status, dict):
+        raise RuntimeError(f"{args.schedule}'s status is not an object")
+    runs = (status or {}).get("recentRuns") or []
+    if not isinstance(runs, list):
+        raise RuntimeError(f"{args.schedule}'s status.recentRuns is not a list")
     return sorted((r for r in runs if isinstance(r, dict)), key=lambda r: str(r.get("slotTime", "")))
 
 
@@ -137,7 +145,8 @@ def verdict(run: dict, payload: dict | None) -> str:
     if missed or not payload.get("id_scheme_match"):
         return DIFFERS
     short = (
-        payload["canary"]["clusters_not_audited"]["total"]
+        payload["canary"]["clusters_short"]["total"]
+        or payload["canary"]["checks_short"]["total"]
         or payload["live_only"][NOT_AUDITED]["total"]
         or payload["live_only"][NOT_RUN]["total"]
     )
@@ -164,6 +173,7 @@ def row(run: dict, payload: dict | None) -> dict:
             declared_by_canary=live_only[DECLARED]["total"],
             not_audited_by_canary=live_only[NOT_AUDITED]["total"],
             canary_clusters_not_audited=payload["canary"]["clusters_not_audited"]["items"],
+            canary_checks_short=payload["canary"]["checks_short"]["items"],
             unreadable_live_runs=payload.get("unreadable_live_runs") or [],
             clean=payload["clean"],
         )
@@ -179,6 +189,8 @@ def markdown(rows: list[dict]) -> str:
         notes = []
         if r.get("canary_clusters_not_audited"):
             notes.append("canary didn't audit " + ", ".join(r["canary_clusters_not_audited"]))
+        if r.get("canary_checks_short"):
+            notes.append("canary didn't cover " + ", ".join(r["canary_checks_short"]))
         if r.get("unreadable_live_runs"):
             notes.append("unreadable live runs " + ", ".join(r["unreadable_live_runs"]))
         note = r.get("error") or "; ".join(notes)

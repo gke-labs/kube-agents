@@ -868,7 +868,7 @@ def cmd_runs(args: argparse.Namespace) -> dict:
 def _writer_helpers():
     """`audit_report`, the writer, for the rules `compare` must read runs by.
 
-    A finding's id (`derive_finding_id`, for a `declared[]` entry, which
+    A finding's id (`published_id`, for a `declared[]` entry, which
     carries none) and whether a run checked a target (`unread_target_reason`)
     are the writer's own judgements. A second copy here would drift from them.
     It is imported only by `compare`, so the agent's subcommands load nothing
@@ -917,8 +917,13 @@ def run_written_by(root: str, audit_id: str, repo: str, task: str) -> str:
         except (OSError, ValueError):
             unreadable.append(name)
             continue
-        if isinstance(sidecar, dict) and sidecar.get("writer") == wanted and sidecar.get("sha256") == digest:
-            return name
+        if isinstance(sidecar, dict) and sidecar.get("writer") == wanted:
+            if sidecar.get("sha256") == digest:
+                return name
+            # This task wrote here, and the entry's bytes aren't the ones it
+            # wrote: a torn or replaced entry, which is evidence of a run,
+            # not of a death.
+            unreadable.append(name)
     if unreadable:
         raise QueryError(
             f"{audit_id} has no readable ring entry for {repo} written by task {task}, and "
@@ -982,62 +987,103 @@ def _nearest_run(
     return best[1], best[2], unreadable
 
 
+def _list_of_objects(value: object, what: str) -> list[dict]:
+    """`value` as a list of objects, absent as empty. Raises QueryError otherwise.
+
+    `compare` reads more of a document than the other subcommands do, and a
+    malformed one is an answer with an `error`, as everywhere in this file,
+    never a traceback.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(entry, dict) for entry in value):
+        raise QueryError(f"{what} is not a list of objects")
+    return value
+
+
 class _Side:
     """One run, as `compare` reads it: its findings and what it did and didn't check."""
 
     def __init__(self, writer, audit_id: str, name: str, envelope: dict) -> None:
+        where = f"{audit_id}/{name}"
         self.envelope = envelope
-        self.document = envelope["document"] if isinstance(envelope.get("document"), dict) else {}
         self.findings = _findings_of(audit_id, name, envelope)
         clusters = _scope_clusters(audit_id, name, envelope)
+        self.document = envelope["document"]
         self.ids = {str(f.get("id")) for f in self.findings}
         block = self.document.get(POSTURES_WITHHELD_KEY)
-        withheld = block.get("findings") if isinstance(block, dict) else None
-        self.withheld = [f for f in withheld or [] if isinstance(f, dict)]
+        if block is not None and not isinstance(block, dict):
+            raise QueryError(f"{where}: document.{POSTURES_WITHHELD_KEY} is not an object")
+        self.withheld = _list_of_objects(
+            (block or {}).get("findings"), f"{where}: document.{POSTURES_WITHHELD_KEY}.findings"
+        )
         self.withheld_ids = {str(f.get("id")) for f in self.withheld}
-        declared = [e for e in self.document.get(DECLARED_KEY) or [] if isinstance(e, dict)]
-        self.declared_ids = {writer.derive_finding_id(entry) for entry in declared}
+        declared = _list_of_objects(self.document.get(DECLARED_KEY), f"{where}: document.{DECLARED_KEY}")
+        # The id the ledger spells a finding by, clipped as validation clips
+        # a published one, so the two sets compare.
+        self.declared_ids = {writer.published_id(entry) for entry in declared}
         self.audited: dict[str, str] = {}
+        self.covered: dict[str, set[str]] = {}
         self.na: dict[str, set[str]] = {}
         for cluster in clusters:
-            name_ = str(cluster.get("name", "")).strip()
-            key = writer._id_segment(name_)
-            self.audited[key] = name_
-            self.na[key] = {
-                str(e.get("check")) for e in cluster.get("checks_not_applicable") or [] if isinstance(e, dict)
-            }
+            target = str(cluster.get("name", "")).strip()
+            key = writer._id_segment(target)
+            for field in ("checks_run", "checks_not_applicable"):
+                _list_of_objects(cluster.get(field), f"{where}: {target}'s {field}")
+            self.audited[key] = target
+            self.na[key] = set(writer.checks_na(cluster))
+            self.covered[key] = set(writer.checks_ran(cluster)) | self.na[key]
+        scope = self.document["scope"]
         self.skipped: dict[str, str] = {}
-        for entry in (self.document.get("scope") or {}).get("skipped") or []:
-            if isinstance(entry, dict):
-                name_ = str(entry.get("cluster", "")).strip()
-                self.skipped[writer._id_segment(name_)] = name_
+        for entry in _list_of_objects(scope.get("skipped"), f"{where}: document.scope.skipped"):
+            target = str(entry.get("cluster", "")).strip()
+            self.skipped[writer._id_segment(target)] = target
         gaps = envelope.get("coverage_gaps")
         self.gaps = [str(g) for g in gaps] if isinstance(gaps, list) else []
 
     def not_audited(self, other: "_Side") -> list[str]:
         """The clusters this run didn't read: skipped, or audited by `other` and absent here."""
         names = dict(self.skipped)
-        for key, name in other.audited.items():
+        for key, target in other.audited.items():
             if key not in self.audited and key not in self.skipped:
-                names[key] = name
+                names[key] = target
         return sorted(names.values())
 
+    def clusters_short(self, other: "_Side") -> list[str]:
+        """The clusters `other` audited and this run didn't. A cluster both skipped isn't one."""
+        return sorted(target for key, target in other.audited.items() if key not in self.audited)
 
-def _absence_reason(writer, finding: dict, other: _Side) -> str:
-    """Why `other` doesn't hold `finding`: one of COMPARE_REASONS, in their order."""
+    def checks_short(self, other: "_Side") -> list[str]:
+        """`<cluster>: <check>` for each check `other` covered on a cluster both audited and this run didn't.
+
+        Covered is ran or declared not applicable, as the writer counts a
+        check looked at. This is the coverage a finding can't show: a check the
+        other run ran and found nothing with.
+        """
+        rows = []
+        for key, target in other.audited.items():
+            if key in self.audited:
+                rows.extend(f"{target}: {check}" for check in sorted(other.covered[key] - self.covered[key]))
+        return rows
+
+
+def _absence_reason(writer, finding: dict, side: _Side, other: _Side) -> str:
+    """Why `other` doesn't hold `side`'s `finding`: one of COMPARE_REASONS, in their order."""
     fid = str(finding.get("id"))
     if fid in other.withheld_ids:
         return COMPARE_WITHHELD
     if fid in other.declared_ids:
         return COMPARE_DECLARED
     cluster = str(finding.get("cluster", "") or "")
-    check = str(finding.get("check", ""))
+    check = str(finding.get("check", "")).strip()
     key = writer._id_segment(cluster) if cluster.strip() else ""
     if key and check in other.na.get(key, set()):
         return COMPARE_NOT_APPLICABLE
-    # The writer reads a target its run never named as gone from the fleet; in
-    # a comparison it is one the other run didn't audit while this one did.
-    if key and (key in other.skipped or key not in other.audited):
+    # The writer reads a target its run never named as gone from the fleet. In
+    # a comparison, a cluster this run audited and the other didn't list is
+    # one the other didn't audit. A target neither lists (a project-level
+    # finding, say) is left to the writer's rule.
+    if key and (key in other.skipped or (key in side.audited and key not in other.audited)):
         return COMPARE_NOT_AUDITED
     if writer.unread_target_reason(other.document, check, cluster) is not None:
         return COMPARE_NOT_RUN
@@ -1070,6 +1116,10 @@ def _run_summary(audit_id: str, repo: str, name: str, side: _Side, other: _Side,
         "declared": len(side.declared_ids),
         "clusters_audited": _bounded(sorted(side.audited.values()), limit),
         "clusters_not_audited": _bounded(side.not_audited(other), limit),
+        # What the other run covered and this one didn't: the measure of a
+        # shorter run, whether or not a finding shows it.
+        "clusters_short": _bounded(side.clusters_short(other), limit),
+        "checks_short": _bounded(side.checks_short(other), limit),
         "coverage_gaps": _bounded(side.gaps, limit),
     }
 
@@ -1079,7 +1129,7 @@ def _absent_from(writer, side: _Side, other: _Side, limit: int) -> dict:
     grouped: dict[str, list[dict]] = {reason: [] for reason in COMPARE_REASONS}
     for finding in sorted(side.findings, key=_severity_key):
         if str(finding.get("id")) not in other.ids:
-            grouped[_absence_reason(writer, finding, other)].append(_identity(finding))
+            grouped[_absence_reason(writer, finding, side, other)].append(_identity(finding))
     return {reason: _bounded(rows, limit) for reason, rows in grouped.items()}
 
 
@@ -1094,11 +1144,14 @@ def cmd_compare(args: argparse.Namespace) -> dict:
     `--window-hours`, unless `--against-run` names one.
 
     Findings match by id. A finding one run holds and the other lacks is
-    grouped by why (COMPARE_REASONS), with the writer's own rules: withheld by
-    the other run for want of a declared-intent search, declared intended
-    there, a check that doesn't apply on that cluster, a cluster or check the
-    other run didn't read (`unread_target_reason`), or `missed`: the writer
-    holds that the other run checked it and saw nothing. Lists are identity
+    grouped by why (COMPARE_REASONS): withheld by the other run for want of a
+    declared-intent search, declared intended there (`published_id`), a check
+    that doesn't apply on that cluster, a cluster this run audited and the
+    other skipped or didn't list, a check the other run didn't run there
+    (`unread_target_reason`), or `missed`, where by the writer's rules the
+    other run checked that target and saw nothing. Coverage that no finding
+    shows, a cluster or check one run covered and the other didn't, is in each
+    run's `clusters_short` and `checks_short`. Lists are identity
     columns only, capped at `--limit`, each with its total.
     """
     writer = _writer_helpers()
@@ -1147,7 +1200,9 @@ def cmd_compare(args: argparse.Namespace) -> dict:
         "unreadable_live_runs": unreadable,
         # Ids compare only within one id scheme; a mismatch makes every
         # difference below suspect, so it is said once, here.
-        "id_scheme_match": canary_envelope.get("id_scheme") == live_envelope.get("id_scheme"),
+        # Two runs that don't say aren't known to match.
+        "id_scheme_match": canary_envelope.get("id_scheme") is not None
+        and canary_envelope.get("id_scheme") == live_envelope.get("id_scheme"),
         "in_both": len(canary.ids & live.ids),
         "live_only": _absent_from(writer, live, canary, args.limit),
         "canary_only": _absent_from(writer, canary, live, args.limit),

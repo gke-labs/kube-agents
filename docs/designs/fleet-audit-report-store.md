@@ -520,11 +520,12 @@ holds the digest of the entry's bytes. A shadow run records no run start, so a c
 paired with the live stream's run nearest it in time, start against start (finish against finish
 where the canary records no start), within `--window-hours`, or with the run `--against-run` names.
 A finding one run holds and the other lacks is grouped by why, using the writer's own rules
-(`derive_finding_id`, `unread_target_reason`). The other run may have withheld it pending a
-declared-intent search, declared it intended, found the check inapplicable on that cluster, not
-audited that cluster, or not run the check there. Only `missed` remains, where by the writer's rules
-the other run checked that target and found nothing. A slot whose task wrote no entry is reported as
-a died run. `scripts/dev/audit_canary_compare.py` runs the comparison for each of a canary
+(`published_id`, `unread_target_reason`). The other run may have withheld it pending a
+declared-intent search, declared it intended, found the check inapplicable on that cluster, skipped
+or not listed a cluster this run audited, or not run the check there. Only `missed` remains, where by
+the writer's rules the other run checked that target and found nothing. Coverage no finding shows (a
+cluster or check one run covered and the other didn't) is listed per run. A slot whose task wrote no
+entry is reported as a died run. `scripts/dev/audit_canary_compare.py` runs the comparison for each of a canary
 AgentSchedule's `recentRuns` and gives each slot a verdict.
 
 ## 7. Rejected alternatives
