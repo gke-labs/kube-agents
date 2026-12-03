@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py' -t dep
 import ast
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -792,6 +793,8 @@ CHAT_RUN = (
 )
 CHAT_ANSWER = "**One orphaned firewall rule is open in `p1`.**"
 AUDIT_REPORT = Path(__file__).resolve().parents[3] / "agents/platform/skills/fleet-audit/scripts/audit_report.py"
+BENCH_TASKS = Path(__file__).resolve().parents[3] / "bench/tasks"
+BENCH_RUN_PROMPT = re.compile(r"^(?:prompt:)?\s*[\"']?(Run\b[^\n.]*\bfollowing the [\w-]+ SOP\b[^\n\"']*)")
 
 
 class RequestFixture(Fixture):
@@ -911,6 +914,20 @@ class TestRequestedAudit(unittest.TestCase):
             ("Run the upgrade retrospective following the upgrade-retrospective SOP.", "upgrade-retrospective"),
             ("What did it find last week? Run the networking audit following the "
              f"{NET} SOP.", NET),
+            ("Re-run the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("Rerun the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("Start the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("Please kick off the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("**Run** the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("> Run the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("1. Run the compliance audit per the compliance-audit SOP.", "compliance-audit"),
+            ("Run the compliance audit using the compliance-audit SOP.", "compliance-audit"),
+            ("Run the compliance audit as the compliance-audit SOP describes.", "compliance-audit"),
+            ("Run compliance-audit per the compliance-audit SOP.", "compliance-audit"),
+            ("Run the security and RBAC posture audit across every cluster you manage, following the "
+             "compliance-audit SOP, and report the result.", "compliance-audit"),
+            ("Run the gce-compute-fleet-audit audit across the fleet, following the "
+             "gce-compute-fleet-audit SOP.", "gce-compute-fleet-audit"),
         ):
             with self.subTest(body=body):
                 self.assertEqual(kal.requested_audit("", body), audit)
@@ -932,9 +949,42 @@ class TestRequestedAudit(unittest.TestCase):
             "Do our clusters follow the compliance-audit SOP",
             "Do I run the compliance audit per the compliance-audit SOP?",
             "Report what the compliance audit found per the compliance-audit SOP.",
+            # A run verb whose object is not the audit (review of 2f7aaddbc).
+            "Do not run the compliance audit; just explain check RBAC-3 per the compliance-audit SOP.",
+            "Note: do not rerun the audit, triage the existing findings per the compliance-audit SOP.",
+            "Do a review of the compliance audit findings per the compliance-audit SOP.",
+            "Run me through the compliance audit per the compliance-audit SOP.",
+            "Do explain what the compliance audit checks, per the compliance-audit SOP.",
+            "Do the findings of the last compliance audit hold up per the compliance-audit SOP.",
+            "Perform a review of last week's audit issue per the compliance-audit SOP.",
+            "Conduct a post-mortem of why the audit failed, per the compliance-audit SOP.",
+            "Run kubectl get pods and compare to the last audit, per the compliance-audit SOP.",
+            "Run the numbers on the audit backlog per the compliance-audit SOP.",
+            "Execute the remediation from the last compliance audit per the compliance-audit SOP.",
+            "Do the fixes the compliance audit found, per the compliance-audit SOP.",
+            "Run the remediation for finding 3 of the compliance audit, following the compliance-audit SOP.",
+            "Never run the compliance audit per the compliance-audit SOP.",
+            # One excluded word each, with no determiner to fall back on.
+            "Do not run compliance audit per the compliance-audit SOP.",
+            "Execute remediation from compliance audit per the compliance-audit SOP.",
+            "Do explain what compliance audit checks per the compliance-audit SOP.",
         ):
             with self.subTest(body=body):
                 self.assertIsNone(kal.requested_audit("", body))
+
+    def test_every_one_line_run_prompt_in_the_bench_is_a_run(self):
+        """The bench's one-line "Run the X audit ..., following the <id> SOP" prompts,
+        read as lines of the task files (no YAML parser here)."""
+        found = 0
+        for path in sorted(BENCH_TASKS.glob("*/task.yaml")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                prompt = BENCH_RUN_PROMPT.match(line)
+                if not prompt:
+                    continue
+                found += 1
+                with self.subTest(case=path.parent.name, prompt=prompt.group(1)):
+                    self.assertIsNotNone(kal.requested_audit("", prompt.group(1)))
+        self.assertGreater(found, 0)
 
     def test_the_streams_match_the_registry(self):
         """``AUDIT_NAMES`` is ``audit_report.AUDITS``'s ids and human names, in order."""

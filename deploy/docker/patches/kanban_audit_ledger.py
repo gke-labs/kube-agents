@@ -67,7 +67,10 @@ session, refused or not, the gate refuses once with the next step
 published" first, and accepts the retry with that mark
 (:data:`REQUEST_NOT_PUBLISHED_PREFIX`). A card that names no SOP, or whose
 worker issued a ``start`` command (a ``START REFUSED`` included), is read as
-above. The card is read from the board (``connect``); a failed read lets the
+above. Known limits of the match, which lets such cards through unrefused: a
+run request split across sentences ("Run the audit. Follow the X SOP."), one
+in another language, and one phrased as a question or a request ("can you
+run ..."). The card is read from the board (``connect``); a failed read lets the
 completion through. Only this card's session is read, as above: a run card
 is never handed to a child card, because the skill makes the worker that
 holds it the audit worker ("Run an audit", form 1; ``on-demand.md`` form 1),
@@ -211,21 +214,46 @@ UNNAMED_AUDIT = "fleet audit"
 #: the compliance-audit SOP"; group 1 is the stream. Only half of a run
 #: request: :data:`RUN_REQUEST_RE` is the other.
 SOP_RUN_RE = re.compile(
-    r"\b(?:follow(?:ing|s)?|per|according\s+to)\s+(?:the\s+)?`?("
+    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?`?("
     + "|".join(re.escape(audit) for audit in AUDIT_IDS)
     + r")`?\s+SOP\b",
     re.IGNORECASE,
 )
+#: Words that cannot sit inside the audit's name in a run request: a
+#: negation, a preposition, a pronoun, a wh-word or a determiner. One of them
+#: between the verb and "audit" means the verb's object is something else
+#: ("Run me through the audit", "Do a review of the audit findings",
+#: "Execute the remediation from the last audit"). "and" is not here: the
+#: streams' own names carry it ("security and RBAC posture audit").
+NOT_IN_AN_AUDIT_NAME = (
+    "not", "never", "no", "of", "from", "for", "through", "on", "in", "into",
+    "to", "with", "about", "at", "by", "after", "before", "over", "per",
+    "me", "us", "you", "it", "them", "i", "we", "what", "why", "how", "when",
+    "where", "which", "who", "whether", "the", "a", "an", "this", "that",
+    "these", "those", "my", "our", "your", "its", "their", "last",
+)
+#: At most this many words of the audit's name before "audit".
+AUDIT_NAME_MAX_WORDS = 10
+_NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")\b)[\w&/.'-]+"
+_EMPHASIS = r"(?:\*\*|__|\*|_)?"
 #: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
-#: run: an imperative run verb first (after a list marker or a short label
-#: such as "Goal:"), and the audit, by the word "audit" or "retrospective",
-#: after it. "Run the GCP networking fabric audit, following the ... SOP"
-#: matches; "Rank by severity per the ... SOP", "Explain check RBAC-3
-#: according to the ... SOP" and "Does our cluster follow the ... SOP" do not.
+#: run, whose verb's direct object is the audit: a list marker, a blockquote
+#: or a short label ("Goal:") may come first, then "please", an imperative
+#: run verb (emphasis allowed), at most one determiner, and a bounded run of
+#: name words ending in "audit" or "retrospective" (a token such as
+#: "compliance-audit" counts). "Run the GCP networking fabric audit,
+#: following the ... SOP" matches; "Do not run the audit; explain RBAC-3 per
+#: the ... SOP", "Run me through the audit per the ... SOP" and "Execute the
+#: remediation from the last audit per the ... SOP" do not.
 RUN_REQUEST_RE = re.compile(
-    r"(?:[-*]\s+)?(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?(?:please\s+)?"
-    r"(?:run|perform|execute|do|conduct|carry\s+out)\b.*\b(?:audit|retrospective)\b",
-    re.IGNORECASE | re.DOTALL,
+    r"\s*(?:>\s*)?(?:(?:[-*]|\d+[.)])\s+)?(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?(?:please\s+)?"
+    + _EMPHASIS
+    + r"(?:re-?run|run|perform|execute|do|conduct|carry\s+out|start|kick\s+off)"
+    + _EMPHASIS
+    + r"\s+(?:(?:the|a|an|this|that|our|your)\s+)?"
+    + r"(?:" + _NAME_WORD + r"\s+){0," + str(AUDIT_NAME_MAX_WORDS) + r"}"
+    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b",
+    re.IGNORECASE,
 )
 #: A sentence that names the schedule rather than a run here: form 2, which
 #: ``fleet-audit/references/on-demand.md`` says never to run inline.
