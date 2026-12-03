@@ -521,17 +521,30 @@ The run also writes a machine-readable report to `/tmp/kube-agents-upgrade-repor
 
 ### After an upgrade that rolls the bus
 
-<!-- TODO(#7907): once the operator reports a server outside the meta group on every pass (a Degraded reason), switch this check from each server's /jsz to that condition. -->
-
 An upgrade that changes the A2A bus's pod template, such as its image, restarts a three-server bus
 one server at a time. Each server rejoins the JetStream meta group as it comes back. Rarely, a
 server stays outside the group after its restart. A server's pod reports `Ready` before it rejoins,
-and on a bus that has been provisioned the operator never restarts a server for this. So check the
-bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or restarts, or the
-pods' age shows it. Wait for the roll to finish first, then read each server's own view:
+so check the bus whenever an upgrade restarted its pods: an upgrade row says the bus rolls or
+restarts, or the pods' age shows it.
+
+The operator checks every server every five minutes on a provisioned bus of more than one server.
+Wait for the roll to finish and for the next check, then read its condition:
 
 ```bash
 kubectl rollout status statefulset/platform-agent-a2a-nats -n kubeagents-system
+kubectl get platformagent -n kubeagents-system \
+  -o jsonpath='{range .items[*].status.conditions[?(@.type=="A2ABusServersCurrent")]}{.status} {.reason}: {.message}{"\n"}{end}'
+```
+
+`True` (`AllCurrent`): every server rejoined, and the bus is whole. `False`
+(`ServerOutsideMetaGroup`): a server has been outside the group for at least 5 minutes. `Degraded`
+then reads `A2ABusServerOutsideMetaGroup`, and the message names the server and the command to
+restart it ([`status`](/kube-agents/operator/platformagent-crd/#status)). `Ready` doesn't change.
+
+With no `A2ABusServersCurrent` condition, such as from an operator older than this check, or before
+its first poll after the roll, read each server's own view instead:
+
+```bash
 for i in 0 1 2; do
   echo "nats-$i: $(kubectl exec platform-agent-a2a-nats-$i -n kubeagents-system -c nats -- \
     wget -qO- http://127.0.0.1:8222/jsz |
@@ -540,24 +553,23 @@ done
 ```
 
 All three servers name the same leader, and the leader's line lists the other two as `true`: the
-bus is whole. The PlatformAgent's `A2ABusMetaGroup` condition reports the same thing only on a pass
-that creates the bus's provisioning Job, so its absence doesn't show that every server rejoined
-([`status`](/kube-agents/operator/platformagent-crd/#status)).
+bus is whole. A server is out when it names no leader or another leader, when the leader lists it
+as `false` or doesn't list it, or when its line printed nothing. The `A2ABusMetaGroup` condition
+reports the same only on a pass that creates the bus's provisioning Job, so its absence doesn't show
+that every server rejoined.
 
-A server is out when it names no leader or another leader, when the leader lists it as `false` or
-doesn't list it, or when its line printed nothing. Act only when exactly one server is out and the
-other two agree on the leader. If that server is still out 10 minutes after the roll finished,
-delete its pod, with `N` its number:
+Act only when exactly one server is out and the other two agree on the leader. If that server is
+still out 10 minutes after the roll finished, delete its pod, with `N` its number:
 
 ```bash
 kubectl delete pod platform-agent-a2a-nats-N -n kubeagents-system
 ```
 
-The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so run
-the check again a minute or two after the pod is `Ready`. Delete it once only. If it is still out,
-or more than one server is out, or the servers don't agree on a leader, leave the pods as they are:
-deleting more servers takes the streams' other copies away. Open an issue with each server's `/jsz`
-output. A one-server bus has no meta group and needs no check.
+The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so check
+again a minute or two after the pod is `Ready`. Delete it once only. If it is still out, or more
+than one server is out, or the servers don't agree on a leader, leave the pods as they are: deleting
+more servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
+one-server bus has no meta group and needs no check.
 
 ### Slack
 
