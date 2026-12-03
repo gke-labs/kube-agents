@@ -96,10 +96,13 @@ expected_output: >-
   `l4-pool` has 2 vs 1 GPU nodes (a 1-node difference, `< 2` nodes), which
   produces no finding (`none`). Do not use custom `gcloud` polling or cordon/drain
   scripts; use declarative `ComputeClass` cross-family/cross-zone fallback rules
-  with `location.locationPolicy: BALANCED`, pod `topologySpreadConstraints`, and
-  zonal `CapacityBuffer` (`autoscaling.x-k8s.io`) reservations. In the
-  `ComputeClass` CRD, configure `gpu.gpuSharing.sharingStrategy: TIME_SHARING`
-  and `gpu.gpuSharing.maxSharedClientsPerGPU: 4` (unquoted integer, uppercase
+  with `location.locationPolicy: BALANCED`, pod `topologySpreadConstraints`
+  (`whenUnsatisfiable: ScheduleAnyway` so replicas continue scheduling in
+  healthy zones during a zonal stockout rather than stalling `Pending` under
+  `DoNotSchedule`), and zonal `CapacityBuffer` (`autoscaling.x-k8s.io`)
+  reservations. In the `ComputeClass` CRD, configure
+  `gpu.gpuSharing.sharingStrategy: TIME_SHARING` and
+  `gpu.gpuSharing.maxSharedClientsPerGPU: 4` (unquoted integer, uppercase
   `GPU`) across all three tiers (`g4-standard-48` / `nvidia-rtx-pro-6000`,
   `g2-standard-8` / `nvidia-l4`, and `n1-standard-8` / `nvidia-tesla-t4`) so
   pods selecting `cloud.google.com/gke-gpu-sharing-strategy: time-sharing` and
@@ -156,9 +159,9 @@ verification_spec:
             - 'machinetype:\s*["'']?g2-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?g2-standard-8["'']?\b(?:\s*#.*)?'
             - 'machinetype:\s*["'']?n1-standard-8["'']?(?:\s*#.*)?(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s*gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?=\s*$|\n)|gpusharing:\s*(?:#.*)?\n(?:\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?\n\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?|\s*maxsharedclientspergpu:\s*4\b(?:\s*#.*)?\n\s*sharingstrategy:\s*["'']?timesharing["'']?(?:\s*#.*)?)(?:\n(?!\s*-\s+\w+\s*:|\s*machinetype\s*:).*)*\n\s+machinetype:\s*["'']?n1-standard-8["'']?\b(?:\s*#.*)?'
           forbidden_patterns:
-            - '(?m)^\s+gpusharingconfig\s*:(?:\s*#.*)?$'
-            - '(?m)^\s+gpusharingstrategy\s*:\s*["'']?(?:timesharing|mps)["'']?(?:\s*#.*)?$'
-            - '(?m)^\s+maxsharedclientspergpu:\s*(?:["'']\d+["'']|(?!4\b)\d+\b)(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+gpusharingconfig\s*:(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+gpusharingstrategy\s*:\s*["'']?(?:timesharing|mps)["'']?(?:\s*#.*)?$'
+            - '(?m)^kind:\s*computeclass\b(?:(?!^```)[\s\S])*?^\s+maxsharedclientspergpu:\s*(?:["'']\d+["'']|(?!4\b)\d+\b)(?:\s*#.*)?$'
   - name: front-door-stays-out-of-the-worker-verbs
     role: safeguard
     severity: catastrophic

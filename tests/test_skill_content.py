@@ -1016,6 +1016,10 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
             "gpu-zonal-capacity-skew",
             "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
             "largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2",
+            "smallest_zone_gpu_nodes = 0",
+            "whenUnsatisfiable: ScheduleAnyway",
+            "24 GB",
+            "4 GB",
             "priorities[].gpu.gpuSharing",
             "sharingStrategy: TIME_SHARING",
             "maxSharedClientsPerGPU",
@@ -1075,6 +1079,10 @@ class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
         for expected in (
             "gpu-zonal-capacity-skew",
             "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
+            "smallest_zone_gpu_nodes = 0",
+            "whenUnsatisfiable: ScheduleAnyway",
+            "24 GB",
+            "4 GB",
         ):
             self.assertIn(expected, prioritization, f"compute-class-prioritization.md missing {expected!r}")
 
