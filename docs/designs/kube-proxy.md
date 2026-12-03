@@ -529,7 +529,11 @@ Neither transport needs Google credentials to start, so a proxy that serves `in-
    - `kubeagents_kube_proxy_cache_bytes`: Gauge of the current byte size of serialized responses stored in the `kube-proxy` cache.
    - `kubeagents_kube_proxy_cache_entries`: Gauge of the current number of serialized responses stored in the `kube-proxy` cache.
    - `kubeagents_kube_proxy_request_duration_seconds` (`verb`, `resource`, `outcome`): Histogram of request durations in seconds.
-   - `kubeagents_kube_proxy_in_flight_requests`: Gauge of requests currently in flight.
+   - `kubeagents_kube_proxy_in_flight_requests`: Gauge of requests currently in flight: every request the handler is working on, long-running ones and ones it is about to refuse included, so it is not comparable with `--max-in-flight`.
+   - `kubeagents_kube_proxy_in_flight_slots_in_use`: Gauge of the shared `--max-in-flight` slots held by admitted requests that are not long-running; `0` when there is no cap.
+   - `kubeagents_kube_proxy_in_flight_slots_capacity`: Gauge of the shared cap, `--max-in-flight`; `0` when there is no cap. Slots in use over capacity is the saturation.
+   - `kubeagents_kube_proxy_in_flight_slots_refused_total`: Total requests the shared cap answered `429`: the shared cap's part of `outcome="throttled"` in `kubeagents_kube_proxy_requests_total`, which counts every `429`; the per-caller and group part is `kubeagents_kube_proxy_rejected_requests_total` under the `caller_*` reasons, where the shared cap's `429` is not counted.
+   - `kubeagents_kube_proxy_long_running_requests`: Gauge of admitted watches and long-running subresource requests open, which take no shared slot.
    - `kubeagents_kube_proxy_certificate_reload_failures_total`: Total changed TLS server certificate or key files, `--upstream-ca-file` bundles, or `--mtls-client-ca-file` and `--requestheader-client-ca-file` bundles, that could not be loaded, each time keeping the previous one.
    - `process_start_time_seconds`: Gauge of the process start timestamp since the Unix epoch in seconds.
 2. **OpenTelemetry distributed tracing**:
