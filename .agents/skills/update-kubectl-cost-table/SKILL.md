@@ -16,6 +16,10 @@ The table is written only by `scripts/dev/profile_kubectl_costs.py`, never by ha
 # When
 
 - `KUBECTL_VERSION` in `deploy/sandbox/Dockerfile` changes: re-profile every tier.
+  - A pin runs ahead of the table only as the one pair `PIN_AHEAD_OF_TABLE` names in
+    `deploy/sandbox/test_kubectl_admit.py`. Now: pin 1.36.7, table measured with 1.35.10 (#8113).
+  - Re-profile every tier in one change and set `PIN_AHEAD_OF_TABLE` to `None` in it; the test fails
+    a table that matches the pin while the pair is listed.
 - The admission logged `other` events: a command the agents run has no entry. Read them from a
   live shell with `kubectl -n <ns> exec <name>-shell-0 -c shell -- cat
 /run/kube-agents-sandbox/kubectl-admission/events.log`. Add each key's command to `COMMANDS` in
