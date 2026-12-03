@@ -194,7 +194,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -223,7 +224,8 @@ HEADER_NAME_RE = re.compile(r"[A-Za-z]")
 # Starts a re-padded table's header line in the key, so a table left as
 # written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
 # a character between them, so restore and the placeholder checks never see it.
-TABLE_MARKER = OPEN + CLOSE + " "
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
 # Put in place of the first space of each gap before a row's cell (same
 # length, so age_columns still reads positions) while the rules run, and split
 # on after: no rule matches it, so none reads across two cells, and each row
@@ -1778,6 +1780,10 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
         # Outside an answer only: a served answer keeps the recording's spacing
         # with this run's values, so its columns may no longer line up.
         regions = [] if self.in_answer else table_regions(text)

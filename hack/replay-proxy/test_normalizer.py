@@ -388,6 +388,15 @@ class TablePaddingTest(unittest.TestCase):
         table = "NAME    IP            NODE\nweb\x001   10.4.13.170   n1"
         self.assertEqual(norm(table), "NAME    IP            NODE\nweb\x001   ⟦IP_1⟧   n1")
 
+    def test_text_holding_the_marker_never_keys_like_a_re_padded_table(self):
+        self.assertNotEqual(norm("⟦⟧ NAME   A\nx      y"), norm("NAME  A\nx     y"))
+        self.assertTrue(norm("⟦⟧ NAME   A\nx      y").startswith(normalizer.TABLE_MARKER_BRACKETS * 2))
+
+    def test_an_attempt_heading_is_not_read_across_two_cells(self):
+        first, second = "### Attempt 1 — x", "y, 2026-12-03 07:38, just now)"
+        out = norm("NAME".ljust(len(first) + 3) + "B\n" + first + "   " + second)
+        self.assertIn("just now)", out)
+
     def test_a_header_a_rule_shortened_leaves_the_table_as_written(self):
         # No rule changes an all-caps header today; the check keeps a future one from splitting it wrong.
         regions = [(0, 2, [0, 7])]
