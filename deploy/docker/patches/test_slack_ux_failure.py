@@ -375,6 +375,13 @@ class MarkTest(FlagOn):
         self.assertEqual(chat["choices"], [{"text": runtime.OFFER_LABEL}])
         self.assertNotIn("[next:", chat["detail"])
 
+    def test_a_command_hidden_by_a_format_character_leaves_the_try_again(self):
+        # The button strips the zero-width character and refuses the command it reveals,
+        # so the layout must read the step the same way or the reply has no button at all.
+        for step in ("/session\u200b", "delegate\u200b: check", "st\u200bop"):
+            chat = runtime.layout(REPLY + f"\n\n[next: {step}]", True)
+            self.assertEqual(chat["choices"], [{"text": runtime.OFFER_LABEL}], step)
+
     def test_an_unmarked_reply_keeps_its_declared_line(self):
         # Only a failure wake's reply is drawn here; any other is upstream's, line and all.
         self.assertEqual(self.draw(_event(), content=DECLARED_REPLY), _render(DECLARED_REPLY))
