@@ -601,6 +601,8 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 		state := lib.StateFailed
 		return done(Result{State: state}, a.finalize(state, fmt.Sprintf("reason: script-failed - script %s exited %d", sr.name, res.exitCode), ""))
 	}
-	r, err := a.completeWith(res.stdout)
+	// No chat layout: a script's stdout is tool output, not a model answer, so
+	// a headline, next step or choices read off it would be invented.
+	r, err := a.completeWithLayout(res.stdout, false)
 	return done(r, err)
 }

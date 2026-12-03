@@ -323,6 +323,35 @@ def test_load_run_rejects_a_timing_that_is_not_a_finite_positive_number(make_run
     assert record is not None and record.turn1_s is None
 
 
+def test_load_run_reads_the_model_call_seconds_beside_the_opening_turn(make_run):
+    run = make_run()
+    (run / "timing.json").write_text('{"turn1_s": 4.25, "llm_s": 63.8, "llm_calls": 9}', encoding="utf-8")
+    record = load_run(run)
+    assert (record.turn1_s, record.llm_s) == (4.25, 63.8)
+    (run / "timing.json").write_text('{"turn1_s": 4.25, "llm_s": 0}', encoding="utf-8")
+    assert load_run(run).llm_s is None
+
+
+def test_a_partial_model_time_is_not_read_as_the_runs(noop_spec, make_run):
+    """The harness writes a sum it does not vouch for under another key, so
+    the record, the repetition and the case JSON never show it as the run's."""
+    run = make_run()
+    (run / "timing.json").write_text('{"turn1_s": 4.25, "llm_partial_s": 63.8, "llm_calls": 9}', encoding="utf-8")
+    record = load_run(run)
+    assert (record.turn1_s, record.llm_s) == (4.25, None)
+    assert classify_rep(noop_spec, run, 1).llm_s is None
+    assert grade_case(noop_spec, [run], admitted=True).to_dict()["reps"][0]["llm_s"] is None
+
+
+def test_the_repetition_and_the_case_json_carry_the_model_call_seconds(noop_spec, make_run):
+    timed = make_run()
+    (timed / "timing.json").write_text('{"llm_s": 31.2}', encoding="utf-8")
+    assert classify_rep(noop_spec, timed, 1).llm_s == 31.2
+
+    reps = grade_case(noop_spec, [timed, make_run()], admitted=True).to_dict()["reps"]
+    assert [r["llm_s"] for r in reps] == [31.2, None]
+
+
 def test_the_repetition_and_the_case_json_carry_the_opening_turn_seconds(noop_spec, make_run):
     timed = make_run()
     (timed / "timing.json").write_text('{"turn1_s": 4.25}', encoding="utf-8")

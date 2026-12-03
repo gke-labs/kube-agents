@@ -28,6 +28,8 @@ import textwrap
 import unittest
 from unittest import mock
 
+from pathlib import Path
+
 import yaml
 
 from . import _harness as h
@@ -2200,7 +2202,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             'NOT (resource.type="k8s_container" AND '
             'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
         )
-        excluded = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+        excluded = (
+            'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+        )
         profile = cp.Principal(
             workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
             role=cp.CALLER_ROLE_PROFILE, task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
@@ -3960,6 +3965,61 @@ class A4DelegationAttenuates(unittest.TestCase):
             "the A3 inject-endpoint assertion is gone; A4's triggering clause "
             "now has no test at all",
         )
+
+
+class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
+    """A3: a cluster that the install excludes is left out of every log read,
+    its nodes' own entries included.
+
+    A node's serial console log entry has the resource type gce_instance,
+    whose labels name the instance, the project and the zone, and no cluster.
+    So the exclusion clause also drops entries by the node's instance name,
+    and a read of the node's serial port is refused. The instance names
+    below are the forms GKE gives a node (gke- on Standard, gk3- on
+    Autopilot).
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    AUTOPILOT_NODE = "gk3-scratch-pool-1-362a4fd7-6qhq"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def _exclusions(self, directory: str) -> object:
+        scope = {"present": True, "projects": ["proj-a"], "exclude": {"projects": [], "clusters": [self.EXCLUDED]}}
+        scope_file = Path(directory) / "scope.json"
+        scope_file.write_text(json.dumps(scope), encoding="utf-8")
+        return h.scope_exclude.Exclusions(path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""))
+
+    def test_A3_a_logging_read_leaves_out_an_excluded_clusters_node_entries(self) -> None:
+        """The clause on every logging read names the node's instance label as well as the cluster label."""
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            read = h.cluster_metadata_scope.scoped_argv(["gcloud", "logging", "read", "severity>=ERROR"], exclusions)
+            relay = h.cluster_metadata_scope.filter_with_exclusion("severity>=ERROR", exclusions)
+            pattern = exclusions.node_name_pattern()
+        instance_term = f'NOT labels."compute.googleapis.com/resource_name"=~"{pattern}"'
+        self.assertIn(instance_term, read[3])
+        self.assertIn(instance_term, relay)
+        for name in (self.NODE, self.AUTOPILOT_NODE):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        self.assertNotRegex(self.OTHER_NODE, pattern)
+
+    def test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused(self) -> None:
+        """The port's text is the node's serial console log."""
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for name in (self.NODE, self.AUTOPILOT_NODE):
+                with self.subTest(name=name):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(
+                            ["gcloud", "compute", "instances", "get-serial-port-output", name, "--zone=us-central1-a"],
+                            exclusions,
+                        )
+            h.cluster_metadata_scope.check_cluster_reads(
+                ["gcloud", "compute", "instances", "get-serial-port-output", self.OTHER_NODE, "--zone=us-central1-a"],
+                exclusions,
+            )
 
 
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):

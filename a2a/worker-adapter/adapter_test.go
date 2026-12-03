@@ -59,13 +59,21 @@ const (
 
 func startServerOpt(t *testing.T, withVerifier bool) string {
 	t.Helper()
+	return startServerSized(t, withVerifier, 0)
+}
+
+// startServerSized is startServerOpt with the bus's max message size set
+// (0 keeps the server's default).
+func startServerSized(t *testing.T, withVerifier bool, maxPayload int32) string {
+	t.Helper()
 	opts := &server.Options{
-		Host:      "127.0.0.1",
-		Port:      int(testPort.Add(1)),
-		JetStream: true,
-		StoreDir:  t.TempDir(),
-		NoLog:     true,
-		NoSigs:    true,
+		Host:       "127.0.0.1",
+		Port:       int(testPort.Add(1)),
+		JetStream:  true,
+		StoreDir:   t.TempDir(),
+		NoLog:      true,
+		NoSigs:     true,
+		MaxPayload: maxPayload,
 	}
 	s, err := server.NewServer(opts)
 	if err != nil {

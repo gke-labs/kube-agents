@@ -3210,9 +3210,9 @@ its own and take the annotation off the gateway's. Neither ships today.
 its callers, but `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount and
 nothing varies on which one presented the token. What separates them is the audience and
 the role table it feeds ([Caller authentication](#caller-authentication)), and that rests
-entirely on the operator projecting a distinct audience per Pod: an install whose broker
-has no `CREDENTIAL_PROXY_CHAT_AUDIENCE` is back to one role for every caller. Federation
-does not fix this one.
+entirely on the operator projecting a distinct audience per Pod: a service-account broker
+with no `CREDENTIAL_PROXY_CHAT_AUDIENCE`, or one equal to the shell's, refuses to start
+rather than give every caller one role. Federation does not fix this one.
 
 ---
 
