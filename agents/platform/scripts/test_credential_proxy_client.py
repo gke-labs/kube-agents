@@ -1932,8 +1932,41 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         kubeconfig_dir = self.directory / "kubeconfigs"
         kubeconfig_dir.mkdir()
         target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
-        self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
         self.assertFalse(target.exists())
+        # Not silent: the next kubectl reading KUBECONFIG finds no file.
+        self.assertIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_tasks_own_kubeconfig_flag_is_not_the_landing(self):
+        # --kubeconfig is the caller's destination, written as before; the
+        # KUBECONFIG warning stays, since the variable decided nothing.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        generated = write_kubeconfig(self.directory).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(target), KUBE_PROXY_URL="http://127.0.0.1:41234",
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT,
+                        ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--kubeconfig", str(target)],
+                    )
+        self.assertEqual(0, exit_code)
+        said = stderr.getvalue()
+        self.assertIn("KUBECONFIG", said)
+        self.assertNotIn("through the kube-proxy loopback", said)
+        self.assertTrue(target.is_file())
 
     def test_a_routed_task_writes_nothing_outside_the_kubeconfig_dir(self):
         kubeconfig_dir = self.directory / "kubeconfigs"
