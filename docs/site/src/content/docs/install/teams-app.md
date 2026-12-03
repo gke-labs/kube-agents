@@ -76,10 +76,17 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
+The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "sent" dialog and is never answered.
+
+An app uploaded from an earlier sample has no such entry, and Teams no longer accepts that sample's manifest. Teams currently refuses an upload without the `supportsChannelFeatures` line, which its manifest schema marks optional. The refusal reads "Update your manifest to include `supportsChannelFeatures=tier1`": the earlier sample at version 1.16, and manifests at 1.24 and 1.30 without the line, were each refused that way. To add the action, copy the sample's `$schema`, `manifestVersion` and `supportsChannelFeatures` line, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, and put the sample's `composeExtensions` block in your manifest. Then raise its `version` and upload the package again.
+
+The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. The install's tenant check is on the conversation, not on each sender, so where `allowAllUsers` is on, such a member can use the agent there. Keep `allowedUsers` to a list, or keep the app out of shared channels.
+
 ## Talk to the bot
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
+- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)).
 
 ## Verify
 

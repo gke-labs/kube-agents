@@ -260,8 +260,8 @@ feeds `FLUENT_BIT_IMAGE`:
 Each takes `repository` and `tag`; the pins are those in `images.json`, which
 `make mirror-images` copies, and the operator's compiled defaults and the chart's
 own copy in `templates/_helpers.tpl` (`kube-agents.a2aBusImageDefaults`) are the
-same pins (`make images-check` holds the four in step). The reloader and the
-exporter are pinned by digest as well as tag. Under
+same pins (`make images-check` holds the four in step). All four are pinned by
+digest as well as tag. Under
 `global.thirdPartyImageRegistry` each renders as `<prefix>/<trailing name>:<tag>`
 with the digest dropped, because the mirror holds the copy by tag and the
 copy's digest differs from the upstream one. A release whose values carry no

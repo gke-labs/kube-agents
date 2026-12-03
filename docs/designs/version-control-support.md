@@ -1791,7 +1791,7 @@ GitHub forge and sets the minter's `SOURCE_SYSTEM_API_BASE_URL` to
 too. It is a Go program on the default HTTP transport, which reads the system
 roots: the bundle in its image, and each certificate file in the directories
 `SSL_CERT_DIR` names. So the chart mounts the forge's `caBundleRef` key into
-the minter's pod and points `SSL_CERT_DIR` at it. The minter's client trusts
+the minter's pod and lists its directory in `SSL_CERT_DIR`. The minter's client trusts
 the configured CA for all of its outbound calls, beside the image's bundle.
 The CA is one that the customer trusts and installs. No `githubMinter.*` value
 repeats the host or the CA: the forge declaration is the one place both are

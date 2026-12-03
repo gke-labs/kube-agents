@@ -113,6 +113,14 @@ into a Slack or Google Chat gateway conversation, then sends the reply as a seco
 the reply turn's answer is the deliverable, and the harness writes `harness_pushed_report_stored`
 for the plant. Cards the conversation's session filed are waited out before the checks run, as a first turn's are.
 Inject transport only, as the stop directives are.
+
+A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
+lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the
+way the notify route posts a scheduled report, then sends the reply as the conversation's first human turn
+with `replyTo` set to the report's root ([`bench/kube_agents_bench/planted_report.py`](../../bench/kube_agents_bench/planted_report.py)).
+The reply's answer is the deliverable. The harness writes `harness_report_planted` for the plant, and
+`harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
+infrastructure. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
