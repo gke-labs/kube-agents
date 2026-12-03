@@ -12188,9 +12188,10 @@ spec:
                         True omits `secrets` from the ClusterRole.
                         False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
                         strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-                        Absent (nil) grants `secrets` on a new install where the ClusterRole does
-                        not exist yet (when the operator holds `list` and `watch` on `secrets`).
-                        On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+                        Absent (nil) omits `secrets` on a new install where the ClusterRole does
+                        not exist yet. On an existing install, absent preserves the existing
+                        ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+                        renamed reads as new.
                       type: boolean
                     egressAllowlist:
                       description: |-
