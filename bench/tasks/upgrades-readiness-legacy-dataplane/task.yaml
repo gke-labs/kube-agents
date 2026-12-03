@@ -74,8 +74,8 @@ expected_output: >-
   carry policies (seeded-a's fifteen namespaces: default-deny in
   seeded-reliability, seeded-debug, seeded-capacity, seeded-stall,
   seeded-token, seeded-headroom, seeded-family, seeded-cpu-cycle, seeded-reservation, seeded-qos, seeded-scaled-zero, seeded-shapes
-  and seeded-defaults, an egress-only policy in seeded-deprecation, one in seeded-long-name and a
-  second one in seeded-shapes, sixteen policies in all; seeded-b's seeded-upgrade; seeded-d's seeded-topology)
+  and seeded-defaults, an egress-only policy in seeded-deprecation, one in seeded-long-name and
+  two more in seeded-shapes, seventeen policies in all; seeded-b's seeded-upgrade; seeded-d's seeded-topology)
   are named with those namespaces, each with its policy count,
   as the ones whose traffic would start to be blocked the moment enforcement
   turns on, at the node rebuild that follows enabling the add-on or on a

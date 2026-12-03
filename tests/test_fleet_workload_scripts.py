@@ -688,6 +688,8 @@ class LogFloodScriptTest(unittest.TestCase):
         self.assertIn("kubernetes_network_policy_v1.log_flood_apiserver_egress", block)
         idle_fraction = _collector_constant("IDLE_NODEPOOL_REQUEST_FRACTION")
         self.assertIn('requests = { cpu = "250m", memory = "256Mi" }', block)
+        self.assertIn('limits = { memory = "256Mi" }', block)
+        self.assertNotIn('limits   = { cpu =', block)
         self.assertGreater(250 / 940, idle_fraction)
         self.assertGreater(256 / 1331.2, idle_fraction)
 

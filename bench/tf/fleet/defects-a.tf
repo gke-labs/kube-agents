@@ -3495,7 +3495,10 @@ resource "kubernetes_deployment_v1" "log_flood" {
             # idle-nodepool finding from D+7. 250m is ~27% of an e2-small's
             # 940m allocatable CPU and 256Mi is ~19% of its memory.
             requests = { cpu = "250m", memory = "256Mi" }
-            limits   = { cpu = "250m", memory = "256Mi" }
+            # Obtainability SOP 3.2; no CPU limit, so the pod stays Burstable
+            # (as on pinned-batch-runner) and check 3.1 files it as minor
+            # overrequest rather than yielding to check 3.13 at major.
+            limits = { memory = "256Mi" }
           }
           volume_mount {
             name       = "script"
