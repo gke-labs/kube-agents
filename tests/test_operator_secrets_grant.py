@@ -641,8 +641,9 @@ class OperatorSecretsGrantTest(unittest.TestCase):
     def test_the_operator_never_watches_or_lists_secrets_in_controller_code(self):
         # `list` and `watch` are held on the ClusterRole only so the operator
         # passes Kubernetes RBAC escalation prevention when reconciling
-        # `buildMinimalPlatformRole` (which grants `get`/`list`/`watch` on
-        # `secrets` to `<agent>-kube-proxy`, where Secret payloads are stripped).
+        # the minimal ClusterRole (which can carry `get`/`list`/`watch` on
+        # `secrets` for `<agent>-kube-proxy`, where Secret payloads are stripped,
+        # when spec.security.disallowSecretsRead allows).
         # The operator's own Go code must never add a Secret informer watch or
         # call `SecretList`.
         for go_file in sorted(CONTROLLER_DIR.glob("*.go")):

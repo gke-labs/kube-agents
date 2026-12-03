@@ -381,8 +381,8 @@ LISTING_FORBIDDEN_MARKER = "(Forbidden)"
 # The resource whose Forbidden listing names the setting that controls it. The
 # script runs against whichever cluster kubectl points at and cannot tell the
 # install's own cluster from a fleet cluster, so the text holds for both.
-SECRETS_RESOURCE = "secrets"
-SECRETS_LISTING_FORBIDDEN = (
+OPT_IN_LISTING_RESOURCE = "secrets"
+OPT_IN_LISTING_REFUSED_NOTE = (
     "Secret reads are off for this identity in {namespace}, so the dangling Secret "
     "reference check is skipped; the check needs Secret list access. On the install's "
     "own cluster, set spec.security.disallowSecretsRead: false on the PlatformAgent to "
@@ -455,9 +455,9 @@ def kubectl_names(resource: str, namespace: str) -> set[str] | ListingRefused | 
         [KUBECTL_GET, resource, NAMESPACE_FLAG, namespace, OUTPUT_FLAG, OUTPUT_NAME]
     )
     if rc != 0:
-        if resource == SECRETS_RESOURCE and LISTING_FORBIDDEN_MARKER in (stderr or ""):
+        if resource == OPT_IN_LISTING_RESOURCE and LISTING_FORBIDDEN_MARKER in (stderr or ""):
             sys.stderr.write(
-                f"{WARNING_PREFIX}{SECRETS_LISTING_FORBIDDEN.format(namespace=namespace)}: {stderr.strip()}\n"
+                f"{WARNING_PREFIX}{OPT_IN_LISTING_REFUSED_NOTE.format(namespace=namespace)}: {stderr.strip()}\n"
             )
         else:
             sys.stderr.write(
