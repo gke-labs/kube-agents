@@ -692,19 +692,20 @@ func visibleText(answer string) string {
 const stepLineOpen = "[next:"
 
 // heldStepTail is text cut before its last line when that line, trimmed on
-// the left, is a step line still open: a prefix of "[next:" or a line that
-// opens with it and has no "]" yet. A harness that streams prose in deltas
-// can split a step line across two of them, and each piece stripped on its
-// own (visibleText) would let both halves through; the caller holds tail and
-// puts it in front of the next piece. Any other text comes back whole, with
-// an empty tail.
+// the left, is or may still become a step line: a prefix of "[next:", a line
+// that opens with it and has no "]" yet, or a whole step line. A harness
+// that streams prose in deltas can split a step line across two of them, and
+// each piece stripped on its own (visibleText) would let both halves
+// through; and a whole one is the answer's step only if nothing follows it,
+// which the next piece decides. The caller holds tail and puts it in front of
+// the next piece. Any other text comes back whole, with an empty tail.
 func heldStepTail(text string) (string, string) {
 	cut := strings.LastIndexByte(text, '\n') + 1
 	last := strings.ToLower(strings.TrimLeftFunc(text[cut:], isPySpace))
 	if last == "" {
 		return text, ""
 	}
-	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) {
+	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) || stepShaped(text[cut:]) {
 		return text[:cut], text[cut:]
 	}
 	return text, ""

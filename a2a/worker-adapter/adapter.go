@@ -543,7 +543,7 @@ type adapter struct {
 	// progressTail is the end of a streamed progress piece held back
 	// because it may still become a step line (chatanswer.HeldStepTail): it
 	// goes in front of the next piece, or out on its own at the turn's next
-	// tool call or result (flushProgressTail).
+	// tool call or result, or the stream's end (flushProgressTail).
 	progressTail string
 	// costSeen is the last result line's total_cost_usd, and costKnown
 	// whether one has been read: the harness reports a running total for
@@ -1560,6 +1560,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			case evs, ok := <-events:
 				if !ok {
 					events = nil
+					// A stream that ends with no result, a crash say, still
+					// shows the prose its last piece held back; a refused or
+					// abandoned one publishes none.
+					if refused == nil && !a.abandoned() {
+						a.flushProgressTail(ctx)
+					}
 					continue
 				}
 				// An abandoned task's stdout is drained, not published: the
@@ -2254,8 +2260,9 @@ func (a *adapter) publishProgress(ctx context.Context, piece string) {
 }
 
 // flushProgressTail publishes a held progress tail on its own, at the turn's
-// next tool call or result: a step line held whole comes off there, and any
-// other line goes out as it was written.
+// next tool call or result, or when the stream ends: a step line held whole
+// comes off there (chatanswer.VisibleText), since nothing followed it, and
+// any other line goes out as it was written.
 func (a *adapter) flushProgressTail(ctx context.Context) {
 	tail := a.progressTail
 	a.progressTail = ""

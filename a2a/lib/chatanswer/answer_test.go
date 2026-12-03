@@ -176,18 +176,21 @@ func TestVisibleText(t *testing.T) {
 func TestHeldStepTail(t *testing.T) {
 	type split struct{ head, tail string }
 	for in, want := range map[string]split{
-		"Up.\n\n[":                   {"Up.\n\n", "["},
-		"Up.\n\n[ne":                 {"Up.\n\n", "[ne"},
-		"Up.\n\n[NEXT:":              {"Up.\n\n", "[NEXT:"},
-		"Up.\n\n[next: raise the li": {"Up.\n\n", "[next: raise the li"},
-		"Up.\n\n  [next: raise":      {"Up.\n\n", "  [next: raise"},
-		"[next: raise":               {"", "[next: raise"},
-		"Up.\n\n[next: raise it]":    {"Up.\n\n[next: raise it]", ""},
-		"Up.\n\n[see the docs":       {"Up.\n\n[see the docs", ""},
-		"Up. [next":                  {"Up. [next", ""},
-		"Up.\n":                      {"Up.\n", ""},
-		"Up.":                        {"Up.", ""},
-		"":                           {"", ""},
+		"Up.\n\n[":                    {"Up.\n\n", "["},
+		"Up.\n\n[ne":                  {"Up.\n\n", "[ne"},
+		"Up.\n\n[NEXT:":               {"Up.\n\n", "[NEXT:"},
+		"Up.\n\n[next: raise the li":  {"Up.\n\n", "[next: raise the li"},
+		"Up.\n\n  [next: raise":       {"Up.\n\n", "  [next: raise"},
+		"[next: raise":                {"", "[next: raise"},
+		"Up.\n\n[next: raise it]":     {"Up.\n\n", "[next: raise it]"},
+		"Up.\r\n\r\n[next: raise":     {"Up.\r\n\r\n", "[next: raise"},
+		"Up.\n\n[next: raise it] now": {"Up.\n\n[next: raise it] now", ""},
+		"Up.\n\n[next: a]\nMore.":     {"Up.\n\n[next: a]\nMore.", ""},
+		"Up.\n\n[see the docs":        {"Up.\n\n[see the docs", ""},
+		"Up. [next":                   {"Up. [next", ""},
+		"Up.\n":                       {"Up.\n", ""},
+		"Up.":                         {"Up.", ""},
+		"":                            {"", ""},
 	} {
 		head, tail := heldStepTail(in)
 		if head != want.head || tail != want.tail {
