@@ -507,7 +507,7 @@ const (
 	// have one behind them.
 	a2aConsoleDoorEnvVar = "A2A_CONSOLE_DOOR"
 
-	// The one caller the door admits and the principal it stands for. The
+	// The first of the two callers the door admits and the principal it stands for. The
 	// key carries the door's prefix and the value is an eval identity, and
 	// the gateway refuses anything else (resolveA2APrincipal in
 	// a2a/gateway/gchat.go), which is what keeps a door that takes its
@@ -7323,9 +7323,9 @@ func buildA2ADoorService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 	}
 }
 
-// buildA2ADoorPrincipalMap is the one-entry map that admits the door's one
-// caller, prefixed and eval-only for the reason buildA2AInjectPrincipalMap
-// gives.
+// buildA2ADoorPrincipalMap is the map that admits the door's two eval
+// callers (one for an eval to list for delegation, one to leave off),
+// prefixed and eval-only for the reason buildA2AInjectPrincipalMap gives.
 func buildA2ADoorPrincipalMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},

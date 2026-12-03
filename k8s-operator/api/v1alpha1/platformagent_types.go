@@ -481,7 +481,9 @@ type A2ADoorCaller struct {
 	// Backend is the door class the caller comes in through: a2a (the eval
 	// class, a bearer token and the door's principal map), a2a-google (a
 	// developer signed in with Google) or a2a-entra (a person signed in with
-	// Microsoft Entra ID).
+	// Microsoft Entra ID). The operator doesn't arm the two sign-in classes
+	// yet, so their entries only take effect on a gateway where they are set
+	// up by hand.
 	// +kubebuilder:validation:Enum=a2a;a2a-google;a2a-entra
 	// +required
 	Backend string `json:"backend"`

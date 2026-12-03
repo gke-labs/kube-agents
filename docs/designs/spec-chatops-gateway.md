@@ -3848,7 +3848,7 @@ the address the card was fetched from (the request's host, or the forwarded host
 behind a proxy), since behind a port-forward or an ingress the listen address is reachable by
 nobody. The operator renders the door the way
 it renders the inject door, under its own operator-level flag (`A2A_AGENT_DOOR=true`, never a
-CRD field): a loopback bind on its own port, its own one-entry map admitting one caller, a
+CRD field): a loopback bind on its own port, its own map admitting two eval callers (so an eval can list one for delegation and leave the other off), a
 token Secret minted once, a ClusterIP Service for the port-forward, and the gateway fence
 under the door's own name, so each door comes and goes with its own flag. The render counts
 the door as a backend the way it counts the inject door (`a2aGatewayBackend`): a `mode: next`

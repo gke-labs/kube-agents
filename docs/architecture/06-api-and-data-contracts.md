@@ -263,7 +263,8 @@ the delegation primitive, built) — along with every steered author of the turn
 conversation's current incarnation has seen, same comparison, each capped and refused past its cap;
 an absent list, or one that renders as `[""]`, is all authenticated users, and a list that is blank
 after trimming admits nobody; the A2A door's three identity classes are the exception: each is
-held to a list of its own, `A2A_TARGET_ALLOWED_USERS_A2A` / `_A2A_GOOGLE` / `_A2A_ENTRA`, that
+held to a list of its own, `A2A_TARGET_ALLOWED_USERS_A2A` / `_A2A_GOOGLE` / `_A2A_ENTRA`
+(rendered from `spec.integration.a2aDoor.delegateAllowedUsers`), that
 covers every target, and no list is nobody).
 Detail: [spec-chatops-gateway.md](../designs/spec-chatops-gateway.md), "Sessions by default".
 

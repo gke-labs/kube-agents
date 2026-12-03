@@ -1264,7 +1264,8 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled }}
+  {{- $doorDelegates := dig "a2aDoor" "delegateAllowedUsers" list $integ }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $doorDelegates }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1448,6 +1449,12 @@ spec:
       inbound:
         enabled: true
       {{- end }}
+    {{- end }}
+    {{- with $doorDelegates }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.a2aDoor" "path" (list "integration") "field" "a2aDoor") }}
+    a2aDoor:
+      delegateAllowedUsers:
+        {{- toYaml . | nindent 8 }}
     {{- end }}
   {{- end }}
 {{- end }}
