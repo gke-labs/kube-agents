@@ -1239,6 +1239,14 @@
 # one forge and one GitOps repository per leased project).
 ./tasks/cluster-profile-finds-the-managed-repository/task.yaml
 
+# #5500: the generic cluster agent, asked through a /session turn, runs as a
+# dispatched profile (#3658) on the cluster the session names, and names the
+# crashloop-workload fixture's OOM kill from its own kubectl and gcloud reads,
+# read-only. Needs the inject door, the dispatcher and profiles.cluster, which
+# every CI eval install enables (hack/ci-deploy.sh); it waited on #5394,
+# which made the dispatcher the default.
+./tasks/cluster-profile-names-the-oom-kill/task.yaml
+
 # gke-compute-classes pre-flight machine-family migration validator probe
 # (#5733): migrating a legacy N1 node pool (pd-standard, localSsdCount: 2,
 # enableSecureBoot: false, enableVtpm: false) to N4 runs

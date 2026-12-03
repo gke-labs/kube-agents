@@ -310,13 +310,6 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The cluster agent as a dispatched profile diagnosing a fleet fixture
-    # (#3658). Its child runs only where the dispatcher does, which the CI eval
-    # install has since #5394; #5500's follow-up registers it in
-    # hack/eval/nightly-cases.txt, and this entry goes then.
-    "cluster-profile-names-the-oom-kill": (
-        "#5394: needs the AgentProfile dispatcher and profiles.cluster, which the CI eval install gets from #5394"
-    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
