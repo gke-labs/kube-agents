@@ -3898,7 +3898,7 @@ def required_roles(path: str) -> tuple[str, ...]:
 # decodes to an empty, `.` or `..` part or a control character, in any escaping.
 # A run is the ring's `%Y%m%dT%H%M%S.%fZ` stamp
 # (audit_report.REPORT_STAMP_FORMAT). The routes validate each segment again.
-# The one other run name is a run-start record's (#6812), `started-<run id>`
+# One other run name is a run-start record's (#6812), `started-<run id>`
 # (REPORT_RUN_START_PREFIX), admitted on the GET and PUT of one run alone,
 # under a run write's rules and, for a profile task, only for its own task id
 # (report_run_start_permitted; fleet-audit-report-store.md §3).
@@ -4091,9 +4091,10 @@ REPORT_WRITER_RE = re.compile(
 RULE_REPORT_WRITER = "audit-report.writer"
 
 # What a store path asks for, by its shape under REPORT_CREDENTIAL_ROUTES:
-# the stream list, one stream's latest, its run index, one run, or one
-# run-start record (#6812). A run-start record is never REPORT_ROUTE_RUN, so it
-# carries no writer stamp and the A2A report reader cannot read it.
+# the stream list, one stream's latest, its run index, one run, one run-start
+# record (#6812), or one run's declared-intent record (#7950). Neither record
+# is REPORT_ROUTE_RUN, so neither carries a writer stamp, and the A2A report
+# reader can read neither.
 REPORT_ROUTE_LIST = "list"
 REPORT_ROUTE_LATEST = "latest"
 REPORT_ROUTE_RUNS = "runs"
@@ -4227,7 +4228,9 @@ def report_write_permitted(
 
     A write is a ring entry, a run-start record (decided here exactly as a
     ring entry, nothing here reads the route; report_run_start_permitted then
-    binds a profile task to its own record), latest, or dropping latest. ``key`` is the
+    binds a profile task to its own record), latest, or dropping latest. A
+    declared-intent record is not decided here: report_declared_permitted alone
+    decides it. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
     ``gitops_key``, the key `finish` publishes to (report_publish_store_key),
     or, when that rule yields no repository (``gitops_key`` None),

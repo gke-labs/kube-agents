@@ -509,7 +509,8 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     known permits, none twice; and an AudienceCredentialProxy credential
 //     with no target must be a report credential (ReportOnly: tier
 //     ReportTier and a trigger) or a claims-only one (ClaimsOnly: a
-//     requester and interactive, no permit, trigger or scheduled run, at
+//     requester and interactive, no permit, trigger, scheduled run or
+//     report run, at
 //     any other tier).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.

@@ -776,7 +776,7 @@ def verify_session(
     if not claims.claims_only:
         raise TaskCredentialError(
             "a session credential must be claims-only: a requester and interactive, "
-            "with no target, permit, trigger or scheduled run"
+            "with no target, permit, trigger, scheduled run or report run"
         )
     return claims
 

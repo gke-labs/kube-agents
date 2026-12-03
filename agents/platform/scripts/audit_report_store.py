@@ -34,6 +34,8 @@ escaped again, so `gitlab.com%2Fgroup%252Frepo`):
     PUT    /v1/audit-reports/<audit>/<key>/runs/<stamp>    write a ring entry, prune
     GET    /v1/audit-reports/<audit>/<key>/runs/started-<run>  one run-start record
     PUT    /v1/audit-reports/<audit>/<key>/runs/started-<run>  write a run-start record, prune
+    GET    /v1/audit-reports/<audit>/<key>/runs/declared-<run> one run's declared-intent record
+    PUT    /v1/audit-reports/<audit>/<key>/runs/declared-<run> write it once, prune
     PUT    /v1/audit-reports/<audit>/<key>/latest          copy a ring entry to latest
     DELETE /v1/audit-reports/<audit>/<key>/latest          drop latest (idempotent)
 
@@ -55,8 +57,8 @@ vouch for another envelope; otherwise, or with no sidecar (an envelope written
 before this, or by the file store directly), there is no header. The
 envelope's bytes are never changed.
 
-A run-start record (#6812) is the one name on the run routes that is not a
-stamp: `started-<run>`, with <run> the run's id (a DNS-1123 label: a profile
+A run-start record (#6812) is one of the two names on the run routes that
+are not a stamp: `started-<run>`, with <run> the run's id (a DNS-1123 label: a profile
 task's id, or the id `start` made for a run in the shell). `start` writes it
 and `finish` rewrites it with `done_at`, so a reader can tell a stream whose
 newest run started and never finished. It is kept in a sibling directory,
