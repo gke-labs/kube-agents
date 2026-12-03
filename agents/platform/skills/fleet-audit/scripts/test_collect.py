@@ -3401,6 +3401,15 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
     def test_a_zero_grace_period_truncates_any_hook(self):
         self.assertIsNotNone(self.check([self.container({"sleep": {"seconds": 1}})], grace=0))
 
+    def test_the_impact_covers_a_zero_grace_period(self):
+        """A grace period of 0 is flagged (any hook truncates), and there the
+        hook gets about a second on a delete (the pod worker raises 0 to 1) or
+        none on a restart after a failed probe (`killContainer` runs it only
+        above 0). The published sentence has to hold for it too."""
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
+        self.assertIn("at a grace period of 0", spec.impact)
+        self.assertNotIn("waits for the hook until the grace period runs out", spec.impact)
+
     def test_the_finding_is_minor_and_names_the_two_second_drain(self):
         """#7905: the kubelet waits out the grace period on the hook and then
         stops the container inside its two-second minimum window, SIGTERM then
