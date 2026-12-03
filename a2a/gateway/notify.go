@@ -933,7 +933,7 @@ func (n *Notifier) post(job notifyJob) {
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
 			if !answered {
-				job.fail(err)
+				job.fail(&homePosterError{err: err})
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
 			return

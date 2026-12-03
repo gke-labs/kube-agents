@@ -460,8 +460,11 @@ type TriggerStatusReply struct {
 // type or code of the failure, never from its text. The set is fixed; a
 // failure in none of the classes is ScheduleReportOther.
 const (
-	// ScheduleReportChannelRefused: the chat platform refused the channel.
-	// The bot is not a member, or the channel is archived or not found.
+	// ScheduleReportChannelRefused: the channel was refused. The chat
+	// platform refused the post (the bot is not a member, or the channel is
+	// archived or not found), or the gateway's own check of the channel did
+	// before posting (a channel shared outside the workspace, a direct
+	// message, a malformed id).
 	ScheduleReportChannelRefused = "channel_refused"
 	// ScheduleReportRateLimited: the chat platform rate-limited the post.
 	ScheduleReportRateLimited = "rate_limited"

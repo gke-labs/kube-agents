@@ -101,9 +101,11 @@ const (
 // (post_unknown), as the gateway classes the failure: its fixed reason
 // tokens (the bus library's ScheduleReport* reasons), never an error's text.
 const (
-	// AgentScheduleReportReasonChannelRefused: the chat platform refused the
-	// channel. The bot is not a member, or the channel is archived or not
-	// found.
+	// AgentScheduleReportReasonChannelRefused: the channel was refused. The
+	// chat platform refused the post (the bot is not a member, or the
+	// channel is archived or not found), or the gateway's own check of the
+	// channel did before posting (a channel shared outside the workspace, a
+	// direct message, a malformed id).
 	AgentScheduleReportReasonChannelRefused = "channel_refused"
 	// AgentScheduleReportReasonRateLimited: the chat platform rate-limited
 	// the post.
@@ -307,9 +309,11 @@ type AgentScheduleRun struct {
 	// DeliveryReason is why the report was not posted, beside a Delivery of
 	// post_failed or post_unknown: one of the gateway's fixed tokens, and
 	// never the chat platform's error text, which stays in the gateway's log
-	// and its record of the report. channel_refused: the platform refused
-	// the channel (the bot is not a member, or the channel is archived or
-	// not found). rate_limited: the platform rate-limited the post.
+	// and its record of the report. channel_refused: the channel was refused,
+	// by the platform (the bot is not a member, or the channel is archived
+	// or not found) or by the gateway's own check before posting (a channel
+	// shared outside the workspace, a direct message, a malformed id).
+	// rate_limited: the platform rate-limited the post.
 	// platform_unavailable: the platform could not be reached, timed out or
 	// answered with a server error. route_unavailable: the gateway's notify
 	// route did not take the post. no_answer: the post was started and no

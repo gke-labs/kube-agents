@@ -59,11 +59,16 @@ func TestScheduledPostReasonClassesEachFailure(t *testing.T) {
 		{"gchat: 500", &gchatAPIError{Status: http.StatusInternalServerError, Err: errors.New(platformText)}, lib.ScheduleReportPlatformUnavailable},
 		{"gchat: 400", &gchatAPIError{Status: http.StatusBadRequest, Err: errors.New(platformText)}, lib.ScheduleReportOther},
 		{"teams: 403", &teamsUpstreamError{Status: http.StatusForbidden, Err: errors.New(platformText)}, lib.ScheduleReportChannelRefused},
+		{"teams: 404", &teamsUpstreamError{Status: http.StatusNotFound, Err: errors.New(platformText)}, lib.ScheduleReportChannelRefused},
 		{"teams: 429", &teamsUpstreamError{Status: http.StatusTooManyRequests, Err: errors.New(platformText)}, lib.ScheduleReportRateLimited},
 		{"teams: 502", &teamsUpstreamError{Status: http.StatusBadGateway, Err: errors.New(platformText)}, lib.ScheduleReportPlatformUnavailable},
-		{"a transport timeout", timeoutError{}, lib.ScheduleReportPlatformUnavailable},
-		{"a dial that failed", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, lib.ScheduleReportPlatformUnavailable},
-		{"a deadline", context.DeadlineExceeded, lib.ScheduleReportPlatformUnavailable},
+		{"the poster's transport timeout", &homePosterError{err: timeoutError{}}, lib.ScheduleReportPlatformUnavailable},
+		{"the poster's dial that failed", &homePosterError{err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}}, lib.ScheduleReportPlatformUnavailable},
+		{"the poster's deadline", &homePosterError{err: context.DeadlineExceeded}, lib.ScheduleReportPlatformUnavailable},
+		{"the poster's error of no class", &homePosterError{err: errors.New(platformText)}, lib.ScheduleReportOther},
+		{"a deadline that is not the poster's", fmt.Errorf("the day's thread was not read in time: %w", context.DeadlineExceeded), lib.ScheduleReportOther},
+		{"a transport error that is not the poster's", timeoutError{}, lib.ScheduleReportOther},
+		{"a gateway-side error", errors.New("the thread claim is busy"), lib.ScheduleReportOther},
 		{"the route's channel check", errHomeChannelRefused, lib.ScheduleReportChannelRefused},
 		{"the route did not take it", errNotifyRouteUnavailable, lib.ScheduleReportRouteUnavailable},
 		{"no answer in time", fmt.Errorf("%w: %w", errPostOutcomeUnknown, context.DeadlineExceeded), lib.ScheduleReportNoAnswer},
@@ -112,6 +117,10 @@ func TestPostHomeReportKeepsTheFailuresType(t *testing.T) {
 	_, err = armed(mk(errNotifyPoster{&gchatAPIError{Status: http.StatusTooManyRequests, Err: errors.New("relay 502")}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportRateLimited {
 		t.Errorf("a rate limit: err = %v, reason %q", err, got)
+	}
+	_, err = armed(mk(errNotifyPoster{timeoutError{}}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
+	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportPlatformUnavailable {
+		t.Errorf("a transport timeout from the poster: err = %v, reason %q", err, got)
 	}
 	_, err = armed(mk(errNotifyPoster{errors.New(platformText)}, testHome)).postHomeReport(ctx, testHome, "", "Two findings.")
 	if got := scheduledPostReason(err); err == nil || got != lib.ScheduleReportOther {
@@ -234,8 +243,11 @@ func TestAnUnknownPostRecordsWhy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A second attempt left started, after a first the platform refused:
+	// the record's error text is the lost outcome's, not the first attempt's.
 	if _, err := putScheduledReport(ctx, kv, scheduledReportKey("compliance-audit", ref.ID), ScheduledReport{
 		JobKey: "compliance-audit", TaskID: ref.ID, Status: scheduledPosting, Text: "Two findings.",
+		Attempts: 1, LastError: "post failed: not_in_channel", DeliveryReason: lib.ScheduleReportChannelRefused,
 		PostStartedAt: time.Now().Add(-2 * scheduledPostTimeout),
 	}, 0); err != nil {
 		t.Fatal(err)
@@ -245,6 +257,50 @@ func TestAnUnknownPostRecordsWhy(t *testing.T) {
 	}
 	if status, reason, err := r.g.scheduledReportStatus(ctx, "compliance-audit", ref.ID); err != nil || status != scheduledPostUnknown || reason != lib.ScheduleReportOutcomeLost {
 		t.Fatalf("left started: status = %q, reason = %q, %v", status, reason, err)
+	}
+	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.LastError != scheduledOutcomeLostNote {
+		t.Fatalf("left started: lastError = %q beside %s, want %q", rep.LastError, rep.DeliveryReason, scheduledOutcomeLostNote)
+	}
+}
+
+// TestARecordThatCannotBeWrittenRecordsWhy: a terminal given up on because
+// its record could not be read or written leaves a record still posting as
+// post_failed with record_unavailable, or, when a post had started, as
+// post_unknown with outcome_lost; the status reply carries each token.
+func TestARecordThatCannotBeWrittenRecordsWhy(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeErr := errors.New("nats: timeout")
+	for _, tc := range []struct {
+		taskID                  string
+		started                 time.Time
+		status, reason, errText string
+	}{
+		{"task-00000000000000e1", time.Time{}, scheduledPostFailed, lib.ScheduleReportRecordUnavailable, storeErr.Error()},
+		{"task-00000000000000e2", time.Now().Add(-time.Second), scheduledPostUnknown, lib.ScheduleReportOutcomeLost, scheduledOutcomeLostNote},
+	} {
+		key := scheduledReportKey("compliance-audit", tc.taskID)
+		if _, err := putScheduledReport(ctx, kv, key, ScheduledReport{
+			JobKey: "compliance-audit", TaskID: tc.taskID, Status: scheduledPosting, Text: "Two findings.", PostStartedAt: tc.started,
+		}, 0); err != nil {
+			t.Fatal(err)
+		}
+		// A try that can't go back: the give-up.
+		if r.g.scheduledRecordFailed(r.g.scheduledStore(ctx), key, terminalTry{}, storeErr, nil, scheduledPosting) {
+			t.Fatalf("%s: handed back", tc.taskID)
+		}
+		rep := readScheduledReport(t, r, "compliance-audit", tc.taskID)
+		if rep.Status != tc.status || rep.DeliveryReason != tc.reason || rep.LastError != tc.errText || !rep.PostStartedAt.IsZero() {
+			t.Fatalf("%s: record = %+v, want %s with %s and error %q", tc.taskID, rep, tc.status, tc.reason, tc.errText)
+		}
+		if status, reason, err := r.g.scheduledReportStatus(ctx, "compliance-audit", tc.taskID); err != nil || status != tc.status || reason != tc.reason {
+			t.Fatalf("%s: status = %q, reason = %q, %v", tc.taskID, status, reason, err)
+		}
 	}
 }
 

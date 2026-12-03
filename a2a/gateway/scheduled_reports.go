@@ -106,6 +106,10 @@ const (
 	// can't stand in one key token. '_' is in no DNS-1123 name, so a derived
 	// key can't collide with a schedule's own job key.
 	scheduledJobKeyFill = "_"
+	// scheduledOutcomeLostNote is the LastError of a record left saying a
+	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
+	// error, if any, is not why this one's outcome is unknown.
+	scheduledOutcomeLostNote = "a post started and its outcome was never recorded; it may be in the channel"
 )
 
 // ScheduledReport is one finished run's record in SCHEDULED_REPORTS.
@@ -127,8 +131,8 @@ type ScheduledReport struct {
 	LastError string `json:"lastError,omitempty"`
 	Attempts  int    `json:"attempts,omitempty"`
 	// DeliveryReason is LastError's class: a lib.ScheduleReport* reason
-	// token, set and cleared with LastError, and set on a post_unknown
-	// record that has no error text. It is the only part of the failure a
+	// token, set and cleared with LastError (scheduledOutcomeLostNote is
+	// the text beside outcome_lost). It is the only part of the failure a
 	// trigger status reply carries.
 	DeliveryReason string `json:"deliveryReason,omitempty"`
 	// PostStartedAt is when the post in flight began, written before it
@@ -324,7 +328,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 				return true
 			}
 			report.Status, report.PostStartedAt = scheduledPostUnknown, time.Time{}
-			report.DeliveryReason = lib.ScheduleReportOutcomeLost
+			report.LastError, report.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 			if _, err := store.put(key, report, rev); err != nil {
 				g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 			}
@@ -418,7 +422,8 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 		// A post that started and recorded no outcome may have landed.
 		have.Status, have.LastError, have.DeliveryReason = scheduledPostFailed, err.Error(), lib.ScheduleReportRecordUnavailable
 		if !have.PostStartedAt.IsZero() {
-			have.Status, have.PostStartedAt, have.DeliveryReason = scheduledPostUnknown, time.Time{}, lib.ScheduleReportOutcomeLost
+			have.Status, have.PostStartedAt = scheduledPostUnknown, time.Time{}
+			have.LastError, have.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 		}
 		_, _ = store.put(key, *have, rev)
 	}
@@ -540,8 +545,17 @@ func (r *ScheduledReport) replyReason() string {
 // errNotifyRouteUnavailable, errPostOutcomeUnknown), Slack's error code,
 // rate limit and HTTP status, the Chat API's and Microsoft's status as their
 // relays carry it, and a transport error. Anything else is other.
+//
+// A transport error or a deadline says the platform is unavailable only when
+// the route's poster returned it (homePosterError, set where the worker's
+// post fails): a deadline has no type of its own that names the platform,
+// and the gateway's own waits end in the same error. So a post error that
+// is not the platform's (a record read that ran out of time, a claim that
+// is busy) is other unless it carries a sentinel of this file and a case
+// here; it never becomes platform_unavailable by its shape.
 func scheduledPostReason(err error) string {
 	var (
+		fromPoster   *homePosterError
 		slackRefusal slack.SlackErrorResponse
 		slackLimit   *slack.RateLimitedError
 		slackStatus  slack.StatusCodeError
@@ -574,7 +588,7 @@ func scheduledPostReason(err error) string {
 		return platformStatusReason(gchatStatus.Status)
 	case errors.As(err, &teamsStatus):
 		return platformStatusReason(teamsStatus.Status)
-	case errors.As(err, &transport), errors.Is(err, context.DeadlineExceeded):
+	case errors.As(err, &fromPoster) && (errors.As(err, &transport) || errors.Is(err, context.DeadlineExceeded)):
 		return lib.ScheduleReportPlatformUnavailable
 	}
 	return lib.ScheduleReportOther
@@ -679,6 +693,14 @@ type homePostError struct {
 
 func (e *homePostError) Error() string { return e.text }
 func (e *homePostError) Unwrap() error { return e.cause }
+
+// homePosterError marks an error the route's poster returned for a post: the
+// chat platform's answer, or the failure to reach it. Its text is the
+// poster's.
+type homePosterError struct{ err error }
+
+func (e *homePosterError) Error() string { return e.err.Error() }
+func (e *homePosterError) Unwrap() error { return e.err }
 
 // errHomeChannelRefused marks a home post the route's own check of the
 // channel refused before posting (Notifier.homeVerify).
