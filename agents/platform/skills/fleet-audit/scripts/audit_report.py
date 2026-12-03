@@ -438,6 +438,7 @@ AUDITS: dict[str, AuditSpec] = {
             "ccc-unbacked-manual-fallback",
             "capacity-buffer-not-ready",
             "gpu-pool-missing-taint",
+            "nap-multifamily-node-affinity",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -461,6 +462,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "ccc-unbacked-manual-fallback",
                     "capacity-buffer-not-ready",
                     "gpu-pool-missing-taint",
+                    "nap-multifamily-node-affinity",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
@@ -473,7 +475,7 @@ AUDITS: dict[str, AuditSpec] = {
         # finding; the join tells the arms apart by the collector's excerpt
         # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
         # validator cannot, and the SOP's step carries that distinction. The
-        # other fourteen are capacity faults no
+        # other fifteen are capacity faults no
         # declaration excuses: a quota near its limit, a ComputeClass with no
         # fallback, a Spot shape that gets preempted, an autoscaler that
         # already failed to add a node.
@@ -1355,7 +1357,7 @@ CHECK_PHRASES = {
     "service-port-unresolved": "{object} points at a port no pod exposes",
     "liveness-preempts-readiness": "{object} restarts before it is ready",
     "spread-not-achieved": "{object} isn't spread the way it asks",
-    "prestop-outlives-grace": "{object} is killed before its shutdown hook ends",
+    "prestop-outlives-grace": "{object} gets about two seconds to shut down",
     "rwo-claim-contended": "{object} shares a volume only one node can write",
     "hpa-floors-at-one": "{object} can scale down to one replica",
     "pdb-overlapping": "{object} has overlapping disruption budgets",
@@ -1433,6 +1435,7 @@ CHECK_PHRASES = {
     "ccc-unbacked-manual-fallback": "ComputeClass `{object}` lists machine options that it cannot use",
     "capacity-buffer-not-ready": "{object} capacity buffer cannot provision warm headroom",
     "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
+    "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",

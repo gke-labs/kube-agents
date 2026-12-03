@@ -175,6 +175,22 @@ func TestOnlyTheGatewayHoldsTheSessionSigningSeed(t *testing.T) {
 	if !mounted {
 		t.Error("the gateway container does not mount the seed")
 	}
+	// The ceiling the broker holds a session credential to rides beside the
+	// seed, so the gateway never mints one the broker refuses.
+	var ceiling bool
+	for _, c := range spec.Containers {
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == credentialProxyTaskCredentialMaxLifetimeEnvVar {
+				ceiling = e.Value == a2aTaskCredentialMaxLifetimeEnv(agent).Value
+			}
+		}
+	}
+	if !ceiling {
+		t.Errorf("the gateway container has no %s, or another value than the broker's", credentialProxyTaskCredentialMaxLifetimeEnvVar)
+	}
 
 	for _, list := range []client.ObjectList{
 		&appsv1.DeploymentList{}, &appsv1.StatefulSetList{}, &batchv1.JobList{}, &corev1.PodList{}, &corev1.ConfigMapList{}, &corev1.SecretList{},

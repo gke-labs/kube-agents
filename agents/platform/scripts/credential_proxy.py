@@ -2737,10 +2737,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # passthrough as the legacy chat caller, but its event routes are its alone —
 # the legacy chat caller is the LLM-driven Hermes pod, and with a shared role
 # it could pull and ack the A2A gateway's events, silently consuming user
-# asks. Same upgrade story as the chat audience: unset means the role is
-# never conferred and the a2a routes are reachable by any authenticated
-# caller only where no roles are established at all (the NullAuthenticator
-# posture behind the socket).
+# asks. Unset means the role is never conferred (of the caller audiences,
+# only the chat one is required), so the a2a routes are reachable only where
+# no roles are established at all (the NullAuthenticator posture behind the
+# socket).
 
 # The A2A MCP server's audience. That pod is a Go process that answers MCP
 # tool calls from outside the cluster, and its one use of this broker is to
@@ -2749,10 +2749,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # a2a-chat one, because what the role may do is narrower than any existing
 # role's and the narrowing is per verb, not per route (ROLE_VCS_VERBS below):
 # a shared audience would hand the MCP pod the chat relay, or the A2A gateway
-# the version-control routes. Same upgrade story as the chat audience: unset
-# means the role is never conferred, so a broker on this image rendered by an
-# operator that predates the MCP pod answers that pod's token 401, "audience
-# not known", rather than with some other role's reach.
+# the version-control routes. Unset means the role is never conferred (of the
+# caller audiences, only the chat one is required), so a broker on this image
+# rendered by an operator that predates the MCP pod answers that pod's token
+# 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
 # The scope publisher's audience (#4119). A Job with no gcloud of its
@@ -2793,8 +2793,7 @@ TEAMS_INBOUND_ROUTE = "/v1/chat/teams/events"
 # model output and reaches this broker the way a session pod does, over the
 # ClusterIP with a projected token, and gets a role of its own: the exec route,
 # kubectl and gcloud, each call confined to the cluster its task's credential
-# names (task_confinement). Same upgrade story as the session audience: unset
-# means the role is never conferred.
+# names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
 
 # The roles a caller can hold, named by which Pod holds them.
@@ -18343,9 +18342,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if not needed or principal.role in needed:
             return True
         # No role reaches everything only behind an authenticator that
-        # authenticates nobody (NullAuthenticator on a private socket); any
-        # authenticator that does confers a role, so none here is refused.
-        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", False):
+        # declares it authenticates nobody (NullAuthenticator on a private
+        # socket); any authenticator that does confers a role, so none here is
+        # refused. An authenticator that declares neither, or none at all,
+        # counts as authenticating: the missing case lands on the closed side.
+        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", True):
             return True
         LOGGER.warning(
             "refused a route this caller's role does not reach path=%s role=%s needed=%s",
@@ -19396,7 +19397,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.FORBIDDEN, refusal)
                 return
 
-            # A describe or node-pool read naming an excluded cluster, for every
+            # A describe or node-pool read naming an excluded cluster, or a serial
+            # port read naming one's node, for every
             # caller: after confinement, so a profile caller's argv carries its
             # target's project, location and cluster, and after the gates, so a
             # command they refuse has had its own rule (cluster_metadata_scope).

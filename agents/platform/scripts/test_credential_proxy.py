@@ -15437,8 +15437,9 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
         self.assertEqual(["agent-token"], self.reviews)
 
     def test_an_audience_that_confers_no_role_is_refused_at_construction(self):
-        # A principal with no role reaches every route (_role_permits): only
-        # NullAuthenticator, behind a private socket, may produce one.
+        # A principal with no role reaches every route only behind
+        # NullAuthenticator, on a private socket (_role_permits); nothing else
+        # may produce one.
         with self.assertRaisesRegex(ValueError, "role"):
             self._authenticator(audience_roles={self.AUDIENCE: ""})
         with self.assertRaisesRegex(ValueError, "role"):
@@ -16279,6 +16280,18 @@ class RolePermitsTest(unittest.TestCase):
                 if not permitted:
                     self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
 
+    def test_an_authenticator_that_does_not_declare_authenticates_counts_as_authenticating(self):
+        # The permissive branch needs authenticates=False said outright; a
+        # wrapper or double without the attribute, or no authenticator, refuses
+        # a principal with no role on a role-gated route.
+        for authenticator in (types.SimpleNamespace(authenticate=lambda *_: None), None):
+            with self.subTest(authenticator=authenticator):
+                handler, principal = self._handler("/v1/exec", "")
+                handler.authenticator = authenticator
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+
     def test_the_session_reaches_exec_and_nothing_else(self):
         handler, principal = self._handler("/v1/exec", credential_proxy.CALLER_ROLE_SESSION)
         self.assertTrue(handler._role_permits(principal))
@@ -16506,9 +16519,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
         )
 
     def test_without_the_chat_split_the_broker_refuses_to_start(self):
-        # One audience would confer no role, and a principal with no role
-        # reaches every route; under serviceaccount auth the broker refuses to
-        # start instead, whatever other audiences are set.
+        # One audience would confer no role; under serviceaccount auth the
+        # broker refuses to start instead, whatever other audiences are set.
         base = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
@@ -22140,7 +22152,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # ANDed onto the caller's filter, never parsed, so whatever it says the
         # excluded cluster's entries don't come back.
         self._exclude("kagents-dev", "us-east4", "scratch")
-        clause = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        clause = (
+            'NOT resource.labels.cluster_name=~"^(scratch)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
+        )
         for caller_filter, sent_filter in (
             (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
             ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
@@ -23167,8 +23183,8 @@ class ScopeAudienceTest(unittest.TestCase):
         self.assertNotIn(credential_proxy.CALLER_ROLE_SCOPE, authenticator.audience_roles.values())
 
     def test_the_scope_audience_without_the_chat_split_starts_nothing(self):
-        # Without the split no caller would have a role, and one with no role
-        # reaches every route; the broker refuses to start instead.
+        # Without the split no caller would have a role; the broker refuses to
+        # start instead.
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_SCOPE_AUDIENCE": "aud-scope"}, clear=True
         ):

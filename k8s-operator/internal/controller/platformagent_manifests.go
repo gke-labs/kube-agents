@@ -5063,7 +5063,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_AUDIENCE", Value: credentialProxyAudience},
 		// The gateway's audience, distinct from the shell's. A serviceaccount
 		// broker refuses to start without it: one audience would confer no
-		// caller role, and a principal with no role reaches every route.
+		// caller role.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_CHAT_AUDIENCE", Value: credentialProxyChatAudience},
 		// The profile workers' ServiceAccounts join the list only with a
 		// profile caller to confer the role on; the broker holds each to the

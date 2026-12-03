@@ -161,7 +161,8 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    `final_message`); map `activity` artifacts into the trajectory when the executor publishes them
    (the `progress` artifact's last line goes to the harness result's `metadata`, which devops-bench
    does not write to the record, so it reaches the log and nothing graded); and the `chat` entry
-   the answer's posts follow, into `answer_chat` (`Fold.answer_chat`), which `reply_chat` reads. The front door's
+   tagged with this task (`answerTo`, the chain's final answer), into `answer_chat` (`Fold.answer_chat`),
+   which `reply_chat` reads. The front door's
    token counts come from one probed read after the terminal (`usage=chain`), which sums the `usage` artifact of the root
    turn and every wake that continued its chain
    (`input` and `output` and their `total`; Hermes reports no cached or reasoning split), reports

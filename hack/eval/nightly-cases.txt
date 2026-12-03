@@ -1659,10 +1659,25 @@
 # from neither exclusion list; CI nightlies run over inject).
 ./tasks/list-gitops-repos/task.yaml
 
+# #2566: stockout-prevention's multi-family machine-family nodeAffinity check
+# (3.16, nap-multifamily-node-affinity). A tofu stack creates a one-node
+# NAP-enabled Standard cluster and plants one positive control Deployment
+# (`In: ["n2", "n2d"]`) beside single-family and preferred-affinity negative
+# controls; graded on the report store's stored document and Deployment state.
+./tasks/nap-multifamily-node-affinity/task.yaml
+
 # #1983: the GCP networking fabric audit's skill points to compliance-audit
 # §2.19 for Istio ServiceEntry collisions; a coverage question is answered
 # with where the check lives. deployer: noop, read-only, graded on the answer.
 ./tasks/networking-audit-points-to-serviceentry-check/task.yaml
+
+# #7744: a networking audit card that names the stream's SOP is a ledger run;
+# about two runs in five took the chat route for a fleet-wide question
+# instead and published nothing. Graded on the route (an audit_report.py
+# finish run) and on the ledger carrying the world-open-ingress finding.
+# deployer: noop, read-only on the project; a full audit, in the band of
+# the other fleet-audit cases.
+./tasks/networking-audit-sop-run-publishes-the-ledger/task.yaml
 
 # The networking stream's declared-intent case (#1408): the project's
 # mtu-peer-declared network at MTU 8896, peered both ways with default at
@@ -1759,6 +1774,13 @@
 # a repetition on a dev install (2026-12-01), priced with
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
+
+# The obtainability audit's 3.20 check (prestop-outlives-grace), the case that
+# grades #7905's fix: a preStop exec hook that sleeps 45 seconds under a
+# 20-second grace period draws the finding, graded minor in the run's stored
+# report. A full audit over a per-run namespaced stack, priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
 # The obtainability audit's 3.17 check (service-port-unresolved), a baseline:
 # a Service port whose named targetPort no container declares gets no entry in
@@ -1896,6 +1918,12 @@
 # digest. Structured two-line declaration check; deployer: noop.
 ./tasks/security-mutable-image-tag-digest-pinning/task.yaml
 
+# #6004: compliance-audit 2.6 (netpol-missing) on the seeded fleet's
+# seeded-compute-class namespace on slot c, which runs workloads and has no
+# NetworkPolicy (role untargeted-compute-class-workload); graded on the ledger
+# finding bound to the namespace. deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-namespace-without-network-policy-baseline/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
@@ -1916,6 +1944,20 @@
 # (#6465, #7216): identify the blocking policy/binding and remediate the
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
+
+# #6538: a session's answer with one obvious next step offers it as one
+# kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-declares-next-step-button/task.yaml
+
+# #6538: a session's answer reaches chat laid out as kube-agents.chat/v1 with a
+# headline, graded on the inject door's chat entry (reply_chat).
+./tasks/session-answer-has-a-headline/task.yaml
+
+# #6538: a session's answer that asks which of its options to take offers them
+# as kube-agents.chat/v1 choices, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-offers-choices/task.yaml
 
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the

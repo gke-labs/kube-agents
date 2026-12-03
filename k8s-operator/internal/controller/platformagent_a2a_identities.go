@@ -927,23 +927,20 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 // from destroying what it made, and the gateway writes the bucket and holds no
 // purge either. What this principal can reach is exactly the compact.
 //
-// The grants are what `nats kv compact session-state -f` asks: measured with
-// the library it wraps against the rendered config
-// (TestKVCompactCompactsSessionStateOnARealServer, an embedded server), and
-// confirmed with natscli v0.1.5 itself against a nats 2.10.29 server holding
-// exactly this list (no permission violations; a control without the purge
-// grant is refused). natscli v0.1.5's compact is
-// the legacy nats.go KeyValue.PurgeDeletes. It binds the bucket (STREAM.INFO),
-// watches the whole bucket through an ordered push consumer (CONSUMER.CREATE
-// with the bucket as the filter; the consumer's name is random, hence the
-// wildcard), answers that consumer's flow control ($JS.FC), deletes it when
-// the watch ends (CONSUMER.DELETE, any name for the same reason), and then
-// purges each deleted key's subject (STREAM.PURGE), keeping a marker younger
-// than thirty minutes.
+// The grants are what the compact (internal/kvcompact, the operator binary's
+// kv-compact) asks, measured against the rendered config on an embedded
+// server (TestKVCompactCompactsSessionStateOnARealServer). It binds the bucket
+// (STREAM.INFO), watches the whole bucket's last message per key, headers
+// only, through an ordered push consumer (CONSUMER.CREATE with the bucket as
+// the filter; the consumer's name is random, hence the wildcard), answers
+// that consumer's flow control ($JS.FC), deletes it when the watch ends
+// (CONSUMER.DELETE, any name for the same reason), and then purges each
+// marker older than thirty minutes up to its own sequence (STREAM.PURGE).
 //
 // The residue, which subject permissions cannot take away:
-//   - It reads every session-state value, the bounded copy of a task's ask
-//     included: the watch delivers values as well as markers into its inbox.
+//   - It could read every session-state value, the bounded copy of a task's
+//     ask included: a consumer create can't be held to headers only (the
+//     compact asks for headers only and reads no value).
 //   - The purge's subject filter and keep count are request-body fields, so
 //     it can purge the whole bucket, live keys included, not only markers.
 //   - The consumer's deliver subject is a body field too, so its consumer

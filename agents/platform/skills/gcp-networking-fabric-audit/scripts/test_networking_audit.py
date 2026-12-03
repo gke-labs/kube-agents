@@ -4,6 +4,7 @@
 import hashlib
 import io
 import json
+import shlex
 import tempfile
 import unittest
 import subprocess
@@ -126,6 +127,7 @@ def project_answers(**overrides):
         "security-policies list": [],
         "backend-services list": [],
         "firewall-rules list": [],
+        "list-associated-resources": [],
         "project-info describe": {"xpnProjectStatus": "UNSPECIFIED_XPN_PROJECT_STATUS"},
     }
     answers.update(overrides)
@@ -501,6 +503,7 @@ def reads(**results):
     roles = (
         ("subnets", "subnets"), ("clusters", "clusters"), ("instances", "instances"),
         ("addresses", "addresses"), ("forwarding-rules", "forwarding_rules"),
+        ("list-associated-resources", "attached"),
     )
 
     def fake(cmd, warnings=None):
@@ -521,13 +524,20 @@ def fleet_reads(per_project):
     return fake
 
 
-def subnet_sweep(projects, fake):
-    """Both subnet passes over `projects`, as main runs them."""
+def subnet_sweep(projects, fake, network_hosts=(), calls=None):
+    """Both subnet passes over `projects` and the declared `network_hosts`, as
+    main runs them; `calls` collects every argv read."""
     skipped, active = [], []
     stderr = io.StringIO()
-    with patch.object(networking_audit, "run_gcloud_json", side_effect=fake), patch("sys.stderr", stderr):
-        usage = networking_audit.read_subnet_usage(projects)
-        findings = networking_audit.audit_subnet_capacity(projects, usage, skipped, active)
+
+    def recorded(cmd, warnings=None):
+        if calls is not None:
+            calls.append(list(cmd))
+        return fake(cmd, warnings)
+
+    with patch.object(networking_audit, "run_gcloud_json", side_effect=recorded), patch("sys.stderr", stderr):
+        usage = networking_audit.read_subnet_usage(projects, network_hosts=network_hosts)
+        findings = networking_audit.audit_subnet_capacity(projects, usage, skipped, active, network_hosts)
     return findings, skipped, active, stderr.getvalue()
 
 
@@ -918,9 +928,10 @@ class SharedVpcTest(unittest.TestCase):
         self.assertEqual(by_name["svc/UNREAD_SUBNET_USAGE"]["outcome"], "gate-failed")
         self.assertIn("PERMISSION_DENIED", by_name["svc/UNREAD_SUBNET_USAGE"]["error"])
 
-    def test_a_declared_host_subnet_says_it_is_not_swept(self):
-        """A declared Shared VPC host is read for its firewall rules, so its
-        unswept subnet must not read as outside the run's scope."""
+    def test_a_declared_host_subnet_on_a_narrowed_run_says_it_is_not_swept(self):
+        """A run narrowed to one project reads no declared host, so the host
+        subnet a swept cluster's Pod range names must not read as outside the
+        run's scope."""
         with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
             networking_audit.declared_scope.set("svc", None, None, "host")
         self.addCleanup(networking_audit.declared_scope.set, None, None)
@@ -966,6 +977,306 @@ class SharedVpcTest(unittest.TestCase):
         self.assertIn("the subnet listing of host failed (see host/UNENUMERATED_SUBNETS)", active[0]["limitations"])
         self.assertEqual([f["object"] for f in findings], ["SecondaryRange/pods"])
         validate(self, findings, skipped, active, ["host", "svc"])
+
+
+def attached(*projects, kind="PROJECT"):
+    """A `list-associated-resources` answer naming `projects`."""
+    return [{"id": p, "type": kind} for p in projects]
+
+
+def host_vm(ip, project="host", subnet_name="shared"):
+    link = f"https://www.googleapis.com/compute/v1/projects/{project}/regions/us-central1/subnetworks/{subnet_name}"
+    return {"networkInterfaces": [{"networkIP": ip, "subnetwork": link}]}
+
+
+class NetworkHostSubnetTest(unittest.TestCase):
+    """A declared Shared VPC host outside the sweep (--scope-network-hosts) has
+    its subnets swept for subnet-ip-exhaustion, counting the use of the
+    service projects in the sweep and naming whose use the count lacks."""
+
+    HOST_SUBNETS = SharedVpcTest.HOST_SUBNETS
+
+    def svc_reads(self, ips=(2, 3, 4), util=0.5, **extra):
+        return {
+            "subnets": [],
+            "clusters": [gke_cluster("svc-c", "shared", "pods", util, [("svc-pool", "pods", util, 24)],
+                                     subnet_project="host")],
+            "instances": [host_vm(f"10.0.0.{i}") for i in ips],
+            **extra,
+        }
+
+    def sweep(self, host=None, svc=None, projects=("svc",), hosts=("host",), calls=None, **others):
+        per_project = {"host": {"subnets": self.HOST_SUBNETS, "attached": attached("svc"), **(host or {})},
+                       "svc": svc if svc is not None else self.svc_reads(), **others}
+        return subnet_sweep(list(projects), fleet_reads(per_project), list(hosts), calls)
+
+    def test_a_host_subnet_over_the_threshold_from_service_project_use_is_flagged(self):
+        calls = []
+        findings, skipped, active, _ = self.sweep(calls=calls)
+        self.assertEqual(skipped, [])
+        self.assertEqual([e["name"] for e in active], ["host/us-central1/shared"])
+        self.assertNotIn("limitations", active[0])
+        self.assertEqual([f["object"] for f in findings], ["Subnet/shared"])
+        primary = findings[0]
+        self.assertEqual(primary["cluster"], "host/us-central1/shared")
+        self.assertIn("at least 7 of 8 addresses in use (12% available); 3 of them held by service project svc;",
+                      primary["evidence"]["excerpt"])
+        self.assertTrue(primary["evidence"]["command"].startswith("gcloud compute networks subnets list --project=host "))
+        self.assertIn("gcloud compute instances list --project=svc ", primary["evidence"]["command"])
+        # The host gets no clusters read: the install holds no cluster grant there.
+        host_reads = [" ".join(c) for c in calls if networking_audit.project_flag_value(c) == "host"]
+        self.assertFalse([r for r in host_reads if "clusters list" in r], host_reads)
+        entry_command = active[0]["checks_run"][0]["command"]
+        self.assertIn("list-associated-resources host --project=host", entry_command)
+        self.assertNotIn("clusters list --project=host", entry_command)
+        validate(self, findings, skipped, active, ["svc"])
+
+    def test_the_hosts_own_addresses_count_and_are_not_named_as_service_use(self):
+        findings, _, _, _ = self.sweep(host={"instances": [host_vm("10.0.0.5")]}, svc=self.svc_reads(ips=(2, 3)))
+        excerpt = findings[0]["evidence"]["excerpt"]
+        self.assertIn("at least 7 of 8 addresses in use", excerpt)
+        self.assertIn("2 of them held by service project svc", excerpt)
+        self.assertNotIn("service project host", excerpt)
+
+    def test_an_address_outside_the_range_is_not_named_as_service_use(self):
+        # A NIC naming the subnet with an address outside its range counts in
+        # neither the total nor the service project's share.
+        findings, _, _, _ = self.sweep(host={"instances": [host_vm(f"10.0.0.{i}") for i in (2, 3, 4)]},
+                                       svc=self.svc_reads(ips=(), instances=[host_vm("192.168.0.9")]))
+        self.assertIn("at least 7 of 8", findings[0]["evidence"]["excerpt"])
+        self.assertNotIn("service project", findings[0]["evidence"]["excerpt"])
+
+    def test_a_service_project_outside_the_sweep_makes_the_count_a_floor(self):
+        floor = networking_audit.NETWORK_HOST_OUTSIDE.format(count=1, names="svc-out")
+        # Under the threshold on the floor: no finding, and the entry says the count lacks svc-out.
+        findings, _, active, _ = self.sweep(host={"attached": attached("svc", "svc-out", "host")},
+                                            svc=self.svc_reads(ips=(2,)))
+        self.assertEqual(findings, [])
+        self.assertEqual(active[0]["limitations"], networking_audit.NETWORK_HOST_FLOOR_LIMITATION.format(who=floor))
+        # Over it on the floor: flagged, and the excerpt says it is a floor.
+        findings, _, active, _ = self.sweep(host={"attached": attached("svc", "svc-out")})
+        self.assertIn(networking_audit.NETWORK_HOST_FLOOR_EXCERPT.format(who=floor), findings[0]["evidence"]["excerpt"])
+        self.assertIn(floor, active[0]["limitations"])
+
+    def test_a_resource_that_is_not_a_project_is_not_a_service_project(self):
+        _, _, active, _ = self.sweep(host={"attached": [*attached("svc"), *attached("svc-x", kind="OTHER")]},
+                                     svc=self.svc_reads(ips=(2,)))
+        self.assertNotIn("limitations", active[0])
+
+    def test_a_swept_service_project_whose_reads_failed_makes_the_count_a_floor(self):
+        svc = {**self.svc_reads(ips=(2,)), "addresses": (None, "addresses list failed (1): PERMISSION_DENIED")}
+        findings, skipped, active, _ = self.sweep(svc=svc)
+        self.assertEqual(findings, [])
+        self.assertIn(networking_audit.NETWORK_HOST_UNREAD.format(count=1, names="svc"), active[0]["limitations"])
+        # It still owns no subnet entry, so its failure keeps its own skipped row.
+        self.assertEqual([t["cluster"] for t in skipped], ["svc/UNREAD_SUBNET_USAGE"])
+        validate(self, findings, skipped, active, ["svc"])
+
+    def test_a_failed_attachment_read_makes_the_count_a_floor(self):
+        host = {"attached": (None, "list-associated-resources failed (1): PERMISSION_DENIED")}
+        _, _, active, _ = self.sweep(host=host, svc=self.svc_reads(ips=(2,)))
+        self.assertIn(
+            networking_audit.NETWORK_HOST_UNLISTED.format(error="list-associated-resources failed (1): PERMISSION_DENIED"),
+            active[0]["limitations"],
+        )
+
+    def test_attachment_reads_that_are_partial_or_unreadable_are_failures_and_api_off_is_none(self):
+        cmd = networking_audit.host_subnet_commands("host")["attached"]
+        for answer, expected in (
+            ((attached("svc"), None), (["svc"], None)),
+            ((networking_audit.API_DISABLED, None), ([], None)),
+            (({"id": "svc"}, None), ([], f"`{shlex.join(cmd)}` did not return a list")),
+        ):
+            with self.subTest(answer=answer), patch.object(networking_audit, "run_gcloud_json", return_value=answer):
+                self.assertEqual(networking_audit.read_attached_projects(cmd), expected)
+
+        def warned(cmd, warnings=None):
+            warnings.append("WARNING: Some requests did not respond")
+            return attached("svc"), None
+        with patch.object(networking_audit, "run_gcloud_json", side_effect=warned):
+            self.assertEqual(networking_audit.read_attached_projects(cmd), ([], "WARNING: Some requests did not respond"))
+
+    def test_an_attachment_row_with_no_readable_id_or_type_fails_closed(self):
+        cmd = networking_audit.host_subnet_commands("host")["attached"]
+        for row in (None, "svc", ["svc", "PROJECT"], {"type": "PROJECT"}, {"id": "", "type": "PROJECT"}, {"id": "svc", "type": 5},
+                    {"id": 7, "type": "PROJECT"}, {"resource": "svc-a"}):
+            with self.subTest(row=row), \
+                    patch.object(networking_audit, "run_gcloud_json", return_value=([*attached("svc"), row], None)):
+                ids, error = networking_audit.read_attached_projects(cmd)
+                self.assertEqual(ids, [])
+                self.assertIn("returned a row this run cannot read", error)
+        # A well-formed listing passes, other resource types left out.
+        rows = [*attached("svc-b", "svc-a"), *attached("x", kind="RESOURCE_TYPE_UNSPECIFIED")]
+        with patch.object(networking_audit, "run_gcloud_json", return_value=(rows, None)):
+            self.assertEqual(networking_audit.read_attached_projects(cmd), (["svc-a", "svc-b"], None))
+        # And an unreadable row makes the host subnet's count a floor.
+        _, _, active, _ = self.sweep(host={"attached": [None]}, svc=self.svc_reads(ips=(2,)))
+        self.assertIn("returned a row this run cannot read", active[0]["limitations"])
+
+    def host_with_svc_range(self, **host):
+        """A host subnet whose `svc-pods` range only svc's clusters report on."""
+        subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("svc-pods", "10.8.0.0/20")],
+                          project="host")]
+        return {"subnets": subnets, **host}
+
+    def svc_with(self, **failed):
+        svc = self.svc_reads(ips=(2,))
+        svc["clusters"] = [gke_cluster("svc-c", "shared", "svc-pods", 0.5, subnet_project="host")]
+        for role in failed:
+            svc[role] = (None, f"{role} list failed (1): PERMISSION_DENIED")
+        return svc
+
+    def test_a_failed_clusters_read_is_a_range_gap_not_a_primary_floor(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=self.svc_with(clusters=True))
+        limitations = active[0]["limitations"]
+        self.assertNotIn(networking_audit.NETWORK_HOST_FLOOR_LIMITATION.split("{")[0], limitations)
+        self.assertIn(networking_audit.NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+            names="pods, svc-pods", count=1, projects="svc"), limitations)
+        self.assertNotIn("notes", active[0])
+
+    def test_a_failed_compute_read_is_a_primary_floor_and_no_range_gap(self):
+        svc = self.svc_with(addresses=True)
+        svc["clusters"] = [gke_cluster("svc-c", "shared", "svc-pods", 0.5, subnet_project="host"),
+                           gke_cluster("svc-d", "shared", "pods", 0.5, subnet_project="host")]
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=svc)
+        limitations = active[0]["limitations"]
+        self.assertIn(networking_audit.NETWORK_HOST_UNREAD.format(count=1, names="svc"), limitations)
+        self.assertNotIn("carry no Pod-range report", limitations)
+
+    def test_both_reads_failing_give_the_floor_and_the_range_gap(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(), svc=self.svc_with(clusters=True, addresses=True))
+        limitations = active[0]["limitations"]
+        self.assertIn(networking_audit.NETWORK_HOST_UNREAD.format(count=1, names="svc"), limitations)
+        self.assertIn(networking_audit.NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+            names="pods, svc-pods", count=1, projects="svc"), limitations)
+
+    def test_a_swept_projects_failed_clusters_read_counts_when_the_attachments_are_unknown(self):
+        host = self.host_with_svc_range(attached=(None, "list-associated-resources failed (1): PERMISSION_DENIED"))
+        _, _, active, _ = self.sweep(host=host, svc=self.svc_with(clusters=True))
+        self.assertIn("service project(s) attached to this host failed or was partial, so a Pod range their "
+                      "clusters take here was not measured: svc", active[0]["limitations"])
+
+    def test_an_unattached_projects_failed_clusters_read_is_no_range_gap(self):
+        _, _, active, _ = self.sweep(host=self.host_with_svc_range(attached=attached("other")),
+                                     svc=self.svc_with(clusters=True))
+        self.assertNotIn("carry no Pod-range report", active[0].get("limitations", ""))
+        self.assertIn("svc-pods", active[0]["notes"])
+
+    def test_a_secondary_range_no_swept_cluster_reports_on_is_a_note_not_a_gap(self):
+        """The host's own cluster's Pod range is used by no project in scope:
+        named in `notes`, which finish never counts, so the entry is not
+        limited and the run is not partial for it."""
+        host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("host-pods", "10.8.0.0/20")],
+                               project="host")]
+        _, _, active, _ = self.sweep(host={"subnets": host_subnets})
+        self.assertNotIn("limitations", active[0])
+        self.assertEqual(active[0]["notes"],
+                         networking_audit.NETWORK_HOST_RANGES_UNREAD.format(names="host-pods", host="host"))
+        # The floor is still a limitation beside the note.
+        _, _, active, _ = self.sweep(host={"subnets": host_subnets, "attached": attached("svc", "svc-out")})
+        self.assertIn(networking_audit.NETWORK_HOST_OUTSIDE.format(count=1, names="svc-out"), active[0]["limitations"])
+        self.assertIn("host-pods", active[0]["notes"])
+        self.assertNotIn("host-pods", active[0]["limitations"])
+
+    def test_the_note_reaches_the_manifest_target_and_no_limitation(self):
+        host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("host-pods", "10.8.0.0/20")],
+                               project="host")]
+        per_project = {"host": {"subnets": host_subnets, "attached": attached("svc")}, "svc": self.svc_reads()}
+        with patch.object(networking_audit, "run_gcloud_json", side_effect=fleet_reads(per_project)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            targets = networking_audit.subnet_targets(["svc"], network_hosts=["host"])
+        target = {t["name"]: t for t in targets}["host/us-central1/shared"]
+        self.assertIn("host-pods", target["notes"])
+        self.assertNotIn("limitations", target)
+
+    def test_a_swept_clusters_services_range_on_a_host_subnet_is_not_named(self):
+        host_subnets = [subnet("shared", "10.0.0.0/24", [("pods", "10.4.0.0/20"), ("svc-services", "10.8.0.0/20")],
+                               project="host")]
+        svc = self.svc_reads()
+        svc["clusters"][0]["ipAllocationPolicy"]["servicesSecondaryRangeName"] = "svc-services"
+        _, _, active, _ = self.sweep(host={"subnets": host_subnets}, svc=svc)
+        self.assertNotIn("limitations", active[0])
+
+    def test_a_swept_projects_unreported_secondary_range_is_not_named(self):
+        own = [subnet("own", "10.8.0.0/24", [("unused", "10.12.0.0/20")], project="svc")]
+        _, _, active, _ = subnet_sweep(["svc"], fleet_reads({"svc": {"subnets": own}}))
+        self.assertNotIn("limitations", active[0])
+
+    def test_a_host_with_no_subnets_has_no_entry_and_no_gap(self):
+        findings, skipped, active, _ = self.sweep(host={"subnets": []}, svc={"subnets": []})
+        self.assertEqual((findings, skipped, active), ([], [], []))
+
+    def test_a_host_with_no_subnets_whose_reads_failed_is_a_skipped_row(self):
+        host = {"subnets": [], "instances": (None, "instances list failed (1): PERMISSION_DENIED")}
+        _, skipped, active, _ = self.sweep(host=host, svc={"subnets": []})
+        self.assertEqual(active, [])
+        self.assertEqual([t["cluster"] for t in skipped], ["host/UNREAD_SUBNET_USAGE"])
+        self.assertIn("PERMISSION_DENIED", skipped[0]["reason"])
+
+    def test_a_host_whose_own_reads_failed_names_them_on_its_subnets(self):
+        host = {"forwarding_rules": (None, "forwarding-rules list failed (1): PERMISSION_DENIED")}
+        _, skipped, active, _ = self.sweep(host=host)
+        self.assertEqual(skipped, [])
+        self.assertIn("forwarding rules not read: `gcloud compute forwarding-rules list --project=host",
+                      active[0]["limitations"])
+
+    def test_a_host_whose_subnet_listing_failed_is_skipped_and_its_pod_ranges_still_reported(self):
+        findings, skipped, active, _ = self.sweep(host={"subnets": (None, "subnets list failed (1): PERMISSION_DENIED")},
+                                                  svc=self.svc_reads(util=0.95))
+        self.assertEqual([t["cluster"] for t in skipped], ["host/UNENUMERATED_SUBNETS"])
+        self.assertIn("the subnet listing of host failed", active[0]["limitations"])
+        self.assertEqual([f["object"] for f in findings], ["SecondaryRange/pods"])
+
+    def test_a_swept_hosts_unlisted_subnet_is_not_called_a_narrowed_run(self):
+        """A Pod range on a host subnet the swept host's listing did not count
+        names that cause, not the narrowed-run reason."""
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        self.addCleanup(networking_audit.declared_scope.set, None, None)
+        psc = [subnet("shared", "10.0.0.0/29", [("pods", "10.4.0.0/20")], purpose="PRIVATE_SERVICE_CONNECT",
+                      project="host")]
+        _, _, active, _ = self.sweep(host={"subnets": psc})
+        limitations = active[0]["limitations"]
+        self.assertIn("the subnet listing of host did not name it among the subnets this sweep counts", limitations)
+        self.assertNotIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"), limitations)
+
+    def test_a_swept_projects_unlisted_subnet_is_not_called_outside_the_scope(self):
+        psc = [subnet("shared", "10.0.0.0/29", [("pods", "10.4.0.0/20")], purpose="PRIVATE_SERVICE_CONNECT",
+                      project="host")]
+        _, _, active, _ = self.sweep(projects=("host", "svc"), hosts=(), host={"subnets": psc})
+        limitations = active[0]["limitations"]
+        self.assertIn("the subnet listing of host did not name it among the subnets this sweep counts", limitations)
+        self.assertNotIn("outside this run's scope", limitations)
+
+    def test_a_host_also_in_the_sweep_is_swept_once_as_a_project(self):
+        calls = []
+        _, _, active, _ = self.sweep(projects=("host", "svc"), hosts=("host",), calls=calls,
+                                     host={"clusters": []})
+        listings = [c for c in calls if "subnets" in c and networking_audit.project_flag_value(c) == "host"]
+        self.assertEqual(len(listings), 1)
+        self.assertFalse([c for c in calls if "list-associated-resources" in c])
+        self.assertNotIn("limitations", active[0])
+
+    def test_a_sweep_without_hosts_reads_no_attachment(self):
+        calls = []
+        subnet_sweep(["host", "svc"], fleet_reads({"host": {"subnets": self.HOST_SUBNETS}, "svc": self.svc_reads()}),
+                     calls=calls)
+        self.assertFalse([c for c in calls if "list-associated-resources" in c])
+
+    def test_the_attachment_read_passes_command_policy_and_the_entry_fits_checks_run(self):
+        sys.path.insert(0, PLATFORM_SCRIPTS)
+        sys.path.insert(0, FLEET_AUDIT_SCRIPTS)
+        self.addCleanup(sys.path.remove, PLATFORM_SCRIPTS)
+        self.addCleanup(sys.path.remove, FLEET_AUDIT_SCRIPTS)
+        import audit_report
+        import command_policy
+
+        cmds = networking_audit.host_subnet_commands("h" * 30)
+        self.assertNotIn("clusters", cmds)
+        for role, argv in cmds.items():
+            decision = command_policy.evaluate(argv)
+            self.assertTrue(decision.allowed, f"{role}: {decision}")
+        self.assertLessEqual(len(networking_audit.command_text(*cmds.values())), audit_report.MAX_COMMAND_CHARS)
 
 
 class SubnetCommandsTest(unittest.TestCase):
@@ -3489,6 +3800,38 @@ class SharedVpcNetworkHostTest(unittest.TestCase):
         self.assertFalse([r for r in host_reads if "clusters list" in r], host_reads)
         self.assertTrue([r for r in host_reads if "firewall-rules list" in r], host_reads)
 
+    def test_a_declared_hosts_subnets_are_swept_with_the_service_projects_use(self):
+        calls = []
+        per_project = self.host_fleet()
+        per_project["host"]["subnets list"] = SharedVpcTest.HOST_SUBNETS
+        per_project["host"]["list-associated-resources"] = attached("svc", "svc-out")
+        per_project["svc"]["instances list"] = [dict(host_vm(f"10.0.0.{i}"), name=f"vm-{i}") for i in (2, 3, 4)]
+        by_name = self.run_fleet("host", per_project, calls)
+        entry = by_name["host/us-central1/shared"]
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertEqual([c["object"] for c in entry["candidates"]], ["Subnet/shared"])
+        self.assertIn("3 of them held by service project svc", entry["candidates"][0]["excerpt"])
+        self.assertIn(networking_audit.NETWORK_HOST_OUTSIDE.format(count=1, names="svc-out"), entry["limitations"])
+        # The subnet sweep's instances read of the host serves its firewall checks too.
+        host_instance_reads = [c for c in calls if "instances" in c and networking_audit.project_flag_value(c) == "host"]
+        self.assertEqual(len(host_instance_reads), 1)
+
+    def test_a_narrowed_run_names_the_unswept_host_subnet_and_reads_no_host(self):
+        calls = []
+        per_project = self.host_fleet()
+        per_project["svc"]["clusters list"] = [
+            gke_cluster("svc-c", "shared", "pods", 0.5, [("svc-pool", "pods", 0.5, 24)], subnet_project="host")
+        ]
+        with mock.patch.object(networking_audit.fleet_scope_args, "sandbox_declares_scope", return_value=False):
+            networking_audit.declared_scope.set("svc", None, None, "host")
+        with patch.object(networking_audit, "run_cmd", side_effect=fake_run_cmd(per_project, calls)), \
+                patch("sys.stderr", new_callable=io.StringIO):
+            manifest = networking_audit.collect_fleet("svc")
+        by_name = {e["name"]: e for e in manifest["clusters"]}
+        self.assertIn(networking_audit.NETWORK_HOST_SUBNETS_UNSWEPT.format(owner="host"),
+                      by_name["host/us-central1/shared"]["limitations"])
+        self.assertFalse([c for c in calls if networking_audit.project_flag_value(c) == "host"])
+
     def test_a_host_whose_reads_failed_is_named_as_a_gap_on_the_other_targets(self):
         per_project = self.host_fleet()
         per_project["host"]["firewall-rules list"] = (1, "ERROR: PERMISSION_DENIED")
@@ -4141,6 +4484,54 @@ class OrphanedRuleDeclaredHostTest(unittest.TestCase):
         for name in ("project/host", "project/svc"):
             self.assertNotIn("firewall-orphaned-cluster-rule", by_name[name].get("limitations", ""), name)
             self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(by_name[name]), name)
+
+
+class OrphanedRuleTagCarrierTest(unittest.TestCase):
+    """§2.9 holds a dead-tag rule on every carrier of any of its tags: a VM in
+    any state, every node pool, every tag of a VM, every dead tag of the rule."""
+
+    setUp = OrphanedClusterRuleCollectTest.setUp
+    fleet = OrphanedClusterRuleCollectTest.fleet
+    orphan_candidates = OrphanedClusterRuleCollectTest.orphan_candidates
+
+    def test_a_stopped_vm_carrying_the_dead_tag_holds_the_rule(self):
+        """A TERMINATED VM gets the rule's traffic back when it starts."""
+        vm = {"name": "stopped-vm", "status": "TERMINATED", "tags": {"items": [DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance stopped-vm (p1)"), target["limitations"])
+
+    def test_a_vm_carrying_the_dead_tag_second_holds_the_rule(self):
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": ["web", DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
+
+    def test_a_second_node_pool_that_kept_the_old_tag_holds_the_rule(self):
+        moved = live_cluster(nodePools=[{"name": "default", "config": {"tags": [LIVE_TAG]}},
+                                        {"name": "blue", "config": {"tags": [DEAD_TAG]}}])
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [moved],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("node pool p1/us-central1/cluster-1/blue", target["limitations"])
+
+    def test_a_carrier_of_the_rules_second_dead_tag_holds_the_rule(self):
+        older = "gke-older-cluster-cafef00d-node"
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": [older]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule(tags=(DEAD_TAG, older))], "clusters list": [live_cluster()],
+            "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
 
 
 if __name__ == "__main__":

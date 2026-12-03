@@ -11,7 +11,7 @@ Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/
 
 | Surface                               | Where it runs                                                        | Port   | Default                                                        | How you reach it                                                                                              |
 | ------------------------------------- | -------------------------------------------------------------------- | ------ | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| [A2A console](#a2a-console)           | The `<name>-a2a-console` pod, part of the A2A stack                  | `8080` | On, on every install                                           | `kubectl -n kubeagents-system port-forward svc/<name>-a2a-console 8080:8080`, then `http://localhost:8080`    |
+| [A2A console](#a2a-console)           | The `<name>-a2a-console` pod, part of the A2A stack                  | `8080` | On, unless the install enforces no NetworkPolicy               | `kubectl -n kubeagents-system port-forward svc/<name>-a2a-console 8080:8080`, then `http://localhost:8080`    |
 | [Web console](#web-console)           | The chart's `<release>-web-console` pod                              | `8080` | Off; `install.sh --enable-web-console` or `webConsole.enabled` | `kubectl -n kubeagents-system port-forward svc/<release>-web-console 8080:8080`, then `http://localhost:8080` |
 | [Hermes dashboard](#hermes-dashboard) | The `platform-agent-dashboard` container of the `<name>-gateway` pod | `9119` | Off in `install.sh`; `--enable-hermes-dashboard` turns it on   | `./scripts/hermes-dashboard-tunnel.py`, then `http://127.0.0.1:9119`                                          |
 | [Admin console](#admin-console)       | Your workstation, from a repository checkout                         | `8501` | Not deployed; started by hand                                  | `./scripts/admin_portal.sh`, then `http://127.0.0.1:8501`                                                     |
@@ -20,7 +20,9 @@ Chat is the primary way to talk to kube-agents ([ChatOps](/kube-agents/concepts/
 
 ## A2A console
 
-The A2A console is a status page over the install's message bus with a chat pane under it. It is served by the `<name>-a2a-console` pod, which the operator renders on every install beside the bus, the auth callout, the verifier and the A2A gateway ([Architecture](/kube-agents/overview/architecture/#deployment-topology)).
+The A2A console is a status page over the install's message bus with a chat pane under it. It is served by the `<name>-a2a-console` pod, which the operator renders beside the bus, the auth callout, the verifier and the A2A gateway ([Architecture](/kube-agents/overview/architecture/#deployment-topology)).
+
+The A2A console requires NetworkPolicy enforcement: on an install whose `PlatformAgent` carries `kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted`, the operator runs no console pod and reports the `A2AConsole` condition ([Installing without NetworkPolicy enforcement](/kube-agents/install/prerequisites/#installing-without-networkpolicy-enforcement)).
 
 The page shows what the bus knows: sessions and their liveness, recent tasks and why they failed, conversations by chat backend, the standing topics, stream capacity and protocol anomalies. The chat pane talks to the A2A gateway through its console door, the same way a Google Chat or Slack message does, `/session` and `/feedback` included ([Conversations through the A2A gateway](/kube-agents/concepts/chatops/#conversations-through-the-a2a-gateway)). A message typed there reaches the Planning Agent, which answers or files kanban cards as it does for any chat message.
 
