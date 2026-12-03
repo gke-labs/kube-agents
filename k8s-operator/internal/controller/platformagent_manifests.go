@@ -5091,6 +5091,11 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// And the session-signing public key the session role's credential
 		// is verified against (platformagent_a2a_sessionsigningkey.go).
 		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// And the revocation process that refuses a session credential once
+		// its turn has ended (credential_proxy_session_revocations.go).
+		if credentialProxySessionRevocationsEnabled(agent, profiles) {
+			envVars = append(envVars, credentialProxySessionRevocationsEnv(agent)...)
+		}
 		// The session gate holds a session credential to the same lifetime
 		// ceiling as a task credential. The profile env carries it when there
 		// are profile callers; without them, render it here, once.
@@ -5398,6 +5403,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// reason.
 		credentialProxySessionSigningKeysEnvVar,
 		a2aSessionSigningSeedFileEnvVar,
+		// One that could set the revocation switch would start the
+		// revocation process on a broker the operator did not arm for it.
+		credentialProxySessionRevocationsEnvVar,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;

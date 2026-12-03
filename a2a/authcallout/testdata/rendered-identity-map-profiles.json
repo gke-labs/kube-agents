@@ -1,5 +1,5 @@
 {
-  "version": "917c5bce1eade78b",
+  "version": "842b50c1012f74a5",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -130,6 +130,22 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
+      "user": "session-revocations",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "_INBOX.session-revocations.>"
+        ],
+        "subscribe": [
+          "credential.session.turnend"
+        ],
+        "denyPublish": [
+          ">"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-operator:kubeagents-controller-manager",
       "user": "operator",
       "account": "TRUSTED",
@@ -167,6 +183,7 @@
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "credential.session.turnend",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",

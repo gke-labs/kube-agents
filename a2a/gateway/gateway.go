@@ -3291,6 +3291,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
@@ -3785,10 +3788,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
+	var sessionCredential *SessionCredentialRef
 	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
-		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
+			sessionCredential = &cred
 		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
@@ -3920,6 +3925,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// onto, or a qualifying session turn's (with or without its
 		// credential): only this task's, never inherited.
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential: sessionCredential,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -3977,7 +3985,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
 	trimmed := rec.trimHistory()
+	g.publishTrimmedSessionTurnEnds(held, trimmed)
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}
