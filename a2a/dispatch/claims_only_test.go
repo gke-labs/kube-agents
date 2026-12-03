@@ -1,6 +1,9 @@
 package dispatch
 
 import (
+	"context"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -146,46 +149,111 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 	// minted onto the claims-only token.
 	h := holding{profile: "tse", taskID: "task-1", kind: lib.SubmitKindTop, tier: "read",
 		claims: runClaims{requester: req, interactive: true, scheduledRun: &taskcred.ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly"}}}
-	_, proxy, err := d.taskCredentials(quietLog(), &h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+	logs := &syncBuffer{}
+	_, proxy, err := d.taskCredentials(slog.New(slog.NewTextHandler(logs, nil)), &h, "tse-0", "uid-0", time.Now().Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly() || c.ScheduledRun != nil {
 		t.Fatalf("proxy token %+v; want claims-only with no scheduled run", c)
 	}
+	// Said as the other dropped-claims line says it: by credential key, with
+	// the tier and pod, never a value.
+	if out := logs.String(); !strings.Contains(out, "run claims dropped:") || !strings.Contains(out, "claims=[scheduled_run]") ||
+		!strings.Contains(out, "tier=read") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
+		t.Errorf("the dropped scheduled run is not logged as the other dropped claims are:\n%s", out)
+	}
+}
+
+// permitsVerifier answers with capability.PermitsProfile itself, against a
+// grant for the profile, tier, target and trigger asked about that binds
+// claims, so the dispatcher meets the verifier's own run-claims rule (its
+// both-ways equality and its downgrade), not a fake's copy of it.
+type permitsVerifier struct{ claims capability.RunClaims }
+
+func (v permitsVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+	g := capability.Entry{Tier: tier, Scope: target, Profile: profile, Trigger: trigger,
+		Requester: v.claims.Requester, Interactive: v.claims.Interactive, ScheduledRun: v.claims.ScheduledRun}
+	return capability.PermitsProfile(g, profile, tier, target, trigger, claims)
 }
 
 // The planner's three-layer test, layer 2 (layer 1 is capability's
 // TestAStrippedRequestNeverPassesAClaimGatedCheck; layer 3 is the broker's
-// test_a_stripped_request_never_passes_a_claim_gated_check): a stripped
-// submission, its run claims removed, against a grant that binds requester
-// and interactive never yields a claims-only credential. The verifier holds
-// the claims equal both ways, so it refuses; and a verifier that permits
-// without comparing them (an older one) leaves the task with no claims, so
-// nothing is minted either.
+// test_a_stripped_request_never_passes_a_claim_gated_check), as the
+// verifier's downgrade (#7733) leaves it. A submission with every run claim
+// stripped, against a grant binding some, is permitted unchecked (a
+// dispatcher from before #7644 forwards none), so it runs, and with no
+// claim on any credential: no claims-only token on a turn naming no
+// cluster, and a cluster task's token carrying its target and no claim. A
+// submission with only some claims stripped still differs from the grant,
+// so it is refused and confirmed with nothing.
 func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
-	grant := map[string]capability.RunClaims{"cap-ok": {Requester: &testRequester, Interactive: true}}
+	interactive := capability.RunClaims{Requester: &testRequester, Interactive: true}
+	scheduled := capability.RunClaims{Requester: &testRequester, ScheduledRun: &capability.ScheduledRun{Origin: "user", Schedule: "kubeagents-system/nightly"}}
+	for name, tc := range map[string]struct {
+		grant  capability.RunClaims
+		params map[string]string
+	}{
+		"an interactive grant, no cluster": {interactive, nil},
+		"an interactive grant, a cluster":  {interactive, clusterParams},
+	} {
+		t.Run("every claim stripped against "+name, func(t *testing.T) {
+			w, pub, logs, b := claimsRun(t, permitsVerifier{tc.grant}, "read", lib.SubmitKindTop, "", tc.params)
+			if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+				t.Fatalf("terminal %+v; want the claimless request run", ts)
+			}
+			confirms := confirmsOf(w)
+			if len(confirms) != 1 || confirms[0].TaskCredential == "" {
+				t.Fatalf("confirms %+v; want one with a bus credential", confirms)
+			}
+			creds := []taskcred.Claims{verifyAs(t, confirms[0].TaskCredential, pub, taskcred.AudienceNATS)}
+			switch {
+			case tc.params == nil && confirms[0].ProxyToken != "":
+				t.Fatalf("a turn naming no cluster got a proxy token: %+v", verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy))
+			case tc.params != nil && confirms[0].ProxyToken == "":
+				t.Fatal("a cluster task got no proxy token")
+			case tc.params != nil:
+				creds = append(creds, verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy))
+			}
+			for _, c := range creds {
+				if c.Requester != nil || c.Interactive || c.ScheduledRun != nil || c.ClaimsOnly() {
+					t.Errorf("a credential carries a run claim: %+v", c)
+				}
+			}
+			if strings.Contains(logs.String(), "run claims dropped") {
+				t.Errorf("claims logged as dropped though none were checked:\n%s", logs.String())
+			}
+		})
+	}
+	// A grant binding a scheduled run never gets the downgrade: stripping a
+	// restriction is refused, and the task is confirmed with nothing.
+	for _, params := range []map[string]string{nil, clusterParams} {
+		t.Run(fmt.Sprintf("every claim stripped against a scheduled grant, cluster %v", params != nil), func(t *testing.T) {
+			w, _, _, b := claimsRun(t, permitsVerifier{scheduled}, "read", lib.SubmitKindTop, "", params)
+			if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateRejected || !hasReason(ts, ReasonVerifierRefused) {
+				t.Fatalf("terminal %+v; want refused by the verifier", ts)
+			}
+			if confirms := confirmsOf(w); len(confirms) != 0 {
+				t.Fatalf("a refused run was confirmed: %+v", confirms)
+			}
+		})
+	}
 	for name, stripped := range map[string]string{
-		"every claim stripped":   "",
 		"interactive stripped":   `"requester":` + requesterJSON,
 		"the requester stripped": `"interactive":true`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			v := &fakeVerifier{grantClaims: grant}
-			w, _, _, b := claimsRun(t, v, "read", lib.SubmitKindTop, stripped, nil)
-			ts := b.waitTerminal("task-1", 10*time.Second)
-			if ts.state == lib.StateCompleted {
-				t.Fatalf("terminal %+v; want the stripped request refused", ts)
+			w, _, _, b := claimsRun(t, permitsVerifier{interactive}, "read", lib.SubmitKindTop, stripped, nil)
+			if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateRejected || !hasReason(ts, ReasonVerifierRefused) {
+				t.Fatalf("terminal %+v; want the partly stripped request refused", ts)
 			}
-			for _, c := range confirmsOf(w) {
-				if c.ProxyToken != "" {
-					t.Fatal("a stripped request was confirmed with a proxy token")
-				}
+			if c := confirmsOf(w); len(c) != 0 {
+				t.Fatalf("a refused request was confirmed: %+v", c)
 			}
 		})
 	}
 	// An older verifier compares no claims, so it permits the stripped
-	// request; the task runs with none, and gets no proxy token.
+	// request unchecked too; the task runs with none, and gets no proxy token.
 	w, _, _, b := claimsRun(t, &fakeVerifier{uncheckedClaims: true}, "read", lib.SubmitKindTop, "", nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
