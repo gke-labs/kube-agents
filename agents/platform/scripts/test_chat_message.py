@@ -86,6 +86,27 @@ class CommandWordTest(unittest.TestCase):
                 self.assertFalse(cm.command_word(text))
 
 
+class ButtonTextTest(unittest.TestCase):
+    """A button shows what a click sends: its label and reply carry no format characters
+    (zero-width marks, bidirectional controls, tags), which the validator refuses
+    (chatmsg.ButtonText, a2a/lib/chatmsg/validate.go)."""
+
+    def test_a_choice_drops_format_characters_from_its_label_and_reply(self):
+        for f in ("\u200b", "\u200d", "\u2060", "\u202e", "\u2066", "\ufeff", "\U000e0061"):
+            with self.subTest(char=hex(ord(f))):
+                choice = cm._choice("Raise the" + f + " limit", reply="Raise the" + f + " limit to 256Mi")
+                self.assertEqual(choice, {"text": "Raise the limit", "reply": "Raise the limit to 256Mi"})
+
+    def test_a_next_step_with_a_format_character_is_a_clean_button(self):
+        msg = cm.answer_message("The pod is OOMKilled at its 64Mi limit.\n\n[next: raise the\u2060 memory limit]")
+        self.assertEqual(msg["choices"], [{"text": "raise the memory limit", "next": True}])
+
+    def test_letters_emoji_and_punctuation_are_kept(self):
+        for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
+            with self.subTest(label=label):
+                self.assertEqual(cm._choice(label)["text"], label)
+
+
 class AnswerTest(unittest.TestCase):
     def test_the_rest_is_the_detail_and_a_long_one_goes_under_why(self):
         self.assertEqual(cm.answer_message("Yes. It restarts."),

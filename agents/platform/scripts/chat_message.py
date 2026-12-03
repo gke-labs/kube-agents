@@ -204,16 +204,23 @@ def _headline(text: Any) -> str:
     return _presenter._clip(_line(_presenter._plain(str(text or ""))), _presenter.HEADLINE_MAX)
 
 
+def _button_text(text: Any) -> str:
+    """``text`` without its Unicode format characters (category Cf: zero-width marks,
+    bidirectional controls, the tag block), as ``chatmsg.ButtonText``. A button shows what
+    a click sends, and the validator refuses a label or reply that holds one."""
+    return "".join(c for c in str(text or "") if unicodedata.category(c) != FORMAT_CATEGORY)
+
+
 def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool = False) -> dict | None:
     """One choice, or None when it cannot be one: empty, too long to reply, or a command word.
 
     ``next_step`` marks it ``next``: a finished answer's optional follow-up, which a typed
     reply never answers.
     """
-    text = _presenter._clip(_line(label), _presenter.BUTTON_TEXT_MAX)
+    text = _presenter._clip(_line(_button_text(label)), _presenter.BUTTON_TEXT_MAX)
     if not text:
         return None
-    reply = str(reply or "")
+    reply = _button_text(reply)
     if reply and (text not in reply or len(reply) > REPLY_MAX):
         return None
     if command_word(text) or (reply and command_word(reply)):

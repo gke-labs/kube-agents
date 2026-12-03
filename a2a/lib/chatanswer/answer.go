@@ -108,7 +108,10 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 			return offered, true
 		}
 	}
-	// A step the gateway would act on as a command is no button.
+	// A step the gateway would act on as a command is no button. Its format
+	// characters go first (chatmsg.ButtonText), so the label shows what a
+	// click sends and the command check reads that.
+	step = chatmsg.ButtonText(step)
 	if step != "" && !chattext.IsCommand(step) {
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
 	}
@@ -135,7 +138,7 @@ func offerChat(msg chatmsg.Message, rest string) (chatmsg.Message, bool) {
 		return chatmsg.Message{}, false
 	}
 	for _, option := range offer.options {
-		text := clipRunes(strings.Join(strings.Fields(option.label), " "), buttonTextMax)
+		text := clipRunes(strings.Join(strings.Fields(chatmsg.ButtonText(option.label)), " "), buttonTextMax)
 		if text == "" || chattext.IsCommand(text) {
 			return chatmsg.Message{}, false
 		}
