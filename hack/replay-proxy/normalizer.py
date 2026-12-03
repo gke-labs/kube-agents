@@ -529,8 +529,9 @@ DROPPED_FILE_BEFORE = r"(?:(?<![\w.-])|(?<=\\[ntr]))"
 DROPPED_FILE_AFTER = r"(?![\w-]|\.\w)"
 # The fleet audit's `start` finds the stream's ledger by label (audit_report.py
 # `_open_ledgers_labelled`, logged `[FLEET-AUDIT] forge issue-list <repo>`) and,
-# when that listing comes back empty, reads each ledger the install's report
-# store remembers, highest first (`_ledger_the_listing_left_out`), logging
+# when that listing comes back empty, reads the ledgers the report store
+# remembers, highest first, until one is open and labelled or a read fails
+# (`_ledger_the_listing_left_out`), logging
 # `[FLEET-AUDIT] forge issue-view <repo> #<n>` for each. The numbers, and how many
 # there are, come from the install's run history, so they differ between
 # otherwise identical runs. What the reads found stays in the key: the output's

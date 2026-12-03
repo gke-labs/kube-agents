@@ -271,12 +271,15 @@ The rules that keep this safe:
   answers that came straight after a not-found result talked about a missing file other than by
   naming it.
 - **The fleet audit's ledger probes are dropped from the key.** When `start`'s label listing for
-  the stream's ledger comes back empty, it reads each ledger the install's report store
-  remembers and logs one `[FLEET-AUDIT] forge issue-view <repo> #<n>` line per read. Which
+  the stream's ledger comes back empty, it reads the ledgers the report store remembers, highest
+  first, until one is open and labelled or a read fails, and logs one
+  `[FLEET-AUDIT] forge issue-view <repo> #<n>` line per read. Which
   numbers, and how many, come from the install's run history. So the run of those lines straight
   after a `forge issue-list <repo>` line for the same repository keys the same whatever it holds;
-  what the reads found (the `issue` field, the "left out" warning, a failed read) stays. An answer
-  that holds a number only those lines held isn't saved.
+  what the reads found (the `issue` field, the "left out" warning, a failed read) stays. The
+  comment read of a ledger the listing found, when it comes straight after the listing, is
+  dropped too; its number stays keyed through `issue`. An answer that holds a number only those
+  lines held isn't saved.
 - **The eval pool project is an identifier.** Every Prow build leases its own GCP project,
   `kube-agents-evals` or `kube-agents-evals-<n>`, and its name is in 94% of requests (Nov 7 shadow
   data): the Cluster Agent's profile name (`cluster-kube-agents-evals-31-seeded-a-…`), the front
