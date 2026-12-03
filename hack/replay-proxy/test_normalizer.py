@@ -763,6 +763,26 @@ class TimeTest(unittest.TestCase):
         self.assertEqual(norm("-rw-r--r-- 1 root root 12 Nov  3 11:40 a.txt"), "-rw-r--r-- 1 root root 12 ⟦TIME_past_within_hour⟧ a.txt")
         self.assertEqual(norm("drwxr-xr-x 2 root root 4096 Jan 15  2025 old"), "drwxr-xr-x 2 root root 4096 ⟦TIME_past_years⟧ old")
 
+    def test_ls_parent_entry_time_keys_alike_however_old(self):
+        listing = "total 28\ndrwxr-xr-x  2 agent agent 4096 Nov  3 11:40 .\ndrwxr-xr-x 15 agent agent 4096 Nov  3 {} ..\n" \
+                  "-rw-------  1 agent agent  708 Nov  3 11:40 kubeconfig.yaml"
+        self.assertEqual(fp(request(listing.format("11:30"))), fp(request(listing.format("06:00"))))
+        self.assertEqual(norm(listing.format("06:00")).split("\n")[2], "drwxr-xr-x 15 agent agent 4096 ⟦TIME_ls_parent⟧ ..")
+
+    def test_ls_parent_entry_time_is_put_back_from_this_request(self):
+        n = normalizer.normalize_request(request("drwxr-xr-x 15 agent agent 4096 Nov  3 06:00 .."), NOW)
+        token = n.mapping.apply_to_answer("parent changed Nov  3 06:00")
+        self.assertEqual(token, "parent changed ⟦TIMEVAL_1⟧")
+        self.assertEqual(n.mapping.restore(token), ("parent changed Nov  3 06:00", []))
+
+    def test_other_ls_entries_keep_their_bucket(self):
+        for line in ("drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 ..old",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .. extra",
+                     "-rw-r--r--  1 agent agent 4096 Nov  3 06:00 ..",
+                     "see ls: Nov  3 06:00 .."):
+            self.assertIn("⟦TIME_past_hours⟧", norm(line), line)
+
     def test_rfc1123_and_openssl_dates(self):
         self.assertEqual(norm("Tue, 03 Nov 2026 10:00:00 +0000"), "⟦TIME_past_hours⟧")
         self.assertEqual(norm("notAfter=Nov  2 04:13:22 2028 GMT"), "notAfter=⟦TIME_future_years⟧")
