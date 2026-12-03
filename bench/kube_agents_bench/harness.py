@@ -3237,10 +3237,20 @@ def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
 
 
 
-def _plant_on_inject_door(base_url: str, token: str, conversation: str, text: str) -> str:
+def _plant_on_inject_door(
+    base_url: str, token: str, conversation: str, text: str, respawn: Callable[..., None] | None = None
+) -> str:
     """Plant ``text`` as a kept report on ``conversation`` through the inject
     door's eval-only route (``inject.PLANT_REPORT_SUFFIX``) and return the root
     the gateway kept it under.
+
+    With ``respawn``, a plant the door answered with a retryable status (a
+    gateway standby's 503, with two replicas) is sent again through a
+    respawned tunnel, which finds the Lease holder (:func:`_transport_retrying`).
+    Only an answered failure: a door that answered with an error planted
+    nothing, while a connection lost before any answer may have planted the
+    report, and sending it again could plant it twice, so that is raised at
+    once.
 
     Raises:
         planted_report.PlantUnavailable: The door refused the shape (an older
@@ -3248,8 +3258,19 @@ def _plant_on_inject_door(base_url: str, token: str, conversation: str, text: st
             reached, or answered with no root.
     """
     url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + inject.PLANT_REPORT_SUFFIX
+
+    def _post() -> Any:
+        return inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
+
+    def _unanswered_is_final(exc: inject.InjectUnavailable) -> None:
+        if not exc.answered:
+            raise exc
+
     try:
-        body = inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token, {"text": text})
+        if respawn is None:
+            body = _post()
+        else:
+            body = _transport_retrying(_post, what="the plant", respawn=respawn, on_failure=_unanswered_is_final)
     except inject.InjectUnavailable as exc:
         raise planted_report.PlantUnavailable(f"the inject door did not plant the report: {exc}") from exc
     root = body.get("root")
@@ -3285,7 +3306,7 @@ class _InjectPlantTransport:
             respawn(reset=False)
         except RuntimeError as exc:
             raise planted_report.PlantUnavailable(f"the inject door's tunnel did not open: {exc}") from exc
-        return _plant_on_inject_door(base_url, token, conversation, text)
+        return _plant_on_inject_door(base_url, token, conversation, text, respawn)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
         run_id, case_id, repetition = self._identity

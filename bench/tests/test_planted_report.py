@@ -303,3 +303,68 @@ def test_a_near_miss_first_line_is_the_directive_and_parse_refuses_it():
     assert planted_report.is_reply_under_planted_report(near)
     with pytest.raises(ValueError):
         planted_report.parse(near)
+
+
+def test_a_plant_a_standby_refused_is_sent_again_to_the_new_holder(monkeypatch):
+    """With two gateway replicas the tunnel can land on the standby, which
+    answers 503 and plants nothing. The plant is sent again once the tunnel
+    is respawned toward the Lease holder, as the door's other calls are."""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        harness,
+        "_inject_door_access",
+        lambda: ("http://127.0.0.1:1", "tok", lambda **kw: calls.append(f"tunnel reset={kw.get('reset')} standby={kw.get('after_standby', False)}")),
+    )
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+    answers = iter(
+        [
+            inject.InjectUnavailable("HTTP 503: this gateway replica is the standby", answered=True, retry_after=1.0),
+            {"root": "planted-0a1b2c3d"},
+        ]
+    )
+
+    def _request(*a, **k):
+        calls.append("post")
+        a = next(answers)
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    monkeypatch.setattr(inject, "_request", _request)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    assert t.plant_report("inject:c", "the report") == "planted-0a1b2c3d"
+    assert calls == ["tunnel reset=False standby=False", "post", "tunnel reset=True standby=True", "post"]
+
+
+def test_a_plant_whose_reply_was_lost_is_not_sent_again(monkeypatch):
+    """A connection lost before the door answered may have planted the
+    report, so sending it again could plant it twice: it is infrastructure."""
+    posts: list[str] = []
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://127.0.0.1:1", "tok", lambda **kw: None))
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+
+    def _request(*a, **k):
+        posts.append("post")
+        raise inject.InjectUnavailable("connection reset by peer", answered=False)
+
+    monkeypatch.setattr(inject, "_request", _request)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable):
+        t.plant_report("inject:c", "the report")
+    assert posts == ["post"]
+
+
+def test_a_door_that_stays_standby_is_unavailable_after_the_transport_ceiling(monkeypatch):
+    posts: list[str] = []
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: ("http://127.0.0.1:1", "tok", lambda **kw: None))
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+
+    def _request(*a, **k):
+        posts.append("post")
+        raise inject.InjectUnavailable("HTTP 503: standby", answered=True, retry_after=1.0)
+
+    monkeypatch.setattr(inject, "_request", _request)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable):
+        t.plant_report("inject:c", "the report")
+    assert len(posts) == harness._MAX_TRANSPORT_FAILURES
