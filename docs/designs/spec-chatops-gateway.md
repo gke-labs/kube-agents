@@ -982,7 +982,7 @@ whether its card declares them or not.
 `A2A_DELEGATE_TOOL=off`) and its submission carries no `via`, so a delegated child or a wake runs
 without it. The tool is an `a2a` MCP server rendered beside the persona's own, and a persona that
 declares a server named `a2a` is refused at render. The delegate call publishes the `delegate`
-artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running.
+artifact and doesn't end the task: no deliverable, no final status, and the harness keeps running (on a harness that runs one turn per process, until its turn's result; see below).
 The tool's reply tells the model its children's results arrive as its next turn. A result the harness writes meanwhile isn't the deliverable (a failed one still ends the task); the worker publishes a non-final `working` status
 saying how many delegated tasks it waits on. A delegate call past the rounds the submission's
 `delegateTargets` part advertises (`roundsMax`, one when absent) is refused at the tool, so at one
@@ -991,7 +991,7 @@ a second call is refused. With rounds left, a call while the last round's childr
 the task's `.in`, deduping on `round` and `entry` when `entry` is set and on `childTaskId` otherwise
 (an absent `round` reads as one, and an older gateway's ends carry no `entry` and read as a single
 delegation's), and counts its own round's ends to the entries it asked for: an end for another round isn't counted, so it can't complete the wait or hide a missing entry. When every entry has its end, or a
-`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn. A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
+`delegationRefused` for the round the wait is on arrives, it writes them to the same harness as one user turn (on a harness that runs one turn per process, as the next process's prompt; see below). A refusal marked `busy` (the gateway refused only because the last round hadn't settled, #7547) uses no round, as the gateway counts none, so the delivery offers the round again. Under a driver that holds steers, ends that arrive mid-turn are held for that turn's result; if a cancel or the deadline comes first, the delivery isn't written, and the stop decides the task's end. A harness that runs one turn per process (core-agent, once its profile turn has the delegate tool) exits at the hand-off turn's result. The task stays open with no process alive, and the delivery starts a fresh process that resumes the conversation with it as the prompt (#7894). A steer that arrives meanwhile is held and runs after the delivery. Cancel or the deadline while no process runs starts none. A hand-off process that exits with an error ends the task, as it would any other. A refusal for a lower round (stale) or a higher one (a later request's) is logged and
 dropped: the wait goes on for the children already running. At the task's
 deadline less a reserve, the larger of two minutes and 15% of the task's budget but at most half of
 it, it delivers what has arrived and names the entries that sent nothing, so the parent still
@@ -1089,9 +1089,10 @@ idle session whose pod has been reaped and whose last activity is older than `A2
 KV session record pruned by the reaper. Pruning deletes the session record from KV,
 bounding bucket growth to a ~100-byte tombstone marker per conversation (under the
 bucket's `--history=1` limit) rather than accumulating multi-KB session records, rosters,
-and task histories. (Reclaiming markers completely requires `STREAM.PURGE`, which the gateway's
-restricted data-plane permissions deliberately refuse and which can be handled by administrative
-maintenance or bucket TTL in future work.) Pruning also drops any associated task routing even
+and task histories. The markers themselves are reclaimed by the hourly compact Job, which purges
+markers older than thirty minutes as its own `kv-compact` principal (see the `session-state` entry in
+[`spec-nats-deployment.md`](spec-nats-deployment.md)); the gateway still holds no `STREAM.PURGE`, and
+neither does `provision`. Pruning also drops any associated task routing even
 if an active task was left uncompleted (e.g. an executor that died without a terminal or an
 abandoned turn), since the retention horizon guarantees that stream retention and task deadlines
 have long elapsed. Reap never deletes a pod out from under a
@@ -1311,9 +1312,11 @@ content; the payload spec's opaque-token rule is the same rule seen from the oth
 side. Within that posture, the gateway may hold a bounded copy of the active task's ask
 in the session KV - truncated, one revision, deleted with the active-task record at the
 terminal event or when the gateway releases the record (Session lifecycle) - for
-status rendering. The copy adds no new audience (the gateway is
-the bucket's only reader and writer, by grant - see the deployment spec's note on the
-one residual write route) and has a shorter horizon than the stream copy it
+status rendering. The copy adds one reader and no writer: the gateway is the bucket's only
+writer by grant, `kv-compact`'s purge aside, and its only reader but for `kv-compact`, the hourly compact's principal,
+which reads every value as it compacts the bucket and is also its only purger; `provision`
+holds neither (see the deployment spec's `session-state` entry and its note on the one
+residual write route). The copy has a shorter horizon than the stream copy it
 duplicates. What would breach the posture is content anywhere with a wider audience or
 a longer life than the stream already grants it - which makes the horizon a condition
 on the copy, not a property of it. The horizon holds only where a terminal event is
@@ -2297,12 +2300,12 @@ and goes when kanban does.
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
-note, heartbeat, queued or plan line); a console post also names the task it reports on (`reply_to`). The notifier
+note, heartbeat, queued or plan line), and a scheduled run's report the gateway posted into the home channel itself (`postHomeReport`), kept under the thread it landed in; a console post also names the task it reports on (`reply_to`). The notifier
 puts `reply_to` on every post into a console thread, and a console card's rolling lines are
 unkeyed posts of their own (the stand-in cannot edit), so `reply_to` and `update` alone cannot tell
 a report from a note; the mark can. A console conversation holds many chains, so its reports are
 kept under the root of the task each reported on; a marked post into a chat thread (a thread-keyed
-conversation, `lib.ThreadKeyedConversation`: a Slack or Google Chat thread key, the prefixes
+conversation, `lib.ThreadKeyedConversation`: a Slack, Google Chat or Teams thread key, the prefixes
 `lib.threadKeyedPrefixes` lists, which a backend whose keys are threads joins; never a whole space or
 a thread-less DM) names no task and is kept under the key alone. Per conversation key its last eight
 reports in order (`pushedReportsPerConversation`), each with the text (cut to 64 KiB,
