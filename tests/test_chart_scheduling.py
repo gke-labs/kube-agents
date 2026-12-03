@@ -1,13 +1,15 @@
 """Tests for chart pod scheduling controls (nodeSelector, tolerations, affinity).
 
-Covers all five chart-rendered workloads (operator, litellm, hindsight-api,
-hindsight-postgresql, github-token-minter) and the PlatformAgent CR's
-spec.deployment.availability block:
+Covers all eight chart-rendered pod templates (operator, litellm,
+inference-replay-shadow, hindsight-api, hindsight-postgresql,
+github-token-minter, cr-cleanup pre-delete Job, web-console) and the
+PlatformAgent CR's spec.deployment.availability block:
 - values.yaml defaults ({} / []) and values.schema.json shared definitions
 - default renders omit nodeSelector, tolerations, and affinity on every workload
   and omit spec.deployment.availability on the PlatformAgent CR
 - non-empty values render onto each target PodSpec and into
   spec.deployment.availability alongside replicas and runtimeClassName
+- every rendered Deployment, StatefulSet, and Job in the chart is covered
 - null overrides omit the keys cleanly
 - mistyped scheduling values fail Helm schema validation before rendering
 
@@ -31,6 +33,7 @@ _VALUES_PATH = _CHART_DIR / "values.yaml"
 _SCHEMA_PATH = _CHART_DIR / "values.schema.json"
 _RELEASE_NAME = "test-release"
 _HELM_TIMEOUT_SECONDS = 120
+_TOLERATION_SECONDS_SAMPLE = 300
 
 _REQUIRED_FLAGS = (
     "--set",
@@ -49,9 +52,21 @@ _ENABLE_ALL_WORKLOADS_FLAGS = (
     "githubMinter.org=acme",
     "--set",
     "githubMinter.repo=acme/infra",
+    "--set",
+    "webConsole.enabled=true",
+    "--set",
+    "litellm.replayShadow.enabled=true",
+    "--set",
+    "litellm.replayShadow.image.repository=us-central1-docker.pkg.dev/pool/kube-agents/replay-proxy-shadow",
+    "--set",
+    "litellm.replayShadow.image.tag=v1",
+    "--set",
+    "litellm.replayShadow.job.kind=presubmit",
 )
 
 _SCHEDULING_KEYS = ("nodeSelector", "tolerations", "affinity")
+_WORKLOAD_KINDS = frozenset({"Deployment", "StatefulSet", "Job"})
+_EXEMPT_WORKLOAD_TARGETS: frozenset[tuple[str, str]] = frozenset()
 _EXPECTED_REFS = {
     "nodeSelector": "#/definitions/nodeSelector",
     "tolerations": "#/definitions/tolerations",
@@ -60,17 +75,23 @@ _EXPECTED_REFS = {
 _COMPONENT_VALUE_PATHS = (
     ("operator",),
     ("litellm",),
+    ("litellm", "replayShadow"),
     ("hindsight", "api"),
     ("hindsight", "postgresql"),
     ("githubMinter",),
+    ("platformAgent", "cleanupHook"),
+    ("webConsole",),
     ("platformAgent", "deployment", "availability"),
 )
 _WORKLOAD_TARGETS = (
     (("operator",), "Deployment", f"{_RELEASE_NAME}-controller-manager"),
     (("litellm",), "Deployment", "litellm"),
+    (("litellm", "replayShadow"), "Deployment", "inference-replay-shadow"),
     (("hindsight", "api"), "Deployment", "hindsight-api"),
     (("hindsight", "postgresql"), "StatefulSet", "hindsight-postgresql"),
     (("githubMinter",), "Deployment", "github-token-minter"),
+    (("platformAgent", "cleanupHook"), "Job", f"{_RELEASE_NAME}-cr-cleanup"),
+    (("webConsole",), "Deployment", f"{_RELEASE_NAME}-web-console"),
 )
 
 
@@ -157,7 +178,7 @@ def _find_doc(rendered_yaml: str, kind: str, name: str) -> dict:
 
 
 class ChartSchedulingValuesAndSchemaTest(unittest.TestCase):
-    def test_values_yaml_declares_empty_defaults_for_all_six_blocks(self) -> None:
+    def test_values_yaml_declares_empty_defaults_for_all_nine_blocks(self) -> None:
         values = yaml.safe_load(_VALUES_PATH.read_text())
         for path in _COMPONENT_VALUE_PATHS:
             with self.subTest(path=".".join(path)):
@@ -166,7 +187,7 @@ class ChartSchedulingValuesAndSchemaTest(unittest.TestCase):
                 self.assertEqual(block.get("tolerations"), [])
                 self.assertEqual(block.get("affinity"), {})
 
-    def test_values_schema_references_shared_definitions_for_all_six_blocks(self) -> None:
+    def test_values_schema_references_shared_definitions_for_all_nine_blocks(self) -> None:
         schema = json.loads(_SCHEMA_PATH.read_text())
         definitions = schema.get("definitions", {})
         for key in _SCHEDULING_KEYS:
@@ -180,6 +201,18 @@ class ChartSchedulingValuesAndSchemaTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
 class ChartSchedulingRenderTest(unittest.TestCase):
+    def test_every_rendered_workload_pod_template_is_covered_or_excluded(self) -> None:
+        proc = _helm_template()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rendered_workloads = {
+            (doc["kind"], doc["metadata"]["name"])
+            for doc in yaml.safe_load_all(proc.stdout)
+            if isinstance(doc, dict) and doc.get("kind") in _WORKLOAD_KINDS
+        }
+        covered_workloads = {(kind, name) for _, kind, name in _WORKLOAD_TARGETS}
+        self.assertEqual(rendered_workloads - covered_workloads - _EXEMPT_WORKLOAD_TARGETS, set())
+        self.assertEqual(covered_workloads - rendered_workloads, set())
+
     def test_default_render_omits_scheduling_keys_on_all_workloads_and_cr(self) -> None:
         proc = _helm_template()
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -277,6 +310,30 @@ class ChartSchedulingRenderTest(unittest.TestCase):
         cr = _find_doc(proc.stdout, "PlatformAgent", "platform-agent")
         self.assertNotIn("availability", cr["spec"]["deployment"])
 
+    def test_tolerations_render_exists_no_execute_and_integer_toleration_seconds(self) -> None:
+        values_override = {
+            "operator": {
+                "tolerations": [
+                    {
+                        "key": "node.kubernetes.io/not-ready",
+                        "operator": "Exists",
+                        "effect": "NoExecute",
+                        "tolerationSeconds": _TOLERATION_SECONDS_SAMPLE,
+                    }
+                ]
+            }
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as tmp:
+            yaml.safe_dump(values_override, tmp)
+            tmp.flush()
+            proc = _helm_template("-f", tmp.name)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        operator_doc = _find_doc(proc.stdout, "Deployment", f"{_RELEASE_NAME}-controller-manager")
+        self.assertEqual(
+            operator_doc["spec"]["template"]["spec"]["tolerations"],
+            values_override["operator"]["tolerations"],
+        )
+
     def test_schema_rejects_mistyped_scheduling_values(self) -> None:
         cases = (
             ("non-string nodeSelector value", ("--set", "operator.nodeSelector.tier=1"), "/operator/nodeSelector"),
@@ -290,6 +347,11 @@ class ChartSchedulingRenderTest(unittest.TestCase):
                 "invalid toleration effect",
                 ("--set", "githubMinter.tolerations[0].effect=NeverSchedule"),
                 "/githubMinter/tolerations/0/effect",
+            ),
+            (
+                "non-integer tolerationSeconds",
+                ("--set-string", "operator.tolerations[0].tolerationSeconds=300"),
+                "/operator/tolerations/0/tolerationSeconds",
             ),
             (
                 "unknown affinity top-level field",

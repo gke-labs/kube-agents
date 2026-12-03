@@ -641,6 +641,15 @@
             },
             "resources": {
               "type": "object"
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/nodeSelector"
+            },
+            "tolerations": {
+              "$ref": "#/definitions/tolerations"
+            },
+            "affinity": {
+              "$ref": "#/definitions/affinity"
             }
           },
           "if": {
@@ -1973,6 +1982,15 @@
             "activeDeadlineSeconds": {
               "type": "integer",
               "minimum": 0
+            },
+            "nodeSelector": {
+              "$ref": "#/definitions/nodeSelector"
+            },
+            "tolerations": {
+              "$ref": "#/definitions/tolerations"
+            },
+            "affinity": {
+              "$ref": "#/definitions/affinity"
             }
           }
         },
@@ -2637,6 +2655,15 @@
         },
         "securityContext": {
           "type": "object"
+        },
+        "nodeSelector": {
+          "$ref": "#/definitions/nodeSelector"
+        },
+        "tolerations": {
+          "$ref": "#/definitions/tolerations"
+        },
+        "affinity": {
+          "$ref": "#/definitions/affinity"
         }
       }
     },

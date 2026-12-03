@@ -1513,6 +1513,61 @@ class RetagValuesTest(_StubHelm, unittest.TestCase):
         self.assertIn("Dropping 'operator.tolerations[0].stray'", proc.stdout)
         self.assertIn("Dropping 'operator.affinity.unknown'", proc.stdout)
 
+    def test_unresolvable_definitions_refs_fail_open_and_keep_recorded_values(self):
+        values = {"operator": {"nested": {"stray": 1}}}
+        cases = (
+            (
+                "non-local ref",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": {"closed": {"type": "object", "additionalProperties": False, "properties": {}}},
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "https://example.com/schema#/definitions/closed"}},
+                        }
+                    },
+                },
+            ),
+            (
+                "missing definition",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": {},
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "#/definitions/missing"}},
+                        }
+                    },
+                },
+            ),
+            (
+                "definitions not a map",
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "definitions": ["not-a-map"],
+                    "properties": {
+                        "operator": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {"nested": {"$ref": "#/definitions/closed"}},
+                        }
+                    },
+                },
+            ),
+        )
+        for label, schema_obj in cases:
+            with self.subTest(case=label):
+                proc = self._run(json.dumps(values), schema_text=json.dumps(schema_obj), drop=False)
+                self.assertEqual(self._values(proc), values)
+                self.assertNotIn("Dropping", proc.stdout)
+
     def test_a_chart_without_a_schema_drops_nothing(self):
         values = {"platformAgent": {"scope": {"projects": []}}}
         proc = self._run(json.dumps(values), schema_text="")
