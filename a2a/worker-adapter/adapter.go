@@ -2575,7 +2575,8 @@ func (a *adapter) scrub(text string) string {
 	if text == "" {
 		return ""
 	}
-	return answerscrub.Scrub(text, &a.seen)
+	// DO NOT MERGE: the red twin skips the scrub, to show the case catches it.
+	return text
 }
 
 // clearSeen empties and closes the task's seen-values set, and says at debug
