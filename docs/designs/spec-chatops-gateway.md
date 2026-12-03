@@ -322,7 +322,8 @@ target is not reachable from here. A steer into a running task that holds `Chang
 structured confirm started, or its child or wake) is refused from every door (rule
 `steer-change-requested`): it is not published, its author is not recorded, and the room is
 told to stop the task and confirm again. That covers an `input-required` answer and a choice
-click too, since both arrive as steers. A steer into a running task whose grant carries the
+click too, since both arrive as steers (but for an incident option's click, which is refused
+before it is a steer: "Proactive posts"). A steer into a running task whose grant carries the
 `interactive` run claim (a person's own profile turn, #5624), or a person's own session turn that
 qualifies for a session turn credential, whether or not it was minted ([spec-a2a-payloads.md](spec-a2a-payloads.md)), from anyone but that task's
 requester is refused too (rule `steer-not-requester`), whatever their tier, and so is a steer into
@@ -2381,7 +2382,13 @@ submission is on the bus the gateway forgets that report and the
 older ones, and a newer one stays; with no report kept as that message (an alert's triage, which the route does not
 keep; a report a turn already took; a restart) the click carries none, the thread's kept reports
 stay for the next typed turn, and the bridge's own lookup reads the report stored for the thread,
-which for an alert's thread is the alert's triage, the one its option buttons are on; a message
+which for an alert's thread is the alert's triage, the one its option buttons are on; a click whose
+reply is a fixed option reply is never a follow-up: with a task running in the
+conversation, or a turn of it waiting at the session cap, the gateway refuses the click with
+`⚠️ not started: a task is still running here; click the option again once it has finished`, runs
+no turn and queues nothing, and the adapter hears that the click does not go on (`VerifiedObserver`,
+whose word on such a click the gateway holds back until the route is decided), so the clicked
+message keeps its buttons; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's
@@ -2912,7 +2919,8 @@ the fixed option reply that its reply ends in: spec-a2a-payloads.md, "Chat messa
 the gateway like a typed one, so the
 allowlist and the map judge it the same way and it carries no intent. The gateway tells the
 adapter whether each message's sender passed (`VerifiedObserver`; a shortcut's verdict goes to
-`ShortcutVerifiedObserver` where the adapter implements it), and only then does the
+`ShortcutVerifiedObserver` where the adapter implements it; an incident option's click that the
+gateway refuses is told as not passed: "Proactive posts"), and only then does the
 adapter rewrite the clicked question: its choice buttons removed, "✓ <name>: <label>"
 added, the name from `users.info` (display name, real name, handle; never an id). A
 typed reply in a conversation whose question is still open answers it the same way, with the

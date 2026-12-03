@@ -1344,7 +1344,18 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 
 	backend, principal, ok := g.verifySender(msg)
-	g.observeInboundVerified(msg, ok)
+	// A verified click on an incident option runs no turn when it finds a
+	// task running (routeTurn refuses it), and then the adapter must hear
+	// that it does not go on, as for a dropped one, so the clicked message
+	// is not rewritten as answered and keeps its buttons. Only routeTurn
+	// knows, under the session lock and after its heal, so the word on such
+	// a click is held back for it; a turn that ends before routeTurn decides
+	// ran nothing, and says so here.
+	verdict := g.heldOptionClickVerdict(msg, ok)
+	if verdict == nil {
+		g.observeInboundVerified(msg, ok)
+	}
+	defer verdict.settle(false)
 	if !ok {
 		return
 	}
@@ -1369,7 +1380,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	if backend == injectBackend || backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend {
 		ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 		defer cancel()
-		g.runTurn(ctx, msg, backend, principal)
+		g.runTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
 		return
 	}
 	l := g.lockSession(msg.Conversation)
@@ -1384,7 +1395,7 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 	}
 	ctx, cancel := context.WithTimeout(g.runCtx, g.turnBudget)
 	defer cancel()
-	g.routeTurn(ctx, msg, backend, principal)
+	g.routeTurn(withOptionClickVerdict(ctx, verdict), msg, backend, principal)
 }
 
 // droppedAtStop drops a turn the gateway took but hasn't started once it is
@@ -1758,8 +1769,19 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
-	parked := g.routeParked(rec, msg, backend, stopping)
+	// A click on an incident option (isOptionClick) is never a
+	// follow-up: with a task running here, or a turn of this conversation
+	// waiting at the session cap (which the click would be replayed into as
+	// a steer), it is refused, no turn runs, and the clicked message keeps
+	// its buttons (handleInbound). The parked turn's own retry is that turn,
+	// not a follow-up to it.
+	refusedClick := isOptionClick(msg) &&
+		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
+	parked := !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
+	case refusedClick:
+		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
+		g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickWhileRunning)
 	case parked:
 	case msg.Intent == "" && bareFeedback:
 		// Answered without touching the record's task state: not a steer,
@@ -1900,6 +1922,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			"addressee", rec.Addressee, "taskAge", time.Since(active.SubmittedAt).Round(time.Second))
 		g.steerTask(ctx, rec, msg, backend, authority)
 	default:
+		// An option click that reaches here opens its own turn: the adapter
+		// hears that it goes on, before the task starts, as it hears every
+		// other message's word before the turn (handleInbound).
+		optionClickVerdictFrom(ctx).settle(true)
 		// A turn a client addressed to an AgentProfile (the console's frame
 		// can name one) is resolved, scoped and minted for it
 		// before anything about the conversation's route moves, so a refusal
@@ -3695,6 +3721,58 @@ func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
 	if observer, ok := g.adapter.(VerifiedObserver); ok {
 		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
 	}
+}
+
+// isOptionClick reports whether msg is a click whose reply is a fixed option
+// reply: an incident option's, the one reply that names its option by a
+// letter alone and holds no other text (chattext.IsOptionReply).
+func isOptionClick(msg InboundMessage) bool {
+	return msg.Click && chattext.IsOptionReply(msg.Text)
+}
+
+// optionClickVerdict is the word a VerifiedObserver is owed on a verified
+// option click, held back until the turn knows it: true once routeTurn is
+// about to start the click's own turn, false when the click was refused or
+// its turn ended before that. It is settled once, on the inbox worker.
+type optionClickVerdict struct {
+	g    *Gateway
+	msg  InboundMessage
+	told bool
+}
+
+// optionClickVerdictKey carries a turn's optionClickVerdict on its context.
+type optionClickVerdictKey struct{}
+
+// heldOptionClickVerdict is the verdict handleInbound holds back for msg,
+// or nil when msg is not a verified option click and its word goes out at
+// once.
+func (g *Gateway) heldOptionClickVerdict(msg InboundMessage, verified bool) *optionClickVerdict {
+	if !verified || !isOptionClick(msg) {
+		return nil
+	}
+	return &optionClickVerdict{g: g, msg: msg}
+}
+
+// settle tells the adapter whether the click goes on as a turn, the first
+// time it is called; a nil verdict holds nothing back.
+func (v *optionClickVerdict) settle(goesOn bool) {
+	if v == nil || v.told {
+		return
+	}
+	v.told = true
+	v.g.observeInboundVerified(v.msg, goesOn)
+}
+
+func withOptionClickVerdict(ctx context.Context, v *optionClickVerdict) context.Context {
+	if v == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, optionClickVerdictKey{}, v)
+}
+
+func optionClickVerdictFrom(ctx context.Context) *optionClickVerdict {
+	v, _ := ctx.Value(optionClickVerdictKey{}).(*optionClickVerdict)
+	return v
 }
 
 // observeTurnFinished tells an InboundObserver that a turn on a conversation

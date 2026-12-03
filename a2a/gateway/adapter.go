@@ -275,10 +275,15 @@ type MarkObserver interface {
 // it goes on as a turn) or was dropped. A backend that has to act on the
 // message itself -- the Slack adapter rewriting a clicked question to say
 // who answered, or titling the thread -- must not act for a sender the
-// gateway drops, and only the gateway holds the principal map. Called once
-// per message, on the conversation's inbox worker before the session lock
-// is taken: record and return. A shortcut's turn is told to a
-// ShortcutVerifiedObserver instead, when the adapter is one.
+// gateway drops, and only the gateway holds the principal map. A verified
+// click on an incident option that the gateway refuses (a task is running,
+// or a turn waits at the session cap) is reported as dropped too: no turn
+// runs, so the clicked message must keep its buttons. Called once per
+// message, on the conversation's inbox worker: before the session lock is
+// taken, but for a verified option click, whose word waits until routeTurn
+// has decided, under the lock (optionClickVerdict). Record and return. A
+// shortcut's turn is told to a ShortcutVerifiedObserver instead, when the
+// adapter is one.
 type VerifiedObserver interface {
 	InboundVerified(conversation, messageID string, verified bool)
 }

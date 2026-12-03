@@ -688,7 +688,9 @@ At most one chat message per artifact chunk or status message. `plan` is read on
 consumer that missed an event renders the next one correctly.
 A click on a choice arrives like any message in the conversation: a new turn once the task
 has ended, a steer while it runs, under the steering rules above (so on the fixed route,
-which refuses steers, a click on a mid-task `notice` gets the refusal). (The Hermes bridge emits
+which refuses steers, a click on a mid-task `notice` gets the refusal). The one exception is a
+click whose reply is a fixed option reply (below): it is never a steer, and with a task running
+the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). (The Hermes bridge emits
 no `input-required` today, so choices live on `result` and `notice` for now.)
 
 ### The object

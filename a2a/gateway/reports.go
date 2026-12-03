@@ -213,8 +213,8 @@ func (p *pushedReports) byRoot(conversation, root string) (string, bool) {
 // one forgotten, or lost to a restart) the click carries none, the thread's
 // kept reports stay for the next typed turn, and the executor's own lookup
 // reads the report stored for the thread: the alert's triage, in an alert's
-// thread. A message steered into the thread's running task carries no
-// report, as each steer does (steerTask). A turn naming no
+// thread. An incident option's click that finds a task running opens no
+// turn: it is refused (routeTurn). A turn naming no
 // task anywhere else (a console turn with no reply, a whole-space or DM
 // key) carries none; the number is 0 for every turn but a thread's.
 func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, clicked string) (lib.PushedReport, uint64, bool) {
