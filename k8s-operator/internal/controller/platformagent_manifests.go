@@ -5061,10 +5061,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ENVOY_ADDRESS", Value: "0.0.0.0"},
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_AUTH_MODE", Value: "serviceaccount"},
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_AUDIENCE", Value: credentialProxyAudience},
-		// The gateway's audience. Its absence is what an older operator looks
-		// like to this broker, and the broker treats that as "no split" rather
-		// than as "the gateway has the shell's role" — so the two can roll in
-		// either order without chat answering 403 in between.
+		// The gateway's audience, distinct from the shell's. A serviceaccount
+		// broker refuses to start without it: one audience would confer no
+		// caller role, and a principal with no role reaches every route.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_CHAT_AUDIENCE", Value: credentialProxyChatAudience},
 		// The profile workers' ServiceAccounts join the list only with a
 		// profile caller to confer the role on; the broker holds each to the
@@ -5323,8 +5322,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_AUDIENCE",
 		"CREDENTIAL_PROXY_AUTH_MODE",
 		// And one that could set CREDENTIAL_PROXY_CHAT_AUDIENCE to the shell's
-		// audience would collapse the two roles into one, which is how the
-		// broker spells "no split".
+		// audience would collapse the two roles into one, which the broker
+		// refuses to start on.
 		"CREDENTIAL_PROXY_CHAT_AUDIENCE",
 		// The A2A gateway's audience and subscription are reserved for the
 		// same reason: one that could set the
