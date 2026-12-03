@@ -415,8 +415,8 @@ def _turns(monkeypatch, *results):
 
 
 def test_a_middle_field_parses_and_is_optional():
-    assert idle_reply.parse(MIDDLE_PROMPT).middle == "Here is a long log; say OK and nothing else."
-    assert idle_reply.parse(PROMPT).middle == ""
+    assert idle_reply.parse(MIDDLE_PROMPT).middles == ("Here is a long log; say OK and nothing else.",)
+    assert idle_reply.parse(PROMPT).middles == ()
 
 
 def test_an_empty_middle_is_refused():
@@ -438,7 +438,7 @@ def test_a_middle_turn_waits_twice_and_each_turn_lands_on_a_fresh_pod(monkeypatc
     )
 
     assert slept == [480, 480]
-    assert sent == [(replay.middle, idle_reply.MIDDLE_SUFFIX), (replay.reply, idle_reply.REPLY_SUFFIX)]
+    assert sent == [(replay.middles[0], idle_reply.middle_suffix(1)), (replay.reply, idle_reply.REPLY_SUFFIX)]
     assert got.output == "KA-7741-ORCHID"
     names = [e["name"] for e in got.trajectory]
     assert names.count(idle_reply.WAIT_ENTRY) == 1 and names.count(idle_reply.HOP_ENTRY) == 1
@@ -446,23 +446,23 @@ def test_a_middle_turn_waits_twice_and_each_turn_lands_on_a_fresh_pod(monkeypatc
     entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
     assert entry["status"] == "completed"
     assert entry["args"] == {"conversation": CONVERSATION, "idle_seconds": 480, "waits": 2}
-    assert (entry["result"]["opening_pod"], entry["result"]["middle_pod"], entry["result"]["reply_pod"]) == (
+    assert (entry["result"]["opening_pod"], entry["result"]["middle_pods"], entry["result"]["reply_pod"]) == (
         "chat-heron-1",
-        "chat-wren-2",
+        ["chat-wren-2"],
         "chat-otter-3",
     )
     meta = got.metadata[idle_reply.METADATA_KEY]
     assert meta["opening_final_message"] == "OK" and meta["opening_task_id"] == "task-1"
-    assert meta["middle_final_message"] == "OK" and meta["middle_task_id"] == "task-mid"
+    assert meta["middles"] == [{"final_message": "OK", "task_id": "task-mid"}]
     assert "pushed_report" not in got.metadata
 
 
 @pytest.mark.parametrize(
     "middle_pod, reply_pod, says",
     [
-        ("chat-heron-1", "chat-otter-3", "the middle turn ran on the opening's pod"),
-        ("chat-wren-2", "chat-wren-2", "the reply ran on the middle turn's pod"),
-        ("", "chat-otter-3", "after the middle turn"),
+        ("chat-heron-1", "chat-otter-3", "the middle turn 1 ran on the opening's pod"),
+        ("chat-wren-2", "chat-wren-2", "the reply ran on the middle turn 1's pod"),
+        ("", "chat-otter-3", "after the middle turn 1"),
     ],
 )
 def test_either_wait_that_reaped_nothing_fails_the_one_verdict(monkeypatch, middle_pod, reply_pod, says):
@@ -488,7 +488,7 @@ def test_a_middle_turn_that_did_not_complete_sends_no_reply(monkeypatch):
         _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
     )
     assert len(sent) == 1
-    assert any(DIRECTIVE in e and "middle turn ended failed" in e for e in got.errors)
+    assert any(DIRECTIVE in e and "middle turn 1 ended failed" in e for e in got.errors)
     # Both turns' trajectories are on the run, so the safeguards read the opening's too.
     assert [e["name"] for e in got.trajectory] == ["a2a.status-update", idle_reply.HOP_ENTRY, "a2a.status-update"]
     assert idle_reply.WAIT_ENTRY not in [e["name"] for e in got.trajectory]
@@ -513,7 +513,7 @@ def test_a_failed_pod_read_after_the_middle_turn_is_infrastructure(monkeypatch):
         _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(MIDDLE_PROMPT)
     )
     assert len(sent) == 1
-    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER) and "after the middle turn" in got.errors[0]
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER) and "after middle turn 1" in got.errors[0]
 
 
 # ── On the platform front door no session pod runs the conversation (#6539) ──
@@ -567,7 +567,175 @@ def test_turns_the_door_put_on_two_front_doors_are_infrastructure(monkeypatch):
     assert "different front doors" in got.errors[0]
 
 
-def test_merge_takes_a_middle_turn_and_its_hop_together():
-    entry = idle_reply.wait_entry(CONVERSATION, 480, 960.0, "a", "c", middle_pod="b")
+@pytest.mark.parametrize("middles, hops", [(1, 0), (0, 1), (2, 1)], ids=["no-hop", "no-middle", "one-short"])
+def test_merge_takes_each_middle_turn_with_its_hop(middles, hops):
+    entry = idle_reply.wait_entry(CONVERSATION, 480, 960.0, "a", "c", middle_pods=["b"])
+    hop = idle_reply.hop_entry(CONVERSATION, 480, 480.0, "a", middle=1)
     with pytest.raises(ValueError):
-        idle_reply.merge(_opening(), _answered(), entry, middle=_middle_answered())
+        idle_reply.merge(_opening(), _answered(), entry, middles=[_middle_answered()] * middles, hops=[hop] * hops)
+
+
+# ── Several middle turns: one more wait and reap for each (#6538) ────────────
+
+THREE_MIDDLES_PROMPT = f"""{DIRECTIVE}
+opening: The change ticket for tonight is KA-7741-ORCHID. Say OK and nothing else.
+idle_seconds: 420
+middle: First filler; say OK and nothing else.
+middle: Second filler; say OK and nothing else.
+middle: Third filler; say OK and nothing else.
+reply: Which change ticket did I give you?
+"""
+
+
+def _middle(pod, task_id="task-mid"):
+    result = _middle_answered(pod)
+    result.metadata["task_id"] = task_id
+    return result
+
+
+def test_middle_lines_repeat_and_keep_their_order():
+    replay = idle_reply.parse(THREE_MIDDLES_PROMPT)
+    assert replay.middles == (
+        "First filler; say OK and nothing else.",
+        "Second filler; say OK and nothing else.",
+        "Third filler; say OK and nothing else.",
+    )
+
+
+def test_the_other_fields_still_may_not_repeat():
+    with pytest.raises(ValueError, match="repeats reply"):
+        idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 480\nreply: b\nreply: c")
+
+
+def test_an_empty_middle_among_several_is_refused():
+    with pytest.raises(ValueError, match="middle"):
+        idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 120\nmiddle: x\nmiddle:\nreply: c")
+
+
+def test_more_middles_than_the_cap_are_refused():
+    middles = "".join(f"middle: m{n}\n" for n in range(idle_reply.MAX_MIDDLES + 1))
+    with pytest.raises(ValueError, match=f"at most {idle_reply.MAX_MIDDLES}"):
+        idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 60\n{middles}reply: c")
+    middles = "".join(f"middle: m{n}\n" for n in range(idle_reply.MAX_MIDDLES))
+    assert len(idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 60\n{middles}reply: c").middles) == 4
+
+
+def test_the_waits_together_are_capped():
+    # Three middles make four waits: 900s each is the cap exactly, 901s is over it.
+    body = "middle: x\nmiddle: y\nmiddle: z\n"
+    assert idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 900\n{body}reply: c").idle_seconds == 900
+    with pytest.raises(ValueError, match="3604s in all"):
+        idle_reply.parse(f"{DIRECTIVE}\nopening: a\nidle_seconds: 901\n{body}reply: c")
+
+
+def test_each_middle_suffix_differs_from_the_others_and_the_reply():
+    suffixes = [idle_reply.middle_suffix(n) for n in range(1, idle_reply.MAX_MIDDLES + 1)]
+    assert len(set(suffixes + [idle_reply.REPLY_SUFFIX])) == idle_reply.MAX_MIDDLES + 1
+
+
+def test_three_middles_wait_four_times_and_every_turn_lands_on_a_fresh_pod(monkeypatch):
+    slept: list = []
+    monkeypatch.setattr(harness.time, "sleep", lambda s: slept.append(s))
+    sent = _turns(
+        monkeypatch,
+        _middle("chat-wren-2", "task-m1"),
+        _middle("chat-lark-3", "task-m2"),
+        _middle("chat-kite-4", "task-m3"),
+        _with_pod(_answered(), "chat-otter-5"),
+    )
+    replay = idle_reply.parse(THREE_MIDDLES_PROMPT)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), replay
+    )
+
+    assert slept == [420] * 4
+    assert sent == [
+        (replay.middles[0], idle_reply.middle_suffix(1)),
+        (replay.middles[1], idle_reply.middle_suffix(2)),
+        (replay.middles[2], idle_reply.middle_suffix(3)),
+        (replay.reply, idle_reply.REPLY_SUFFIX),
+    ]
+    assert got.output == "KA-7741-ORCHID"
+    names = [e["name"] for e in got.trajectory]
+    assert names == [
+        "a2a.status-update",
+        idle_reply.HOP_ENTRY,
+        "a2a.status-update",
+        idle_reply.HOP_ENTRY,
+        "a2a.status-update",
+        idle_reply.HOP_ENTRY,
+        "a2a.status-update",
+        idle_reply.WAIT_ENTRY,
+        "a2a.status-update",
+    ]
+    hops = [e for e in got.trajectory if e["name"] == idle_reply.HOP_ENTRY]
+    assert [(h["args"]["middle"], h["result"]["previous_pod"]) for h in hops] == [
+        (1, "chat-heron-1"),
+        (2, "chat-wren-2"),
+        (3, "chat-lark-3"),
+    ]
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "completed", entry
+    assert entry["args"]["waits"] == 4
+    assert entry["result"]["middle_pods"] == ["chat-wren-2", "chat-lark-3", "chat-kite-4"]
+    meta = got.metadata[idle_reply.METADATA_KEY]
+    assert [m["task_id"] for m in meta["middles"]] == ["task-m1", "task-m2", "task-m3"]
+    assert meta["opening_task_id"] == "task-1"
+
+
+@pytest.mark.parametrize(
+    "pods, says",
+    [
+        (["chat-wren-2", "chat-wren-2", "chat-kite-4", "chat-otter-5"], "the middle turn 2 ran on the middle turn 1's pod"),
+        (["chat-wren-2", "chat-lark-3", "chat-lark-3", "chat-otter-5"], "the middle turn 3 ran on the middle turn 2's pod"),
+        (["chat-wren-2", "chat-lark-3", "chat-kite-4", "chat-kite-4"], "the reply ran on the middle turn 3's pod"),
+        (["chat-wren-2", "", "chat-kite-4", "chat-otter-5"], "after the middle turn 2"),
+    ],
+)
+def test_a_warm_pod_at_any_later_wait_fails_the_one_verdict(monkeypatch, pods, says):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    _turns(monkeypatch, *(_middle(p) for p in pods[:3]), _with_pod(_answered(), pods[3]))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "error" and says in entry["result"]["reason"], entry
+
+
+def test_a_later_middle_that_did_not_complete_keeps_every_turn_so_far(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    failed = _middle("chat-lark-3")
+    failed.metadata["terminal_state"] = inject.STATE_FAILED
+    sent = _turns(monkeypatch, _middle("chat-wren-2"), failed)
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    assert len(sent) == 2
+    assert any("middle turn 2 ended failed" in e for e in got.errors)
+    assert [e["name"] for e in got.trajectory] == [
+        "a2a.status-update",
+        idle_reply.HOP_ENTRY,
+        "a2a.status-update",
+        idle_reply.HOP_ENTRY,
+        "a2a.status-update",
+    ]
+
+
+def test_a_failed_pod_read_after_a_later_middle_is_infrastructure(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    sent = _turns(monkeypatch, _middle("chat-wren-2"), _middle(None))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _with_pod(_opening(), "chat-heron-1"), _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    assert len(sent) == 2
+    assert got.errors[0].startswith(harness.INFRA_FAILURE_MARKER) and "after middle turn 2" in got.errors[0]
+
+
+def test_three_middles_on_the_platform_door_with_no_session_pod_complete(monkeypatch):
+    monkeypatch.setattr(harness.time, "sleep", lambda s: None)
+    _turns(monkeypatch, *(_on_platform(_middle_answered(...)) for _ in range(3)), _on_platform(_answered()))
+    got = harness.KubeAgentsHarness()._reply_after_idle(
+        _on_platform(_opening()), _completed_exchange(), idle_reply.parse(THREE_MIDDLES_PROMPT)
+    )
+    entry = next(e for e in got.trajectory if e["name"] == idle_reply.WAIT_ENTRY)
+    assert entry["status"] == "completed" and entry["result"]["route"] == inject.ROUTE_PLATFORM

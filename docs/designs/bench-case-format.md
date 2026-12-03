@@ -138,7 +138,10 @@ idle, then sends the reply as a second message on it
 ([`bench/kube_agents_bench/idle_reply.py`](../../bench/kube_agents_bench/idle_reply.py)). The
 reply turn's answer is the deliverable. The harness writes `harness_idle_wait`, which completes
 only when the reply ran on a different session pod from the opening's, so a case can grade
-that the reply was rehydrated. Inject transport only.
+that the reply was rehydrated. Up to four `middle:` lines between them each add one more turn,
+after the same wait again and in the order written, with an hour of waiting in all; every turn
+must then land on a fresh pod for `harness_idle_wait` to complete, and each wait before a middle
+turn also writes `harness_idle_hop`, a record that grades nothing. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
