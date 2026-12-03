@@ -347,3 +347,80 @@ func TestAStalePollerReasonDoesNotBlockTheServerOutsideReason(t *testing.T) {
 		t.Errorf("under a minter hold: edit %d, want keep", edit)
 	}
 }
+
+// The /jsz read goes to each server's monitor port, which the bus fence
+// admits by the operator's identity, not through the exporter: a bus run
+// without its exporter still gets the meta check.
+func TestTheMetaCheckRunsWithoutTheExporter(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:2.10.29")
+	t.Setenv(a2aNATSExporterImageEnvVar, "")
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v without the exporter, want False", c)
+	}
+}
+
+// Without its own identity the operator can't reach the monitor port, so it
+// can't tell: a condition it wrote earlier is removed rather than left to hold
+// Degraded on a stale verdict.
+func TestTheMetaConditionGoesWhenTheOperatorCantRead(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("setup: condition = %+v, want False", c)
+	}
+	t.Setenv(operatorServiceAccountEnvVar, "")
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Fatalf("condition = %+v with no operator identity, want removed", c)
+	}
+}
+
+// A poll that can't read a server pauses the clock rather than restarting it:
+// a stuck server whose /jsz sometimes times out is still reported.
+func TestAnUnreadablePollPausesTheClock(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.views([]a2aBusServerView{metaViews()[0], metaViews()[1], {Pod: "test-agent-a2a-nats-2", Err: errString("timeout")}})
+	rig.poll()
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v, want False: the unreadable poll restarted the clock", c)
+	}
+}
+
+// The named server back while another is newly outside: the condition stops
+// naming the one that came back, and Degraded goes until the other has been
+// out long enough.
+func TestARejoinedServerIsNotStillNamed(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	rig.views(metaViews("test-agent-a2a-nats-2"))
+	rig.poll()
+	c := rig.metaCondition()
+	if c == nil || c.Status == metav1.ConditionFalse || strings.Contains(c.Message, "test-agent-a2a-nats-2 has been outside") {
+		t.Fatalf("condition = %+v, still naming the server that rejoined", c)
+	}
+}
+
+// Polls land a little early or late in their tick: a server outside on two
+// polls one interval apart is named even if the gap came out a second short.
+func TestTheFloorAllowsAPollThatLandsEarly(t *testing.T) {
+	rig := newBusMetaRig(t, 3)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.now = rig.now.Add(-time.Second)
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("condition = %+v after a gap a second short of the floor, want False", c)
+	}
+}

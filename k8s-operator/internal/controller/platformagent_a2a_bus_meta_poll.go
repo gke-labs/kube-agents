@@ -62,9 +62,18 @@ const (
 	// busMetaReasonServerOutside: a server has been outside the meta group
 	// for at least busMetaOutsideAfter.
 	busMetaReasonServerOutside = "ServerOutsideMetaGroup"
+	// busMetaReasonNoneOutsideLong: a server is outside, but none has been
+	// for busMetaOutsideAfter; written only to replace a False that named a
+	// server since back.
+	busMetaReasonNoneOutsideLong = "NoneOutsideLong"
 	// busMetaOutsideAfter is how long a server stays outside before it is
 	// named.
 	busMetaOutsideAfter = 5 * time.Minute
+	// busMetaPollSlack is how far short of busMetaOutsideAfter a sighting may
+	// fall and still count: the polls are busStreamsPollInterval apart, and
+	// a tick's per-agent clock can land a few seconds earlier than the
+	// last, which would otherwise hold the report a whole extra poll.
+	busMetaPollSlack = busStreamsPollInterval / 10
 	// conditionReasonA2ABusServerOutsideMetaGroup is Degraded's reason
 	// while A2ABusServersCurrent names a server outside.
 	conditionReasonA2ABusServerOutsideMetaGroup = "A2ABusServerOutsideMetaGroup"
@@ -72,9 +81,8 @@ const (
 
 // pollBusMeta judges the meta group of a settled, provisioned bus and writes
 // A2ABusServersCurrent. A one-server bus has no meta group to judge and no
-// condition. A verdict that can't be read, or one with a server not running,
-// says nothing about the meta group: the condition stays as it is, and the
-// clock stops for that server.
+// condition. A server whose view can't be read pauses the clock and leaves the
+// condition; a server not running restarts the clock.
 func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, streak *busStreamStreak, now time.Time) error {
 	replicas := int(busServers(sts))
 	if replicas < 2 {
@@ -86,9 +94,18 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 		return err
 	}
 	v := judgeA2ABusMeta(views, replicas)
-	// An unknown verdict, or one with a server not running, has no Outside,
-	// so the record below is rebuilt empty: the clock stops and nothing is
-	// written.
+	if !v.Known {
+		// A server whose view couldn't be read says nothing either way: the
+		// record stands, so the clock pauses, and nothing is written. A stuck
+		// server whose /jsz sometimes times out is still named.
+		return nil
+	}
+	if len(v.Down) > 0 {
+		// A server not running is usually one being restarted: whatever was
+		// outside starts again from its return.
+		streak.metaOutside = nil
+		return nil
+	}
 	if v.Formed {
 		streak.metaOutside = nil
 		return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
@@ -106,7 +123,7 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	var named []string
 	var earliest time.Time
 	for _, pod := range v.Outside {
-		if since := seen[pod]; now.Sub(since) >= busMetaOutsideAfter {
+		if since := seen[pod]; now.Sub(since) >= busMetaOutsideAfter-busMetaPollSlack {
 			named = append(named, pod)
 			if earliest.IsZero() || since.Before(earliest) {
 				earliest = since
@@ -114,6 +131,13 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 		}
 	}
 	if len(named) == 0 {
+		// Nobody has been outside long enough. A False naming a server that
+		// has since rejoined (while another left a moment ago) gives way.
+		if cond := busMetaOutsideCondition(agent); cond != nil {
+			return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonNoneOutsideLong,
+				Message: fmt.Sprintf("No server has been outside the JetStream meta group for %s; %s left it at the last poll and is named if it is still outside after that.",
+					busMetaOutsideAfter, strings.Join(v.Outside, ", "))})
+		}
 		return nil
 	}
 	slices.Sort(named)
@@ -125,7 +149,7 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 func busMetaOutsideMessage(agent *agentv1alpha1.PlatformAgent, v a2aBusMetaVerdict, named []string, since time.Time) string {
 	who := strings.Join(named, ", ")
 	if v.Leader == "" {
-		return fmt.Sprintf("The A2A bus's servers (%s) have agreed on no JetStream meta leader since %s; the bus can't place or change streams until they do.",
+		return fmt.Sprintf("The A2A bus's servers (%s) have agreed on no JetStream meta leader since %s: the bus can't place or change streams until they do, and a server outage now stops it. This isn't one stray to restart; read each server's log for its meta-group votes.",
 			who, since.UTC().Format(time.RFC3339))
 	}
 	cmds := make([]string, 0, len(named))

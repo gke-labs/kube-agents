@@ -7027,8 +7027,9 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		!credentialProxyExecReadyCurrent(agent, execReady) {
 		return false
 	}
-	// Degraded following poller-owned conditions (BusStreamsPresent and
-	// SlackConnected) on a park (#5707): read from the agent itself, so the
+	// Degraded following poller-owned conditions (BusStreamsPresent,
+	// SlackConnected and A2ABusServersCurrent) on a park (#5707): read from
+	// the agent itself, so the
 	// live re-check below judges the live object.
 	if edit, _ := parkBusStreamsDegraded(agent); edit != busStreamsDegradedKeep {
 		return false
@@ -7163,8 +7164,9 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
-	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing
-	// and SlackConnected / SlackConnectionFailed) follow their pollers here
+	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
+	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
+	// A2ABusServerOutsideMetaGroup) follow their pollers here
 	// through a park (parkBusStreamsDegraded).
 	edit, busStreams := parkBusStreamsDegraded(agent)
 	applyParkBusStreamsDegraded(agent, edit, busStreams, now)

@@ -28,7 +28,8 @@ type conditionDoc struct {
 // degradedConditionReasons are the reasons the Degraded condition carries,
 // for its row, in the order updateStatusReady ranks them. A parked pass reads
 // this order (degradedRanksAbove) when following poller-owned Degraded reasons
-// (A2ABusStreamsMissing and SlackConnectionFailed), so a new reason goes where
+// (A2ABusStreamsMissing, SlackConnectionFailed and
+// A2ABusServerOutsideMetaGroup), so a new reason goes where
 // the chain puts it. Listed by constant, so a renamed reason fails to compile;
 // a new reason has to be added here by hand (the writer passes it as a value,
 // which the completeness test cannot follow).
@@ -128,8 +129,8 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    busMetaCurrentConditionType,
-		Written: "Once `BusProvisioned` is True on a bus of more than one server, by the five-minute bus poll while the bus is settled (no roll, conversion or provisioning Job running)",
-		Meaning: "Whether every bus server is in the JetStream meta group: read from each server's `/jsz`. `True`, `AllCurrent`: the servers agree on a meta leader that lists every other server as current. `False`, `ServerOutsideMetaGroup`: a server has been outside the meta group (not listed as current by the leader the others agree on, or no leader agreed at all) for at least 5 minutes; the message names it, the leader, since when, and the `kubectl delete pod` that usually brings it back. `Degraded` follows it with `A2ABusServerOutsideMetaGroup`, and `Ready` doesn't: the other servers still hold every stream's quorum, so the bus serves, but one more server down stops it. A healthy server is listed current within seconds of its pod turning Ready, so a server still outside after 5 minutes is stuck, not slow. A poll that can't read a server, or finds one not running, leaves the condition as it stands. Not written on a one-server bus. `A2ABusMetaGroup` is the provisioning Job's own check and is separate.",
+		Written: "Once `BusProvisioned` is True on a bus of more than one server, by the five-minute bus poll while the bus is settled (no roll, conversion or provisioning Job running). Removed on a one-server bus, and while the operator doesn't know its own namespace and service account (it then can't reach the servers)",
+		Meaning: "Whether every bus server is in the JetStream meta group, read from each server's `/jsz` on its monitor port (with or without the metrics exporter). `True`, `AllCurrent`: the servers agree on a meta leader that lists every other server as current. `False`, `ServerOutsideMetaGroup`: a server has been outside the meta group for at least 5 minutes, either not listed as current by the leader the others agree on, or with no leader agreed at all. For one stray, the other servers still hold every stream's quorum, so the bus serves but one more server down stops it, and the message names the server, the leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed, the message says the bus can't place or change streams and that it isn't one stray to restart. `Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`; `Ready` doesn't. `True`, `NoneOutsideLong`: a server named earlier has rejoined while another has been outside less than 5 minutes. A healthy server is listed current within seconds of its pod turning Ready, so one still outside after 5 minutes is stuck, not slow. A poll that can't read a server leaves the condition and the clock as they stand; a server not running (usually one being restarted) restarts the clock. `A2ABusMetaGroup` is the provisioning Job's own check and is separate.",
 	},
 	{
 		Type:    a2aVerifierConditionType,
