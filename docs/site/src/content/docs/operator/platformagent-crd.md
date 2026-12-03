@@ -56,9 +56,9 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
-It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a short-lived credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The A2A gateway mounts the seed. The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
+It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
-To rotate the session-signing key, delete the Secret. The operator generates a new one on its next pass, which can take up to its resync interval. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
+To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
 
 The bus runs [`harness.tuning.busReplicas`](/kube-agents/operator/platformagent-fields/#spec) NATS servers, three by default. They spread one per node with `DoNotSchedule`, so one drain takes one server. At three, the bus also has a routes Service and a PodDisruptionBudget of `maxUnavailable: 1`.
 
@@ -1663,7 +1663,7 @@ available as escape hatches and take precedence over `spec.networkPolicy`.
 
 ## `spec.proxy`
 
-The outbound HTTP proxy, for an install whose traffic leaves the cluster through one. Set it through the chart value `platformAgent.proxy`, which also gives the same variables to LiteLLM.
+The outbound HTTP proxy, for an install whose traffic leaves the cluster through one. Set it through the chart value `platformAgent.proxy`, which also gives the same variables to LiteLLM and the GitHub token minter.
 
 ```yaml
 spec:
@@ -1683,13 +1683,15 @@ spec:
 - `egress` ([]EgressRule, optional, max 8 items) — where the proxy listens, in the form `spec.networkPolicy.additionalEgress` takes and with the same checks.
 - `caBundleRef` (optional; needs `httpsProxy`) — the CA certificates of a proxy that re-signs HTTPS: `name` is a Secret in the agent's namespace, and `key` (default `ca.crt`) is the key that holds them in PEM.
 
-The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway, the Teams inbound receiver and `kube-proxy`. The agent container gets none, and neither does the GitHub token minter.
+The operator sets `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, each also in lowercase, on the credential broker, the A2A gateway, the Teams inbound receiver and `kube-proxy`. The chart sets them on LiteLLM and on the GitHub token minter. The agent container gets none.
 
 `NO_PROXY` always holds `localhost`, `127.0.0.1`, `::1`, `.svc`, `.cluster.local`, the metadata server (`metadata.google.internal`, `169.254.169.254`, `169.254.169.252`) and the Kubernetes API's Service address, so Workload Identity token requests and traffic to in-cluster names ending in `.svc` or `.cluster.local` never go to the proxy. `noProxy` adds to that list and cannot remove from it. An in-cluster host written as `<svc>` or `<svc>.<ns>` matches none of the defaults: list it in `noProxy`.
 
 List in `noProxy` a cluster's control plane too, the install's own cluster included, when it is on an address the proxy cannot reach, such as a private IP address: `kube-proxy` would otherwise send those requests to the proxy. `kube-proxy`'s traces follow the proxy variables too: a collector endpoint the install sets itself goes to the proxy set for its scheme (`httpProxy` for an `http://` endpoint) unless it matches `NO_PROXY`.
 
 A NetworkPolicy cannot name a host. The egress policies of the A2A gateway, the Teams inbound receiver and LiteLLM admit public addresses on port 443, so a proxy on a private address, or on another port, is reachable from them only through `egress`. Each of those policies gains exactly the rules listed there. The policies of the broker and `kube-proxy` limit no egress, and the agent Pod's policy gains nothing.
+
+The GitHub token minter's policy admits any address on port 443 and gains the same rules, written by the chart as given. The chart's values check holds `egress` to the rules the PlatformAgent holds it to, so a rule with no address, a range wider than the floor, or a bad port stops the install. Where the minter's policy is rendered, an IPv6 entry that starts with a zero group, the range of IPv4 addresses written in IPv6 form, stops the install too: write the IPv4 address.
 
 With `spec.proxy` set, no literal proxy entry in `spec.deployment.env` reaches the broker or the gateway. Without it, those entries pass as before.
 
@@ -1701,11 +1703,11 @@ Some proxies open each HTTPS request and answer it with a certificate their own 
 kubectl -n kubeagents-system create secret generic corp-proxy-ca --from-file=ca.crt=corp-proxy-ca.pem
 ```
 
-The credential broker with its exec tier, the A2A gateway, the Teams inbound receiver and `kube-proxy` then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM. The agent container gets nothing, and neither does the GitHub token minter. A host on `noProxy` that presents a public certificate keeps working.
+The credential broker with its exec tier, the A2A gateway, the Teams inbound receiver and `kube-proxy` then trust the bundle beside the public CAs, for every request they make out of the cluster. The chart value `platformAgent.proxy.caBundleRef` does the same for LiteLLM and the GitHub token minter. The agent container gets nothing. A host on `noProxy` that presents a public certificate keeps working.
 
 Whoever holds the private key of a CA in the bundle can answer for any host to those pods, and so read and change their requests, including the ones that carry credentials. Set it only to the CA of a proxy you run. The bundle is read from a Secret so that changing it needs the same rights as changing the token Secrets. Where the web console's [admission policy](/kube-agents/deploy/web-console/) is on, the console cannot set or change `caBundleRef`.
 
-Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver, `kube-proxy` and LiteLLM. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
+Only the named key is mounted. The broker and LiteLLM each run an init container, `outbound-ca-trust`, that writes the image's own CA bundle followed by yours into one file, which the main container mounts read-only. A pod reads the bundle when it starts: after creating or changing the Secret, restart the credential broker and its exec tier, the A2A gateway, the Teams inbound receiver, `kube-proxy`, LiteLLM and the GitHub token minter. If the Secret or the key is missing, the pods start and their requests through the proxy fail on its certificate.
 
 A forge that sets its own [`caBundleRef`](#specintegrationforges) keeps that CA for git on its host. Reached through the re-signing proxy, such a forge needs the proxy's CA in its own bundle too, or no `caBundleRef` of its own.
 

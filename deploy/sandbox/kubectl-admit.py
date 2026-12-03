@@ -35,8 +35,9 @@ the memory guard (`shell-memory-guard`) is the boundary that holds either way. A
 in this admission runs the command unchanged. A lock it cannot take within
 `LOCK_WAIT_SECONDS` is not an error: the command is refused with exit 75.
 
-A session pod (a2a/Dockerfile.worker) runs this same admission with three settings from its
-environment: `KUBECTL_ADMIT_RUN_DIR` for the state, `KUBECTL_ADMIT_GUARD_PATH` for the guard
+A session pod, and a profile worker routed through kube-proxy (both a2a/Dockerfile.worker; the
+worker at the default tier, as the operator names it none), runs this same admission with three
+settings from its environment: `KUBECTL_ADMIT_RUN_DIR` for the state, `KUBECTL_ADMIT_GUARD_PATH` for the guard
 (loaded as a library; no guard runs there), and `KUBECTL_ADMIT_ON_BUSY=run`. With `run`, every
 command the sandbox refuses with exit 75 (slots full, queue full, lock busy, charge not fitting
 by the deadline, no process to spawn) runs instead, unslotted, as kubectl ran there before the

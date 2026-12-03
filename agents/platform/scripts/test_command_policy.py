@@ -656,6 +656,68 @@ class KubectlSecretReadRefusalTest(unittest.TestCase):
                 self.assertTrue(evaluate(argv).allowed, argv)
 
 
+# The operator's key Secrets, as A2ACredentialSecretNames renders them for a
+# PlatformAgent named "agent". TestCommandPolicyNamesEveryOperatorKeySecret
+# (k8s-operator) keeps this list equal to A2ACredentialSecretNames.
+OPERATOR_KEY_SECRET_NAMES = (
+    "agent-a2a-nats-creds",
+    "agent-a2a-nats-config",
+    "agent-a2a-callout-keys",
+    "agent-a2a-nats-tls",
+    "agent-a2a-nats-ca",
+    "agent-a2a-task-signing-key",
+    "agent-a2a-session-signing-key",
+)
+
+
+class OperatorKeySecretReadsAreRefusedTest(unittest.TestCase):
+    """Every read of an operator key Secret through broker /v1/exec is refused,
+    by name and in every spelling, so loosening a generic Secret rule fails a
+    test that names them."""
+
+    def test_every_spelling_is_refused_for_every_name(self):
+        for name in OPERATOR_KEY_SECRET_NAMES:
+            for argv in (
+                ["kubectl", "get", f"secret/{name}"],
+                ["kubectl", "get", f"secrets/{name}"],
+                ["kubectl", "get", "secret", name],
+                ["kubectl", "get", "secrets", name, "-n", "kube-agents"],
+                ["kubectl", "get", "Secret", name],
+                ["kubectl", "get", f"SECRETS/{name}"],
+                ["kubectl", "get", f"secret.v1/{name}"],
+                ["kubectl", "get", f"secrets.v1./{name}"],
+                ["kubectl", "get", f"secret.v1./{name}", "-o", "yaml"],
+                ["kubectl", "get", "secret", name, "-o", "jsonpath={.data}"],
+                ["kubectl", "get", f"pods,secrets/{name}"],
+                ["kubectl", "get", f"events,secrets/{name}"],
+                ["kubectl", "get", "secret", f"other,{name}"],
+                ["kubectl", "get", "secrets", f"--field-selector=metadata.name={name}"],
+                ["kubectl", "get", "secrets", "--field-selector", f"metadata.name=={name}"],
+                ["kubectl", "get", "secrets", "-l", "a=b", name],
+                ["kubectl", "get", "--raw", f"/api/v1/namespaces/kube-agents/secrets/{name}"],
+                ["kubectl", "get", f"--raw=/api/v1/namespaces/kube-agents/secrets/{name}"],
+                ["kubectl", "get", "--raw", f"/api/v1/namespaces/kube-agents/secrets%2F{name}"],
+                ["kubectl", "describe", "secret", name],
+                ["kubectl", "describe", f"secrets/{name}"],
+                ["kubectl", "events", f"--for=secret/{name}"],
+                ["kubectl", "wait", "--for=delete", f"secret/{name}"],
+                ["kubectl", "--context", "prod", "get", f"secret/{name}"],
+                ["kubectl", "-n", "kube-agents", "get", f"secret/{name}"],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertFalse(evaluate(argv).allowed, argv)
+
+    def test_writes_are_refused_for_every_name(self):
+        for name in OPERATOR_KEY_SECRET_NAMES:
+            for argv in (
+                ["kubectl", "delete", "secret", name],
+                ["kubectl", "edit", f"secret/{name}"],
+                ["kubectl", "patch", "secret", name, "-p", "{}"],
+                ["kubectl", "label", f"secret/{name}", "a=b"],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertFalse(evaluate(argv).allowed, argv)
+
 class KubectlKubercTest(unittest.TestCase):
     """--kuberc is a flags file, and it launders the impersonation refusal."""
 
