@@ -1139,11 +1139,38 @@ class RunbookShaTest(unittest.TestCase):
                 # A moved head keys alike across runs: neither run's head relates to its revision.
                 self.assertEqual(moved, fp(self.spent_branch_request(RECORDED_SHA[:12], CONTEXT_SHA, prose)))
 
-    def test_a_head_left_literal_beside_its_abbreviation_is_never_served_stale(self):
-        normalized = normalizer.normalize_request(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, False), NOW)
-        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
-        stored = normalized.mapping.apply_to_answer(f"git checkout {RECORDED_SHA}")
-        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+    def test_a_head_beside_its_bound_abbreviation_carries_the_relation(self):
+        # The spent revision is bound as the head's abbreviation, so the head
+        # need not stay literal; an answer naming either is served with this run's.
+        recorded = normalizer.normalize_request(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, False), NOW)
+        replayed = normalizer.normalize_request(self.spent_branch_request(REPLAYED_SHA[:12], REPLAYED_SHA, False), NOW)
+        self.assertNotIn(RECORDED_SHA[:12], json.dumps(recorded.messages))
+        self.assertIn("⟦COMMIT_1~12⟧", json.dumps(recorded.messages, ensure_ascii=False))
+        stored = recorded.mapping.apply_to_answer(f"git checkout {RECORDED_SHA}; was {RECORDED_SHA[:12]}")
+        self.assertEqual(stored, "git checkout ⟦COMMIT_1⟧; was ⟦COMMIT_1~12⟧")
+        self.assertEqual(replayed.mapping.restore(stored), (f"git checkout {REPLAYED_SHA}; was {REPLAYED_SHA[:12]}", []))
+        # A length the request never bound is still refused.
+        self.assertTrue(recorded.mapping.identifier_left_literal(recorded.mapping.apply_to_answer(RECORDED_SHA[:9])))
+
+    def test_a_head_left_literal_beside_an_unbound_prefix_is_never_served_stale(self):
+        # A prefix no pattern binds stays literal in the key, so the head does
+        # too: "still at the audited revision" and "moved" key apart.
+        body = tool_conversation("terminal", json.dumps({"branch": "fix", "sha": RECORDED_SHA}))
+        body["messages"][0]["content"] = f"last audited at {RECORDED_SHA[:12]}"
+        self.assertIn(RECORDED_SHA, json.dumps(normalizer.normalize_request(body, NOW).messages))
+        moved = tool_conversation("terminal", json.dumps({"branch": "fix", "sha": CONTEXT_SHA}))
+        moved["messages"][0]["content"] = f"last audited at {RECORDED_SHA[:12]}"
+        self.assertNotEqual(fp(body), fp(moved))
+
+    def test_a_prefix_two_full_shas_share_keeps_both_literal(self):
+        # An abbreviation can name only one full sha, so a prefix two share is bound plainly and both stay literal.
+        twin = RECORDED_SHA[:12] + CONTEXT_SHA[12:]
+        body = self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, False)
+        body["messages"][0]["content"] += f" {json.dumps({'sha': twin})}"
+        text = json.dumps(normalizer.normalize_request(body, NOW).messages, ensure_ascii=False)
+        self.assertIn(RECORDED_SHA, text)
+        self.assertIn(twin, text)
+        self.assertNotIn(normalizer.ABBREVIATION_SEPARATOR, text)
 
     def test_other_values_under_a_sha_key_stay(self):
         for doc in ({"sha": RECORDED_SHA[:12]}, {"sha": ""}, {"sha": RECORDED_SHA.upper()}, {"sha": "main"},
@@ -1207,6 +1234,75 @@ class ContainerIdTest(unittest.TestCase):
                      "containerd://old"):
             with self.subTest(text=text):
                 self.assertNotIn("CONTAINER", norm(text))
+
+
+FLEET_REPO = "gke-agentic/kube-agents-evals-48-infra"
+
+
+def collector_line(sha, count=3, repo=FLEET_REPO):
+    return f"[collect] mirrored {count} YAML file(s) of {repo} at {sha} from the broker"
+
+
+def fleet_audit_request(head, searched=None, extra=""):
+    """audit_report's declared-intent lines and searched_repos, then collect.py's mirror line, over one head."""
+    searched = searched or head
+    audit = (f"[AUDIT] Declared intent: searched {FLEET_REPO}@{searched[:7]} (whole tree): 1 declaration(s).\n"
+             + json.dumps({"declared_intent_searched": [f"{FLEET_REPO}@{searched}"],
+                           "searched_repos": [{"repo": FLEET_REPO, "sha": searched}]}))
+    body = tool_conversation("terminal", json.dumps({"output": audit, "exit_code": 0}))
+    body["messages"].append({"role": "assistant", "content": extra + "collecting"})
+    body["messages"].append({"role": "user", "content": collector_line(head) + "\n[collect] 5 cluster(s) collected"})
+    return body
+
+
+class CollectorShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_mirrored_head_key_alike(self):
+        self.assertEqual(norm(collector_line(RECORDED_SHA)), norm(collector_line(REPLAYED_SHA)))
+        self.assertEqual(norm(collector_line(RECORDED_SHA)),
+                         "[collect] mirrored 3 YAML file(s) of gke-agentic/⟦EVALPROJECT_1⟧-infra at ⟦COMMIT_1⟧ from the broker")
+        self.assertEqual(fp(request(collector_line(RECORDED_SHA))), fp(request(collector_line(REPLAYED_SHA))))
+
+    def test_the_count_and_repository_still_count(self):
+        self.assertNotEqual(norm(collector_line(RECORDED_SHA)), norm(collector_line(RECORDED_SHA, count=4)))
+        self.assertNotEqual(norm(collector_line(RECORDED_SHA)), norm(collector_line(RECORDED_SHA, repo="acme/fleet")))
+
+    def test_near_miss_shapes_stay(self):
+        for line in (collector_line(RECORDED_SHA[:12]), collector_line("None"), collector_line(RECORDED_SHA + "0"),
+                     collector_line(RECORDED_SHA.upper()),
+                     f"mirrored 3 YAML file(s) of {FLEET_REPO} at {RECORDED_SHA} from the cache"):
+            with self.subTest(line=line):
+                self.assertNotIn("COMMIT", norm(line))
+
+    def test_an_answer_naming_the_head_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(collector_line(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(request(collector_line(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"git -C repo show {RECORDED_SHA}")
+        self.assertEqual(replayed.restore(stored), (f"git -C repo show {REPLAYED_SHA}", []))
+
+    def test_a_fleet_audit_over_two_heads_keys_alike(self):
+        # The 7-hex abbreviation audit_report prints is bound as the head's, so
+        # neither it nor the head beside it is left literal.
+        self.assertEqual(fp(fleet_audit_request(RECORDED_SHA)), fp(fleet_audit_request(REPLAYED_SHA)))
+        normalized = normalizer.normalize_request(fleet_audit_request(RECORDED_SHA), NOW)
+        text = json.dumps(normalized.messages, ensure_ascii=False)
+        self.assertNotIn(RECORDED_SHA[:7], text)
+        self.assertIn("⟦COMMIT_1~7⟧", text)
+
+    def test_a_head_that_moved_since_the_audit_keys_apart(self):
+        # The collector mirrored a head other than the one the audit searched.
+        self.assertNotEqual(fp(fleet_audit_request(RECORDED_SHA)),
+                            fp(fleet_audit_request(REPLAYED_SHA, searched=CONTEXT_SHA)))
+
+    def test_the_head_stays_literal_beside_an_unbound_form_of_it(self):
+        for extra in (f"last audit saw {RECORDED_SHA[:10]}; ", f"RepoSync at {RECORDED_SHA}; "):
+            with self.subTest(extra=extra):
+                body = fleet_audit_request(RECORDED_SHA)
+                body["messages"][0]["content"] = extra
+                normalized = normalizer.normalize_request(body, NOW)
+                self.assertIn(f"at {RECORDED_SHA} from the broker", json.dumps(normalized.messages))
+                moved = fleet_audit_request(REPLAYED_SHA)
+                moved["messages"][0]["content"] = extra
+                self.assertNotEqual(fp(body), fp(moved))
 
 
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):

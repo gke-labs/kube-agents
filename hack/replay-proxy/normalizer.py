@@ -371,14 +371,29 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # The placeholder keys on the exact value, so it would lose that a shorter
 # commit the request binds elsewhere (SPENT_REVISION_RE's 12 hex) abbreviates
 # this one: "the branch is still at the spent revision" and "the branch moved"
-# would key alike. A full value the request holds a prefix of anywhere, or a
-# longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
-# a miss, never a wrong answer. Decided over the whole request, like the CIDR
-# decision, so a later message can change how an earlier one keys.
+# must never key alike. A shorter commit a pattern binds that starts exactly one
+# full sha in the request is therefore bound as that sha's abbreviation: the
+# full sha's number and its own length (`⟦COMMIT_1~12⟧` beside `⟦COMMIT_1⟧`,
+# Mapping.abbreviation), so the key carries the relation. A full value the
+# request relates to any other run of hex (a prefix of it left literal, a prefix
+# two full shas share, a longer run) stays literal (shas_with_related_hex, and
+# shas_beside_literal_hex over the finished key): a miss, never a wrong answer.
+# Decided over the whole request, like the CIDR decision, so a later message
+# can change how an earlier one keys.
 SHA_KEY = "sha"
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
 SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+# fleet-audit's collect.py logs the GitOps head it mirrored from the broker:
+# "mirrored <n> YAML file(s) of <owner/repo> at <40 hex> from the broker". The
+# head is the install's own (as under a `sha` key) and stays literal on the
+# same terms. The count and the repository stay.
+COLLECTOR_REVISION_RE = re.compile(r"mirrored \d+ YAML file\(s\) of [\w.⟦⟧-]+/[\w.⟦⟧-]+ at ([0-9a-f]{"
+                                   + str(FULL_SHA_HEX) + r"})(?![0-9A-Za-z]) from the broker")
+# The patterns whose full sha stays literal beside a related run of hex.
+GUARDED_SHA_PATTERNS = (SHA_FIELD_RE, COLLECTOR_REVISION_RE)
+# Between an abbreviation's full-sha number and its length: `⟦COMMIT_1~12⟧`.
+ABBREVIATION_SEPARATOR = "~"
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
@@ -440,6 +455,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (COMMIT_CLASS, COMMIT_URL_RE, 1),
     (COMMIT_CLASS, SPENT_REVISION_RE, 1),
     (COMMIT_CLASS, SHA_FIELD_RE, 1),
+    (COMMIT_CLASS, COLLECTOR_REVISION_RE, 1),
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
     (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
@@ -893,6 +909,9 @@ class Mapping:
     # Whether a kanban_create result the key dropped `queued` from was queued
     # (without_queue_fields), which an answer must not talk about.
     create_queued: bool = False
+    # The numbers given to full commits an abbreviation names before the full
+    # commit itself is bound, which it takes when it is (abbreviation).
+    reserved_commits: Dict[str, int] = field(default_factory=dict)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -903,8 +922,10 @@ class Mapping:
         age = cls.startswith(AGE_CLASS)
         key = (cls if cls in UNSWAPPABLE_CLASSES or age else "") + MAPPING_KEY_SEPARATOR + value
         if key not in self.to_placeholder:
-            number = self.counts.get(cls, 0) + 1
-            self.counts[cls] = number
+            number = self.reserved_commits.get(value) if cls == COMMIT_CLASS else None
+            if number is None:
+                number = self.counts.get(cls, 0) + 1
+                self.counts[cls] = number
             token = f"{OPEN}{cls}_{number}{CLOSE}"
             self.to_placeholder[key] = token
             if not age:
@@ -921,7 +942,27 @@ class Mapping:
         return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued)
+                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
+                       dict(self.reserved_commits))
+
+    def abbreviation(self, value: str, full: str) -> str:
+        """The placeholder of `value`, a shorter commit that starts the full commit `full`: the full one's number and its length.
+
+        The full commit's number is reserved if it is not bound yet, so it
+        takes that number when it is. Restored as `value` itself.
+        """
+        key = MAPPING_KEY_SEPARATOR + value
+        if key not in self.to_placeholder:
+            bound = self.bound_commit(full)
+            number = int(token_number(bound)) if bound is not None else self.reserved_commits.get(full)
+            if number is None:
+                number = self.counts.get(COMMIT_CLASS, 0) + 1
+                self.counts[COMMIT_CLASS] = number
+                self.reserved_commits[full] = number
+            token = f"{OPEN}{COMMIT_CLASS}_{number}{ABBREVIATION_SEPARATOR}{len(value)}{CLOSE}"
+            self.to_placeholder[key] = token
+            self.to_value[token] = value
+        return self.to_placeholder[key]
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1160,11 +1201,16 @@ def age_unit(value: str) -> str:
 class Normalizer:
     """Normalizes one request. Holds the request time and the mapping."""
 
-    def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset()):
+    def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset(),
+                 full_shas: FrozenSet[str] = frozenset()):
         self.now = now
         self.keep_ips = keep_ips
-        # Full shas a `sha` field keeps literal (shas_with_related_hex).
+        # Full shas a GUARDED_SHA_PATTERNS match keeps literal (shas_with_related_hex).
         self.literal_shas = literal_shas
+        # Every full sha in the request, which a shorter commit may abbreviate (abbreviated_full),
+        # and those a GUARDED_SHA_PATTERNS match bound (shas_beside_literal_hex).
+        self.full_shas = full_shas
+        self.guarded_shas: Set[str] = set()
         self.mapping = Mapping()
         # The timestamp texts walked since the caller last cleared this, in order,
         # and whether bucket_times notes them: not while timed only asks
@@ -1299,10 +1345,26 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` field kept literal."""
-        if pattern is SHA_FIELD_RE and value in self.literal_shas:
-            return value
+        """The placeholder an ID_CLASSES match binds: the value itself for a guarded full sha kept literal, an abbreviation's for a shorter commit."""
+        if pattern in GUARDED_SHA_PATTERNS:
+            if value in self.literal_shas:
+                return value
+            self.guarded_shas.add(value)
+        if cls == COMMIT_CLASS and len(value) < FULL_SHA_HEX:
+            full = self.abbreviated_full(value)
+            if full is not None:
+                return self.mapping.abbreviation(value, full)
         return self.mapping.placeholder(cls, value)
+
+    def abbreviated_full(self, value: str) -> Optional[str]:
+        """The one full sha in the request `value` starts, if exactly one does."""
+        fulls = [sha for sha in self.full_shas if sha.startswith(value)]
+        return fulls[0] if len(fulls) == 1 else None
+
+    def guarded_sha(self, value: str) -> str:
+        """The placeholder of a full sha under a `sha` key (literal_shas checked by the caller)."""
+        self.guarded_shas.add(value)
+        return self.mapping.placeholder(COMMIT_CLASS, value)
 
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
@@ -1315,7 +1377,7 @@ class Normalizer:
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
         if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
-            return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
+            return lambda: self.guarded_sha(obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
         return None
@@ -1349,7 +1411,7 @@ class Normalizer:
         for event in obj:
             if not self.dropped_event(event):
                 continue
-            scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
+            scratch = Normalizer(self.now, self.keep_ips, self.literal_shas, self.full_shas)
             scratch.walk(event)
             self.merge_unrestorable(scratch.mapping)
             self.note_counts(event.get(EVENT_PAYLOAD_KEY))
@@ -1391,7 +1453,7 @@ class Normalizer:
         """
         for pattern in (RECENT_WORK_RE, RECENT_WORK_ESCAPED_RE):
             for m in pattern.finditer(text):
-                scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
+                scratch = Normalizer(self.now, self.keep_ips, self.literal_shas, self.full_shas)
                 digest = scratch.text(m.group(0), strip=False)
                 self.merge_unrestorable(scratch.mapping)
                 self.mapping.dropped_hex.update(run for run in HEX_RUN_RE.findall(PLACEHOLDER_RE.sub(" ", digest))
@@ -1770,8 +1832,10 @@ class NormalizedRequest:
     now: float = 0.0
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
-    # The full shas a `sha` field keeps literal (shas_with_related_hex).
+    # The full shas a GUARDED_SHA_PATTERNS match keeps literal (shas_with_related_hex),
+    # and every full sha in the request (Normalizer.abbreviated_full).
     literal_shas: FrozenSet[str] = frozenset()
+    full_shas: FrozenSet[str] = frozenset()
 
     @property
     def message_hashes(self) -> List[str]:
@@ -1800,8 +1864,22 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
     raw = json.dumps(kept, ensure_ascii=False)
     keep_ips = CIDR_RE.search(raw) is not None
+    full_shas = frozenset(FULL_SHA_RUN_RE.findall(raw))
     literal_shas = shas_with_related_hex(raw)
-    normalizer = Normalizer(now, keep_ips, literal_shas)
+    normalized, guarded = normalize_kept(kept, now, keep_ips, literal_shas, full_shas)
+    # A run of hex related to a guarded full sha that the key still holds
+    # literally (bare, or a prefix no pattern binds): that sha stays literal too.
+    beside = shas_beside_literal_hex(normalized, guarded) - literal_shas
+    if beside:
+        normalized, _ = normalize_kept(kept, now, keep_ips, literal_shas | beside, full_shas)
+    return normalized
+
+
+def normalize_kept(kept: Dict[str, Any], now: float, keep_ips: bool, literal_shas: FrozenSet[str],
+                   full_shas: FrozenSet[str]) -> Tuple[NormalizedRequest, Set[str]]:
+    """normalize_request's walk over the body's kept fields, and the full shas a GUARDED_SHA_PATTERNS match bound."""
+    kept = dict(kept)
+    normalizer = Normalizer(now, keep_ips, literal_shas, full_shas)
     raw_messages = kept.pop(MESSAGES_FIELD, None)
     messages = []
     # Timestamp texts outside assistant messages, in order (TIME_LITERAL_CLASS):
@@ -1815,16 +1893,38 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     settings = {k: normalizer.walk(kept[k], k) for k in sorted(kept)}
     if raw_messages is not None and not isinstance(raw_messages, list):
         settings[MESSAGES_FIELD] = normalizer.walk(raw_messages)
-    return NormalizedRequest(messages=messages, settings=settings, mapping=normalizer.mapping,
-                             now=now, keep_ips=keep_ips, history_mapping=history_mapping,
-                             literal_shas=literal_shas)
+    return (NormalizedRequest(messages=messages, settings=settings, mapping=normalizer.mapping,
+                              now=now, keep_ips=keep_ips, history_mapping=history_mapping,
+                              literal_shas=literal_shas, full_shas=full_shas),
+            normalizer.guarded_shas)
 
 
 def shas_with_related_hex(text: str) -> FrozenSet[str]:
-    """The full shas in `text` that another run of hex in it starts, or that start one (SHA_FIELD_RE)."""
+    """The full shas in `text` related to another run of hex in it that no abbreviation can carry (GUARDED_SHA_PATTERNS).
+
+    A longer run the sha starts, or a shorter one that starts it and another
+    full sha too. A shorter run that starts it alone is bound as its
+    abbreviation where a pattern binds it, and left literal elsewhere, which
+    shas_beside_literal_hex finds in the finished key.
+    """
     runs = set(RELATED_HEX_RUN_RE.findall(text))
-    return frozenset(sha for sha in set(FULL_SHA_RUN_RE.findall(text))
-                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) for run in runs))
+    fulls = set(FULL_SHA_RUN_RE.findall(text))
+
+    def carried(run: str) -> bool:
+        return len(run) < FULL_SHA_HEX and sum(sha.startswith(run) for sha in fulls) == 1
+
+    return frozenset(sha for sha in fulls
+                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) and not carried(run)
+                            for run in runs))
+
+
+def shas_beside_literal_hex(normalized: NormalizedRequest, guarded: Set[str]) -> FrozenSet[str]:
+    """The guarded full shas the key binds while also holding, literally, a run of hex that equals, starts or extends one."""
+    text = json.dumps(normalized.body(), ensure_ascii=False)
+    runs = set(RELATED_HEX_RUN_RE.findall(text))
+    return frozenset(sha for sha in guarded
+                     if (normalized.mapping.bound(sha) or OPEN) in text
+                     and any(sha.startswith(run) or run.startswith(sha) for run in runs))
 
 
 @dataclass(frozen=True)
@@ -1918,7 +2018,7 @@ def answer_after(normalized: NormalizedRequest, answer: Any) -> str:
     left them, so numbering continues where the history stopped, without
     normalizing the request again.
     """
-    walker = Normalizer(normalized.now, normalized.keep_ips, normalized.literal_shas)
+    walker = Normalizer(normalized.now, normalized.keep_ips, normalized.literal_shas, normalized.full_shas)
     walker.mapping = normalized.history_mapping.copy()
     message = dict(answer, role=ASSISTANT_ROLE) if isinstance(answer, dict) else answer
     return answer_identity(walker.walk_message(message))
