@@ -396,3 +396,38 @@ func TestAWakeBelowAUserScheduleKeepsTheSchedule(t *testing.T) {
 		t.Fatalf("the wake's entry = %+v, want the parent's schedule", wake)
 	}
 }
+
+// A pending user run whose recorded tier is not the creator's tier now is
+// refused, not published at the tier it was minted at; nor is a pending
+// built-in run retried as a user run.
+func TestAPendingUserScheduleRunIsRefusedWhenTheTierChanged(t *testing.T) {
+	tr := startUserScheduleRig(t, true, nil)
+	s := goodUserScheduleSubmit(tr, userScheduleCreator)
+	if first := tr.submit(t, "schedule", s); first.Refused != nil {
+		t.Fatalf("refused: %+v", first.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	ctx := context.Background()
+	rec := userScheduleRecord(t, tr)
+	rec.TriggerRuns[0].Published = false
+	rec.TriggerRuns[0].Tier = string(capability.TierDeveloperTeam)
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	again := tr.submit(t, "schedule", s)
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedTierNotAllowed {
+		t.Fatalf("the pending run's repeat = %+v, want tier_not_allowed", again)
+	}
+
+	rec = userScheduleRecord(t, tr)
+	rec.TriggerRuns[0].Tier, rec.TriggerRuns[0].Creator = "", nil
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if again := tr.submit(t, "schedule", s); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid {
+		t.Fatalf("a built-in pending run retried as a user run = %+v, want invalid", again)
+	}
+	if n := len(tr.submissions()); n != 1 {
+		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}

@@ -364,6 +364,17 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// takes the route checks above, since it does reach the dispatcher.
 	// Neither it nor a published run mints or spends the rate budget.
 	if run := rec.triggerRun(s.IdempotencyKey); run != nil {
+		// A user run is published at the tier, and with the creator, its
+		// grant was minted for. The checks above ran at the creator's tier
+		// now; if that isn't the tier recorded (their membership changed
+		// between attempts), the run is refused, never sent at the tier it
+		// held before. Nor is a run minted for one origin sent for another.
+		if user != (run.Creator != nil) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was minted for another origin")
+		}
+		if user && (run.Tier != string(tier) || *run.Creator != *creator) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator or their tier changed since this run was minted")
+		}
 		return g.publishTriggerRun(ctx, rec, s, route, *run)
 	}
 
