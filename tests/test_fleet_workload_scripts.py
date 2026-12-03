@@ -589,7 +589,12 @@ class LogFloodScriptTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         req, kw = calls[0]
         self.assertEqual(req.get_method(), "PATCH")
-        self.assertEqual(req.full_url, "https://10.20.0.1:443/api/v1/namespaces/seeded-shapes/events/" + self.flood.EVENT_NAME)
+        self.assertEqual(
+            req.full_url,
+            "https://10.20.0.1:443/api/v1/namespaces/seeded-shapes/events/"
+            + self.flood.EVENT_NAME
+            + "-gke-seeded-a-log-flood-pool-1234",
+        )
         self.assertEqual(req.get_header("Authorization"), "Bearer stub-bearer")
         self.assertEqual(kw["timeout"], self.flood.REQUEST_TIMEOUT_SECONDS)
         body = json.loads(req.data.decode("utf-8"))
@@ -598,7 +603,8 @@ class LogFloodScriptTest(unittest.TestCase):
         self.assertEqual(body["type"], "Warning")
         self.assertIn("Failed to rotate log for container", body["message"])
         self.assertIn("no space left on device", body["message"])
-        self.assertIn("DiskPressure", body["message"])
+        self.assertIn("DiskPressure on node gke-seeded-a-log-flood-pool-1234", body["message"])
+        self.assertLessEqual(len(body["message"]), 140)
 
     def test_emit_node_warning_event_creates_on_404(self):
         import json
@@ -635,9 +641,14 @@ class LogFloodScriptTest(unittest.TestCase):
         post_req, _ = calls[1]
         self.assertEqual(post_req.full_url, "https://10.20.0.1:443/api/v1/namespaces/seeded-shapes/events")
         body = json.loads(post_req.data.decode("utf-8"))
+        self.assertEqual(
+            body["metadata"]["name"],
+            self.flood.EVENT_NAME + "-gke-seeded-a-log-flood-pool-1234",
+        )
         self.assertEqual(body["involvedObject"], {"apiVersion": "v1", "kind": "Node", "name": "gke-seeded-a-log-flood-pool-1234", "uid": "gke-seeded-a-log-flood-pool-1234"})
         self.assertEqual(body["reason"], "FreeDiskSpaceFailed")
         self.assertEqual(body["type"], "Warning")
+        self.assertLessEqual(len(body["message"]), 140)
 
     def test_main_writes_bounded_ring_chunks_and_emits_events_on_schedule(self):
         events = []
@@ -675,6 +686,10 @@ class LogFloodScriptTest(unittest.TestCase):
         self.assertIn('(local.cpu_cycle_script_annotation) = sha256(kubernetes_config_map_v1.log_flood.data["flood.py"])', block)
         self.assertIn("kubernetes_role_binding_v1.log_flood", block)
         self.assertIn("kubernetes_network_policy_v1.log_flood_apiserver_egress", block)
+        idle_fraction = _collector_constant("IDLE_NODEPOOL_REQUEST_FRACTION")
+        self.assertIn('requests = { cpu = "250m", memory = "256Mi" }', block)
+        self.assertGreater(250 / 940, idle_fraction)
+        self.assertGreater(256 / 1331.2, idle_fraction)
 
 
 if __name__ == "__main__":

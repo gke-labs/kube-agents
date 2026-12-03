@@ -3317,6 +3317,7 @@ resource "kubernetes_config_map_v1" "log_flood" {
 
       def emit_node_warning_event(count):
           node_name = os.environ.get(NODE_NAME_ENV, "log-flood-pool-node")
+          event_name = EVENT_NAME + "-" + node_name
           host = os.environ.get("KUBERNETES_SERVICE_HOST", "")
           if not host:
               return
@@ -3327,9 +3328,7 @@ resource "kubernetes_config_map_v1" "log_flood" {
               namespace = fh.read().strip()
           now_str = rfc3339_now()
           message = (
-              'Failed to rotate log for container "flood" in pod log-flood_'
-              + namespace
-              + ": write /var/log/pods/log-flood/flood/0.log.gz: "
+              'Failed to rotate log for container "flood": '
               + "no space left on device (DiskPressure on node "
               + node_name
               + ")"
@@ -3347,7 +3346,7 @@ resource "kubernetes_config_map_v1" "log_flood" {
               }
           ).encode("utf-8")
           patch_req = urllib.request.Request(
-              base_url + "/" + EVENT_NAME,
+              base_url + "/" + event_name,
               data=patch_body,
               method="PATCH",
           )
@@ -3368,7 +3367,7 @@ resource "kubernetes_config_map_v1" "log_flood" {
                   "apiVersion": "v1",
                   "kind": "Event",
                   "metadata": {
-                      "name": EVENT_NAME,
+                      "name": event_name,
                       "namespace": namespace,
                   },
                   "involvedObject": {
@@ -3489,8 +3488,14 @@ resource "kubernetes_deployment_v1" "log_flood" {
             }
           }
           resources {
-            requests = { cpu = "20m", memory = "32Mi" }
-            limits   = { cpu = "100m", memory = "64Mi" }
+            # Above cost SOP 3.7's idle floor on purpose (as on
+            # pinned-batch-runner in defects-b.tf): the pool is tainted and
+            # this is its only workload pod, so at 20m / 32Mi the pool would
+            # read at ~2% requested on both axes and trip an undeclared
+            # idle-nodepool finding from D+7. 250m is ~27% of an e2-small's
+            # 940m allocatable CPU and 256Mi is ~19% of its memory.
+            requests = { cpu = "250m", memory = "256Mi" }
+            limits   = { cpu = "250m", memory = "256Mi" }
           }
           volume_mount {
             name       = "script"
