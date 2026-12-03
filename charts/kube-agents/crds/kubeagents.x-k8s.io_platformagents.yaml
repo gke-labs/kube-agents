@@ -11579,6 +11579,23 @@ spec:
                             TLS certificate and registers that address with the bot. It needs
                             tenantId. The receiver holds no credential of the install's own.
                           properties:
+                            delivery:
+                              default: https
+                              description: |-
+                                Delivery is how Microsoft hands the bot's activities to the receiver.
+                                With "https", the default, Microsoft posts each activity to the
+                                address the admin publishes for the receiver's Service. With "socket"
+                                the receiver opens connections outward to Microsoft and reads the
+                                activities from them: no address is published, and the operator
+                                renders no Service and no ingress rule for the public port. Socket
+                                mode is a preview at Microsoft. The bot's own delivery method is a
+                                setting at Microsoft and must be switched there to match; the install
+                                cannot change it. While the two differ, no Teams message reaches the
+                                agent.
+                              enum:
+                                - https
+                                - socket
+                              type: string
                             enabled:
                               default: false
                               description: |-

@@ -29,6 +29,18 @@ import (
 // spell the same value by hand, since a marker cannot name a constant.
 const PlatformAgentModeNext = "next"
 
+// The values spec.integration.teams.inbound.delivery takes. The CRD markers
+// on Delivery below spell the same values by hand, since a marker cannot
+// name a constant.
+const (
+	// TeamsInboundDeliveryHTTPS has Microsoft post each activity to the
+	// address the admin publishes. An absent field reads as this value.
+	TeamsInboundDeliveryHTTPS = "https"
+	// TeamsInboundDeliverySocket has the receiver open connections outward
+	// to Microsoft; no address is published.
+	TeamsInboundDeliverySocket = "socket"
+)
+
 // PlatformAgentSpec defines the desired state of PlatformAgent
 type PlatformAgentSpec struct {
 	AgentSpec `json:",inline"`
@@ -693,6 +705,21 @@ type TeamsInboundSpec struct {
 	// +kubebuilder:default=false
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
+
+	// Delivery is how Microsoft hands the bot's activities to the receiver.
+	// With "https", the default, Microsoft posts each activity to the
+	// address the admin publishes for the receiver's Service. With "socket"
+	// the receiver opens connections outward to Microsoft and reads the
+	// activities from them: no address is published, and the operator
+	// renders no Service and no ingress rule for the public port. Socket
+	// mode is a preview at Microsoft. The bot's own delivery method is a
+	// setting at Microsoft and must be switched there to match; the install
+	// cannot change it. While the two differ, no Teams message reaches the
+	// agent.
+	// +kubebuilder:validation:Enum=https;socket
+	// +kubebuilder:default=https
+	// +optional
+	Delivery string `json:"delivery,omitempty"`
 }
 
 // +kubebuilder:object:root=true
