@@ -499,10 +499,15 @@ class RefusalTest(RoutesTestCase):
         with mock.patch.object(
             credential_proxy, "report_install_store_keys", side_effect=AssertionError("report_install_store_keys called")
         ) as install_keys:
-            for token in (None, CLAIMS_ONLY["token"]):
+            cases = (
+                ("none", None, credential_proxy.RULE_REPORT_NO_TASK),
+                ("claims-only", CLAIMS_ONLY["token"], credential_proxy.RULE_REPORT_NO_TASK),
+                ("wrong-trigger", TARGETED_COLLECTOR["token"], credential_proxy.RULE_REPORT_TRIGGER_STREAM),
+            )
+            for label, token, want_rule in cases:
                 for method, path in WRITES:
-                    with self.subTest(token="none" if token is None else "claims-only", method=method, path=path):
-                        self.assert_refused(self.request(method, path, token=token), credential_proxy.RULE_REPORT_NO_TASK)
+                    with self.subTest(caller=label, method=method, path=path):
+                        self.assert_refused(self.request(method, path, token=token), want_rule)
         install_keys.assert_not_called()
 
     def test_a_broker_that_verifies_no_credentials_refuses_a_profile_caller(self):
