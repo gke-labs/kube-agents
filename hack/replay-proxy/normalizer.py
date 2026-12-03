@@ -375,10 +375,16 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
 # a miss, never a wrong answer. Decided over the whole request, like the CIDR
 # decision, so a later message can change how an earlier one keys.
-SHA_KEY = "sha"
+# The version-control verbs print the same commits under `revision`: `clone`'s
+# head of the install's GitOps repository, `publish`'s new commit,
+# `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
+# when the branch has not moved, so the guard above covers it). Every
+# `revision` in agents/ scripts is a commit or a git object id; a Kubernetes
+# or Helm revision is a number and never 40 hex.
+SHA_KEYS = ("sha", "revision")
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
-SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
@@ -1299,7 +1305,7 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` field kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
         return self.mapping.placeholder(cls, value)
@@ -1314,7 +1320,7 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)

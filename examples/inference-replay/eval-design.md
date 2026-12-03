@@ -286,10 +286,11 @@ The rules that keep this safe:
 - **Other per-run names are identifiers too:** a repository's commit, written as
   `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
   any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
-  `inspect-repository`, decision memory and the API deprecation scan print), since each pool
+  `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
+  version-control verbs' clone head, published commit and remote branch tip), since each pool
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
-  and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
+  and status stay literal. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
   anywhere is served with this run's commit. One that holds a longer or shorter form of it than
