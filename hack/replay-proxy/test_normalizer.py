@@ -1313,6 +1313,16 @@ class CollectorShaTest(unittest.TestCase):
             {"role": "assistant", "content": f"noted {answer}"}]}, NOW)
         self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
 
+    def test_a_container_id_is_neither_a_full_sha_nor_abbreviated(self):
+        # A 64-hex container id starting with the short commit is no full sha for it to abbreviate.
+        container = RECORDED_SHA[:7] + "0" * 57
+        text = json.dumps(normalizer.normalize_request(request(
+            f"[AUDIT] searched acme/fleet@{RECORDED_SHA[:7]}", f"containerID: containerd://{container}"), NOW).messages,
+            ensure_ascii=False)
+        self.assertIn("acme/fleet@⟦COMMIT_1⟧", text)
+        self.assertIn("containerd://⟦CONTAINER_1⟧", text)
+        self.assertNotIn(normalizer.ABBREVIATION_SEPARATOR, text)
+
     def test_the_head_stays_literal_beside_an_unbound_form_of_it(self):
         for extra in (f"last audit saw {RECORDED_SHA[:10]}; ", f"RepoSync at {RECORDED_SHA}; "):
             with self.subTest(extra=extra):
