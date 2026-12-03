@@ -4884,72 +4884,6 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
-# A whole-sentence headline's shape (reply_chat headline_sentence): enough
-# words to say something, and the model's own sentence end in the answer's
-# opening paragraph. It reads the answer's text, not the chat headline: the
-# presenter cuts a first sentence over its cap and adds a stop of its own
-# (slack_presenter.clause_cut, word_cut), so a cut label's headline ends like
-# a sentence. The first sentence is found by the presenter's rules
-# (slack_presenter.split_lead, _first_sentence), mirrored here because the
-# bench does not import the platform's scripts.
-_HEADLINE_SENTENCE_MIN_WORDS = 4
-# slack_presenter.SENTENCE_END: a stop, perhaps inside a closing emphasis
-# marker, then space and anything but a lower-case letter.
-_SENTENCE_END_RE = re.compile(r"(?:(?<=[.!?])|(?<=[.!?][*_])|(?<=[.!?]\*\*)|(?<=[.!?]__))\s+(?=[^\sa-z])")
-# slack_presenter.ABBREVIATION_END, NUMBER_ABBREVIATION_END, ABBREVIATION_TAIL.
-_ABBREVIATION_END_RE = re.compile(
-    r"(?:^|[\s(\[])(?:e\.g|i\.e|vs|approx|incl|cf|etc|esp|ex|fig|rev|ver|cont|"
-    r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.$",
-    re.IGNORECASE,
-)
-_NUMBER_ABBREVIATION_END_RE = re.compile(r"(?:^|[\s(\[#])(?:no|max|min)\.$", re.IGNORECASE)
-_ABBREVIATION_TAIL = 16
-# A paragraph that ends on a stop, closing marks after it allowed.
-_PARAGRAPH_END_RE = re.compile(r"[.!?][\"'”’)\]*_`]*$")
-# slack_presenter.HEADING and LIST_MARKER; a code span's stop ends nothing.
-_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
-_LIST_MARKER_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
-_SENTENCE_CODE_SPAN_RE = re.compile(r"(`+)(.+?)\1")
-# A line that opens a block rather than wrapping the paragraph on.
-_BLOCK_START_RE = re.compile(r"^(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|```|~~~|\|)")
-
-
-def _opening_sentence(text: str) -> str | None:
-    """The first sentence of ``text``'s opening paragraph, its stop kept, or None when that
-    paragraph reaches no sentence end (a label such as ``PodDisruptionBudgets:``, or a fragment).
-
-    The paragraph is the first non-empty line, a list marker taken off, and the lines that wrap
-    on from it, up to a blank line or one that opens a list item, a heading, a quote, a fence or a
-    table; a heading is a paragraph of its own.
-    """
-    lines = [line.strip() for line in text.strip().splitlines()]
-    if not lines:
-        return None
-    if _HEADING_RE.match(lines[0]):
-        paragraph = [_HEADING_RE.sub("", lines[0])]
-    else:
-        paragraph = [_LIST_MARKER_RE.sub("", lines[0])]
-        for line in lines[1:]:
-            if not line or _BLOCK_START_RE.match(line):
-                break
-            paragraph.append(line)
-    opening = " ".join(paragraph)
-    masked = _SENTENCE_CODE_SPAN_RE.sub(lambda m: "x" * len(m.group(0)), opening)
-    for match in _SENTENCE_END_RE.finditer(masked):
-        stem = masked[: match.start()].rstrip("*_")
-        tail = max(0, len(stem) - _ABBREVIATION_TAIL)
-        numbered = _NUMBER_ABBREVIATION_END_RE.search(stem, tail) and masked[match.end() : match.end() + 1].isdigit()
-        if not (numbered or _ABBREVIATION_END_RE.search(stem, tail)):
-            return opening[: match.start()]
-    return opening if _PARAGRAPH_END_RE.search(masked) else None
-
-
-def _is_sentence_opening(text: str) -> bool:
-    """Whether ``text`` opens on a whole sentence of its own rather than a label or fragment."""
-    sentence = _opening_sentence(text)
-    return sentence is not None and _word_count(sentence) >= _HEADLINE_SENTENCE_MIN_WORDS
-
-
 def _word_count(text: str) -> int:
     """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
     return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
@@ -4958,6 +4892,8 @@ def _word_count(text: str) -> int:
 # How much of the answer's headline a reply_chat reason quotes, so a failure
 # names the message it read without echoing a long answer.
 _REPLY_CHAT_HEADLINE_ECHO = 80
+# And how much of the first over-long option label it quotes.
+_REPLY_CHAT_LABEL_ECHO = 60
 
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
@@ -4975,20 +4911,12 @@ class ReplyChatVerifier(BaseVerifier):
     declared next step (spec-a2a-payloads.md, "Chat messages"). The inject
     door records the chat message each post was laid out with, and the
     harness keeps the answer's (``TranscriptSnapshot.answer_chat``). This
-    reads that, and for ``headline_sentence`` the answer's own text too.
+    reads that and nothing else.
 
     ``headline``: the answer has a non-empty headline.
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
-    ``headline_sentence``: the message has a headline, and the sentence it
-    comes from is a whole one, not a label: the answer's opening paragraph
-    reaches its own ``.``, ``!`` or ``?`` within four or more words
-    (``PodDisruptionBudgets:`` is a label). It reads the answer's text, since
-    the presenter adds a stop when it cuts a long first line: the same answer
-    the chat message lays out (``chat_shape.answer_text``), a delegated card's
-    result rather than the router's hand-off note ahead of it. English only; the four-word floor is
-    deliberate, so a three-word sentence fails too.
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
@@ -5005,7 +4933,6 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
-    headline_sentence: bool = False
     max_option_words: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
@@ -5014,11 +4941,10 @@ class ReplyChatVerifier(BaseVerifier):
             not self.headline
             and not self.next_step
             and self.min_choices is None
-            and not self.headline_sentence
             and self.max_option_words is None
         ):
             raise ValueError(
-                "reply_chat needs at least one of headline, next_step, min_choices, headline_sentence, max_option_words"
+                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words"
             )
         return self
 
@@ -5051,15 +4977,10 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
-        if self.headline_sentence and not (headline and _is_sentence_opening(chat_shape.answer_text(snap.final_message))):
-            problems.append(
-                "the answer's headline is not a whole sentence: its first line is a label, a fragment"
-                " with no sentence end, or under four words"
-            )
         if self.max_option_words is not None:
             long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
-                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:60]!r}")
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(

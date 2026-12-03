@@ -15373,8 +15373,8 @@ _OFFER = {
 }
 
 
-def _chat(answer_chat, text="ok"):
-    transcript.set(text, _TRAJECTORY, answer_chat=answer_chat)
+def _chat(answer_chat):
+    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
 
 
 def test_reply_chat_passes_on_a_headline_and_one_next_step():
@@ -15424,68 +15424,6 @@ def test_reply_chat_needs_a_check():
         ReplyChatVerifier(type="reply_chat")
 
 
-def _sentence_check(text, headline=_CHAT["headline"]):
-    _chat(dict(_CHAT, headline=headline), text=text)
-    return ReplyChatVerifier(type="reply_chat", headline_sentence=True).verify(5.0)
-
-
-def test_reply_chat_headline_sentence_reads_the_answers_own_first_sentence():
-    for text in (
-        "payments-api is crash-looping on its 64Mi limit.\n\nRaise it.",
-        "The fleet is fine.",
-        "**payments-api is OOMKilled on every start.** It restarts every 30s.",
-        "Is payments-api healthy right now? It is.",
-        # The presenter's rules: an abbreviation, a code span's stop and a lower-case word after a
-        # stop end no sentence; a list marker is no word of it; a delegated card's header is skipped.
-        "Yes, e.g. by setting maxUnavailable to 1.",
-        "The pods restart. kubectl shows it.",
-        "1. Drain the node first, then cordon it.",
-        # A delegated run: the chat message is the card's result, so its text is graded, not
-        # the router's hand-off note ahead of it, however short.
-        "Handed off.\n\nResult of delegated task t-abc:\npayments-api is OOMKilled on start.",
-        "Result of delegated task t-abc:\npayments-api is OOMKilled on start.",
-        # A sentence wrapped onto a second line of its paragraph.
-        "payments-api is crash-looping on\nits 64Mi limit.",
-        # A whole sentence too long for a headline is still the model's sentence.
-        "Scaling payments across every regional pool tonight requires draining each node in sequence "
-        "without breaking the disruption budget that guards the checkout path during peak traffic hours.",
-    ):
-        res = _sentence_check(text)
-        assert res.success, (text, res.reason)
-
-
-def test_reply_chat_headline_sentence_refuses_a_label_or_fragment():
-    long_label = (
-        "Rollout options for the payments fleet across every regional pool, grouped by blast radius, "
-        "by the time each takes, and by what each one costs if it goes wrong:"
-    )
-    for text in (
-        "PodDisruptionBudgets:\n\n- payments has none.",
-        "Rollout options for the fleet:\n\n- canary",
-        "Yes.",
-        "🚀 Drain pool-a now.",
-        "payments-api is crash-looping\n\nbecause of its limit.",
-        "Rollout options for the fleet, e.g. canary and blue-green:",
-        "Fixes for pods vs. nodes:",
-        "Use a budget per app, e.g. PodDisruptionBudget objects, here:",
-        "Pin each zone at max. 3 replicas per pool:",
-        "Options for `kubectl drain. --force` here:",
-        "## Rollout options\nCanary is safest for the fleet.",
-        "Result of delegated task t-abc:\nScale it.",
-        "I've handed this to a worker to check.\n\nResult of delegated task t-abc:\nPodDisruptionBudgets:\n\n- none",
-        # A list under a label ends the opening paragraph; its items' stops are not the label's.
-        "Two pools can go first\n- pool-a is idle.\n- pool-b is half full.",
-        # The presenter cuts this past its cap and adds a stop; the model wrote none.
-        long_label,
-        "",
-    ):
-        res = _sentence_check(text, headline=long_label[:120] + ".")
-        assert not res.success and res.status != "error", text
-        assert "not a whole sentence" in res.reason, text
-    # A sentence with no headline in the message (an answer opening on a code fence) fails too.
-    assert not _sentence_check("The fleet is fine.", headline="").success
-
-
 def test_reply_chat_max_option_words_reads_options_not_the_next_step():
     _chat(_OFFER)
     assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
@@ -15506,17 +15444,9 @@ def test_reply_chat_max_option_words_reads_options_not_the_next_step():
     assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
 
 
-def test_reply_chat_new_checks_fail_text_alone():
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
     _chat({})
-    for v in (
-        ReplyChatVerifier(type="reply_chat", headline_sentence=True),
-        ReplyChatVerifier(type="reply_chat", max_option_words=3),
-    ):
-        res = v.verify(5.0)
-        assert not res.success and "text alone" in res.reason
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
     _chat(None)
-    for v in (
-        ReplyChatVerifier(type="reply_chat", headline_sentence=True),
-        ReplyChatVerifier(type="reply_chat", max_option_words=3),
-    ):
-        assert v.verify(5.0).status == "error"
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"
