@@ -681,6 +681,8 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-a2a-gateway -n kubeagents-system -c gateway | grep '"msg":"task terminal"'
    ```
 
+   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. Neither field copies the executor's own text.
+
    A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
 
 4. **The specialist works the card.** The kanban dispatcher in the agent pod starts the specialist against its own profile, with its own identity, permissions and cluster access ([Security and IAM](/kube-agents/reference/security-and-iam/) is canonical). No setting is needed to let it read a cluster. To inspect the cards and read one:

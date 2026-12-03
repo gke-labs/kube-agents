@@ -1464,6 +1464,11 @@ type fakeSpawner struct {
 	// started is each pod's start time for PodStarted; startedErr fails it.
 	started    map[string]time.Time
 	startedErr error
+	// uids is each pod's UID for SessionPodUID, uidErr fails it, and
+	// uidReads records the pods it was asked about.
+	uids     map[string]string
+	uidErr   error
+	uidReads []string
 	// warm is what WarmPods lists; warmSpawns records SpawnWarm's names,
 	// each added to warm as a pod not yet Ready; warmSpawnErr fails
 	// SpawnWarm and warmErr fails WarmPods.
@@ -1485,6 +1490,36 @@ func (s *fakeSpawner) Reusable(_ context.Context, podName string) (bool, error) 
 		return false, s.reusableErr
 	}
 	return s.reusable[podName], nil
+}
+
+// SessionPodUID answers from uids; a pod not in it is not found.
+func (s *fakeSpawner) SessionPodUID(_ context.Context, podName string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.uidReads = append(s.uidReads, podName)
+	if s.uidErr != nil {
+		return "", s.uidErr
+	}
+	uid, ok := s.uids[podName]
+	if !ok {
+		return "", fmt.Errorf("pods %q not found", podName)
+	}
+	return uid, nil
+}
+
+func (s *fakeSpawner) uidReadsFor() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.uidReads...)
+}
+
+func (s *fakeSpawner) setUID(pod, uid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uids == nil {
+		s.uids = map[string]string{}
+	}
+	s.uids[pod] = uid
 }
 
 // PodStarted answers from started; a pod not in it has no start time.
@@ -3143,6 +3178,7 @@ func TestStartTaskWithCarriesTheChain(t *testing.T) {
 		Role:          taskRoleChild,
 		ParentTaskID:  "task-parent",
 		Depth:         1,
+		LineNote:      "(delegated to platform)",
 	})
 	if !ok || taskID == "" {
 		t.Fatalf("startTaskWith = (%q, %v), want a task id and true", taskID, ok)
@@ -3154,9 +3190,13 @@ func TestStartTaskWithCarriesTheChain(t *testing.T) {
 	if rec.ActiveTask == nil || rec.ActiveTask.CorrelationID != "corr-parent" {
 		t.Fatalf("active task = %+v, want correlationId corr-parent", rec.ActiveTask)
 	}
+	if rec.ActiveTask.LineNote != "(delegated to platform)" {
+		t.Fatalf("active task line note = %q, want (delegated to platform)", rec.ActiveTask.LineNote)
+	}
 	ref := rec.Tasks[len(rec.Tasks)-1]
 	if ref.ID != taskID || ref.CorrelationID != "corr-parent" || ref.Role != taskRoleChild ||
-		ref.ParentTaskID != "task-parent" || ref.Depth != 1 || ref.Children != nil {
+		ref.ParentTaskID != "task-parent" || ref.Depth != 1 || ref.Children != nil ||
+		ref.LineNote != "(delegated to platform)" {
 		t.Fatalf("history entry = %+v", ref)
 	}
 	if ref.Requester == nil || *ref.Requester != req {
