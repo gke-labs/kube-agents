@@ -414,6 +414,20 @@ SPENT_REVISION_RE = re.compile(
     r"(?:That proposal's last revision, |(?:held|holds) the branch at |Deleted the spent branch at )" + COMMIT_HEX)
 PROPOSAL_NUMBER_BEFORE = r"(?<!\d)"
 PROPOSAL_NUMBER_AFTER = r"(?!\d)"
+# A container's runtime id as a pod's status and `kubectl describe` give it:
+# `containerID: containerd://<64 hex>` (or `docker://`, `cri-o://`). A new one
+# is made at every container start, so it differs between otherwise identical
+# runs. Only the 64-hex id after one of those schemes, so a runtime version
+# (`containerd://1.7.34`) and an image digest (`@sha256:<64 hex>`) stay
+# literal; the scheme stays too. Numbered by first appearance, so whether two
+# reads name the same container (a restart between them or not) stays in the
+# key. An answer abbreviating one is caught as a commit's is (identifier_left_literal).
+CONTAINER_CLASS = "CONTAINER"
+CONTAINER_ID_HEX = 64
+CONTAINER_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:containerd|docker|cri-o)://([0-9a-f]{" + str(CONTAINER_ID_HEX) + r"})(?![0-9A-Za-z])")
+# Classes an answer may shorten to a leading run of hex (identifier_left_literal).
+HEX_PREFIX_CLASSES = (COMMIT_CLASS, CONTAINER_CLASS)
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -427,6 +441,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (COMMIT_CLASS, SPENT_REVISION_RE, 1),
     (COMMIT_CLASS, SHA_FIELD_RE, 1),
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
+    (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
     # `declared-intent-` (CLONE_TMP_PREFIX in audit_report.py) and 8 random characters.
@@ -1018,16 +1033,17 @@ class Mapping:
 
         A backstop for apply_to_answer: such an answer would be served with the
         recording's value. IPs count only where no digit or `.`+digit borders
-        them, so 10.1.2.3 is not found in 10.1.2.30. A commit counts also as
-        any run of 7 or more hex digits that starts it, or that it starts: an
-        answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no pattern binds that.
+        them, so 10.1.2.3 is not found in 10.1.2.30. A commit or container id
+        counts also as any run of 7 or more hex digits that starts it, or that it
+        starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
+        pattern binds that.
         """
         hex_runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
-            if token_class(token) == COMMIT_CLASS:
+            if token_class(token) in HEX_PREFIX_CLASSES:
                 if hex_runs is None:
                     hex_runs = HEX_RUN_RE.findall(text)
                 if any(run.startswith(value) or value.startswith(run) for run in hex_runs):
