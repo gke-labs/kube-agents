@@ -14,8 +14,9 @@ two documents of `role.yaml` by what they do:
   (`k8s-operator/internal/controller/platformagent_secret_hash.go`). Which
   Secrets it reads is decided by the rendered pod spec, so a CR- or
   plugin-supplied `SecretKeyRef` is covered. Every read is by name and uncached.
-- `buildMinimalPlatformRole` grants `get`/`list`/`watch` on `secrets` to
-  `kubeagents:minimal:<ns>:<name>` so `<agent>-kube-proxy` can read `Secret`
+- `kubeagents:minimal:<ns>:<name>` carries `get`/`list`/`watch` on `secrets`
+  when `spec.security.disallowSecretsRead` is false or an existing install's
+  role already holds it (new installs omit it), so `<agent>-kube-proxy` can read `Secret`
   objects and serve redacted metadata (`KUBE_PROXY_REDACT_SECRETS=true`).
   Kubernetes RBAC escalation prevention requires the operator to hold
   `get`/`list`/`watch` on `secrets` cluster-wide before it can grant those
