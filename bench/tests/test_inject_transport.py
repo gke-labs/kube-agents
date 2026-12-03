@@ -5494,13 +5494,53 @@ def test_a_chat_entry_without_a_chat_object_is_malformed() -> None:
     assert fold.chats == []
 
 
-def test_an_adopted_stream_result_has_no_chat_message() -> None:
-    """The relay drew nothing, so nothing was laid out."""
+def test_an_adopted_stream_result_still_reads_its_tagged_chat_entry() -> None:
+    """The answer posted, laid out, before the gateway restarted and lost
+    the terminal: the stream's result is adopted, and the tagged entry is
+    still the answer's layout."""
     fold = inject.Fold("task-one")
     fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
     fold.apply(entry(2, inject.ENTRY_CHAT, text="answer", chat=_ANSWER_CHAT, answerTo="task-one"))
     fold.stream_result = "answer"
+    assert fold.answer_chat == _ANSWER_CHAT
+
+
+def test_an_adopted_stream_result_with_no_tagged_entry_has_no_chat_message() -> None:
+    """The relay drew nothing, so nothing was laid out."""
+    fold = inject.Fold("task-one")
+    fold.apply(entry(1, inject.ENTRY_TASK, taskId="task-one"))
+    fold.stream_result = "answer"
     assert fold.answer_chat == {}
+
+
+def test_the_answers_chat_message_reaches_the_record_and_the_transcript(stub_gateway: _StubGatewayServer) -> None:
+    """The fold's answer_chat reaches the record's metadata and the
+    verifiers' transcript, where reply_chat reads it."""
+    tid = stub_gateway.task_id
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=tid),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_CHAT, text="the fleet is green", chat=_ANSWER_CHAT, answerTo=tid),
+        entry(4, inject.ENTRY_POST, text="the fleet is green", messageId=RESULT_ID),
+        entry(5, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
+        entry(6, inject.ENTRY_TERMINAL, taskId=tid, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == _ANSWER_CHAT
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == _ANSWER_CHAT
+
+
+def test_an_answer_with_no_chat_entry_reaches_the_transcript_as_none_laid_out(stub_gateway: _StubGatewayServer) -> None:
+    stub_gateway.entries = completed_transcript(stub_gateway.task_id, "the fleet is green")
+
+    result = KubeAgentsHarness().run("/session how is the fleet?")
+
+    assert result.metadata["answer_chat"] == {}
+    snap = transcript.get()
+    assert snap is not None and snap.answer_chat == {}
 
 
 def test_a_split_answer_still_matches_its_chat_entry() -> None:
