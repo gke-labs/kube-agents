@@ -4010,6 +4010,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Depth:        ts.Depth,
 		RootTaskID:   ts.RootTaskID,
 		Request:      ts.Request,
+		LineNote:     ts.LineNote,
 		// What a child of this task inherits (handleDelegateRequest).
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
@@ -4031,7 +4032,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		}
 	}
 	if ts.KeepActive {
-		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
+		ref.StatusMsgID = statusMsgID
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
