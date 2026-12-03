@@ -1458,18 +1458,23 @@ SHAPES = (
     ("i/o timeout", "TIMEOUT"),
     ("credential proxy", "CREDENTIAL_PROXY_LINE"),
 )
-GATE = re.compile(r"\A([A-Za-z0-9/_.-]{1,200}: not audited \u2014 workload dump gate failed \(rc=-?[0-9]{1,4}\)): ")
+# Fail closed: any gap that carries a command result ("rc=N: <stderr>", the
+# shape of every collector failure that quotes stderr) keeps only the text
+# before the stderr; the stderr becomes a constant or is dropped. A gap with
+# no such result is the product wording and is kept.
+RESULT = re.compile(r"rc=-?[0-9]{1,4}\)?: ")
 def gap_shape(gap):
     if not isinstance(gap, str):
-        return gap
-    m = GATE.match(gap)
+        return "<non-text gap dropped>"
+    m = RESULT.search(gap)
     if not m:
         return gap
-    first = gap[m.end():].splitlines()[0] if gap[m.end():] else ""
+    rest = gap[m.end():]
+    first = rest.splitlines()[0] if rest else ""
     for needle, constant in SHAPES:
         if needle in first:
-            return m.group(1) + ": " + constant
-    return m.group(1) + ": <unmatched stderr dropped>"
+            return gap[:m.end()] + constant
+    return gap[:m.end()] + "<unmatched stderr dropped>"
 keep = ("repo", "status", "started_at", "finished_at", "writer", "shadow", "shadow_stream", "id_scheme", "current_ids", "new_ids", "partial", "coverage_gaps", "scheduled_coverage_gaps")
 for d, _, fs in sorted(os.walk(root)):
     if "compliance-audit" not in d:
