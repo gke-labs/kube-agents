@@ -2283,7 +2283,9 @@ platformAgent:
       # Bot Framework user IDs (from.id). An inbound Teams activity carries no UPN or email.
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
-      # Set to true to allow any authenticated user in the tenant to interact with the bot.
+      # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
+      # The check is on the conversation's tenant, not each sender's: in a shared channel or a
+      # group chat a member of another organization is admitted too.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
