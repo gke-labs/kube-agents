@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -640,12 +641,85 @@ func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	}
 }
 
+// scopePublisherReconciler is a reconciler over objs whose first object is the
+// PlatformAgent, with a broker Deployment that has rolled out a template
+// conferring the scope role on its publisher, so a Job may start.
 func scopePublisherReconciler(t *testing.T, objs ...client.Object) (*PlatformAgentReconciler, client.Client) {
+	t.Helper()
+	if agent, ok := objs[0].(*agentv1alpha1.PlatformAgent); ok {
+		objs = append(objs, scopeBrokerDeployment(agent, true, true))
+	}
+	return scopePublisherReconcilerWithout(t, objs...)
+}
+
+// scopeBrokerDeployment is the broker Deployment, rolled out or mid-roll, its
+// template naming the publisher among the scope callers or not.
+func scopeBrokerDeployment(agent *agentv1alpha1.PlatformAgent, rolled, callers bool) *appsv1.Deployment {
+	env := []corev1.EnvVar{{Name: credentialProxyScopeFileEnvVar, Value: "/etc/kube-agents/scope/scope.json"}}
+	if callers {
+		env = append(env, corev1.EnvVar{Name: credentialProxyScopeCallersEnvVar, Value: "system:serviceaccount:x:y," + scopePublisherBrokerCaller(agent)})
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: credentialProxyName(agent), Namespace: agent.Namespace, Generation: 2},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "credential-proxy", Env: env}}}},
+		},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
+	}
+	if !rolled {
+		dep.Status.Replicas, dep.Status.UpdatedReplicas = 2, 1
+	}
+	return dep
+}
+
+// scopePublisherReconcilerWithout is scopePublisherReconciler with objs as
+// given: no broker Deployment unless objs carry one.
+func scopePublisherReconcilerWithout(t *testing.T, objs ...client.Object) (*PlatformAgentReconciler, client.Client) {
 	t.Helper()
 	scheme := setupScheme()
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	return &PlatformAgentReconciler{Client: cl, Scheme: scheme}, cl
+}
+
+// The first Job waits for the broker to serve the scope role to the
+// publisher: absent, mid-roll, or on a template whose callers don't name it,
+// no Job starts and the reconcile looks again shortly; rolled out, one starts.
+func TestTheFirstPublisherJobWaitsForTheBrokerToConferTheRole(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+	t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+	for _, tc := range []struct {
+		name   string
+		broker func(*agentv1alpha1.PlatformAgent) client.Object
+		jobs   int
+	}{
+		{"no broker Deployment", nil, 0},
+		{"broker mid-roll", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, false, true) }, 0},
+		{"broker template without the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, false) }, 0},
+		{"broker rolled out with the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, true) }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := scopePublisherAgent()
+			agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
+			objs := []client.Object{agent}
+			if tc.broker != nil {
+				objs = append(objs, tc.broker(agent))
+			}
+			r, cl := scopePublisherReconcilerWithout(t, objs...)
+			outcome, err := r.reconcileScopePublisher(ctx, agent, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if jobs := scopePublisherJobs(t, cl, agent); len(jobs) != tc.jobs {
+				t.Errorf("Jobs = %d, want %d", len(jobs), tc.jobs)
+			}
+			if tc.jobs == 0 && outcome.requeue != scopePublisherBrokerWait {
+				t.Errorf("requeue %v, want %v while the broker isn't ready", outcome.requeue, scopePublisherBrokerWait)
+			}
+		})
+	}
 }
 
 func scopePublisherJobs(t *testing.T, cl client.Client, agent *agentv1alpha1.PlatformAgent) []batchv1.Job {
@@ -969,8 +1043,21 @@ func TestTheScopePublisherComesWithTheStack(t *testing.T) {
 	if err := cl.Get(ctx, key, &corev1.ConfigMap{}); err != nil {
 		t.Fatalf("the resolved-scope ConfigMap was not rendered: %v", err)
 	}
+	// With no broker serving the scope role yet, no Job starts; once one
+	// does, the next pass starts it.
+	if n := len(scopePublisherJobs(t, cl, agent)); n != 0 {
+		t.Fatalf("%d publisher Jobs before the broker rolled out, want none", n)
+	}
+	// reconcileA2A doesn't render the broker; stand one in, rolled out on a
+	// template that names the publisher, as the broker pass leaves it.
+	if err := cl.Create(ctx, scopeBrokerDeployment(agent, true, true)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+		t.Fatal(err)
+	}
 	if len(scopePublisherJobs(t, cl, agent)) != 1 {
-		t.Fatal("no publisher Job after the first render")
+		t.Fatal("no publisher Job once the broker rolled out")
 	}
 }
 

@@ -48,6 +48,7 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/kvcompact"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 	agentwebhook "github.com/gke-labs/kube-agents/k8s-operator/internal/webhook"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -99,6 +100,12 @@ func main() {
 			os.Exit(code)
 		case "bus-hash":
 			os.Exit(busmigrate.HashMain(os.Args[2:], os.Stderr))
+		case "kv-compact":
+			// The session-state compact's Job (#7600), on the same binary.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := kvcompact.Main(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			stop()
+			os.Exit(code)
 		}
 	}
 	var metricsAddr string

@@ -121,6 +121,7 @@ A2A_WORKLOADS = (
     ("a2aDispatcher", "Profile dispatcher", "Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it"),
     ("a2aMcp", "MCP server", "Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it"),
     ("a2aProvision", "Bus provisioning Job", "At install, again whenever its spec changes, and about daily"),
+    ("a2aKvCompact", "Session-state compact Job", "Hourly, for at most five minutes, once the bus is provisioned"),
 )
 FLAGGED_LABELS = {
     "curator": "OKF memory curator",

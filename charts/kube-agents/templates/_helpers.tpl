@@ -1125,12 +1125,21 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
   serves nothing else, vertex_ai serves Claude under claude-* names, sap (SAP
   AI Core) under anthropic--* names and forwards temperature and top_p into
   its orchestration request, and a Gemini or OpenAI render stays
-  byte-identical. $claudeDrop is that set; $claude, which also gates prompt
-  caching below, leaves sap out, because the cache_control markers have not
-  been shown to pass SAP's orchestration API.
+  byte-identical. $claudeDrop is that set: $claude plus sap.
+
+  $claudeCache, which gates prompt caching below, is $claude plus a Claude
+  model behind openrouter, named anthropic/claude-* there (a literal,
+  case-sensitive prefix), or ~anthropic/claude-* for one of OpenRouter's
+  latest aliases such as ~anthropic/claude-opus-latest. It leaves sap out, because the cache_control markers
+  have not been shown to pass SAP's orchestration API. Through OpenRouter a
+  marked prefix is billed as a cache write and then as cache reads, and an
+  unmarked one in full on every call. The openrouter model is not in
+  $claudeDrop: OpenRouter answered temperature, top_p and top_k for Claude
+  Opus 5 without the 400 Anthropic gives, so there is nothing to drop.
 */}}
 {{- $claude := or (eq .provider "anthropic") (and (eq .provider "vertex_ai") (hasPrefix "claude-" .model)) -}}
 {{- $claudeDrop := or $claude (and (eq .provider "sap") (hasPrefix "anthropic--" .model)) -}}
+{{- $claudeCache := or $claude (and (eq .provider "openrouter") (hasPrefix "anthropic/claude-" (trimPrefix "~" .model))) -}}
 {{- /*
   openai_compatible goes through LiteLLM's hosted_vllm handler, which speaks the
   same OpenAI chat-completions API, rather than through openai/. Read from
@@ -1296,8 +1305,9 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   custom_auth: litellm_caller_auth.caller_auth
 {{- /*
-  Prompt caching, for Anthropic-family models only: the $claude gate, which
-  leaves sap out, where additional_drop_params above uses $claudeDrop. On Gemini, LiteLLM turns these markers into
+  Prompt caching, for Anthropic-family models only: the $claudeCache gate, which
+  leaves sap out and takes in a Claude model behind openrouter, where
+  additional_drop_params above uses $claudeDrop. On Gemini, LiteLLM turns these markers into
   Vertex explicit context caching: a cachedContents list before every call,
   and a create whenever the cached prefix is new. A create that Vertex holds
   past its request credential's life fails the whole turn (a 401 after a
@@ -1306,7 +1316,7 @@ general_settings:
   only in its anthropic overlay; see that file for why the breakpoints live
   here rather than in the agent's own config.
 */}}
-{{- if or $claude $fallbackName (gt $timeout 0) (gt $numRetries 0) (gt $retryAfter 0) $budgetShare }}
+{{- if or $claudeCache $fallbackName (gt $timeout 0) (gt $numRetries 0) (gt $retryAfter 0) $budgetShare }}
 router_settings:
   {{- if $fallbackName }}
   fallbacks:
@@ -1341,7 +1351,7 @@ router_settings:
       budget_limit: {{ $budgetShare }}
       time_period: {{ $budgetPeriod | quote }}
   {{- end }}
-  {{- if $claude }}
+  {{- if $claudeCache }}
   default_litellm_params:
     cache_control_injection_points:
       - location: message
@@ -3396,11 +3406,11 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          default of 1; an explicit 0 means 0, and the CRD allows it. */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
   {{- /* The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
-         gateway, the provisioning Job, the hermes-bridge container in the agent pod and
+         gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
          the JetStream claims) sits in footprint.yaml beside the rest of the operator's
          workloads, and the generator refuses a golden without it. A footprint missing one
          of those entries would count the stack as zero, so each is required here. */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}
@@ -3880,17 +3890,33 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
         {{- end -}}
       {{- end -}}
     {{- end -}}
-    {{- $spReqCpu = mul $n ($sp.cpuMillisRequest | default 0 | int64) -}}
-    {{- $spLimCpu = mul $n ($sp.cpuMillisLimit | default 0 | int64) -}}
-    {{- $spReqMem = mul $n ($sp.memoryBytesRequest | default 0 | int64) -}}
-    {{- $spLimMem = mul $n ($sp.memoryBytesLimit | default 0 | int64) -}}
+    {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
+    {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
+    {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
+    {{- $spMemLim := $sp.memoryBytesLimit | default 0 | int64 -}}
+    {{- $spEphReq := $sp.ephemeralStorageBytesRequest | default 0 | int64 -}}
+    {{- $spEphLim := $sp.ephemeralStorageBytesLimit | default 0 | int64 -}}
+    {{- if include "kube-agents.gkeAutopilot" . -}}
+      {{- $spCpuReq = max (include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spCpuReq) 250.0)) 250.0) | int64) 250 | int64 -}}
+      {{- $spMemReq = max $spMemReq 536870912 | int64 -}}
+      {{- $memFloor := include "kube-agents.clampInt64" (ceil (divf (mulf (float64 $spCpuReq) 1073741824.0) 1000.0)) | int64 -}}
+      {{- $spMemReq = max $spMemReq $memFloor | int64 -}}
+      {{- $cpuFloor := include "kube-agents.clampInt64" (mulf (ceil (divf (float64 $spMemReq) 1744830464.0)) 250.0) | int64 -}}
+      {{- $spCpuReq = max $spCpuReq $cpuFloor | int64 -}}
+      {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
+      {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
+    {{- end -}}
+    {{- $spReqCpu = mul $n $spCpuReq -}}
+    {{- $spLimCpu = mul $n $spCpuLim -}}
+    {{- $spReqMem = mul $n $spMemReq -}}
+    {{- $spLimMem = mul $n $spMemLim -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
-    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n ($sp.cpuMillisRequest | default 0 | int64))) | int64 -}}
-    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n ($sp.cpuMillisLimit | default 0 | int64))) | int64 -}}
-    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n ($sp.memoryBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n ($sp.memoryBytesLimit | default 0 | int64))) | int64 -}}
-    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n ($sp.ephemeralStorageBytesRequest | default 0 | int64))) | int64 -}}
-    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n ($sp.ephemeralStorageBytesLimit | default 0 | int64))) | int64 -}}
+    {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
+    {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
+    {{- $reqMem = include "kube-agents.satAdd" (dict "a" $reqMem "b" (mul $n $spMemReq)) | int64 -}}
+    {{- $limMem = include "kube-agents.satAdd" (dict "a" $limMem "b" (mul $n $spMemLim)) | int64 -}}
+    {{- $reqEph = include "kube-agents.satAdd" (dict "a" $reqEph "b" (mul $n $spEphReq)) | int64 -}}
+    {{- $limEph = include "kube-agents.satAdd" (dict "a" $limEph "b" (mul $n $spEphLim)) | int64 -}}
   {{- end -}}
   {{- /* The A2A gateway's standby: the operator runs it at two replicas under the
          election (on unless operator.extraEnv sets A2A_GATEWAY_ELECTION to "false"),

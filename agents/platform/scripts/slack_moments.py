@@ -195,6 +195,7 @@ PAIRED_MARKUP = re.compile(
 )
 
 PR_HEADLINE = "I opened PR #{number} in {repo}. It's yours to review."
+PR_MERGED_HEADLINE = "I opened PR #{number} in {repo} and it auto-merged."
 PR_REF = "PR #{number}"
 #: The url in the worker's line, with a "PR" or "PR #412:" already in front of
 #: it, so "Opened PR <url>" reads "Opened PR #412" rather than "Opened PR PR
@@ -217,6 +218,9 @@ PR_SIDE_BAR = _presenter.SIDE_BAR_GREEN
 FILES_CHANGED = "Files changed ↗"
 FILES_PATH = "/files"
 MR_HEADLINE = "I opened merge request !{number} in {repo}. It's yours to review."
+MR_MERGED_HEADLINE = "I opened merge request !{number} in {repo} and it auto-merged."
+#: The forge proposal state that replaces "It's yours to review." with auto-merged wording.
+MERGED_STATE = "merged"
 OPEN_MR = "Open MR ↗"
 MR_REF = "MR !{number}"
 #: Unlike "PR", "merge request" is folded too: "Opened merge request !12: <url>" reads
@@ -512,12 +516,22 @@ def _ref_markup(match: re.Match) -> str:
     return before[: -len(close)] if close and before.endswith(close) else before + close
 
 
-def pr_opened(url: str, repo: str, number: str, line: str) -> tuple[list[dict], str]:
+def pr_headline(url: str, repo: str, number: str, state: str = "") -> str:
+    """Headline for a PR or merge request; notes auto-merge when ``state`` is :data:`MERGED_STATE`."""
+    merge_request = MR_URL.match(url) is not None
+    if isinstance(state, str) and state.strip().lower() == MERGED_STATE:
+        template = MR_MERGED_HEADLINE if merge_request else PR_MERGED_HEADLINE
+    else:
+        template = MR_HEADLINE if merge_request else PR_HEADLINE
+    return template.format(number=number, repo=repo)
+
+
+def pr_opened(url: str, repo: str, number: str, line: str, state: str = "") -> tuple[list[dict], str]:
     """Blocks and fallback text for an opened PR or merge request; ``line`` is the
     worker's, the url shortened."""
     merge_request = MR_URL.match(url) is not None
-    headline_format, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
-    headline = headline_format.format(number=number, repo=repo)
+    _, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
+    headline = pr_headline(url, repo, number, state=state)
     ref = PR_REF_URL.format(url=re.escape(url), tail=PR_URL_TAIL)
     span = re.compile(PR_REF_SPAN.format(lead=lead.format(number=number), ref=ref), re.IGNORECASE)
     shortened = span.sub(lambda m: ref_format.format(number=number) + _ref_markup(m), line)

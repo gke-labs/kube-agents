@@ -198,6 +198,9 @@ type teamsRosterEntry struct {
 type teamsActivity struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
+	// Name is an invoke's name: the one the adapter serves is a message
+	// action's (teams_shortcut.go).
+	Name string `json:"name"`
 	// Timestamp is read for the ingress lag alone and kept raw, so a
 	// timestamp of an unexpected JSON type cannot fail the decode and drop
 	// the turn.
@@ -469,7 +472,7 @@ func teamsStripBotMentions(a *teamsActivity) string {
 
 // classify turns one activity into a turn, or names why it is not one.
 func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
-	if act.Type != teamsActivityMessage {
+	if act.Type != teamsActivityMessage && act.Type != teamsActivityInvoke {
 		return InboundMessage{}, "not a message activity (" + act.Type + ")"
 	}
 	conversation := strings.TrimSpace(act.Conversation.ID)
@@ -488,6 +491,11 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 	kind := sessionKindGroup
 	if strings.EqualFold(act.Conversation.ConversationType, teamsConversationPerson) {
 		kind = sessionKindDM
+	}
+	// A click on the app's message action arrives as an invoke that carries
+	// the picked message (teams_shortcut.go); no other invoke is a turn.
+	if act.Type == teamsActivityInvoke {
+		return a.classifyShortcut(act, conversation, kind)
 	}
 	// A press of a button the adapter drew arrives as a message whose value
 	// is the button's data and whose text is empty (teams_press.go).

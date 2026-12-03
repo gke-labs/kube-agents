@@ -67,8 +67,8 @@ func TestAPI_OversizeAnswerIsRefusedWithTheLimitNamed(t *testing.T) {
 // answer's scrub (scrubAnswer), the chat fold and the result publish scale
 // with the answer: at apiResponseCap's 8 MiB the answer took about 10 s to
 // its terminal under the race detector on an idle machine, and on a loaded
-// runner it outran finalizePublishTimeout, so the task ended with no terminal
-// at all. At 512 KiB the scrub alone, which runs before the publish window
+// runner it outran finalizePublishTimeout, so the task used to end with no
+// terminal at all. At 512 KiB the scrub alone, which runs before the publish window
 // opens, took the terminal to 37 s to 42 s of the tests' 60 s wait with
 // twelve busy loops on four cores, and past it in 1 run of 10.
 // TestAPI_OversizeAnswerIsRefusedWithTheLimitNamed keeps the default cap,
@@ -89,16 +89,19 @@ const (
 )
 
 // An answer of exactly apiResponseCap bytes, folded and published, reaches a
-// terminal. finalizeResult publishes the result chunks and the terminal inside
-// one finalizePublishTimeout window, so on a host slow enough that the chunks
-// use the window, the terminal publish fails too and no terminal arrives
-// until the sweep. This test observes that defect; the at-cap boundary itself
-// is TestAPI_AnswerAtTheCapCompletes, at atCapAnswerBytes.
+// terminal. finalizeResult used to publish the result chunks and the terminal
+// inside one finalizePublishTimeout window, so on a host slow enough that the
+// chunks used the window, the terminal publish failed too and no terminal
+// arrived until the sweep: with twenty-four busy loops on eight cores (load
+// average 57 to 72), 8 of 8 runs had no terminal at fullCapTerminalWait. The
+// terminal now has a window of its own
+// (TestAResultThatSpendsItsWindowStillGetsATerminal), so on such a host the
+// task ends failed, with the result's publish error, rather than with no
+// terminal. The at-cap boundary itself is TestAPI_AnswerAtTheCapCompletes, at
+// atCapAnswerBytes.
 //
-// It runs only with fullCapEnv set. On a loaded host the window, not the
-// wait, decides: with twenty-four busy loops on eight cores (load average 57
-// to 72), 8 of 8 runs had no terminal at fullCapTerminalWait. Set it on an
-// idle host, or to watch the defect.
+// It runs only with fullCapEnv set, on an idle host: it asserts completed,
+// which a result that outruns its window on a loaded one does not reach.
 func TestAPI_AnswerAtTheProductionCapReachesATerminal(t *testing.T) {
 	if os.Getenv(fullCapEnv) == "" {
 		t.Skipf("set %s to run an answer of apiResponseCap bytes to its terminal", fullCapEnv)
@@ -246,5 +249,40 @@ func TestResultPublishFailedReasonIsBounded(t *testing.T) {
 	}
 	if !utf8.ValidString(got) {
 		t.Error("the reason is not valid UTF-8")
+	}
+}
+
+// A result publish that uses its whole window still leaves the task a
+// terminal. finalizeResult used to publish the result chunks and the terminal
+// under one finalizePublishTimeout context, so a result that spent the window
+// (an answer near the cap on a slow pod, a bus that stalls mid-result) left
+// the terminal publish an expired context: the task had no terminal until a
+// restart's sweep wrote one. The hook stands in for that result: it holds
+// until its window ends and reports the window's error, as a publish cut off
+// by the deadline does. The terminal then has to arrive, failed, with the
+// cause. The result window is spentResultWindow here so the hook waits that
+// long, not the default; the terminal's window is the product's.
+func TestAResultThatSpendsItsWindowStillGetsATerminal(t *testing.T) {
+	const spentResultWindow = 100 * time.Millisecond
+	_, url := startServer(t)
+	stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		writeCompletion(w, c.sessionID, "the answer")
+	})
+	startAPIBridgeHooked(t, url, stub, nil, func(b *Bridge) {
+		b.resultWindow = spentResultWindow
+		b.resultPublish = func(ctx context.Context, _ *taskRun, _ string, _ []byte) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}, func(net.Addr) bool { return true })
+	c := gatewayClient(t, url)
+	submitIn(t, c, "task-spentwindow", "ctx-spentwindow", "answer slowly")
+	task := waitTerminal(t, c, "task-spentwindow")
+	if task.State != lib.StateFailed {
+		t.Fatalf("state = %s, want failed: the result did not publish", task.State)
+	}
+	const want = "reason: bus-publish-failed at result - "
+	if reason := terminalReason(t, task); !strings.HasPrefix(reason, want) || !strings.Contains(reason, context.DeadlineExceeded.Error()) {
+		t.Fatalf("reason = %q, want prefix %q and the deadline as the cause", reason, want)
 	}
 }
