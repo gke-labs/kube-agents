@@ -210,6 +210,52 @@ class AgeTest(unittest.TestCase):
         self.assertNotEqual(fp(request("cpu: 120m")), fp(request("cpu: 250m")))
 
 
+class AttemptHeadingAgeTest(unittest.TestCase):
+    HEADING = "## Prior attempts on this task\n### Attempt 1 — completed (cluster-seeded-b, 2026-11-03 11:58, {age})\nnot on seeded-b"
+
+    def card(self, age):
+        return request(json.dumps({"worker_context": self.HEADING.format(age=age)}))
+
+    def test_a_card_polled_sooner_or_later_keys_alike(self):
+        self.assertEqual(fp(self.card("just now")), fp(self.card("1m ago")))
+        self.assertEqual(fp(self.card("1m ago")), fp(self.card("2h ago")))
+        self.assertEqual(norm(self.HEADING.format(age="just now")).splitlines()[1],
+                         "### Attempt 1 — completed (cluster-seeded-b, ⟦TIME_past_within_hour⟧, ⟦ATTEMPTAGE⟧)")
+
+    def test_escaped_line_breaks(self):
+        escaped = r"x\n### Attempt 2 — blocked ((unknown), 2026-11-03 11:58, {})\nwhich cluster?"
+        self.assertEqual(norm(escaped.format("just now")), norm(escaped.format("3m ago")))
+
+    def test_escaped_heading_last_in_a_raw_json_string(self):
+        # A tool result that is not a parseable document holds the card view escaped,
+        # its last line ending at the string's closing quote.
+        raw = r'{{"worker_context": "x\n### Attempt 1 — completed (p, 2026-11-03 11:58, {})"'
+        self.assertEqual(norm(raw.format("just now")), norm(raw.format("3m ago")))
+        self.assertIn("⟦ATTEMPTAGE⟧", norm(raw.format("just now")))
+
+    def test_what_the_heading_says_otherwise_stays_distinct(self):
+        self.assertNotEqual(fp(self.card("just now")), fp(request(json.dumps(
+            {"worker_context": self.HEADING.format(age="just now").replace("completed", "blocked")}))))
+        self.assertNotEqual(fp(self.card("just now")), fp(request(json.dumps(
+            {"worker_context": self.HEADING.format(age="just now").replace("11:58", "02:58")}))))
+
+    def test_an_answer_repeating_the_age_is_not_saved_and_the_token_never_restores(self):
+        for age, value in (("just now", "just now"), ("4m ago", "4m")):
+            mapping = normalizer.normalize_request(self.card(age), NOW).mapping
+            self.assertTrue(mapping.answer_repeats_age(f"attempt 1 finished {age}"), age)
+            self.assertIn(value, mapping.ages)
+            _, missing = mapping.restore("finished ⟦ATTEMPTAGE⟧")
+            self.assertEqual(missing, ["⟦ATTEMPTAGE⟧"])
+
+    def test_near_misses_stay_literal(self):
+        for text in ("I checked just now", "### Attempt 1 — completed (p, 2026-11-03 11:58, just now) and more",
+                     "- t_11111111 — x (2026-11-03 11:58, just now)",
+                     "comment from worker `p` at 2026-11-03 11:58, just now:",
+                     "### Attempt 1 — completed (p, 2026-11-03 11:58, 5s ago)", "### t_11111111 (completed just now)",
+                     "### Attempt 1 — completed (p, 11:58, 2m ago)"):
+            self.assertNotIn("ATTEMPTAGE", norm(text), text)
+
+
 class AgeColumnTest(unittest.TestCase):
     def test_a_line_below_the_header_that_is_not_a_row_keeps_its_text(self):
         # The AGE cell spans columns 60-67; on the JSON line below the table that

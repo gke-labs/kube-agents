@@ -181,6 +181,19 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# A card view's prior-attempt heading (Hermes kanban_db `_ctx_prior_attempts`):
+# `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
+# after the start time is a reading of the clock when the card was polled
+# (`just now` under a minute, then `5m`/`3h`/`2d ago`), and the start time's
+# bucket already says how long ago in equal or coarser steps, so the age becomes one
+# unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
+# Only on that heading line, with real or JSON-escaped line breaks.
+ATTEMPT_HEADING_AGE_RE = re.compile(
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
+    re.MULTILINE,
+)
+ATTEMPT_AGE_PLACEHOLDER = f"{OPEN}ATTEMPTAGE{CLOSE}"
 # Table columns that hold an age: kubectl's `AGE` and `LAST SEEN`, and the
 # `Age` column of `kubectl describe`'s Events table.
 AGE_COLUMN_NAMES = ("AGE", "LAST SEEN", "Age")
@@ -1522,6 +1535,7 @@ class Normalizer:
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
             text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
+        text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)
         text = self.sub_group(COMMENT_ID_TEXT_RE, 3, self.comment_id_number, text)
@@ -1562,6 +1576,11 @@ class Normalizer:
             return whole[: start - base] + fn(m.group(group)) + whole[end - base :]
 
         return pattern.sub(sub, text)
+
+    def attempt_age(self, m: "re.Match[str]") -> str:
+        # Noted as an age, so an answer repeating it is not saved (Mapping.ages).
+        self.mapping.ages.add(m.group(3) or m.group(2))
+        return m.group(1) + ATTEMPT_AGE_PLACEHOLDER + m.group(4)
 
     def age_words(self, m: "re.Match[str]") -> str:
         unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
