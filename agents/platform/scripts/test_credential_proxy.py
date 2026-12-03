@@ -15437,8 +15437,9 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
         self.assertEqual(["agent-token"], self.reviews)
 
     def test_an_audience_that_confers_no_role_is_refused_at_construction(self):
-        # A principal with no role reaches every route (_role_permits): only
-        # NullAuthenticator, behind a private socket, may produce one.
+        # A principal with no role reaches every route only behind
+        # NullAuthenticator, on a private socket (_role_permits); nothing else
+        # may produce one.
         with self.assertRaisesRegex(ValueError, "role"):
             self._authenticator(audience_roles={self.AUDIENCE: ""})
         with self.assertRaisesRegex(ValueError, "role"):
@@ -16518,9 +16519,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
         )
 
     def test_without_the_chat_split_the_broker_refuses_to_start(self):
-        # One audience would confer no role, and a principal with no role
-        # reaches every route; under serviceaccount auth the broker refuses to
-        # start instead, whatever other audiences are set.
+        # One audience would confer no role; under serviceaccount auth the
+        # broker refuses to start instead, whatever other audiences are set.
         base = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
@@ -23179,8 +23179,8 @@ class ScopeAudienceTest(unittest.TestCase):
         self.assertNotIn(credential_proxy.CALLER_ROLE_SCOPE, authenticator.audience_roles.values())
 
     def test_the_scope_audience_without_the_chat_split_starts_nothing(self):
-        # Without the split no caller would have a role, and one with no role
-        # reaches every route; the broker refuses to start instead.
+        # Without the split no caller would have a role; the broker refuses to
+        # start instead.
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_SCOPE_AUDIENCE": "aud-scope"}, clear=True
         ):
