@@ -399,6 +399,16 @@ class FileSearchOrderTest(unittest.TestCase):
         self.assertEqual(fp(file_search(REPO_FILES, order="discovery")),
                          fp(file_search(REPO_FILES[::-1], order="discovery")))
 
+    def test_a_notice_hermes_appended_keeps_the_listing_sorted(self):
+        def with_notice(files, notice="\n\n[Iteration budget: 3 of 90 iterations left.]"):
+            body = file_search(files)
+            body["messages"][-1]["content"] += notice
+            return body
+        self.assertEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES[::-1])))
+        self.assertEqual(fp(with_notice(sorted(REPO_FILES))), fp(with_notice(REPO_FILES[::-1])))
+        self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES, "\n\nanother notice")))
+        self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES[:2])))
+
     def test_a_different_set_of_files_keys_differently(self):
         self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[:2])))
         other = REPO_FILES[:2] + ["/opt/data/scratch/repo/clusters/seeded-a/checkout-gateway.yaml"]

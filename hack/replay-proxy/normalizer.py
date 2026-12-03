@@ -774,6 +774,23 @@ def progress_lines_last(text: str) -> str:
     return LINE_BREAK.join([rest] + progress)
 
 
+def json_document_and_tail(text: str) -> Tuple[Any, Optional[str]]:
+    """A tool result's JSON document and the text Hermes appended after it (None when nothing was).
+
+    (None, None) when `text` does not start with JSON. A notice Hermes appends to
+    a result (the iteration-budget warning, toolguard guidance, its tool-loop
+    warning) makes the whole text unparseable, so the document is decoded alone.
+    """
+    parsed = Normalizer.parse_json_document(text)
+    if parsed is not None:
+        return parsed, None
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError:
+        return None, None
+    return parsed, text.lstrip()[end:]
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -782,14 +799,9 @@ def sorted_skill_listings(text: str) -> str:
     is JSON followed by text: its JSON is sorted and written in canonical form, so two pods'
     copies key alike whichever needed the sort, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text
-        tail = text.lstrip()[end:]
+        return text
     if not isinstance(parsed, dict):
         return text
     moved = False
@@ -816,16 +828,22 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
 
 
 def sorted_file_search(text: str) -> str:
-    """A complete search_files file listing with its `files` sorted; any other text as it is."""
-    parsed = Normalizer.parse_json_document(text)
+    """A complete search_files file listing with its `files` sorted; any other text as it is.
+
+    A listing Hermes appended a notice to is written in canonical form and the
+    notice kept, as sorted_skill_listings does, so two runs' copies key alike.
+    """
+    parsed, tail = json_document_and_tail(text)
     if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
         return text
     files = parsed[SEARCH_FILES_KEY]
     if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
-            and parsed[SEARCH_TOTAL_KEY] == len(files)) or files == sorted(files):
+            and parsed[SEARCH_TOTAL_KEY] == len(files)):
         return text
     parsed[SEARCH_FILES_KEY] = sorted(files)
-    return json.dumps(parsed, ensure_ascii=False)
+    if tail is not None:
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
+    return text if files == parsed[SEARCH_FILES_KEY] else json.dumps(parsed, ensure_ascii=False)
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -951,14 +969,9 @@ def without_similar_files(text: str) -> Tuple[str, List[str]]:
     written in canonical form, with or without a list to drop, so two runs'
     copies key alike, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, []
-        tail = text.lstrip()[end:]
+        return text, []
     error = parsed.get(READ_FILE_ERROR_KEY) if isinstance(parsed, dict) else None
     if not (isinstance(error, str) and error.startswith(READ_FILE_NOT_FOUND_PREFIX)):
         return text, []
@@ -980,14 +993,9 @@ def without_queue_fields(text: str) -> Tuple[str, bool, Any]:
     else it might write is read as a wait. A result Hermes appended a notice to
     is written in canonical form and the notice kept, as without_similar_files does.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, False, None
-        tail = text.lstrip()[end:]
+        return text, False, None
     if not (isinstance(parsed, dict) and all(k in parsed for k in KANBAN_CREATE_RESULT_KEYS)):
         return text, False, None
     held = QUEUED_FIELD in parsed or QUEUE_FIELD in parsed
