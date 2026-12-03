@@ -365,3 +365,23 @@ def test_capture_pods_prefer_the_annotated_pod_then_the_unbound_ones(monkeypatch
     mine = pod("bound-mine", "2026-11-26T10:02:00Z", annotations={idle_reply.SESSION_KEY_ANNOTATION: key})
     items.append(mine)
     assert harness._capture_pods(key) == ["bound-mine"]
+
+
+@pytest.mark.parametrize("route", ["platform", "session"])
+def test_inject_result_records_the_doors_front_door(monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    """A turn whose door reported its front door carries it as a harness entry,
+    which the scorer reads for a case that declares requires_route (#7741)."""
+    monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [])
+    exchange = exchange_of(STRIPPED_PARTS)
+    exchange.fold.route = route
+    result = harness._inject_result(exchange, {})
+    entries = [e for e in result.trajectory if e["name"] == inject.ROUTE_ENTRY]
+    assert entries == [{"name": inject.ROUTE_ENTRY, "args": {"route": route}, "status": "completed"}]
+
+
+def test_inject_result_records_no_front_door_the_door_did_not_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_capture_pods", lambda conversation: [])
+    exchange = exchange_of(STRIPPED_PARTS)
+    exchange.fold.route = ""
+    result = harness._inject_result(exchange, {})
+    assert not [e for e in result.trajectory if e["name"] == inject.ROUTE_ENTRY]

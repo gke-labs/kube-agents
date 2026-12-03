@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Two more ports of the today presenter, beside split_answer's in chat.go,
+// Two more ports of the today presenter, beside split_answer's in answer.go,
 // on the same shared cases (testdata/chat_cases.json):
 //
 //   - clauseCut, slack_presenter.clause_cut: a first sentence too long for

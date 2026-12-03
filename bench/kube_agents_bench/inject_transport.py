@@ -73,6 +73,7 @@ __all__ = [
     "EVENT_ENTRY_POST",
     "EVENT_ENTRY_STATUS",
     "EVENT_ENTRY_TASK",
+    "ROUTE_ENTRY",
     "GRACE_MARGIN_SECONDS",
     "INFRASTRUCTURE_REASONS",
     "INTENTS",
@@ -128,6 +129,12 @@ _log = logging.getLogger("kube_agents_bench.inject_transport")
 INJECT_PATH = "/inject"
 CONVERSATIONS_PATH = "/conversations/"
 CANCEL_SUFFIX = "/cancel"
+# The eval-only route's plant: POST ``CONVERSATIONS_PATH + <key> + PLANT_REPORT_SUFFIX``
+# with ``{"text": ...}`` posts a report into the conversation the way the notify
+# route posts a scheduled report, keeps it under a root task id the gateway
+# mints, and answers with that ``root`` (:mod:`planted_report`). A door without
+# the eval route answers the path as unknown.
+PLANT_REPORT_SUFFIX = "/plant-report"
 
 # The bearer credential the door requires on every request. There is no
 # unauthenticated mode: the gateway refuses to arm the door without a token,
@@ -296,6 +303,13 @@ PROBE_CHILD_ADDRESSEES_KEY = "childAddressees"
 PROBE_ROUTE_KEY = "route"
 PROBE_SESSION_POD_KEY = "sessionPod"
 ROUTE_PLATFORM = "platform"
+ROUTE_SESSION = "session"
+#: The trajectory entry the harness writes for a turn whose door reported its
+#: front door: ``args.route`` is what the door said. devops-bench keeps no
+#: metadata block, so this is how the scorer learns the route a record ran on,
+#: for a case that declares ``requires_route`` (``cases.REQUIRES_ROUTE_KEY``,
+#: #7741). A door that reports no route writes none.
+ROUTE_ENTRY = "harness_door_route"
 # How many child tasks the chain minted, every delegation counted, so two to
 # platform read 2 where ``childAddressees`` names platform once. Sent on every
 # read like the addressees: ``0`` when nothing was delegated, ``null`` for a
@@ -1198,15 +1212,14 @@ class Fold:
         answer carries no tag, so an answer posted as text alone reads as
         ``{}`` even when the window holds other laid-out messages.
 
-        ``{}`` too when the relay delivered nothing and the stream's result
-        was adopted, since no layout was drawn; ``None`` when the answer's
-        posts were rebuilt by the door after a restart (``recovered``), which
-        keeps no chat entry, so the check says it cannot tell rather than
-        fail. A door older than the tag records none, and reads as an answer
-        laid out with none.
+        When the relay's terminal never came and the stream's result was
+        adopted, the tagged entry still answers if the door recorded one (the
+        answer posted before the gateway restarted); ``{}`` when it didn't.
+        ``None`` when the answer's posts were rebuilt by the door after a
+        restart (``recovered``), which keeps no chat entry, so the check says
+        it cannot tell rather than fail. A door older than the tag records
+        none, and reads as an answer laid out with none.
         """
-        if self.stream_result:
-            return {}
         posts = [p for p in self.window_posts if p["messageId"] not in self.edited]
         if any(p.get("recovered") for p in posts):
             return None

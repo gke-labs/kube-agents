@@ -97,7 +97,7 @@ environments:
     branches: [main]
 ```
 
-Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed.
+Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed. Before granting `max_risk` auto-merge, the broker checks every in-scope cluster's GitOps reconcilers (Argo CD `Application`, Flux `Kustomization`, Config Sync `RootSync` and `RepoSync`). Auto-merge is refused if any reconciler outside the resolved cluster or environment syncs a changed path, targets an external cluster, or cannot be read.
 
 ## How a fix is decided
 
@@ -168,8 +168,9 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 3. The broker checks `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`) and `.kube-agents/automation.yaml`
    on the base branch for a matching `max_risk` rule in the verified cluster environment. It also requires
    `disruptiveness: non_disruptive`, `revertability: easy`, `supported: true`, `effective_changes: true`,
-   `stale_base: false`, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
-   guard-check error) on the changed files. When all hold, it records a green
+   and `stale_base: false`. No GitOps reconciler outside the resolved cluster or environment may sync
+   the changed paths, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
+   guard-check error) may match the changed files. When all hold, it records a green
    `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
    `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
    dial allows auto-merge).
@@ -198,6 +199,17 @@ label, so no label there is kube-agents' alone. Under `practice` the label is th
 compare the pull requests that carry it with the ones your team merged. Under `on` your pipeline may
 merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
 mode.
+
+## Unattended merge checks
+
+When an install admin requests auto-merge from the autonomy dial, and periodically while a rule is on, kube-agents checks whether the target branch can merge pull requests unattended:
+
+- It inspects workflow and CI files in the repository (`.github/workflows/*.{yml,yaml}`, `.gitlab-ci.yml`, `.gitlab/**/*.{yml,yaml}`) for a job referencing `kube-agents:auto-merge` or `kube-agents/auto-merge`.
+- On GitHub, it reads the repository's auto-merge setting, classic branch protection, and active branch rulesets to check required approvals, `CODEOWNERS` reviews, and bypass actors.
+
+Reading classic branch protection on GitHub requires `Administration: read`. A stock kube-agents installation keeps only `Contents`, `Pull requests`, and `Issues` (plus GitHub's automatic `Metadata: read`) so upgrades do not fail with HTTP 422 on unapproved permissions. Auto-merge settings, active branch rulesets (required approvals and `CODEOWNERS`), unprotected branches, and repository workflows all work with stock permissions.
+
+On a protected branch without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking workflows and active rulesets. GitHub also strips ruleset `bypass_actors` from read-only tokens, so kube-agents omits the bypass hint unless write access returns it. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables classic branch-protection reads.
 
 ## When an auto-merged fix is still broken
 

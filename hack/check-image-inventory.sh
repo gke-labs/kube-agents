@@ -542,18 +542,19 @@ bus_image_env_refs() {
   image_env_refs "$BUS_IMAGE_ENV_NAME_RE" | sort -u
 }
 
-# Split a reference into repository and tag. The digest, if any, goes first;
-# the tag is then the part after a colon in the final path segment, so a
-# registry port (host:5000/name) is not mistaken for one. ref_pin keeps the
-# digest (tag@sha256:...), because that is the form images.json pins a tag and
-# a digest together with and what the chart's default render must match byte for
-# byte. Three env vars reach that branch: A2A_NATS_IMAGE, A2A_NATS_RELOADER_IMAGE
-# and A2A_NATS_EXPORTER_IMAGE, which the default render carries with their
-# digests (the mirrored render drops them, since `make mirror-images` pushes by
-# tag). images.json pins four more entries as tag@digest — hindsight-api,
-# hindsight-postgresql, busybox and, through tags.env, the Hermes base. busybox
-# and the Hermes base are build-time; the Hindsight pair reaches that branch
-# through the hindsight toggle's default render, digests included.
+# Split a reference into repository and tag. The digest, if any, goes first; the
+# tag is then the part after a colon in the final path segment, so a registry
+# port (host:5000/name) is not mistaken for one. ref_pin keeps the digest
+# (tag@sha256:...), because that is the form images.json pins a tag and a digest
+# together with and what the chart's default render must match byte for byte.
+# Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
+# A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
+# carries with their digests (the mirrored render drops them, since `make
+# mirror-images` pushes by tag). images.json pins four more entries as
+# tag@digest — hindsight-api, hindsight-postgresql, busybox and, through
+# tags.env, the Hermes base. busybox and the Hermes base are build-time; the
+# Hindsight pair reaches that branch through the hindsight toggle's default
+# render, digests included.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in

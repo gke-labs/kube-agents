@@ -17,7 +17,9 @@ repetition's final report under its grading line (`rep N report:`), the
 collector keeps it as `reps[].excerpt`, and the Brief and the run page show
 it beside the grader's reason (builds graded before 2026-09-15 carry none).
 In the same way, a `rep N timing:` line under each grading line carries the
-repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show,
+repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show
+(an `llm_s` the line can also carry, the seconds the model calls of the run's opening
+turn and workers took per `bench/kube_agents_bench/model_time.py`, is not collected),
 and a `rep N shape:` line the shape of the reply it delivered, from which the Nightly
 page shows how many repetitions opened on the answer, the apologies and the answer's
 median length ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md) defines them).

@@ -50,7 +50,10 @@ NAMESPACE_CLAUSE = (
     'NOT (resource.type="k8s_container" AND '
     'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
 )
-OTHER_CLUSTER_CLAUSE = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+OTHER_CLUSTER_CLAUSE = (
+    'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+    ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+)
 CALLER_FILTER = "severity>=ERROR"
 
 

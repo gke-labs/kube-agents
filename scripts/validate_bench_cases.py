@@ -98,6 +98,11 @@ SLACK_LANE_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 # The runner's reader of `scope_exclude:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_EXCLUDE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_exclude.py"
 SCOPE_EXCLUDE_MODULE_NAME = "bench_scope_exclude"
+# The front door a case needs (`requires_route:`, bench/kube_agents_bench/cases.py
+# REQUIRES_ROUTE_KEY and REQUIRED_ROUTES, #7741). Restated rather than imported:
+# this lint runs without the bench package installed.
+REQUIRES_ROUTE_KEY = "requires_route"
+REQUIRED_ROUTES = ("platform", "session")
 # The runner's reader of `scope_hold:` (hack/ci-eval-pr.sh), loaded the same way.
 SCOPE_HOLD_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "scope_hold.py"
 SCOPE_HOLD_MODULE_NAME = "bench_scope_hold"
@@ -305,13 +310,6 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The cluster agent as a dispatched profile diagnosing a fleet fixture
-    # (#3658). Its child runs only where the dispatcher does, which the CI eval
-    # install has since #5394; #5500's follow-up registers it in
-    # hack/eval/nightly-cases.txt, and this entry goes then.
-    "cluster-profile-names-the-oom-kill": (
-        "#5394: needs the AgentProfile dispatcher and profiles.cluster, which the CI eval install gets from #5394"
-    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -443,6 +441,23 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # No fixture yet (#2587): the service-owned-firewall-rules role, a
+    # world-open per-Service rule and a shadowed per-Service health-check
+    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
+    # moves the case to nightly-cases.txt.
+    "networking-service-owned-firewall-rules": (
+        "#2587: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
+        "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
+        "postsubmit fleet reconcile"
+    ),
+    # No fixture yet (#2587): the orphaned-cluster-rule role, two firewall
+    # rules aimed at the node tag of a cluster that does not exist, is not in
+    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
+    # to nightly-cases.txt.
+    "networking-orphaned-cluster-firewall-rule": (
+        "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
+        "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
+    ),
     # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
     # postsubmit fleet reconcile applies health-check-shadowed-partial across
     # the pool projects, after which a follow-up moves it to nightly-cases.txt.
@@ -455,6 +470,14 @@ FIXTURE_NOT_READY = {
     "networking-health-check-shadowed-destination": (
         "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
         "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with a /29
+    # subnet shared to that pool project and three of its addresses held in
+    # it by the pool project (#1865, #2587).
+    "networking-shared-vpc-host-subnet-exhaustion": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the shared-vpc-host-subnet role (a /29 svpc-host-subnet-* with three addresses a pool "
+        "project in scope holds in it)"
     ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
@@ -689,6 +712,15 @@ FIXTURE_NOT_READY = {
         "#2419: needs an install with no forge (a PlatformAgent with no "
         "spec.integration); every CI eval install has a GitHub forge, so no CI tier "
         "can run it; run it by hand against such an install"
+    ),
+    # Needs a project of the scope that owns a shared reservation, which the
+    # evaluation folders' compute.sharedReservationsOwnerProjects denies, and
+    # a consumer project outside the scope (#2588, #1865).
+    "stockout-shared-reservation-consumers": (
+        "#1865: needs a pool project allowed by compute.sharedReservationsOwnerProjects to own "
+        "the shared-reservation-idle role (a SPECIFIC_PROJECTS reservation of 4 idle VMs shared "
+        "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
+        "short-lived reservation, as the case header says"
     ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
@@ -2362,6 +2394,13 @@ def validate_case(
             f"'tool_calls_optional:' {spec['tool_calls_optional']!r} is not a YAML "
             "boolean; write a bare true or false. bench-gate refuses a quoted "
             "value at spec-load time, after the lease"
+        )
+    # The front door a case needs (#7741): bench-gate's loader refuses any
+    # other value after the lease, so catch it here.
+    if REQUIRES_ROUTE_KEY in spec and spec[REQUIRES_ROUTE_KEY] not in REQUIRED_ROUTES:
+        problems.append(
+            f"'{REQUIRES_ROUTE_KEY}:' {spec[REQUIRES_ROUTE_KEY]!r} is not {' or '.join(sorted(REQUIRED_ROUTES))}; "
+            "bench-gate refuses any other value at spec-load time, after the lease"
         )
     if "writes_alone" in spec and not isinstance(spec["writes_alone"], bool):
         problems.append(

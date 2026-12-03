@@ -33,6 +33,10 @@ CASES = {case["name"]: case for case in DOC["cases"]}
 SESSION = CASES["claims-only, signed by the session key"]
 DISPATCHER = CASES["claims-only, signed by the task-signing key"]
 WITH_TARGET = CASES["a target, a requester and interactive, signed by the session key"]
+AT_CEILING = CASES["claims-only, signed by the session key, expiring at the lifetime ceiling"]
+PAST_CEILING = CASES["claims-only, signed by the session key, expiring past the lifetime ceiling"]
+NULL_CLAIMS = {claim: CASES[f"claims-only with a null {claim}, signed by the session key"]
+               for claim in ("target", "trigger", "scheduled_run")}
 
 SESSION_KEYS = task_credential.parse_session_keys(",".join(DOC["session_trusted"]))
 TASK_KEYS = tuple(DOC["task_trusted"])
@@ -68,6 +72,16 @@ class SessionFixtureTest(unittest.TestCase):
         self.assertTrue(SESSION["session_ok"] and DISPATCHER["task_ok"])
         for case in DOC["cases"]:
             self.assertFalse(case["session_ok"] and case["task_ok"], case["name"])
+
+    def test_the_lifetime_ceiling_holds(self):
+        task_credential.verify_session(AT_CEILING["token"], SESSION_KEYS, AT_CEILING["now"], MAX_LIFETIME, SKEW)
+        with self.assertRaisesRegex(task_credential.TaskCredentialError, "ceiling"):
+            task_credential.verify_session(PAST_CEILING["token"], SESSION_KEYS, PAST_CEILING["now"], MAX_LIFETIME, SKEW)
+
+    def test_a_null_target_trigger_or_scheduled_run_is_refused(self):
+        for claim, case in NULL_CLAIMS.items():
+            with self.subTest(claim=claim), self.assertRaisesRegex(task_credential.TaskCredentialError, claim):
+                task_credential.verify_session(case["token"], SESSION_KEYS, case["now"], MAX_LIFETIME, SKEW)
 
     def test_a_shape_verify_accepts_is_refused_for_the_session_rule(self):
         session_as_task_keys = task_credential.verify(WITH_TARGET["token"], SESSION_KEYS.keys, WITH_TARGET["now"], MAX_LIFETIME, SKEW)
@@ -312,6 +326,21 @@ class SessionGateEnvironmentTest(unittest.TestCase):
         gate = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0])
         self.assertEqual(SESSION_KEYS, gate.trusted)
         self.assertEqual(task_credential.DEFAULT_MAX_LIFETIME_SECONDS, gate.max_lifetime)
+
+    def test_a_lowered_lifetime_ceiling_reaches_the_gate(self):
+        # The fixture credential expires 600s after its "now": inside the
+        # default ceiling, past a lowered one of 300s.
+        principal = credential_proxy.Principal(workload=SESSION_SA, role=credential_proxy.CALLER_ROLE_SESSION,
+                                               pod=SESSION_POD, pod_uid=POD_UID)
+        default = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0])
+        default.clock = lambda: SESSION["now"]
+        self.assertIs(principal, default.admit(principal, SESSION["token"]))
+        lowered = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0],
+                             A2A_TASK_CREDENTIAL_MAX_LIFETIME="300s")
+        self.assertEqual(300.0, lowered.max_lifetime)
+        lowered.clock = lambda: SESSION["now"]
+        with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "ceiling"):
+            lowered.admit(principal, SESSION["token"])
 
     def test_no_session_role_is_no_gate(self):
         self.assertIsNone(self.build(drop=("CREDENTIAL_PROXY_SESSION_AUDIENCE",),
