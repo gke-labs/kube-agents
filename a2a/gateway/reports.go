@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -190,6 +191,13 @@ func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedR
 		return lib.PushedReport{Text: text}, seq, ok
 	}
 	root, _ := rec.observedAs(replyTo)
-	text, ok := g.reports.byRoot(rec.Key, root)
+	// A planted root is read from the plant route's own cache alone, so a
+	// report the notify route kept under a planted-shaped root is never
+	// attached as one.
+	cache := &g.reports
+	if strings.HasPrefix(root, plantRootPrefix) {
+		cache = &g.planted
+	}
+	text, ok := cache.byRoot(rec.Key, root)
 	return lib.PushedReport{TaskID: root, Text: text}, 0, ok
 }
