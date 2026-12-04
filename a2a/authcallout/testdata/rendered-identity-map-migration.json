@@ -1,5 +1,5 @@
 {
-  "version": "bc74b1cf3ebaaf94",
+  "version": "0d73ae2fe1856151",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -47,7 +47,10 @@
           "$JS.SNAPSHOT.ACK.DISPATCH_STOPS.>",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.SNAPSHOT.KV_SCHEDULED_REPORTS",
-          "$JS.SNAPSHOT.ACK.KV_SCHEDULED_REPORTS.>"
+          "$JS.SNAPSHOT.ACK.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.SNAPSHOT.KV_SCHEDULE_THREADS",
+          "$JS.SNAPSHOT.ACK.KV_SCHEDULE_THREADS.>"
         ],
         "subscribe": [
           "_INBOX.migrate-stream-3-1.>"

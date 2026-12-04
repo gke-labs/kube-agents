@@ -329,6 +329,14 @@ names the source the flagged line was reached from; the after run reports none. 
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
 
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. The header of the workflow says what a run reports and where.
+
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
 `terraform/modules/` and `terraform/examples/` that has a `tftests/`, against mocked providers, so it

@@ -150,8 +150,11 @@ The rules that keep this safe:
   the key keeps is read: a time inside a timestamp that is itself turned into a how-far-from-now
   token doesn't count, since that token keeps its hour, and neither does one in a value the key
   drops or replaces with a placeholder. Dotted and compact times (`10.42.01`, `1042Z`) aren't
-  read, since they look like version numbers. An answer that names one of these dates isn't
-  saved, since replayed the next day it would carry the wrong date.
+  read, since they look like version numbers. The one exception is a 14-digit UTC stamp
+  (`20261203083630`, what `date -u +%Y%m%d%H%M%S` prints for a branch name) from the hour before
+  the request: it is this run's, so it gets a numbered placeholder and is put back in answers like
+  an identifier; an older or future one stays as written. An answer that names one of these dates
+  isn't saved, since replayed the next day it would carry the wrong date.
   The answer is read for dates in any common shape (`memory/2026-11-04.md`, `20261104`,
   `11/04/2026`, "4 November", "nov-04"), and today's date also counts without the year or by its
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
@@ -357,8 +360,9 @@ inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies, and the hashes in GKE instance group, pod range
-and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay lane. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
+lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the

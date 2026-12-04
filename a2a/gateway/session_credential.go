@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,7 +70,8 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 }
 
 // sessionTurnCredential mints ts's session turn credential and returns it as
-// the part its submission carries, or false and nothing. Every way it mints
+// the part its submission carries, with its jti and expiry for the turn's
+// entry (TaskRef.SessionCredential), or false and nothing. Every way it mints
 // nothing is logged, and the turn runs as before, without the credential.
 //
 // The claims are the turn's task id, the session profile, the requester's
@@ -84,31 +86,31 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 // rotated Secret's new key is used at the next turn and none is kept in the
 // gateway between turns. The token is never logged: the mint is logged by
 // its jti, read back with the key's public half before it is used.
-func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord, ts taskStart, taskID, addressee string, now time.Time) (lib.Part, bool) {
+func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord, ts taskStart, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
 	pod := sessionTurnCredentialPod(rec, addressee)
 	if pod == "" {
 		g.log.Info("no session turn credential: the turn's session pod is started after its submission, so there is no pod UID to bind",
 			"taskId", taskID, "conversation", rec.Key)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	if g.cfg.TaskCredentialMaxLifetimeInvalid != nil {
 		g.log.Error("no session turn credential: the credential lifetime ceiling is unusable",
 			"taskId", taskID, "err", g.cfg.TaskCredentialMaxLifetimeInvalid)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	tier := g.tierOf(ts.Requester)
 	if !capability.IsInteractiveProfileTier(tier) {
 		g.log.Warn("no session turn credential: the requester's tier is not one a person holds", "taskId", taskID, "tier", tier)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	if g.spawner == nil {
 		g.log.Warn("no session turn credential: no spawner to read the session pod's UID", "taskId", taskID, "pod", pod)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	uid, err := g.spawner.SessionPodUID(ctx, pod)
 	if err != nil {
 		g.log.Warn("no session turn credential: the session pod's UID could not be read", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	maxLifetime := g.cfg.TaskCredentialMaxLifetime
 	if maxLifetime <= 0 {
@@ -130,26 +132,26 @@ func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord,
 	})
 	if err != nil {
 		g.log.Error("no session turn credential: the mint failed", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	keys, err := taskcred.ParseSessionKeys(pub)
 	if err != nil {
 		g.log.Error("no session turn credential: the session-signing public key", "taskId", taskID, "err", err)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	back, err := taskcred.VerifySession(token, keys, now, maxLifetime, taskcred.Skew)
 	if err != nil {
 		g.log.Error("no session turn credential: it does not read back", "taskId", taskID, "pod", pod, "err", err)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	part, err := lib.SessionTurnCredentialPart(lib.SessionTurnCredential{Token: token})
 	if err != nil {
 		g.log.Error("no session turn credential: the part could not be built", "taskId", taskID, "err", err)
-		return lib.Part{}, false
+		return lib.Part{}, SessionCredentialRef{}, false
 	}
 	g.log.Info("session turn credential minted", "taskId", taskID, "pod", pod, "podUid", uid,
 		"tier", tier, "jti", back.ID, "expires", back.Expires)
-	return part, true
+	return part, SessionCredentialRef{ID: back.ID, Expires: back.Expires.Unix()}, true
 }
 
 // mintSessionTurnCredential reads the session-signing seed at path, signs c
@@ -177,4 +179,194 @@ func mintSessionTurnCredential(path string, c taskcred.Claims) (token, public st
 		return "", "", err
 	}
 	return token, public, nil
+}
+
+// SessionCredentialRef is the jti and the expiry (Unix seconds) of the
+// session turn credential a turn's submission carried, kept on the turn's
+// entry so its end can be published (publishSessionTurnEnd).
+type SessionCredentialRef struct {
+	ID      string `json:"jti"`
+	Expires int64  `json:"exp"`
+}
+
+// publishSessionTurnEnd publishes the end of taskID's turn, when its
+// submission carried a session turn credential, so the broker refuses that
+// credential from now on though it has not expired (lib.SessionTurnEnd). It
+// runs from logTaskTerminal, the one place every terminal path a task's own
+// end takes is logged, so a turn ending any way publishes. The mark is
+// cleared on the entry once the server has the record
+// (lib.Client.PublishSessionTurnEnd waits for that), so the next record
+// write drops it and a second path to the same end (the heal, then the
+// relay) publishes at most once more, which the broker takes as it took the
+// first. A publish that fails, the bus down included, is logged and the turn
+// ends as it would have; the mark stays, so a later path to the end tries
+// again (another terminal, or the trim, publishTrimmedSessionTurnEnds), and
+// the credential still expires at its turn's deadline.
+func (g *Gateway) publishSessionTurnEnd(rec *SessionRecord, taskID string) {
+	for i := range rec.Tasks {
+		ref := &rec.Tasks[i]
+		if ref.ID != taskID || ref.SessionCredential == nil {
+			continue
+		}
+		cred := *ref.SessionCredential
+		if g.client == nil {
+			g.log.Warn("session turn end not published: no bus client", "taskId", taskID, "jti", cred.ID)
+			return
+		}
+		if err := g.client.PublishSessionTurnEnd(cred.ID, time.Unix(cred.Expires, 0)); err != nil {
+			g.log.Error("session turn end not published; the credential stays good until it expires",
+				"taskId", taskID, "jti", cred.ID, "expires", cred.Expires, "err", err)
+			return
+		}
+		ref.SessionCredential = nil
+		g.log.Info("session turn end published", "taskId", taskID, "jti", cred.ID)
+		return
+	}
+}
+
+// sessionCredentialsHeld is each entry of rec that still holds an
+// unpublished session turn credential, by task id.
+func sessionCredentialsHeld(rec *SessionRecord) map[string]SessionCredentialRef {
+	var held map[string]SessionCredentialRef
+	for _, ref := range rec.Tasks {
+		if ref.SessionCredential == nil {
+			continue
+		}
+		if held == nil {
+			held = map[string]SessionCredentialRef{}
+		}
+		held[ref.ID] = *ref.SessionCredential
+	}
+	return held
+}
+
+// publishTrimmedSessionTurnEnds publishes the end of each turn trimHistory
+// dropped while it still held an unpublished credential, and returns the
+// ids of those whose publish failed. A dropped entry is never live
+// (trimHistory keeps those), so its terminal may never be logged once the
+// record no longer lists it, and without this its credential would last
+// until its turn's deadline. A credential already past its expiry and the
+// skew at now needs no end, and is not published.
+func (g *Gateway) publishTrimmedSessionTurnEnds(held map[string]SessionCredentialRef, dropped []string, now time.Time) map[string]bool {
+	var failed map[string]bool
+	for _, id := range dropped {
+		cred, ok := held[id]
+		if !ok {
+			continue
+		}
+		if time.Unix(cred.Expires, 0).Add(taskcred.Skew).Before(now) {
+			continue
+		}
+		var err error
+		if g.client == nil {
+			err = errors.New("no bus client")
+		} else {
+			err = g.client.PublishSessionTurnEnd(cred.ID, time.Unix(cred.Expires, 0))
+		}
+		if err != nil {
+			g.log.Error("trimmed session turn end not published; the entry is kept so a later trim tries again",
+				"taskId", id, "jti", cred.ID, "expires", cred.Expires, "err", err)
+			if failed == nil {
+				failed = map[string]bool{}
+			}
+			failed[id] = true
+			continue
+		}
+		g.log.Info("trimmed session turn end published", "taskId", id, "jti", cred.ID)
+	}
+	return failed
+}
+
+// keepUnpublished puts back, in their places, the entries trimHistory
+// dropped from untrimmed whose session turn end failed to publish
+// (publishTrimmedSessionTurnEnds), so their marks stay and the next trim
+// tries again, and returns the ids that stay dropped. The history runs over
+// its cap by those entries until then; each leaves at its credential's
+// expiry at the latest.
+func (rec *SessionRecord) keepUnpublished(untrimmed []TaskRef, dropped []string, failed map[string]bool) []string {
+	if len(failed) == 0 {
+		return dropped
+	}
+	kept := make(map[string]bool, len(rec.Tasks))
+	for _, ref := range rec.Tasks {
+		kept[ref.ID] = true
+	}
+	tasks := make([]TaskRef, 0, len(rec.Tasks)+len(failed))
+	for _, ref := range untrimmed {
+		if kept[ref.ID] || failed[ref.ID] {
+			tasks = append(tasks, ref)
+		}
+	}
+	rec.Tasks = tasks
+	stay := make([]string, 0, len(dropped))
+	for _, id := range dropped {
+		if !failed[id] {
+			stay = append(stay, id)
+		}
+	}
+	return stay
+}
+
+// heartbeatsSessionTurnEnds says this gateway publishes the session turn end
+// heartbeat: it has a bus client and the session-signing seed is configured,
+// the one switch without which it never mints a session turn credential
+// (mintsSessionTurnCredential). It runs from RunWith, so only the replica
+// leading the election (or an unelected gateway) publishes, and it stops
+// with the run, on a lost lease included: a standby keeping the broker fresh
+// would hide the leader being cut off.
+func (g *Gateway) heartbeatsSessionTurnEnds() bool {
+	return g.client != nil && g.cfg.SessionSigningSeedFile != ""
+}
+
+// sessionTurnEndHeartbeatFallbackSource names a replica with neither a pod
+// name nor a host name.
+const sessionTurnEndHeartbeatFallbackSource = "gateway"
+
+// sessionTurnEndHeartbeatSource is the heartbeat's source: this replica's
+// pod name, else its host name.
+func (g *Gateway) sessionTurnEndHeartbeatSource() string {
+	if g.cfg.PodName != "" {
+		return g.cfg.PodName
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return sessionTurnEndHeartbeatFallbackSource
+}
+
+// sessionTurnEndHeartbeatLoop publishes the session turn end heartbeat
+// (lib.SessionTurnEndHeartbeat) at once and then every interval until ctx
+// ends, naming this replica and its term (Registry.Epoch). The broker's
+// revocation process refuses every session credential while it hears none,
+// and takes a change of source or term as a gap. A publish that fails is
+// logged when the failures start and when they stop.
+func (g *Gateway) sessionTurnEndHeartbeatLoop(ctx context.Context) {
+	every := g.heartbeatEvery
+	if every <= 0 {
+		every = lib.SessionTurnEndHeartbeatInterval
+	}
+	source := g.sessionTurnEndHeartbeatSource()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	failing := false
+	for {
+		var term uint64
+		if g.reg != nil {
+			term = g.reg.Epoch()
+		}
+		err := g.client.PublishSessionTurnEndHeartbeat(source, term, time.Now())
+		switch {
+		case err != nil && !failing:
+			failing = true
+			g.log.Warn("session turn end heartbeat not published; the broker refuses session credentials while it hears none", "err", err)
+		case err == nil && failing:
+			failing = false
+			g.log.Info("session turn end heartbeat published again")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

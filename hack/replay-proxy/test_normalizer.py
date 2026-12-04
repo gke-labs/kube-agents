@@ -3,7 +3,7 @@
 import calendar
 import json
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest import mock
 
 import normalizer
@@ -1784,6 +1784,81 @@ class LedgerProbeTest(unittest.TestCase):
         self.assertFalse(mapping.answer_repeats_bare_number("updated ledger #2178"))
         bytes_only = normalizer.normalize_request(request(audit_start(2181, after='{"bundleBytes": 2181}')), NOW).mapping
         self.assertEqual(bytes_only.dropped_ledger_numbers, {"2181"}, "only a ledger-shaped mention keys the number")
+
+
+def preflight_and_stamp(stamp):
+    """`gitops_preflight.py --list && date -u +%Y%m%d%H%M%S`'s terminal result: the stamp a branch name gets."""
+    return json.dumps({"output": f"MANAGED: gke-agentic/x-infra\nCONTEXT: none\n{stamp}", "exit_code": 0, "error": None})
+
+
+def stamp_at(when):
+    return datetime.fromtimestamp(when, timezone.utc).strftime("%Y%m%d%H%M%S")
+
+
+class CompactStampTest(unittest.TestCase):
+    RECORDED = stamp_at(NOW - 30)
+    LATER = NOW + 3 * 86400
+    REPLAYED = stamp_at(LATER - 20 * 60)
+
+    def test_this_runs_stamp_keys_alike_on_another_day(self):
+        self.assertEqual(fp(request(preflight_and_stamp(self.RECORDED))),
+                         fp(request(preflight_and_stamp(self.REPLAYED)), now=self.LATER))
+        self.assertIn("CONTEXT: none\\n⟦STAMP_1⟧", norm(preflight_and_stamp(self.RECORDED)))
+
+    def test_after_an_escaped_newline_and_before_a_full_stop(self):
+        self.assertEqual(norm("CONTEXT: none\\n%s\\\"}" % self.RECORDED), "CONTEXT: none\\n⟦STAMP_1⟧\\\"}")
+        self.assertEqual(norm("on branch platform-agent/eval-spent-%s." % self.RECORDED),
+                         "on branch platform-agent/eval-spent-⟦STAMP_1⟧.")
+
+    def test_equal_stamps_share_a_placeholder_and_distinct_ones_stay_distinct(self):
+        other = stamp_at(NOW - 90)
+        self.assertEqual(norm(f"eval-spent-{self.RECORDED} eval-spent-{self.RECORDED} eval-spent-{other}"),
+                         "eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_2⟧")
+        self.assertNotEqual(fp(request(f"{self.RECORDED} {self.RECORDED}")), fp(request(f"{self.RECORDED} {other}")))
+
+    def test_the_answer_is_served_with_this_runs_stamp(self):
+        recorded = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(preflight_and_stamp(self.REPLAYED)), self.LATER).mapping
+        call = json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.RECORDED}"})
+        stored = recorded.apply_to_answer(call)
+        self.assertIn("eval-spent-⟦STAMP_1⟧", stored)
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertFalse(recorded.has_identifier(stored))
+        self.assertEqual(replayed.restore(stored),
+                         (json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.REPLAYED}"}), []))
+
+    def test_the_served_answer_keys_alike_in_the_next_requests_history(self):
+        def body(stamp):
+            return {"model": "m", "messages": [{"role": "user", "content": preflight_and_stamp(stamp)},
+                                               {"role": "assistant", "content": f"Using eval-spent-{stamp}"}]}
+        self.assertEqual(fp(body(self.RECORDED)), fp(body(self.REPLAYED), now=self.LATER))
+
+    def test_an_answer_shortening_or_inventing_a_stamp_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        self.assertTrue(mapping.identifier_left_literal(mapping.apply_to_answer("eval-spent-" + self.RECORDED[:12])))
+        self.assertTrue(mapping.has_identifier(mapping.apply_to_answer("eval-spent-" + stamp_at(NOW - 5))))
+        # The placeholder hides the stamp's day, so restating it in another shape is not saved either.
+        self.assertTrue(mapping.answer_repeats_date(mapping.apply_to_answer("created 2026-11-03")))
+        self.assertTrue(mapping.answer_repeats_date("findings for November 3"))
+        self.assertFalse(mapping.answer_repeats_date("created 2026-11-04"))
+
+    def test_clock_drift_allowance_after_the_request(self):
+        self.assertIn("⟦STAMP_1⟧", norm(stamp_at(NOW + 5)))
+        self.assertEqual(norm(stamp_at(NOW + 15)), stamp_at(NOW + 15))
+
+    def test_stamps_outside_the_hour_before_the_request_stay(self):
+        old = stamp_at(NOW - 61 * 60)
+        for raw in (old, stamp_at(NOW + 5 * 60), "20261131115500", "20261103245500", "2026110311550",
+                    "202611031155001", "v" + self.RECORDED, self.RECORDED + "Z", self.RECORDED + ".500+0200",
+                    self.RECORDED + "-0500", "abc%sdef" % self.RECORDED, "1." + self.RECORDED,
+                    "20261103_115500_791a68", ":" + self.RECORDED, self.RECORDED + ":00", "+" + self.RECORDED,
+                    self.RECORDED + "+0200"):
+            with self.subTest(raw=raw):
+                self.assertNotIn("STAMP", norm(raw))
+        # An old stamp the key kept literal may be repeated by an answer: the key holds it.
+        mapping = normalizer.normalize_request(request(f"migration {old}"), NOW).mapping
+        self.assertFalse(mapping.has_identifier(mapping.apply_to_answer(f"rolled back {old}")))
+        self.assertNotEqual(fp(request(f"migration {old}")), fp(request(f"migration {stamp_at(NOW - 62 * 60)}")))
 
 
 class NestedJsonTest(unittest.TestCase):
