@@ -320,6 +320,41 @@ class StderrOrderTest(unittest.TestCase):
         self.assertEqual(norm(warning), warning)
 
 
+class GcloudProgressLineTest(unittest.TestCase):
+    PROGRESS = "Fetching server config for us-central1-a"
+    CLUSTER = '{\n  "currentMasterVersion": "1.35.8-gke.1975000"\n}'
+    CONFIG = '{\n  "channels": [{"channel": "STABLE", "defaultVersion": "1.35.8-gke.1796000"}]\n}'
+
+    def test_the_progress_line_between_or_after_the_documents_gives_one_key(self):
+        between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        before = self.PROGRESS + "\n" + self.CLUSTER + "\n" + self.CONFIG + "\n"
+        self.assertEqual(norm(between), norm(after))
+        self.assertEqual(norm(before), norm(after))
+        self.assertEqual(norm(json.dumps({"exit_code": 0, "output": between})),
+                         norm(json.dumps({"exit_code": 0, "output": after})))
+
+    def test_the_location_and_the_documents_still_count(self):
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        self.assertNotEqual(norm(after), norm(after.replace("us-central1-a", "us-east1-b")))
+        self.assertNotEqual(norm(self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG),
+                            norm(self.CONFIG + "\n" + self.PROGRESS + "\n" + self.CLUSTER))
+
+    def test_any_other_line_keeps_the_order(self):
+        error = "ERROR: (gcloud.container.get-server-config) PERMISSION_DENIED"
+        for other in (error, "Pod evicted", "42"):
+            between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + other
+            after = self.CLUSTER + "\n" + other + "\n" + self.PROGRESS
+            self.assertNotEqual(norm(between), norm(after), other)
+            self.assertEqual(norm(between), between)
+
+    def test_a_near_miss_line_is_not_moved(self):
+        for line in ("Fetching server config for us-central1-a.", "Fetching server config for US-CENTRAL1",
+                     "Fetching cluster endpoint and auth data.", "  Fetching server config for us-central1-a"):
+            self.assertNotEqual(norm(self.CLUSTER + "\n" + line + "\n" + self.CONFIG),
+                                norm(self.CLUSTER + "\n" + self.CONFIG + "\n" + line), line)
+
+
 def skill_result(references, scripts, **extra):
     """A skill_view result as Hermes writes one (tools/skills_tool.py), with its linked files in the order given."""
     result = {"success": True, "name": "fleet-audit", "tags": ["audit", "fleet"], "related_skills": ["submit-suggestion"],
@@ -808,6 +843,30 @@ class TimeTest(unittest.TestCase):
     def test_ls_l_dates(self):
         self.assertEqual(norm("-rw-r--r-- 1 root root 12 Nov  3 11:40 a.txt"), "-rw-r--r-- 1 root root 12 ⟦TIME_past_within_hour⟧ a.txt")
         self.assertEqual(norm("drwxr-xr-x 2 root root 4096 Jan 15  2025 old"), "drwxr-xr-x 2 root root 4096 ⟦TIME_past_years⟧ old")
+
+    def test_ls_parent_entry_time_keys_alike_however_old(self):
+        listing = "total 28\ndrwxr-xr-x  2 agent agent 4096 Nov  3 11:40 .\ndrwxr-xr-x 15 agent agent 4096 Nov  3 {} ..\n" \
+                  "-rw-------  1 agent agent  708 Nov  3 11:40 kubeconfig.yaml"
+        self.assertEqual(fp(request(listing.format("11:30"))), fp(request(listing.format("06:00"))))
+        self.assertEqual(norm(listing.format("06:00")).split("\n")[2], "drwxr-xr-x 15 agent agent 4096 ⟦TIME_ls_parent⟧ ..")
+
+    def test_ls_lah_parent_entry_time_keys_alike(self):
+        line = "drwxr-xr-x 15 agent agent 4.0K Nov  3 {} .."
+        self.assertEqual(norm(line.format("06:00")), norm(line.format("11:30")))
+
+    def test_ls_parent_entry_time_is_put_back_from_this_request(self):
+        n = normalizer.normalize_request(request("drwxr-xr-x 15 agent agent 4096 Nov  3 06:00 .."), NOW)
+        token = n.mapping.apply_to_answer("parent changed Nov  3 06:00")
+        self.assertEqual(token, "parent changed ⟦TIMEVAL_1⟧")
+        self.assertEqual(n.mapping.restore(token), ("parent changed Nov  3 06:00", []))
+
+    def test_other_ls_entries_keep_their_bucket(self):
+        for line in ("drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 ..old",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .. extra",
+                     "-rw-r--r--  1 agent agent 4096 Nov  3 06:00 ..",
+                     "see ls: Nov  3 06:00 .."):
+            self.assertIn("⟦TIME_past_hours⟧", norm(line), line)
 
     def test_rfc1123_and_openssl_dates(self):
         self.assertEqual(norm("Tue, 03 Nov 2026 10:00:00 +0000"), "⟦TIME_past_hours⟧")
@@ -1609,6 +1668,67 @@ class SpentProposalTest(unittest.TestCase):
         self.assertEqual(replayed.restore(stored), ("git show 141a5bb53467", []))
         self.assertTrue(recorded.identifier_left_literal(recorded.apply_to_answer("git show 3ef98c4")))
         self.assertFalse(recorded.answer_repeats_bare_number("git show 3ef98c4e29cf"))
+
+
+FLEET_REPO = "gke-agentic/kube-agents-evals-9-infra"
+
+
+def audit_start(*probes, listings=2, after='{"issue": null, "mode": "content"}', repo=FLEET_REPO):
+    """audit_report.py `start` output: the label listings, then one read per ledger the report store names."""
+    lines = [f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-list {repo}"] * listings
+    lines += [f"[2026-12-03 02:56:5{i}] [FLEET-AUDIT] forge issue-view {repo} #{n}" for i, n in enumerate(probes)]
+    return json.dumps({"output": "\n".join(lines + [after]), "exit_code": 0, "error": None})
+
+
+class LedgerProbeTest(unittest.TestCase):
+    def test_the_probed_ledgers_key_alike_whatever_their_numbers_and_count(self):
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start(2190)))
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start()))
+        self.assertNotIn("issue-view", json.loads(norm(audit_start(2181)))["output"])
+
+    def test_what_the_probes_found_still_counts(self):
+        found = audit_start(2181, after="[2026-12-03 02:56:51] [FLEET-AUDIT] WARNING: the label listing for "
+                            "audit:compliance-audit left out #2181\n" + '{"issue": 2181}')
+        self.assertNotEqual(norm(found), norm(audit_start(2181)))
+        self.assertNotEqual(norm(found), norm(found.replace("2181", "2190")))
+        unread = audit_start(2181, after=f"[2026-12-03 02:56:51] [FLEET-AUDIT] FAILED: forge issue-view {FLEET_REPO} "
+                             "[unavailable]: refused\n" + '{"issue": null}')
+        self.assertNotEqual(norm(unread), norm(audit_start(2181)))
+
+    def test_other_issue_view_lines_stay(self):
+        for raw in (f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-create {FLEET_REPO}\n"
+                    f"[2026-12-03 02:56:50] [FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view other/repo #2181",
+                    f"forge issue-list {FLEET_REPO}\nforge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181 extra",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO} --state closed\n"
+                    f"[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181"):
+            with self.subTest(raw=raw):
+                self.assertIn("#2181", norm(raw))
+        mixed = norm(f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181\n"
+                     f"[FLEET-AUDIT] forge label-ensure {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2178")
+        self.assertNotIn("#2181", mixed)
+        self.assertIn("#2178", mixed, "only the run straight after the listing goes")
+
+    def test_an_answer_naming_a_dropped_ledger_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(audit_start(2181, 2178)), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181", "2178"})
+        for answer in ("the store named #2181", "vcs.py issue view 2178", "https://github.com/x/y/issues/2181"):
+            with self.subTest(answer=answer):
+                self.assertTrue(mapping.answer_repeats_bare_number(answer))
+                self.assertEqual(mapping.apply_to_answer(answer), answer, "a ledger number is never swapped in")
+        for answer in ("#21810", "12181 bytes", "no open ledger"):
+            with self.subTest(answer=answer):
+                self.assertFalse(mapping.answer_repeats_bare_number(answer))
+
+    def test_a_number_the_rest_of_the_output_keys_stays_allowed(self):
+        found = audit_start(2181, 2178, after="[FLEET-AUDIT] WARNING: the label listing left out #2178\n"
+                            '{"issue": 2178}')
+        mapping = normalizer.normalize_request(request(found), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181"})
+        self.assertFalse(mapping.answer_repeats_bare_number("updated ledger #2178"))
+        bytes_only = normalizer.normalize_request(request(audit_start(2181, after='{"bundleBytes": 2181}')), NOW).mapping
+        self.assertEqual(bytes_only.dropped_ledger_numbers, {"2181"}, "only a ledger-shaped mention keys the number")
 
 
 class NestedJsonTest(unittest.TestCase):

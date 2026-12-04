@@ -137,7 +137,8 @@ The rules that keep this safe:
   they are ("minutes ago", "days ago", "in the future", and so on), and an expired certificate never
   matches a valid one. Anything in the last hour is one token and anything in the next hour
   another, so run-to-run timing jitter (a card read 50 or 70 seconds after it was claimed) doesn't change the
-  key. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
+  key. The time on an `ls -la` line for `..` is one fixed token: it is the parent directory's
+  mtime, which tracks how long the install has been up. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
   05, 2026" line Hermes puts in the system prompt, becomes how many calendar days it is from the
   request's own day instead ("today", "yesterday", "days ago", ...), counted in the time zone
   written after it, so a nightly recorded on Wednesday still matches a presubmit on Thursday. A
@@ -273,6 +274,16 @@ The rules that keep this safe:
   inventory file exists yet") is still served across runs. In the Nov 12 nightlies none of the 300
   answers that came straight after a not-found result talked about a missing file other than by
   naming it.
+- **The fleet audit's ledger probes are dropped from the key.** When `start`'s label listing for
+  the stream's ledger comes back empty, it reads the ledgers the report store remembers, highest
+  first, until one is open and labelled or a read fails, and logs one
+  `[FLEET-AUDIT] forge issue-view <repo> #<n>` line per read. Which
+  numbers, and how many, come from the install's run history. So the run of those lines straight
+  after a `forge issue-list <repo>` line for the same repository keys the same whatever it holds;
+  what the reads found (the `issue` field, the "left out" warning, a failed read) stays. The
+  comment read of a ledger the listing found, when it comes straight after the listing, is
+  dropped too; its number stays keyed through `issue`. An answer that holds a number only those
+  lines held isn't saved.
 - **The eval pool project is an identifier.** Every Prow build leases its own GCP project,
   `kube-agents-evals` or `kube-agents-evals-<n>`, and its name is in 94% of requests (Nov 7 shadow
   data): the Cluster Agent's profile name (`cluster-kube-agents-evals-31-seeded-a-…`), the front
@@ -324,7 +335,7 @@ The rules that keep this safe:
 - **Where a warning line lands doesn't change the key.** The shell tool mixes a command's errors
   and its normal output in whatever order they arrive. So the same `gcloud` command, with the same
   output, put its `WARNING:` line before the JSON in one run and after it in the next, and that one
-  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. The text the agent sees isn't touched.
+  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. gcloud's `Fetching server config for <location>` progress line moves the same way, after the JSON documents of a chained command, when nothing else is in the text. The text the agent sees isn't touched.
 - **A skill's file listing doesn't change the key by its order.** Hermes' `skill_view` result lists the skill's `linked_files` (and, for a missing file, `available_files`) in directory order, which differs from pod to pod, so in a tool message answering a `skill_view` call the key sorts each of those lists, also when Hermes has appended a notice after the result, and leaves every other field, and every other tool's output, in its order. A result too large to send whole, which Hermes cuts to a preview, keeps its order.
 - **The sandbox's kernel version in the system prompt doesn't change the key.** Hermes ends its
   system prompt with a runtime environment block whose `OS: Linux 6.12.105+` line is the kernel of
