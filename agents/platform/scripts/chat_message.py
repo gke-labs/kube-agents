@@ -111,8 +111,8 @@ TRIAGE_OPTION_REPLY = re.compile(r"^apply Option ([A-Z]):")
 TRIAGE_LINK_LABEL = "{label} ↗"
 #: The failure reply's offer, ``slack_ux_failure.OFFER_LABEL``.
 OFFER_LABEL = "Try again"
-#: Opens the line that says, at the end of an answer's detail, a declared step no button can
-#: carry (``slack_moments.refused_step``, or a command word).
+#: Opens the line that says, at the end of an answer's detail, a declared step too long for a
+#: button or holding a bracket (``slack_moments.refused_step``).
 REFUSED_STEP_LEAD = "Next step: "
 
 # --- the gateway's command words (a2a/lib/chattext/commands.go) ----------
@@ -422,10 +422,11 @@ def answer_message(markdown: str) -> dict | None:
     (``slack_moments.visible_text``), since the line is plumbing no surface shows.
     The step it declares (``slack_moments.next_step``) is its one choice, unless
     the answer offers options, which win, or the gateway would read the step as a
-    command, which makes it no choice. A step that can be no button, for that or
-    for its length or characters (``slack_moments.refused_step``), is said in
-    words at the end of the detail instead (:data:`REFUSED_STEP_LEAD`), so the
-    offer is not lost with its line.
+    command, which makes it no choice. A step that can be no button for its
+    length or a bracket (``slack_moments.refused_step``) is said in words at the
+    end of the rest instead (:data:`REFUSED_STEP_LEAD`), so the offer is not lost
+    with its line; a command word is not, since saying it would invite the typed
+    command its button was refused to prevent.
     """
     step = _moments.next_step(markdown)[1]
     refused = _moments.refused_step(markdown)
@@ -445,12 +446,12 @@ def answer_message(markdown: str) -> dict | None:
             fold = {"title": FOLD_TITLE_DEFAULT, "text": folded} if folded else None
             return message(headline=headline, detail=detail, fold=fold, choices=choices)
     choice = _choice(step, next_step=True) if step else None
-    if step and choice is None:
-        refused = step
     choices = [choice] if choice else None
     refused = _line(_button_text(refused))
-    if refused:
+    if refused and not command_word(refused):
         text = f"{text}\n\n{REFUSED_STEP_LEAD}{refused}".strip()
+        if len(text) > FOLD_TEXT_MAX:
+            return None
     if len(text) > DETAIL_MAX:
         return message(headline=headline, fold={"title": FOLD_TITLE_DEFAULT, "text": text}, choices=choices)
     return message(headline=headline, detail=text, choices=choices)

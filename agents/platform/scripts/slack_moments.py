@@ -316,6 +316,11 @@ NEXT_STEP_LINE = re.compile(r"\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]", re.IGNO
 #: What a declared step's label cannot hold: a Slack link or mention, which a button shows as
 #: typed, and the brackets of a second step.
 NEXT_STEP_REFUSED = re.compile(r"[<>|\[\]]")
+#: A link or a mention in a step's label as written: a markdown link's ``](``, or Slack's
+#: ``<``, ``>`` or ``|``. A step that holds one is neither a button nor said in words.
+STEP_LINKED = re.compile(r"\]\(|[<>|]")
+#: A label's innermost bracketed run, such as the scrub's ``[redacted]``.
+BRACKETED_RUN = re.compile(r"\[[^\[\]]*\]")
 
 
 def opened_pr(
@@ -1017,8 +1022,8 @@ def next_step(text: str) -> tuple[str, str]:
     including a second ``[next: ...]`` line anywhere, declares none and leaves
     the text as written.
     """
-    label = _declared_step(text)
-    if not label or len(label) > _presenter.BUTTON_TEXT_MAX or NEXT_STEP_REFUSED.search(label):
+    label, linked = _declared_step(text)
+    if not label or linked or len(label) > _presenter.BUTTON_TEXT_MAX or NEXT_STEP_REFUSED.search(label):
         return text, ""
     return "\n".join((text or "").rstrip().split("\n")[:-1]).rstrip(), label
 
@@ -1026,24 +1031,31 @@ def next_step(text: str) -> tuple[str, str]:
 def refused_step(text: str) -> str:
     """The label of the one step ``text`` declares when :func:`next_step` refuses it for its
     length or for a bracket (a scrubbed ``[redacted]`` in it, say), so a layout can still say it
-    in words; ``""`` when it declares none, when :func:`next_step` takes it, or when it holds a
-    link or a mention (``<``, ``>`` or ``|``), which no layout says."""
-    label = _declared_step(text)
-    if not label or any(c in label for c in "<>|"):
+    in words; ``""`` when it declares none, when :func:`next_step` takes it, when it holds a
+    link or a mention, which no layout says, or when nothing but its bracketed runs holds a letter
+    or digit (``[next: [redacted]]``)."""
+    label, linked = _declared_step(text)
+    if not label or linked:
         return ""
     if len(label) <= _presenter.BUTTON_TEXT_MAX and not NEXT_STEP_REFUSED.search(label):
+        return ""
+    if not any(c.isalnum() for c in BRACKETED_RUN.sub("", label)):
         return ""
     return label
 
 
-def _declared_step(text: str) -> str:
-    """The label of the one step line ``text`` ends on, made plain (``slack_presenter._plain``)
-    with its blanks collapsed; ``""`` when the last line is no step line, another line is one, or
-    the label holds no letter or digit."""
+def _declared_step(text: str) -> tuple[str, bool]:
+    """``(label, linked)`` for the one step line ``text`` ends on: the label made plain
+    (``slack_presenter._plain``) with its blanks collapsed, and whether the label as written holds
+    a link or a mention (:data:`STEP_LINKED`), read before ``_plain`` can drop a markdown link's
+    url. ``("", False)`` when the last line is no step line, another line is one, or the label
+    holds no letter or digit."""
     lines = (text or "").rstrip().split("\n")
     # Each line is trimmed as the whole answer is, so no step line hides behind a "\r" or other space.
     match = NEXT_STEP_LINE.fullmatch(lines[-1].strip())
     if match is None or any(_step_shaped(line) for line in lines[:-1]):
-        return ""
+        return "", False
     label = " ".join(_presenter._plain(match.group(1)).split())
-    return label if any(c.isalnum() for c in label) else ""
+    if not any(c.isalnum() for c in label):
+        return "", False
+    return label, STEP_LINKED.search(match.group(1)) is not None

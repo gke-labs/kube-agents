@@ -998,6 +998,13 @@ class NextStepTest(unittest.TestCase):
                 self.assertEqual(m.next_step(f"Up.\n\n{line}"), (f"Up.\n\n{line}", ""))
         self.assertEqual(m.refused_step("Up.\n\n[next: rotate [redacted]]"), "rotate [redacted]")
 
+    def test_a_markdown_link_in_a_label_is_no_button(self):
+        for text in ("Up.\n[next: open [the runbook](https://x.example/r)]", "Up.\n[next: [link](https://x/?q=<@U1>)]"):
+            with self.subTest(text=text):
+                self.assertEqual(m.next_step(text), (text, ""))
+                self.assertEqual(m.refused_step(text), "")
+                self.assertEqual(m.visible_text(text), "Up.")
+
     def test_two_steps_or_a_deeper_bracket_on_one_line_are_no_step_line(self):
         for line in ("[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]", "[next: a] b]"):
             with self.subTest(line=line):
@@ -1015,6 +1022,8 @@ class NextStepTest(unittest.TestCase):
             "Up.\n[next: a [x]]\n[next: b [y]]",  # two steps
             "Up.\n[next: [**]]",  # no letter or digit
             "Up.\n[next: [x]]\nAnything else?",  # not the last line
+            "Up.\n[next: [redacted]]",  # nothing but a redacted value
+            "Up.\n[next: open [the runbook](https://x.example/r) " + "x" * 80 + "]",  # a link
         ):
             with self.subTest(text=text):
                 self.assertEqual(m.refused_step(text), "")

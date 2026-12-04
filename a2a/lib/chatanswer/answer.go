@@ -49,8 +49,8 @@ const (
 	abbreviationTail = 16
 	// codeHold wraps a held code span's index (CODE_PLACEHOLDER's NULs).
 	codeHold = "\x00"
-	// refusedStepLead opens the line that says a step no button can carry
-	// (chat_message.REFUSED_STEP_LEAD).
+	// refusedStepLead opens the line that says a step too long for a button
+	// or holding a bracket (chat_message.REFUSED_STEP_LEAD).
 	refusedStepLead = "Next step: "
 )
 
@@ -100,9 +100,11 @@ func pyStrip(s string) string { return strings.TrimFunc(s, isPySpace) }
 // cap. An answer is laid out without any step-shaped line at its end
 // (visibleText), and the step it declares (nextStep) is its one choice,
 // unless it offers options, which win, or the gateway would act on the step
-// as a command, which makes it no choice. A step that can be no button, for
-// that or for its length or characters (refusedStep), is said in words at
-// the end of the detail instead, so the offer is not lost with its line.
+// as a command, which makes it no choice. A step that can be no button for
+// its length or a bracket (refusedStep) is said in words at the end of the
+// rest instead, so the offer is not lost with its line; a command word is
+// not, since saying it would invite the typed command its button was
+// refused to prevent.
 func answerChat(answer string) (chatmsg.Message, bool) {
 	_, step := nextStep(answer)
 	refused := refusedStep(answer)
@@ -122,13 +124,10 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 	// characters go first (chatmsg.ButtonText), so the label shows what a
 	// click sends and the command check reads that.
 	step = strings.Join(strings.Fields(chatmsg.ButtonText(step)), " ")
-	if step != "" && chattext.IsCommand(step) {
-		refused, step = step, ""
-	}
-	if step != "" {
+	if step != "" && !chattext.IsCommand(step) {
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
 	}
-	if refused = strings.Join(strings.Fields(chatmsg.ButtonText(refused)), " "); refused != "" {
+	if refused = strings.Join(strings.Fields(chatmsg.ButtonText(refused)), " "); refused != "" && !chattext.IsCommand(refused) {
 		rest = pyStrip(rest + "\n\n" + refusedStepLead + refused)
 	}
 	switch n := runeLen(rest); {

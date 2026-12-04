@@ -195,6 +195,7 @@ func TestHeldStepTail(t *testing.T) {
 		"Up.\n\n[next: rotate [redacted]":  {"Up.\n\n", "[next: rotate [redacted]"},
 		"Up.\n\n[next: rotate [redacted]]": {"Up.\n\n", "[next: rotate [redacted]]"},
 		"Up.\n\n[next: a] b":               {"Up.\n\n[next: a] b", ""},
+		"Up.\n\n[next: a] [b":              {"Up.\n\n[next: a] [b", ""},
 		"Up. [next":                        {"Up. [next", ""},
 		"Up.\n":                            {"Up.\n", ""},
 		"Up.":                              {"Up.", ""},
@@ -282,6 +283,11 @@ func TestARedactedStepIsAStepLineItsLabelRefuses(t *testing.T) {
 			t.Errorf("nextStep(%q) = (%q, %q), want none", answer, rest, step)
 		}
 	}
+	for _, answer := range []string{"Up.\n[next: open [the runbook](https://x.example/r)]", "Up.\n[next: [link](https://x/?q=<@U1>)]"} {
+		if rest, step := nextStep(answer); rest != answer || step != "" {
+			t.Errorf("nextStep(%q) = (%q, %q), want none: a link is no button", answer, rest, step)
+		}
+	}
 	for _, line := range []string{"[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]", "[next: a] b]"} {
 		answer := "Up.\n" + line
 		if got := visibleText(answer); got != answer {
@@ -299,6 +305,8 @@ func TestARedactedStepIsAStepLineItsLabelRefuses(t *testing.T) {
 		"Up.\n[next: a [x]]\n[next: b [y]]":  "",
 		"Up.\n[next: [**]]":                  "",
 		"Up.\n[next: [x]]\nAnything else?":   "",
+		"Up.\n[next: [redacted]]":            "",
+		"Up.\n[next: open [the runbook](https://x.example/r) " + long + "]": "",
 	} {
 		if got := refusedStep(answer); got != want {
 			t.Errorf("refusedStep(%q) = %q, want %q", answer, got, want)

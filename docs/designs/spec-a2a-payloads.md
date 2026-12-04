@@ -1136,8 +1136,10 @@ declares its one next step on a last line of its own, `[next: <label>]`, carries
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
-would read as a command, is no choice, and its words close the layout's rest as
-`Next step: <label>` instead, unless they hold a link or a mention; the line is plumbing, so the text fallback
+would read as a command, is no choice; one refused for its length or a bracket closes the
+layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
+it holds a link or a mention or the answer offers options, and a command word is never said, so
+the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback
 leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask
