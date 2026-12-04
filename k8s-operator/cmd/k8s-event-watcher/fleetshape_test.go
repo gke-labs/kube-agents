@@ -28,7 +28,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	container "google.golang.org/api/container/v1"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/clusterprofiles"
@@ -388,7 +387,7 @@ func TestClusterSet_ClustersListsTheRunningSetInProfileOrder(t *testing.T) {
 	if len(got) != 2 || got[0].Profile != "cluster-a" || got[1].Profile != "cluster-b" {
 		t.Errorf("clusters() = %v; want cluster-a then cluster-b", identities(got))
 	}
-	var _ kubernetes.Interface = got[0].Client
+	var _ clusterClient = got[0].Client
 	s.stop("cluster-a")
 	if got := s.clusters(); len(got) != 1 || got[0].Profile != "cluster-b" {
 		t.Errorf("after stopping cluster-a, clusters() = %v; want cluster-b alone", identities(got))
