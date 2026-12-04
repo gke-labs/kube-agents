@@ -1134,7 +1134,10 @@ option's label and first sentence (when every option has one) and the question a
 by the rule `slack_moments.answer_choices` applied on the Hermes Slack platform; an answer that instead
 declares its one next step on a last line of its own, `[next: <label>]`, carries that
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
-and `fold`, by `slack_moments.next_step`'s rule; the line is plumbing, so the text fallback
+and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
+bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
+would read as a command, is no choice, and its words close the layout's rest as
+`Next step: <label>` instead, unless they hold a link or a mention; the line is plumbing, so the text fallback
 leaves it out too (`slack_moments.visible_text`, `chatanswer.VisibleText`), and a renderer
 without buttons shows the answer alone),
 the prompt's `mark.ask` on each `progress` heartbeat (the gateway draws the same kind on the ask

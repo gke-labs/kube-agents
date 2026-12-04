@@ -105,8 +105,10 @@ var (
 var (
 	// nextStepLine is NEXT_STEP_LINE, matched against a whole line, and
 	// nextStepRefused is NEXT_STEP_REFUSED: what a declared step's label
-	// cannot hold.
-	nextStepLine    = regexp.MustCompile(`(?i)^\[next:([^\]\n]*)\]$`)
+	// cannot hold. A label may hold bracketed runs one deep, such as the
+	// scrub's "[redacted]", so the line still reads as a step (one the label
+	// rule then refuses); two steps on one line do not.
+	nextStepLine    = regexp.MustCompile(`(?i)^\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]$`)
 	nextStepRefused = regexp.MustCompile(`[<>|\[\]]`)
 )
 
@@ -713,10 +715,29 @@ func heldStepTail(text string) (string, string) {
 	if last == "" {
 		return text, ""
 	}
-	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) {
+	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && bracketsOpen(last)) {
 		return text[:cut], text[cut:]
 	}
 	return text, ""
+}
+
+// bracketsOpen is whether line, read left to right, ends with a "[" not yet
+// closed: an open step line, including one whose label has an inner
+// bracketed run ("[next: rotate [redacted]" still waits for its last "]").
+func bracketsOpen(line string) bool {
+	depth := 0
+	for _, r := range line {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			if depth == 0 {
+				return false
+			}
+			depth--
+		}
+	}
+	return depth > 0
 }
 
 // stepShaped is slack_moments._step_shaped: whether line, trimmed as the
@@ -752,20 +773,46 @@ func visibleOr(answer string) string {
 // line anywhere, declares none, and the answer is returned as written with
 // an empty label.
 func nextStep(answer string) (string, string) {
+	label, ok := declaredStep(answer)
+	if !ok || runeLen(label) > buttonTextMax || nextStepRefused.MatchString(label) {
+		return answer, ""
+	}
+	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
+	return strings.TrimRightFunc(strings.Join(lines[:len(lines)-1], "\n"), isPySpace), label
+}
+
+// refusedStep is slack_moments.refused_step: the label of the one step an
+// answer declares when nextStep refuses it for its length or for a bracket
+// (a scrubbed "[redacted]" in it, say), so the layout can still say it in
+// words; empty when the answer declares none, when nextStep takes it, or
+// when it holds a link or a mention ("<", ">" or "|"), which no layout says.
+func refusedStep(answer string) string {
+	label, ok := declaredStep(answer)
+	if !ok || strings.ContainsAny(label, "<>|") ||
+		(runeLen(label) <= buttonTextMax && !nextStepRefused.MatchString(label)) {
+		return ""
+	}
+	return label
+}
+
+// declaredStep is slack_moments._declared_step: the label of the one step
+// line an answer ends on, made plain (plainLine) with its spaces collapsed;
+// false when the last line is no step line, when another line is one, or
+// when the label holds no letter or digit.
+func declaredStep(answer string) (string, bool) {
 	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
 	m := nextStepLine.FindStringSubmatch(pyStrip(lines[len(lines)-1]))
 	if m == nil {
-		return answer, ""
+		return "", false
 	}
 	for _, line := range lines[:len(lines)-1] {
 		if stepShaped(line) {
-			return answer, ""
+			return "", false
 		}
 	}
 	label := strings.Join(strings.FieldsFunc(plainLine(m[1]), isPySpace), " ")
-	if runeLen(label) > buttonTextMax || nextStepRefused.MatchString(label) ||
-		strings.IndexFunc(label, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) < 0 {
-		return answer, ""
+	if strings.IndexFunc(label, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) < 0 {
+		return "", false
 	}
-	return strings.TrimRightFunc(strings.Join(lines[:len(lines)-1], "\n"), isPySpace), label
+	return label, true
 }

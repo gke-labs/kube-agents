@@ -1228,7 +1228,8 @@
       "in": "seeded-c is behind.\n\n[next: upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade seeded-c]",
       "chat": {
         "schema": "kube-agents.chat/v1",
-        "headline": "seeded-c is behind."
+        "headline": "seeded-c is behind.",
+        "detail": "Next step: upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade upgrade seeded-c"
       }
     },
     {
@@ -1270,14 +1271,16 @@
       "in": "The upgrade is running.\n\n[next: stop]",
       "chat": {
         "schema": "kube-agents.chat/v1",
-        "headline": "The upgrade is running."
+        "headline": "The upgrade is running.",
+        "detail": "Next step: stop"
       }
     },
     {
       "in": "The upgrade is running.\n\n[next: what's happening?]",
       "chat": {
         "schema": "kube-agents.chat/v1",
-        "headline": "The upgrade is running."
+        "headline": "The upgrade is running.",
+        "detail": "Next step: what's happening?"
       }
     },
     {
@@ -1392,6 +1395,38 @@
     {
       "in": "```\nkubectl get nodes\n```\n\n[next: check seeded-a]",
       "chat": null
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: rotate [redacted]]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "Next step: rotate [redacted]"
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: rotate the [redacted] key, then restart [redacted]]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "Next step: rotate the [redacted] key, then restart [redacted]"
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[next: upgrade plan for seeded-c] or [next: check seeded-b]",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "[next: upgrade plan for seeded-c] or [next: check seeded-b]"
+      }
+    },
+    {
+      "in": "seeded-c is behind.\n\n[NEXT: rotate [redacted]]\r\n",
+      "chat": {
+        "schema": "kube-agents.chat/v1",
+        "headline": "seeded-c is behind.",
+        "detail": "Next step: rotate [redacted]"
+      }
     }
   ]
 }
