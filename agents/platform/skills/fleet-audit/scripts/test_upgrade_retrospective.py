@@ -7399,3 +7399,196 @@ class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterReviewMergeTest(unittest.TestCase):
+    """Profile work (#5620): each cluster child reviews its one cluster over
+    the parent's slice of the state (`cluster_review`), and the parent runs
+    the collector again with its reads answered from the records
+    (`merge_reviews`). The merge must be the run that reads; a record that is
+    changed, cut, misnamed, over the cap or made over another slice is that
+    cluster's gap, its ledger entry and guards kept."""
+
+    VOLATILE = ("refused_reviews",)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        self.env.start()
+        self.err = redirect_stderr(io.StringIO())
+        self.err.__enter__()
+
+    def tearDown(self):
+        self.err.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def state(self):
+        ledger = ur.load_json(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        guards = ur.load_json(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        return ledger, guards
+
+    def results(self, fleet_factory, now, targets=(SEEDED, GEMMA)):
+        ledger, guards = self.state()
+        flags = ur.run_flags(args())
+        out = []
+        for target in targets:
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            body = ur.cluster_review(target, text, run=fleet_factory(), now=now, session_factory=FakeSession)
+            out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
+        return out
+
+    def both(self, fleet_factory, now):
+        direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
+        merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
+        return direct, merged
+
+    def comparable(self, result):
+        return {k: v for k, v in result.items() if k not in self.VOLATILE}
+
+    def test_a_first_run_from_records_is_the_run_that_reads(self):
+        direct, merged = self.both(FakeFleet, NOW)
+        self.assertTrue(direct["reviews"], "the fleet must have reviews for this to mean anything")
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_later_run_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        direct, merged = self.both(FakeFleet, later)
+        self.assertTrue(direct["unchanged"] or direct["reviews"])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+
+        def upgraded():
+            clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+            clusters[1]["currentMasterVersion"] = "1.36.4-gke.1247000"
+            return FakeFleet(clusters=clusters)
+
+        direct, merged = self.both(upgraded, later)
+        self.assertIn(GEMMA, [r["cluster"] for r in direct["reviews"]])
+        self.assertIn(SEEDED, [u["cluster"] for u in direct["unchanged"]])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_each_record_fits_a_childs_result(self):
+        for _, text in self.results(FakeFleet, NOW):
+            line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            self.assertNotIn("clusterCaCertificate", line)
+            self.assertNotIn('"error":"the review is', line)
+
+    def test_each_slice_fits_a_delegate_task(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        for target in (SEEDED, GEMMA):
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+            self.assertLess(len(text.encode()), ur.STATE_SLICE_MAX_BYTES, target)
+
+    def merged_with(self, results, now=NOW):
+        return ur.merge_reviews(args(dry_run=True), results, now=now)
+
+    def assert_held(self, merged, target, reason):
+        self.assertIn(target, merged["refused_reviews"])
+        self.assertIn(reason, merged["refused_reviews"][target])
+        self.assertNotIn(target, [r["cluster"] for r in merged["reviews"]])
+        self.assertTrue(any(target in line for line in merged["failed_reads"]), merged["failed_reads"])
+
+    def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
+        good = self.results(FakeFleet, NOW)
+        bad_line = good[1][1].replace('"REGULAR"', '"RAPID"')
+        cases = {
+            "changed": ((GEMMA, bad_line), "digest"),
+            "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
+            "missing": ((GEMMA, "I could not reach it."), "no review"),
+            "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
+            "two reviews": ((GEMMA, good[1][1] + good[1][1]), "2 reviews"),
+        }
+        for name, (pair, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair])
+                self.assert_held(merged, GEMMA, reason)
+                self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_record_over_another_slice_is_refused(self):
+        stale = self.results(FakeFleet, NOW)
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        merged = self.merged_with(stale, now=NOW + timedelta(days=7))
+        self.assert_held(merged, SEEDED, "another state slice")
+
+    def test_a_held_cluster_keeps_its_ledger_entry_and_guards(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        with mock.patch.dict(os.environ, {}):
+            merged = ur.merge_reviews(args(), [good[0], (GEMMA, "no record")], now=later)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        after, after_guards = self.state()
+        self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
+        self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
+
+    def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": 1, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": "x" * ur.CLUSTER_REVIEW_MAX_BYTES}}, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("over the", reason)
+
+    def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
+        ledger, guards = ur.empty_ledger(), ur.empty_guards()
+        flags = ur.run_flags(args())
+        other = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, flags))
+        body = ur.cluster_review(SEEDED, other, run=FakeFleet(), now=NOW)
+        self.assertIn("not " + SEEDED, body["error"])
+        widened = ur.state_slice(SEEDED, ledger, guards, flags)
+        widened["guards"]["guards"] = [{"cluster": GEMMA, "id": "g"}]
+        body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
+        self.assertIn("another cluster", body["error"])
+
+    def test_the_parent_runs_no_command(self):
+        results = self.results(FakeFleet, NOW)
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with mock.patch.object(ur, "default_run", no_commands):
+            merged = self.merged_with(results)
+        self.assertEqual(merged["refused_reviews"], {})
+
+    def test_the_cli_round_trips_slices_reviews_and_the_merge(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
+        slices = dict(line.split(" ", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
+        pairs = []
+        for target in (SEEDED, GEMMA):
+            slice_path = self.home / f"slice-{target.replace('/', '_')}"
+            slice_path.write_text("the parent's slice:\n" + slices[target] + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", str(slice_path)]), 0)
+            result_path = self.home / f"result-{target.replace('/', '_')}"
+            result_path.write_text(out.getvalue())
+            pairs.append(f"{target}={result_path}")
+        out = io.StringIO()
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertIn("unchanged", out.getvalue().lower())
+
+    def test_the_cli_refuses_a_malformed_pair_or_a_stray_slice_file(self):
+        for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
