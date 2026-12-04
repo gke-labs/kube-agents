@@ -63,6 +63,21 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "tokens: ['[redacted]', 'other']",
 		},
 		{
+			name: "rest closed by a backtick",
+			in:   "run with `xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN` set",
+			want: "run with `[redacted]` set",
+		},
+		{
+			name: "rest closed by a bracket",
+			in:   "the bot [xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN] is set",
+			want: "the bot [[redacted]] is set",
+		},
+		{
+			name: "rest closed by a parenthesis",
+			in:   "(token xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN)",
+			want: "(token [redacted])",
+		},
+		{
 			name: "fine-grained GitHub token wrapped at an underscore",
 			in:   "token github_pat_11SYNTHETIC0123_\nabcdefghijklmnopQRSTUV",
 			want: "token [redacted]",
@@ -229,6 +244,14 @@ func TestScrubKeepsTheKeyOnTheLineAfterATokenEndingInAJoiner(t *testing.T) {
 		"API_TOKEN := hunter2-synthetic",
 		`secret_token => "hunter2-synthetic"`,
 		"mysql-client-8 -phunter2-synthetic",
+		// A key whose opening mark is missing or on the line before: a
+		// closing mark, then the separator.
+		`password": "hunter2-synthetic"`,
+		`password': 'hunter2-synthetic'`,
+		"api_key`: `hunter2-synthetic`",
+		"password**: hunter2-synthetic",
+		`DB_PASSWORD"="hunter2-synthetic"`,
+		`password" : "hunter2-synthetic"`,
 	} {
 		for _, lead := range []string{"api_key = ", "token: ", "key "} {
 			in := lead + tok + "\n" + next

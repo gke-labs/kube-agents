@@ -537,8 +537,9 @@ const wrappedTokenEnds = "\"'`*)]}>"
 // the line's end or a closing character (wrappedTokenEnds). A whole token
 // may end in a joiner itself (a base64url value does about one time in
 // 32), so a run followed by anything else is the answer's own next line and
-// is not taken: a key with its separator after it, close or spaced
-// ("client_secret = ..."), whose value the key rules then judge; a sentence;
+// is not taken: a key with its separator after it, close, spaced or past a
+// closing mark ("client_secret = ...", `password": ...`), whose value the
+// key rules then judge; a sentence;
 // a command; a URL; a list item. A value wrapped in the middle of a
 // sentence keeps its rest, as before this rule.
 func wrappedTokenRedacted(s string, m []int) bool {
@@ -546,7 +547,18 @@ func wrappedTokenRedacted(s string, m []int) bool {
 		return false
 	}
 	rest := s[m[1]:]
-	return rest == "" || rest[0] == '\n' || rest[0] == '\r' || strings.IndexByte(wrappedTokenEnds, rest[0]) >= 0
+	if rest == "" || rest[0] == '\n' || rest[0] == '\r' {
+		return true
+	}
+	if strings.IndexByte(wrappedTokenEnds, rest[0]) < 0 {
+		return false
+	}
+	// A closer then a separator is a key whose opening mark is missing or
+	// on the line before ("password": ..., api_key`: ...): taking the run
+	// would hide the value from the key rules.
+	after := strings.TrimLeft(rest, wrappedTokenEnds)
+	after = strings.TrimLeft(after, " \t")
+	return after == "" || (after[0] != ':' && after[0] != '=')
 }
 
 // scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
