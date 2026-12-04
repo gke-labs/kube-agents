@@ -37,11 +37,11 @@ establishes. Everything after that point is idempotent.
 
 ## Images
 
-A plugin image is built on `busybox:musl` (pinned by immutable multi-arch digest in `images.json`)
-plus a COPY of the plugin files. The `busybox:musl` base provides a minimal userland (`/bin/sh`,
+A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`)
+plus a COPY of the plugin files. The Debian base provides the userland (`/bin/sh`,
 `cp`, `ls`) required by the staging init container on clusters where native `ImageVolumeSource`
 is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts). The
-builder (Docker, or crane appending the plugin directory layer onto `busybox:musl` to create a
+builder (Docker, or crane appending the plugin directory layer onto `debian:trixie-slim` to create a
 dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
 installers. Nothing here submits a Cloud Build: that needs the API, the billing and a credential
 Cloud Build will accept for quota, none of which a laptop reliably has, and the installers have to
@@ -160,7 +160,7 @@ renders an `AgentPlugin`, a `Dockerfile` over the files the agent loads, and an
   `<plugin>:<skill>` and does not resolve anywhere else. See
   [the AgentPlugin CRD reference](../docs/site/src/content/docs/operator/agentplugin-crd.md).
 - **`make images-check` fences the `Dockerfile`.** After comment and blank lines it must be
-  exactly `FROM <the busybox reference images.json pins>` and `COPY <src> /`, and
+  exactly `FROM <the debian reference images.json pins>` and `COPY <src> /`, and
   `hack/check-image-inventory.sh` needs a `check_literal_from` line for it beside the existing
   two, naming the inventory entry and the `COPY` source. The check fails, naming the file, for a
   plugin `Dockerfile` that has no such line.

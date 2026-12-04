@@ -1,8 +1,7 @@
-package claudecode
+package coreagent_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path"
@@ -13,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
 // The GKE Support Agent's persona and the Hermes profile tree its skills are
@@ -24,15 +24,11 @@ const (
 	tseSkillsDir  = "../../../../agents/tse/skills"
 )
 
-// The tse persona loads, and renders for Claude Code without a warning: its
-// skill, its one broker server with its read tools, and the built-ins it does
-// not grant denied.
+// The tse persona loads and renders for core-agent: its skill, its one broker
+// server with its read tools, and only the tools the manifest grants.
 func TestTheTsePersonaRendersWhole(t *testing.T) {
 	p := load(t, tsePersonaDir)
-	out := render(t, p, persona.Target{Relay: relay})
-	if len(out.Warnings) != 0 {
-		t.Errorf("the tse persona renders with warnings: %q", out.Warnings)
-	}
+	out := renderShipped(t, p)
 	var gotSkills []string
 	for _, s := range p.Skills {
 		gotSkills = append(gotSkills, s.Name)
@@ -40,41 +36,26 @@ func TestTheTsePersonaRendersWhole(t *testing.T) {
 	if want := []string{"support-escalation-bundle"}; !slices.Equal(gotSkills, want) {
 		t.Errorf("skills = %v, want %v", gotSkills, want)
 	}
-	var files []string
-	for _, f := range out.Files {
-		files = append(files, f.Path)
-	}
-	for _, want := range []string{MemoryFile, path.Join(SkillsDir, "support-escalation-bundle", persona.SkillFile)} {
+	files := renderedPaths(out)
+	for _, want := range []string{coreagent.InstructionsFile, path.Join(coreagent.SkillsDir, "support-escalation-bundle", persona.SkillFile)} {
 		if !slices.Contains(files, want) {
 			t.Errorf("rendered files lack %s", want)
 		}
 	}
 
-	var cfg struct {
-		MCPServers map[string]any `json:"mcpServers"`
+	srv, ok := mcpServer(out, "developer_knowledge")
+	if !ok {
+		t.Fatalf("no developer_knowledge server in %+v", out.MCPServers)
 	}
-	// flagValue splits on commas; the JSON has its own.
-	if err := json.Unmarshal([]byte(strings.Join(flagValue(t, out.Args, MCPConfigFlag), ",")), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"developer_knowledge"} {
-		if _, ok := cfg.MCPServers[name]; !ok {
-			t.Errorf("--mcp-config lacks %s", name)
+	for _, tool := range []string{"search_documents", "get_documents"} {
+		if !slices.Contains(srv.Tools, tool) {
+			t.Errorf("developer_knowledge's %s is not granted: %v", tool, srv.Tools)
 		}
 	}
-	for _, tool := range []string{"mcp__developer_knowledge__search_documents", "mcp__developer_knowledge__get_documents", "Bash", "Read", "WebSearch", "Skill"} {
-		if !slices.Contains(out.Allowed, tool) {
-			t.Errorf("%s is not granted: %v", tool, out.Allowed)
-		}
+	if slices.Contains(srv.Tools, "answer_query") {
+		t.Errorf("answer_query is granted (%v); the persona's include list and its instructions leave it out", srv.Tools)
 	}
-	if slices.Contains(out.Allowed, "mcp__developer_knowledge__answer_query") {
-		t.Error("answer_query is granted; the persona's include list and its instructions leave it out")
-	}
-	for _, tool := range []string{"Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "Task"} {
-		if !slices.Contains(out.Disallowed, tool) {
-			t.Errorf("%s is not denied to a read-only persona: %v", tool, out.Disallowed)
-		}
-	}
+	grantsExactly(t, out, persona.ToolReadFile, persona.ToolShell, persona.ToolWebSearch, "developer_knowledge")
 }
 
 // Nothing cluster-specific is stamped in, and none of the Hermes profile's
