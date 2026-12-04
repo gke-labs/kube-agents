@@ -1,0 +1,103 @@
+# Admission control on the operator's own RBAC writes: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/operator-rbac-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. The operator's ClusterRole grants create, update, patch and delete on ClusterRoles and
+# ClusterRoleBindings, and its Role grants the same on Roles and RoleBindings in the install and
+# profile namespaces. It needs them to render and remove each PlatformAgent's RBAC, whose names
+# are derived from the agent and so cannot be listed in resourceNames. The API server's escalation
+# check bounds what any role or binding it writes can grant, but not which objects it may change
+# or remove. This policy holds the operator's RBAC writes to the objects it manages.
+#
+# WHAT IT CHECKS, for a create, update or delete of a Role, RoleBinding, ClusterRole or
+# ClusterRoleBinding whose requester is the operator's ServiceAccount:
+#
+#   1. A created or updated object carries `app.kubernetes.io/managed-by: platformagent-controller`,
+#      the label applyManaged stamps on everything the operator writes (commonLabels).
+#   2. An updated or deleted object was already the operator's: its name starts with `kubeagents:`
+#      (every cluster-scoped name the operator has written, and its local and leader bindings,
+#      current or legacy), or it carries that label. A ClusterRole or binding that someone else
+#      wrote is refused.
+#   3. A created or updated binding refers to the role of its own name (every binding the operator
+#      renders does), or to the built-in system:auth-delegator ClusterRole (the A2A callout's
+#      TokenReview binding).
+#   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
+#
+# What it does not check: what a role grants (the escalation check bounds that to what the operator
+# holds), or which ServiceAccount a binding names.
+#
+# The operator holds only `get` on ValidatingAdmissionPolicies and their bindings, pinned by
+# resourceNames to another policy (config/rbac/role.yaml), so it cannot edit or remove this one.
+#
+# Two usernames because the two install paths run the controller as different ServiceAccounts: the
+# kustomize path (`kubeagents-controller` in `kubeagents-system`) and the chart
+# (`<release>-operator-sa` in the release namespace). hack/sync-chart-manifests.sh rewrites the
+# second entry to the rendered names, as for the agent RBAC policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-operator-rbac
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  matchConditions:
+    - name: is-the-operator
+      expression: >-
+        request.userInfo.username in [
+          'system:serviceaccount:kubeagents-system:kubeagents-controller',
+          'system:serviceaccount:kubeagents-system:kube-agents-operator-sa']
+  variables:
+    - name: managedBy
+      expression: "'platformagent-controller'"
+    - name: isBinding
+      expression: "request.resource.resource in ['rolebindings', 'clusterrolebindings']"
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/managed-by'] == variables.managedBy)
+      message: "the operator may write only RBAC objects labelled app.kubernetes.io/managed-by: platformagent-controller"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'CREATE' ||
+        oldObject.metadata.name.startsWith('kubeagents:') ||
+        (has(oldObject.metadata.labels) && 'app.kubernetes.io/managed-by' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['app.kubernetes.io/managed-by'] == variables.managedBy)
+      message: "the operator may change or delete only RBAC objects it manages (a kubeagents: name, or its managed-by label)"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || !variables.isBinding ||
+        object.roleRef.name == object.metadata.name ||
+        (object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'system:auth-delegator')
+      message: "a binding the operator writes may refer only to the role of its own name, or to system:auth-delegator"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || !variables.isBinding || !has(object.subjects) ||
+        object.subjects.all(s, s.kind == 'ServiceAccount')
+      message: "a binding the operator writes may name ServiceAccounts only"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-operator-rbac
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-operator-rbac
+  validationActions: ["Deny"]
+  # No paramRef / matchResources selector: every namespace and the cluster scope; the
+  # matchCondition selects the requester.

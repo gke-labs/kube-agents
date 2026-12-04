@@ -1,0 +1,284 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// The policy source the chart's copy is generated from, relative to this package.
+var operatorRBACPolicyFile = filepath.Join("..", "..", "config", "admission", "operator-rbac-policy.yaml")
+
+const (
+	// The kustomize path's operator identity, the first username the policy selects.
+	operatorRBACPolicyOperatorNS = "kubeagents-system"
+	operatorRBACPolicyOperatorSA = "kubeagents-controller"
+	operatorRBACPolicyAgentNS    = "acme-agents"
+	operatorRBACPolicyAgent      = "acme"
+	operatorRBACPolicyActivation = 30 * time.Second
+)
+
+// The operator RBAC policy, in a real API server: every RBAC object the
+// operator renders for an agent is admitted when the operator's ServiceAccount
+// writes it, updates it and deletes it, legacy kubeagents: objects included;
+// a delete or rewrite of an RBAC object the operator does not manage, a
+// binding to another role, a binding naming a User or a Group, and an object
+// without the operator's label are refused. Another identity is unaffected.
+func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	applyAdmissionPolicyFile(ctx, t, admin, operatorRBACPolicyFile)
+
+	agent := a2aTestAgent()
+	agent.Namespace, agent.Name = operatorRBACPolicyAgentNS, operatorRBACPolicyAgent
+	for _, ns := range []string{operatorRBACPolicyOperatorNS, agent.Namespace, profileNamespaceName(agent)} {
+		mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	}
+	mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: operatorRBACPolicyOperatorSA, Namespace: operatorRBACPolicyOperatorNS}})
+	// A stored agent of the same name, for the UID the owner references the
+	// operator sets carry; the builders read the test agent's spec.
+	stored := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: agent.Name, Namespace: agent.Namespace},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+		}},
+	}
+	mustCreate(ctx, t, admin, stored)
+	agent.UID = stored.UID
+	// Every permission, so the escalation check never decides an outcome
+	// here: what is admitted or refused below is the policy's doing.
+	mustCreate(ctx, t, admin, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-operator-cluster-admin"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: operatorRBACPolicyOperatorSA, Namespace: operatorRBACPolicyOperatorNS}},
+	})
+	// RBAC objects someone else wrote.
+	foreignRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "customer-reader"}}
+	foreignBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "customer-reader"},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "customer-reader"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "customer-team"}},
+	}
+	foreignRoleBinding := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "customer-view", Namespace: agent.Namespace},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.UserKind, APIGroup: rbacv1.GroupName, Name: "someone@example.com"}},
+	}
+	for _, obj := range []client.Object{foreignRole, foreignBinding, foreignRoleBinding} {
+		mustCreate(ctx, t, admin, obj)
+	}
+	operator := impersonatedClientWith(t, cfg, scheme, operatorRBACPolicyOperatorNS, operatorRBACPolicyOperatorSA)
+
+	// The policy is stored before it is enforced; wait until the operator's
+	// delete of a throwaway foreign ClusterRole is refused, re-creating it
+	// while the delete still goes through.
+	deadline := time.Now().Add(operatorRBACPolicyActivation)
+	for {
+		probe := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "activation-probe"}}
+		if err := admin.Create(ctx, probe.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatal(err)
+		}
+		err := operator.Delete(ctx, probe)
+		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the policy was not enforced within %s (last delete: %v)", operatorRBACPolicyActivation, err)
+		}
+		time.Sleep(time.Second)
+	}
+
+	r := &PlatformAgentReconciler{Client: operator, Scheme: scheme}
+	// Legacy objects the reconcile sweep removes: kubeagents: names, written
+	// before the operator stamped its managed-by label.
+	legacyLabels := map[string]string{labelInstance: instanceLabel(agent.Namespace, agent.Name), labelPartOf: partOfKubeAgents}
+	legacyName := "kubeagents:explorer:" + agent.Namespace + ":" + agent.Name
+	legacyRole := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyName, Labels: legacyLabels}}
+	legacyBinding := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: legacyName, Labels: legacyLabels},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: legacyName},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+	}
+	mustCreate(ctx, t, admin, legacyRole)
+	mustCreate(ctx, t, admin, legacyBinding)
+
+	// Every RBAC object the operator renders for an agent, through the code
+	// that writes it where that code takes nothing but the agent, and through
+	// its builder and applyManaged otherwise.
+	for name, reconcile := range map[string]func(context.Context, *agentv1alpha1.PlatformAgent) error{
+		"reconcileRBAC (minimal, local and leader; the legacy sweep)": r.reconcileRBAC,
+		"reconcileCredentialBrokerTokenReviewRBAC":                    r.reconcileCredentialBrokerTokenReviewRBAC,
+		"reconcileCredentialBrokerPodReadRBAC":                        r.reconcileCredentialBrokerPodReadRBAC,
+	} {
+		for pass := 1; pass <= 2; pass++ {
+			if err := reconcile(ctx, agent); err != nil {
+				t.Errorf("%s, pass %d: %v", name, pass, err)
+			}
+		}
+	}
+	for _, obj := range []client.Object{legacyRole, legacyBinding} {
+		if err := admin.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+			t.Errorf("the reconcile sweep left the legacy %T %s: %v", obj, obj.GetName(), err)
+		}
+	}
+	profileNS := profileNamespaceName(agent)
+	rendered := []client.Object{
+		buildA2ACalloutClusterRoleBinding(agent),
+		buildA2ACalloutRole(agent, 1),
+		buildA2ACalloutRoleBinding(agent),
+		buildA2AGatewayRole(agent),
+		buildA2AGatewayRoleBinding(agent),
+		buildA2ADispatcherConfigRole(agent),
+		buildA2ADispatcherConfigRoleBinding(agent),
+		buildA2ADispatcherPodsRole(agent),
+		buildA2ADispatcherPodsRoleBinding(agent),
+		buildA2ADispatcherJobsRole(agent),
+		buildA2ADispatcherJobsRoleBinding(agent),
+		buildScopePublisherRole(agent),
+		buildScopePublisherRoleBinding(agent),
+		buildKubeProxyPodReadRole(agent),
+		buildKubeProxyPodReadRoleBinding(agent),
+		buildKubeProxyProfilePodReadRole(agent),
+		buildKubeProxyProfilePodReadRoleBinding(agent),
+		buildCredentialBrokerPodReadRole(agent, profileNS),
+		buildCredentialBrokerPodReadRoleBinding(agent, profileNS),
+	}
+	for _, obj := range rendered {
+		for pass := 1; pass <= 2; pass++ {
+			if err := r.applyManaged(ctx, agent, obj.DeepCopyObject().(client.Object)); err != nil {
+				t.Errorf("apply %T %s/%s, pass %d: refused, want admitted: %v", obj, obj.GetNamespace(), obj.GetName(), pass, err)
+			}
+		}
+	}
+
+	// What the operator does not manage, refused.
+	labelled := func(obj client.Object) client.Object {
+		withCommonLabels(obj, agent)
+		return obj
+	}
+	takeOver := foreignRole.DeepCopy()
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(takeOver), takeOver); err != nil {
+		t.Fatal(err)
+	}
+	withCommonLabels(takeOver, agent)
+	for name, write := range map[string]func() error{
+		"deleting a foreign ClusterRole":        func() error { return operator.Delete(ctx, foreignRole.DeepCopy()) },
+		"deleting a foreign ClusterRoleBinding": func() error { return operator.Delete(ctx, foreignBinding.DeepCopy()) },
+		"deleting a foreign RoleBinding":        func() error { return operator.Delete(ctx, foreignRoleBinding.DeepCopy()) },
+		"labelling a foreign ClusterRole as its own": func() error {
+			return operator.Update(ctx, takeOver)
+		},
+		"a ClusterRole without its label": func() error {
+			return operator.Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:unlabelled:" + agent.Namespace + ":" + agent.Name}})
+		},
+		"a ClusterRoleBinding to cluster-admin": func() error {
+			return operator.Create(ctx, labelled(&rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:" + agent.Namespace + ":other"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+			}))
+		},
+		"a RoleBinding to another agent's role": func() error {
+			return operator.Create(ctx, labelled(&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: agent.Name + "-borrowed", Namespace: agent.Namespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: a2aGatewayName(agent)},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+			}))
+		},
+		"a binding naming a Group": func() error {
+			b := buildA2AGatewayRoleBinding(agent)
+			b.Name = b.RoleRef.Name
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:authenticated"}}
+			return r.applyManaged(ctx, agent, b)
+		},
+	} {
+		if err := write(); !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
+			t.Errorf("%s: %v, want refused", name, err)
+		}
+	}
+
+	// Every object it rendered, deleted by the operator: the finalizer's sweep
+	// for the cluster-scoped ones and the agent namespace's, and the
+	// profile namespace's by name.
+	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
+		t.Errorf("cleanupAgentRBAC(deleteAll): %v", err)
+	}
+	for _, obj := range rendered {
+		if err := client.IgnoreNotFound(operator.Delete(ctx, obj.DeepCopyObject().(client.Object))); err != nil {
+			t.Errorf("delete %T %s/%s: refused, want admitted: %v", obj, obj.GetNamespace(), obj.GetName(), err)
+		}
+	}
+
+	// Another identity is not the policy's concern.
+	for _, obj := range []client.Object{foreignRole, foreignBinding, foreignRoleBinding} {
+		if err := admin.Delete(ctx, obj.DeepCopyObject().(client.Object)); err != nil {
+			t.Errorf("an administrator's delete of %T %s: %v", obj, obj.GetName(), err)
+		}
+	}
+}
+
+// The operator's own RBAC cannot write admission policies, so it cannot edit
+// or remove the policy that constrains it.
+func TestTheOperatorCannotWriteAdmissionPolicies(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), len(raw))
+	for {
+		// The file holds a ClusterRole and a Role; both carry .rules, read alike.
+		var role rbacv1.ClusterRole
+		if err := decoder.Decode(&role); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatal(err)
+		}
+		for _, rule := range role.Rules {
+			for _, group := range rule.APIGroups {
+				if group != "admissionregistration.k8s.io" && group != "*" {
+					continue
+				}
+				for _, verb := range rule.Verbs {
+					if verb != "get" && verb != "list" && verb != "watch" {
+						t.Errorf("%s %s grants %q on %v in %s", role.Kind, role.Name, verb, rule.Resources, group)
+					}
+				}
+			}
+		}
+	}
+}
