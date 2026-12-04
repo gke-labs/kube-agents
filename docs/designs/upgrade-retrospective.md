@@ -940,6 +940,17 @@ Chat receives what `finish` renders, the headline with the fleet's finding and c
 the most severe findings by object, so a reader who never opens the file gets the verdict; the
 per-cluster lines are in the report.
 
+On profile work, where a run is a task in a Job pod with no store volume, the state and the report
+are records in the [audit-report store](fleet-audit-report-store.md) instead (#5619). A full
+scheduled run writes `state-<task>` (`ledger` and `guards`) and `report-<task>` (the Markdown and
+an index of the report JSON's fields its readers use) under its trigger's stream. A canary's stream
+is its own, so it builds its own baseline. The next run reads the record of the run `latest` came
+from, so a run that died before `finish` never moves the baseline. A scoped run reads and writes
+none. The schedule's concurrency policy keeps two scheduled runs apart, so no lock is taken. A
+record the store refuses, or one over its 1 MiB cap, is the limitation "baseline not saved", never
+a clean run. `--export-state`, run once from the shell before its volume retires, seeds the live
+stream's `state-seed` and `report-seed` from the files above.
+
 ### 3.7 What the run may not do
 
 Read only. The collector runs `gcloud … list|describe` and `kubectl get`; the SOP's only writes are

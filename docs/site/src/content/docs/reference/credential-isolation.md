@@ -272,6 +272,8 @@ None is mounted in the dashboard.
 
   A run's declared-intent record rides the run routes too, as `runs/declared-<run id>`. A profile task writes it only when its task credential's `report_run` claim names that run and audit. It writes only to the repository the audit publishes to, or `no_forge%2Flocal`. The record is never stamped, the shell and the A2A report reader write none, and nothing issues the claim yet.
 
+  A run's state and report records ride the run routes as `runs/state-<run id>` and `runs/report-<run id>`. Each write is decided as a run write first. Then a profile task writes only its own run's records, named for its verified credential's `task` claim. The shell writes only the one-time seed's, `state-seed` and `report-seed`. Any other name is refused with `audit-report.run-record`. Neither record is stamped, and the A2A report reader writes none.
+
 - **Pub/Sub platform adapter** — four subscription calls (read, pull, acknowledge, modifyAckDeadline) under `/v1/pubsub/gcp/`, presented with the gateway's `kubeagents-credential-proxy-chat` audience and confined to the subscriptions the operator renders from the AgentPlugin configs.
 
 ## Guarantee and limitation
