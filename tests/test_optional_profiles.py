@@ -636,16 +636,19 @@ class HelmHelpersProfileTest(unittest.TestCase):
         # It ships with an empty allowlist, so a script run has nothing to run;
         # each helper adds its entry with the schedule that runs it.
         self.assertNotIn("scripts", spec)
-        # No target and no parameters: a helper script takes none from a task yet.
-        self.assertNotIn("parameters", spec)
+        # No target, and the persona's non-target parameters, all optional, in
+        # its order: the gateway refuses a parameter the card doesn't declare.
+        persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
+        self.assertEqual(spec["parameters"], [{"name": p["name"], "required": False} for p in persona["parameters"]])
+        names = {p["name"] for p in spec["parameters"]}
+        self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
 
-    def test_the_persona_grants_no_tools_and_declares_no_parameters(self):
+    def test_the_persona_grants_no_tools(self):
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(persona["name"], "helpers")
         self.assertFalse(persona.get("tools"))
-        self.assertFalse(persona.get("parameters"))
         persona_dir = _HELPERS_PERSONA.parent
         self.assertFalse((persona_dir / "skills").exists())
         self.assertFalse((persona_dir / "mcp.yaml").exists())

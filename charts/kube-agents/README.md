@@ -1814,7 +1814,10 @@ runs one script from the profile's `spec.scripts` allowlist, with no model turn.
 It ships with an empty allowlist, so it has nothing to run yet; each helper adds
 its script with the schedule that runs it. Its persona is the `persona-helpers`
 image, built from `agents/helpers/persona`, which grants no tools and has no
-skills. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+skills. It takes no target cluster; its parameters are the persona's fixed
+set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
+`management_project`, `min_age_minutes` and leeway-watch's thresholds), all
+optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
 turn with no tools.

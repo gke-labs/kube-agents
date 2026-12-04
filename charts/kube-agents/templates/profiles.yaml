@@ -198,7 +198,7 @@ Its persona is agents/helpers/persona, published as the persona-helpers image,
 which grants no tools; the scripts are in the worker image under
 /opt/kube-agents/scripts. It ships with no scripts, so a task on it has nothing
 to run: each helper adds its entry with the schedule that runs it. It takes no
-target and no parameters. Off by default.
+target; its parameters are the persona's non-target set. Off by default.
 */}}
 {{- define "kube-agents.helpersProfileDefaults" -}}
 description: >-
@@ -258,6 +258,29 @@ spec:
   identity: {}
   allowedTiers:
     {{- toYaml $hp.allowedTiers | nindent 4 }}
+  {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
+  its order: the non-target set helper schedules pass. The gateway refuses a
+  parameter the card doesn't declare, and the worker refuses a list that
+  differs from the persona's. */}}
+  parameters:
+    - name: dry_run
+      required: false
+    - name: namespace
+      required: false
+    - name: management_project
+      required: false
+    - name: min_age_minutes
+      required: false
+    - name: refresh_days
+      required: false
+    - name: min_severity
+      required: false
+    - name: min_drift
+      required: false
+    - name: min_max_domain_share
+      required: false
+    - name: min_excess_over_floor
+      required: false
   lifecycle:
     activeDeadlineSeconds: {{ $hp.lifecycle.activeDeadlineSeconds }}
     ttlSecondsAfterFinished: {{ $hp.lifecycle.ttlSecondsAfterFinished }}
