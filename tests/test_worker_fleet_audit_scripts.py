@@ -197,7 +197,7 @@ class WorkerFleetAuditScriptsTest(unittest.TestCase):
             records.write_text("the child said:\n" + fleet_drift.seal_record(body) + "\n")
             env = {"PATH": "/nonexistent", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"}
             out = subprocess.run(
-                [sys.executable, "fleet_drift.py", "--vote-records", str(records), "--expect", "acme/us-central1/c0"],
+                [sys.executable, "fleet_drift.py", "--vote-records", f"acme/us-central1/c0={records}"],
                 cwd=d, env=env, check=True, capture_output=True, text=True,
             )
         manifest = json.loads(out.stdout)

@@ -2786,9 +2786,6 @@ CLUSTER_RECORD_PREFIX = "FLEET_DRIFT_RECORD "
 # A record names its cluster as `<project>/<location>/<cluster>`, the qualified
 # target `qualify_targets` gives it.
 RECORD_TARGET = re.compile(r"\A(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
-# The manifest row standing for records too damaged to name their cluster.
-# Uppercase, so no project id collides with it (as UNENUMERATED_PROJECTS).
-UNREADABLE_RECORDS_TARGET = PROJECT_TARGET_PREFIX + "UNREADABLE_RECORDS"
 # The Cluster fields the vote, the cohort keys, eligibility and the
 # cohort-independent checks read, each kept whole, plus the collector's own
 # `_project` (the parent's vote qualifies each target again). test_fleet_drift holds that a vote over records
@@ -2995,15 +2992,17 @@ def _gate_failed_cluster(target: str, error: str) -> dict:
     return {"name": target, "project": project, "location": location, "outcome": OUTCOME_GATE_FAILED, "error": error[:ERROR_EXCERPT_CHARS]}
 
 
-def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | None = None) -> dict:
+def vote_records(results: list[tuple[str, str]], *, now: datetime | None = None) -> dict:
     """The manifest a parent writes from its children's records.
 
-    It reads nothing itself. A refused record, a child that sent none
-    (`expected` names the clusters the parent delegated), and a record whose
-    child could not read its cluster each become a `gate-failed` row named for
-    that cluster, which the document must account for as a coverage gap.
-    Given `expected`, a record naming a cluster outside it is refused too: the
-    parent votes only over the clusters it delegated.
+    `results` pairs each cluster the parent delegated with that child's result
+    text. It reads nothing itself. A child's result counts only when it holds
+    exactly one record, readable and naming the cluster the child was
+    delegated; anything else (no record, a refused or cut one, a record for
+    another cluster, two records) makes that cluster a `gate-failed` row, which
+    the document must account for as a coverage gap, and touches no other
+    cluster. So one child can't speak for, or knock out, a peer. A record whose
+    child could not read its cluster is a gap too.
 
     The digest catches a record the relay changed or cut by accident. It is not
     a signature: the model that relays the records also writes the findings
@@ -3013,25 +3012,26 @@ def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | 
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
     good: dict[str, dict] = {}
     refused: dict[str, str] = {}
-    unreadable: list[str] = []
-    for text in texts:
-        for line in record_lines(text):
-            body, claimed, reason = parse_record(line)
-            if body is None:
-                if claimed:
-                    refused.setdefault(claimed, reason)
-                else:
-                    unreadable.append(reason)
-                continue
-            earlier = good.get(claimed)
-            if earlier is not None and earlier["digest"] != body["digest"]:
-                refused[claimed] = "two different records name this cluster"
-                continue
-            good[claimed] = body
-    if expected:
-        for target in good:
-            if target not in expected:
-                refused.setdefault(target, "the parent did not delegate this cluster")
+    seen: set[str] = set()
+    for target, text in results:
+        if target in seen:
+            refused[target] = "the parent holds two results for this cluster"
+            continue
+        seen.add(target)
+        lines = record_lines(text)
+        if not lines:
+            refused[target] = "the child's result carried no record"
+            continue
+        if len(lines) > 1:
+            refused[target] = f"the child's result carried {len(lines)} records, not one"
+            continue
+        body, claimed, reason = parse_record(lines[0])
+        if body is None:
+            refused[target] = reason
+        elif claimed != target:
+            refused[target] = "the child's record names another cluster than the one it was delegated"
+        else:
+            good[target] = body
     for target in refused:
         good.pop(target, None)
 
@@ -3047,16 +3047,13 @@ def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | 
             command_by_target[target] = body["command"]
         for into, part in zip(merged, body["cohort_independent"]):
             into.update({tuple(json.loads(k)): v for k, v in part.items()})
-    missing = [t for t in expected if t not in good and t not in refused]
-    for target in missing:
-        refused[target] = "the child's result carried no record"
 
     projects = sorted({body["project"] for body in good.values()} | {t.split(QUALIFIED_TARGET_SEPARATOR)[0] for t in refused})
     error = None
     if not all_clusters:
         error = (
-            f"no cluster could be read: {len(refused) + len(unreadable)} child record(s) were refused or missing"
-            if refused or unreadable else "no child record to vote on"
+            f"no cluster could be read: {len(refused)} child record(s) were refused or missing"
+            if refused else "no child record to vote on"
         )
     manifest = vote_manifest(
         all_clusters,
@@ -3074,15 +3071,7 @@ def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | 
                 by_name[name].update(fields)
     reasons = [body["config_connector_read"] for body in good.values() if body["config_connector_read"]]
     manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
-    manifest["clusters"] += [_gate_failed_cluster(t, refused[t]) for t in sorted(refused) if RECORD_TARGET.match(t)]
-    if unreadable:
-        manifest["clusters"].append({
-            "name": UNREADABLE_RECORDS_TARGET,
-            "project": "",
-            "location": "global",
-            "outcome": OUTCOME_GATE_FAILED,
-            "error": f"{len(unreadable)} child record(s) could not be read: {unreadable[0]}"[:ERROR_EXCERPT_CHARS],
-        })
+    manifest["clusters"] += [_gate_failed_cluster(t, refused[t]) for t in sorted(refused)]
     return manifest
 
 
@@ -3145,26 +3134,27 @@ def main(argv: list[str] | None = None) -> int:
     kcc_health.add_flag(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's vote, instead of a manifest")
-    mode.add_argument("--vote-records", nargs="+", metavar="FILE", help="profile work: read no cluster; vote over the records in these files (each a child's result) and print the manifest")
+    mode.add_argument("--vote-records", nargs="+", metavar="PROJECT/LOCATION/CLUSTER=FILE", help="profile work: read no cluster; vote over the children's results, each a cluster the parent delegated and the file holding that child's result, and print the manifest")
     parser.add_argument("--location", help="with --cluster-record: the cluster's location")
     parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
-    parser.add_argument("--expect", action="append", default=[], metavar="PROJECT/LOCATION/CLUSTER", help="with --vote-records: a cluster the parent delegated; one with no record is a coverage gap")
     args = parser.parse_args(argv)
     if args.cluster_record and not (args.project and args.location and args.cluster):
         parser.error("--cluster-record needs --project, --location and --cluster")
     if (args.location or args.cluster) and not args.cluster_record:
         parser.error("--location and --cluster go with --cluster-record")
-    if args.expect and not args.vote_records:
-        parser.error("--expect goes with --vote-records")
     if args.vote_records:
-        texts = []
-        for path in args.vote_records:
+        results = []
+        for pair in args.vote_records:
+            target, sep, path = pair.partition("=")
+            if not sep or not path or not RECORD_TARGET.match(target):
+                parser.error(f"--vote-records takes PROJECT/LOCATION/CLUSTER=FILE, not {pair!r}")
             try:
-                texts.append(Path(path).read_text(errors="replace"))
+                text = Path(path).read_text(errors="replace")
             except OSError as exc:
                 log(f"WARNING: {path}: {exc}")
-                texts.append("")
-        manifest = vote_records(texts, expected=args.expect)
+                text = ""
+            results.append((target, text))
+        manifest = vote_records(results)
         print(json.dumps(manifest, indent=2))
         if manifest.get("error"):
             log(f"WARNING: {manifest['error']}")

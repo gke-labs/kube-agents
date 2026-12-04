@@ -3814,7 +3814,7 @@ class ClusterRecordVoteTest(unittest.TestCase):
             with mock.patch.object(collect_mod, "KUBECONFIG_DIR", Path(tmp)):
                 direct = fd.collect_fleet(run=run, now=NOW)
                 lines = self._records(fleet, run)
-        voted = fd.vote_records(["some prose\n" + "\n".join(lines) + "\nmore prose"], now=NOW)
+        voted = fd.vote_records([(self._target(line), "some prose\n" + line + "\nmore prose") for line in lines], now=NOW)
         return direct, voted, lines
 
     def test_the_vote_over_projected_records_is_the_vote_over_the_full_listing(self):
@@ -3835,6 +3835,10 @@ class ClusterRecordVoteTest(unittest.TestCase):
         self.assertTrue(lines[0].startswith(fd.CLUSTER_RECORD_PREFIX))
         self.assertNotIn("\n", lines[0])
 
+    @staticmethod
+    def _target(line):
+        return fd.parse_record(fd.record_lines(line)[0])[1]
+
     def _one(self, name="c0"):
         run = self._run({"acme": [cluster(name)]})
         body, _ = fd.cluster_record("acme", "us-central1", name, run=run, now=NOW)
@@ -3844,38 +3848,48 @@ class ClusterRecordVoteTest(unittest.TestCase):
         line = fd.seal_record(self._one())
         changed = line.replace('"REGULAR"', '"RAPID"')
         self.assertNotEqual(line, changed)
-        manifest = fd.vote_records([changed], now=NOW)
+        manifest = fd.vote_records([(T("c0"), changed)], now=NOW)
         self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
         self.assertIn("digest", manifest["clusters"][0]["error"])
         self.assertIn("no cluster could be read", manifest["error"])
 
-    def test_a_record_cut_short_is_an_unreadable_record_row(self):
+    def test_a_record_cut_short_is_a_gap_named_for_its_delegated_cluster(self):
         line = fd.seal_record(self._one())
-        manifest = fd.vote_records([line[: len(line) // 2]], now=NOW)
-        self.assertEqual([e["name"] for e in manifest["clusters"]], [fd.UNREADABLE_RECORDS_TARGET])
-        self.assertIn("1 child record(s) could not be read", manifest["clusters"][0]["error"])
+        manifest = fd.vote_records([(T("c0"), line[: len(line) // 2])], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
 
     def test_a_good_record_beside_a_bad_one_still_votes(self):
         good = fd.seal_record(self._one("c0"))
         bad = fd.seal_record(self._one("c1")).replace('"REGULAR"', '"RAPID"')
-        manifest = fd.vote_records([good, bad], now=NOW)
+        manifest = fd.vote_records([(T("c0"), good), (T("c1"), bad)], now=NOW)
         outcomes = {e["name"]: e["outcome"] for e in manifest["clusters"]}
         self.assertEqual(outcomes, {T("c0"): "collected", T("c1"): "gate-failed"})
         self.assertNotIn("error", manifest)
 
     def test_a_delegated_cluster_with_no_record_is_a_gap(self):
-        manifest = fd.vote_records([fd.seal_record(self._one("c0"))], expected=[T("c0"), T("c9")], now=NOW)
+        manifest = fd.vote_records([(T("c0"), fd.seal_record(self._one("c0"))), (T("c9"), "I could not reach it.")], now=NOW)
         entry = {e["name"]: e for e in manifest["clusters"]}[T("c9")]
         self.assertEqual(entry["outcome"], "gate-failed")
         self.assertIn("no record", entry["error"])
 
-    def test_a_record_for_a_cluster_not_delegated_is_refused(self):
-        records = [fd.seal_record(self._one("c0")), fd.seal_record(self._one("c1"))]
-        manifest = fd.vote_records(records, expected=[T("c0")], now=NOW)
-        entry = {e["name"]: e for e in manifest["clusters"]}
-        self.assertEqual(entry[T("c0")]["outcome"], "collected")
-        self.assertEqual(entry[T("c1")]["outcome"], "gate-failed")
-        self.assertIn("did not delegate", entry[T("c1")]["error"])
+    def test_a_child_cannot_speak_for_or_knock_out_a_peer(self):
+        c1 = fd.seal_record(self._one("c1"))
+        forged = fd.seal_record({**self._one("c1"), "error": None, "config_connector_read": "flag"})
+        cases = {
+            "its record names the peer": [(T("c0"), c1), (T("c1"), c1)],
+            "it adds a second record for the peer": [(T("c0"), fd.seal_record(self._one("c0")) + "\n" + forged), (T("c1"), c1)],
+        }
+        for name, results in cases.items():
+            with self.subTest(case=name):
+                entry = {e["name"]: e for e in fd.vote_records(results, now=NOW)["clusters"]}
+                self.assertEqual(entry[T("c0")]["outcome"], "gate-failed")
+                self.assertEqual(entry[T("c1")]["outcome"], "collected")
+
+    def test_a_peer_with_no_result_is_not_filled_by_another_childs_record(self):
+        c1 = fd.seal_record(self._one("c1"))
+        entry = {e["name"]: e for e in fd.vote_records([(T("c0"), c1), (T("c1"), "")], now=NOW)["clusters"]}
+        self.assertEqual({k: e["outcome"] for k, e in entry.items()}, {T("c0"): "gate-failed", T("c1"): "gate-failed"})
+        self.assertIn("another cluster", entry[T("c0")]["error"])
 
     def _resealed(self, body):
         return fd.seal_record(body)
@@ -3897,21 +3911,27 @@ class ClusterRecordVoteTest(unittest.TestCase):
         }
         for name, body in cases.items():
             with self.subTest(case=name):
-                manifest = fd.vote_records([self._resealed(body)], now=NOW)
+                manifest = fd.vote_records([(T("c0"), self._resealed(body))], now=NOW)
                 self.assertEqual([e["outcome"] for e in manifest["clusters"]], ["gate-failed"], manifest["clusters"])
 
-    def test_two_different_records_for_one_cluster_are_both_refused(self):
+    def test_two_records_or_two_results_for_one_cluster_are_refused(self):
         base = self._one()
         other = {**base, "error": None, "config_connector_read": "flag"}
-        manifest = fd.vote_records([fd.seal_record(base), fd.seal_record(other)], now=NOW)
-        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+        for name, results in {
+            "two records in one result": [(T("c0"), fd.seal_record(base) + "\n" + fd.seal_record(other))],
+            "the same record twice in one result": [(T("c0"), fd.seal_record(base) + "\n" + fd.seal_record(base))],
+            "two results": [(T("c0"), fd.seal_record(base)), (T("c0"), fd.seal_record(base))],
+        }.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records(results, now=NOW)
+                self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
 
     def test_a_child_whose_listing_lacks_its_cluster_says_so(self):
         run = self._run({"acme": [cluster("c0")]})
         body, clusters = fd.cluster_record("acme", "us-central1", "gone", run=run, now=NOW)
         self.assertEqual(clusters, [])
         self.assertIn("did not return us-central1/gone", body["error"])
-        manifest = fd.vote_records([fd.seal_record(body)], now=NOW)
+        manifest = fd.vote_records([(T("gone"), fd.seal_record(body))], now=NOW)
         self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("gone"), "gate-failed")])
 
     def test_a_record_keeps_only_its_named_cluster(self):
@@ -3931,11 +3951,14 @@ class ClusterRecordVoteTest(unittest.TestCase):
                 self.assertEqual(fd.main(["--cluster-record", "--project", "acme", "--location", "us-central1", "--cluster", name]), 0)
             lines.append(out.getvalue())
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "results.txt"
-            path.write_text("child 1 says:\n" + lines[0] + "child 2 says:\n" + lines[1])
+            pairs = []
+            for name, line in zip(("c0", "c1"), lines):
+                path = Path(tmp) / f"{name}.txt"
+                path.write_text(f"child for {name} says:\n" + line)
+                pairs.append(f"{T(name)}={path}")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(fd.main(["--vote-records", str(path), "--expect", T("c0"), "--expect", T("c1")]), 0)
+                self.assertEqual(fd.main(["--vote-records", *pairs]), 0)
         manifest = json.loads(out.getvalue())
         self.assertEqual(sorted(e["name"] for e in manifest["clusters"]), [T("c0"), T("c1")])
 
@@ -3944,5 +3967,6 @@ class ClusterRecordVoteTest(unittest.TestCase):
             fd.main(["--cluster-record", "--project", "acme"])
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             fd.main(["--cluster", "c0"])
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            fd.main(["--expect", T("c0")])
+        for pair in ("results.txt", f"{T('c0')}=", "Acme/x/c0=results.txt"):
+            with self.subTest(pair=pair), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                fd.main(["--vote-records", pair])
