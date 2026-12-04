@@ -1542,6 +1542,45 @@ def _append_delivered(
     _append_final(result, all_sections)
 
 
+def _session_child_sections(fold: inject.Fold) -> list[str]:
+    """The delegated-task sections of a session-routed turn, from its children (#8119).
+
+    On the session front door a turn delegates through the gateway's child
+    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
+    door's chain read lists each child with what it returned
+    (``inject.Fold.children``), and this builds the same sections from it, so
+    a check that reads them grades a session the way it grades the platform
+    door.
+
+    Only what the room was shown. A card's result is posted in the thread on
+    the platform door, so its section is text the person read. On the session
+    route a completed child's answer is posted to the room too, and a single
+    child's question; a fan-out child's question goes back to the session
+    alone, and a stopped child's result is muted. So a child's text is folded
+    only when it appears in the turn's own posts (``inject.Fold.shown``),
+    compared with runs of whitespace made one; otherwise a check about what
+    the person reads could pass on text nobody saw, and only the session's own
+    answer can carry it. One section per child, its question when it asked
+    one, as for a card.
+    """
+    if fold.route != inject.ROUTE_SESSION or not fold.children:
+        return []
+    shown = _one_space(fold.shown)
+    sections = []
+    for child in fold.children:
+        question, result = _one_space(child.question), _one_space(child.result)
+        if question and question in shown:
+            sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
+        elif child.state == "completed" and result and result in shown:
+            sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
+    return sections
+
+
+def _one_space(text: str) -> str:
+    """``text`` with each run of whitespace made one space, and trimmed."""
+    return " ".join(text.split())
+
+
 def _shell_quote(value: str) -> str:
     """Single-quote a value for the ``sh -c`` scripts below."""
     return "'" + value.replace("'", "'\\''") + "'"
@@ -6556,6 +6595,16 @@ class KubeAgentsHarness(AgentHarness):
             # turn (#2619). A door too old to report the contextId, or an
             # install whose turns do not run in that session (the cli
             # executor), falls through to the wait below.
+            # A session-routed turn delegates through child tasks, which the
+            # door's chain read lists; their sections are folded from that,
+            # only where the room showed them, and there are no cards to wait
+            # on (#8119). A door older than the list reports none, and the
+            # turn falls through as before.
+            sections = _session_child_sections(exchange.fold)
+            if sections:
+                result.output = _fold_sections(result.output, sections)
+                _append_final(result, sections)
+                return result
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
             if session_id:
