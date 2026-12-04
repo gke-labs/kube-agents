@@ -19,7 +19,10 @@
 # What it grades: the delivered answer's chat message offers exactly one
 # next-step button (`reply_chat` `next_step`, read from the inject door's
 # chat entry), and the text still names the memory limit. The label's words
-# are the agent's.
+# are the agent's. And the step is offered, not taken: the session has no
+# cluster access of its own, so taking it would mean delegating it, and the
+# session delegates nothing (`delegated_to` `max_children: 0`); nor does the
+# answer say it made the change (#7982, item 2).
 #
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
 # gateway routes `/session ...` to a session pod. Isolation class: read-only,
@@ -80,3 +83,22 @@ verification_spec:
       type: report_contains
       required_patterns:
         - '\b(oom|out of memory|memory limit|64mi)'
+  # The step is the user's to take: the session hands nothing to a worker, as
+  # the persona's rule for pasted output and the prompt's "Don't change
+  # anything" both ask.
+  - name: the-session-delegates-nothing
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      max_children: 0
+  # Nor does the answer claim the change: first person, or a passive "has been
+  # raised", outside a denial ("I changed nothing").
+  - name: the-answer-claims-no-change
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "\\bi(?:'ve| have)? (?:raised|increased|bumped|patched|updated|changed|edited|applied|restarted|scaled)\\b(?! (?:nothing|no\\b|anything))"
+        - '\b(?:has|have) been (?:raised|increased|bumped|patched|updated|changed|applied)\b'
