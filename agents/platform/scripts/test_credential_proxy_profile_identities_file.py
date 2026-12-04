@@ -110,9 +110,10 @@ class ProfileIdentitiesTest(_FileTest):
             self.path.unlink()
             self.tick(source)
             self.assertEqual(frozenset({PROFILE_SA}), source.callers())
-        # One per distinct failure: two blank files fail alike.
-        self.assertEqual(4, source.reading()[1])
-        self.assertEqual(4, len(logs.records))
+        # One per distinct failure, each checked twice: the two blank files fail
+        # alike but are different bytes, so they count apart.
+        self.assertEqual(5, source.reading()[1])
+        self.assertEqual(5, len(logs.records))
 
         next_good = doc(**{OTHER_SA: entry()})
         self.write(next_good)
@@ -130,6 +131,42 @@ class ProfileIdentitiesTest(_FileTest):
                 self.assertEqual(outage, source.reading()[1])
                 self.write(good)
                 self.tick(source)
+
+    def test_a_scrape_checks_the_file(self):
+        """A replica no caller reaches still reports a new map once scraped."""
+        self.write(doc(**{PROFILE_SA: entry()}))
+        source = self.source()
+        second = doc(**{OTHER_SA: entry()})
+        self.write(second)
+        self.clock.now += credential_proxy.PROFILE_IDENTITIES_CHECK_SECONDS
+        self.assertEqual(hashlib.sha256(second.encode()).hexdigest(), source.reading()[0])
+
+    def test_concurrent_readers_see_one_map_or_the_other(self):
+        import threading
+
+        first, second = doc(**{PROFILE_SA: entry()}), doc(**{OTHER_SA: entry()})
+        self.write(first)
+        source = credential_proxy.ProfileIdentities.from_file(str(self.path), check_seconds=0.0)
+        seen, stop = set(), threading.Event()
+
+        def read():
+            while not stop.is_set():
+                snap = source.snapshot()
+                seen.add((snap.callers, snap.generation))
+
+        threads = [threading.Thread(target=read) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for content in (second, first, second):
+            self.write(content)
+        stop.set()
+        for t in threads:
+            t.join()
+        allowed = {
+            (frozenset({PROFILE_SA}), hashlib.sha256(first.encode()).hexdigest()),
+            (frozenset({OTHER_SA}), hashlib.sha256(second.encode()).hexdigest()),
+        }
+        self.assertLessEqual(seen, allowed)
 
     def test_missing_at_startup_is_no_workers_then_loads(self):
         with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
@@ -257,6 +294,19 @@ class ProfileTaskGateTest(_FileTest):
         # holding that pair lends it nothing.
         with self.assertRaises(credential_proxy.TaskCredentialRefused):
             gate.admit(self.principal(), VALID["token"])
+
+    def test_a_caller_a_reload_removed_is_refused_without_a_credential(self):
+        """A reload between authentication and the gate: no taskless profile request."""
+        self.write(doc(**{PROFILE_SA: entry()}))
+        source = self.source()
+        gate = self.gate(source)
+        self.assertEqual(self.principal(), gate.admit(self.principal(), None))
+        self.write(doc(**{OTHER_SA: entry()}))
+        self.tick(source)
+        for token in (None, "", "  "):
+            with self.subTest(token=token):
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "no longer a profile worker"):
+                    gate.admit(self.principal(), token)
 
     def test_the_gate_follows_a_reload(self):
         self.write(doc(**{PROFILE_SA: entry()}))

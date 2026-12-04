@@ -6900,10 +6900,21 @@ class ProfileIdentities:
         return self.snapshot().callers
 
     def reading(self) -> tuple[str, int]:
-        """The generation and the failure count, for the metrics; no file check."""
-        return self._snapshot.generation, self.failures
+        """The generation and the failure count, for the metrics.
+
+        Checks the file as a request does, so a replica no caller reaches
+        still reports a new map once scraped: something waiting for every
+        replica to load it would otherwise wait on traffic.
+        """
+        snapshot = self.snapshot()
+        return snapshot.generation, self.failures
 
     def _check(self) -> None:
+        # A change is noticed by size, mtime, device and inode. os.stat follows
+        # the symlink a Secret volume swaps on update, which changes the inode;
+        # an in-place rewrite that keeps size and mtime (cp -p) would be missed,
+        # which a volume never does. The file must not be mounted with subPath,
+        # which a volume never updates.
         import task_credential
 
         try:
@@ -6913,7 +6924,7 @@ class ProfileIdentities:
                 return
             raw = Path(self.path).read_bytes()
         except OSError as exc:
-            self._fail(f"the file can't be read: {type(exc).__name__}: {exc.strerror or exc}")
+            self._fail(f"the file can't be read: {type(exc).__name__}: {exc.strerror or exc}", b"")
             return
         self._last_stat = stamp
         if self._last_bytes is not None and raw == self._last_bytes:
@@ -6921,12 +6932,12 @@ class ProfileIdentities:
             self._last_failure = None
             return
         if not raw.strip():
-            self._fail("the file is empty; a map with no workers is written {}")
+            self._fail("the file is empty; a map with no workers is written {}", raw)
             return
         try:
             identities = dict(task_credential.parse_identity_map(raw.decode("utf-8")))
         except (task_credential.TaskCredentialError, UnicodeDecodeError) as exc:
-            self._fail(f"the file is malformed: {exc}")
+            self._fail(f"the file is malformed: {exc}", raw)
             return
         generation = hashlib.sha256(raw).hexdigest()
         previous = self._snapshot.callers
@@ -6938,10 +6949,14 @@ class ProfileIdentities:
             self.path, generation, len(identities), len(previous - frozenset(identities)),
         )
 
-    def _fail(self, text: str) -> None:
-        if text == self._last_failure:
+    def _fail(self, text: str, raw: bytes) -> None:
+        # Once per distinct failure: the same text for the same bytes (a
+        # missing file checked every second) is one, while two different bad
+        # files are two even when they fail alike.
+        key = f"{hashlib.sha256(raw).hexdigest()} {text}"
+        if key == self._last_failure:
             return
-        self._last_failure = text
+        self._last_failure = key
         self.failures += 1
         LOGGER.warning(
             "the profile identity map at %s could not be loaded; the broker keeps the map it runs with "
@@ -7687,6 +7702,12 @@ class ProfileTaskGate:
         claims; a later piece that reads them adds the field it needs.
         """
         if token is None or not token.strip():
+            # The authenticator bound the caller to the map a moment ago, and
+            # a reload may have taken it out since. With a credential, bind
+            # refuses it below; without one it would run as a taskless
+            # profile caller for this request, so it is refused here.
+            if principal.workload not in self._identities.callers():
+                raise TaskCredentialRefused("the caller is no longer a profile worker: a reload of the identity map took it out")
             return principal
         verifier = self._verifier
         if self.lifetime_problem is not None:
