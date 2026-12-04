@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // UserMemory is the userMemory data part: what the gateway recalled from
@@ -67,7 +68,28 @@ const (
 	// design's 600-token standing plus 1000-token topical budget with
 	// headroom.
 	UserMemoryTextCap = 8192
+	// UserMemoryItemTextCap bounds one note's text, in bytes: core-agent's
+	// memory block cuts a fact at 1000 bytes, and the reader's "whose note,
+	// saved when" prefix takes up to about 40 of them, so a note under this
+	// cap reaches the model whole.
+	UserMemoryItemTextCap = 900
+	// UserMemoryItemIDMax bounds an item's id, which a reader writes into
+	// its memory block as it is: letters, digits, '-' and '_' only.
+	UserMemoryItemIDMax = 16
 )
+
+// ValidUserMemoryItemID says id is a short id a reader may write as it is.
+func ValidUserMemoryItemID(id string) bool {
+	if id == "" || len(id) > UserMemoryItemIDMax {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
 
 // Validate refuses a part a reader must not act on.
 func (m UserMemory) Validate() error {
@@ -97,8 +119,13 @@ func (m UserMemory) Validate() error {
 	seen := make(map[string]bool, len(m.Items))
 	total := 0
 	for _, it := range m.Items {
-		if it.ID == "" || seen[it.ID] {
-			return fmt.Errorf("user memory: missing or repeated item id %q", it.ID)
+		if !ValidUserMemoryItemID(it.ID) || seen[it.ID] {
+			return fmt.Errorf("user memory: missing, malformed or repeated item id %q", it.ID)
+		}
+		if it.Saved != "" {
+			if _, err := time.Parse(time.DateOnly, it.Saved); err != nil {
+				return fmt.Errorf("user memory: item %q saved %q is not a date", it.ID, it.Saved)
+			}
 		}
 		seen[it.ID] = true
 		switch it.Scope {
@@ -112,8 +139,8 @@ func (m UserMemory) Validate() error {
 		default:
 			return fmt.Errorf("user memory: item %q has unknown scope %q", it.ID, it.Scope)
 		}
-		if it.Text == "" {
-			return fmt.Errorf("user memory: item %q is empty", it.ID)
+		if it.Text == "" || len(it.Text) > UserMemoryItemTextCap {
+			return fmt.Errorf("user memory: item %q is empty or over %d bytes", it.ID, UserMemoryItemTextCap)
 		}
 		total += len(it.Text)
 	}

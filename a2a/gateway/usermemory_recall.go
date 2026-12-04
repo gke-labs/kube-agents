@@ -247,7 +247,8 @@ func (g *Gateway) abandonUserMemoryRecall(r *memoryRecall) {
 
 // buildUserMemory turns the two queries' results into the part. Items are
 // standing first, then topical, deduplicated by Hindsight id, and cut to the
-// part's caps whole: an item never goes in truncated.
+// part's caps whole: an item never goes in truncated, and a note over the
+// per-item cap is left out.
 func buildUserMemory(scope usermemory.Scope, standing, topical []memory.HindsightRecallResult, errs []error, timedOut bool) (lib.UserMemory, string) {
 	um := lib.UserMemory{Version: lib.UserMemoryVersion, Scope: lib.UserMemoryScopeShared}
 	if scope.Personal() {
@@ -263,7 +264,7 @@ func buildUserMemory(scope usermemory.Scope, standing, topical []memory.Hindsigh
 			if key == "" {
 				key = text
 			}
-			if text == "" || seen[key] || len(um.Items) >= lib.UserMemoryMaxItems || total+len(text) > lib.UserMemoryTextCap {
+			if text == "" || len(text) > lib.UserMemoryItemTextCap || seen[key] || len(um.Items) >= lib.UserMemoryMaxItems || total+len(text) > lib.UserMemoryTextCap {
 				continue
 			}
 			itemScope, ok := userMemoryItemScope(scope, h.Tags)
@@ -332,7 +333,7 @@ func userMemoryItemID(h memory.HindsightRecallResult, n int, used map[string]boo
 	if len(id) > userMemoryItemIDLen {
 		id = id[:userMemoryItemIDLen]
 	}
-	if id == "" || used[id] {
+	if !lib.ValidUserMemoryItemID(id) || used[id] {
 		id = fmt.Sprintf("n%d", n+1)
 	}
 	used[id] = true

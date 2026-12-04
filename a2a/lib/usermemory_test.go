@@ -57,7 +57,16 @@ func TestTheUserMemoryPartRefusesWhatAReaderMustNotActOn(t *testing.T) {
 		{"a repeated id", func(m *UserMemory) { m.Items[1].ID = "m1" }},
 		{"an item scope it doesn't know", func(m *UserMemory) { m.Items[1].Scope = "org" }},
 		{"an empty note", func(m *UserMemory) { m.Items[1].Text = "" }},
-		{"notes past the text cap", func(m *UserMemory) { m.Items[1].Text = strings.Repeat("x", UserMemoryTextCap) }},
+		{"notes past the text cap", func(m *UserMemory) {
+			m.Items = nil
+			for i := 0; i*UserMemoryItemTextCap <= UserMemoryTextCap; i++ {
+				m.Items = append(m.Items, UserMemoryItem{ID: string(rune('A' + i)), Scope: UserMemoryItemTeam, Text: strings.Repeat("x", UserMemoryItemTextCap)})
+			}
+		}},
+		{"a note past the item cap", func(m *UserMemory) { m.Items[1].Text = strings.Repeat("x", UserMemoryItemTextCap+1) }},
+		{"an id a reader can't write as it is", func(m *UserMemory) { m.Items[1].ID = "a b>" }},
+		{"an id past its cap", func(m *UserMemory) { m.Items[1].ID = strings.Repeat("a", UserMemoryItemIDMax+1) }},
+		{"a saved date that isn't one", func(m *UserMemory) { m.Items[1].Saved = "yesterday" }},
 		{"items past the cap", func(m *UserMemory) {
 			m.Items = nil
 			for i := 0; i <= UserMemoryMaxItems; i++ {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -449,16 +450,40 @@ func TestSettleMemoryStanding(t *testing.T) {
 
 func TestBuildUserMemoryCutsWholeItemsAtTheCaps(t *testing.T) {
 	scope := usermemory.Scope{State: usermemory.StateAttributed, UserTag: "user:x"}
-	var res []memory.HindsightRecallResult
-	for i := 0; i < 3; i++ {
-		res = append(res, memory.HindsightRecallResult{ID: string(rune('a'+i)) + "-id", Text: strings.Repeat("x", lib.UserMemoryTextCap/2), Tags: []string{"user:x"}})
+	// One note over the per-item cap, left out whole; then notes just under
+	// it until the part's text cap.
+	res := []memory.HindsightRecallResult{{ID: "big-id", Text: strings.Repeat("y", lib.UserMemoryItemTextCap+1), Tags: []string{"user:x"}}}
+	for i := 0; i < 12; i++ {
+		res = append(res, memory.HindsightRecallResult{ID: fmt.Sprintf("n%02d-id", i), Text: strings.Repeat("x", lib.UserMemoryItemTextCap), Tags: []string{"user:x"}})
 	}
 	um, outcome := buildUserMemory(scope, nil, res, nil, false)
-	if outcome != recallOutcomeFound || len(um.Items) != 2 {
-		t.Fatalf("outcome %s, %d items; want two whole items under the text cap", outcome, len(um.Items))
+	if want := lib.UserMemoryTextCap / lib.UserMemoryItemTextCap; outcome != recallOutcomeFound || len(um.Items) != want {
+		t.Fatalf("outcome %s, %d items; want %d whole items under the text cap", outcome, len(um.Items), want)
+	}
+	for _, it := range um.Items {
+		if strings.Contains(it.Text, "y") {
+			t.Fatal("a note over the item cap went in")
+		}
 	}
 	if err := um.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A Hindsight id a reader couldn't write as it is gives way to the note's
+// position.
+func TestUserMemoryItemIDsAreSafeToWrite(t *testing.T) {
+	used := map[string]bool{}
+	for _, tc := range []struct{ in, want string }{
+		{"0f3a9c1e-77aa", "0f3a9c1e"},
+		{"a b>c]d", "n2"},
+		{"", "n3"},
+		{"0f3a9c1e-other", "n4"},
+	} {
+		n := len(used)
+		if got := userMemoryItemID(memory.HindsightRecallResult{ID: tc.in}, n, used); got != tc.want {
+			t.Errorf("userMemoryItemID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
