@@ -224,7 +224,7 @@ const (
 // for, and, on a kanban_create that made a card, the card's id. A title is
 // the one place a value taken from the arguments is published, and it is a
 // short identifier the renderer needs (a cluster, a file's tail, a search
-// query, a card's title), passed through answerscrub.ScrubInline as a net. The
+// query, a card's title), given the task's full scrub (titleText) as a net. The
 // model's reasoning is read for the step boundary it marks and is not
 // published: a model that has read a secret may restate it, and a scrubber
 // is not a contract.
@@ -1741,7 +1741,7 @@ func (b *Bridge) publishArtifactParts(run *taskRun, name string, parts ...lib.Pa
 
 // publishArtifactPartsCtx is publishArtifactParts on the caller's context,
 // for a publish that has to share a budget (publishHandoff, inside
-// finalizeResult's result+terminal budget).
+// finalizeResult's result window).
 func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name string, parts ...lib.Part) bool {
 	a := run.act.Load()
 	payload, err := json.Marshal(lib.ArtifactUpdate{

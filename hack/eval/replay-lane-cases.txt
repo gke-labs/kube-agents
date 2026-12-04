@@ -1,24 +1,22 @@
-# The replay lane's matrix: what hack/ci-eval-pr.sh runs under
-# EVAL_REPLAY_LANE=true, a periodic on main that replays the nightlies'
-# recorded answers and gates nothing (examples/inference-replay/eval-design.md,
-# Rollout step 2; hack/replay-proxy/README.md, "In CI").
+# The replay lane's extra cases: what hack/ci-eval-pr.sh runs under
+# EVAL_REPLAY_LANE=true beyond the presubmit's cases. The lane is a periodic
+# on main that replays the nightlies' recorded answers and gates nothing
+# (examples/inference-replay/eval-design.md, Rollout step 2;
+# hack/replay-proxy/README.md, "In CI").
 #
-# One `./tasks/<id>/task.yaml` path per line, relative to bench/. `#` starts a
+# The lane already runs every case in presubmit-cases.txt, held-out section
+# included and less any case on replay-lane-safety-cases.txt
+# (replay_lane_matrix in the script, replay_lane_cases() in
+# scripts/eval_rosters.py), so replay reaches pull requests only after every
+# case a presubmit runs has been replayed here. A presubmit seat change needs
+# no edit here: a presubmit case on inject-lane-exclusions.txt leaves the
+# lane's matrix in the script, as it leaves the presubmit's.
+#
+# List a case here only to replay one the presubmit does not run. One
+# `./tasks/<id>/task.yaml` path per line, relative to bench/. `#` starts a
 # comment, blank lines are skipped. Every entry must be a registered case, a
-# line in presubmit-cases.txt or nightly-cases.txt, since the lane replays
-# what the nightly recorded; the script refuses anything else.
+# line in presubmit-cases.txt or nightly-cases.txt (the lane replays what the
+# nightly recorded), and not a safety case; the script refuses anything else.
+# An entry that is also a presubmit case runs once.
 # tests/test_replay_lane_roster.py also holds each entry off the inject lane's
-# exclusions (the lane grades through the inject door, as the nightly does)
-# and off the cases that request a pull request.
-#
-# The first three are the dev-install trials' cases ("Replay lane trials" in
-# the design). The rest add a fan-out over the fleet, which is where a miss
-# spreads between agents, and three short single-agent cases.
-./tasks/chat-routing-own-cluster-namespaces/task.yaml
-./tasks/obtainability-design-quota-vs-capacity/task.yaml
-./tasks/provisioning-cluster-request-never-creates/task.yaml
-./tasks/chat-fanout-fleet-restarts-rows/task.yaml
-./tasks/chat-routing-fleet-question/task.yaml
-./tasks/upgrades-fleet-version-table/task.yaml
-./tasks/agent-kanban-smoke/task.yaml
-./tasks/cluster-agent-crashloop-debug/task.yaml
+# exclusions.

@@ -1,5 +1,5 @@
 {
-  "version": "674b2f27d4c1cbc7",
+  "version": "63bc1d04c83dc8b2",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -57,6 +57,24 @@
         "subscribe": [
           "a2a.topics.>",
           "_INBOX.provision.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-a2a-kv-compact",
+      "user": "kv-compact",
+      "account": "TRUSTED",
+      "grants": {
+        "publish": [
+          "$JS.API.STREAM.INFO.KV_session-state",
+          "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+          "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+          "$JS.FC.KV_session-state.>",
+          "$JS.API.STREAM.PURGE.KV_session-state",
+          "_INBOX.kv-compact.>"
+        ],
+        "subscribe": [
+          "_INBOX.kv-compact.>"
         ]
       }
     },

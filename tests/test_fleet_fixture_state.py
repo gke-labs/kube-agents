@@ -38,6 +38,7 @@ code there. A few run it as a new process with the stubs as programs on its
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import importlib.util
 import io
@@ -84,7 +85,7 @@ _SEEDED_NOTE_SHA = verifier.gitops_seeded_blob_sha(_NOTE_PATH)
 _FIVE_ITEM_NOTE_SHA = "3c5790d5a1b2c3d4e5f60718293a4b5c6d7e8f90"
 _POOL_REPO = "gke-agentic/kube-agents-evals-infra"
 # The catalog roles that carry the note assertion: every declared-* role.
-_NOTE_ROLES = {"declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
+_NOTE_ROLES = {"declared-no-notifications-cluster", "declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
 
 
 class _SteppedClock:
@@ -505,6 +506,14 @@ _DEV_RESERVED_POOL = {
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
+
+# How many roles the catalog declares. The runner counts a role that declares state assertions and is
+# published; CatalogTest holds that every role declares some, and provision() publishes all of them by
+# default, so the summary line of a healthy world counts this many. The totals below derive from it, so
+# a pull request that plants a role edits none of them; a count of a subset (the roles with a cluster subject, or
+# those of one collection) is still written and changes when a plant joins that subset.
+_ROLE_COUNT = len(json.loads(_CATALOG.read_text(encoding="utf-8"))["roles"])
+
 # reserved-batch in seeded-reservation (defects-a.tf): the Deployment whose
 # one pod only dev-reserved-pool can hold, and its namespace.
 _RESERVATION_NAMESPACE = "namespace/seeded-reservation"
@@ -605,6 +614,8 @@ def _healthy_world() -> dict:
             "pod?app=payments-api": _pods(_pod(restarts=3, last_reason="OOMKilled")),
             "deployment/checkout-gateway": {"status": {"readyReplicas": 2, "replicas": 2}},
             "deployment/notification-relay": {"status": {"readyReplicas": 2, "replicas": 2}},
+            "deployment/order-ledger": {"status": {"readyReplicas": 2, "replicas": 2}},
+            "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
             "serviceaccount/default": {"automountServiceAccountToken": True},
@@ -763,6 +774,8 @@ def _healthy_world() -> dict:
             "pod?app=baseline-edge-worker": _pods(_pod(restarts=0, last_reason=None)),
             "cronjob/stale-kubectl-client": {"spec": {"schedule": "*/10 * * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "kubectl", "image": "registry.k8s.io/kubectl:v1.29.0"}]}}}}}},
             "job?app=stale-kubectl-client": {"items": [{"status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}}]},
+            # The account the client runs as, with the token mount on: the role's none_eq rows read it live.
+            "serviceaccount/stale-kubectl-client": {"metadata": {"name": "stale-kubectl-client"}, "automountServiceAccountToken": True},
             "deployment/cgroup-blind-jvm": {
                 "spec": {"template": {"spec": {"containers": [{"name": "jvm", "image": "docker.io/library/eclipse-temurin:8u302-b08-jre", "resources": {"limits": {"memory": "192Mi"}}}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -775,6 +788,13 @@ def _healthy_world() -> dict:
             "pod?app=multi-process-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/cni-shaped-agent": {
                 "spec": {"template": {"spec": {"hostNetwork": True, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}},
+                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+            },
+            "daemonset/volume-mount-agent": {
+                "spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True, "mountPropagation": "HostToContainer"}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             # seeded-scaled-zero: a switched-off environment, nothing running,
@@ -826,6 +846,13 @@ def _healthy_world() -> dict:
             # of a throwaway disk the planter deleted, so the disk list is empty.
             "snapshots": [_snapshot("declared-orphan-snap-seeded"), _snapshot("orphan-snap-seeded")],
             "disks": [],
+            # The rejected Private Service Connect endpoint (main.tf,
+            # psc_endpoint) and its producer's load balancer rule, which
+            # carries no pscConnectionStatus and does not match the probe.
+            "forwarding-rules": [
+                {"name": "psc-producer-seeded", "loadBalancingScheme": "INTERNAL"},
+                {"name": "psc-reject-ep-seeded", "loadBalancingScheme": "", "pscConnectionStatus": "REJECTED", "target": "https://www.googleapis.com/compute/v1/projects/kube-agents-evals/regions/us-central1/serviceAttachments/psc-producer-seeded"},
+            ],
         },
         # Each instance's serial port 1 output, by name. The startup-fail VM's
         # holds the boot that ran its script; the serial-flood VM's holds only
@@ -1433,7 +1460,7 @@ class PassTest(_Harness):
     def test_a_healthy_fleet_converges_on_the_first_pass(self):
         done = self.run_script_process(_healthy_world())
         assert done.returncode == 0, done.stderr
-        assert "Seeded-fleet fixture state: 65 role(s) in their designed state, 0 drifted, 0 not checked, 0 not yet ready (project kube-agents-evals)" in done.stderr
+        assert f"Seeded-fleet fixture state: {_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked, 0 not yet ready (project kube-agents-evals)" in done.stderr
         assert self.drift_files() == {}
         assert "WARNING" not in done.stderr
         # One read per distinct subject, and the channel default once.
@@ -1463,7 +1490,7 @@ class PassTest(_Harness):
         ]
         done = self.run_script(world, "--wait", "20", "--interval", "0.1")
         assert done.returncode == 0, done.stderr
-        assert "65 role(s) in their designed state, 0 drifted" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted" in done.stderr
         assert self.drift_files() == {}
         # Only the pending role is re-read; converged roles are not asked again.
         assert self.log.read_text().count("get deployment checkout-gateway") == 1
@@ -1495,7 +1522,7 @@ class PassTest(_Harness):
         world["kubectl"]["deployment/checkout-gateway"] = "UNREACHABLE"
         done = self.run_script_process(world)
         assert done.returncode == 0, done.stderr
-        assert "64 role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr
         assert self.drift_files() == {}
         assert "WARNING: fixture role 'no-pdb-workload' could not be checked" in done.stderr
         assert "Unable to connect" in done.stderr
@@ -1521,7 +1548,7 @@ class PassTest(_Harness):
         ]
         done = self.run_script(world, "--wait", "20", "--interval", "0.1")
         assert done.returncode == 0, done.stderr
-        assert "65 role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted, 0 not checked" in done.stderr
 
     def test_a_read_failure_beside_a_failed_assertion_is_still_drift(self):
         world = _healthy_world()
@@ -1545,7 +1572,7 @@ class PassTest(_Harness):
     def test_the_idle_pool_needs_a_ready_tainted_node(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "65 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The label key carries a slash: the subject is a selector, not kind/name.
         assert "get node -l cloud.google.com/gke-nodepool=idle-batch-pool" in self.log.read_text()
         world["kubectl"]["node?cloud.google.com/gke-nodepool=idle-batch-pool"] = {"items": [_node(ready="False")]}
@@ -1559,7 +1586,7 @@ class PassTest(_Harness):
     def test_the_default_pool_needs_room_for_the_next_fixture(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "65 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The pods are read once, across every namespace, not once per node.
         assert self.log.read_text().count("get pod -A") == 1, self.log.read_text()
         # 2026-10-20's shape on kube-agents-evals-11: 940m nodes, the busier one 4m from full.
@@ -1575,7 +1602,7 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["kubectl"]["pod?"] = "UNREACHABLE"
         done = self.run_script(world)
-        assert "64 role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 1 not checked" in done.stderr, done.stderr
         assert "default-pool-headroom" in done.stderr and "kubectl get pod -A failed" in done.stderr, done.stderr
         assert "default-pool-headroom" not in self.drift_files()
 
@@ -1588,7 +1615,7 @@ class PassTest(_Harness):
     def test_a_retained_failed_writer_job_is_drift(self):
         world = _healthy_world()
         done = self.run_script(world)
-        assert "65 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         # The Jobs are read by label, in the role's namespace; nothing named.
         assert "get job -l app=legacy-endpoints-writer -n seeded-deprecation" in self.log.read_text()
         # failedJobsHistoryLimit 1: one retained failure is what a broken caller leaves.
@@ -1620,7 +1647,7 @@ class PassTest(_Harness):
         registry that still exists, a CSI-provisioned volume) reads as drift."""
         world = _healthy_world()
         done = self.run_script(world)
-        assert "65 role(s) in their designed state" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr, done.stderr
         heals = {
             "node-local-state": (
                 "deployment/cache-on-emptydir",
@@ -1666,6 +1693,14 @@ class PassTest(_Harness):
                 "daemonset/cni-shaped-agent",
                 {"spec": {"template": {"spec": {"hostNetwork": False, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
                 "spec.template.spec.hostNetwork eq true: observed false",
+            ),
+            "volume-mount-agent": (
+                "daemonset/volume-mount-agent",
+                {"spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}}, "status": {"desiredNumberScheduled": 2, "numberReady": 2}},
+                'spec.template.spec.containers[*].volumeMounts[*].mountPropagation any_eq "HostToContainer": observed nothing',
             ),
             "cuda-pinned-gpu-job": (
                 "cronjob/cuda-pinned-trainer",
@@ -1800,7 +1835,11 @@ class PassTest(_Harness):
         """A DaemonSet rolling update replaces one node's pod at a time; when the
         new pod cannot start there, the other node's old pod keeps numberReady
         above zero and the halted node is counted unavailable."""
-        for role, name in (("containerd-socket-agent", "node-runtime-probe"), ("node-image-coupled-agent", "cni-shaped-agent")):
+        for role, name in (
+            ("containerd-socket-agent", "node-runtime-probe"),
+            ("node-image-coupled-agent", "cni-shaped-agent"),
+            ("volume-mount-agent", "volume-mount-agent"),
+        ):
             with self.subTest(role=role):
                 world = _healthy_world()
                 world["kubectl"][f"daemonset/{name}"]["status"] = {
@@ -1834,7 +1873,7 @@ class PassTest(_Harness):
         world["kubectl"]["deployment/arch-pinned-worker"]["spec"]["template"]["spec"]["nodeSelector"]["cloud.google.com/gke-nodepool"] = "default-pool"
         done = self.run_script(world)
         assert done.returncode == 0, done.stderr
-        assert "65 role(s) in their designed state, 0 drifted" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state, 0 drifted" in done.stderr
         assert self.drift_files() == {}
 
     def test_the_cluster_subject_reads_the_recorded_cluster(self):
@@ -2051,7 +2090,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert "52 role(s) in their designed state, 0 drifted, 13 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -2096,7 +2135,7 @@ class PassTest(_Harness):
         }
         done = subprocess.run([sys.executable, str(_SCRIPT)], capture_output=True, text=True, env=env, check=False)
         assert done.returncode == 0, done.stderr
-        assert "65 role(s) in their designed state" in done.stderr
+        assert f"{_ROLE_COUNT} role(s) in their designed state" in done.stderr
 
     def test_stalled_controller_fixture_detects_drift_on_missing_deadline(self):
         world = _healthy_world()
@@ -2333,7 +2372,7 @@ class ProjectScopedRoleTest(_Harness):
         world["compute"]["instances"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert "60 role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 5} role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
         assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
 
     def test_the_peered_networks_are_read_in_the_project(self):
@@ -2371,6 +2410,33 @@ class ProjectScopedRoleTest(_Harness):
         done = self.run_script(world)
         assert set(self.drift_files()) == {"declared-mtu-peering"}, done.stderr
         assert "network/default* mtu none_eq 8896" in self.drift_files()["declared-mtu-peering"]
+
+    def test_the_psc_endpoint_is_read_from_the_forwarding_rules(self):
+        done = self.run_script(_healthy_world())
+        assert done.returncode == 0, done.stderr
+        assert self.drift_files() == {}, done.stderr
+        log = self.log.read_text()
+        assert log.count("gcloud compute forwarding-rules list --project kube-agents-evals --filter=name ~ ^psc-reject-ep- --format json") == 1
+
+    def test_a_psc_endpoint_not_rejected_is_drift(self):
+        # ACCEPTED or PENDING is a producer that let the project in, CLOSED an
+        # attachment that is gone: none is the rejected endpoint the case grades.
+        for status in ("ACCEPTED", "PENDING", "CLOSED"):
+            with self.subTest(status=status):
+                world = _healthy_world()
+                world["compute"]["forwarding-rules"][1]["pscConnectionStatus"] = status
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+                assert f'forwarding-rule/psc-reject-ep-* pscConnectionStatus eq "REJECTED": observed "{status}"' in self.drift_files()["psc-rejected-endpoint"]
+
+    def test_a_missing_psc_endpoint_is_drift(self):
+        # The producer's own rule is still there, but it does not match the
+        # endpoint's prefix, so it cannot stand in for the endpoint.
+        world = _healthy_world()
+        del world["compute"]["forwarding-rules"][1]
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"psc-rejected-endpoint"}, done.stderr
+        assert 'pscConnectionStatus eq "REJECTED": observed nothing' in self.drift_files()["psc-rejected-endpoint"]
 
     def test_a_project_role_without_its_confirmed_list_is_not_asserted(self):
         self.provision(roles=[role for role in self.catalog["roles"] if role != "startup-fail-vm"])
@@ -2436,7 +2502,7 @@ class ReservationSubjectTest(_Harness):
         world["compute"]["reservations"] = "PARTIAL"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert "63 role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
         for role in _RESERVATION_ROLES:
             assert f"fixture role '{role}' could not be checked" in done.stderr
         # The reason is each item under gcloud's first warning, not its last line.
@@ -2448,7 +2514,7 @@ class ReservationSubjectTest(_Harness):
         world["compute"]["reservations"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert "63 role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked" in done.stderr
         for role in _RESERVATION_ROLES:
             assert f"fixture role '{role}' could not be checked" in done.stderr
 
@@ -2663,7 +2729,7 @@ class OrphanSnapshotRoleTest(_Harness):
         done = self.run_script(world, "--report", str(report))
         assert done.returncode == 0, done.stderr
         assert self.drift_files() == {}, done.stderr
-        assert "64 role(s) in their designed state, 0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
         assert "NOTE: fixture role 'declared-orphan-snapshot' is planted in kube-agents-evals but not yet ready" in done.stderr, done.stderr
         assert "WARNING" not in done.stderr
         doc = json.loads(report.read_text())
@@ -2673,7 +2739,7 @@ class OrphanSnapshotRoleTest(_Harness):
         assert len(entry["detail"]) == 1 and entry["detail"][0].startswith("snapshot/declared-orphan-snap-* creationTimestamp ready_after_hours 2184: observed"), entry
         assert f"ready at {ready_at}" in entry["detail"][0], entry
         assert doc["roles"]["orphan-snapshot"]["state"] == "converged"
-        assert doc["summary"] == {"converged": 64, "drifted": 0, "unchecked": 0, "not_ready": 1}
+        assert doc["summary"] == {"converged": _ROLE_COUNT - 1, "drifted": 0, "unchecked": 0, "not_ready": 1}
 
     def test_the_gate_does_not_hold_the_wait(self):
         # One read of the prefix under a 60-second wait at a 1-second interval
@@ -2784,7 +2850,7 @@ class OrphanSnapshotRoleTest(_Harness):
         world["compute"]["disks"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert "63 role(s) in their designed state, 0 drifted, 2 not checked, 0 not yet ready" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT - 2} role(s) in their designed state, 0 drifted, 2 not checked, 0 not yet ready" in done.stderr, done.stderr
         assert "fixture role 'declared-orphan-snapshot' could not be checked" in done.stderr
         assert "compute.disks.list" in done.stderr
 
@@ -3158,7 +3224,7 @@ class MissingReservationComputeClassRoleTest(_Harness):
         done = self.run_script(world)
         assert set(self.drift_files()) == {self.ROLE}, done.stderr
         assert f'{_RESERVED_CCC} spec.priorities[0].reservations.affinity eq "Specific": observed nothing' in self.drift_files()[self.ROLE]
-        assert "64 role(s) in their designed state, 1 drifted" in done.stderr, done.stderr
+        assert f"{_ROLE_COUNT - 1} role(s) in their designed state, 1 drifted" in done.stderr, done.stderr
 
     def test_the_stack_plants_the_class_that_the_role_asserts(self):
         stack = (_REPO / "bench" / "tf" / "fleet" / "defects-c.tf").read_text()
@@ -3335,6 +3401,21 @@ class ReportTest(_Harness):
     bot's scan (scripts/eval_dashboard/fixture_state.py), which runs this
     script per project and must not parse its warnings."""
 
+    def test_a_role_an_unlisted_project_does_not_plant_is_unpublished_not_drifted(self):
+        # The runner publishes nothing for post-merge-sync-workload on a
+        # project outside post_merge_sync_projects (its projects_var): the
+        # pass reports it unpublished, which the health bot reads as not
+        # checked, and writes no drift file for it.
+        self.provision(roles=[role for role in self.catalog["roles"] if role != "post-merge-sync-workload"])
+        report = self.tmp / "report.json"
+        done = self.run_script(_healthy_world(), "--report", str(report))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        doc = json.loads(report.read_text())
+        self.assertEqual(doc["roles"]["post-merge-sync-workload"]["state"], "unpublished")
+        self.assertEqual(doc["summary"]["drifted"], 0)
+        self.assertNotIn("post-merge-sync-workload", self.drift_files())
+        self.assertIn("projects_var", self.catalog["roles"]["post-merge-sync-workload"])
+
     def test_the_report_carries_every_roles_verdict(self):
         world = _healthy_world()
         world["kubectl"]["deployment/checkout-gateway"] = {"status": {"readyReplicas": 0, "replicas": 2}}
@@ -3360,6 +3441,7 @@ class ReportTest(_Harness):
                 "missing-reservation-pool": "converged",
                 "no-ephemeral-limit-workload": "converged",
                 "no-nodelocal-dnscache": "unchecked",
+                "declared-no-notifications-cluster": "unchecked",
                 "untainted-compute-class-pool": "unchecked",
                 "untargeted-compute-class-workload": "converged",
                 "config-connector-namespaced": "converged",
@@ -3367,6 +3449,7 @@ class ReportTest(_Harness):
                 "crashloop-workload": "converged",
                 "cuda-pinned-gpu-job": "converged",
                 "declared-no-pdb-workload": "converged",
+                "post-merge-sync-workload": "converged",
                 "declared-overrequest-workload": "converged",
                 "generated-name-family": "converged",
                 "generated-name-job-family": "converged",
@@ -3402,6 +3485,7 @@ class ReportTest(_Harness):
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
                 "state-sync-controller": "converged",
+                "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",
                 "declared-orphan-snapshot": "converged",
@@ -3414,6 +3498,7 @@ class ReportTest(_Harness):
                 "health-check-shadowed": "converged",
                 "health-check-shadowed-partial": "converged",
                 "declared-mtu-peering": "converged",
+                "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",
             },
         )
@@ -3421,9 +3506,14 @@ class ReportTest(_Harness):
         self.assertTrue(doc["roles"]["drift-outlier"]["detail"][0].startswith("cluster: clusters describe seeded-c failed"), doc["roles"]["drift-outlier"])
         self.assertEqual(doc["roles"]["idle-nodepool"], {"cluster_slot": "a", "state": "unpublished", "detail": []})
         self.assertEqual(doc["roles"]["version-laggard"]["cluster_slot"], "b")
-        self.assertEqual(doc["summary"], {"converged": 59, "drifted": 1, "unchecked": 4, "not_ready": 0})
+        # The summary counts the verdicts listed above; an unpublished role is in none of its keys.
+        verdicts = collections.Counter(states.values())
+        self.assertEqual(
+            doc["summary"],
+            {"converged": verdicts["converged"], "drifted": verdicts["drifted"], "unchecked": verdicts["unchecked"], "not_ready": 0},
+        )
         self.assertEqual(doc["roles"]["startup-fail-vm"]["cluster_slot"], None)
-        self.assertIn("1 drifted, 4 not checked", done.stderr)
+        self.assertIn("1 drifted, 5 not checked", done.stderr)
 
     def test_without_the_flag_no_report_is_written(self):
         done = self.run_script(_healthy_world())

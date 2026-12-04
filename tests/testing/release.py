@@ -18,6 +18,7 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "platform-agent",
     "credential-proxy",
     "kube-proxy",
+    "k8s-api-proxy",
     "agent-sandbox",
     "replay-proxy",
     "pubsub-platform",

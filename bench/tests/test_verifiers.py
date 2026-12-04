@@ -70,6 +70,7 @@ from kube_agents_bench.verifiers import (
     LedgerIssueContainsVerifier,
     PullRequestOpenedVerifier,
     ReplayCardVerifier,
+    ReplyChatVerifier,
     ReplyIsSilentVerifier,
     ReportContainsVerifier,
     ToolCalledVerifier,
@@ -15356,3 +15357,96 @@ def test_report_contains_expands_model_placeholder_from_runner_env(monkeypatch):
     monkeypatch.setenv("MODEL_DEFAULT_NAME", "publishers/google/models/gemini-2.5-pro")
     _stash("I am running on Gemini 2.5 Pro.")
     assert check.verify(timeout_sec=5.0).success
+
+
+# ------------------------------------------------------------ reply_chat
+
+_CHAT = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "payments-api is crash-looping on its 64Mi limit.",
+    "choices": [{"text": "raise the limit to 256Mi", "next": True}],
+}
+_OFFER = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "Two pools can be drained first.",
+    "choices": [{"text": "pool-a", "primary": True}, {"text": "pool-b"}],
+}
+
+
+def _chat(answer_chat):
+    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
+
+
+def test_reply_chat_passes_on_a_headline_and_one_next_step():
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", headline=True, next_step=True).verify(5.0)
+    assert res.success, res.reason
+
+
+def test_reply_chat_fails_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "text alone" in res.reason
+
+
+def test_reply_chat_counts_next_steps_and_options_apart():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2).verify(5.0).success
+    res = ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0)
+    assert not res.success and "0 next-step" in res.reason
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason
+    two_steps = dict(_CHAT, choices=[{"text": "a", "next": True}, {"text": "b", "next": True}])
+    _chat(two_steps)
+    assert not ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0).success
+
+
+def test_reply_chat_fails_a_message_with_no_headline():
+    _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+    # chatmsg accepts a headline of spaces; it is no headline a user reads.
+    _chat({"schema": "kube-agents.chat/v1", "headline": "   "})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+
+
+def test_reply_chat_errors_when_the_run_could_not_say():
+    _chat(None)
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status == "error"
+    transcript.clear()
+    assert ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).status == "error"
+
+
+def test_reply_chat_needs_a_check():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat")
+
+
+def test_reply_chat_max_option_words_reads_options_not_the_next_step():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
+    _chat(dict(_OFFER, choices=[{"text": "drain pool-a first tonight"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    sentence = "drain pool-a first because it carries the least traffic tonight"
+    _chat(dict(_OFFER, choices=[{"text": sentence}, {"text": "pool-b"}]))
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0)
+    assert not res.success and "1 option label(s) run past 4 words" in res.reason
+    # A next step is a button's action, not an option; its length is not read.
+    _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
+
+
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+    _chat(None)
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"

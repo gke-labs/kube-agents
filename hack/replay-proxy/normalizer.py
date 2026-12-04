@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 # Hex digits of the normalizer source hash kept in NORMALIZER_VERSION.
 NORMALIZER_VERSION_HEX_CHARS = 16
@@ -126,6 +126,11 @@ LINE_BREAK = "\n"
 # A line that opens a JSON document, and an indented line continuing a warning.
 JSON_LINE_RE = re.compile(r"^[{\[]", re.M)
 CONTINUATION_PREFIXES = (" ", "\t")
+# gcloud's stderr progress line for get-server-config, which lands between or
+# after the JSON documents of a chained command run to run. Moved after them
+# (progress_lines_last) only when the rest is JSON documents and blank lines;
+# the location it names stays in the key.
+GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 # Hermes' skill_view result lists a skill's files per support directory as
 # glob/rglob returns them, in directory order, which differs from pod to pod:
 # `linked_files` (tools/skills_tool.py `_skill_linked_files`) and, when the
@@ -181,6 +186,19 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# A card view's prior-attempt heading (Hermes kanban_db `_ctx_prior_attempts`):
+# `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
+# after the start time is a reading of the clock when the card was polled
+# (`just now` under a minute, then `5m`/`3h`/`2d ago`), and the start time's
+# bucket already says how long ago in equal or coarser steps, so the age becomes one
+# unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
+# Only on that heading line, with real or JSON-escaped line breaks.
+ATTEMPT_HEADING_AGE_RE = re.compile(
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
+    re.MULTILINE,
+)
+ATTEMPT_AGE_PLACEHOLDER = f"{OPEN}ATTEMPTAGE{CLOSE}"
 # Table columns that hold an age: kubectl's `AGE` and `LAST SEEN`, and the
 # `Age` column of `kubectl describe`'s Events table.
 AGE_COLUMN_NAMES = ("AGE", "LAST SEEN", "Age")
@@ -233,6 +251,14 @@ RFC1123_RE = re.compile(
 OPENSSL_TS_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})(?: GMT)?\b")
 # `Nov  2 04:13` and `Nov  2  2025` (ls -l).
 LS_DATE_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) {1,2}(?:(\d{2}):(\d{2})|(\d{4}))\b")
+# The `..` entry of `ls -la` shows the parent directory's mtime, which tracks
+# how long the install has been up, not anything a case asks about: its time
+# keys as one fixed token (Normalizer.ls_time), still noted for answers. The
+# line before the date (mode, links, owner, group, size, `-h`'s too) and the name after it
+# must be a directory's `..` entry exactly; `.` and every other entry bucket.
+LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+(?:[.,]\d+)?[KMGTP]?\s+$")
+LS_PARENT_ENTRY_TAIL = " .."
+TIME_LS_PARENT = f"{OPEN}{TIME_CLASS}_ls_parent{CLOSE}"
 # `Thursday, November 05, 2026 (UTC, UTC+00:00)`: the date Hermes writes into
 # the system prompt as "Conversation started". It has no time of day, so it
 # becomes how many calendar days it is from the request's own day (in the
@@ -362,6 +388,34 @@ COMMIT_HEX = r"([0-9a-f]{" + str(COMMIT_MIN_HEX) + "," + str(COMMIT_MAX_HEX) + r
 COMMIT_RE = re.compile(r"[\w.⟦⟧-]+/[\w.⟦⟧-]+@" + COMMIT_HEX)
 # The same commits in a forge URL: `…/blob/<sha>/README.md`, `…/tree/<sha>`, `…/commit/<sha>`.
 COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
+# A full commit under a JSON `sha` key: runbook_lookup.py's `searched_repos[].sha`
+# and `matches[].sha` are the head of the install's own GitOps repository, so
+# they differ between otherwise identical runs. Only a whole 40-hex value under
+# that key, so a short or non-hex `sha` stays; the same value gets the same
+# placeholder, so two shas the agent compares stay equal or distinct. The quotes
+# may be backslash-escaped (a JSON document inside a terminal result's string).
+# The placeholder keys on the exact value, so it would lose that a shorter
+# commit the request binds elsewhere (SPENT_REVISION_RE's 12 hex) abbreviates
+# this one: "the branch is still at the spent revision" and "the branch moved"
+# would key alike. A full value the request holds a prefix of anywhere, or a
+# longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
+# a miss, never a wrong answer. Decided over the whole request, like the CIDR
+# decision, so a later message can change how an earlier one keys.
+# The version-control verbs print the same commits under `revision`: `clone`'s
+# head of the install's GitOps repository, `publish`'s new commit,
+# `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
+# when the branch has not moved, so the guard above covers it). Every
+# `revision` in agents/ scripts is a commit or a git object id. Helm and
+# Deployment revisions are numbers; Argo CD's sync revision is a GitOps commit
+# and binding it is intended.
+SHA_KEYS = ("sha", "revision")
+FULL_SHA_HEX = 40
+FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
+SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+# Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
+# after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
+FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
+RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
 # (Mapping.apply_to_answer, Mapping.identifier_left_literal).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
@@ -393,6 +447,46 @@ SPENT_REVISION_RE = re.compile(
     r"(?:That proposal's last revision, |(?:held|holds) the branch at |Deleted the spent branch at )" + COMMIT_HEX)
 PROPOSAL_NUMBER_BEFORE = r"(?<!\d)"
 PROPOSAL_NUMBER_AFTER = r"(?!\d)"
+# A container's runtime id as a pod's status and `kubectl describe` give it:
+# `containerID: containerd://<64 hex>` (or `docker://`, `cri-o://`). A new one
+# is made at every container start, so it differs between otherwise identical
+# runs. Only the 64-hex id after one of those schemes, so a runtime version
+# (`containerd://1.7.34`) and an image digest (`@sha256:<64 hex>`) stay
+# literal; the scheme stays too. Numbered by first appearance, so whether two
+# reads name the same container (a restart between them or not) stays in the
+# key. An answer abbreviating one is caught as a commit's is (identifier_left_literal).
+CONTAINER_CLASS = "CONTAINER"
+CONTAINER_ID_HEX = 64
+CONTAINER_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:containerd|docker|cri-o)://([0-9a-f]{" + str(CONTAINER_ID_HEX) + r"})(?![0-9A-Za-z])")
+# Classes an answer may shorten to a leading run of hex (identifier_left_literal).
+HEX_PREFIX_CLASSES = (COMMIT_CLASS, CONTAINER_CLASS)
+
+# GKE's other per-install names, beside the node's (NODE): a node pool's managed
+# instance group `gk[e3]-<cluster>-<pool>-<8 hex>-grp` (one per zone, its hash
+# the start of its nodes' names), the cluster's pod range
+# `gke-<cluster>-pods-<8 hex>`, and an Autopilot auto-provisioned pool
+# `nap-<8 [a-z0-9]>`. Each install draws new ones, so they differ between
+# otherwise identical runs. Only the hash is replaced: the cluster and pool stay,
+# and each distinct hash gets its own placeholder, so which pool, how many pools
+# and how many groups stay in the key. A group and its nodes get unrelated
+# placeholders; the pool name, and the zone in the group's URL, still tie them. A
+# `nap-` name counts only on its own or inside a node or group name
+# (`nap-location-any` stays).
+GKE_NAME_START = r"\bgk[e3]-(?:[a-z0-9-]|" + re.escape(OPEN) + r"[A-Za-z0-9_]+" + re.escape(CLOSE) + r")+?"
+GKE_NAME_HASH = r"([0-9a-f]{8})"
+GKE_NAME_END = r"(?![A-Za-z0-9_-])"
+MIG_CLASS = "MIG"
+MIG_SUFFIX = "-grp"
+MIG_RE = re.compile(GKE_NAME_START + "-" + GKE_NAME_HASH + re.escape(MIG_SUFFIX) + GKE_NAME_END)
+POD_RANGE_CLASS = "PODRANGE"
+POD_RANGE_PART = "-pods-"
+POD_RANGE_RE = re.compile(GKE_NAME_START + re.escape(POD_RANGE_PART) + GKE_NAME_HASH + GKE_NAME_END)
+NAP_CLASS = "NAP"
+NAP_POOL_PREFIX = "nap-"
+NAP_POOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
+    r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -404,7 +498,9 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (COMMIT_CLASS, COMMIT_RE, 1),
     (COMMIT_CLASS, COMMIT_URL_RE, 1),
     (COMMIT_CLASS, SPENT_REVISION_RE, 1),
+    (COMMIT_CLASS, SHA_FIELD_RE, 1),
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
+    (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
     # `declared-intent-` (CLONE_TMP_PREFIX in audit_report.py) and 8 random characters.
@@ -419,10 +515,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
-    # GKE node: gke-<cluster>-<pool>-<8 hex>-<4>; the cluster and pool stay. The
-    # name may hold a placeholder already (`gke-⟦EVALPROJECT_1⟧-default-pool-…`).
-    ("NODE", re.compile(r"\bgke-(?:[a-z0-9-]|" + re.escape(OPEN) + r"[A-Za-z0-9_]+" + re.escape(CLOSE) + r")+?"
-                        r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
+    (NAP_CLASS, NAP_POOL_RE, 1),
+    (MIG_CLASS, MIG_RE, 1),
+    (POD_RANGE_CLASS, POD_RANGE_RE, 1),
+    # GKE node: gke-<cluster>-<pool>-<8 hex>-<4> (gk3- on Autopilot); the cluster
+    # and pool stay. The name may hold a placeholder already
+    # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
+    ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
     ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
 ]
@@ -505,6 +604,32 @@ SIMILAR_FILES_KEY = "similar_files"
 # content is written `...\nINVENTORY.md`, with a word character before it.
 DROPPED_FILE_BEFORE = r"(?:(?<![\w.-])|(?<=\\[ntr]))"
 DROPPED_FILE_AFTER = r"(?![\w-]|\.\w)"
+# The fleet audit's `start` finds the stream's ledger by label (audit_report.py
+# `_open_ledgers_labelled`, logged `[FLEET-AUDIT] forge issue-list <repo>`) and,
+# when that listing comes back empty, reads the ledgers the report store
+# remembers, highest first, until one is open and labelled or a read fails
+# (`_ledger_the_listing_left_out`), logging
+# `[FLEET-AUDIT] forge issue-view <repo> #<n>` for each. The numbers, and how many
+# there are, come from the install's run history, so they differ between
+# otherwise identical runs. What the reads found stays in the key: the output's
+# `issue` field, the "left out #<n>" WARNING, a `FAILED:` line and "could not
+# read #<n>". So the run of `issue-view` log lines straight after an
+# `issue-list` log line for the same repository is dropped from the key (the
+# forwarded request is unchanged); any other `issue-view` line stays. A number
+# only those lines held is never served: an answer that holds it with no digit
+# beside it is not saved (Mapping.answer_repeats_bare_number). A number the
+# rest of the text keeps as a ledger (`#<n>`, or `"issue": <n>`: the found
+# ledger's) is keyed there and stays allowed.
+FLEET_AUDIT_LOG_PREFIX = r"(?:\[[^\]\n\\]*\] )?\[FLEET-AUDIT\] "
+FLEET_AUDIT_REPO = r"[\w.⟦⟧-]+/[\w.⟦⟧-]+"
+LEDGER_PROBE_RUN_RE = re.compile(
+    r"(?m)^(" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-list (" + FLEET_AUDIT_REPO + r"))"
+    r"((?:\n" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-view \2 #\d+)+)$")
+LEDGER_PROBE_NUMBER_RE = re.compile(r"#(\d+)$", re.M)
+LEDGER_PROBE_MARKER = "[FLEET-AUDIT] forge issue-view"
+# How the kept text names a ledger: `#<n>`, or the output's `issue` field
+# (its quotes may be backslash-escaped). The number follows.
+LEDGER_KEPT_BEFORE = r'(?:#|\bissue\\*"\s*:\s*)'
 # The front door's kanban_create result carries `"queued": true, "queue":
 # {"running": N, "limit": M}` when the new card's class has no free dispatcher
 # slot at that moment, and neither key otherwise; being queued doesn't change the
@@ -541,7 +666,7 @@ TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
 # Classes whose value is the tail of a longer name (`web-` + the pod's hash
 # suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
 # so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP")
+SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -610,6 +735,31 @@ def warnings_last(text: str) -> str:
     return text
 
 
+def progress_lines_last(text: str) -> str:
+    """JSON documents with gcloud progress lines among them, as the documents and then those lines.
+
+    Any other line (an ERROR, plain output) keeps the whole text in its order.
+    """
+    lines = text.split(LINE_BREAK)
+    progress = [line for line in lines if GCLOUD_PROGRESS_LINE_RE.match(line)]
+    if not progress:
+        return text
+    rest = LINE_BREAK.join(line for line in lines if not GCLOUD_PROGRESS_LINE_RE.match(line)).strip()
+    decoder = json.JSONDecoder()
+    end = 0
+    while end < len(rest):
+        if rest[end] not in JSON_OPENERS:
+            return text
+        try:
+            _, end = decoder.raw_decode(rest, end)
+        except ValueError:
+            return text
+        end = len(rest) - len(rest[end:].lstrip())
+    if not rest:
+        return text
+    return LINE_BREAK.join([rest] + progress)
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -640,6 +790,15 @@ def sorted_skill_listings(text: str) -> str:
     if tail is not None:
         return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
     return json.dumps(parsed, ensure_ascii=False) if moved else text
+
+
+def ls_parent_entry(m: "re.Match[str]") -> bool:
+    """Whether an LS_DATE_RE match is the date of an `ls -l` line for `..` (LS_PARENT_ENTRY_HEAD_RE)."""
+    text = m.string
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -856,6 +1015,9 @@ class Mapping:
     # Whether a kanban_create result the key dropped `queued` from was queued
     # (without_queue_fields), which an answer must not talk about.
     create_queued: bool = False
+    # Ledger numbers only the dropped fleet-audit probe lines held
+    # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
+    dropped_ledger_numbers: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -884,7 +1046,8 @@ class Mapping:
         return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued)
+                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
+                       set(self.dropped_ledger_numbers))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -996,16 +1159,17 @@ class Mapping:
 
         A backstop for apply_to_answer: such an answer would be served with the
         recording's value. IPs count only where no digit or `.`+digit borders
-        them, so 10.1.2.3 is not found in 10.1.2.30. A commit counts also as
-        any run of 7 or more hex digits that starts it, or that it starts: an
-        answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no pattern binds that.
+        them, so 10.1.2.3 is not found in 10.1.2.30. A commit or container id
+        counts also as any run of 7 or more hex digits that starts it, or that it
+        starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
+        pattern binds that.
         """
         hex_runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
-            if token_class(token) == COMMIT_CLASS:
+            if token_class(token) in HEX_PREFIX_CLASSES:
                 if hex_runs is None:
                     hex_runs = HEX_RUN_RE.findall(text)
                 if any(run.startswith(value) or value.startswith(run) for run in hex_runs):
@@ -1097,6 +1261,9 @@ class Mapping:
         for value in self.proposal_numbers:
             if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
                 return True
+        for value in self.dropped_ledger_numbers:
+            if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
+                return True
         return self.answer_repeats_dropped_count(text)
 
     def answer_repeats_dropped_count(self, text: str) -> bool:
@@ -1122,9 +1289,11 @@ def age_unit(value: str) -> str:
 class Normalizer:
     """Normalizes one request. Holds the request time and the mapping."""
 
-    def __init__(self, now: float, keep_ips: bool):
+    def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset()):
         self.now = now
         self.keep_ips = keep_ips
+        # Full shas a `sha` field keeps literal (shas_with_related_hex).
+        self.literal_shas = literal_shas
         self.mapping = Mapping()
         # The timestamp texts walked since the caller last cleared this, in order,
         # and whether bucket_times notes them: not while timed only asks
@@ -1258,6 +1427,12 @@ class Normalizer:
         self.mapping.create_queued = self.mapping.create_queued or queued
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
+    def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
+        if pattern is SHA_FIELD_RE and value in self.literal_shas:
+            return value
+        return self.mapping.placeholder(cls, value)
+
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
         if key is not None and self.is_opaque(key, in_tool_call):
@@ -1268,6 +1443,8 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+            return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
         return None
@@ -1301,7 +1478,7 @@ class Normalizer:
         for event in obj:
             if not self.dropped_event(event):
                 continue
-            scratch = Normalizer(self.now, self.keep_ips)
+            scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
             scratch.walk(event)
             self.merge_unrestorable(scratch.mapping)
             self.note_counts(event.get(EVENT_PAYLOAD_KEY))
@@ -1314,6 +1491,7 @@ class Normalizer:
         self.mapping.dates |= other.dates
         self.mapping.today_dates |= other.today_dates
         self.mapping.proposal_numbers |= other.proposal_numbers
+        self.mapping.dropped_ledger_numbers |= other.dropped_ledger_numbers
 
     def note_counts(self, payload: Any, key: Optional[str] = None) -> None:
         """Every integer in a dropped event's payload, with the key it sat under (Mapping.answer_repeats_dropped_count)."""
@@ -1343,7 +1521,7 @@ class Normalizer:
         """
         for pattern in (RECENT_WORK_RE, RECENT_WORK_ESCAPED_RE):
             for m in pattern.finditer(text):
-                scratch = Normalizer(self.now, self.keep_ips)
+                scratch = Normalizer(self.now, self.keep_ips, self.literal_shas)
                 digest = scratch.text(m.group(0), strip=False)
                 self.merge_unrestorable(scratch.mapping)
                 self.mapping.dropped_hex.update(run for run in HEX_RUN_RE.findall(PLACEHOLDER_RE.sub(" ", digest))
@@ -1351,6 +1529,21 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+
+    def ledger_probes_dropped(self, text: str) -> str:
+        """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
+        if LEDGER_PROBE_MARKER not in text:
+            return text
+        numbers: Set[str] = set()
+
+        def drop(m: "re.Match[str]") -> str:
+            numbers.update(LEDGER_PROBE_NUMBER_RE.findall(m.group(3)))
+            return m.group(1)
+
+        kept = LEDGER_PROBE_RUN_RE.sub(drop, text)
+        self.mapping.dropped_ledger_numbers.update(
+            n for n in numbers if not re.search(LEDGER_KEPT_BEFORE + re.escape(n) + PROPOSAL_NUMBER_AFTER, kept))
+        return kept
 
     def beside(self, flag: bool, walk: Callable[[], Any]) -> Any:
         """Run `walk` with time_beside also set when `flag` is, then restore the enclosing value.
@@ -1457,13 +1650,14 @@ class Normalizer:
         positions. It binds nothing; a value it swaps is the placeholder the
         binding pass would have given it.
         """
-        text = warnings_last(text)
+        text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
         if nested is not None:
             return json.dumps(self.walk(nested), sort_keys=True, ensure_ascii=False)
         if strip:
             self.digest_guards(text)
             text = strip_recent_work(text)
+        text = self.ledger_probes_dropped(text)
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1473,7 +1667,8 @@ class Normalizer:
                 text = self.sub_group(pattern, group, lambda v: self.mapping.bound(v) or v, text)
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
-            text = self.sub_group(pattern, group, lambda v, c=cls: self.mapping.placeholder(c, v), text)
+            text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
+        text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)
         text = self.sub_group(COMMENT_ID_TEXT_RE, 3, self.comment_id_number, text)
@@ -1514,6 +1709,11 @@ class Normalizer:
             return whole[: start - base] + fn(m.group(group)) + whole[end - base :]
 
         return pattern.sub(sub, text)
+
+    def attempt_age(self, m: "re.Match[str]") -> str:
+        # Noted as an age, so an answer repeating it is not saved (Mapping.ages).
+        self.mapping.ages.add(m.group(3) or m.group(2))
+        return m.group(1) + ATTEMPT_AGE_PLACEHOLDER + m.group(4)
 
     def age_words(self, m: "re.Match[str]") -> str:
         unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
@@ -1668,7 +1868,8 @@ class Normalizer:
                 )
         except ValueError:
             return m.group(0)
-        return self.timestamp(m.group(0), when)
+        token = self.timestamp(m.group(0), when)
+        return TIME_LS_PARENT if ls_parent_entry(m) else token
 
     def age_columns(self, text: str) -> str:
         """Replace ages in a table's AGE / LAST SEEN / Age column, by column position."""
@@ -1722,6 +1923,8 @@ class NormalizedRequest:
     now: float = 0.0
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
+    # The full shas a `sha` field keeps literal (shas_with_related_hex).
+    literal_shas: FrozenSet[str] = frozenset()
 
     @property
     def message_hashes(self) -> List[str]:
@@ -1748,8 +1951,10 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     each message at first sighting, for that reason.
     """
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
-    keep_ips = CIDR_RE.search(json.dumps(kept, ensure_ascii=False)) is not None
-    normalizer = Normalizer(now, keep_ips)
+    raw = json.dumps(kept, ensure_ascii=False)
+    keep_ips = CIDR_RE.search(raw) is not None
+    literal_shas = shas_with_related_hex(raw)
+    normalizer = Normalizer(now, keep_ips, literal_shas)
     raw_messages = kept.pop(MESSAGES_FIELD, None)
     messages = []
     # Timestamp texts outside assistant messages, in order (TIME_LITERAL_CLASS):
@@ -1764,7 +1969,15 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     if raw_messages is not None and not isinstance(raw_messages, list):
         settings[MESSAGES_FIELD] = normalizer.walk(raw_messages)
     return NormalizedRequest(messages=messages, settings=settings, mapping=normalizer.mapping,
-                             now=now, keep_ips=keep_ips, history_mapping=history_mapping)
+                             now=now, keep_ips=keep_ips, history_mapping=history_mapping,
+                             literal_shas=literal_shas)
+
+
+def shas_with_related_hex(text: str) -> FrozenSet[str]:
+    """The full shas in `text` that another run of hex in it starts, or that start one (SHA_FIELD_RE)."""
+    runs = set(RELATED_HEX_RUN_RE.findall(text))
+    return frozenset(sha for sha in set(FULL_SHA_RUN_RE.findall(text))
+                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) for run in runs))
 
 
 @dataclass(frozen=True)
@@ -1858,7 +2071,7 @@ def answer_after(normalized: NormalizedRequest, answer: Any) -> str:
     left them, so numbering continues where the history stopped, without
     normalizing the request again.
     """
-    walker = Normalizer(normalized.now, normalized.keep_ips)
+    walker = Normalizer(normalized.now, normalized.keep_ips, normalized.literal_shas)
     walker.mapping = normalized.history_mapping.copy()
     message = dict(answer, role=ASSISTANT_ROLE) if isinstance(answer, dict) else answer
     return answer_identity(walker.walk_message(message))

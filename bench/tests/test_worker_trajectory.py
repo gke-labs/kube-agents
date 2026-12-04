@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sqlite3
 import re
 import subprocess
@@ -28,7 +29,7 @@ from devops_bench.agents import AgentResult
 from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry
 
-from kube_agents_bench import harness, transcript, verifiers, worker_trajectory
+from kube_agents_bench import harness, model_time, transcript, verifiers, worker_trajectory
 from kube_agents_bench.verifiers import ToolCalledVerifier
 
 FRONT = "t_front01"
@@ -232,10 +233,15 @@ def _run_script(
     max_code_args: int = worker_trajectory.MAX_CODE_ARGS_CHARS,
     redactor: Path = REDACTOR,
     supplement: Path = SUPPLEMENT,
+    floor: int | None = None,
 ) -> str:
-    """The in-pod script under the test interpreter, with the caps the harness passes."""
+    """The in-pod script under the test interpreter, with the caps the harness passes
+    and, when given, the run's ``floor`` as the harness's ``sh`` line sets it."""
     if not REDACTOR.exists():
         pytest.skip(f"{REDACTOR} is not beside this checkout")
+    env = {k: v for k, v in os.environ.items() if k != model_time.FLOOR_ENV}
+    if floor is not None:
+        env[model_time.FLOOR_ENV] = str(floor)
     proc = subprocess.run(
         [
             sys.executable,
@@ -256,6 +262,7 @@ def _run_script(
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr
     return proc.stdout
@@ -311,6 +318,209 @@ def test_the_read_walks_from_the_front_card_to_the_cluster_agent(data_root: Path
     ]
     assert payload["errors"] == []
     assert payload["truncated"] is False
+
+
+# The run's floor in the pod's epoch seconds, for the model-time read.
+_RUN_FLOOR = 1_800_000_000
+_NANOS_PER_SECOND = 1_000_000_000
+
+
+_IN_THE_RUN = (_RUN_FLOOR + 60) * _NANOS_PER_SECOND
+_BEFORE_THE_RUN = (_RUN_FLOOR - 60) * _NANOS_PER_SECOND
+# When hermes stamped the worker's session ended, in its own epoch seconds.
+_WORKER_ENDED_AT = float(_RUN_FLOOR + 90)
+
+
+def _plant_cluster_spans(root: Path, *, ts: int = _IN_THE_RUN, older: tuple[int, ...] = ()) -> Path:
+    """Two model calls of the Cluster Agent's session in its profile's span store.
+
+    ``older`` are the times of another session's rows, written first, so the
+    store's oldest rows are not this session's.
+    """
+    store = root / "profiles" / "cluster-abc" / model_time.SPAN_STORE
+    with sqlite3.connect(store) as conn:
+        conn.execute(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL,"
+            " ts INTEGER NOT NULL, data TEXT NOT NULL)"
+        )
+        for when in older:
+            span = {"name": "api.model-default", "duration_ms": 900.0, "attributes": {"session.id": "an-earlier-run"}}
+            conn.execute("INSERT INTO events (kind, ts, data) VALUES ('span', ?, ?)", (when, json.dumps(span)))
+        for took in (1500.0, 2250.5):
+            span = {"name": "api.model-default", "duration_ms": took, "attributes": {"session.id": CLUSTER_SESSION}}
+            conn.execute("INSERT INTO events (kind, ts, data) VALUES ('span', ?, ?)", (ts, json.dumps(span)))
+    return store
+
+
+def _with_hermes_columns(root: Path, profile: str = "cluster-abc", *, ended: bool = True) -> Path:
+    """Give ``profile``'s session store the columns hermes records a session's parent and its end in.
+
+    With ``ended`` every session there carries the end stamp, as a worker's
+    does once its run has closed.
+    """
+    state = root / "profiles" / profile / "state.db"
+    with sqlite3.connect(state) as conn:
+        conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
+        conn.execute("ALTER TABLE sessions ADD COLUMN ended_at REAL")
+        if ended:
+            conn.execute("UPDATE sessions SET ended_at = ?", (_WORKER_ENDED_AT,))
+    return state
+
+
+def _sessions(payload: dict) -> dict[str, dict]:
+    return {s["id"]: s for c in payload["cards"] for s in c["sessions"]}
+
+
+def test_the_read_times_each_worker_session_from_its_profiles_span_store(data_root: Path) -> None:
+    """The Cluster Agent's store holds two model calls; the platform worker's
+    profile has no span store, so its session is untimed rather than zero."""
+    _plant_cluster_spans(data_root)
+    _with_hermes_columns(data_root)
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    sessions = _sessions(payload)
+    assert sessions[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": True}
+    assert sessions[PLATFORM_SESSION]["model_time"] is None
+    assert model_time.worker_sessions(payload) == [None, model_time.SessionTime(2, 3750.5, True)]
+    assert not [e for e in payload["errors"] if "model time" in e]
+
+
+def test_a_worker_session_is_a_part_when_its_store_trimmed_into_the_run(data_root: Path) -> None:
+    """The floor reaches the worker read: a store whose oldest span is from
+    inside the run, with a row already deleted, may have lost a call."""
+    store = _plant_cluster_spans(data_root)
+    _with_hermes_columns(data_root)
+    with sqlite3.connect(store) as conn:
+        conn.execute("DELETE FROM events WHERE seq = 1")
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 1, "ms": 2250.5, "whole": False}
+
+
+def test_a_worker_session_is_whole_when_the_trim_stopped_short_of_the_run(data_root: Path) -> None:
+    """A store that has trimmed, whose oldest span left is another session's
+    from before the run began: every row since is still there. Without the
+    floor the same rows cannot be held against anything."""
+    store = _plant_cluster_spans(data_root, older=(_BEFORE_THE_RUN - _NANOS_PER_SECOND, _BEFORE_THE_RUN))
+    _with_hermes_columns(data_root)
+    with sqlite3.connect(store) as conn:
+        conn.execute("DELETE FROM events WHERE seq = 1")
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": True}
+    payload = _payload(_run_script(data_root, [FRONT]))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": False}
+
+
+@pytest.mark.parametrize("plant", ["still-open", "no-end-column"])
+def test_a_worker_session_that_has_not_ended_is_a_part(data_root: Path, plant: str) -> None:
+    """A card can close, or the wait can give up on it, while its worker is
+    still in a model call that no span records yet. hermes stamps the session
+    when the worker's run closes; without the stamp, or on a store that keeps
+    none, the calls read so far are a part."""
+    _plant_cluster_spans(data_root)
+    if plant == "still-open":
+        _with_hermes_columns(data_root, ended=False)
+    else:
+        state = data_root / "profiles" / "cluster-abc" / "state.db"
+        with sqlite3.connect(state) as conn:
+            conn.execute("ALTER TABLE sessions ADD COLUMN parent_session_id TEXT")
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": False}
+
+
+def test_a_worker_sessions_calls_from_before_the_run_are_not_the_runs(data_root: Path) -> None:
+    """An awaited card can be an earlier repetition's, handed back by its key.
+    A call that ended before the run began is left out of the sum, and a
+    session that has one is a part; a session with nothing else is untimed."""
+    store = _plant_cluster_spans(data_root)
+    _with_hermes_columns(data_root)
+    with sqlite3.connect(store) as conn:
+        conn.execute("UPDATE events SET ts = ? WHERE seq = 1", (_BEFORE_THE_RUN,))
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 1, "ms": 2250.5, "whole": False}
+    with sqlite3.connect(store) as conn:
+        conn.execute("UPDATE events SET ts = ?", (_BEFORE_THE_RUN,))
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] is None
+
+
+def test_a_worker_session_that_was_continued_is_a_part(data_root: Path) -> None:
+    """A session hermes compressed goes on under a child id; the calls after
+    the compression carry the child's id and are not in this session's sum."""
+    _plant_cluster_spans(data_root)
+    state = _with_hermes_columns(data_root)
+    with sqlite3.connect(state) as conn:
+        conn.execute("INSERT INTO sessions (id, parent_session_id) VALUES ('the-continuation', ?)", (CLUSTER_SESSION,))
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": False}
+
+
+def test_a_worker_session_whose_store_records_no_parents_is_a_part(data_root: Path) -> None:
+    """The fixture's ``sessions`` table has no parent column: the store cannot
+    show the session standing alone, which is not taken as a yes."""
+    _plant_cluster_spans(data_root)
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    assert _sessions(payload)[CLUSTER_SESSION]["model_time"] == {"calls": 2, "ms": 3750.5, "whole": False}
+
+
+@pytest.mark.parametrize("plant", ["not-a-database", "attributes-not-a-dict", "raises"])
+def test_a_model_time_read_that_fails_costs_the_session_only_that_entry(
+    data_root: Path, monkeypatch: pytest.MonkeyPatch, plant: str
+) -> None:
+    """The spans are another writer's rows. Whatever they hold, the worker's
+    calls and tokens still come back and the session keeps its place."""
+    store = data_root / "profiles" / "cluster-abc" / model_time.SPAN_STORE
+    if plant == "not-a-database":
+        store.write_text("not a database", encoding="utf-8")
+    elif plant == "attributes-not-a-dict":
+        _plant_cluster_spans(data_root)
+        with sqlite3.connect(store) as conn:
+            span = {"name": "api.model-default", "duration_ms": 9.0, "attributes": [CLUSTER_SESSION]}
+            conn.execute("UPDATE events SET data = ?", (json.dumps(span),))
+    else:
+        # Any error at all inside the read, not only the store's own.
+        _plant_cluster_spans(data_root)
+        broken = worker_trajectory._IN_POD_SCRIPT.replace(
+            "def run_floor_ns():\n", "def run_floor_ns():\n    raise ValueError('boom')\n", 1
+        )
+        assert broken != worker_trajectory._IN_POD_SCRIPT
+        monkeypatch.setattr(worker_trajectory, "_IN_POD_SCRIPT", broken)
+    payload = _payload(_run_script(data_root, [FRONT], floor=_RUN_FLOOR))
+    session = _sessions(payload)[CLUSTER_SESSION]
+    assert session["model_time"] is None
+    assert session["calls"] == 1 and session["tokens"] == CLUSTER_TOKENS
+    noted = [e for e in payload["errors"] if "model time" in e]
+    assert bool(noted) == (plant != "attributes-not-a-dict"), payload["errors"]
+    assert payload["unread"] == []
+
+
+def test_a_shell_that_exports_the_floor_hands_it_to_the_pod_read(
+    data_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end under ``sh``, as ``harness._settle`` runs it: the same
+    trimmed store is whole with the run's floor and a part without it."""
+    if not REDACTOR.exists():
+        pytest.skip(f"{REDACTOR} is not beside this checkout")
+    store = _plant_cluster_spans(data_root, older=(_BEFORE_THE_RUN - _NANOS_PER_SECOND, _BEFORE_THE_RUN))
+    _with_hermes_columns(data_root)
+    with sqlite3.connect(store) as conn:
+        conn.execute("DELETE FROM events WHERE seq = 1")
+    monkeypatch.setattr(worker_trajectory, "DATA_ROOT", str(data_root))
+    monkeypatch.setattr(worker_trajectory, "REDACTOR_PATH", str(REDACTOR))
+    monkeypatch.setattr(worker_trajectory, "SUPPLEMENT_PATH", str(SUPPLEMENT))
+    monkeypatch.setattr(worker_trajectory, "HERMES_PYTHON", str(data_root / "no-such-python"))
+    monkeypatch.setattr(worker_trajectory, "FALLBACK_PYTHON", sys.executable)
+    monkeypatch.delenv(model_time.FLOOR_ENV, raising=False)
+
+    def shell(cmd: str, timeout: float) -> str:
+        proc = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    whole = []
+    for floored in (model_time.with_floor(shell, _RUN_FLOOR), shell):
+        captured = worker_trajectory.capture(floored, [FRONT], 10.0)
+        assert captured is not None
+        whole.append(_sessions(captured.summary)[CLUSTER_SESSION]["model_time"]["whole"])
+    assert whole == [True, False]
 
 
 def test_parents_maps_each_fanned_out_card_to_the_card_that_filed_it(data_root: Path) -> None:
@@ -1735,6 +1945,135 @@ def test_gaps_leaves_out_notes_that_hide_no_worker() -> None:
 
 def test_gaps_is_empty_for_a_complete_read() -> None:
     assert worker_trajectory.gaps({"cards": [], "errors": [], "unread": [], "truncated": False, "calls": 3}) == []
+
+
+_KEEPS_SESSIONS = [worker_trajectory.WITHHELD_ENTRIES_GAP, worker_trajectory.CALL_CAP_GAP]
+
+
+@pytest.mark.parametrize(
+    ("trajectory", "lost"),
+    [
+        ([], False),
+        ([{"name": "kanban_create", "args": {"gaps": ["not a gap entry"]}}, "not an entry", None], False),
+        ([worker_trajectory.gap_entry([worker_trajectory.WITHHELD_ENTRIES_GAP])], False),
+        ([worker_trajectory.gap_entry([worker_trajectory.CALL_CAP_GAP])], False),
+        ([worker_trajectory.gap_entry(_KEEPS_SESSIONS)], False),
+        ([worker_trajectory.gap_entry([worker_trajectory.UNREAD_CAPTURE_GAP])], True),
+        ([worker_trajectory.gap_entry([worker_trajectory.TRUNCATED_GAP])], True),
+        ([worker_trajectory.gap_entry([*_KEEPS_SESSIONS, "no session found for card t_card01"])], True),
+        (
+            [
+                worker_trajectory.gap_entry([worker_trajectory.CALL_CAP_GAP]),
+                worker_trajectory.gap_entry(["card t_card02 is not on the board"]),
+            ],
+            True,
+        ),
+        ([{"name": worker_trajectory.GAP_ENTRY, "args": {"gaps": []}}], True),
+        ([{"name": worker_trajectory.GAP_ENTRY, "args": {"gaps": worker_trajectory.CALL_CAP_GAP}}], True),
+        ([{"name": worker_trajectory.GAP_ENTRY, "args": "the worker read did not complete"}], True),
+        ([{"name": worker_trajectory.GAP_ENTRY}], True),
+    ],
+    ids=[
+        "no-entry",
+        "other-entries",
+        "entries-withheld",
+        "call-cap",
+        "both-that-keep-sessions",
+        "read-did-not-complete",
+        "card-cap",
+        "one-unread-among-them",
+        "a-second-entry-unread",
+        "names-no-gap",
+        "gaps-not-a-list",
+        "args-not-a-mapping",
+        "no-args",
+    ],
+)
+def test_lost_a_session_is_any_gap_but_the_ones_that_keep_every_session(trajectory: list, lost: bool) -> None:
+    """Withholding the workers' entries and the tool-call cap drop tool
+    calls from the trajectory; every session keeps its place in the map,
+    its model time with it. Any other gap, and an entry that names none,
+    can have cost a session."""
+    assert worker_trajectory.lost_a_session(trajectory) is lost
+
+
+def test_a_read_clipped_at_the_call_cap_lost_no_session(data_root: Path) -> None:
+    """The pod's own word for the cap is the one :func:`lost_a_session` lets through."""
+    captured = worker_trajectory.capture(lambda s, t: _run_script(data_root, [FRONT], max_calls=2), [FRONT], 5.0)
+    entry = worker_trajectory.gap_entry(worker_trajectory.gaps(captured.summary))
+    assert not worker_trajectory.lost_a_session([entry])
+    assert [len(c["sessions"]) for c in captured.summary["cards"]] == [
+        len(c["sessions"])
+        for c in worker_trajectory.capture(lambda s, t: _run_script(data_root, [FRONT]), [FRONT], 5.0).summary["cards"]
+    ]
+
+
+def _attempts(*outcomes: object) -> dict[str, object]:
+    """A capture whose one card ran an attempt per outcome, in order."""
+    return {"cards": [{"task": CHILD, "run_outcomes": [{"profile": "cluster-abc", "outcome": o} for o in outcomes]}]}
+
+
+@pytest.mark.parametrize(
+    ("summary", "stopped"),
+    [
+        (None, False),
+        ({}, False),
+        (_attempts(), False),
+        (_attempts("completed"), False),
+        (_attempts("blocked"), False),
+        (_attempts("review_requested"), False),
+        (_attempts("changes_requested"), False),
+        (_attempts("scheduled"), False),
+        (_attempts("blocked", "completed"), False),
+        (_attempts("timed_out"), True),
+        (_attempts("stale"), True),
+        (_attempts("reclaimed"), True),
+        (_attempts("crashed"), True),
+        (_attempts("rate_limited"), True),
+        (_attempts("gave_up"), True),
+        (_attempts("spawn_failed"), True),
+        (_attempts(None), True),
+        (_attempts(["completed"]), True),
+        (_attempts("timed_out", "completed"), True),
+        (_attempts("completed", "timed_out"), True),
+    ],
+    ids=[
+        "no-read",
+        "no-cards",
+        "no-attempt",
+        "completed",
+        "blocked",
+        "review-requested",
+        "changes-requested",
+        "scheduled",
+        "blocked-then-completed",
+        "timed-out",
+        "stale",
+        "reclaimed",
+        "crashed",
+        "rate-limited",
+        "gave-up",
+        "spawn-failed",
+        "not-ended",
+        "not-a-name",
+        "timed-out-then-completed",
+        "completed-then-timed-out",
+    ],
+)
+def test_stopped_a_worker_is_any_attempt_its_worker_did_not_end(summary: object, stopped: bool) -> None:
+    """The outcomes are spelled here as hermes writes them, not read from the
+    module: a name that joins the worker's own has to be put here on purpose."""
+    assert worker_trajectory.stopped_a_worker(summary) is stopped
+
+
+def test_a_capture_says_whether_hermes_closed_an_attempt_over_its_worker(data_root: Path) -> None:
+    """Through the pod script, so the field read is the one the script files."""
+    with sqlite3.connect(data_root / "kanban.db") as conn:
+        conn.execute("UPDATE task_runs SET outcome = 'completed'")
+    assert not worker_trajectory.stopped_a_worker(_payload(_run_script(data_root, [FRONT])))
+    with sqlite3.connect(data_root / "kanban.db") as conn:
+        conn.execute("UPDATE task_runs SET status = 'timed_out', outcome = 'timed_out' WHERE task_id = ?", (CHILD,))
+    assert worker_trajectory.stopped_a_worker(_payload(_run_script(data_root, [FRONT])))
 
 
 def test_settle_of_a_run_that_filed_no_card_bills_no_workers(no_cluster_exec: list[str]) -> None:

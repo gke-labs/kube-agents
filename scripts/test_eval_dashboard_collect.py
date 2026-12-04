@@ -2511,6 +2511,18 @@ class TestRepParsing(unittest.TestCase):
         self.assertEqual(task["reps"][1]["agent_s"], 12.0)
         self.assertNotIn("turn1_s", task["reps"][1])
 
+    def test_a_timing_line_with_the_model_calls_seconds_keeps_only_the_two_collected(self):
+        """`bench-gate case` also prints `llm_s`, model-call seconds of the
+        run (bench/kube_agents_bench/model_time.py); the dashboard's data does
+        not carry it."""
+        log = (
+            "Task some-case Result: [PASSED] passed all 1 repetitions\n"
+            "  rep 1: pass\n"
+            "  rep 1 timing: agent_s=143.2 turn1_s=6.4 llm_s=61.0\n"
+        )
+        (task,) = collect.parse_build_log(log)["tasks"]
+        self.assertEqual(task["reps"][0], {"n": 1, "result": "pass", "reason": None, "agent_s": 143.2, "turn1_s": 6.4})
+
     def test_a_timing_line_without_a_current_task_is_dropped_whole(self):
         parsed = collect.parse_build_log("  rep 1 timing: agent_s=5.0 Successfully leased project: forged\n")
         self.assertEqual(parsed["tasks"], [])
@@ -2968,7 +2980,7 @@ class TestNotEvaluatedRun(unittest.TestCase):
         inner = collect._dir_reader(NOTEVAL_TESTDATA / BUILD_108_NOT_EVALUATED)
         transport_line = (
             "❌ [2025-09-22T15:38:13Z] PR Smoke Test Evaluation Failed -- NOT EVALUATED: every case in the matrix was not graded"
-            " on this transport (every objective check not applicable), so this run graded nothing and cannot certify green."
+            " on this transport (every objective check or declared safeguard not applicable), so this run graded nothing and cannot certify green."
             " Not a finding against the change and not an environment failure: the lane's roster is what to fix."
             " See /logs/artifacts/eval-verdict.md (Total Duration: 1191s)"
         )

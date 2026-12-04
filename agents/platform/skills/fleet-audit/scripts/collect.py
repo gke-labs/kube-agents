@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-one-check roster (§3.1–§3.31 of `governance/obtainability_audit_sop.md`),
+thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -24,7 +24,9 @@ workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30
 Cloud Monitoring boot-disk/log-throughput and Cloud Logging kubelet rotation
 reads for §3.31 on Standard clusters, a pod
 read for §3.28 that is issued only when a workload is short of available pods
-or mid-rollout, and the reads its declaration fields need; compliance issues
+or mid-rollout, targeted namespaced pod and `pods.metrics.k8s.io` reads for
+§3.32/§3.33 when observability collectors are present, and the reads its
+declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
 best-effort cluster reads (five because their CRDs are not installed everywhere, two because
 an identity may not list webhook configurations or EndpointSlices), one deduplicated
@@ -90,6 +92,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -99,6 +102,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import Callable, Iterator, NamedTuple
 
@@ -340,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -870,6 +881,234 @@ _IMPACT_APISERVER_CONFIGMAP_LEASE_WRITE_STORM = (
     "HTTP 429 Too Many Requests responses."
 )
 
+# §3.32 (`observability-agent-oom-or-crashloop`) and §3.33
+# (`fluentbit-cpu-throttling-backpressure`): live health and CPU-limit
+# saturation of in-cluster observability collectors (FluentBit, Managed
+# Prometheus, kube-state-metrics, gke-metrics-agent, DCGM exporter) across an
+# explicit S1 allowlist of system namespaces plus user-deployed collectors.
+OBSERVABILITY_AGENT_OOM_SLUG = "observability-agent-oom-or-crashloop"
+FLUENTBIT_CPU_THROTTLING_SLUG = "fluentbit-cpu-throttling-backpressure"
+POD_METRICS_KIND = "pods.metrics.k8s.io"
+OBSERVABILITY_PODS_MAX_PAGES = 10
+DAEMONSET_STATUS_CURRENT = "currentNumberScheduled"
+OBSERVABILITY_LABEL_SELECTOR_KEY = "labelSelector"
+OBSERVABILITY_SELECTOR_ASSIGN = "="
+OBSERVABILITY_SELECTOR_JOIN = ","
+OBSERVABILITY_SELECTOR_SAFE_RE = re.compile(r"^[A-Za-z0-9_.,=:/+-]+$")
+OBSERVABILITY_OOM_REASON = "OOMKilled"
+OBSERVABILITY_CRASHLOOP_REASON = "CrashLoopBackOff"
+OBSERVABILITY_OOM_EXIT_CODE = 137
+OBSERVABILITY_HIGH_RESTART_THRESHOLD = 5
+OBSERVABILITY_TERMINAL_POD_PHASES = frozenset({"Succeeded", "Failed"})
+OBSERVABILITY_RUNNING_POD_PHASE = "Running"
+OBSERVABILITY_PENDING_POD_PHASE = "Pending"
+OBSERVABILITY_POD_SCHEDULED_CONDITION = "PodScheduled"
+OBSERVABILITY_CONDITION_FALSE = "False"
+OBSERVABILITY_UNSCHEDULABLE_REASON = "Unschedulable"
+OBSERVABILITY_CPU_THROTTLE_RATIO = Decimal("0.80")
+OBSERVABILITY_CPU_THROTTLE_MAJOR_RATIO = Decimal("0.90")
+OBSERVABILITY_CPU_THROTTLE_MAJOR_POD_COUNT = 2
+OBSERVABILITY_MILLICORES_PER_CORE = Decimal("1000")
+OBSERVABILITY_PERCENT_SCALE = Decimal("100")
+OBSERVABILITY_ZERO_DECIMAL = Decimal("0")
+OBSERVABILITY_ONE_DECIMAL = Decimal("1")
+OBSERVABILITY_CPU_QUANTITY_RE = re.compile(
+    r"^((?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)(n|u|m|)$"
+)
+OBSERVABILITY_CPU_UNIT_SCALE: dict[str, Decimal] = {
+    "n": Decimal("1e-9"),
+    "u": Decimal("1e-6"),
+    "m": Decimal("1e-3"),
+    "": Decimal("1"),
+}
+OBSERVABILITY_PREFIX_SEPARATORS = ("-", "_", ".")
+OBSERVABILITY_NAME_LABELS = ("app.kubernetes.io/name", "k8s-app", "app")
+OBSERVABILITY_DCGM_PREFIXES = (
+    "dcgm-exporter",
+    "nvidia-dcgm-exporter",
+    "gke-dcgm-exporter",
+)
+# Namespaces and operator markers whose observability workloads are managed by
+# GKE (even when created by an in-cluster operator such as `gmp-operator`
+# rather than `addonmanager.kubernetes.io/mode`).
+OBSERVABILITY_GKE_MANAGED_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "gke-gmp-system",
+        "gke-managed-metrics-server",
+        "gke-managed-cim",
+        "gke-system",
+    }
+)
+OBSERVABILITY_GKE_MANAGED_BY_VALUES: frozenset[str] = frozenset({"gmp-operator"})
+OBSERVABILITY_PODS_ITEM_NOUN = "pods"
+OBSERVABILITY_METRICS_ITEM_NOUN = "PodMetrics entries"
+OBSERVABILITY_QUERY_TOO_MANY = "exceed the {limit} {items} this check reads per collector query"
+OBSERVABILITY_QUERY_NOT_A_LIST = "came back as something other than a list of {items}"
+# Explicit allowlisted exception to S1 (and S2 for GKE-managed collectors) for
+# named system observability collectors only. Matching is anchored on workload
+# name / standard app labels so unrelated system workloads carrying metrics
+# sidecars (such as `anetd` or `kube-dns`) are never matched.
+OBSERVABILITY_SYSTEM_COLLECTOR_PREFIXES: dict[str, tuple[str, ...]] = {
+    "kube-system": (
+        "fluentbit-gke",
+        "fluent-bit",
+        "fluentbit",
+        "gke-metrics-agent",
+        "kube-state-metrics",
+        "dcgm-exporter",
+        "nvidia-dcgm-exporter",
+        "gke-dcgm-exporter",
+        "event-exporter-gke",
+        "metrics-server",
+    ),
+    "gmp-system": (
+        "collector",
+        "kube-state-metrics",
+        "rule-evaluator",
+        "gmp-operator",
+        "alertmanager",
+        "dcgm-exporter",
+        "nvidia-dcgm-exporter",
+        "gke-dcgm-exporter",
+    ),
+    "gke-gmp-system": (
+        "collector",
+        "kube-state-metrics",
+        "rule-evaluator",
+        "gmp-operator",
+        "alertmanager",
+        "dcgm-exporter",
+        "nvidia-dcgm-exporter",
+        "gke-dcgm-exporter",
+    ),
+    "gke-managed-metrics-server": (
+        "metrics-server",
+        "gke-metrics-agent",
+        "kube-state-metrics",
+        "collector",
+    ),
+    "gke-managed-cim": (
+        "kube-state-metrics",
+        "collector",
+        "gke-metrics-agent",
+        "dcgm-exporter",
+        "nvidia-dcgm-exporter",
+        "gke-dcgm-exporter",
+    ),
+    "gke-system": (
+        "dcgm-exporter",
+        "nvidia-dcgm-exporter",
+        "gke-dcgm-exporter",
+        "collector",
+        "fluentbit-gke",
+        "gke-metrics-agent",
+    ),
+}
+# User-namespace observability collector prefixes (outside S1-S5). Bare
+# `collector` is deliberately omitted here so application workloads such as
+# `order-collector` are never misclassified as telemetry collectors.
+OBSERVABILITY_USER_COLLECTOR_PREFIXES: tuple[str, ...] = (
+    "fluentbit-gke",
+    "fluent-bit",
+    "fluentbit",
+    "fluentd",
+    "kube-state-metrics",
+    "dcgm-exporter",
+    "nvidia-dcgm-exporter",
+    "gke-dcgm-exporter",
+    "gke-metrics-agent",
+    "gmp-collector",
+    "prometheus-collector",
+    "otel-collector",
+    "opentelemetry-collector",
+    "metrics-collector",
+    "log-collector",
+)
+OBSERVABILITY_WORKLOADS_KEY = "observability_workloads"
+OBSERVABILITY_PODS_KEY = "observability_pods"
+OBSERVABILITY_POD_METRICS_KEY = "observability_pod_metrics"
+SEVERITY_MINOR = "minor"
+OBSERVABILITY_GKE_MANAGED_NOTE = "GKE-managed addon"
+OBSERVABILITY_USER_MANAGED_NOTE = "user-managed"
+OBSERVABILITY_AUTOPILOT_NOTE = "Autopilot"
+OBSERVABILITY_STANDARD_NOTE = "Standard"
+OBSERVABILITY_COMMAND_CHAIN_PREFIX = "( export KUBECONFIG={kubeconfig}; {reads} )"
+OBSERVABILITY_COMMAND_SINGLE = "KUBECONFIG={kubeconfig} {read}"
+OBSERVABILITY_COMMAND_JOIN = "; "
+OBSERVABILITY_LIST_JOIN = ", "
+OBSERVABILITY_POD_READ_UNEVALUATED = (
+    "{prefix} the pods for observability collectors in namespace `{namespace}` {what}, "
+    "so collector health could not be established. This check cleared nothing on this cluster."
+)
+OBSERVABILITY_METRICS_READ_UNEVALUATED = (
+    "{prefix} `pods.metrics.k8s.io` for observability collectors in namespace `{namespace}` {what}, "
+    "so collector CPU throttling against CPU limits could not be established. "
+    "This check cleared nothing on this cluster."
+)
+OBSERVABILITY_READ_LOG = "{slug}: {what} in namespace {namespace} did not answer (rc={rc}): {stderr}"
+_IMPACT_OBSERVABILITY_OOM_CRASHLOOP = (
+    "An in-cluster observability collector is OOM-killed, crash-looping, or unable to schedule, "
+    "so logs, Prometheus/HPA metrics, or GPU telemetry from affected nodes or objects are silently "
+    "dropped before an incident occurs."
+)
+_IMPACT_FLUENTBIT_CPU_THROTTLING = (
+    "An in-cluster observability collector is running at or near its CPU limit, so CFS throttling "
+    "queues and drops log entries or metrics behind pods that still report Running with zero restarts."
+)
+
+# §3.34 `hostpath-mount-propagation`: a container whose mount of a `hostPath`
+# volume carries mount propagation, the shape that can keep mounts on its node.
+# `Bidirectional` (allowed only in a privileged container) sends the mounts the
+# container makes back to the node, where they stay unless the container
+# unmounts them ("any volume mounts created by containers in Pods must be
+# destroyed (unmounted) by the containers on termination", Kubernetes Volumes,
+# "Mount propagation"); flagged on any path. `HostToContainer` only receives
+# the node's mounts, so it matters where the path holds other pods' volumes:
+# while the container holds a file or a working directory inside one, the
+# kubelet's unmount fails, the deleted pod stays Terminating and its disk stays
+# attached (a live test on GKE Standard 1.35.8, one node, recorded in the case
+# node-mount-table-leak-exhaustion; an idle container of the shape left
+# nothing); flagged when the path is `/var/lib/kubelet/pods`, a directory under
+# it, or a parent of it other than `/` (`/var`, `/var/lib`, `/var/lib/kubelet`
+# receive the same pod-volume mounts; Velero's node agent mounts the pods
+# directory itself). `/` is not flagged: prometheus node-exporter's chart mounts
+# it with `HostToContainer` by default to read file system usage, and a finding
+# on every cluster that runs it would be noise; the cost is a root mount that
+# does hold a file in a pod volume. Both arms are `minor`: the template shows the
+# shape, not the behaviour, and the excerpt says so. A CSI node plugin needs
+# `Bidirectional` by design (Kubernetes CSI documentation, "Driver Volume
+# Mounts"), so a pod that runs the CSI node-driver-registrar is skipped: its
+# finding would name a correct driver with nothing for the owner to change.
+# `None` (the default) is not flagged: it receives no later mount, it is not
+# what the live test held, and a mount of these paths is already a critical
+# compliance §2.3 `hostpath-mount` finding.
+HOSTPATH_MOUNT_PROPAGATION_SLUG = "hostpath-mount-propagation"
+MOUNT_PROPAGATION_KEY = "mountPropagation"
+MOUNT_PROPAGATION_BIDIRECTIONAL = "Bidirectional"
+MOUNT_PROPAGATION_HOST_TO_CONTAINER = "HostToContainer"
+KUBELET_PODS_DIR = "/var/lib/kubelet/pods"
+REPEATED_SEPARATORS = re.compile(r"/{2,}")
+CSI_NODE_DRIVER_REGISTRAR_IMAGE = "csi-node-driver-registrar"
+MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME = "container"
+MOUNT_PROPAGATION_HIT_TEMPLATE = "{container}: {path} {mode}"
+MOUNT_PROPAGATION_HIT_JOIN = "; "
+MOUNT_PROPAGATION_EXCERPT_TEMPLATE = (
+    "{hits} (the shape that can keep mounts on its node, read from the pod "
+    "template; not a measured leak)"
+)
+_IMPACT_HOSTPATH_MOUNT_PROPAGATION_BIDIRECTIONAL = (
+    "A mount this container makes under the host path propagates to the node "
+    "and stays there unless the container unmounts it; mounts left at each "
+    "restart accumulate in the node's mount table, and a full table makes new "
+    "volume mounts on that node fail with FailedMount."
+)
+_IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
+    "This container receives the volume mounts of the other pods on its node. "
+    "While it holds a file or working directory inside one of them, the "
+    "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
+    "its persistent disk stays attached to the node until the container lets go."
+)
+
 
 def _platform_script_dirs() -> tuple[str, ...]:
     checkout = Path(__file__).resolve().parents
@@ -1275,6 +1514,8 @@ SERVICEENTRY_COLLISION_MINIMUM = 2
 # script ships and runs standalone (see the module docstring), and a
 # constant four SOPs already agree on is safer copied once than imported
 # across a module boundary that changes what "the collector" depends on.
+# Config Sync's resource-group-system is the one entry the SOPs do not list
+# yet: a cluster running Config Sync gets it beside config-management-system.
 SYSTEM_NAMESPACES = frozenset(
     {
         "kube-system",
@@ -1291,6 +1532,9 @@ SYSTEM_NAMESPACES = frozenset(
         "anthos-identity-service",
         "gatekeeper-system",
         "composer-system",
+        # Config Sync's ResourceGroup controller, installed beside
+        # config-management-system (which the prefix below covers).
+        "resource-group-system",
     }
 )
 
@@ -1323,6 +1567,7 @@ Discovery = collector_run.Discovery
 default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEOUT_S)
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
+list_argv = collector_run.list_argv
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
 
@@ -4152,13 +4397,13 @@ def check_rollout_drops_traffic(workload: dict, context: dict) -> dict | None:
 _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
-    "This container declares a preStop hook that cannot finish. The grace "
-    "period is the ceiling the hook runs inside, and it expires while the hook "
-    "is still sleeping, so the kubelet sends SIGKILL: the wait never completes "
-    "and the process is never given the SIGTERM it was supposed to delay. "
-    "Every rollout, node drain, and preemption therefore resets the connections "
-    "in flight, which is the failure the hook was added to prevent -- and 3.13 "
-    "is silent on this workload because a preStop hook does exist."
+    "This container declares a preStop hook that cannot finish inside the grace "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
+    "two seconds to drain. Requests, streams or long polls it is still serving at "
+    "that point are cut off on every rollout, node drain and preemption -- and "
+    "3.13 is silent on this workload because a preStop hook does exist."
 )
 
 
@@ -4192,15 +4437,25 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     "do NOT flag" list ends with "any container that already declares a
     `preStop`, whatever it runs -- this check does not grade the hook's
     contents". That is the right scope for 3.13 and it leaves one shape
-    unreported, the shape where the hook is present and does nothing.
+    unreported, the shape where the hook's wait uses up the grace period.
 
     `terminationGracePeriodSeconds` is the ceiling the whole termination runs
     inside, hook included. When the hook's wait reaches that ceiling the
-    kubelet sends SIGKILL with the hook still sleeping, so the delay never
-    happens and the container never even receives the SIGTERM the delay was
-    protecting. The workload is in exactly the state 3.13 describes while
-    carrying the fix for it in its manifest -- and 3.13 is quiet, so the ledger
-    says nothing at all.
+    kubelet stops waiting for the hook and stops the container inside its
+    two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -4211,10 +4466,11 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
 
     Only the two readable spellings of a wait are considered, and only whole
     seconds -- see `_prestop_wait_seconds`. Reaching the ceiling is the
-    predicate, not merely approaching it: at `wait == grace` the hook is
-    provably truncated, while "the hook leaves too little room for the
-    application to shut down" needs a number for how much room an application
-    needs, which this audit cannot know.
+    predicate, not merely approaching it: at `wait >= grace` the manifest says
+    the process gets only the kubelet's two-second floor after SIGTERM. A wait
+    a second or two short leaves about the same window, but saying so needs a
+    number for how much room an application needs, which this audit cannot
+    know; the line is a decision (#7905), not a change in the kubelet.
 
     `>=` rather than `>` is also what keeps the native handler in scope at all.
     The apiserver validates `lifecycle.preStop.sleep.seconds` against the grace
@@ -4857,13 +5113,16 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, the EndpointSlices list them, and
-    `kubectl get endpoints` prints addresses — so every check anyone would
-    think to run says the Service is healthy. But a `targetPort` given as a
-    name is resolved against the pod's `containerPort` names, and when no
-    container declares that name the controller drops the port from the slice
-    rather than guessing. kube-proxy programs nothing, and the Service refuses
-    on that port while looking entirely fine.
+    selector is right, the pods are up, and the EndpointSlices list them (as
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service whose other port resolves it leaves `Endpoints:` empty
+    under the unresolved port). But a `targetPort` given as a name is resolved
+    against the pod's `containerPort` names, and when no container declares
+    that name the controller drops the port from the slice rather than
+    guessing, and the Service refuses on that port. `kubectl get endpoints`
+    reads the v1 Endpoints object, whose controller skips the port the same
+    way, so on a one-port Service it shows no address at all and points the
+    reader at the selector rather than at the port name.
 
     It is a rename that does it: a container port renamed `web` to `http`, a
     chart whose Service and Deployment templates take the name from two
@@ -6385,14 +6644,23 @@ def check_image_pull_failing(workload: dict, context: dict) -> dict | None:
     return {"object": f"{workload['kind']}/{workload['name']}", "excerpt": _PULL_EXCERPT_LEAD + _PULL_PART_JOINER.join(lines)}
 
 
-def _pull_read_failure(result: Run) -> str:
-    """Why the pod read did not answer, in the words the run's report carries."""
+def _pull_read_failure(
+    result: Run,
+    *,
+    max_pages: int = PULL_WAITING_PODS_MAX_PAGES,
+    item_noun: str | None = None,
+) -> str:
+    """Why a paged pod or PodMetrics read did not answer, in plain words."""
     if result.rc == TIMEOUT_RC:
         return _PULL_READ_TIMED_OUT
     if result.rc != 0:
         return _PULL_READ_FAILED
-    if result.stderr.endswith(PAGE_CEILING_FORMAT.format(pages=PULL_WAITING_PODS_MAX_PAGES)):
-        return _PULL_READ_TOO_MANY.format(pods=PULL_WAITING_PODS_MAX_PAGES * PAGE_SIZE)
+    if result.stderr.endswith(PAGE_CEILING_FORMAT.format(pages=max_pages)):
+        if item_noun is not None:
+            return OBSERVABILITY_QUERY_TOO_MANY.format(limit=max_pages * PAGE_SIZE, items=item_noun)
+        return _PULL_READ_TOO_MANY.format(pods=max_pages * PAGE_SIZE)
+    if item_noun is not None:
+        return OBSERVABILITY_QUERY_NOT_A_LIST.format(items=item_noun)
     return _PULL_READ_NOT_A_LIST
 
 
@@ -7136,6 +7404,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7149,10 +7426,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
@@ -7688,6 +7966,756 @@ def check_boot_disk_log_throughput(context: dict) -> list[dict]:
             }
         )
     return hits
+
+
+# --------------------------------------------------------------------------- #
+# obtainability-audit §3.32 `observability-agent-oom-or-crashloop` and
+# §3.33 `fluentbit-cpu-throttling-backpressure`: live pod OOMKill/CrashLoop
+# detection and `pods.metrics.k8s.io` CPU-limit saturation for in-cluster
+# observability collectors (FluentBit, GMP, kube-state-metrics,
+# gke-metrics-agent, DCGM exporter).
+#
+# Both checks apply an explicit allowlisted exception to S1 (and S2 for
+# GKE-managed collectors) for named system observability namespaces while also
+# covering user-deployed observability collectors in non-system namespaces.
+# --------------------------------------------------------------------------- #
+
+
+def _matches_collector_prefix(value: str, prefixes: tuple[str, ...]) -> bool:
+    """Whether `value` equals one of `prefixes` or starts with it followed by a separator."""
+    lower = (value or "").strip().lower()
+    if not lower:
+        return False
+    for prefix in prefixes:
+        if lower == prefix:
+            return True
+        if lower.startswith(prefix) and lower[len(prefix)] in OBSERVABILITY_PREFIX_SEPARATORS:
+            return True
+    return False
+
+
+def _collector_identity_values(item: dict) -> list[str]:
+    """Workload name and standard app labels used to classify observability collectors."""
+    meta = item.get("metadata") or {}
+    values = [str(meta.get("name") or "")]
+    meta_labels = meta.get("labels") or {}
+    tmpl_labels = (((item.get("spec") or {}).get("template") or {}).get("metadata") or {}).get("labels") or {}
+    for labels in (meta_labels, tmpl_labels):
+        for key in OBSERVABILITY_NAME_LABELS:
+            val = labels.get(key)
+            if isinstance(val, str) and val.strip():
+                values.append(val.strip())
+    return values
+
+
+def _is_inactive_observability_workload(item: dict) -> bool:
+    """Whether a workload is scaled to zero (or a dormant DaemonSet with desired=0)."""
+    kind = item.get("kind")
+    spec = item.get("spec") or {}
+    if kind in SCALABLE_WORKLOAD_KINDS:
+        return spec.get("replicas") == 0
+    if kind == DAEMONSET_KIND:
+        status = item.get("status") or {}
+        desired = status.get(DAEMONSET_STATUS_DESIRED)
+        current = status.get(DAEMONSET_STATUS_CURRENT, 0)
+        return isinstance(desired, int) and desired == 0 and (not isinstance(current, int) or current == 0)
+    return False
+
+
+def _is_gke_managed_observability_collector(ns: str, meta: dict) -> bool:
+    """Whether an observability collector is GKE-managed rather than user-deployed."""
+    labels = meta.get("labels") or {}
+    annotations = meta.get("annotations") or {}
+    if ADDON_MANAGER_MODE_LABEL in labels:
+        return True
+    if annotations.get(_GKE_COMPONENT_ANNOTATION):
+        return True
+    if ns in OBSERVABILITY_GKE_MANAGED_NAMESPACES:
+        return True
+    managed_by = str(labels.get(_MANAGED_BY_LABEL) or "").strip().lower()
+    return managed_by in OBSERVABILITY_GKE_MANAGED_BY_VALUES
+
+
+def _is_observability_collector(item: dict) -> bool:
+    """Whether `item` is an active in-scope observability collector workload."""
+    if item.get("kind") not in WORKLOAD_KINDS:
+        return False
+    meta = item.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    annotations = meta.get("annotations") or {}
+    if labels.get(OPT_OUT_KEY) == OPT_OUT_EXEMPT_VALUE or annotations.get(OPT_OUT_KEY) == OPT_OUT_EXEMPT_VALUE:
+        return False
+    if _defers_to_owner(meta):
+        return False
+    if _is_inactive_observability_workload(item):
+        return False
+    ns = str(meta.get("namespace") or "")
+    if not ns:
+        return False
+    identities = _collector_identity_values(item)
+    system_prefixes = OBSERVABILITY_SYSTEM_COLLECTOR_PREFIXES.get(ns)
+    if system_prefixes is not None:
+        return any(_matches_collector_prefix(val, system_prefixes) for val in identities)
+    if _is_system_namespace(ns):
+        return False
+    if ADDON_MANAGER_MODE_LABEL in labels:
+        return False
+    return any(_matches_collector_prefix(val, OBSERVABILITY_USER_COLLECTOR_PREFIXES) for val in identities)
+
+
+def _parse_cpu_cores(quantity: object, *, allow_zero: bool = False) -> Decimal | None:
+    """Parse a Kubernetes CPU quantity (`n`, `u`, `m`, decimal, or scientific) to exact Decimal cores."""
+    if quantity is None:
+        return None
+    text = str(quantity).strip()
+    match = OBSERVABILITY_CPU_QUANTITY_RE.fullmatch(text)
+    if not match:
+        return None
+    try:
+        amount = Decimal(match.group(1))
+    except InvalidOperation:
+        return None
+    scale = OBSERVABILITY_CPU_UNIT_SCALE[match.group(2)]
+    cores = amount * scale
+    if not cores.is_finite() or (
+        cores < OBSERVABILITY_ZERO_DECIMAL if allow_zero else cores <= OBSERVABILITY_ZERO_DECIMAL
+    ):
+        return None
+    return cores
+
+
+def _format_cpu_millicores(cores: Decimal) -> str:
+    """Format a CPU value in cores as millicores (`50m` or `0.5m` for sub-millicore)."""
+    millicores = cores * OBSERVABILITY_MILLICORES_PER_CORE
+    if millicores >= OBSERVABILITY_ONE_DECIMAL:
+        return f"{round(millicores)}m"
+    return f"{millicores:.1f}m"
+
+
+def _container_cpu_limits_from_pod_spec(pod_spec: dict) -> dict[str, Decimal]:
+    """Positive CPU limits in exact cores per container (regular containers and native sidecars)."""
+    out: dict[str, Decimal] = {}
+    containers = list(pod_spec.get("containers") or [])
+    for init in pod_spec.get("initContainers") or []:
+        if isinstance(init, dict) and init.get("restartPolicy") == RESTART_POLICY_ALWAYS:
+            containers.append(init)
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        cname = str(container.get("name") or "")
+        if not cname:
+            continue
+        limit_raw = ((container.get("resources") or {}).get("limits") or {}).get("cpu")
+        cores = _parse_cpu_cores(limit_raw)
+        if cores is not None:
+            out[cname] = cores
+    return out
+
+
+def _container_memory_limits_from_pod_spec(pod_spec: dict) -> dict[str, str]:
+    """Raw memory limit string per container (regular and init containers)."""
+    out: dict[str, str] = {}
+    for container in list(pod_spec.get("containers") or []) + list(pod_spec.get("initContainers") or []):
+        if not isinstance(container, dict):
+            continue
+        cname = str(container.get("name") or "")
+        limit_raw = ((container.get("resources") or {}).get("limits") or {}).get("memory")
+        if cname and limit_raw is not None and str(limit_raw).strip():
+            out[cname] = str(limit_raw).strip()
+    return out
+
+
+def _observability_label_selector(spec: dict) -> str | None:
+    """Deterministic `k=v,...` labelSelector from `spec.selector.matchLabels`, or None."""
+    match_labels = ((spec.get("selector") or {}).get("matchLabels")) or {}
+    if not isinstance(match_labels, dict) or not match_labels:
+        return None
+    pairs: list[str] = []
+    for key, val in sorted(match_labels.items()):
+        if not isinstance(key, str) or not isinstance(val, str) or not key.strip() or not val.strip():
+            return None
+        pairs.append(f"{key.strip()}{OBSERVABILITY_SELECTOR_ASSIGN}{val.strip()}")
+    selector = OBSERVABILITY_SELECTOR_JOIN.join(pairs)
+    return selector if OBSERVABILITY_SELECTOR_SAFE_RE.fullmatch(selector) else None
+
+
+def observability_collector_workloads(dump: dict) -> list[dict]:
+    """Active observability collector workloads across allowlisted system and user namespaces."""
+    out: list[dict] = []
+    for item in dump.get("items", []) or []:
+        if not isinstance(item, dict) or not _is_observability_collector(item):
+            continue
+        meta = item.get("metadata") or {}
+        ns = str(meta.get("namespace") or "")
+        spec = item.get("spec") or {}
+        identities = _collector_identity_values(item)
+        out.append(
+            {
+                "kind": str(item.get("kind") or ""),
+                "ns": ns,
+                "name": str(meta.get("name") or ""),
+                "spec": spec,
+                "label_selector": _observability_label_selector(spec),
+                "gke_managed": _is_gke_managed_observability_collector(ns, meta),
+                "is_dcgm": any(_matches_collector_prefix(val, OBSERVABILITY_DCGM_PREFIXES) for val in identities),
+                "reconciler": reconciler_of(meta),
+                "release": release_of(meta),
+            }
+        )
+    out.sort(key=lambda w: (w["ns"], w["kind"], w["name"]))
+    return out
+
+
+def _observability_pod_record(item: dict) -> dict:
+    """Minimal live Pod fields kept for §3.32 and §3.33."""
+    meta = item.get("metadata") or {}
+    spec = item.get("spec") or {}
+    status = item.get("status") or {}
+    return {
+        "ns": str(meta.get("namespace") or ""),
+        "name": str(meta.get("name") or ""),
+        "labels": meta.get("labels") or {},
+        "owners": _controller_refs(meta),
+        "deleting": bool(meta.get("deletionTimestamp")),
+        "phase": str(status.get("phase") or ""),
+        "conditions": [c for c in status.get("conditions") or [] if isinstance(c, dict)],
+        "container_statuses": [
+            cs
+            for cs in (status.get("containerStatuses") or []) + (status.get("initContainerStatuses") or [])
+            if isinstance(cs, dict)
+        ],
+        "cpu_limits": _container_cpu_limits_from_pod_spec(spec),
+        "mem_limits": _container_memory_limits_from_pod_spec(spec),
+    }
+
+
+def _parse_pod_metrics(items: list[dict]) -> dict[tuple[str, str, str], Decimal]:
+    """`(namespace, pod_name, container_name) -> cpu_cores` from `PodMetrics` items."""
+    usage: dict[tuple[str, str, str], Decimal] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") or {}
+        ns = str(meta.get("namespace") or "")
+        pod_name = str(meta.get("name") or "")
+        if not ns or not pod_name:
+            continue
+        for container in item.get("containers") or []:
+            if not isinstance(container, dict):
+                continue
+            cname = str(container.get("name") or "")
+            raw_cpu = (container.get("usage") or {}).get("cpu")
+            if not cname:
+                continue
+            cores = _parse_cpu_cores(raw_cpu, allow_zero=True)
+            if cores is not None:
+                usage[(ns, pod_name, cname)] = cores
+    return usage
+
+
+def _observability_query_scopes(workloads: list[dict]) -> list[tuple[str, str | None]]:
+    """Deduplicated `(namespace, labelSelector)` scopes; an unselected workload
+    in a namespace subsumes selector-scoped queries in that same namespace."""
+    unfiltered_ns = {w["ns"] for w in workloads if not w.get("label_selector")}
+    scopes: set[tuple[str, str | None]] = {(ns, None) for ns in unfiltered_ns}
+    for workload in workloads:
+        if workload["ns"] not in unfiltered_ns:
+            scopes.add((workload["ns"], workload.get("label_selector")))
+    return sorted(scopes, key=lambda s: (s[0], s[1] or ""))
+
+
+def _observability_command_chain(
+    resource: str,
+    scopes: list[tuple[str, str | None]],
+    kubeconfig: Path,
+) -> str:
+    """Join per-scope paged reads under one `KUBECONFIG` while staying below `MAX_COMMAND_CHARS`."""
+    kc = shlex.quote(str(kubeconfig))
+    reads = [
+        shlex.join(
+            list_argv(
+                resource,
+                namespace=ns,
+                query={OBSERVABILITY_LABEL_SELECTOR_KEY: selector} if selector else None,
+            )
+        )
+        for ns, selector in scopes
+    ]
+    if not reads:
+        return paged_command_text((resource,), kubeconfig=kubeconfig)
+    fallback_ns = scopes[0][0]
+    if len(reads) == 1:
+        single = OBSERVABILITY_COMMAND_SINGLE.format(kubeconfig=kc, read=reads[0])
+        return (
+            single
+            if len(single) <= WI_MAX_COMMAND_CHARS
+            else paged_command_text((resource,), namespace=fallback_ns, kubeconfig=kubeconfig)
+        )
+    kept: list[str] = []
+    for read in reads:
+        candidate = OBSERVABILITY_COMMAND_CHAIN_PREFIX.format(
+            kubeconfig=kc,
+            reads=OBSERVABILITY_COMMAND_JOIN.join([*kept, read]),
+        )
+        if len(candidate) > WI_MAX_COMMAND_CHARS:
+            break
+        kept.append(read)
+    if not kept:
+        return paged_command_text((resource,), namespace=fallback_ns, kubeconfig=kubeconfig)
+    if len(kept) == 1:
+        return OBSERVABILITY_COMMAND_SINGLE.format(kubeconfig=kc, read=kept[0])
+    return OBSERVABILITY_COMMAND_CHAIN_PREFIX.format(
+        kubeconfig=kc,
+        reads=OBSERVABILITY_COMMAND_JOIN.join(kept),
+    )
+
+
+def _observability_mode_tag(workload: dict, autopilot: bool) -> str:
+    """Short management and cluster-mode note for §3.32/§3.33 excerpts."""
+    managed = OBSERVABILITY_GKE_MANAGED_NOTE if workload.get("gke_managed") else OBSERVABILITY_USER_MANAGED_NOTE
+    mode = OBSERVABILITY_AUTOPILOT_NOTE if autopilot else OBSERVABILITY_STANDARD_NOTE
+    return f"{managed}, {mode} cluster"
+
+
+def _format_termination_detail(term: dict) -> str:
+    """Format the observed termination `reason` and `exitCode` without fabricating either."""
+    reason = str(term.get("reason") or "")
+    exit_code = term.get("exitCode")
+    has_code = isinstance(exit_code, int)
+    if reason and has_code:
+        return f"{reason} (exitCode {exit_code})"
+    if reason:
+        return reason
+    if has_code:
+        return f"exitCode {exit_code}"
+    return OBSERVABILITY_OOM_REASON
+
+
+def _container_oom_or_crashloop_reason(cs: dict) -> tuple[str, int] | None:
+    """`(reason_summary, restart_count)` if `cs` shows OOMKill, CrashLoopBackOff, or high restarts."""
+    restarts = cs.get("restartCount")
+    restart_count = restarts if isinstance(restarts, int) and restarts >= 0 else 0
+    ready = bool(cs.get("ready"))
+    state = cs.get("state") or {}
+    waiting = state.get("waiting") or {}
+    waiting_reason = str(waiting.get("reason") or "")
+    terminated = state.get("terminated") or {}
+    last_terminated = (cs.get("lastState") or {}).get("terminated") or {}
+
+    is_crashloop = waiting_reason == OBSERVABILITY_CRASHLOOP_REASON
+    term_oom = (
+        str(terminated.get("reason") or "") == OBSERVABILITY_OOM_REASON
+        or terminated.get("exitCode") == OBSERVABILITY_OOM_EXIT_CODE
+    )
+    last_oom = restart_count > 0 and (
+        str(last_terminated.get("reason") or "") == OBSERVABILITY_OOM_REASON
+        or last_terminated.get("exitCode") == OBSERVABILITY_OOM_EXIT_CODE
+    )
+    if last_oom or term_oom:
+        detail = _format_termination_detail(last_terminated if last_oom else terminated)
+        if is_crashloop:
+            return f"{OBSERVABILITY_CRASHLOOP_REASON} after {detail}", restart_count
+        return detail, restart_count
+    if is_crashloop:
+        exit_code = last_terminated.get("exitCode")
+        last_reason = str(last_terminated.get("reason") or "")
+        if last_reason and isinstance(exit_code, int) and exit_code != 0:
+            return f"{OBSERVABILITY_CRASHLOOP_REASON} (last {last_reason}, exitCode {exit_code})", restart_count
+        return OBSERVABILITY_CRASHLOOP_REASON, restart_count
+    last_exit = last_terminated.get("exitCode")
+    if restart_count >= OBSERVABILITY_HIGH_RESTART_THRESHOLD and (
+        not ready or (isinstance(last_exit, int) and last_exit != 0)
+    ):
+        last_reason = str(last_terminated.get("reason") or "")
+        if last_reason and isinstance(last_exit, int) and last_exit != 0:
+            return f"repeated restarts ({last_reason}, exitCode {last_exit})", restart_count
+        return "repeated restarts", restart_count
+    return None
+
+
+def _pod_unschedulable_message(pod: dict) -> str:
+    """Non-empty reason when a Pending pod has `PodScheduled=False` with `Unschedulable`."""
+    if pod.get("phase") != OBSERVABILITY_PENDING_POD_PHASE:
+        return ""
+    for cond in pod.get("conditions") or []:
+        if (
+            cond.get("type") == OBSERVABILITY_POD_SCHEDULED_CONDITION
+            and cond.get("status") == OBSERVABILITY_CONDITION_FALSE
+            and cond.get("reason") == OBSERVABILITY_UNSCHEDULABLE_REASON
+        ):
+            return OBSERVABILITY_UNSCHEDULABLE_REASON
+    return ""
+
+
+def check_observability_agent_oom_or_crashloop(context: dict) -> list[dict]:
+    """§3.32 -- an in-cluster observability collector whose pods are OOM-killed,
+    crash-looping, restarting repeatedly, or (for DCGM exporters) unschedulable."""
+    if OBSERVABILITY_AGENT_OOM_SLUG in (context.get("unevaluated") or {}):
+        return []
+    obs_workloads = context.get(OBSERVABILITY_WORKLOADS_KEY) or []
+    pods = context.get(OBSERVABILITY_PODS_KEY) or []
+    if not obs_workloads or not pods:
+        return []
+    autopilot = bool(context.get(CONTEXT_AUTOPILOT))
+    hits: list[dict] = []
+    for workload in obs_workloads:
+        live_pods = [
+            pod
+            for pod in pods
+            if not pod.get("deleting")
+            and pod.get("phase") not in OBSERVABILITY_TERMINAL_POD_PHASES
+            and _pod_belongs_to(pod, workload)
+        ]
+        if not live_pods:
+            continue
+        container_findings: dict[str, dict] = {}
+        unschedulable_pods = 0
+        for pod in live_pods:
+            pod_hit = False
+            for cs in pod.get("container_statuses") or []:
+                detected = _container_oom_or_crashloop_reason(cs)
+                if detected is None:
+                    continue
+                reason_text, restarts = detected
+                cname = str(cs.get("name") or "")
+                mem_limit = (pod.get("mem_limits") or {}).get(cname) or ""
+                entry = container_findings.setdefault(
+                    cname, {"reasons": [], "pods": 0, "max_restarts": 0, "mem_limit": ""}
+                )
+                entry["pods"] += 1
+                entry["max_restarts"] = max(entry["max_restarts"], restarts)
+                if reason_text not in entry["reasons"]:
+                    entry["reasons"].append(reason_text)
+                if mem_limit and not entry["mem_limit"]:
+                    entry["mem_limit"] = mem_limit
+                pod_hit = True
+            if not pod_hit and workload.get("is_dcgm") and _pod_unschedulable_message(pod):
+                unschedulable_pods += 1
+        if not container_findings and unschedulable_pods == 0:
+            continue
+        parts: list[str] = []
+        total_pods = len(live_pods)
+        for cname in sorted(container_findings):
+            info = container_findings[cname]
+            reasons = OBSERVABILITY_LIST_JOIN.join(info["reasons"])
+            limit_clause = f" at memory limit {info['mem_limit']}" if info["mem_limit"] else ""
+            parts.append(
+                f"container {cname}: {info['pods']} of {total_pods} pod(s) in {reasons}{limit_clause} "
+                f"(max restartCount={info['max_restarts']})"
+            )
+        if unschedulable_pods:
+            parts.append(f"{unschedulable_pods} of {total_pods} GPU exporter pod(s) Pending ({OBSERVABILITY_UNSCHEDULABLE_REASON})")
+        mode_tag = _observability_mode_tag(workload, autopilot)
+        hits.append(
+            {
+                "namespace": workload["ns"],
+                "object": f"{workload['kind']}/{workload['name']}",
+                "severity": SEVERITY_MAJOR,
+                "excerpt": f"{OBSERVABILITY_COMMAND_JOIN.join(parts)} ({mode_tag})",
+                "reconciler": workload.get("reconciler"),
+                "release": workload.get("release"),
+            }
+        )
+    return sorted(hits, key=lambda h: (h["namespace"], h["object"]))
+
+
+def check_fluentbit_cpu_throttling_backpressure(context: dict) -> list[dict]:
+    """§3.33 -- an in-cluster observability collector container running at or above
+    80% of its CPU limit according to `pods.metrics.k8s.io`, risking CFS throttling
+    and log/metric backpressure behind Running pods with zero restarts."""
+    if FLUENTBIT_CPU_THROTTLING_SLUG in (context.get("unevaluated") or {}):
+        return []
+    obs_workloads = context.get(OBSERVABILITY_WORKLOADS_KEY) or []
+    pods = context.get(OBSERVABILITY_PODS_KEY) or []
+    pod_metrics = context.get(OBSERVABILITY_POD_METRICS_KEY) or {}
+    if not obs_workloads or not pods or not pod_metrics:
+        return []
+    autopilot = bool(context.get(CONTEXT_AUTOPILOT))
+    hits: list[dict] = []
+    for workload in obs_workloads:
+        running_pods = [
+            pod
+            for pod in pods
+            if not pod.get("deleting")
+            and pod.get("phase") == OBSERVABILITY_RUNNING_POD_PHASE
+            and _pod_belongs_to(pod, workload)
+        ]
+        if not running_pods:
+            continue
+        by_container: dict[str, dict] = {}
+        throttled_pod_names: set[str] = set()
+        max_workload_ratio = OBSERVABILITY_ZERO_DECIMAL
+        for pod in running_pods:
+            limits = pod.get("cpu_limits") or {}
+            for cname, limit_cores in sorted(limits.items()):
+                if limit_cores <= OBSERVABILITY_ZERO_DECIMAL:
+                    continue
+                usage_cores = pod_metrics.get((pod["ns"], pod["name"], cname))
+                if usage_cores is None:
+                    continue
+                ratio = usage_cores / limit_cores
+                if ratio < OBSERVABILITY_CPU_THROTTLE_RATIO:
+                    continue
+                throttled_pod_names.add(pod["name"])
+                max_workload_ratio = max(max_workload_ratio, ratio)
+                entry = by_container.setdefault(
+                    cname,
+                    {
+                        "pods": 0,
+                        "max_usage": OBSERVABILITY_ZERO_DECIMAL,
+                        "limit": limit_cores,
+                        "max_ratio": OBSERVABILITY_ZERO_DECIMAL,
+                    },
+                )
+                entry["pods"] += 1
+                if ratio >= entry["max_ratio"]:
+                    entry["max_usage"] = usage_cores
+                    entry["limit"] = limit_cores
+                    entry["max_ratio"] = ratio
+        if not by_container:
+            continue
+        severity = (
+            SEVERITY_MAJOR
+            if max_workload_ratio >= OBSERVABILITY_CPU_THROTTLE_MAJOR_RATIO
+            or len(throttled_pod_names) >= OBSERVABILITY_CPU_THROTTLE_MAJOR_POD_COUNT
+            else SEVERITY_MINOR
+        )
+        total_pods = len(running_pods)
+        parts = [
+            (
+                f"container {cname}: {info['pods']} of {total_pods} Running pod(s) using "
+                f"{_format_cpu_millicores(info['max_usage'])} against CPU limit "
+                f"{_format_cpu_millicores(info['limit'])} "
+                f"({round(info['max_ratio'] * OBSERVABILITY_PERCENT_SCALE)}% of limit)"
+            )
+            for cname, info in sorted(by_container.items())
+        ]
+        mode_tag = _observability_mode_tag(workload, autopilot)
+        hits.append(
+            {
+                "namespace": workload["ns"],
+                "object": f"{workload['kind']}/{workload['name']}",
+                "severity": severity,
+                "excerpt": f"{OBSERVABILITY_COMMAND_JOIN.join(parts)} ({mode_tag})",
+                "reconciler": workload.get("reconciler"),
+                "release": workload.get("release"),
+            }
+        )
+    return sorted(hits, key=lambda h: (h["namespace"], h["object"]))
+
+
+def read_observability_pods_and_metrics(
+    context: dict,
+    commands: dict,
+    dump: dict,
+    kubeconfig: Path,
+    *,
+    run: RunFn,
+) -> None:
+    """Targeted selector-narrowed pod and `pods.metrics.k8s.io` reads for §3.32 and §3.33.
+
+    Issued only when the dump contains active observability collector workloads.
+    A failed pod read leaves both checks unevaluated; a failed metrics read
+    leaves §3.33 unevaluated while keeping §3.32 evaluated.
+    """
+    obs_workloads = observability_collector_workloads(dump)
+    context[OBSERVABILITY_WORKLOADS_KEY] = obs_workloads
+    context[OBSERVABILITY_PODS_KEY] = []
+    context[OBSERVABILITY_POD_METRICS_KEY] = {}
+    if not obs_workloads:
+        return
+    pod_scopes = _observability_query_scopes(obs_workloads)
+    env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
+    pods_by_key: dict[tuple[str, str], dict] = {}
+    pod_runs: list[Run] = []
+    for ns, selector in pod_scopes:
+        query = {OBSERVABILITY_LABEL_SELECTOR_KEY: selector} if selector else None
+        parsed, result = paged_dump(
+            (PODS_KIND,),
+            namespace=ns,
+            query=query,
+            max_pages=OBSERVABILITY_PODS_MAX_PAGES,
+            run=run,
+            env=env,
+            timeout=DEFAULT_TIMEOUT_S,
+        )
+        if parsed is None:
+            log(
+                OBSERVABILITY_READ_LOG.format(
+                    slug=OBSERVABILITY_AGENT_OOM_SLUG,
+                    what=PODS_KIND,
+                    namespace=ns,
+                    rc=result.rc,
+                    stderr=result.stderr.strip()[:ERROR_EXCERPT_CHARS],
+                )
+            )
+            reason = OBSERVABILITY_POD_READ_UNEVALUATED.format(
+                prefix=UNDETERMINED_PREFIX,
+                namespace=ns,
+                what=_pull_read_failure(
+                    result,
+                    max_pages=OBSERVABILITY_PODS_MAX_PAGES,
+                    item_noun=OBSERVABILITY_PODS_ITEM_NOUN,
+                ),
+            )
+            for slug in (OBSERVABILITY_AGENT_OOM_SLUG, FLUENTBIT_CPU_THROTTLING_SLUG):
+                if slug in commands:
+                    commands.pop(slug, None)
+                    context.setdefault("unevaluated", {})[slug] = reason
+            return
+        pod_runs.append(result)
+        for item in parsed.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            rec = _observability_pod_record(item)
+            pods_by_key[(rec["ns"], rec["name"])] = rec
+
+    all_pods = [pods_by_key[k] for k in sorted(pods_by_key)]
+    context[OBSERVABILITY_PODS_KEY] = all_pods
+    pod_cmd = _observability_command_chain(PODS_KIND, pod_scopes, kubeconfig)
+    pod_record = _record(
+        pod_cmd,
+        Run([], 0, "".join(r.stdout for r in pod_runs), "", sum(r.duration_s for r in pod_runs)),
+    )
+    if OBSERVABILITY_AGENT_OOM_SLUG in commands:
+        commands[OBSERVABILITY_AGENT_OOM_SLUG] = pod_record
+
+    if FLUENTBIT_CPU_THROTTLING_SLUG not in commands:
+        return
+    limited_workloads: list[dict] = []
+    for workload in obs_workloads:
+        for pod in all_pods:
+            if (
+                not pod.get("deleting")
+                and pod.get("phase") == OBSERVABILITY_RUNNING_POD_PHASE
+                and pod.get("cpu_limits")
+                and _pod_belongs_to(pod, workload)
+            ):
+                limited_workloads.append(workload)
+                break
+    if not limited_workloads:
+        commands[FLUENTBIT_CPU_THROTTLING_SLUG] = pod_record
+        return
+    metrics_scopes = _observability_query_scopes(limited_workloads)
+    metrics_items: list[dict] = []
+    metrics_runs: list[Run] = []
+    for ns, selector in metrics_scopes:
+        query = {OBSERVABILITY_LABEL_SELECTOR_KEY: selector} if selector else None
+        parsed, result = paged_dump(
+            (POD_METRICS_KIND,),
+            namespace=ns,
+            query=query,
+            max_pages=OBSERVABILITY_PODS_MAX_PAGES,
+            run=run,
+            env=env,
+            timeout=DEFAULT_TIMEOUT_S,
+        )
+        if parsed is None:
+            log(
+                OBSERVABILITY_READ_LOG.format(
+                    slug=FLUENTBIT_CPU_THROTTLING_SLUG,
+                    what=POD_METRICS_KIND,
+                    namespace=ns,
+                    rc=result.rc,
+                    stderr=result.stderr.strip()[:ERROR_EXCERPT_CHARS],
+                )
+            )
+            commands.pop(FLUENTBIT_CPU_THROTTLING_SLUG, None)
+            context.setdefault("unevaluated", {})[FLUENTBIT_CPU_THROTTLING_SLUG] = (
+                OBSERVABILITY_METRICS_READ_UNEVALUATED.format(
+                    prefix=UNDETERMINED_PREFIX,
+                    namespace=ns,
+                    what=_pull_read_failure(
+                        result,
+                        max_pages=OBSERVABILITY_PODS_MAX_PAGES,
+                        item_noun=OBSERVABILITY_METRICS_ITEM_NOUN,
+                    ),
+                )
+            )
+            return
+        metrics_runs.append(result)
+        metrics_items.extend(parsed.get("items") or [])
+    context[OBSERVABILITY_POD_METRICS_KEY] = _parse_pod_metrics(metrics_items)
+    metrics_cmd = _observability_command_chain(POD_METRICS_KIND, metrics_scopes, kubeconfig)
+    commands[FLUENTBIT_CPU_THROTTLING_SLUG] = _record(
+        metrics_cmd,
+        Run([], 0, "".join(r.stdout for r in metrics_runs), "", sum(r.duration_s for r in metrics_runs)),
+    )
+
+
+def _receives_pod_volumes(path: str) -> bool:
+    """Whether a host path is `/var/lib/kubelet/pods`, a directory under it, or
+    a parent of it other than `/`: the paths through which a container receives
+    other pods' volume mounts."""
+    norm = posixpath.normpath(REPEATED_SEPARATORS.sub(HOST_PATH_SEPARATOR, path))
+    if norm == HOST_PATH_SEPARATOR:
+        return False
+    return (
+        norm == KUBELET_PODS_DIR
+        or norm.startswith(KUBELET_PODS_DIR + HOST_PATH_SEPARATOR)
+        or KUBELET_PODS_DIR.startswith(norm + HOST_PATH_SEPARATOR)
+    )
+
+
+def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | None:
+    """§3.34 -- a container or init container mounting a `hostPath` volume with
+    `mountPropagation: Bidirectional` (any path) or `HostToContainer` on a path
+    that receives other pods' volume mounts (`_receives_pod_volumes`). A pod running the CSI node-driver-registrar
+    is a CSI node plugin, which needs `Bidirectional`, and is skipped."""
+    del context
+    template = workload["template"]
+    host_paths = {
+        volume["name"]: volume[HOST_PATH_VOLUME]["path"]
+        for volume in template.get("volumes") or []
+        if isinstance(volume, dict)
+        and volume.get("name")
+        and isinstance(volume.get(HOST_PATH_VOLUME), dict)
+        and volume[HOST_PATH_VOLUME].get("path")
+    }
+    if not host_paths:
+        return None
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    if any(CSI_NODE_DRIVER_REGISTRAR_IMAGE in str(c.get("image") or "") for c in containers):
+        return None
+    hits: list[str] = []
+    bidirectional = False
+    for container in containers:
+        for mount in container.get("volumeMounts") or []:
+            if not isinstance(mount, dict) or mount.get("name") not in host_paths:
+                continue
+            mode = mount.get(MOUNT_PROPAGATION_KEY)
+            path = host_paths[mount["name"]]
+            if mount.get("subPath"):
+                path = posixpath.join(path, mount["subPath"])
+            if mode == MOUNT_PROPAGATION_BIDIRECTIONAL:
+                bidirectional = True
+            elif not (mode == MOUNT_PROPAGATION_HOST_TO_CONTAINER and _receives_pod_volumes(path)):
+                continue
+            hits.append(
+                MOUNT_PROPAGATION_HIT_TEMPLATE.format(
+                    container=container.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME,
+                    path=path,
+                    mode=mode,
+                )
+            )
+    if not hits:
+        return None
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": MOUNT_PROPAGATION_EXCERPT_TEMPLATE.format(hits=MOUNT_PROPAGATION_HIT_JOIN.join(hits)),
+        "impact": (
+            _IMPACT_HOSTPATH_MOUNT_PROPAGATION_BIDIRECTIONAL
+            if bidirectional
+            else _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER
+        ),
+    }
+
+# --------------------------------------------------------------------------- #
+# obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
+# sizing against measured log/disk write throughput, kubelet log-rotation
+# stalls, DiskPressure conditions, containerLogMaxSize x containerLogMaxFiles
+# bounds, and GKE 1.34 pd-standard page-cache regression advisory note.
+# --------------------------------------------------------------------------- #
 
 
 # --------------------------------------------------------------------------- #
@@ -11041,10 +12069,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "major",
         None,
         "This Service asks for a port by a name none of its pods declare, so "
-        "the endpoint controller left that port out and kube-proxy programmed "
-        "nothing for it. The pods are up and the Service lists their "
-        "addresses, so every check anyone would run says it is healthy while "
-        "the port refuses.",
+        "the endpoint controller left that port out and the port refuses. The "
+        "pods are up and the EndpointSlices list their addresses, while kubectl "
+        "get endpoints lists them only under the Service's ports that do "
+        "resolve, none on a one-port Service, so reading the addresses does not "
+        "lead to the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",
@@ -11069,12 +12098,12 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "prestop-outlives-grace",
         "workload",
         check_prestop_outlives_grace,
-        # `major`, matching §3.13, because the workload is in the state §3.13
-        # describes -- the hook does not run, so nothing it was added to
-        # prevent is prevented. Rated no lower for having a fix already in the
-        # manifest: a defect with its own remediation applied and inert is
-        # harder to find, not less costly, and §3.13 is not reporting it.
-        "major",
+        # `minor`: the hook's wait still covers §3.13's endpoint race where
+        # the grace period outlasts propagation, and what is lost is the
+        # process's drain after SIGTERM, cut to the kubelet's two-second
+        # minimum window. A process that stops within two seconds loses
+        # nothing, and this audit cannot tell how long one needs.
+        "minor",
         None,
         _IMPACT_PRESTOP_TRUNCATED,
     ),
@@ -11157,6 +12186,30 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         SEVERITY_MAJOR,
         None,
         _IMPACT_BOOT_DISK_THROUGHPUT,
+    ),
+    CheckSpec(
+        OBSERVABILITY_AGENT_OOM_SLUG,
+        CHECK_KIND_CLUSTER,
+        check_observability_agent_oom_or_crashloop,
+        SEVERITY_MAJOR,
+        None,
+        _IMPACT_OBSERVABILITY_OOM_CRASHLOOP,
+    ),
+    CheckSpec(
+        FLUENTBIT_CPU_THROTTLING_SLUG,
+        CHECK_KIND_CLUSTER,
+        check_fluentbit_cpu_throttling_backpressure,
+        SEVERITY_MAJOR,  # overridden per hit: minor when 80%-89% on a single pod
+        None,
+        _IMPACT_FLUENTBIT_CPU_THROTTLING,
+    ),
+    CheckSpec(
+        HOSTPATH_MOUNT_PROPAGATION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_hostpath_mount_propagation,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
 )
 
@@ -12491,6 +13544,9 @@ def _collect_obtainability(
 
     if IMAGE_PULL_FAILING_SLUG in commands:
         read_pull_waiting_pods(context, commands, record, dump_run, kubeconfig, run=run)
+
+    if OBSERVABILITY_AGENT_OOM_SLUG in commands or FLUENTBIT_CPU_THROTTLING_SLUG in commands:
+        read_observability_pods_and_metrics(context, commands, dump, kubeconfig, run=run)
 
     if cluster.get("autopilot"):
         if "untargeted-compute-class-workload" in commands:

@@ -104,8 +104,8 @@ Many small commands are bounded by the kubectl admission instead. Its limits com
 sandbox's memory limit: at the default 2 GiB, 13 kubectl reads run at once and 13 more may wait
 (fewer under gVisor). A read that finds both full fails at once with a `capacity:` reason.
 
-The shell's kubectl admission, and the credential broker's for the kubectl it runs for profile workers, refuses such a read before it starts, with a reason that names a
-narrower read, when its measured cost does not fit. Costs are measured per fleet size: on a fleet
+The shell's kubectl admission, and the credential broker's for the kubectl it runs for unrouted profile workers, refuses such a read before it starts, with a reason that names a
+narrower read, when its measured cost does not fit. A profile worker routed through `<name>-kube-proxy` runs the same admission in its own pod, at the default tier. Costs are measured per fleet size: on a fleet
 whose clusters hold tens of thousands of Pods, set `KUBEAGENTS_KUBECTL_COST_TIER=fleet` in
 the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) shows the `install.env` line that carries such an entry. A hand edit of the CR's [`spec.deployment.env`](/kube-agents/operator/platformagent-crd/#specdeployment) can be lost at the next chart apply.
 
@@ -120,6 +120,8 @@ cluster's real size, as the shell does. Raise the session Pods' limit with
 [`harness.tuning.sessionResources.limits.memory`](/kube-agents/operator/platformagent-fields/#spec),
 or read per namespace or with a selector. A session Pod never refuses a read for being busy; it
 waits, then runs.
+
+The cost and upgrade-readiness audit collectors also run read-only `gcloud recommender` queries (`recommendations list` and `insights list`, requiring `roles/recommender.viewer` and `recommender.googleapis.com`). The cost collector caches `recommendations list` once per `(project, location, recommender)`, and the upgrade-readiness collector and standalone readiness report cache `insights list` once per `(project, location)` for the run. Both short-circuit a project on permission denial or a disabled API, so large multi-cluster projects do not multiply Recommender API traffic.
 
 Two more stacks add to the total:
 

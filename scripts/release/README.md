@@ -269,9 +269,10 @@ and dispatched through [the rebuild button](../../docs/environment-reconcile.md#
    `registry_image_exists` — the probe `check_commit_images_exist` runs per image — asks. An Artifact
    Registry prefix (`*-docker.pkg.dev`) is asked over the registry API with the caller's `gcloud`
    access token, docker or not, so the job has to be logged in to Google as an identity that can read
-   the repository. `autopush-deploy.yml`'s candidate image check logs in for such a prefix;
-   `staging-deploy.yml`, `rc-create-tag.yml`, `rc-scheduler.yml`, `staging-promotion-pipeline.yml`'s
-   candidate check and `release-publish.yml` do not. Where the API cannot be asked, and for every other
+   the repository. The candidate image checks of `autopush-deploy.yml`, `staging-deploy.yml`,
+   `rc-create-tag.yml`, `rc-scheduler.yml` and `staging-promotion-pipeline.yml` log in for such a
+   prefix, as their environment's `GCP_SERVICE_ACCOUNT`; `release-publish.yml` does not. Where the
+   API cannot be asked, and for every other
    registry, a GitHub Actions runner takes the `docker manifest inspect` branch, which reads a private
    repository only after a `docker login` to it. A caller without docker has a docker-free fallback
    for `ghcr.io` and Artifact Registry only, and gets a warning and a "missing image" answer when
@@ -408,6 +409,19 @@ GHCR's images whole, and a re-run resumes. The job's Google sign-in covers an Ar
 repository, which the account needs to write; a registry of another kind gets no login, and a
 value whose host only resembles Artifact Registry's fails the run before any login
 (`resolve_artifact_registry_hosts.sh`). Unset, the release is published to GHCR alone.
+
+A name added to `REQUIRED_RELEASE_IMAGES` is asked for only at commits whose own `common.sh`
+lists it (`required_release_images_at`), so the same change adds its build and its signing line to
+`docker-publish-ghcr.yml`, and earlier commits and release lines stay promotable without it. From
+that commit on, a failed build of it fails the publish run like any other image's: that commit is
+not deployed to autopush and cannot become a candidate, and the next push builds again. After the
+first publish, confirm the new GHCR package answers an anonymous pull. `decide_image_publish.sh` on
+a release line and `registry_image_exists` on a caller without docker ask GHCR with no login
+(`ghcr_image_status`), and read a package they cannot see as an error or a missing image.
+
+`k8s-api-proxy` is in the list though no install pulls it: it is the standalone proxy binary,
+published for platforms other than kube-agents, and `kube-proxy` stays the image an install runs.
+It is therefore not in `images.json`, and `docker-publish-gcp.yml` does not build it.
 
 ### Read this before you dispatch a release
 
