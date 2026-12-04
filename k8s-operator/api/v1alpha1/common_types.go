@@ -1651,6 +1651,7 @@ type DeploymentSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+	// The shipped agent image has no browser, so the field has an effect only on an image built with one.
 	// +optional
 	BrowserArgs []string `json:"browserArgs,omitempty"`
 
@@ -2192,9 +2193,10 @@ type SecuritySpec struct {
 	//     project from GKE_PROJECT_ID (pinned in the managed .env, beside
 	//     RECONCILE_PROJECT pinned empty) and asks no metadata server.
 	//
-	// Those would not be accidental casualties. A headless browser with
-	// unrestricted egress is the exfiltration path, so the capabilities this
-	// would remove are the same ones that make the control worth having. Restore
+	// Those would not be accidental casualties. Unrestricted egress from a
+	// container that searches the web, or drives a browser on an image built
+	// with one, is the exfiltration path, so the capabilities this would
+	// remove are the same ones that make the control worth having. Restore
 	// individual destinations with egressAllowlist.extraRules — noting that
 	// NetworkPolicy matches addresses, never DNS names, so restoring a hosted
 	// service means naming its address ranges.

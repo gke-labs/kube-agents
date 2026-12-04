@@ -390,7 +390,7 @@ At that point the allowlist covers DNS, the broker, LiteLLM, the OTel collector,
 
 Credentialed `gcloud` and `kubectl`, the version-control verbs, and the `gke` and `developer_knowledge` MCP servers would be unaffected either way: they call the broker, and the broker is on the list.
 
-None of that would be accidental. A headless browser with unrestricted egress is the exfiltration path, so the capabilities this would remove are the same ones that make the control worth having. Weigh it as a trade rather than a regression, when it arrives.
+None of that would be accidental. Unrestricted egress from a container that searches the web, or drives a browser on an image built with one, is the exfiltration path, so the capabilities this would remove are the same ones that make the control worth having. Weigh it as a trade rather than a regression, when it arrives.
 
 ### Restoring a destination
 

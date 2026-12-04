@@ -386,7 +386,8 @@ layout does not preserve the original paths:
 make docker-build-agents \
   HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
   GOLANG_IMAGE=registry.example.com/mirror/golang \
-  ENVOY_IMAGE=registry.example.com/mirror/envoy
+  ENVOY_IMAGE=registry.example.com/mirror/envoy \
+  DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot
 ```
 
 Unset args keep their upstream defaults, so an ordinary build is unchanged. Mirror the base
