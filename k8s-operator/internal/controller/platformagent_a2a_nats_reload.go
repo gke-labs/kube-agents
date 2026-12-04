@@ -814,7 +814,9 @@ func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 }
 
 // a2aBusReadVarzAt reads and decodes one /varz at url, pod's: no proxy, no
-// redirect, at most a2aBusVarzMaxBytes, within a2aBusVarzTimeout.
+// redirect, at most a2aBusVarzMaxBytes, within a2aBusVarzTimeout. url must
+// address the pod by its IP (a2aBusReadVarz builds it so): a Service name
+// would answer from whichever server it picks.
 func a2aBusReadVarzAt(ctx context.Context, url, pod string) (a2aBusVarz, error) {
 	ctx, cancel := context.WithTimeout(ctx, a2aBusVarzTimeout)
 	defer cancel()
