@@ -95,6 +95,13 @@ class TheToolsImageShipsTheModulesNotices(unittest.TestCase):
         fetch = text.rsplit(re.findall(r"^FROM .*$", text, flags=re.M)[1], 1)[0]
         self.assertIn("COPY third_party/ /files/share/licenses/leeway/third_party/", fetch.splitlines())
 
+    def test_they_were_generated_from_the_pinned_version(self) -> None:
+        # A leeway bump that doesn't regenerate them fails here, not in a
+        # shipped image with the old version's texts.
+        readme = (_THIRD_PARTY.parent / "README.md").read_text(encoding="utf-8")
+        generated = re.findall(r"^Notices generated from leeway v(\S+)\.$", readme, flags=re.M)
+        self.assertEqual(generated, [_arg(_TOOLS.read_text(encoding="utf-8"), "LEEWAY_VERSION")])
+
     def test_every_module_dir_has_a_licence_and_go_has_its_own(self) -> None:
         self.assertTrue((_THIRD_PARTY / "go" / "LICENSE").is_file())
         self.assertTrue((_THIRD_PARTY / "go" / "PATENTS").is_file())

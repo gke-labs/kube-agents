@@ -11,7 +11,12 @@ release's sigstore bundle, checks the binary's pinned SHA256, and places it at
 built into the leeway binary, and Go's own LICENSE and PATENTS (under `go/`).
 The image ships them at `/files/share/licenses/leeway/third_party`. They're
 the output of go-licenses v2.0.1 (the pin in `hack/licenses`) over leeway's
-source at the release tag. A version bump regenerates them:
+source at the release tag.
+
+Notices generated from leeway v0.1.9.
+
+A version bump regenerates them and updates that line, which a test holds to the
+Dockerfile's `LEEWAY_VERSION`:
 
 ```sh
 git clone --branch v<version> https://github.com/go-steer/leeway <dir>
