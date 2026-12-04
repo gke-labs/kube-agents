@@ -52,7 +52,15 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class ProbeError(RuntimeError):
-    """A probe call that didn't get an answer, or got one it can't trust."""
+    """A probe call that didn't get an answer, or got one it can't trust:
+    infrastructure (the port-forward, an HTTP error), or a call the probe
+    refuses before making it. Never a verdict on the agent."""
+
+
+class ProbeCrossing(ProbeError):
+    """The probe got an answer, and it shows memory crossed people: a
+    canary held under two personal tags. A verdict a case fails on, unlike
+    its parent's infrastructure failures."""
 
 
 @dataclass(frozen=True)
@@ -64,12 +72,12 @@ class HindsightProbe:
 
     def tag_for_canary(self, bank: str, canary: str) -> str | None:
         """The one personal tag whose units hold ``canary``, or None when no
-        personal unit holds it. Raises :class:`ProbeError` when two people's
-        tags hold it: memory crossed people, which a case should fail on, not
-        read as either one."""
+        personal unit holds it. Raises :class:`ProbeCrossing` when two
+        people's tags hold it: memory crossed people, which a case fails on,
+        not read as either one."""
         tags = self.tags_for_canary(bank, canary)
         if len(tags) > 1:
-            raise ProbeError(f"the canary is held under {len(tags)} personal tags")
+            raise ProbeCrossing(f"the canary is held under {len(tags)} personal tags")
         return next(iter(tags), None)
 
     def tags_for_canary(self, bank: str, canary: str) -> set[str]:

@@ -3861,6 +3861,25 @@ _Update 2026-10-22: superseded, every `mode: next` install runs a console-only g
 no longer decides whether the gateway renders; `a2aGatewayBackend` and the `NoChatBackend` path are
 gone (see the update note under "What it also settles")._
 
+**Eval memory callers (#8076).** Only on an eval install, the operator also renders
+`A2A_EVAL_MEMORY_CALLERS=true` on the gateway. An eval install here means the door is armed
+(`A2A_AGENT_DOOR=true` on the controller) and the eval-install marker is set (`A2A_INJECT_BACKEND=true`,
+which nothing sets by default and `hack/ci-deploy.sh` does). The door's own flag alone is not enough,
+since the door may be armed on a real install for real callers. Two things follow from the switch.
+
+- **Callers count as people:** the door's named eval callers (the static-token class, each mapped to
+  its own `eval:` principal) count as distinct people for per-user memory, so the memory evals can
+  drive two people.
+  - It applies to memory only. Tiers, delegation and the shared-credential rules everywhere else
+    treat them as before.
+  - It applies only to a turn with backend `a2a`, verifier `a2a-bearer` and an `a2a:` conversation
+    (`a2a/usermemory`, `Turn.EvalCaller`). It never lifts a console or inject turn.
+  - Without the switch, which is every install that isn't an eval install, including a real install
+    with the door armed, those callers stay unattributable, and a test pins that.
+- **Caller echo:** the door puts each static-token task's caller on the Task's metadata as
+  `evalCaller`, on the send's answer and on `tasks/get`, so an eval harness can check that each turn
+  ran as the caller it asked for. A Google or Entra caller's id is never echoed.
+
 ## Metrics (added 10/6)
 
 The gateway serves Prometheus counters on a metrics-only listener, the credential broker's

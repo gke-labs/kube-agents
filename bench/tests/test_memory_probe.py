@@ -9,7 +9,7 @@ import urllib.parse
 
 import pytest
 from kube_agents_bench import memory_probe
-from kube_agents_bench.memory_probe import HindsightProbe, ProbeError
+from kube_agents_bench.memory_probe import HindsightProbe, ProbeCrossing, ProbeError
 
 ALICE = "user:hmac-aaaa_111111111111"
 BOB = "user:hmac-bbbb_222222222222"
@@ -82,7 +82,7 @@ def test_a_canary_under_two_people_is_a_crossing_not_an_answer(fake):
         {"text": "canary-7f3a91", "tags": [ALICE]},
         {"text": "also canary-7f3a91", "tags": [BOB]},
     ]
-    with pytest.raises(ProbeError, match="2 personal tags"):
+    with pytest.raises(ProbeCrossing, match="2 personal tags"):
         _probe(fake).tag_for_canary("kube-agents-memory", "canary-7f3a91")
     assert _probe(fake).tags_for_canary("kube-agents-memory", "canary-7f3a91") == {ALICE, BOB}
 
@@ -117,8 +117,9 @@ def test_recall_is_scoped_like_the_gateways(fake):
     ],
 )
 def test_unscoped_reads_are_refused_before_any_call(fake, call):
-    with pytest.raises(ProbeError):
+    with pytest.raises(ProbeError) as exc:
         call(_probe(fake))
+    assert not isinstance(exc.value, ProbeCrossing)
     assert fake.calls == []
 
 
@@ -127,3 +128,4 @@ def test_a_failed_call_never_carries_the_response_body(fake):
     with pytest.raises(ProbeError) as exc:
         _probe(fake).recall("kube-agents-memory", [ALICE], "q")
     assert "500" in str(exc.value) and NOTE not in str(exc.value)
+    assert not isinstance(exc.value, ProbeCrossing), "infrastructure is never a verdict"

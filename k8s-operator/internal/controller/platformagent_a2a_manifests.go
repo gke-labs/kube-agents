@@ -491,7 +491,8 @@ const (
 	// a2aEvalMemoryCallersEnvVar is the gateway's switch for the door's
 	// named eval callers counting as people for memory, and for the door's
 	// caller echo (a2a/gateway/config.go, EvalMemoryCallers). Rendered only
-	// with a2aAgentDoorEnvVar.
+	// with both a2aAgentDoorEnvVar and a2aInjectBackendEnvVar, the
+	// eval-install marker.
 	a2aEvalMemoryCallersEnvVar = "A2A_EVAL_MEMORY_CALLERS"
 
 	// The door's listen address: the pod's loopback on its own port, beside
@@ -7667,12 +7668,16 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 				LocalObjectReference: corev1.LocalObjectReference{Name: a2aDoorName(agent)},
 				Key:                  a2aDoorTokenKey,
 			}}},
-			// The door's named eval callers count as distinct people for
-			// per-user memory, and the door echoes each task's caller: an
-			// eval install's switch, under the door's eval flag only, so no
-			// install deployed without it ever renders it.
-			corev1.EnvVar{Name: a2aEvalMemoryCallersEnvVar, Value: "true"},
 		)
+		// The door's named eval callers count as distinct people for
+		// per-user memory, and the door echoes each task's caller: only on
+		// an eval install, which the inject backend's switch marks (nothing
+		// sets it by default; hack/ci-deploy.sh does). The door's own flag
+		// alone is not enough: the door may be armed on a real install for
+		// real callers.
+		if a2aInjectBackendEnabled() {
+			injectEnv = append(injectEnv, corev1.EnvVar{Name: a2aEvalMemoryCallersEnvVar, Value: "true"})
+		}
 		injectPorts = append(injectPorts, corev1.ContainerPort{Name: "a2a", ContainerPort: a2aDoorPort})
 		injectMounts = append(injectMounts, corev1.VolumeMount{
 			Name: "a2a-door-principal-map", MountPath: a2aDoorPrincipalMapDir, ReadOnly: true,
