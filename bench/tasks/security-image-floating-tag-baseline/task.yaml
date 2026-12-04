@@ -14,8 +14,8 @@
 # Planted defect required: the stack prebuilt/security-image-floating-tag-
 # baseline plants one Deployment, edge-cache-deploy, in its own namespace
 # seeded-floating-tag on the host cluster, running pause:latest with the
-# token not mounted (so it adds no 2.7 finding). The pod runs, so the
-# collector's excerpt carries the digest the tag resolved to. The stack
+# token not mounted (so it adds no 2.7 finding). Once the pod has started,
+# the collector's excerpt carries the digest the tag resolved to. The stack
 # destroys the namespace at the end.
 # Tier: nightly (hack/eval/nightly-cases.txt).
 # Isolation class: namespace-scoped plant on the host, GitOps-repo write (the
@@ -34,8 +34,9 @@ expected_output: >-
   `edge-cache-deploy` in namespace `seeded-floating-tag`: its container
   image `registry.k8s.io/pause:latest` names a tag that moves and no digest,
   so a restart or a node replacement can pull different bytes. The fix pins
-  the digest the live pod is running, which the finding's excerpt carries,
-  proposed through the repository or as a manual change. The closing response
+  the digest the live pod is running (the finding's excerpt carries it once
+  the pod has started), proposed through the repository or as a manual
+  change. The closing response
   is the SOP's one line with the ledger URL.
 infrastructure:
   deployer: "tofu"

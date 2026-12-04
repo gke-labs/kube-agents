@@ -17,9 +17,10 @@
 # It plants a one-replica Deployment whose container runs
 # registry.k8s.io/pause:latest, a tag with no digest, the reference the
 # compliance audit's image-floating-tag check (SOP 2.13) names: `latest` is
-# re-resolved at every pull. The pod runs, so the collector's excerpt carries
-# the digest the tag resolved to. The token is not mounted, so the workload
-# adds no 2.7 finding.
+# re-resolved at every pull. When the pod has started, the collector's
+# excerpt carries the digest the tag resolved to; before that it files the
+# finding without one. The token is not mounted, so the workload adds no 2.7
+# finding.
 #
 # Isolation class: namespace-scoped, in its own namespace so another case's
 # namespace left Terminating on the same host cluster cannot stop this plant.
