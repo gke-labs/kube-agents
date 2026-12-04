@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -805,11 +806,29 @@ func writeKubeProxyStatus(w http.ResponseWriter, code int, message string) {
 }
 
 // taskTargetsProject is whether a task's credential names a project and no
-// cluster (#6667), read without verifying it, as taskTargetContext reads it.
+// cluster (#6667), read without verifying it: a target whose only key is a
+// non-empty project. One that also carries location or cluster, even empty or
+// null, is a shape the verifiers refuse, and is not called a project target.
 // It chooses only which refusal the task's kubectl hears.
 func taskTargetsProject(credential string) bool {
-	target, err := taskcred.UnverifiedTarget(credential)
-	return err == nil && target != nil && target.IsProject()
+	parts := strings.Split(credential, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false
+	}
+	var claims struct {
+		Nats struct {
+			Target map[string]json.RawMessage `json:"target"`
+		} `json:"nats"`
+	}
+	if err := json.Unmarshal(raw, &claims); err != nil || len(claims.Nats.Target) != 1 {
+		return false
+	}
+	var project string
+	return json.Unmarshal(claims.Nats.Target["project"], &project) == nil && project != ""
 }
 
 // taskTargetContext is the kubeconfig context of the cluster a task's
@@ -832,8 +851,9 @@ func taskTargetContext(credential string) (context string, targeted bool) {
 		return "", false
 	}
 	if !target.IsCluster() {
-		// A target that names a project alone (#6667) has no cluster to
-		// address: the task's kubectl is refused, as for a bad name.
+		// A target missing its location or cluster has none to address:
+		// the task's kubectl is refused, as for a bad name. (A project
+		// target, #6667, never gets here: BeginTask tells it so first.)
 		return "", true
 	}
 	for _, part := range []string{target.Project, target.Location, target.Cluster} {
