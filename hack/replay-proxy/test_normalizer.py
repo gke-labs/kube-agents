@@ -1330,6 +1330,68 @@ class RecentWorkGuardTest(unittest.TestCase):
         self.assertEqual(walker.mapping.counts, {"TASK": 1})
 
 
+def alert_policy_list(policy, condition, build):
+    """`gcloud monitoring policies list --format=json` for the monitoring fixture's one policy, as the shell tool returns it."""
+    name = f"projects/p/alertPolicies/{policy}"
+    output = json.dumps([{"conditions": [{"displayName": "container restarts above 1000 in 5 minutes",
+                                          "name": f"{name}/conditions/{condition}"}],
+                          "displayName": "ka-bench orbital-checkout restart storm", "enabled": False, "name": name,
+                          "userLabels": {"build-id": build, "managed-by": "kube-agents-bench", "pull-number": "none"}}])
+    return json.dumps({"output": output, "exit_code": 0, "error": None})
+
+
+class AlertPolicyIdTest(unittest.TestCase):
+    RECORDED = ("5333960352572112863", "5333960352572112752", "2128278152512802816")
+    REPLAYED = ("17567385348260345594", "17567385348260345117", "2128368746601910272")
+
+    def test_runs_differing_only_in_the_policy_condition_and_build_ids_key_alike(self):
+        self.assertEqual(fp(request(alert_policy_list(*self.RECORDED))), fp(request(alert_policy_list(*self.REPLAYED))))
+
+    def test_each_id_alone_keys_alike(self):
+        recorded, replayed = self.RECORDED, self.REPLAYED
+        for i in range(len(recorded)):
+            mixed = list(recorded)
+            mixed[i] = replayed[i]
+            self.assertEqual(norm(alert_policy_list(*recorded)), norm(alert_policy_list(*mixed)), i)
+
+    def test_distinct_policies_stay_distinct(self):
+        self.assertEqual(norm("alertPolicies/5333960352572112863 alertPolicies/14435810805200395101 "
+                              "alertPolicies/5333960352572112863"),
+                         "alertPolicies/⟦ALERTPOLICY_1⟧ alertPolicies/⟦ALERTPOLICY_2⟧ alertPolicies/⟦ALERTPOLICY_1⟧")
+        self.assertEqual(norm("alertPolicies/5333960352572112863/conditions/5333960352572112752"),
+                         "alertPolicies/⟦ALERTPOLICY_1⟧/conditions/⟦ALERTCOND_1⟧")
+
+    def test_the_build_id_label_is_a_keyed_number(self):
+        self.assertEqual(json.loads(norm(json.dumps({"labels": {"build-id": "2128278152512802816"}}))),
+                         {"labels": {"build-id": "⟦NUM_1⟧"}})
+        # The fixture's local default is not a number and stays.
+        self.assertEqual(json.loads(norm(json.dumps({"labels": {"build-id": "local"}}))), {"labels": {"build-id": "local"}})
+
+    def test_an_answer_naming_the_policy_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(alert_policy_list(*self.REPLAYED)), NOW).mapping
+        answer = (f"gcloud monitoring policies describe projects/p/alertPolicies/{self.RECORDED[0]}; "
+                  f"policy {self.RECORDED[0]} condition {self.RECORDED[1]}")
+        stored = recorded.apply_to_answer(answer)
+        self.assertEqual(stored, "gcloud monitoring policies describe projects/p/alertPolicies/⟦ALERTPOLICY_1⟧; "
+                                 "policy ⟦ALERTPOLICY_1⟧ condition ⟦ALERTCOND_1⟧")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertEqual(replayed.restore(stored),
+                         (f"gcloud monitoring policies describe projects/p/alertPolicies/{self.REPLAYED[0]}; "
+                          f"policy {self.REPLAYED[0]} condition {self.REPLAYED[1]}", []))
+
+    def test_an_answer_repeating_the_build_id_is_not_saved(self):
+        recorded = normalizer.normalize_request(request(alert_policy_list(*self.RECORDED)), NOW).mapping
+        self.assertTrue(recorded.answer_repeats_bare_number(f"label build-id={self.RECORDED[2]}"))
+
+    def test_near_miss_shapes_stay_literal(self):
+        for text in ("alertPolicies/123", "projects/p/alertPolicies/", "alertPolicies/ `` ALERT_POLICY_ID ``",
+                     "policy 5333960352572112863", "notificationChannels/5333960352572112863",
+                     "alertPolicies/533396035257211286312"):
+            self.assertEqual(norm(text), text)
+        self.assertEqual(json.loads(norm(json.dumps({"build": "2128278152512802816"}))), {"build": "2128278152512802816"})
+
+
 class RunNameTest(unittest.TestCase):
     def test_a_repository_commit(self):
         self.assertEqual(norm("searched gke-agentic/kube-agents-evals-31-infra@c99b1ab (whole tree)"),
