@@ -20412,6 +20412,48 @@ class TestHostpathMountPropagation(unittest.TestCase):
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
 
 
+
+class KubeletLogTimeBoundTest(unittest.TestCase):
+    """The kubelet log read names its cluster in the filter, and gcloud and the
+    relay add no time bound to a filter that holds the word timestamp. Both call
+    sites are held: the cluster read and the per-pool read (filter_override)."""
+
+    NAMED = "prod-timestamp-authority"
+    POOL_NODES = ' AND resource.labels.node_name:"gke-prod-timestamp-a-pool-1-"'
+
+    def issued_filter(self, cluster_name, filter_override=None):
+        calls = []
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None):
+            _, _, error, _ = collect._read_kubelet_rotation_logs(
+                "proj-1", cluster_name, "us-central1", run=fake_run({}, calls), filter_override=filter_override
+            )
+        self.assertIsNone(error)
+        (argv,) = [a for a in calls if a[1:3] == ["logging", "read"]]
+        return argv[3]
+
+    def cluster_filter(self, cluster_name):
+        return collect.KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location="us-central1")
+
+    def assert_bound_around(self, issued, unbounded):
+        bound, joined, rest = issued.partition('" AND ')
+        self.assertTrue(bound.startswith('timestamp>="'), issued)
+        self.assertEqual(joined + rest, f'" AND ({unbounded})')
+
+    def test_a_cluster_named_with_the_time_word_gets_its_own_bound(self):
+        self.assert_bound_around(self.issued_filter(self.NAMED), self.cluster_filter(self.NAMED))
+
+    def test_a_pool_read_of_that_cluster_gets_its_own_bound(self):
+        pool_filter = self.cluster_filter(self.NAMED) + self.POOL_NODES
+        self.assert_bound_around(self.issued_filter(self.NAMED, pool_filter), pool_filter)
+
+    def test_another_cluster_keeps_the_filter_as_it_was(self):
+        self.assertEqual(self.issued_filter("prod"), self.cluster_filter("prod"))
+
+    def test_a_pool_read_of_another_cluster_keeps_the_filter_as_it_was(self):
+        pool_filter = self.cluster_filter("prod") + ' AND resource.labels.node_name:"gke-prod-pool-1-"'
+        self.assertEqual(self.issued_filter("prod", pool_filter), pool_filter)
+
+
 if __name__ == "__main__":
     unittest.main()
 

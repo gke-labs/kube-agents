@@ -1,20 +1,18 @@
-// session-persona builds the session agent's Claude Code home: the persona
-// as CLAUDE.md and the cluster agent's read-only skills as
-// skills/<name>/SKILL.md, adapted for a session (transform.go). It runs at
-// image build time (a2a/Dockerfile.worker), so agents/cluster/skills stays
-// the one source of those skills and a2a/persona/session/persona.md the one
-// source of the persona. It also writes the tree's content manifest
-// (persona.IntegrityManifestFile) over CLAUDE.md and skills/, which the
-// session worker checks the shipped tree against at start.
+// session-persona builds the session agent's persona tree: the persona and
+// the cluster agent's read-only skills as skills/<name>/SKILL.md, adapted for
+// a session (transform.go), in the core-agent harness's layout
+// (coreagent.InstructionsFile and coreagent.SkillsDir) with its content
+// manifest. Its text names core-agent's tools (coreAgentLayout's toolNames).
+// It runs at image build time (a2a/Dockerfile.worker), so agents/cluster/skills
+// stays the one source of those skills and a2a/persona/session/persona.md the
+// one source of the persona, and the image ships the tree read-only for a
+// core-agent session pod.
 //
-//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -out /out/claude [-core-agent-out /out/core-agent-session]
+//	session-persona -skills agents/cluster/skills -persona a2a/persona/session/persona.md -core-agent-out /out/core-agent-session [-out /out/claude]
 //
-// With -core-agent-out it also writes the persona and skills in the
-// core-agent harness's layout (coreagent.InstructionsFile and
-// coreagent.SkillsDir, with its own content manifest), which the worker
-// image ships read-only for a core-agent session pod. That tree differs from
-// the Claude Code one in tool names: its text names core-agent's tools
-// (coreAgentLayout's toolNames).
+// -out also writes the older Claude Code home layout (CLAUDE.md, skills/ and
+// its manifest). The image no longer ships it; the flag stays for that
+// layout's tests until the dormant Claude Code code is removed (#7795).
 //
 // Of each skill, only SKILL.md is shipped. The skills' scripts and assets are not: the
 // session pod has no shell beyond the cluster view's kubectl and gcloud, and
@@ -76,17 +74,20 @@ var sessionSkills = []string{
 func main() {
 	skills := flag.String("skills", "", "the cluster agent's skills directory (agents/cluster/skills)")
 	persona := flag.String("persona", "", "the session persona source (a2a/persona/session/persona.md)")
-	out := flag.String("out", "", "the directory to write CLAUDE.md and skills/ into")
+	out := flag.String("out", "", "the directory to write a Claude Code home (CLAUDE.md and skills/) into; the worker image no longer ships one")
 	coreAgentOut := flag.String("core-agent-out", "", "also write the persona and skills in the core-agent harness's layout into this directory")
 	flag.Parse()
-	if *skills == "" || *persona == "" || *out == "" {
+	if *skills == "" || *persona == "" || (*out == "" && *coreAgentOut == "") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := build(*skills, *persona, *out); err != nil {
-		fmt.Fprintln(os.Stderr, "session-persona:", err)
-		os.Exit(1)
+	if *out != "" {
+		if err := build(*skills, *persona, *out); err != nil {
+			fmt.Fprintln(os.Stderr, "session-persona:", err)
+			os.Exit(1)
+		}
 	}
+
 	if *coreAgentOut != "" {
 		if err := buildLayout(*skills, *persona, *coreAgentOut, coreAgentLayout); err != nil {
 			fmt.Fprintln(os.Stderr, "session-persona:", err)

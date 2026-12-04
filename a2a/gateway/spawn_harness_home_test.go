@@ -11,14 +11,15 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
-// The worker image bakes the session persona and skills into the harness's
-// config directory (a2a/Dockerfile.worker, a2a/cmd/session-persona). They
-// reach the harness only if the pod leaves that directory alone: a volume
-// mounted at it or above it would hide them, and a HOME or CLAUDE_CONFIG_DIR
-// in the pod env would point Claude Code somewhere else. Checked with the
-// cluster view off and on, since the view adds mounts and env.
+// The worker image bakes core-agent's session persona and skills into
+// /usr/share/kube-agents/persona/session (a2a/Dockerfile.worker,
+// a2a/cmd/session-persona), the directory the worker passes as --persona-dir
+// on a session pod. They reach the harness only if the pod leaves that
+// directory alone: a volume mounted at it or above it would hide them, and a
+// HOME in the pod env would move the harness's home away from the image's.
+// Checked with the cluster view off and on, since the view adds mounts and env.
 func TestSpawnedPodLeavesTheHarnessHomeToTheImage(t *testing.T) {
-	const harnessHome = "/home/node/.claude"
+	const harnessHome = "/usr/share/kube-agents/persona/session"
 	for _, view := range []bool{false, true} {
 		cs := k8sfake.NewSimpleClientset()
 		cfg := &Config{Namespace: "test-ns", WorkerImage: "img", SessionServiceAccount: "agent-a2a-session",
@@ -44,7 +45,7 @@ func TestSpawnedPodLeavesTheHarnessHomeToTheImage(t *testing.T) {
 			}
 		}
 		for _, e := range c.Env {
-			if e.Name == "HOME" || e.Name == "CLAUDE_CONFIG_DIR" {
+			if e.Name == "HOME" {
 				t.Errorf("view=%v: the pod sets %s=%q, overriding the image's harness home", view, e.Name, e.Value)
 			}
 		}

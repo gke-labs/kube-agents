@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -62,21 +63,6 @@ func TestTheCoreAgentArgvCarriesNoSession(t *testing.T) {
 	}
 }
 
-// A profile pod the operator rendered a persona for passes
-// --persona-required; one it didn't, doesn't.
-func TestACoreAgentProfilePodRequiresItsPersonaWhenTold(t *testing.T) {
-	t.Setenv(lib.EnvProfileWorker, "true")
-	argv := strings.Join((coreAgentBuilder{}).command(harnessSpec{path: coreAgentHarnessPath, model: "m"}), " ")
-	if strings.Contains(argv, "--persona-required") {
-		t.Errorf("argv %q requires a persona nothing said was rendered", argv)
-	}
-	t.Setenv(coreAgentPersonaRequiredEnv, "true")
-	argv = strings.Join((coreAgentBuilder{}).command(harnessSpec{path: coreAgentHarnessPath, model: "m"}), " ")
-	if !strings.Contains(argv, "--persona-required") {
-		t.Errorf("argv %q", argv)
-	}
-}
-
 // A session pod reads the persona the image ships for sessions, and always
 // requires it: the tree is in every worker image, so a missing or changed
 // one fails the turn rather than run the session without its skills.
@@ -92,16 +78,14 @@ func TestACoreAgentSessionPodRequiresTheShippedSessionPersona(t *testing.T) {
 	}
 }
 
-// Which harness a session pod runs decides whether it reads the core-agent
-// session persona at all: unset is Claude Code, today's default, with its
-// own config directory; core-agent named explicitly reads the shipped
-// session tree, required.
+// A session pod reads the core-agent session persona whether its harness is
+// unset, the default, or core-agent named explicitly.
 func TestTheSessionPersonaFollowsTheSessionsHarness(t *testing.T) {
 	for _, tc := range []struct {
 		name, harness string
 		wantCoreAgent bool
 	}{
-		{name: "unset", harness: ""},
+		{name: "unset", harness: "", wantCoreAgent: true},
 		{name: "explicit core-agent", harness: string(persona.CoreAgent), wantCoreAgent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +192,18 @@ func writeCoreAgentTree(t *testing.T) string {
 	return root
 }
 
+// A profile pod requires its persona even when the operator rendered no
+// required flag: an older operator, or a render that didn't follow the
+// default, can't make it run persona-less.
+func TestACoreAgentProfileWorkerRequiresItsPersonaWithoutTheFlag(t *testing.T) {
+	t.Setenv(lib.EnvProfileWorker, "true")
+	t.Setenv(coreAgentPersonaRequiredEnv, "")
+	argv := (coreAgentBuilder{}).command(harnessSpec{path: coreAgentHarnessPath, model: "m"})
+	if argAfter(argv, "--persona-dir") != coreAgentProfilePersonaDir || !slices.Contains(argv, "--persona-required") {
+		t.Errorf("argv %q, want the profile persona, required", argv)
+	}
+}
+
 // argAfter is the argument after flag in argv, or "".
 func argAfter(argv []string, flag string) string {
 	for i, a := range argv {
@@ -300,5 +296,64 @@ func TestAProfilePodMissingItsRoleSignalRefusesToStart(t *testing.T) {
 	}
 	if strings.Contains(stderr, "session skills match") || strings.Contains(stderr, "adapter run failed") {
 		t.Errorf("it went on past the refusal: %q", stderr)
+	}
+}
+
+// A core-agent worker sends its turn budget in every turn's envelope, a
+// session pod and a profile worker alike: A2A_MAX_TURNS (an AgentProfile's
+// spec.harness.maxTurns), else defaultMaxTurns, the budget the same workers
+// had before core-agent. A value that isn't a positive whole number stops
+// the worker at start.
+func TestACoreAgentWorkerSendsItsTurnBudget(t *testing.T) {
+	base := map[string]string{lib.EnvHarness: "core-agent", "A2A_HARNESS_PATH": "/bin/core-agent-harness", "A2A_WORKDIR": "/work"}
+	getenv := func(extra map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := extra[k]; ok {
+				return v
+			}
+			return base[k]
+		}
+	}
+	wantDefault, err := strconv.Atoi(defaultMaxTurns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"", "true"} {
+		for _, c := range []struct {
+			value   string
+			want    int
+			wantErr bool
+		}{
+			{"", wantDefault, false},
+			{"7", 7, false},
+			{"250", 250, false},
+			{"0", 0, true},
+			{"-3", 0, true},
+			{"ten", 0, true},
+			{"7.5", 0, true},
+		} {
+			name := map[string]string{"": "session", "true": "profile"}[role] + " A2A_MAX_TURNS=" + c.value
+			_, driver, _, err := selectHarness(getenv(map[string]string{lib.EnvProfileWorker: role, "A2A_MAX_TURNS": c.value}))
+			if c.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "A2A_MAX_TURNS") {
+					t.Errorf("%s: err %v, want a refusal naming A2A_MAX_TURNS", name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			line, err := driver.EncodeUser("hi")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var env coreagentwire.Envelope
+			if err := json.Unmarshal(line, &env); err != nil {
+				t.Fatal(err)
+			}
+			if env.MaxTurns != c.want {
+				t.Errorf("%s: max_turns %d, want %d", name, env.MaxTurns, c.want)
+			}
+		}
 	}
 }

@@ -37,6 +37,14 @@ from profile_scaffold import profiles_base
 import fleet_scope_targets
 
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
+# `gcloud logging read --freshness` adds its time bound only to a filter that
+# does not hold FILTER_TIME_WORD, and the cluster name in audit_log_searcher's
+# filter can hold it. Such a filter gets the bound written into it, so the read
+# keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+AUDIT_LOG_FRESHNESS = timedelta(days=7)
 
 # The data root the Cluster Agent profiles live under, as `<root>/profiles/<name>`.
 # Read from PLATFORM_AGENT_HOME, which the operator sets from
@@ -870,6 +878,15 @@ def list_cc_pods(project_id: str = "", cluster_name: str = "", location: str = "
         return f"ERROR: An unexpected error occurred: {e}"
 
 
+def with_time_bound(filter_text: str, freshness: timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.now(timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 @mcp.tool()
 def audit_log_searcher(project_id: str = "", cluster_name: str = "", location: str = "") -> str:
     """
@@ -895,13 +912,13 @@ def audit_log_searcher(project_id: str = "", cluster_name: str = "", location: s
     if location:
         filters.append(f'resource.labels.location="{location}"')
 
-    filter_expr = " AND ".join(filters)
+    filter_expr = with_time_bound(" AND ".join(filters), AUDIT_LOG_FRESHNESS)
 
     cmd = [
         "gcloud", "logging", "read",
         filter_expr,
         f"--project={pid}",
-        "--freshness=7d",
+        f"--freshness={AUDIT_LOG_FRESHNESS.days}d",
         "--limit=5",
         "--format=json"
     ]

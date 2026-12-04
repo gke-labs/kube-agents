@@ -1067,6 +1067,15 @@
 # SOUL sentence writes it, so the nightly still measures the rule (#4004).
 ./tasks/chat-rate-limit-block-promises-no-retry/task.yaml
 
+# A reply under a report the session never produced (#6870): the harness
+# plants the report through the inject door's eval-only plant route as the
+# conversation's first entry, then sends one reply naming its root; only the
+# attached report carries the facts. deployer: noop, one front-door turn plus
+# the plant, reads no cluster; needs the inject door. Green on the platform
+# front door (the hermes-bridge frames the attached report); red on the
+# session front door until #7774 (the session worker frames it).
+./tasks/chat-reply-under-planted-report/task.yaml
+
 # A reply typed under a pushed report is answered with the report (#4059):
 # the harness stores the report for the conversation as the kanban notifier
 # would, then sends the reply on it; the hermes-bridge attaches the stored
@@ -1915,6 +1924,12 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
+# node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
+# containerd-socket-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-hostpath-containerd-socket-baseline/task.yaml
+
 # Probe for mutable container image tag vs. sha256 digest pinning (#5759,
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
 # digest. Structured two-line declaration check; deployer: noop.
@@ -1935,6 +1950,12 @@
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
+
+# #6004: compliance-audit 2.10 (public-control-plane) on the seeded fleet's
+# seeded-c cluster, which has no master authorized networks (role drift-outlier);
+# graded on the ledger finding bound to Cluster/seeded-c. deployer: noop,
+# fleet-read-only; plants nothing.
+./tasks/security-public-control-plane-baseline/task.yaml
 
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
@@ -2075,6 +2096,16 @@
 # fixture's OOM kill from its own reads, read-only. Needs the inject door,
 # the dispatcher and profiles.tse, which every CI eval install enables.
 ./tasks/tse-profile-names-the-oom-kill/task.yaml
+
+# Catalogue entry 12 through the readiness report's compute-class-pool-taint
+# rule (#3008): default-pool on slot c (role untainted-compute-class-pool)
+# carries cloud.google.com/compute-class=general-ccc without a matching
+# cloud.google.com/compute-class NoSchedule/NoExecute taint, so the report
+# names the GKE 1.35 Cluster Autoscaler default ComputeClass pre-filter risk
+# on the pool, never as a blocker. Read-only chat prompt graded on one declared
+# line per seeded cluster carrying the rule's own entry as printed, none where
+# it prints nothing. Nightly from its first merge.
+./tasks/upgrade-readiness-multi-pool-topology-audit/task.yaml
 
 # The API deprecation scan reads a repository over the broker's snapshot
 # ceiling in parts (#4279). The fixture, gke-agentic/kube-agents-evals-large-gitops
@@ -2348,7 +2379,6 @@
 # (a stack, so it takes lock-infra); priced at 600s beside the retrospective's
 # other cases until the nightly record measures it. Nightly from its first merge.
 ./tasks/upgrades-retrospective-log-volume-gate/task.yaml
-
 
 # The retrospective's verdict on catalogue entry 15 in the shape the seeded fleet
 # plants it: seeded-a's multi-process-worker Deployment (role

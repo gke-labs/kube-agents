@@ -196,7 +196,9 @@ only when it matters"; it names the typed word rather than offering a button, si
 what the gate refuses, so "Choices are buttons" does not apply. Slack's refused press stays silent:
 its button is Slack's own and settles on its own. A refused press on Microsoft Teams, which has
 no post only one member sees, is said on the running task's status line until the task's next
-update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody.
+update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody. Where
+every user is allowed and a tenant is set, a Stop press from a sender of another tenant is dropped
+in silence before that (`senderTenantRefused`), as Slack's is from a member of another workspace.
 
 ## Renderers never compose
 
