@@ -138,7 +138,7 @@ fi
 
 # Drop the tag from a reference that carries both a tag and a digest, leaving
 # "repo@sha256:...". Eight inventory entries pin that way — both Hindsight
-# images, busybox, the A2A bus's NATS server, nats-box, the NATS config
+# images, debian, the A2A bus's NATS server, nats-box, the NATS config
 # reloader, the NATS metrics exporter, and the Hermes base (through tags.env) —
 # and skopeo's docker:// transport refuses the combined form outright ("Docker
 # references with both a tag and digest are currently not supported"), so a
