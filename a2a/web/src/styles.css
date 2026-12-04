@@ -678,6 +678,16 @@ body {
   letter-spacing: 0.06em;
 }
 
+/* A heading inside a panel, over a second group of rows. */
+.panel-subtitle {
+  margin: 8px 0 2px;
+  color: var(--ink-dim);
+  font-size: 10px;
+  font-weight: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
 .panel-empty {
   margin: 0;
   color: var(--ink-dim);

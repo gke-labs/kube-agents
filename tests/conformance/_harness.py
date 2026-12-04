@@ -213,6 +213,17 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/kube_proxy_manifests.go",
         ("func buildKubeProxyDeployment(", "CREDENTIAL_PROXY_SESSION_AUDIENCE", "CREDENTIAL_PROXY_SESSION_CALLERS"),
     ),
+    # A3 reads kube-proxy's task credential gate for the log read rule's
+    # wiring; the suite runs no Go, so the rule's behaviour is in
+    # kube-proxy/taskgate/logrule_test.go.
+    "kube_proxy_taskgate_go": Source(
+        "kube-proxy/taskgate/taskgate.go",
+        ("func (g *gate) authorize(", "admittedMessage"),
+    ),
+    "kube_proxy_logrule_go": Source(
+        "kube-proxy/taskgate/logrule.go",
+        ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
