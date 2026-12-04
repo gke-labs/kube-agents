@@ -254,7 +254,9 @@ def helm_args(result: subprocess.CompletedProcess) -> list[str]:
     return [line.partition("=")[2] for line in result.stdout.splitlines() if line.startswith("HELM=")]
 
 
-_DOCKER_HUB_MIRROR = yaml.safe_load(text(_CLOUDBUILD))["substitutions"]["_DOCKER_HUB_MIRROR"]
+_CLOUDBUILD_SUBS = yaml.safe_load(text(_CLOUDBUILD))["substitutions"]
+_DOCKER_HUB_MIRROR = _CLOUDBUILD_SUBS["_DOCKER_HUB_MIRROR"]
+_KUBE_AGENTS_VERSION = _CLOUDBUILD_SUBS["_KUBE_AGENTS_VERSION"]
 
 
 def build_step(step_id: str) -> dict:
@@ -269,9 +271,12 @@ def run_build_step(step_id: str, subs: dict[str, str], docker_stub: str) -> subp
     """Run a step's script as Cloud Build would: `$$` collapsed to `$` and
     each `$_NAME` replaced by its substitution, with `docker` stubbed."""
     script = build_step(step_id)["args"][1].replace("$$", "$")
-    # The Docker Hub mirror takes its declared default unless a test passes it,
-    # as Cloud Build fills an unset substitution (#7033).
-    subs = {"_DOCKER_HUB_MIRROR": _DOCKER_HUB_MIRROR, **subs}
+    # Declared defaults fill unset substitutions as Cloud Build does (#7033).
+    subs = {
+        "_DOCKER_HUB_MIRROR": _DOCKER_HUB_MIRROR,
+        "_KUBE_AGENTS_VERSION": _KUBE_AGENTS_VERSION,
+        **subs,
+    }
     for name, value in subs.items():
         script = script.replace(f"${name}", value)
     return run_bash(f"{docker_stub}\n{script}")
@@ -1931,9 +1936,11 @@ class BridgeImageBuildTest(unittest.TestCase):
             uri = f"{_AR_REPO}/{image}:{_TAG}"
             # The worker's Dockerfile copies the credential broker's shim client
             # from agents/platform/scripts, so it builds from the repository
-            # root; the gateway and the callout stay on the a2a/ module root.
+            # root and takes KUBE_AGENTS_VERSION for mcp-relay User-Agent; the
+            # gateway and the callout stay on the a2a/ module root.
             context = "." if suffix == "worker" else "a2a"
-            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node {context}")
+            extra = f" --build-arg KUBE_AGENTS_VERSION={_KUBE_AGENTS_VERSION}" if suffix == "worker" else ""
+            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node{extra} {context}")
             expected.append(f"docker push {uri}")
         # The cluster persona, from its own directory, as the ghcr workflow builds it.
         uri = f"{_AR_REPO}/persona-cluster:{_TAG}"

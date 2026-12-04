@@ -101,7 +101,7 @@ and, with an `AgentProfile` bound, `kubeagents-credential-proxy-profile`
 for each profile tier's ServiceAccount, as [spec-subagent-profiles.md](designs/spec-subagent-profiles.md) describes)
 as a bearer header, and the broker verifies
 it with a `TokenReview` before serving any path on that listener but `/healthz`;
-`CREDENTIAL_PROXY_ALLOWED_CALLERS` names the ServiceAccounts allowed to call. Up to two other
+`CREDENTIAL_PROXY_ALLOWED_CALLERS` names the ServiceAccounts allowed to call, except the profile audience's, whose callers are the profile identity map's keys. Up to two other
 TCP listeners in the pod are the runtime's own, both unauthenticated like `/healthz`, and Envoy
 opens a third: its health listener on 8768 serves the Pod's readiness probe, routes `/healthz`
 alone to the runtime through a cluster with its own small circuit breaker, and is opened to no
