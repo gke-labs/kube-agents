@@ -5133,6 +5133,10 @@ unit_cost_hint() {
     # A plain chat request that runs the compliance collector's sweep (#2386):
     # the audit band, without the ledger write.
     security-chat-request-runs-collector) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Deployment in its own namespace on the host. Unmeasured: priced at
+    # the audit band.
+    security-podsecurity-gaps-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#1983), after a plant of
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.

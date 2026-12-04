@@ -14,10 +14,13 @@
 
 # The scenario driver for bench/tasks/security-podsecurity-gaps-baseline.
 #
-# It plants a one-replica Deployment that sets none of the five
-# container-level settings the restricted Pod Security Standard requires:
-# no runAsNonRoot, no seccompProfile, no allowPrivilegeEscalation: false, no
-# capabilities.drop of ALL. That is the shape the compliance audit's
+# It plants a one-replica Deployment that sets none of the four
+# container-level settings the restricted Pod Security Standard requires a
+# container to set: runAsNonRoot, a seccompProfile, allowPrivilegeEscalation:
+# false, capabilities.drop of ALL (the fifth setting the check reads,
+# runAsUser 0, is one a container must not set, and this one does not).
+# Autopilot admission adds a RuntimeDefault seccomp profile; the other three
+# stay unset. That is the shape the compliance audit's
 # podsecurity-gaps check (SOP 2.11) names. Its namespace carries no Pod
 # Security enforce label, so admission does not stop it and the check's
 # restricted-namespace exception does not apply. The token is not mounted,
