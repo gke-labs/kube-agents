@@ -333,7 +333,7 @@ const (
 	// FailedScheduling gate log formats used by failedSchedulingGate.
 	fsLogStaleFormat            = "held %s pod=%s/%s (count=%d): last sighting %s ago, the pod is no longer pending"
 	fsLogDeclinedFallbackFormat = "%s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, %s after this sighting; the scheduler has not retried since, falling back to the count backstop"
-	fsLogDeclinedPassFormat     = "pass %s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, short-circuiting the count backstop"
+	fsLogDeclinedAcceptFormat   = "pass %s pod=%s/%s (count=%d): cluster-autoscaler declined to scale up %s ago, short-circuiting the count backstop"
 	fsLogScaleUpHoldFormat      = "held %s pod=%s/%s (count=%d): cluster-autoscaler triggered a scale-up %s ago, %s before this sighting, holding up to %s"
 	fsLogScaleUpExpiredFormat   = "%s pod=%s/%s (count=%d): the scale-up triggered %s ago was %s old at this sighting, past the %s hold; falling back to the count backstop"
 	fsLogAutopilotZeroFormat    = "held %s pod=%s/%s (count=%d): %q on Autopilot cluster %s with no autoscaler verdict — scaled to zero nodes, not a stuck pod"
@@ -972,7 +972,7 @@ func (f *filter) failedSchedulingGate(ev TriageEvent, now time.Time) (gate filte
 				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second), ev.ScaleUp.At.Sub(ev.LastSeen).Round(time.Second))
 			break
 		}
-		note(fsLogDeclinedPassFormat,
+		note(fsLogDeclinedAcceptFormat,
 			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, now.Sub(ev.ScaleUp.At).Round(time.Second))
 		return gateAccepted
 	case scaleUpTriggered:
