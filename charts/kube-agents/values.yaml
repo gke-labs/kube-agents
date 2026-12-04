@@ -1029,7 +1029,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.1.5"
+    tag: "5.2.1"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config

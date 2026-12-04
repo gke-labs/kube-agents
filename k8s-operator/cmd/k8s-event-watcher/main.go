@@ -135,6 +135,14 @@ const (
 	// the map without bound. A broker-routed fleet occupies two entries
 	// (list and watch).
 	maxSharedHTTPClients = 64
+
+	// Dispatch log formats. Settle holds, scale-up marks, and dedup
+	// suppressions log via logDispatch with per-pod repeat throttling; settle
+	// releases explain a forwarded alert and log unthrottled.
+	dispatchLogSettleHoldFormat    = "held %s pod=%s/%s (count=%d, lasted %s of the %s settle period); not forwarded yet"
+	dispatchLogScaleUpMarkFormat   = "recorded %s pod=%s/%s as scale-up %s (%s); not forwarded"
+	dispatchLogSettleReleaseFormat = "settled %s pod=%s/%s (count=%d, lasted %s); forwarding"
+	dispatchLogDedupSuppressFormat = "dedup %s pod=%s/%s (count=%d, window active)"
 )
 
 // namedWorkloadKinds are the non-Pod kinds whose object name workloadOf keeps
@@ -1060,7 +1068,8 @@ func (d *dispatcher) reopenPolicyFiltered(ev TriageEvent, replay bool) (dedupRes
 // else: no metric, no log line, no dedup entry. The watcher calls it for the
 // marks a list or watch-list stream carries before the informer delivers
 // that batch (watcher.go, recordMark), and the same event comes through
-// Dispatch when the batch is delivered, where it is counted and logged once.
+// Dispatch when the batch is delivered, where it is counted once and logged
+// through the rate-limited scale-up mark slot.
 // The filter decides admission here as it does there, so the --reason list
 // and the namespace rules still say which verdicts are remembered, and the
 // mark is filed under the event's own namespace with the UID, so it is found
@@ -1124,7 +1133,9 @@ func (d *dispatcher) forgetIncident(ev TriageEvent) {
 // Dispatch is the entry point that runs an event through filtering, deduplication, and HTTP injection.
 func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	d.metrics.eventsSeen.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason).Inc()
-	d.lastDelivery.Store(d.clock().UnixNano())
+	now := d.clock()
+	d.lastDelivery.Store(now.UnixNano())
+	canonical := canonicalizeReason(ev.Key.Reason, ev.Message)
 	// Resolved before the filter, deliberately. kubelet splits an image-pull
 	// incident across four events and only one of them names the cause; that one is
 	// reason=Failed, which the shipped default --reason list does not carry. The
@@ -1133,7 +1144,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	// memo is what lets the causeless back-off that follows inherit its class and
 	// its error text. Classifying inside the filter would see only the events that
 	// got that far, and would run after the gate that needs the answer.
-	if canonicalizeReason(ev.Key.Reason, ev.Message) == "ImagePullBackOff" {
+	if canonical == reasonImagePullBackOff {
 		res := d.pullClasses.Resolve(ev.Key.UID, ev.Message)
 		ev.PullClass = res.Class
 		if res.Cause != ev.Message {
@@ -1141,7 +1152,7 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		}
 	}
 	// Stamped before the filter for the same reason PullClass is: the gate
-	// that reads the verdict runs inside Decide, and the verdict arrived on a
+	// that reads the verdict runs inside decideWithCanonical, and the verdict arrived on a
 	// different event. Only FailedScheduling carries it; the marks themselves
 	// are recorded below, once the filter has admitted them, so the --reason
 	// list and the namespace rules decide which verdicts are remembered. The
@@ -1150,33 +1161,37 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	if ev.Key.Reason == reasonFailedScheduling {
 		ev.ScaleUp = d.scaleUps.Lookup(ev.Namespace, ev.Key.UID)
 	}
-	canonical := canonicalizeReason(ev.Key.Reason, ev.Message)
+	appliesSettle := d.filter.cfg.settle > 0 && settleApplies(canonical, ev.Message)
 	// A repeat blip on an event object kubelet kept from an earlier one
 	// carries that one's first sighting; the memo knows where this blip
 	// began, and the gate measures the span from there (settleMemo.BlipStart).
-	if settleApplies(canonical, ev.Message) {
-		if start, ok := d.settles.BlipStart(ev, canonical, d.clock()); ok && start.After(ev.FirstSeen) {
+	if appliesSettle {
+		if start, ok := d.settles.BlipStart(ev, canonical, now); ok && start.After(ev.FirstSeen) {
 			ev.FirstSeen = start
 		}
 	}
-	if gate := d.filter.Decide(ev); gate != gateAccepted {
+	if gate := d.filter.decideWithCanonical(ev, canonical, appliesSettle, now); gate != gateAccepted {
 		if gate == gateSettle {
-			d.settles.Hold(ev, canonical, d.clock())
-			log.Printf("held %s pod=%s/%s (count=%d, lasted %s of the %s settle period); not forwarded yet",
-				ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second), d.filter.cfg.settle)
+			d.settles.Hold(ev, canonical, now)
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogSettleHold, ev, canonical, dispatchLogStateSettle, now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogSettleHoldFormat,
+					ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second), d.filter.cfg.settle)
+			}
 		}
 		// A settle-family sighting the count gate stopped is a blip the memo
 		// has to remember too: one that clears at two sightings and repeats
 		// inside the event's TTL would otherwise arrive at count three with
 		// the object's old first sighting and no tombstone to measure from.
-		if (gate == gateBackoffMinCount || gate == gateUnhealthyMinCount) && d.filter.cfg.settle > 0 && settleApplies(canonical, ev.Message) {
-			d.settles.Hold(ev, canonical, d.clock())
+		if (gate == gateBackoffMinCount || gate == gateUnhealthyMinCount) && appliesSettle {
+			d.settles.Hold(ev, canonical, now)
 		}
 		if gate == gateScaleUpMark {
 			verdict := scaleUpVerdictFor(ev.Key.Reason)
 			d.scaleUps.Record(ev.Namespace, ev.Key.UID, verdict, ev.LastSeen)
-			log.Printf("recorded %s pod=%s/%s as scale-up %s (%s); not forwarded",
-				ev.Key.Reason, ev.Namespace, ev.Name, verdict, ev.Message)
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogScaleUpMark, ev, "", verdict.String(), now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogScaleUpMarkFormat,
+					ev.Key.Reason, ev.Namespace, ev.Name, verdict, ev.Message)
+			}
 		}
 		if gate == gateScaleUpMarkReporter {
 			log.Printf("ignored %s pod=%s/%s reported by %q, not %s; no verdict recorded, not forwarded",
@@ -1193,10 +1208,13 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 	}
 	// Only a sighting in the family releases a hold: every Failed on a pod
 	// shares one key, and a start error accepted on its first sighting is
-	// not the held config error lasting the period.
-	if settleApplies(canonical, ev.Message) && d.settles.Release(ev, canonical) {
+	// not the held config error lasting the period. Settle releases explain a
+	// forwarded alert and stay unthrottled; forgetting the settle-hold memo
+	// entry lets a subsequent repeat blip log its hold as a state change.
+	if appliesSettle && d.settles.Release(ev, canonical) {
 		d.metrics.settleOutcomes.WithLabelValues(ev.Cluster, ev.Project, ev.Location, canonical, settleOutcomeForwarded).Inc()
-		log.Printf("settled %s pod=%s/%s (count=%d, lasted %s); forwarding",
+		d.filter.forgetDispatchDecision(dispatchLogSettleHold, ev, canonical)
+		log.Printf(dispatchLogSettleReleaseFormat,
 			ev.Key.Reason, ev.Namespace, ev.Name, ev.Count, ev.LastSeen.Sub(ev.FirstSeen).Round(time.Second))
 	}
 	result := d.dedup.Observe(ev.Key, ev.Message, ev.LastSeen)
@@ -1205,14 +1223,19 @@ func (d *dispatcher) Dispatch(ctx context.Context, ev TriageEvent) {
 		reopened, ok := d.reopenPolicyFiltered(ev, result.Replay)
 		if !ok {
 			d.metrics.eventsDedupSuppress.WithLabelValues(ev.Cluster, ev.Project, ev.Location, ev.Key.Reason, ev.Namespace).Inc()
-			log.Printf("dedup %s pod=%s/%s (count=%d, window active)",
-				ev.Key.Reason, ev.Namespace, ev.Name, result.Count)
+			if allowed, suppressed := d.filter.allowPodDispatchLog(dispatchLogDedupSuppress, ev, canonical, dispatchLogStateDedup, now); allowed {
+				logDispatch(ev.Cluster, suppressed, dispatchLogDedupSuppressFormat,
+					ev.Key.Reason, ev.Namespace, ev.Name, result.Count)
+			}
 			return
 		}
 		// Overwritten, not merged: the entry this event now owns was created
 		// by the reopen and counts from 1, and everything downstream of the
 		// payload treats Count as the number of sightings this row stands for.
+		d.filter.forgetDispatchDecision(dispatchLogDedupSuppress, ev, canonical)
 		result = reopened
+	} else {
+		d.filter.forgetDispatchDecision(dispatchLogDedupSuppress, ev, canonical)
 	}
 	// Create or reuse a troubleshooter session, then inject event telemetry.
 	// opened says this dispatch created the session, which is what
