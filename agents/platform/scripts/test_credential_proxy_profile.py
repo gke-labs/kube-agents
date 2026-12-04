@@ -880,6 +880,29 @@ class ProfileRouteTest(unittest.TestCase):
         self.set_gate(lifetime="forever")
         self.assertIn("A2A_TASK_CREDENTIAL_MAX_LIFETIME", self.refused_credential())
 
+    def test_a_project_target_is_refused_whole_until_the_broker_confines_one(self):
+        # #6667: the verifier reads a project target, and nothing mints one
+        # yet. Until the broker has a project confinement, the gate refuses the
+        # credential itself, for a cluster's kubectl, a gcloud read of its own
+        # project and a local command alike; nothing reaches the executor, and
+        # no route of the broker admits it.
+        project = CASES["a project target"]
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["gcloud", "container", "clusters", "list"],
+            ["gcloud", "compute", "instances", "list", "--project=proj-a"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=project["token"])
+                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
+                self.assertIn("target names no cluster", body["message"])
+        for path in broker_route_paths():
+            with self.subTest(path=path):
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
+                self.assertEqual(403, status, body)
+        self.assertEqual([], self.executor.calls)
+
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
         # A presented credential that fails is loud, not a quiet downgrade to
         # local-only.

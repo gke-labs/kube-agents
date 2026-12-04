@@ -14,7 +14,8 @@ and cannot import the Go package. So this is a second implementation of
     TestCredentialProxyFixtures -update-proxy-fixtures`` regenerates them) and
     verified again here by ``test_task_credential.py``, so the two verifiers
     are held to one verdict per token.
-  * ``target`` is required except on a report credential and a claims-only one
+  * ``target`` is ``{project, location, cluster}`` or ``{project}`` (#6667),
+    and is required except on a report credential and a claims-only one
     (a proxy credential with no target confines nothing; see REPORT_TIER and
     ``TaskClaims.claims_only``), and Go holds the same rule, so the dispatcher
     never mints one this refuses.
@@ -196,18 +197,24 @@ class TaskCredentialError(ValueError):
 
 @dataclass(frozen=True)
 class TaskTarget:
-    """The cluster a credential confines its task to (taskcred.Target)."""
+    """What a credential confines its task to (taskcred.Target): a cluster
+    with its project and location, or a project alone (#6667), whose location
+    and cluster are empty."""
 
     project: str
     location: str
     cluster: str
 
     @property
+    def is_project(self) -> bool:
+        """Whether it names a project and no cluster (taskcred.Target.IsProject)."""
+        return bool(self.project) and not self.location and not self.cluster
+
+    @property
     def is_cluster(self) -> bool:
         """Whether it names a cluster: a location and a cluster beside its
-        project (taskcred.Target.IsCluster). Every target ``verify`` admits
-        today does; a consumer asks this rather than reading a target as a
-        cluster, so one that names a project alone (#6667) reaches none."""
+        project (taskcred.Target.IsCluster). A consumer asks this rather than
+        reading a target as a cluster, so a project target reaches none."""
         return bool(self.location) and bool(self.cluster)
 
 
@@ -518,6 +525,21 @@ def _is_label(value: str) -> bool:
     return len(value) <= MAX_LABEL and bool(_LABEL.match(value))
 
 
+def _target(claim: Mapping[str, Any]) -> TaskTarget:
+    """A cluster target, or a project target when the claim carries no
+    location and no cluster key (#6667). A key that is present must hold a
+    valid value, so an empty location or cluster is refused, not read as a
+    project target."""
+    project = _target_field(_string(claim, "project", "nats.target"), "project")
+    if "location" not in claim:
+        return TaskTarget(project=project, location="", cluster="")
+    return TaskTarget(
+        project=project,
+        location=_target_field(_string(claim, "location", "nats.target"), "location"),
+        cluster=_target_field(_string(claim, "cluster", "nats.target"), "cluster"),
+    )
+
+
 def _target_field(value: str, name: str) -> str:
     if not value or len(value) > MAX_TARGET_FIELD or any(not ("!" <= c <= "~") for c in value):
         raise TaskCredentialError(f"task credential target {name} is empty, too long or not printable")
@@ -627,7 +649,13 @@ def verify(
         target_claim = nats["target"]
         if not isinstance(target_claim, dict):
             raise TaskCredentialError("task credential target is not an object")
-        _exact_keys(target_claim, TARGET_CLAIMS, TARGET_CLAIMS, "nats.target")
+        # Two key sets (#6667): {project, location, cluster} or {project}.
+        # taskcred's checkTargetKeys; the values are checked below.
+        _exact_keys(target_claim, TARGET_CLAIMS, ("project",), "nats.target")
+        if ("location" in target_claim) != ("cluster" in target_claim):
+            raise TaskCredentialError(
+                "task credential target carries one of location and cluster; a target names both or neither"
+            )
     trigger = _trigger(nats["trigger"]) if "trigger" in nats else None
 
     audience = claims["aud"]
@@ -698,11 +726,7 @@ def verify(
         issued_at=iat,
         jti=jti,
         issuer=issuer,
-        target=None if target_claim is None else TaskTarget(
-            project=_target_field(_string(target_claim, "project", "nats.target"), "project"),
-            location=_target_field(_string(target_claim, "location", "nats.target"), "location"),
-            cluster=_target_field(_string(target_claim, "cluster", "nats.target"), "cluster"),
-        ),
+        target=None if target_claim is None else _target(target_claim),
         permits=permits,
         trigger=trigger,
         requester=requester,
@@ -710,6 +734,10 @@ def verify(
         scheduled_run=scheduled_run,
         report_run=report_run,
     )
+    # A permit is a write grant, and a project task writes nothing but its
+    # report stream (#7260 row 2); taskcred's validate holds the same rule.
+    if claims.target is not None and claims.target.is_project and claims.permits:
+        raise TaskCredentialError("task credential with a project target may not carry permits")
     # Only two shapes omit the target, taskcred's ReportOnly and ClaimsOnly: a
     # report credential (an unattended task that a trigger started) and a
     # claims-only one (a requester, interactive, and nothing else, at any tier

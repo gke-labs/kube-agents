@@ -276,20 +276,30 @@ func ValidPublicKey(pub string) bool {
 	return nkeys.IsValidPublicClusterKey(pub)
 }
 
-// Target is the cluster a credential-proxy credential confines a task to: the
-// one the dispatcher checked the grant against.
+// Target is what a credential-proxy credential confines a task to, the one
+// the dispatcher checked the grant against: a cluster with its project and
+// location, or a project alone (#6667). Those are the only two shapes. A
+// project target is written {"project": ...} with no location or cluster key;
+// Mint never writes either key empty, and Verify refuses a credential that
+// does.
 type Target struct {
 	Project  string `json:"project"`
-	Location string `json:"location"`
-	Cluster  string `json:"cluster"`
+	Location string `json:"location,omitempty"`
+	Cluster  string `json:"cluster,omitempty"`
 }
 
 // IsCluster reports whether t names a cluster: a location and a cluster
-// beside its project. Every target Verify admits today does. A consumer that
-// routes to a cluster asks this rather than reading a non-nil Target as one,
-// so a target that names a project alone (#6667) reaches no cluster there.
+// beside its project. A consumer that routes to a cluster asks this rather
+// than reading a non-nil Target as one, so a project target reaches no
+// cluster there.
 func (t Target) IsCluster() bool {
 	return t.Location != "" && t.Cluster != ""
+}
+
+// IsProject reports whether t names a project and no cluster (#6667): no
+// location and no cluster beside its project.
+func (t Target) IsProject() bool {
+	return t.Project != "" && t.Location == "" && t.Cluster == ""
 }
 
 // Trigger is the unattended trigger that started a task, as the grant the
@@ -566,6 +576,9 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 	if err != nil {
 		return Claims{}, err
 	}
+	if err := checkTargetKeys(gc.Data); err != nil {
+		return Claims{}, err
+	}
 	// Mint omits an empty permits claim, so one that is present and empty
 	// (or null) wasn't minted here: one credential has one spelling.
 	if _, present := gc.Data["permits"]; present && len(p.Permits) == 0 {
@@ -664,14 +677,23 @@ func (c Claims) validate() error {
 		if c.Audience != AudienceCredentialProxy {
 			return fmt.Errorf("a %q task credential may not carry a target; only %q confines one", c.Audience, AudienceCredentialProxy)
 		}
-		for _, f := range []struct{ name, value string }{
-			{"project", c.Target.Project},
-			{"location", c.Target.Location},
-			{"cluster", c.Target.Cluster},
-		} {
+		// Two shapes (#6667): {project, location, cluster} or {project}. A
+		// target with only one of location and cluster is neither, so both
+		// are checked unless both are empty.
+		fields := []struct{ name, value string }{{"project", c.Target.Project}}
+		if !c.Target.IsProject() {
+			fields = append(fields, struct{ name, value string }{"location", c.Target.Location}, struct{ name, value string }{"cluster", c.Target.Cluster})
+		}
+		for _, f := range fields {
 			if !validTargetField(f.value) {
 				return fmt.Errorf("task credential target %s %q is empty, too long or not printable", f.name, f.value)
 			}
+		}
+		// A permit is a write grant, and a project task writes nothing but
+		// its report stream, which needs no permit (#7260 row 2). The rule
+		// is new: no other permit depends on the target.
+		if c.Target.IsProject() && len(c.Permits) > 0 {
+			return fmt.Errorf("a task credential with a project target may not carry permits")
 		}
 	}
 	if len(c.Permits) > 0 {
@@ -917,6 +939,41 @@ func strictValue(dec *json.Decoder, path string) error {
 		}
 		_, err := dec.Token()
 		return err
+	}
+	return nil
+}
+
+// checkTargetKeys holds the raw target claim to one of its two key sets
+// (#6667): {project, location, cluster} or {project}. Decoding reads an
+// absent key and an empty one alike, so without this a target written
+// {"project": "p", "location": "", "cluster": ""} would read as a project
+// target. Mint writes neither key empty, so one credential has one spelling.
+// The value checks are validate's.
+func checkTargetKeys(nats map[string]interface{}) error {
+	raw, present := nats["target"]
+	if !present {
+		return nil
+	}
+	t, ok := raw.(map[string]interface{})
+	if !ok {
+		// decodePayload refused every other non-null value already; a null
+		// decodes as no target, as before.
+		return nil
+	}
+	_, hasLocation := t["location"]
+	_, hasCluster := t["cluster"]
+	_, hasProject := t["project"]
+	switch {
+	case !hasProject:
+		return fmt.Errorf("task credential target names no project")
+	case hasLocation != hasCluster:
+		return fmt.Errorf("task credential target carries one of location and cluster; a target names both or neither")
+	case hasLocation:
+		for _, k := range []string{"location", "cluster"} {
+			if v, _ := t[k].(string); v == "" {
+				return fmt.Errorf("task credential target %s is present but empty", k)
+			}
+		}
 	}
 	return nil
 }

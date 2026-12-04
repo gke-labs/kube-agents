@@ -221,6 +221,38 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
+// The script check reads the credential with taskcred.Verify and nothing of
+// its target, so it takes each target shape the verifier takes: none (a
+// report credential), a cluster, and a project (#6667,
+// docs/designs/profile-reads-with-no-cluster.md row 2). A partial target is
+// refused by the verifier, so by the check.
+func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	mint := func(target *taskcred.Target) (string, error) {
+		return taskcred.Mint(kp, taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "unattended", Pod: pwPod,
+			PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+			Expires: now.Add(10 * time.Minute), Target: target,
+			Trigger: &taskcred.Trigger{Name: "schedule/stall-watch", Origin: lib.TriggerOriginBuiltin, Script: "stall-watch"}})
+	}
+	for name, target := range map[string]*taskcred.Target{
+		"no target": nil,
+		"a cluster": {Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"},
+		"a project": {Project: "proj-a"},
+	} {
+		tok, err := mint(target)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if err := verifyScriptCredential(tok, []string{pub}, now, "t1", pwPod, "stall-watch"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := mint(&taskcred.Target{Project: "proj-a", Location: "us-central1"}); err == nil {
+		t.Error("minted a target with a location and no cluster")
+	}
+}
+
 // A script's environment is the worker's rendered hand-off and the task's
 // parameters as KA_PARAM_<NAME>, nothing else: a parameter named for a
 // loader or search path lands under the prefix, and the worker's other

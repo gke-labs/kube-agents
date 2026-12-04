@@ -795,3 +795,64 @@ func TestIsCluster(t *testing.T) {
 		}
 	}
 }
+
+// TestIsProject: a project target names a project and neither a location nor
+// a cluster (#6667); a cluster target is never one, nor is a partial target.
+func TestIsProject(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj"}, true},
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+		{Target{}, false},
+	} {
+		if got := c.target.IsProject(); got != c.want {
+			t.Errorf("%+v.IsProject() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// Mint holds a project target to the verifier's rules (#6667, row 2): it
+// writes {project} with no location or cluster key, and refuses a partial
+// target and a permit beside a project target, so the dispatcher never mints
+// a shape the broker refuses.
+func TestMintHoldsTheProjectTargetRules(t *testing.T) {
+	kp, err := NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute)}
+
+	c := base
+	c.Target = &Target{Project: "proj-a"}
+	tok, err := Mint(kp, c)
+	if err != nil {
+		t.Fatalf("a project target: %v", err)
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), `"target":{"project":"proj-a"}`) {
+		t.Errorf("a project target is written %s, want {\"project\":\"proj-a\"} alone", payload)
+	}
+
+	for name, edit := range map[string]func(*Claims){
+		"a permit":                  func(c *Claims) { c.Permits = []Permit{PermitVCSProposalCreate} },
+		"a location and no cluster": func(c *Claims) { c.Target.Location = "us-central1" },
+		"a cluster and no location": func(c *Claims) { c.Target.Cluster = "cluster-a" },
+		"no project":                func(c *Claims) { c.Target.Project = "" },
+		"the nats audience":         func(c *Claims) { c.Audience = AudienceNATS },
+	} {
+		c := base
+		c.Target = &Target{Project: "proj-a"}
+		edit(&c)
+		if _, err := Mint(kp, c); err == nil {
+			t.Errorf("%s beside a project target: minted; want a refusal", name)
+		}
+	}
+}

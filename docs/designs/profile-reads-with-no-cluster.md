@@ -1,9 +1,9 @@
 # Reads with no cluster from profile work
 
-A proposal for decision. It says how profile work makes the reads that one task for each cluster
-cannot make: the reads of a project that name no cluster. The security approver answers each row
-of [Decisions](#decisions) with yes or no. Rows 1, 4, 6, 7, 8, 9, 17 and 18 each state a
-choice, with the proposed one named.
+A design, decided. It says how profile work makes the reads that one task for each cluster
+cannot make: the reads of a project that name no cluster. Each row of [Decisions](#decisions)
+has the security approver's answer (see [Decided](#decided)). Rows 1, 4, 6, 7, 8, 9, 17 and 18
+each state a choice, with the proposed one named; the proposed one is the answer on each.
 
 The proposal is one new target shape, a project target, for the reads of one project. It adds
 no route and no read to a credential that has no target, it gives no task a read on a folder or
@@ -173,6 +173,18 @@ rows above have the result.
   dispatcher's refusal stays as the second check. A parent whose grant scope is `project/<id>`
   then holds no cluster child by the verifier too: the cluster page of #7175 has a case for
   such a parent, and with row 10 and this check that case lists nothing.
+
+bnaylor answered every other row on 2026-12-04
+([the record on #6667](https://github.com/gke-labs/kube-agents/issues/6667#issuecomment-7424987305)):
+
+- Rows 2, 3, 5, 6, 7, 8, 10, 17 and 19: yes, as proposed. Where a row states a choice, the proposed
+  one is the answer.
+- Row 4's open point: on an install with no `spec.scope`, a project target admits the management
+  project only.
+- Rows 1 and 18 ([#5424](https://github.com/gke-labs/kube-agents/issues/5424#issuecomment-7423073161)):
+  this document is the design for a built-in schedule's top task and its children. #5424 keeps a
+  person's project-wide turn, decided later, and row 4 refuses it until then.
+- Row 9 has its answer in the review of #7130.
 
 ### An excluded cluster in a moved audit or watch
 
