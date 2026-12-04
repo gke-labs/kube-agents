@@ -870,6 +870,33 @@ MUTATIONS: list[Mutation] = [
         "calls the function stays green while the relay holds a profile to nothing",
     ),
     Mutation(
+        "A3-relay-strip-reads-one-letter-case",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
+         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "compare a query key in the letter case of the caller, so `KEY=` "
+        "reaches the upstream beside the broker's credential",
+    ),
+    Mutation(
+        "A3-relay-strip-splits-at-the-ampersand-only",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
+         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "read one key in each `&` pair, so a credential key behind a `;` "
+        "stays in the query that the relay forwards",
+    ),
+    Mutation(
+        "A3-relay-handler-forwards-the-callers-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        query = strip_credential_query_keys(parts.query)\n',
+         '        query = parts.query\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "forward the query as the caller wrote it and keep the strip itself, "
+        "so each test of the function stays green while no key is removed",
+    ),
+    Mutation(
         "A3-profile-relay-skips-the-excluded-or-held-target",
         "agents/platform/scripts/credential_proxy.py",
         ('        exclusions.check(target.project, target.location, target.cluster)\n'
