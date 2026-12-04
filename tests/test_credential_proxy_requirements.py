@@ -23,14 +23,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = REPO_ROOT / "deploy" / "docker" / "Dockerfile"
 SANDBOX_DOCKERFILE = REPO_ROOT / "deploy" / "sandbox" / "Dockerfile"
 REQUIREMENTS_IN = REPO_ROOT / "deploy" / "docker" / "credential-proxy-requirements.in"
-REQUIREMENTS_LOCK = REPO_ROOT / "deploy" / "docker" / "credential-proxy-requirements.txt"
+REQUIREMENTS_LOCK = (
+    REPO_ROOT / "deploy" / "docker" / "credential-proxy-requirements.txt"
+)
 START_SERVICES = REPO_ROOT / "deploy" / "shared" / "start-services.sh"
 
 # The stages the image is made of, and the ones it must not be built on: the
 # Hermes image and everything derived from it.
 PROXY_TARGET = "credential-proxy"
 PROXY_TOOLS_STAGE = "proxy-tools"
-HERMES_STAGES = frozenset({"hermes-upstream", "hermes-pruned", "agent-base", "platform"})
+HERMES_STAGES = frozenset(
+    {"hermes-upstream", "hermes-pruned", "agent-base", "platform"}
+)
 PYTHON_BASE = "${PYTHON_IMAGE}:${PYTHON_VERSION}"
 
 # Where the image's /opt/defaults/scripts comes from (the COPY in the
@@ -97,7 +101,9 @@ KNOWN_PROGRAMS = frozenset({"envoy", "k8s-event-watcher", "drift-detector", "pyt
 # The line that copies the a2a binary, for the test that takes it away.
 A2A_SOURCE = "/workspace/bin/a2a"
 CONTINUATION = "\\\n"
-FROM_RE = re.compile(r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE)
+FROM_RE = re.compile(
+    r"^FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.MULTILINE | re.IGNORECASE
+)
 ARG_RE = r"^ARG {name}=(\S+)$"
 KUBECTL_ARGS = ("KUBECTL_VERSION", "KUBECTL_SHA256_AMD64", "KUBECTL_SHA256_ARM64")
 PROXY_CHECK = "httplib2.socks is not None"
@@ -113,7 +119,10 @@ def _normalise(name: str) -> str:
 
 
 def _pins(path: Path) -> dict[str, str]:
-    return {_normalise(name): version for name, version in PIN_RE.findall(path.read_text(encoding="utf-8"))}
+    return {
+        _normalise(name): version
+        for name, version in PIN_RE.findall(path.read_text(encoding="utf-8"))
+    }
 
 
 def _stage_parents(text: str) -> dict[str, str]:
@@ -150,7 +159,11 @@ def _local_modules() -> dict[str, Path]:
 def _module_files(path: Path) -> list[Path]:
     if path.is_file():
         return [path]
-    return [p for p in path.rglob("*.py") if not p.name.startswith("test_") and "tests" not in p.parts]
+    return [
+        p
+        for p in path.rglob("*.py")
+        if not p.name.startswith("test_") and "tests" not in p.parts
+    ]
 
 
 def _third_party_imports() -> dict[str, str]:
@@ -176,7 +189,9 @@ def _third_party_imports() -> dict[str, str]:
                     if top in local:
                         queue.append(top)
                     elif top not in sys.stdlib_module_names:
-                        found.setdefault(module, f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+                        found.setdefault(
+                            module, f"{path.relative_to(REPO_ROOT)}:{node.lineno}"
+                        )
     return found
 
 
@@ -201,7 +216,10 @@ def _lock_entries(text: str) -> list[str]:
     return [
         block
         for block in blocks
-        if any(line.strip() and not line.lstrip().startswith("#") for line in block.splitlines())
+        if any(
+            line.strip() and not line.lstrip().startswith("#")
+            for line in block.splitlines()
+        )
     ]
 
 
@@ -232,7 +250,10 @@ class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
             body = _stage_body(text, stage)
             for hermes_stage in HERMES_STAGES:
                 with self.subTest(stage=stage, source=hermes_stage):
-                    self.assertNotRegex(body, rf"(?m)^(?:COPY|RUN)\b.*\bfrom={re.escape(hermes_stage)}\b")
+                    self.assertNotRegex(
+                        body,
+                        rf"(?m)^(?:COPY|RUN)\b.*\bfrom={re.escape(hermes_stage)}\b",
+                    )
 
     def test_start_services_does_not_default_to_the_hermes_venv(self) -> None:
         script = START_SERVICES.read_text(encoding="utf-8")
@@ -242,15 +263,23 @@ class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
 
 class RequirementsCoverTheImportsTest(unittest.TestCase):
     def test_the_closure_starts_from_every_script_start_services_runs(self) -> None:
-        launched = set(ENTRY_SCRIPT_RE.findall(START_SERVICES.read_text(encoding="utf-8")))
-        self.assertTrue(launched, "start-services.sh names no script under /opt/defaults/scripts")
+        launched = set(
+            ENTRY_SCRIPT_RE.findall(START_SERVICES.read_text(encoding="utf-8"))
+        )
+        self.assertTrue(
+            launched, "start-services.sh names no script under /opt/defaults/scripts"
+        )
         self.assertLessEqual(launched, set(ENTRY_MODULES))
         self.assertLessEqual(set(ENTRY_MODULES), set(_local_modules()))
 
     def test_every_third_party_import_has_a_declared_package(self) -> None:
         declared = set(_pins(REQUIREMENTS_IN))
         imports = _third_party_imports()
-        self.assertIn("google.auth", imports, "the closure walk found no client-library import; it is stale")
+        self.assertIn(
+            "google.auth",
+            imports,
+            "the closure walk found no client-library import; it is stale",
+        )
         missing = []
         for module, site in sorted(imports.items()):
             if module in GUARDED_ABSENT_IMPORTS:
@@ -259,14 +288,21 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
             if provider is None:
                 missing.append(f"{module} ({site}): no entry in IMPORT_PROVIDERS")
             elif provider not in declared:
-                missing.append(f"{module} ({site}): {provider} is not in {REQUIREMENTS_IN.name}")
-        self.assertEqual(missing, [], "imports the credential-proxy image would not satisfy")
+                missing.append(
+                    f"{module} ({site}): {provider} is not in {REQUIREMENTS_IN.name}"
+                )
+        self.assertEqual(
+            missing, [], "imports the credential-proxy image would not satisfy"
+        )
 
     def test_every_declared_package_is_imported_or_is_the_proxy_support(self) -> None:
         used = {_provider(module) for module in _third_party_imports()}
         for package in _pins(REQUIREMENTS_IN):
             with self.subTest(package=package):
-                self.assertTrue(package in used or package == PROXY_PACKAGE, f"{package} is declared but nothing imports it")
+                self.assertTrue(
+                    package in used or package == PROXY_PACKAGE,
+                    f"{package} is declared but nothing imports it",
+                )
 
 
 class ImportWalkTest(unittest.TestCase):
@@ -274,21 +310,37 @@ class ImportWalkTest(unittest.TestCase):
 
     @staticmethod
     def _modules(source: str) -> list[str]:
-        return [name for node in ast.walk(ast.parse(source)) for name in _imported_modules(node)]
+        return [
+            name
+            for node in ast.walk(ast.parse(source))
+            for name in _imported_modules(node)
+        ]
 
     def test_a_namespace_import_is_reported_by_the_name_it_imports(self) -> None:
-        self.assertEqual(self._modules("from google.cloud import pubsub_v1"), ["google.cloud.pubsub_v1"])
+        self.assertEqual(
+            self._modules("from google.cloud import pubsub_v1"),
+            ["google.cloud.pubsub_v1"],
+        )
         self.assertEqual(_provider("google.cloud.pubsub_v1"), "google-cloud-pubsub")
 
-    def test_another_name_from_the_namespace_has_no_provider_until_declared(self) -> None:
+    def test_another_name_from_the_namespace_has_no_provider_until_declared(
+        self,
+    ) -> None:
         modules = self._modules("from google.cloud import storage, pubsub_v1")
         self.assertEqual(modules, ["google.cloud.storage", "google.cloud.pubsub_v1"])
         self.assertIsNone(_provider("google.cloud.storage"))
 
     def test_other_import_forms_are_reported_by_their_module(self) -> None:
-        self.assertEqual(self._modules("import yaml, requests.adapters"), ["yaml", "requests.adapters"])
-        self.assertEqual(self._modules("from google.auth import default"), ["google.auth"])
-        self.assertEqual(self._modules("from . import sibling\nfrom .pkg import thing"), [])
+        self.assertEqual(
+            self._modules("import yaml, requests.adapters"),
+            ["yaml", "requests.adapters"],
+        )
+        self.assertEqual(
+            self._modules("from google.auth import default"), ["google.auth"]
+        )
+        self.assertEqual(
+            self._modules("from . import sibling\nfrom .pkg import thing"), []
+        )
 
 
 class LockTest(unittest.TestCase):
@@ -317,7 +369,10 @@ class LockEntriesTest(unittest.TestCase):
     def test_a_header_comment_is_not_an_entry(self) -> None:
         header = "#\n# This file is autogenerated by pip-compile\n#    pip-compile --generate-hashes\n#\n"
         self.assertEqual(_lock_entries(header + self.ENTRY), _lock_entries(self.ENTRY))
-        self.assertEqual(len(_lock_entries(header + self.ENTRY + self.ENTRY.replace("pkg", "two"))), 2)
+        self.assertEqual(
+            len(_lock_entries(header + self.ENTRY + self.ENTRY.replace("pkg", "two"))),
+            2,
+        )
 
     def test_an_entry_keeps_its_hash_and_comment_lines(self) -> None:
         (entry,) = _lock_entries(self.ENTRY)
@@ -330,7 +385,11 @@ class ImageInstallsTheLockTest(unittest.TestCase):
     def _install_step(self) -> str:
         body = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
         steps = [step for step in RUN_RE.findall(body) if "pip install" in step]
-        self.assertEqual(len(steps), 1, "the proxy-tools stage must install Python packages in exactly one RUN")
+        self.assertEqual(
+            len(steps),
+            1,
+            "the proxy-tools stage must install Python packages in exactly one RUN",
+        )
         return steps[0]
 
     def test_the_only_install_is_the_hashed_lock(self) -> None:
@@ -339,8 +398,15 @@ class ImageInstallsTheLockTest(unittest.TestCase):
         self.assertIn(LOCK_NAME, step)
         install = step.replace("\\\n", " ").split("&&")[0]
         words = install.split("pip install", 1)[1].split()
-        named = [word for index, word in enumerate(words) if not word.startswith("-") and words[index - 1] not in ("-r", "--only-binary")]
-        self.assertEqual(named, [], "packages named on the command line bypass the lock")
+        named = [
+            word
+            for index, word in enumerate(words)
+            if not word.startswith("-")
+            and words[index - 1] not in ("-r", "--only-binary")
+        ]
+        self.assertEqual(
+            named, [], "packages named on the command line bypass the lock"
+        )
 
     def test_the_broker_image_keeps_httplib2_proxy_support(self) -> None:
         # The broker's Google Chat client is google-api-python-client on
@@ -376,12 +442,18 @@ def _programs_provided(stage_bodies: list[str]) -> set[str]:
     provided: set[str] = set()
     for body in stage_bodies:
         for instruction in COPY_RE.findall(body):
-            words = [word for word in instruction.replace(CONTINUATION, " ").split()[1:] if not word.startswith("--")]
+            words = [
+                word
+                for word in instruction.replace(CONTINUATION, " ").split()[1:]
+                if not word.startswith("--")
+            ]
             if len(words) < 2:
                 continue
             *sources, destination = words
             if destination == BIN_DIR + "/":
-                provided.update(source.rstrip("/").rsplit("/", 1)[-1] for source in sources)
+                provided.update(
+                    source.rstrip("/").rsplit("/", 1)[-1] for source in sources
+                )
             elif destination.startswith(BIN_DIR + "/"):
                 provided.add(destination[len(BIN_DIR) + 1 :])
         for instruction in RUN_RE.findall(body):
@@ -405,7 +477,9 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
 
     def test_every_program_start_services_runs_is_put_into_the_image(self) -> None:
         run = _programs_run(START_SERVICES.read_text(encoding="utf-8"))
-        self.assertLessEqual(KNOWN_PROGRAMS, run, "the walk of start-services.sh is stale")
+        self.assertLessEqual(
+            KNOWN_PROGRAMS, run, "the walk of start-services.sh is stale"
+        )
         provided = _programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS
         self.assertEqual(
             sorted(run - provided),
@@ -414,8 +488,12 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
             "proxy-tools or credential-proxy stage puts them there",
         )
 
-    def test_the_image_carries_the_programs_it_must_whatever_the_script_names(self) -> None:
-        self.assertLessEqual(REQUIRED_PROGRAMS, _programs_provided(_proxy_stage_bodies()))
+    def test_the_image_carries_the_programs_it_must_whatever_the_script_names(
+        self,
+    ) -> None:
+        self.assertLessEqual(
+            REQUIRED_PROGRAMS, _programs_provided(_proxy_stage_bodies())
+        )
 
     def test_the_script_walk_reads_a_bare_invocation_and_skips_comments(self) -> None:
         script = (
@@ -426,16 +504,24 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
         )
         self.assertEqual(_programs_run(script), {"a2a", "python3", "envoy"})
 
-    def test_a_program_the_script_gains_fails_until_the_dockerfile_copies_it(self) -> None:
+    def test_a_program_the_script_gains_fails_until_the_dockerfile_copies_it(
+        self,
+    ) -> None:
         # The proxy stages as they are, less the a2a COPY, against a script
         # that runs a2a: the first test's subtraction must name it.
         without = [
-            "\n".join(line for line in body.splitlines() if A2A_SOURCE not in line) for body in _proxy_stage_bodies()
+            "\n".join(line for line in body.splitlines() if A2A_SOURCE not in line)
+            for body in _proxy_stage_bodies()
         ]
         self.assertNotIn("a2a", _programs_provided(without))
         run = _programs_run("/usr/local/bin/a2a session-revocations || true\n")
-        self.assertEqual(run - (_programs_provided(without) | BASE_IMAGE_PROGRAMS), {"a2a"})
-        self.assertEqual(run - (_programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS), set())
+        self.assertEqual(
+            run - (_programs_provided(without) | BASE_IMAGE_PROGRAMS), {"a2a"}
+        )
+        self.assertEqual(
+            run - (_programs_provided(_proxy_stage_bodies()) | BASE_IMAGE_PROGRAMS),
+            set(),
+        )
 
     def test_the_dockerfile_walk_reads_each_form(self) -> None:
         body = (
@@ -445,9 +531,21 @@ class ImageCarriesWhatStartServicesRunsTest(unittest.TestCase):
             'RUN curl -fsSL -o /usr/local/bin/kubectl "https://example.invalid/kubectl" && \\\n'
             "    chmod 0755 /usr/local/bin/kubectl\n"
         )
-        self.assertEqual(_programs_provided([body]), {"one", "two", "start-services", "kubectl"})
+        self.assertEqual(
+            _programs_provided([body]), {"one", "two", "start-services", "kubectl"}
+        )
         provided = _programs_provided(_proxy_stage_bodies())
-        self.assertLessEqual({"envoy", "k8s-event-watcher", "drift-detector", "start-services", "kubectl", "a2a"}, provided)
+        self.assertLessEqual(
+            {
+                "envoy",
+                "k8s-event-watcher",
+                "drift-detector",
+                "start-services",
+                "kubectl",
+                "a2a",
+            },
+            provided,
+        )
         # `curator` is copied into the agent image beside a2a, and not here.
         self.assertNotIn("curator", provided)
 
@@ -459,6 +557,125 @@ class KubectlPinTest(unittest.TestCase):
         for name in KUBECTL_ARGS:
             with self.subTest(arg=name):
                 self.assertEqual(_arg(proxy, name), _arg(sandbox, name))
+
+
+# A download in the image's stages, as curl writes it, and the check that must
+# follow it in the same RUN: the file's digest, read from a variable.
+CURL_OUTPUT_RE = re.compile(r"\bcurl\b[^&|;]*?\s-o\s+(\S+)")
+CHECKSUM_CHECK = r'echo\s+"\$\{{(\w+)\}}\s+{path}"\s*\|\s*sha256sum\s+-c\s+-'
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+# The one download with no digest: the key apt verifies the gcloud packages
+# with. apt checks the packages against it; nothing pins the key itself.
+DOWNLOADS_WITHOUT_A_DIGEST = frozenset({"/usr/share/keyrings/cloud.google.asc"})
+# The binaries the image downloads, by the variable their check reads, and the
+# architectures the build has a digest for.
+CHECKED_DOWNLOADS = {
+    "/usr/local/bin/kubectl": "KUBECTL_SHA256",
+    "/tmp/gh.deb": "GH_SHA256",
+}
+PINNED_ARCHES = ("amd64", "arm64")
+ARCH_ARM = r"^\s*{arch}\)(.*?);;"
+ROOT_USERS = frozenset({"root", "0"})
+USER_RE = re.compile(r"^USER\s+(\S+)", re.MULTILINE)
+
+
+def _downloads(stage: str) -> dict[str, str | None]:
+    """Each file curl writes in a stage, with the variable its digest check reads.
+
+    None when no `sha256sum -c` on that file follows the download in the same
+    instruction: a check in a later RUN runs after the layer is written.
+    """
+    found: dict[str, str | None] = {}
+    for instruction in re.split(
+        r"^(?=[A-Z]+\s)", stage.replace("\\\n", " "), flags=re.MULTILINE
+    ):
+        for match in CURL_OUTPUT_RE.finditer(instruction):
+            path = match.group(1)
+            check = re.search(
+                CHECKSUM_CHECK.format(path=re.escape(path)), instruction[match.end() :]
+            )
+            found[path] = check.group(1) if check else None
+    return found
+
+
+def _last_user(stage: str) -> str | None:
+    users = USER_RE.findall(stage)
+    return users[-1] if users else None
+
+
+class DownloadsAreVerifiedTest(unittest.TestCase):
+    """The image holds every credential: no binary reaches it unverified."""
+
+    def setUp(self) -> None:
+        self.tools = _stage_body(
+            DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE
+        )
+        self.final = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TARGET)
+
+    def test_every_download_is_checked_against_a_digest(self) -> None:
+        downloads = {**_downloads(self.tools), **_downloads(self.final)}
+        for path, variable in CHECKED_DOWNLOADS.items():
+            with self.subTest(path=path):
+                self.assertEqual(downloads.get(path), variable)
+        unchecked = {path for path, variable in downloads.items() if variable is None}
+        self.assertEqual(unchecked, set(DOWNLOADS_WITHOUT_A_DIGEST))
+
+    def test_each_architecture_checks_against_its_own_pinned_digest(self) -> None:
+        digests: dict[str, set[str]] = {}
+        for variable in CHECKED_DOWNLOADS.values():
+            for arch in PINNED_ARCHES:
+                with self.subTest(variable=variable, arch=arch):
+                    arg = f"{variable}_{arch.upper()}"
+                    digest = _arg(self.tools, arg)
+                    self.assertRegex(digest, f"^{SHA256_RE.pattern}$")
+                    digests.setdefault(variable, set()).add(digest)
+                    arm = re.search(
+                        ARCH_ARM.format(arch=arch), self.tools, re.MULTILINE | re.DOTALL
+                    )
+                    self.assertIsNotNone(arm, f"no case arm for {arch}")
+                    self.assertIn(f'{variable}="${{{arg}}}"', arm.group(1))
+            self.assertEqual(
+                len(digests[variable]),
+                len(PINNED_ARCHES),
+                f"{variable}: two architectures share a digest",
+            )
+
+    def test_an_architecture_without_a_digest_stops_the_build(self) -> None:
+        self.assertRegex(self.tools, r"\*\)[^\n]*exit 1")
+
+    def test_a_download_without_its_check_is_reported(self) -> None:
+        stage = 'RUN curl -fsSL -o /usr/local/bin/tool "https://example.invalid/tool" && \\\n    chmod 0755 /usr/local/bin/tool\n'
+        self.assertEqual(_downloads(stage), {"/usr/local/bin/tool": None})
+
+    def test_a_check_in_a_later_instruction_does_not_count(self) -> None:
+        stage = (
+            'RUN curl -fsSL -o /tmp/tool "https://example.invalid/tool"\n'
+            'RUN echo "${TOOL_SHA256}  /tmp/tool" | sha256sum -c -\n'
+        )
+        self.assertEqual(_downloads(stage), {"/tmp/tool": None})
+
+    def test_a_check_on_another_file_does_not_count(self) -> None:
+        stage = (
+            'RUN curl -fsSL -o /tmp/a "https://example.invalid/a" && \\\n'
+            '    curl -fsSL -o /tmp/b "https://example.invalid/b" && \\\n'
+            '    echo "${B_SHA256}  /tmp/b" | sha256sum -c -\n'
+        )
+        self.assertEqual(_downloads(stage), {"/tmp/a": None, "/tmp/b": "B_SHA256"})
+
+
+class ImageRunsAsNonRootTest(unittest.TestCase):
+    def test_the_last_user_of_the_image_is_not_root(self) -> None:
+        final = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TARGET)
+        user = _last_user(final)
+        self.assertIsNotNone(
+            user,
+            "the credential-proxy stage sets no USER, so it runs as its base's root",
+        )
+        self.assertNotIn(user.split(":")[0], ROOT_USERS)
+
+    def test_the_walk_reads_the_last_user_and_a_missing_one(self) -> None:
+        self.assertEqual(_last_user("USER 10000:10000\nRUN true\nUSER root\n"), "root")
+        self.assertIsNone(_last_user("RUN true\n"))
 
 
 if __name__ == "__main__":
