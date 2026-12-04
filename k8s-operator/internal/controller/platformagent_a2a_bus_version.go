@@ -85,16 +85,32 @@ func parseA2ABusServerVersion(s string) (a2aBusServerVersion, bool) {
 	return a2aBusServerVersion{Major: n[0], Minor: n[1], Patch: n[2]}, true
 }
 
-// a2aBusKnownDigests are the NATS server images this operator has pinned, by
-// their multi-arch index digest: a reference by digest alone to one of them,
-// as a mirror that keeps digests may serve it, still says its version.
-var a2aBusKnownDigests = map[string]string{
+// a2aBusEarlierPinDigests are the NATS server images earlier releases of
+// this operator pinned, by their multi-arch index digest. The current pin
+// (defaultA2ANATSImage) isn't listed: its entry is read from that constant
+// (a2aBusKnownDigestVersion), so moving the pin can't leave this table behind.
+// When the pin moves, its old digest is added here.
+var a2aBusEarlierPinDigests = map[string]string{
 	"sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29", // nats:2.10.29-alpine
-	"sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00": "2.11.17", // nats:2.11.17-alpine
+}
+
+// a2aBusKnownDigestVersion is the version of a pinned image's digest: the
+// current pin's from defaultA2ANATSImage's own tag, or an earlier pin's.
+// A reference by digest alone to one of them, as a mirror that keeps digests
+// may serve it, still says its version.
+func a2aBusKnownDigestVersion(digest string) (string, bool) {
+	if ref, pinned, ok := strings.Cut(defaultA2ANATSImage, "@"); ok && pinned == digest {
+		if colon := strings.LastIndex(ref, ":"); colon > strings.LastIndex(ref, "/") {
+			return ref[colon+1:], true
+		}
+	}
+	v, ok := a2aBusEarlierPinDigests[digest]
+	return v, ok
 }
 
 // a2aBusImageVersion reads the server version from an image reference's tag,
-// or, with none in the tag, from a digest in a2aBusKnownDigests. Any other
+// or, with none in the tag, from a digest this operator pins or pinned
+// (a2aBusKnownDigestVersion). Any other
 // reference by digest alone, or a tag that doesn't start with a full version
 // (latest, alpine, 2.11), has none.
 func a2aBusImageVersion(image string) (a2aBusServerVersion, bool) {
@@ -105,7 +121,7 @@ func a2aBusImageVersion(image string) (a2aBusServerVersion, bool) {
 			return v, true
 		}
 	}
-	if known, ok := a2aBusKnownDigests[digest]; ok {
+	if known, ok := a2aBusKnownDigestVersion(digest); ok {
 		return parseA2ABusServerVersion(known)
 	}
 	return a2aBusServerVersion{}, false

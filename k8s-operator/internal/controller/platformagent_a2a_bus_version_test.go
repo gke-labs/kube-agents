@@ -397,21 +397,29 @@ func TestAnUnreadableRecordHoldsOnlyTheBus(t *testing.T) {
 }
 
 // A reference by digest alone has no tag to read, but a digest this operator
-// knows (the published images it pins) says its version: an install that pins
-// one of them by digest isn't refused.
-func TestAKnownDigestSaysItsVersion(t *testing.T) {
-	for image, want := range map[string]string{
-		"mirror.example/nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29",
-		"nats@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00":                "2.11.17",
-	} {
-		v, ok := a2aBusImageVersion(image)
-		if !ok || v.String() != want {
-			t.Errorf("a2aBusImageVersion(%q) = %v, %v; want %s", image, v, ok, want)
-		}
+// pins says its version: an install that pins its bus image by digest alone
+// isn't refused. The current pin's entry comes from defaultA2ANATSImage itself,
+// so a bump of the pin can't leave the table behind.
+func TestTheCurrentPinsDigestSaysItsVersion(t *testing.T) {
+	ref, digest, ok := strings.Cut(defaultA2ANATSImage, "@")
+	if !ok {
+		t.Fatalf("defaultA2ANATSImage %q has no digest", defaultA2ANATSImage)
 	}
-	d := guardA2ABusImage("mirror.example/nats@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00", guardRecord(t, "2.11.17"), nil, guardImage211)
+	want, ok := a2aBusImageVersion(ref)
+	if !ok {
+		t.Fatalf("defaultA2ANATSImage %q has no version in its tag", defaultA2ANATSImage)
+	}
+	got, ok := a2aBusImageVersion("mirror.example/nats@" + digest)
+	if !ok || got != want {
+		t.Errorf("the current pin's digest alone reads as %v, %v; want %s", got, ok, want)
+	}
+	d := guardA2ABusImage("mirror.example/nats@"+digest, &a2aBusVersionRecord{Version: want}, nil, "")
 	if d.Refused != "" {
-		t.Errorf("a known digest pinned alone was refused: %+v", d)
+		t.Errorf("the current pin by digest alone was refused: %+v", d)
+	}
+	// An earlier pin keeps its entry after the pin moves on.
+	if v, ok := a2aBusImageVersion("nats@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"); !ok || v.String() != "2.10.29" {
+		t.Errorf("2.10.29's digest reads as %v, %v", v, ok)
 	}
 }
 
