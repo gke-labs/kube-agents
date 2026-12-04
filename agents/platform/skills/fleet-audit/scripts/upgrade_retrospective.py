@@ -294,6 +294,7 @@ BROKER_KEY_UNREADABLE_TEXT = "the install's report-store key could not be read: 
 BROKER_STATE_UNREADABLE_TEXT = "the audit-report store's state for {stream} could not be read: {error}. Nothing written."
 BROKER_STATE_SHAPE_TEXT = "the audit-report store's state record {run} for {stream} is not a version-{version} state: {error}. Nothing written."
 EXPORT_DONE_TEXT = "seeded {stream} in the audit-report store: state-{run} and report-{run}"
+EXPORT_STATE_UNREADABLE_TEXT = "{path} can't be seeded: {error}. Nothing written."
 LATEST_REPORT_TWIN_TEXT = "the report's JSON twin {path} can't be read: {error}. Nothing written."
 LATEST_REPORT_RECORD_SOURCE = "the report record report-{run} of {stream} in the audit-report store"
 EXPORT_ALREADY_TEXT = "{stream} already has its {kind} seed in the audit-report store ({run}); nothing written"
@@ -1910,8 +1911,11 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
         refusal = _export_refusal(store_dir, ledger_path, guards_path)
         if refusal is not None:
             return refusal
-        ledger = load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, move_aside=False)
-        guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False)
+        # The seed publishes what it reads to the store, so the state files are
+        # read as the report is: never through a symlink at their names.
+        _refuse_symlinked_store_path(store_dir)
+        ledger = _load_state_no_follow(ledger_path, LEDGER_VERSION)
+        guards = _load_state_no_follow(guards_path, GUARDS_VERSION)
         markdown, index = latest_full_report(store_dir / REPORTS_SUBDIR)
         store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
         repo = audit_report.shadow_store_repo(AUDIT_ID)
@@ -1974,6 +1978,24 @@ def _latest_full_files(reports_dir: Path) -> tuple[str | None, str, dict | None]
     if not isinstance(twin, dict):
         raise StateUnreadable(LATEST_REPORT_TWIN_TEXT.format(path=reports_dir / f"{m.group(1)}.json", error="not a JSON object"))
     return target, markdown, twin
+
+
+def _load_state_no_follow(path: Path, version: int) -> dict:
+    """A state file of `version`, opened without following a symlink at its name. Raises StateUnreadable.
+
+    Absent here is refused, never read as empty: the export asks for it only
+    once `_export_refusal` has found it present.
+    """
+    text = _read_no_follow(path)
+    if text is None:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error="it is gone"))
+    try:
+        doc = json.loads(text)
+    except ValueError as exc:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error=exc)) from None
+    if not isinstance(doc, dict) or doc.get("version") != version:
+        raise StateUnreadable(EXPORT_STATE_UNREADABLE_TEXT.format(path=path, error=f"not a version-{version} file"))
+    return doc
 
 
 def latest_full_report(reports_dir: Path) -> tuple[str, dict]:

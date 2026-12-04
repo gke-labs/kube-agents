@@ -2544,6 +2544,32 @@ class BrokerStateTest(unittest.TestCase):
                 self.assertEqual("", report["markdown"])
                 self.assertNotIn("root-only", json.dumps(report))
 
+    def test_a_state_file_link_is_not_followed(self):
+        # The seed publishes what it reads, so a link at a state file's name is refused, never read.
+        for name in (ur.LEDGER_FILENAME, ur.GUARDS_FILENAME):
+            with self.subTest(name=name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                outside = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+                target = outside / name
+                target.write_bytes((self.home / name).read_bytes())
+                (self.home / name).unlink()
+                (self.home / name).symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_state_file_of_another_version_is_not_seeded(self):
+        self.seed_files()
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": 99, "guards": []})
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("version", line)
+        self.assertEqual({}, self.store.records)
+
     def test_a_symlinked_reports_directory_is_refused(self):
         self.seed_files()
         reports = self.home / ur.REPORTS_SUBDIR
