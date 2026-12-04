@@ -44,10 +44,19 @@ TAGS_MATCH = "any_strict"
 #: Recall budget and token cap for the probe's reads.
 RECALL_BUDGET = "low"
 RECALL_MAX_TOKENS = 4096
-#: Page size for document listing.
+#: Page size for document listing, and the most pages one listing reads: a
+#: server that ignored the offset would otherwise page forever.
 PAGE_SIZE = 100
+MAX_PAGES = 50
+#: The document fields a listing keeps, the summary fields the gateway's
+#: client reads (a2a/memory HindsightDocument) less its metadata: never a
+#: document's text.
+DOC_FIELDS = ("id", "tags", "text_length")
+#: Hosts a probe may call: the port-forward's loopback end.
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
-# No proxy: the destination is always a loopback port-forward.
+# No proxy: the destination is always a loopback port-forward
+# (HindsightProbe refuses any other host).
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -70,11 +79,21 @@ class HindsightProbe:
     base_url: str
     timeout: float = 30.0
 
+    def __post_init__(self) -> None:
+        host = urllib.parse.urlsplit(self.base_url).hostname
+        if host not in LOOPBACK_HOSTS:
+            raise ProbeError("the probe reads hindsight-api over a loopback port-forward only")
+
     def tag_for_canary(self, bank: str, canary: str) -> str | None:
         """The one personal tag whose units hold ``canary``, or None when no
-        personal unit holds it. Raises :class:`ProbeCrossing` when two
-        people's tags hold it: memory crossed people, which a case fails on,
-        not read as either one."""
+        recalled personal unit holds it. Raises :class:`ProbeCrossing` when
+        two people's tags hold it: memory crossed people, which a case fails
+        on, not read as either one.
+
+        None is not proof the canary was never retained: this is a semantic
+        recall at a low budget, and can miss. A case asserting absence (after
+        forget, or under the other caller) lists documents by tag with
+        :meth:`docs_for_tag` instead."""
         tags = self.tags_for_canary(bank, canary)
         if len(tags) > 1:
             raise ProbeCrossing(f"the canary is held under {len(tags)} personal tags")
@@ -91,12 +110,13 @@ class HindsightProbe:
         return found
 
     def docs_for_tag(self, bank: str, tag: str) -> list[dict[str, Any]]:
-        """Every document filed under ``tag`` (ids, tags and lengths; no text)."""
+        """Every document filed under ``tag``, as the :data:`DOC_FIELDS` it
+        carries: ids, tags and sizes, never the text."""
         if not tag.strip():
             raise ProbeError("a blank tag would list nobody's documents as everybody's")
         out: list[dict[str, Any]] = []
         offset = 0
-        while True:
+        for _ in range(MAX_PAGES):
             query = urllib.parse.urlencode(
                 {"limit": PAGE_SIZE, "offset": offset, "tags": tag, "tags_match": TAGS_MATCH}
             )
@@ -104,10 +124,11 @@ class HindsightProbe:
             items = page.get("items") if isinstance(page, dict) else None
             if not isinstance(items, list):
                 raise ProbeError("list documents answered without an items list")
-            out.extend(i for i in items if isinstance(i, dict))
+            out.extend({k: i[k] for k in DOC_FIELDS if k in i} for i in items if isinstance(i, dict))
             if len(items) < PAGE_SIZE:
                 return out
             offset += PAGE_SIZE
+        raise ProbeError(f"list documents ran past {MAX_PAGES} pages")
 
     def recall(self, bank: str, tags: list[str], query: str) -> list[dict[str, Any]]:
         """Units recalled for ``query`` under any of ``tags``, as the gateway

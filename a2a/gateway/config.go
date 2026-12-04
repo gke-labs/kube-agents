@@ -103,10 +103,10 @@ const defaultScopeFile = "/etc/kube-agents/scope.json"
 
 // defaultGchatTokenPath is where the operator projects the gateway's
 // relay-audience ServiceAccount token when the gchat backend is armed.
+const defaultGchatTokenPath = "/var/run/secrets/a2a-chat-relay/token" // #nosec G101 -- a path, not a credential
+
 // envEvalMemoryCallers is Config.EvalMemoryCallers's variable.
 const envEvalMemoryCallers = "A2A_EVAL_MEMORY_CALLERS"
-
-const defaultGchatTokenPath = "/var/run/secrets/a2a-chat-relay/token" // #nosec G101 -- a path, not a credential
 
 // envGchatHomeChannel carries the Chat home space the chat.notify route posts
 // to (notify.go); the operator renders it from googleChat.homeChannel.
@@ -833,12 +833,15 @@ type Config struct {
 	// window (72h at the dev default) after the split reaches the install.
 	StrictEventsWriter bool
 
-	// EvalMemoryCallers makes the A2A door's named eval callers count as
-	// distinct people for per-user memory, and echoes each task's caller on
-	// the door's read route (A2A_EVAL_MEMORY_CALLERS=true). Memory only:
-	// tiers, delegation and everything else treat them as before. The
-	// operator renders it only on an install deployed with the A2A door's
-	// eval flag; any other install never sets it.
+	// EvalMemoryCallers is the eval install's memory switch
+	// (A2A_EVAL_MEMORY_CALLERS=true). It echoes each static-token task's
+	// caller on the door's read route. For per-user memory it is what the
+	// gateway's recall puts on usermemory.Turn.EvalCaller, so the door's
+	// named eval callers count as distinct people; that takes effect once
+	// the gateway recalls per-user memory (#8071). Memory only: tiers,
+	// delegation and everything else treat them as before. The operator
+	// renders it only on an eval install with the A2A door armed; any other
+	// install never sets it.
 	EvalMemoryCallers bool
 
 	// AuthorityTier and AuthorityScope are what the gateway mints a task's

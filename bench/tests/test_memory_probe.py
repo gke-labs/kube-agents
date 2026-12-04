@@ -43,7 +43,7 @@ class _Fake(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.calls.append(("GET", self.path, None))
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        tag, offset = q["tags"][0], int(q["offset"][0])
+        tag, offset = q["tags"][0], 0 if self.server.ignore_offset else int(q["offset"][0])
         docs = [d for d in self.server.docs if tag in d["tags"]]
         self._send(200, {"items": docs[offset : offset + memory_probe.PAGE_SIZE]})
 
@@ -51,7 +51,7 @@ class _Fake(http.server.BaseHTTPRequestHandler):
 @pytest.fixture()
 def fake():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Fake)
-    srv.calls, srv.units, srv.docs, srv.status = [], [], [], 0
+    srv.calls, srv.units, srv.docs, srv.status, srv.ignore_offset = [], [], [], 0, False
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv
     srv.shutdown()
@@ -129,3 +129,24 @@ def test_a_failed_call_never_carries_the_response_body(fake):
         _probe(fake).recall("kube-agents-memory", [ALICE], "q")
     assert "500" in str(exc.value) and NOTE not in str(exc.value)
     assert not isinstance(exc.value, ProbeCrossing), "infrastructure is never a verdict"
+
+
+def test_listed_documents_keep_no_text(fake):
+    fake.docs = [{"id": "d1", "tags": [ALICE], "text": NOTE, "original_text": NOTE, "text_length": 27}]
+    docs = _probe(fake).docs_for_tag("kube-agents-memory", ALICE)
+    assert docs == [{"id": "d1", "tags": [ALICE], "text_length": 27}]
+
+
+def test_a_listing_that_never_ends_is_refused(fake, monkeypatch):
+    monkeypatch.setattr(memory_probe, "MAX_PAGES", 3)
+    fake.docs = [{"id": f"d{i}", "tags": [ALICE]} for i in range(memory_probe.PAGE_SIZE)]
+    fake.ignore_offset = True
+    with pytest.raises(ProbeError, match="past 3 pages"):
+        _probe(fake).docs_for_tag("kube-agents-memory", ALICE)
+    assert len(fake.calls) == 3
+
+
+@pytest.mark.parametrize("url", ["http://hindsight-api:8888", "http://10.0.0.5:8888", "https://example.com"])
+def test_the_probe_only_reads_over_loopback(url):
+    with pytest.raises(ProbeError, match="loopback"):
+        HindsightProbe(url)

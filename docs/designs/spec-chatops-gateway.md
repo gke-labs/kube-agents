@@ -3870,6 +3870,11 @@ since the door may be armed on a real install for real callers. Two things follo
 - **Callers count as people:** the door's named eval callers (the static-token class, each mapped to
   its own `eval:` principal) count as distinct people for per-user memory, so the memory evals can
   drive two people.
+  - The classifier honours the switch (`Turn.EvalCaller`), and the gateway's per-user recall (#8071)
+    is what passes it. Until that lands nothing consults the classifier, and the Hermes bridge's own
+    memory path still treats these callers as shared.
+  - The callers are self-asserted: any holder of the door's shared token can name either one. Under
+    the switch they are distinct people for the evals' purposes, never an identity guarantee.
   - It applies to memory only. Tiers, delegation and the shared-credential rules everywhere else
     treat them as before.
   - It applies only to a turn with backend `a2a`, verifier `a2a-bearer` and an `a2a:` conversation
