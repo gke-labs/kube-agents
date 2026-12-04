@@ -369,66 +369,261 @@ func fastCardPolls(t *testing.T) {
 	t.Cleanup(func() { kanbanPollEvery = prev })
 }
 
-// runCardWait runs waitForKanbanCards for a turn that filed cards under ctx
-// and returns its result and how long it took.
-func runCardWait(t *testing.T, b *Bridge, ctx context.Context) (string, bool, time.Duration) {
+// cardWait is one run of waitForKanbanCards over a bridge, for the tests of
+// what the wait does with a store that refuses.
+type cardWait struct {
+	text  string
+	ok    bool
+	took  time.Duration
+	polls int
+	// filedAfter is whether the turn's cards are still marked filed when
+	// the wait ends: what makes the terminal say they are pending.
+	filedAfter bool
+}
+
+// runCardWait runs waitForKanbanCards under ctx, for a turn that filed cards
+// or one that filed none, counting the polls it makes.
+func runCardWait(t *testing.T, b *Bridge, ctx context.Context, filed bool) cardWait {
 	t.Helper()
 	sessionID := "a2a-ctx-1"
 	run := &taskRun{origin: &lib.Envelope{TaskID: "task-cards", ContextID: "ctx-1", CorrelationID: "corr-task-cards"}, state: stateRunning, answerHeld: true}
 	act := newSessionActivityState(sessionID, false)
-	act.cardsFiled.Store(true)
+	act.cardsFiled.Store(filed)
 	close(act.done)
 	run.act.Store(act)
+	var w cardWait
+	read := kanbanCardsReader
+	kanbanCardsReader = func(b *Bridge, ctx context.Context, sessionID string, sinceUnix int64, trackedIDs []string) ([]kanbanCardRow, error) {
+		w.polls++
+		return read(b, ctx, sessionID, sinceUnix, trackedIDs)
+	}
+	defer func() { kanbanCardsReader = read }()
 	start := time.Now()
-	text, ok := b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
-	return text, ok, time.Since(start)
+	w.text, w.ok = b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
+	w.took = time.Since(start)
+	w.filedAfter = act.cardsFiled.Load()
+	return w
 }
 
-// A store that refuses connections inside the restart window is a restarting
-// agent container, not a failed read: the wait goes on past any number of
-// refused polls, until the task's deadline ends it with the turn's answer.
-// Counting those refusals as failures would end it after
-// kanbanMaxQueryFailures polls, a fraction of this test's deadline.
-func TestACardWaitRidesOutARefusingStoreInsideTheWindow(t *testing.T) {
+// refusingURL is a URL nothing listens at.
+func refusingURL(t *testing.T) string {
+	t.Helper()
+	return "http://" + freeLoopbackAddr(t)
+}
+
+// answeringAPI is an API server URL that accepts connections: the agent
+// container's API server, up.
+func answeringAPI(t *testing.T) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/v1/chat/completions"
+}
+
+// storeBridge is a bridge whose session store is at storeURL and whose API
+// server is at apiURL, logging to the returned buffer.
+func storeBridge(storeURL, apiURL string) (*Bridge, *bytes.Buffer) {
+	var logs bytes.Buffer
+	b := cardsBridge(storeURL)
+	b.cfg.APIURL = apiURL
+	b.cfg.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	return b, &logs
+}
+
+// errRefused is what a dial to a closed port returns.
+func errRefused() error {
+	return &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+}
+
+// readCardsWith has every poll of the test answered by read.
+func readCardsWith(t *testing.T, read func(poll int) ([]kanbanCardRow, error)) {
+	t.Helper()
+	prev := kanbanCardsReader
+	poll := 0
+	kanbanCardsReader = func(_ *Bridge, _ context.Context, _ string, _ int64, _ []string) ([]kanbanCardRow, error) {
+		poll++
+		return read(poll)
+	}
+	t.Cleanup(func() { kanbanCardsReader = prev })
+}
+
+// State (a), the agent container restarting: the session store and the API
+// server both refuse. For a turn that filed cards the refused polls are not
+// failed reads inside the restart window: the wait goes on past any number
+// of them, until the task's deadline ends it with the turn's answer.
+// Counting them would end it after kanbanMaxQueryFailures polls, a fraction
+// of this test's deadline.
+func TestACardWaitRidesOutARestartingContainer(t *testing.T) {
 	fastCardPolls(t)
-	b := cardsBridge("http://" + freeLoopbackAddr(t))
+	b, logs := storeBridge(refusingURL(t), refusingURL(t)+"/v1/chat/completions")
 	b.cfg.CardWaitStoreRestart = time.Hour
 	const deadline = 2 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
-	text, ok, took := runCardWait(t, b, ctx)
-	if text != "The turn's own answer." || !ok {
-		t.Fatalf("wait = (%q, %v), want the turn's answer at the deadline", text, ok)
+	w := runCardWait(t, b, ctx, true)
+	if w.text != "The turn's own answer." || !w.ok {
+		t.Fatalf("wait = (%q, %v), want the turn's answer at the deadline", w.text, w.ok)
 	}
-	if ctx.Err() == nil || took < deadline-cardPollTestTick {
-		t.Fatalf("the wait ended after %s, before its %s deadline: refused polls inside the window were counted as failed reads", took, deadline)
+	if ctx.Err() == nil || w.took < deadline-cardPollTestTick || w.polls <= kanbanMaxQueryFailures {
+		t.Fatalf("the wait ended after %s and %d polls, before its %s deadline: refused polls inside the window were counted as failed reads", w.took, w.polls, deadline)
+	}
+	if b.storeDown.Load() {
+		t.Error("a restarting container marked the session store down")
+	}
+	// The deadline's own line aside, a restart inside its window is not a
+	// failed read and not a dead store.
+	for _, unwanted := range []string{"can't read the kanban board", "its process is gone", `"level":"ERROR"`} {
+		if strings.Contains(logs.String(), unwanted) {
+			t.Errorf("a restart inside its window logged %q:\n%s", unwanted, logs.String())
+		}
 	}
 }
 
-// Past the window a refusing store is a failed read like any other: the wait
-// counts kanbanMaxQueryFailures of them and ends with the turn's own text,
-// rather than holding the turn to its deadline.
-func TestACardWaitGivesUpOnAStoreRefusingPastTheWindow(t *testing.T) {
+// State (a) past the window: a container still refusing is a failed read
+// like any other. The wait counts kanbanMaxQueryFailures of them and ends
+// with the turn's own text, rather than holding the turn to its deadline.
+func TestACardWaitGivesUpOnAContainerRestartingPastTheWindow(t *testing.T) {
 	fastCardPolls(t)
-	b := cardsBridge("http://" + freeLoopbackAddr(t))
+	b, _ := storeBridge(refusingURL(t), refusingURL(t)+"/v1/chat/completions")
 	const window = 300 * time.Millisecond
 	b.cfg.CardWaitStoreRestart = window
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	text, ok, took := runCardWait(t, b, ctx)
-	if text != "The turn's own answer." || !ok {
-		t.Fatalf("wait = (%q, %v), want the turn's answer", text, ok)
+	w := runCardWait(t, b, ctx, true)
+	if w.text != "The turn's own answer." || !w.ok {
+		t.Fatalf("wait = (%q, %v), want the turn's answer", w.text, w.ok)
 	}
 	if ctx.Err() != nil {
-		t.Fatalf("the wait ran to its deadline (%s): a store refusing past the window never ended it", took)
+		t.Fatalf("the wait ran to its deadline (%s): a store refusing past the window never ended it", w.took)
 	}
-	if took < window {
-		t.Fatalf("the wait ended after %s, inside the %s window", took, window)
+	if w.took < window {
+		t.Fatalf("the wait ended after %s, inside the %s window", w.took, window)
 	}
 }
 
-// The window is for one run of refusals: a store that answers again starts
-// it afresh. Two outages, each inside the window but longer than it
+// State (a), a turn that filed no cards: there is nothing on the board to
+// wait for, so the turn ends at once with its own text, restart or not.
+func TestACardWaitForATurnWithoutCardsDoesNotWaitOnARestartingContainer(t *testing.T) {
+	fastCardPolls(t)
+	b, logs := storeBridge(refusingURL(t), refusingURL(t)+"/v1/chat/completions")
+	b.cfg.CardWaitStoreRestart = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	w := runCardWait(t, b, ctx, false)
+	if w.text != "The turn's own answer." || !w.ok || w.polls != 1 || ctx.Err() != nil {
+		t.Fatalf("wait = (%q, %v) after %d polls and %s, want the turn's answer after one poll", w.text, w.ok, w.polls, w.took)
+	}
+	if logs.Len() != 0 {
+		t.Errorf("a turn with no cards logged on a restarting container:\n%s", logs.String())
+	}
+}
+
+// State (b), the session store's process gone while the container runs on:
+// the store refuses and the API server answers. A turn that filed no cards
+// ends at once with its own text, on one poll, however long the restart
+// window is. The store is marked down, and that is logged once: three such
+// turns leave one line, not three.
+func TestACardWaitForATurnWithoutCardsEndsAtOnceOnADeadStore(t *testing.T) {
+	fastCardPolls(t)
+	b, logs := storeBridge(refusingURL(t), answeringAPI(t))
+	b.cfg.CardWaitStoreRestart = time.Hour
+	for turn := range 3 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		w := runCardWait(t, b, ctx, false)
+		expired := ctx.Err() != nil
+		cancel()
+		if w.text != "The turn's own answer." || !w.ok || w.polls != 1 || expired {
+			t.Fatalf("turn %d: wait = (%q, %v) after %d polls and %s, want the turn's answer after one poll", turn, w.text, w.ok, w.polls, w.took)
+		}
+	}
+	if !b.storeDown.Load() {
+		t.Error("a store that refuses while the API server answers was not marked down")
+	}
+	if n := strings.Count(logs.String(), `"level":"WARN"`); n != 1 || !strings.Contains(logs.String(), "its process is gone") {
+		t.Errorf("%d warnings over three turns, want the one that the store is down:\n%s", n, logs.String())
+	}
+	if strings.Contains(logs.String(), "can't read the kanban board") || strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("a turn with no cards logged an unreadable board:\n%s", logs.String())
+	}
+}
+
+// State (c), a dead store under a turn that did file cards: the cards exist
+// and cannot be read. The wait gets no restart window, since nothing is
+// restarting; it counts kanbanMaxQueryFailures refused polls, in case the
+// store comes back, and ends with the turn's own text and its cards still
+// marked filed, which is what makes the terminal say they are pending.
+func TestACardWaitOnADeadStoreCountsItsPollsOutAndLeavesTheCardsPending(t *testing.T) {
+	fastCardPolls(t)
+	b, logs := storeBridge(refusingURL(t), answeringAPI(t))
+	b.cfg.CardWaitStoreRestart = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	w := runCardWait(t, b, ctx, true)
+	if w.text != "The turn's own answer." || !w.ok {
+		t.Fatalf("wait = (%q, %v), want the turn's answer", w.text, w.ok)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("the wait ran to its deadline (%s, %d polls): a dead store was given the restart window", w.took, w.polls)
+	}
+	if w.polls != kanbanMaxQueryFailures {
+		t.Fatalf("polls = %d, want %d: the bounded wait a store that may come back is given", w.polls, kanbanMaxQueryFailures)
+	}
+	if !w.filedAfter {
+		t.Error("the turn's cards are no longer marked filed, so its terminal would not say they are pending")
+	}
+	if !b.storeDown.Load() {
+		t.Error("the dead store was not marked down")
+	}
+	for _, want := range []string{"its process is gone", "the kanban board stayed unreadable"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("the log does not say %q:\n%s", want, logs.String())
+		}
+	}
+}
+
+// State (d), the store back mid-wait: a dead store that answers again inside
+// the bounded wait is read as if it had never gone, and the card that
+// settles is the task's answer.
+func TestACardWaitReadsAStoreThatComesBack(t *testing.T) {
+	fastCardPolls(t)
+	const refusedPolls = kanbanMaxQueryFailures / 2
+	readCardsWith(t, func(poll int) ([]kanbanCardRow, error) {
+		if poll <= refusedPolls {
+			return nil, errRefused()
+		}
+		return []kanbanCardRow{{ID: "t_1", Title: "Check prod-a", Status: "done", SessionID: "a2a-ctx-1", Result: "prod-a is healthy."}}, nil
+	})
+	_, url := startServer(t)
+	b := startAPIBridge(t, url, newAPIStub(t, nil), nil) // its API stub answers: the store alone is down
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	w := runCardWait(t, b, ctx, true)
+	if !w.ok || !strings.Contains(w.text, "prod-a is healthy.") || w.polls != refusedPolls+1 {
+		t.Fatalf("wait = (%q, %v) after %d polls, want the settled card's report on poll %d", w.text, w.ok, w.polls, refusedPolls+1)
+	}
+}
+
+// A poll the store answers clears the down mark, as any other session-store
+// request does, and says so once.
+func TestACardPollTheStoreAnswersClearsItsDownMark(t *testing.T) {
+	store := newCardsStore(t, http.StatusOK, `{"board":true,"cards":[]}`)
+	b, logs := storeBridge(store.srv.URL, "")
+	b.storeDown.Store(true)
+	for range 2 {
+		if _, err := b.readSessionKanbanCards(context.Background(), "a2a-ctx-1", 0, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.storeDown.Load() {
+		t.Error("the store answered and is still marked down")
+	}
+	if n := strings.Count(logs.String(), "the session store is answering again"); n != 1 {
+		t.Errorf("%d \"answering again\" lines over two polls, want one:\n%s", n, logs.String())
+	}
+}
+
+// The window is for one run of refusals: a container that answers again
+// starts it afresh. Two restarts, each inside the window but longer than it
 // together, do not end the wait, and the card that settles after them is the
 // task's answer.
 func TestACardWaitsRestartWindowBeginsAgainOnceTheStoreAnswers(t *testing.T) {
@@ -441,45 +636,74 @@ func TestACardWaitsRestartWindowBeginsAgainOnceTheStoreAnswers(t *testing.T) {
 		// polls, so a window that did not begin again would count it out.
 		secondOutage = 2 * time.Second
 	)
-	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	card := func(status, result string) []kanbanCardRow {
 		return []kanbanCardRow{{ID: "t_1", Title: "Check prod-a", Status: status, SessionID: "a2a-ctx-1", Result: result}}
 	}
 	start := time.Now()
-	prev := kanbanCardsReader
-	kanbanCardsReader = func(_ *Bridge, _ context.Context, _ string, _ int64, _ []string) ([]kanbanCardRow, error) {
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
 		switch at := time.Since(start); {
 		case at < firstOutage:
-			return nil, refused
+			return nil, errRefused()
 		case at < firstOutage+answering:
 			return card("running", ""), nil
 		case at < firstOutage+answering+secondOutage:
-			return nil, refused
+			return nil, errRefused()
 		default:
 			return card("done", "prod-a is healthy."), nil
 		}
-	}
-	t.Cleanup(func() { kanbanCardsReader = prev })
+	})
 
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), func(c *Config) { c.CardWaitStoreRestart = window })
+	// The container is restarting: the API server refuses along with the store.
+	b.cfg.APIURL = refusingURL(t) + "/v1/chat/completions"
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	text, ok, took := runCardWait(t, b, ctx)
-	if !ok || !strings.Contains(text, "prod-a is healthy.") {
-		t.Fatalf("wait = (%q, %v) after %s, want the settled card's report: the second outage was counted from the first one's start", text, ok, took)
+	w := runCardWait(t, b, ctx, true)
+	if !w.ok || !strings.Contains(w.text, "prod-a is healthy.") {
+		t.Fatalf("wait = (%q, %v) after %s, want the settled card's report: the second outage was counted from the first one's start", w.text, w.ok, w.took)
 	}
 }
 
-// The failed read's error carries the store's reason, not just its status.
-func TestAFailedBoardReadNamesItsCause(t *testing.T) {
+// No board, learned on a later poll because the first one was refused, ends
+// the wait at once and is not logged: the same ordinary answer as on a first
+// poll. Counted as a failed read it would hold the turn for
+// kanbanMaxQueryFailures polls and log an unreadable board.
+func TestACardWaitEndsOnALaterPollThatFindsNoBoard(t *testing.T) {
+	fastCardPolls(t)
+	readCardsWith(t, func(poll int) ([]kanbanCardRow, error) {
+		if poll == 1 {
+			return nil, errRefused()
+		}
+		return nil, errKanbanNoBoard
+	})
+	b, logs := storeBridge(refusingURL(t), refusingURL(t)+"/v1/chat/completions")
+	b.cfg.CardWaitStoreRestart = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	w := runCardWait(t, b, ctx, true)
+	if w.text != "The turn's own answer." || !w.ok || w.polls != 2 || ctx.Err() != nil {
+		t.Fatalf("wait = (%q, %v) after %d polls and %s, want the turn's answer on the second poll", w.text, w.ok, w.polls, w.took)
+	}
+	if strings.Contains(logs.String(), `"level":"WARN"`) || strings.Contains(logs.String(), `"level":"ERROR"`) {
+		t.Errorf("an absent board was logged above info:\n%s", logs.String())
+	}
+}
+
+// A board the store cannot read is a failed poll that carries the store's
+// status and its fixed text. The cause stays in the agent container's log:
+// the text of the exception does not reach the bridge.
+func TestAFailedBoardReadCarriesTheStoresAnswerNotItsException(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "kanban.db")
 	if err := os.WriteFile(db, []byte(strings.Repeat("not a sqlite database\n", 16)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_, err := queryFixtureCards(t, context.Background(), db, "a2a-ctx-1", 0, nil)
-	if err == nil || !strings.Contains(err.Error(), "not a database") {
-		t.Fatalf("err = %v, want the query's reason (file is not a database)", err)
+	if err == nil || errors.Is(err, errKanbanNoBoard) || !strings.Contains(err.Error(), "HTTP 503") || !strings.Contains(err.Error(), "the kanban board could not be read") {
+		t.Fatalf("err = %v, want a failed poll with the store's 503 and its text", err)
+	}
+	if strings.Contains(err.Error(), "not a database") || strings.Contains(err.Error(), db) {
+		t.Fatalf("err = %v, which carries the store's exception text", err)
 	}
 }
 

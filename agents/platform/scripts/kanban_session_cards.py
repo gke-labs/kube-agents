@@ -24,12 +24,16 @@ read-only (``open_board``).
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # A card in one of these states has ended or is waiting on a person. The
 # wildcard poll keeps an unsettled card whatever its age.
@@ -56,6 +60,25 @@ ABSENT_COLUMN_SQL = "''"
 STATUS_OK = 200
 STATUS_BAD_REQUEST = 400
 STATUS_UNREADABLE = 503
+# What a request may carry. The bridge names a session ``a2a-`` plus a context
+# id of at most 128 characters (a2a/hermes-bridge/api.go), tracks at most the
+# cards one turn filed, and Hermes's card ids are a dozen characters; these
+# are well above each, and stop a request from binding megabytes into a query.
+MAX_SESSION_ID_CHARS = 256
+MAX_TRACKED_IDS = 2048
+MAX_CARD_ID_CHARS = 128
+# The answers' fixed texts. An unreadable board's cause is logged here, in the
+# agent container, and never put in the answer: the text of an exception can
+# carry a path or a row's content, and the answer leaves this process.
+DETAIL_NOT_AN_OBJECT = "the request must be a JSON object"
+DETAIL_SESSION_REQUIRED = "session_id is required"
+DETAIL_SESSION_TOO_LONG = f"session_id is longer than {MAX_SESSION_ID_CHARS} characters"
+DETAIL_ONE_SESSION = "session_id must name one session"
+DETAIL_TRACKED = (
+    f"tracked must be a list of at most {MAX_TRACKED_IDS} card ids of at most {MAX_CARD_ID_CHARS} characters each"
+)
+DETAIL_SINCE = "since must be epoch seconds: a finite number that is not negative"
+DETAIL_UNREADABLE = "the kanban board could not be read; the agent container's log has the cause"
 
 
 def open_board(path: str) -> sqlite3.Connection:
@@ -208,6 +231,24 @@ def session_cards(
     return out
 
 
+def _since_seconds(value: Any) -> float | None:
+    """``since`` as epoch seconds, 0 when the request names none, or None when
+    it is not one: not a number, a boolean, not finite, or negative. A NaN
+    would bind as NULL and an infinity would match no row, and either would
+    answer a readable board with none of the session's new cards on it."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        since = float(value)
+    except OverflowError:  # an integer past what a float holds
+        return None
+    if not math.isfinite(since) or since < 0:
+        return None
+    return since
+
+
 def answer(board_path: str, body: Any, allow_all_sessions: bool = False) -> tuple[int, dict[str, Any]]:
     """The endpoint's answer to one poll: an HTTP status and its JSON body.
 
@@ -216,35 +257,44 @@ def answer(board_path: str, body: Any, allow_all_sessions: bool = False) -> tupl
     wait already follows. ``STATUS_OK`` carries ``{"board", "cards"}``:
     ``board`` is false, with no cards, while no board file exists yet, and the
     bridge then ends its wait at once, as it did when it found no
-    ``kanban.db``. Any other status carries ``{"detail"}``. A request that
-    cannot be read is ``STATUS_BAD_REQUEST``. A board that cannot be read, or
-    cards that cannot be written as JSON, is ``STATUS_UNREADABLE``, never an
-    empty list: the bridge counts the failed poll rather than reading a board
-    with no cards on it.
+    ``kanban.db``. Any other status carries ``{"detail"}``, one of the fixed
+    texts above. A request that cannot be read is ``STATUS_BAD_REQUEST``. A
+    board that cannot be read, or cards that cannot be written as JSON, is
+    ``STATUS_UNREADABLE``, never an empty list: the bridge counts the failed
+    poll rather than reading a board with no cards on it. Its cause is logged
+    and not answered.
 
     ``ALL_SESSIONS`` is refused unless ``allow_all_sessions``: no caller of
     the endpoint reads every session's cards, so the route does not offer it.
     """
     if not isinstance(body, dict):
-        return STATUS_BAD_REQUEST, {"detail": "the request must be a JSON object"}
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_NOT_AN_OBJECT}
     session_id = body.get("session_id")
     if not isinstance(session_id, str) or not session_id:
-        return STATUS_BAD_REQUEST, {"detail": "session_id is required"}
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_SESSION_REQUIRED}
+    if len(session_id) > MAX_SESSION_ID_CHARS:
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_SESSION_TOO_LONG}
     if session_id == ALL_SESSIONS and not allow_all_sessions:
-        return STATUS_BAD_REQUEST, {"detail": "session_id must name one session"}
-    tracked = body.get("tracked") or []
-    if not isinstance(tracked, list) or not all(isinstance(t, str) for t in tracked):
-        return STATUS_BAD_REQUEST, {"detail": "tracked must be a list of card ids"}
-    try:
-        since = float(body.get("since") or 0)
-    except (TypeError, ValueError):
-        return STATUS_BAD_REQUEST, {"detail": "since must be epoch seconds"}
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_ONE_SESSION}
+    tracked = body.get("tracked")
+    if tracked is None:
+        tracked = []
+    if (
+        not isinstance(tracked, list)
+        or len(tracked) > MAX_TRACKED_IDS
+        or not all(isinstance(t, str) and len(t) <= MAX_CARD_ID_CHARS for t in tracked)
+    ):
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_TRACKED}
+    since = _since_seconds(body.get("since"))
+    if since is None:
+        return STATUS_BAD_REQUEST, {"detail": DETAIL_SINCE}
     if not os.path.isfile(board_path):
         return STATUS_OK, {"board": False, "cards": []}
     try:
         with closing(open_board(board_path)) as conn:
             cards = session_cards(conn, session_id, since, tracked)
         json.dumps(cards)
-    except Exception as exc:  # noqa: BLE001 - a board that cannot be read is unreadable, whatever raised
-        return STATUS_UNREADABLE, {"detail": f"the kanban board could not be read: {exc}"}
+    except Exception:  # noqa: BLE001 - a board that cannot be read is unreadable, whatever raised
+        logger.warning("the kanban board could not be read for a card wait", exc_info=True)
+        return STATUS_UNREADABLE, {"detail": DETAIL_UNREADABLE}
     return STATUS_OK, {"board": True, "cards": cards}

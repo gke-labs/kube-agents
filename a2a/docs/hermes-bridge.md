@@ -656,14 +656,33 @@ MCP or A2A-door turn ends with its own text at once. The bridge logs that once, 
 level, naming the variable ("the card wait is off"). A declared bridge that relied on the old
 read has to be given the key before it moves to this image.
 
-A restart of the agent container takes the session-kv server down with it, and the cards'
-workers too. The wait rides that out: refused connections are not failed polls for 16 minutes
-from the first one (`DefaultCardWaitStoreRestart`), the 905 seconds the operator's startup
-probe allows that container to start plus a minute, and the window begins again whenever the
-server answers. A server still refusing after it is counted like an unreadable board: thirty
-more polls, and the turn ends with its own text. The task's deadline, a cancel and a shutdown
-end the wait sooner, as before. The read of `kanban.db` had no such limit, since it did not
-depend on the server.
+What the wait does when the session-kv server refuses a poll depends on two things: whether
+the turn filed cards, and whether the agent's API server refuses too, which is how the
+bridge's other session-kv calls tell a restarting container from a dead process (`storeDo`).
+
+- **The turn filed no cards.** It ends at once with its own text, whatever the server's state.
+  There is nothing on the board to wait for, and the read of `kanban.db` would have found
+  none and returned at once.
+- **Both refuse: the agent container is restarting**, and the cards' workers with it. For a
+  turn that filed cards the wait rides it out: refused polls are not failed polls for 16
+  minutes from the first one (`DefaultCardWaitStoreRestart`), the 905 seconds the operator's
+  startup probe allows that container to start plus a minute, and the window begins again
+  whenever the server answers. A container still refusing after it is counted like an
+  unreadable board: thirty more polls, and the turn ends with its own text.
+- **Only session-kv refuses: its process is gone and the container runs on.** Nothing is
+  restarting, so there is no window. The bridge marks the store down, as `storeDo` does, and
+  logs that once, not per turn. A turn that filed cards gets the thirty polls an unreadable
+  board gets, half a minute for the server to answer again, and then ends with its own text
+  and its cards still marked pending in the terminal (`handoff: cards`). The cards exist and
+  their workers are running; the bridge cannot read them. The old read of the file could.
+- **The server answers again mid-wait.** The failed polls are forgotten, the down mark is
+  cleared, and the wait reads the cards as if the server had never gone.
+
+A board the server cannot read (a corrupt file, a schema it does not know) is a 503 with a
+fixed text. The cause is in the agent container's log, not in the bridge's: the exception's
+text does not leave that container. A poll that finds no board, on the first poll or a later
+one, ends the wait at once and is not logged. The task's deadline, a cancel and a shutdown
+end the wait sooner in every case, as before.
 
 With the release `platform-agent` image by tag and no override, the bridge takes the agent's
 tag and the two move in one roll, so there is no window. Otherwise move the agent image first,

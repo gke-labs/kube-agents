@@ -290,11 +290,16 @@ class SessionCardsRouteTest(_BoardCase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json(), {"board": False, "cards": []})
 
-    def test_an_unreadable_board_is_a_503(self):
+    def test_an_unreadable_board_is_a_503_whose_cause_is_logged_not_answered(self):
         self.board.write_bytes(NOT_A_DATABASE)
-        resp = self.post(session_id=SESSION, since=SINCE)
+        with self.assertLogs(kanban_session_cards.logger, level="WARNING") as logged:
+            resp = self.post(session_id=SESSION, since=SINCE)
         self.assertEqual(resp.status_code, 503, resp.text)
-        self.assertIn("could not be read", resp.json()["detail"])
+        # The answer is the module's fixed text: nothing of the exception leaves the pod.
+        self.assertEqual(resp.json(), {"detail": kanban_session_cards.DETAIL_UNREADABLE})
+        self.assertNotIn("not a database", resp.text)
+        self.assertNotIn(str(self.board), resp.text)
+        self.assertIn("file is not a database", "\n".join(logged.output))
 
     def test_a_board_without_a_tasks_table_is_a_503(self):
         self.build("CREATE TABLE other (id TEXT);")
@@ -333,8 +338,13 @@ class SessionCardsRouteTest(_BoardCase):
         for body in (
             {"session_id": SESSION, "since": SINCE, "tracked": ["t_x"]},
             {"session_id": ""},
+            {"session_id": "a" * (kanban_session_cards.MAX_SESSION_ID_CHARS + 1)},
+            {"session_id": kanban_session_cards.ALL_SESSIONS},
             {"session_id": SESSION, "tracked": "t_a"},
+            {"session_id": SESSION, "tracked": ["t" * (kanban_session_cards.MAX_CARD_ID_CHARS + 1)]},
             {"session_id": SESSION, "since": "soon"},
+            {"session_id": SESSION, "since": -1},
+            {"session_id": SESSION, "since": True},
         ):
             status, payload = kanban_session_cards.answer(str(self.board), body)
             resp = self.client.post(ROUTE, json=body)
@@ -345,6 +355,80 @@ class SessionCardsRouteTest(_BoardCase):
         resp = self.client.post(ROUTE, json={"session_id": SESSION})
         self.assertEqual((resp.status_code, resp.json()), (status, {"detail": payload["detail"]}))
         self.assertEqual(status, kanban_session_cards.STATUS_UNREADABLE)
+
+    def test_a_since_that_is_not_a_finite_non_negative_number_is_refused(self):
+        """A NaN binds as NULL and an infinity matches no row: either would answer a
+        readable board without the session's new cards, so neither is read."""
+        conn = self.build()
+        _card(conn, "t_a", "done")
+        conn.commit()
+        for since in ("nan", "inf", "-inf", "Infinity", "soon", "1800000000", float("nan"), float("inf"),
+                      float("-inf"), -1, -0.5, True, [SINCE], {"at": SINCE}, 10**400):
+            with self.subTest(since=since):
+                status, payload = kanban_session_cards.answer(str(self.board), {"session_id": SESSION, "since": since})
+                self.assertEqual((status, payload), (400, {"detail": kanban_session_cards.DETAIL_SINCE}))
+        # The bare tokens a JSON decoder lets through, as the route receives them.
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                resp = self.client.post(
+                    ROUTE,
+                    content=f'{{"session_id": "{SESSION}", "since": {token}}}',
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(resp.status_code, 400, resp.text)
+                self.assertEqual(resp.json(), {"detail": kanban_session_cards.DETAIL_SINCE})
+        # What the bridge sends, and no since at all, are read.
+        for since in (SINCE, float(SINCE), 0, None):
+            with self.subTest(read=since):
+                status, payload = kanban_session_cards.answer(str(self.board), {"session_id": SESSION, "since": since})
+                self.assertEqual((status, [card["id"] for card in payload["cards"]]), (200, ["t_a"]))
+        self.assertEqual(self.post(session_id=SESSION).status_code, 200)
+
+    def test_a_session_id_or_tracked_list_out_of_bounds_is_refused(self):
+        self.build()
+        answer = kanban_session_cards.answer
+        board = str(self.board)
+        long_session = "a" * (kanban_session_cards.MAX_SESSION_ID_CHARS + 1)
+        self.assertEqual(
+            answer(board, {"session_id": long_session}), (400, {"detail": kanban_session_cards.DETAIL_SESSION_TOO_LONG})
+        )
+        self.assertEqual(answer(board, {"session_id": long_session[:-1]})[0], 200)
+        for session_id in (None, "", 7, ["a2a-ctx-1"], True):
+            with self.subTest(session_id=session_id):
+                self.assertEqual(
+                    answer(board, {"session_id": session_id}),
+                    (400, {"detail": kanban_session_cards.DETAIL_SESSION_REQUIRED}),
+                )
+        too_many = ["t_1"] * (kanban_session_cards.MAX_TRACKED_IDS + 1)
+        too_long = ["t" * (kanban_session_cards.MAX_CARD_ID_CHARS + 1)]
+        for tracked in ("t_a", {"t_a": 1}, [1], [None], [["t_a"]], too_many, too_long, 0, False):
+            with self.subTest(tracked=str(tracked)[:40]):
+                self.assertEqual(
+                    answer(board, {"session_id": SESSION, "tracked": tracked}),
+                    (400, {"detail": kanban_session_cards.DETAIL_TRACKED}),
+                )
+        for tracked in (None, [], too_many[:-1], [too_long[0][:-1]], [""]):
+            with self.subTest(read=str(tracked)[:40]):
+                self.assertEqual(answer(board, {"session_id": SESSION, "tracked": tracked})[0], 200)
+        resp = self.post(session_id=SESSION, tracked=too_many)
+        self.assertEqual((resp.status_code, resp.json()), (400, {"detail": kanban_session_cards.DETAIL_TRACKED}))
+
+    def test_a_run_table_whose_columns_cannot_be_read_still_answers_the_cards(self):
+        conn = self.build()
+        _card(conn, "t_a", "done", result="kept")
+        _run(conn, "t_a", summary="from the run", worker="w-1")
+        conn.commit()
+        real = kanban_session_cards._columns
+
+        def columns(conn, table):
+            if table == "task_runs":
+                raise sqlite3.OperationalError("database disk image is malformed")
+            return real(conn, table)
+
+        with patch.object(kanban_session_cards, "_columns", columns):
+            cards = self.read()
+        self.assertEqual([(card["id"], card["result"]) for card in cards], [("t_a", "kept")])
+        self.assertNotIn("worker_session_id", cards[0])
 
     def test_a_request_that_is_not_an_object_is_refused_by_the_module(self):
         self.assertEqual(kanban_session_cards.answer(str(self.board), ["a2a-ctx-1"])[0], 400)

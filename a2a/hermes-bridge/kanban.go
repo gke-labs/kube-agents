@@ -742,6 +742,9 @@ func (b *Bridge) readSessionKanbanCards(ctx context.Context, sessionID string, s
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if b.storeDown.Swap(false) {
+		b.cfg.Logger.Info("the session store is answering again")
+	}
 	switch {
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
 		return nil, errKanbanReadUnsupported
@@ -768,6 +771,60 @@ func (b *Bridge) readSessionKanbanCards(ctx context.Context, sessionID string, s
 	return answer.Cards, nil
 }
 
+// refusedPoll is what the card wait does with a poll the session store
+// refused (refusedStorePoll).
+type refusedPoll int
+
+const (
+	// refusedEndsWait: nothing to wait for, or no way to know; the turn ends
+	// with its own text now.
+	refusedEndsWait refusedPoll = iota
+	// refusedTolerated: the agent container is restarting; the poll is not
+	// a failed read and the wait goes on.
+	refusedTolerated
+	// refusedCounted: a failed read like any other, against
+	// kanbanMaxQueryFailures.
+	refusedCounted
+)
+
+// refusedStorePoll decides a poll the session store refused, by the two
+// facts that tell the cases apart.
+//
+// Whether the turn filed cards (filed). A turn that filed none has nothing
+// on the board to wait for, and the read of kanban.db this poll replaced
+// would have found none and returned at once: it ends now, whatever the
+// store's state, rather than hold a finished answer on a store that cannot
+// tell it so.
+//
+// Whether the API server refuses too, storeDo's test for the same question
+// (apiServerRefusing). Both refusing is the agent container restarting: the
+// store is coming back, and the cards' workers with it, so the refusals are
+// tolerated for Config.CardWaitStoreRestart from the first in a row (since),
+// and counted after it. The store refusing alone is its process gone while
+// the container runs on: nothing restarts it, so no window is given. It is
+// marked down on the bridge (storeDown, which storeDo reads and sets too),
+// logged once at that change and not per turn, and the refusals are counted:
+// a turn that filed cards gets kanbanMaxQueryFailures polls, half a minute,
+// for the store to answer again, then ends with its own text and its cards
+// still marked pending.
+func (b *Bridge) refusedStorePoll(since *time.Time, filed bool) refusedPoll {
+	restarting := b.apiServerRefusing()
+	if restarting {
+		// As storeDo: a store marked down whose container is now restarting
+		// is coming back, not dead.
+		b.storeDown.Store(false)
+	} else if !b.storeDown.Swap(true) {
+		b.cfg.Logger.Warn("the session store refuses connections while the agent's API server answers: its process is gone and the container is not restarting. Card waits end early and other session-store requests try once, until it answers again")
+	}
+	if !filed {
+		return refusedEndsWait
+	}
+	if restarting && b.storeRestartTolerated(since) {
+		return refusedTolerated
+	}
+	return refusedCounted
+}
+
 // storeRestartTolerated reports whether a refused poll is still inside the
 // window a restarting agent container is given (Config.CardWaitStoreRestart,
 // from the first refusal in a row, which it records in since), logging the
@@ -776,7 +833,7 @@ func (b *Bridge) readSessionKanbanCards(ctx context.Context, sessionID string, s
 func (b *Bridge) storeRestartTolerated(since *time.Time) bool {
 	if since.IsZero() {
 		*since = time.Now()
-		b.cfg.Logger.Warn("the session store refuses connections, so the kanban board can't be read; still waiting on the turn's cards while the agent container restarts",
+		b.cfg.Logger.Info("the session store refuses connections and so does the agent's API server: the agent container is restarting. Still waiting on the turn's cards",
 			"window", b.cfg.CardWaitStoreRestart)
 	}
 	return time.Since(*since) < b.cfg.CardWaitStoreRestart
@@ -863,7 +920,13 @@ poll:
 			cards, err = kanbanCardsReader(b, taskCtx, sessionID, turnStartUnix, trackedIDs)
 		}
 		firstPoll = false
-		if !errors.Is(err, syscall.ECONNREFUSED) {
+		// A poll the store refused, while the task is still wanted, is
+		// decided once here (refusedStorePoll) and acted on below.
+		refused := errors.Is(err, syscall.ECONNREFUSED) && taskCtx.Err() == nil
+		var onRefused refusedPoll
+		if refused {
+			onRefused = b.refusedStorePoll(&refusedSince, filedCards())
+		} else {
 			refusedSince = time.Time{}
 		}
 		if err == nil {
@@ -992,11 +1055,18 @@ poll:
 			}
 			endCanceled(taskCtx.Err())
 			return "", false
+		} else if errors.Is(err, errKanbanNoBoard) {
+			// No board, learned on a later poll because the first one failed:
+			// the same answer as on the first, and as ordinary. Nothing to
+			// wait on, nothing to log.
+			break
 		} else if errors.Is(err, errKanbanReadUnsupported) {
 			b.cfg.Logger.Error("the agent container is older than this bridge and cannot answer the card wait; the turn ends without waiting on its cards. Upgrade the agent image to the bridge's release",
 				"task", run.origin.TaskID, "err", err)
 			break
-		} else if errors.Is(err, syscall.ECONNREFUSED) && b.storeRestartTolerated(&refusedSince) {
+		} else if refused && onRefused == refusedEndsWait {
+			break
+		} else if refused && onRefused == refusedTolerated {
 			// The agent container is restarting, and the session store with
 			// it. The cards' workers restart with that container, so the
 			// wait goes on, for as long as that container is allowed to take
