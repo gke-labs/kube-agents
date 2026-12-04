@@ -1456,14 +1456,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 
@@ -1495,6 +1496,21 @@ everyone but the operator's ServiceAccount from making or unmaking a built-in
 `AgentSchedule`. Nobody else may set, change or remove its
 `kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
+
+Another, `kube-agents-agentschedule-creator`, is generated from
+`k8s-operator/config/admission/agentschedule-creator-policy.yaml`. A user
+`AgentSchedule` runs at its creator's tier, named by its
+`kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations,
+so the policy keeps everyone but the operator's ServiceAccount from setting or
+changing them, or the `kubeagents.x-k8s.io/created-under-policy` annotation that
+names the policy a creator was written under (the operator admits a creator only
+when it names the live policy's uid). Anyone else's change to a schedule's spec (except `spec.suspend`)
+must remove them. Where it is rendered, the chart also sets
+`A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
+policy and its binding each time it reconciles a user schedule, and admits none
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
+Kubernetes 1.29 every user schedule reads `Accepted=False`
+(`CreatorPolicyMissing`).
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
@@ -1793,6 +1809,37 @@ enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary` built-in on it daily, a shadow run that keeps its report
 in the report store and posts nothing. Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
+
+`profiles.custom` is a list of profiles of your own, rendered when
+`platformAgent.enabled` is set, like the built-ins. Each entry renders one
+`AgentProfile` named by its `name`. It takes `name`, `description` and
+`persona.image`, and optionally `harness.{image,model,maxTurns}`, `allowedTiers` (`read`,
+`unattended` or both; `read` by default), `parameters`, `lifecycle`,
+`concurrency` and `resources`; `values.yaml` shows the defaults.
+
+```yaml
+profiles:
+  custom:
+    - name: finops
+      description: Answers cost questions from billing and usage data.
+      persona:
+        image: registry.example/personas/finops:1.0
+```
+
+`persona.image` is your image's full reference, with a tag or a digest (a bare
+repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
+holds the chart's images and not yours. `harness.image` is the chart's worker,
+as `{repository, tag}`, and follows the mirror and the chart's tag.
+`parameters` repeats the list the persona image declares, in its order. The
+design has the worker refuse a task when the profile's list and the persona's
+differ; nothing checks a custom profile's list for you.
+
+The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
+`tse`, `cluster`, `fleet-audit`, `platform` or `session`. An entry takes no
+other field of the spec, such as a ServiceAccount of its own, topic grants,
+tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
+resource; a profile that needs one is an `AgentProfile` manifest applied
+beside the release (`k8s-operator/examples/`).
 
 ## Uninstalling
 

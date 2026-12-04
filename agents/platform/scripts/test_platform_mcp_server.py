@@ -689,6 +689,17 @@ class TestCcPodDiagnostics(unittest.TestCase):
 
 class TestAuditLogSearcher(unittest.TestCase):
 
+    @patch('platform_mcp_server.subprocess.run')
+    def test_a_cluster_named_with_the_time_word_keeps_the_seven_day_window(self, mock_run):
+        """gcloud adds no --freshness bound to a filter that holds the word
+        timestamp, and the cluster's name is in this filter."""
+        mock_response = MagicMock()
+        mock_response.stdout = "[]"
+        mock_run.return_value = mock_response
+        audit_log_searcher("my-project", "prod-timestamp-authority", "us-central1")
+        args, _ = mock_run.call_args
+        self.assertTrue(args[0][3].startswith('timestamp>="'), args[0][3])
+
     @patch('platform_mcp_server.get_project_id')
     @patch('platform_mcp_server.subprocess.run')
     def test_audit_log_searcher_success(self, mock_run, mock_get_pid):

@@ -29,9 +29,32 @@ name: Notify on Flaky Check
 # green re-run that is re-run again and fails, which the sweep does not see
 # while the run's latest attempt is red (the script's docstring has the rest).
 #
+# The numbers of the issues it has written travel from one run to the next
+# in the Actions cache. The issue list is not current after a write: on
+# 2026-12-02 it did not show the tracker its own issues for about 95 minutes
+# and six sweeps each opened a new issue for the same two runs (#7972). A
+# read of one issue by number is current, so each run restores the index
+# file, the script reads the indexed issues by number, and the run saves the
+# file again when it changed. A cache entry cannot be overwritten, so each
+# save has a key of its own and the restore takes the most recent entry
+# under the prefix. With no entry in the cache the index is empty: the script
+# then trusts the list, as it did before the index, and the list's issues
+# start the next file. A restore can also fail with an entry there (the cache
+# service refuses the download, or the segment timeout below cuts it short).
+# The file such a run would save is thinner than the entry it did not get,
+# and as the newest entry it would be restored from then on. So a run that
+# finds no file asks the cache API whether an entry exists for its branch,
+# and when one does it writes no file and the save step has nothing to save.
+# What that run opens is in no index until a later run's list shows it. If
+# the question fails, or its answer is not a count, the run saves nothing;
+# if GitHub refuses it, the run warns and saves as a first run would. An entry that can never be
+# restored (saved for another `path`) stops every save until it is deleted
+# or, unread for seven days, evicted.
+#
 # No setup: it writes with the workflow's own GITHUB_TOKEN and creates the
-# label the first time it needs one. Issues opened with GITHUB_TOKEN do not
-# trigger further workflows, so this cannot start a loop.
+# label the first time it needs one; the cache needs no permission and no
+# first entry. Issues opened with GITHUB_TOKEN do not trigger further
+# workflows, so this cannot start a loop.
 
 on:
   schedule:
@@ -55,15 +78,49 @@ on:
 # A dispatch with a `run_id` is the one record no sweep will redo, so it
 # gets a group of its own rather than a place in the sweeps' queue, where the
 # next sweep would cancel it. It writes through the same path, which lists
-# the issue before writing. The issue list can trail a write by seconds, so
-# a second process that lists within seconds of another opening an issue for
-# the same fingerprint (a dispatch beside a sweep, or a waiting sweep that
-# starts as one ends) can open a second one; close that one as a duplicate.
+# the issue before writing.
+#
+# The issue list can trail a write, by seconds or by more than an hour. One
+# sweep after another is covered by the index: the later one restores the
+# file the earlier one saved. A dispatch beside a sweep is not. Each restored
+# the index before the other saved, so neither reads the other's new issue
+# by number, and if the list does not show it either, both can open an issue
+# for one fingerprint; close the second as a duplicate. The two also save an
+# entry each, and the next run restores the later one, which lacks the issue
+# the other opened. Every run adds the tracker's issues the list shows to
+# its index, so that issue returns with the first run whose list shows it;
+# until then a run can open a second issue for it.
+#
+# A dispatch from a branch other than the default one. The cache looks in
+# the run's own branch first and in the default branch only when that branch
+# holds no entry under the prefix. So the first such dispatch restores the
+# default branch's index. If it writes (`dry_run` off) and its index changed,
+# it saves an entry to its own branch, which no sweep restores. From then on
+# every dispatch from that branch, dry runs included, restores that branch's
+# newest entry and not the sweeps' index: it does not know the issues the
+# sweeps opened since, and a writing one can open a second issue for one of
+# them while the list trails. Dispatch a run that writes from the default
+# branch; to try a branch again against the current index, delete the
+# branch's `flaky-check-index-` entries first (seven days unread evicts them
+# too).
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.run_id || 'sweep' }}
   cancel-in-progress: false
 
 permissions: {}
+
+env:
+  # Cap @actions/cache's wait on one cache segment so a restore the service
+  # refuses costs a step about a minute, not the default ten. The rule, the
+  # trade-off and the test that holds it: .agents/rules/github_actions.md,
+  # "Cap the Actions cache segment download wait".
+  SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+  # Where the script keeps the index (`--index-file`), relative to the
+  # checkout; the cache steps below name the same file.
+  FLAKY_CHECK_INDEX_FILE: flaky-check-index/index.json
+  # The key prefix the index is saved under. The script asks the cache API
+  # for it when it finds no file (the header says why).
+  FLAKY_CHECK_INDEX_CACHE_PREFIX: flaky-check-index-
 
 jobs:
   notify:
@@ -75,10 +132,12 @@ jobs:
     runs-on: ubuntu-latest
     # No pull-requests scope: the pull request is found by listing pulls,
     # which needs no permission on a public repository. On a private one
-    # this would need `pull-requests: read`.
+    # this would need `pull-requests: read`. The cache steps use the
+    # runner's own cache credential, not a `GITHUB_TOKEN` permission; a
+    # `schedule` or `workflow_dispatch` run may save to its branch's cache.
     permissions:
       contents: read # check out the script
-      actions: read # list workflows and runs, read every attempt, the failed attempts' jobs, and their logs
+      actions: read # list workflows and runs, read every attempt, the failed attempts' jobs, and their logs; ask whether the cache holds an index entry
       issues: write # open and update the tracking issue, and its label
     steps:
       # The default branch on a schedule; a dispatch checks out the ref it was
@@ -93,6 +152,25 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      # The key never matches: every entry is saved under its own run and
+      # attempt. `restore-keys` then takes the most recently created entry
+      # under the prefix. A miss leaves no file, which the script reads as an
+      # empty index.
+      - name: Restore the index of tracker issues
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FLAKY_CHECK_INDEX_FILE }}
+          key: ${{ env.FLAKY_CHECK_INDEX_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ env.FLAKY_CHECK_INDEX_CACHE_PREFIX }}
+
+      # What the file held before the script ran, so the save below can tell
+      # a run that changed nothing. Empty when nothing was restored.
+      - name: Note the restored index
+        id: restored
+        env:
+          DIGEST: ${{ hashFiles(env.FLAKY_CHECK_INDEX_FILE) }}
+        run: echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       # `FLAKY_CHECK_ANNOTATE` turns a read left to the next sweep into a
       # warning annotation on this job; the script's unit tests run without it.
@@ -127,3 +205,21 @@ jobs:
           else
             python3 scripts/notify_flaky_check.py --run-id "$RUN_ID"
           fi
+
+      # After a failed script step too: the script writes the file after each
+      # issue it opens or updates, and those numbers are what the next run
+      # needs most. Not on a dry run, which leaves the file alone; not when
+      # there is no file, which is a run with no issue to index or one whose
+      # restore failed (the header); and not when the file is as it was
+      # restored: a quiet sweep adds no entry, and the restore every fifteen
+      # minutes keeps the latest one from eviction.
+      - name: Save the index of tracker issues
+        if: >-
+          always()
+          && inputs.dry_run != true
+          && hashFiles(env.FLAKY_CHECK_INDEX_FILE) != ''
+          && hashFiles(env.FLAKY_CHECK_INDEX_FILE) != steps.restored.outputs.digest
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FLAKY_CHECK_INDEX_FILE }}
+          key: ${{ env.FLAKY_CHECK_INDEX_CACHE_PREFIX }}${{ github.run_id }}-${{ github.run_attempt }}

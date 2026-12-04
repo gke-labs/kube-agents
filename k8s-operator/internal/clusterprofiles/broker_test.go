@@ -17,6 +17,7 @@ package clusterprofiles
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -600,4 +601,141 @@ func TestDescribeClusterPrefersTheStub(t *testing.T) {
 	if requests, _ := fb.seen(); len(requests) != 0 {
 		t.Errorf("the stubbed describe reached the broker: %v", requests)
 	}
+}
+
+func TestBrokerSharedHTTPClientAndServiceIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	tokA := filepath.Join(dir, "token-a")
+	tokB := filepath.Join(dir, "token-b")
+	writeToken(t, tokA, "token-a")
+	writeToken(t, tokB, "token-b")
+
+	b1 := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA}
+	b1Copy := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA, UniverseDomain: DefaultUniverseDomain}
+	bDiffToken := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokB}
+	bDiffURL := &Broker{URL: "http://broker-b.internal:8765", TokenFile: tokA}
+	bDiffUniverse := &Broker{URL: "http://broker-a.internal:8765", TokenFile: tokA, UniverseDomain: "universe.example.test"}
+
+	hc1 := b1.HTTPClient()
+	hc1Copy := b1Copy.HTTPClient()
+	if hc1 == hc1Copy {
+		t.Fatal("HTTPClient() returned the same mutable *http.Client pointer; want fresh clients")
+	}
+	hc1.Timeout = 1
+	if hc1Copy.Timeout != 0 {
+		t.Fatal("mutating Timeout on one Broker.HTTPClient() affected another")
+	}
+
+	svc1, err := sharedBrokerContainerService(ctx, b1)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(b1): %v", err)
+	}
+	svc1Copy, err := sharedBrokerContainerService(ctx, b1Copy)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(b1Copy): %v", err)
+	}
+	if svc1 != svc1Copy {
+		t.Fatalf("equivalent brokers did not share *container.Service: %p vs %p", svc1, svc1Copy)
+	}
+
+	for name, other := range map[string]*Broker{
+		"TokenFile":      bDiffToken,
+		"URL":            bDiffURL,
+		"UniverseDomain": bDiffUniverse,
+	} {
+		otherSvc, err := sharedBrokerContainerService(ctx, other)
+		if err != nil {
+			t.Fatalf("sharedBrokerContainerService(%s): %v", name, err)
+		}
+		if otherSvc == svc1 {
+			t.Fatalf("broker differing in %s shared *container.Service with baseline", name)
+		}
+	}
+
+	// Swapping http.DefaultTransport must invalidate the service cache for the
+	// new base transport.
+	origDefault := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = origDefault })
+
+	replacement := origDefault.(*http.Transport).Clone()
+	http.DefaultTransport = replacement
+
+	hcAfterSwap := b1.HTTPClient()
+	if tr, ok := hcAfterSwap.Transport.(*bearerFileTransport); !ok || tr.base != replacement {
+		t.Fatalf("broker HTTPClient transport base after swap = %T (%v); want replacement *http.Transport", hcAfterSwap.Transport, ok)
+	}
+	svcAfterSwap, err := sharedBrokerContainerService(ctx, b1)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService after swap: %v", err)
+	}
+	if svcAfterSwap == svc1 {
+		t.Fatal("swapping http.DefaultTransport returned a stale cached *container.Service")
+	}
+
+	// Non-*http.Transport DefaultTransport must bypass the cache cleanly and
+	// route requests through the replacement RoundTripper.
+	_, liveBroker := newFakeBroker(t)
+	var called int
+	http.DefaultTransport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		called++
+		return origDefault.RoundTrip(r)
+	})
+	svcCustom1, err := sharedBrokerContainerService(ctx, liveBroker)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(custom 1): %v", err)
+	}
+	svcCustom2, err := sharedBrokerContainerService(ctx, liveBroker)
+	if err != nil {
+		t.Fatalf("sharedBrokerContainerService(custom 2): %v", err)
+	}
+	if svcCustom1 == svcCustom2 || svcCustom1 == svc1 || svcCustom1 == svcAfterSwap {
+		t.Fatal("non-*http.Transport DefaultTransport returned a cached *container.Service")
+	}
+	if _, err := liveBroker.describeCluster(ctx, Identity{Project: "p", Location: "us-central1", Cluster: "c"}); err != nil {
+		t.Fatalf("describeCluster through custom DefaultTransport: %v", err)
+	}
+	if called == 0 {
+		t.Fatal("describeCluster did not invoke the swapped non-*http.Transport DefaultTransport")
+	}
+}
+
+func TestBrokerCachesBoundedAndRaceSafe(t *testing.T) {
+	ctx := context.Background()
+
+	brokerServicesMu.Lock()
+	clear(brokerServices)
+	brokerServicesMu.Unlock()
+
+	for i := range maxBrokerCacheEntries + 10 {
+		b := &Broker{
+			URL:       fmt.Sprintf("http://broker-%d.internal:8765", i),
+			TokenFile: fmt.Sprintf("/nonexistent/token-%d", i),
+		}
+		if _, err := sharedBrokerContainerService(ctx, b); err != nil {
+			t.Fatalf("iter %d: %v", i, err)
+		}
+		brokerServicesMu.RLock()
+		nSvc := len(brokerServices)
+		brokerServicesMu.RUnlock()
+		if nSvc > maxBrokerCacheEntries {
+			t.Fatalf("brokerServices len = %d; exceeds cap %d", nSvc, maxBrokerCacheEntries)
+		}
+	}
+
+	_, broker := newFakeBroker(t)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 10 {
+				id := Identity{Project: "p", Location: "us-central1", Cluster: fmt.Sprintf("c-%d-%d", worker, j)}
+				if _, err := broker.describeCluster(ctx, id); err != nil {
+					t.Errorf("describeCluster(%v): %v", id, err)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
