@@ -30,8 +30,8 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
-# go-licenses at the version hack/licenses/go.mod pins, the one the
-# license-check workflow runs, built ahead of the module so its layer caches.
+# go-licenses at the version hack/licenses/go.mod pins, built ahead of the
+# module so its layer caches.
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
 RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY a2a/go.mod a2a/go.sum ./

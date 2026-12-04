@@ -2,6 +2,8 @@ module github.com/gke-labs/kube-agents/hack/licenses
 
 go 1.27.0
 
+toolchain go1.27.3
+
 tool github.com/google/go-licenses/v2
 
 require (
