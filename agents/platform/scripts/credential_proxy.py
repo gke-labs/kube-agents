@@ -247,6 +247,18 @@ KUBECTL_WATCH_FLAGS = ("-w", "--watch", "--watch-only")
 # A caller who named their own bound has already answered the question; honour
 # it rather than overriding it with a shorter one.
 KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
+# kubectl 1.36 prints no Events for a `describe` that matches more than one
+# object (a kind in a namespace, a name prefix, several names) unless
+# `--show-events` is on the command line; 1.35 printed them. The sandbox and
+# worker images restore the default with a preferences file, which cannot help
+# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# So the executor adds the flag to a `describe` whose caller gave no form of
+# it. See `_kubectl_with_describe_events`.
+KUBECTL_DESCRIBE_VERB = "describe"
+KUBECTL_SHOW_EVENTS_FLAG = "--show-events"
+KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
+# After it every word is a name, whatever it looks like.
+KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
 # neither, the broker splices in gke_endpoint's decision (see
 # `_decision_for_callers_fetch`).
@@ -11273,6 +11285,42 @@ def _kubectl_output_is_empty(argv: list[str], stdout: str) -> bool:
     )
 
 
+def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[str]:
+    """`command`, with `--show-events=true` added when the caller's `argv` is a describe that names no form of it.
+
+    The decision is read off `argv`, the caller's own words, which command
+    policy has already admitted; `command` is what will run, and may already
+    carry the request timeout this executor added. Three rules:
+
+    - Only `describe`, read through command_policy's verb parser, so a global
+      flag with a detached value does not hide or fake the verb. An argv whose
+      verb cannot be read is returned as it came.
+    - Never when the caller wrote the flag, in any spelling, before a `--`
+      terminator: `--show-events=false`, `--show-events=true` and the bare
+      `--show-events` stay as written. A `--show-events` after `--` is a name,
+      not the flag, so it does not count.
+    - The flag goes directly after the executable, where the request timeout
+      goes. From there no `--` and no trailing word of the caller's can turn it
+      into a name, and kubectl takes the last value of a repeated flag, so a
+      form of it this scan somehow missed would still win over this one.
+
+    Policy and the memory charge are computed from the caller's argv before
+    `execute` is called; nothing evaluates the rewritten command. If something
+    did, command_policy would refuse it (a describe-only flag ahead of the verb
+    is an unknown global flag there), so a later change that re-evaluated it
+    would fail closed.
+    """
+    verb, _ = command_policy._kubectl_verb_and_flag(argv)
+    if not verb or verb[0] != KUBECTL_DESCRIBE_VERB:
+        return command
+    for argument in argv[1:]:
+        if argument == KUBECTL_ARGS_TERMINATOR:
+            break
+        if argument.partition("=")[0] == KUBECTL_SHOW_EVENTS_FLAG:
+            return command
+    return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
+
+
 def _kubectl_runs_long(argv: list[str]) -> bool:
     """Is this a kubectl that is meant to block, rather than a one-shot read?
 
@@ -14604,6 +14652,8 @@ class CommandExecutor:
                 f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
                 *command[1:],
             ]
+        if executable == "kubectl":
+            command = _kubectl_with_describe_events(command, argv)
         command, flag_kubeconfig = self._reroute_kubeconfig_flags(command, scoped=scoped)
         if flag_kubeconfig is not None:
             # The flag beats the environment, because that is the precedence
@@ -14736,6 +14786,7 @@ class CommandExecutor:
             if not _kubectl_runs_long(command):
                 kubectl_deadline = self.kubectl_timeout_seconds
                 command = [command[0], f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *command[1:]]
+            command = _kubectl_with_describe_events(command, argv)
             return self._execute(
                 command,
                 stdin=stdin,

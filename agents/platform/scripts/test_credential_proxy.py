@@ -8774,6 +8774,134 @@ class CommandExecutorTest(unittest.TestCase):
         )
         self.assertEqual(executor.kubectl_timeout_seconds, deadline)
 
+    # ---- A describe keeps its Events on kubectl 1.36 ------------------------
+
+    def test_a_describe_with_no_form_of_show_events_is_run_with_it(self):
+        # kubectl 1.36 prints no Events when a describe matches more than one
+        # object, and whether it will is the server's answer, not the argv's:
+        # so every describe gets the flag, a single name included, where it
+        # changes nothing.
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        describes = (
+            ["describe", "pods", "-n", "demo"],
+            ["describe", "pod", "api-7d9", "-n", "demo"],
+            ["describe", "pods", "api", "worker", "-n", "demo"],
+            ["describe", "nodes"],
+            ["describe", "pods", "-A", "-l", "app=api"],
+            ["describe", "-f", "manifest.yaml"],
+            ["-n", "demo", "describe", "deploy/api"],
+            ["--namespace=demo", "describe", "pods"],
+            ["--context", "prod", "describe", "pods"],
+            # After `--` a word is a name, so this is not the caller's flag.
+            ["describe", "pods", "-n", "demo", "--", "--show-events=false"],
+            ["describe", "pods", "--", "--show-events"],
+        )
+        for words in describes:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                # Directly after the executable, beside the timeout: nothing the
+                # caller wrote, a `--` included, can turn it into a name.
+                self.assertEqual(
+                    [executor.executables["kubectl"], credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout, *words],
+                    argv,
+                )
+
+    def test_a_describe_keeps_the_show_events_its_caller_wrote(self):
+        executor = self.fake_kubectl(self.executor())
+        written = (
+            ["describe", "pods", "-n", "demo", "--show-events=false"],
+            ["describe", "pods", "--show-events=true"],
+            ["describe", "pods", "--show-events"],
+            ["describe", "--show-events=false", "pods"],
+            ["describe", "pods", "--show-events=false", "--", "api"],
+            ["describe", "pods", "--show-events=FALSE"],
+        )
+        for words in written:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[:2])
+                self.assertEqual(words, argv[2:])
+                self.assertEqual(
+                    1, len([arg for arg in argv if arg.partition("=")[0] == credential_proxy.KUBECTL_SHOW_EVENTS_FLAG])
+                )
+
+    def test_no_other_verb_is_given_show_events(self):
+        # `--show-events` exists on describe alone; on any other verb kubectl
+        # would refuse the command as an unknown flag.
+        executor = self.fake_kubectl(self.executor())
+        others = (
+            ["get", "pods", "-A"],
+            ["get", "describe"],
+            ["logs", "describe"],
+            ["-n", "describe", "get", "pods"],
+            ["--namespace", "describe", "get", "pods"],
+            ["get", "pods", "-l", "describe"],
+            ["top", "pods"],
+            ["events", "-A"],
+            ["explain", "describe"],
+            ["apply", "-f", "describe.yaml"],
+            ["logs", "-f", "pod/api"],
+            ["rollout", "status", "deployment/describe"],
+            ["version", "--client"],
+        )
+        for words in others:
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertFalse([arg for arg in argv if credential_proxy.KUBECTL_SHOW_EVENTS_FLAG in arg], argv)
+                # Otherwise as before: the caller's words, behind at most the timeout.
+                self.assertEqual(words, [arg for arg in argv[1:] if not arg.startswith("--request-timeout=")])
+
+    def test_other_executables_are_never_given_show_events(self):
+        # gcloud has a `describe` of its own, and `execute` asks the helper about kubectl only.
+        executor = self.executor()
+        executor.executables["gcloud"] = "/bin/echo"
+        # The second argv is no gcloud command: it is the shape kubectl's parser would read as a
+        # describe, so it is the one that shows the question is never asked for gcloud.
+        for argv in (["gcloud", "container", "clusters", "describe", "c1"], ["gcloud", "describe", "c1"]):
+            with self.subTest(command=" ".join(argv)):
+                result = executor.execute(argv)
+                self.assertIn("describe c1", result.stdout)
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, result.stdout)
+
+    def test_the_flag_the_broker_adds_turns_events_on(self):
+        self.assertEqual("--show-events=true", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT)
+
+    def test_a_describe_whose_verb_cannot_be_read_is_left_as_it_came(self):
+        # command_policy refuses these before `execute` is reached; the helper
+        # must not guess at them either.
+        for argv in (["kubectl", "--no-such-flag", "describe", "pods"], ["kubectl"], ["kubectl", "-n", "demo"]):
+            with self.subTest(command=" ".join(argv)):
+                command = ["/usr/bin/kubectl", *argv[1:]]
+                self.assertEqual(command, credential_proxy._kubectl_with_describe_events(command, argv))
+
+    def test_policy_admits_the_callers_describe_and_would_refuse_the_rewritten_one(self):
+        # The decision is made on what the caller wrote. Nothing evaluates the
+        # command the executor builds, and this pins what would happen if
+        # something did: a refusal, not a wider permission.
+        caller = ["kubectl", "describe", "pods", "-n", "demo"]
+        self.assertTrue(credential_proxy.command_policy.evaluate(caller).allowed)
+        rewritten = credential_proxy._kubectl_with_describe_events(list(caller), caller)
+        self.assertEqual(["kubectl", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, *caller[1:]], rewritten)
+        self.assertFalse(credential_proxy.command_policy.evaluate(rewritten).allowed)
+
+    def test_a_confined_describe_is_run_with_show_events_too(self):
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        for words, expect in (
+            (["describe", "pods", "-n", "demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
+            (["describe", "pods", "--show-events=false"], [timeout]),
+            (["get", "pods"], [timeout]),
+        ):
+            with self.subTest(command=" ".join(words)):
+                argv = ["kubectl", *words]
+                confined = mock.Mock(argv=argv, executable="kubectl", isolated=False, get_credentials=False,
+                                     kubeconfig_context="gke_p_l_c")
+                with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
+                        mock.patch.object(executor, "_execute") as run:
+                    executor.execute(argv, confined=confined)
+                self.assertEqual([executor.executables["kubectl"], *expect, *words], run.call_args.args[0])
+
     def test_hanging_kubectl_read_is_killed_at_the_short_deadline(self):
         # The end-to-end shape of the fix: the broker-wide deadline is long, the
         # kubectl one is short, and a read that cannot answer takes the short one.
