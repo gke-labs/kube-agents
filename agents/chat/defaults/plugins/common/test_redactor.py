@@ -628,6 +628,54 @@ class TestRedactText(unittest.TestCase):
                 self.assertRedacted(text, address)
 
 
+
+class TestWrappedToken(unittest.TestCase):
+    """#8296: a token wrapped past a line break goes whole, under #8092's rule."""
+
+    # A synthetic Slack-shaped value split after one of its hyphens. Not a real token.
+    HEAD = "xoxb-SYNTHETIC-WRAPPED-"
+    REST = "00-NOT-A-TOKEN"
+    MARK = "[REDACTED_SECRET]"
+
+    def test_a_rest_alone_on_its_line_goes_with_the_head(self):
+        text = f"notifier settings:\nslack-bot-token = {self.HEAD}\n{self.REST}\nchannel = #alerts\n"
+        out = AuditRedactor.redact_text(text)
+        self.assertNotIn(self.REST, out)
+        self.assertIn(f"{self.MARK}\nchannel = #alerts\n", out)
+
+    def test_indent_crlf_trailing_blanks_and_closing_brackets(self):
+        for text, expected in (
+            (f"v {self.HEAD}\r\n    {self.REST}", f"v {self.MARK}"),
+            (f"v {self.HEAD}\n{self.REST} \t\nnext", f"v {self.MARK} \t\nnext"),
+            (f"({self.HEAD}\n{self.REST})\n", f"({self.MARK})\n"),
+            (f"[{self.HEAD}\n{self.REST}], x\n", f"[{self.MARK}], x\n"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_the_next_line_is_kept_when_it_is_not_the_rest(self):
+        for line in (
+            "next line of the log",
+            "token) = other",
+            "kubectl get pods",
+            "example.com/path",
+            f"{self.REST}`",
+            f"{self.REST}, then",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    f"v {self.MARK}\n{line}\n", AuditRedactor.redact_text(f"v {self.HEAD}\n{line}\n")
+                )
+
+    def test_a_key_on_the_next_line_keeps_its_own_rule(self):
+        out = AuditRedactor.redact_text(f"v {self.HEAD}\npassword: hunter2-synthetic\n")
+        self.assertEqual(f"v {self.MARK}\npassword: {self.MARK}\n", out)
+
+    def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
+        text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"
+        self.assertEqual(f"{self.MARK}\n{self.MARK}\n", AuditRedactor.redact_text(text))
+
+
 class TestMaskPrivateKeys(unittest.TestCase):
     """`PRIVATE_KEY_PATTERN.sub` read to the end of the text from each BEGIN
     line that no END line follows, so a text that repeats a key header cost

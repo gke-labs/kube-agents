@@ -292,6 +292,38 @@ class AuditRedactor:
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
+    # A token wrapped past a line break (#8296; the answer scrubber's rule
+    # from #8092, which the credential broker's tool-output redactor follows
+    # too): a token shape above whose match ends in one of
+    # WRAPPED_TOKEN_JOINERS, a line break, the next line's indent, and the
+    # run that starts that line. The match, line break included, becomes one
+    # marker, but only where the run is all its line holds up to the line's
+    # end (trailing spaces or tabs allowed) or a closing bracket
+    # (WRAPPED_TOKEN_ENDS) not followed by a `:` or `=`. Anything else after
+    # the run is the text's own next line, and keeps it: a key and its
+    # separator, a quoted value, a sentence, a command, a URL. A token that
+    # ends in a letter or digit before the break isn't read as wrapped, since
+    # a whole token may end there.
+    WRAPPED_TOKEN_JOINERS = "-_."
+    WRAPPED_TOKEN_ENDS = ")]}>"
+    WRAPPED_TOKEN_PATTERN = re.compile(
+        "("
+        + "|".join(
+            "(?:" + pattern.pattern + ")"
+            for pattern in (
+                GCP_API_KEY_PATTERN,
+                GCP_OAUTH_TOKEN_PATTERN,
+                GITHUB_TOKEN_PATTERN,
+                GITHUB_PAT_PATTERN,
+                SLACK_TOKEN_PATTERN,
+                JWT_PATTERN,
+                PREFIXED_SK_TOKEN_PATTERN,
+                OPENAI_TOKEN_PATTERN,
+                AWS_ACCESS_KEY_ID_PATTERN,
+            )
+        )
+        + r")\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)"
+    )
     # The key name may carry a prefix — `SESSION_KV_API_KEY` and
     # `ANTHROPIC_API_KEY` are the two this repository writes most often, and a
     # bare `\b` before `api_key` matches neither, because `_` is a word
@@ -892,9 +924,51 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _wrapped_token_redacted(cls, text: str, match: "re.Match[str]") -> bool:
+        """Whether a WRAPPED_TOKEN_PATTERN match is a wrapped token: see the pattern."""
+        head = match.group(1)
+        if not head or head[-1] not in cls.WRAPPED_TOKEN_JOINERS:
+            return False
+        rest = text[match.end():]
+        line_end = rest.lstrip(" \t")
+        if not line_end or line_end[0] in "\r\n":
+            return True
+        if rest[0] not in cls.WRAPPED_TOKEN_ENDS:
+            return False
+        after = rest.lstrip(cls.WRAPPED_TOKEN_ENDS).lstrip(" \t")
+        return not after or after[0] not in ":="
+
+    @classmethod
+    def _redact_wrapped_tokens(cls, text: str) -> str:
+        """`text` with each wrapped token replaced whole by REDACTED_SECRET_MARKER.
+
+        Runs before the single-line token shapes, so none of them takes a
+        wrapped token's head and leaves its rest behind. A match that isn't a
+        wrap is left, and the search resumes at the end of its head, not of
+        the match: the run it read as a continuation may start the next token.
+        """
+        pieces: List[str] = []
+        last = position = 0
+        while True:
+            match = cls.WRAPPED_TOKEN_PATTERN.search(text, position)
+            if match is None:
+                break
+            if not cls._wrapped_token_redacted(text, match):
+                position = match.end(1)
+                continue
+            pieces.append(text[last : match.start()])
+            pieces.append(REDACTED_SECRET_MARKER)
+            last = position = match.end()
+        if not pieces:
+            return text
+        pieces.append(text[last:])
+        return "".join(pieces)
+
+    @classmethod
     def _redact_credentials(cls, text: str) -> str:
         text = cls._redact_nested_json_strings(text)
         text = cls.mask_private_keys(text)
+        text = cls._redact_wrapped_tokens(text)
         text = cls._redact_secret_blocks(text)
         text = cls._redact_json_credential_data(text)
         text = cls._redact_env_pairs(text)
