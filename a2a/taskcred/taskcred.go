@@ -280,9 +280,9 @@ func ValidPublicKey(pub string) bool {
 // Target is what a credential-proxy credential confines a task to, the one
 // the dispatcher checked the grant against: a cluster with its project and
 // location, or a project alone (#6667). Those are the only two shapes. A
-// project target is written {"project": ...} with no location or cluster key;
-// Mint never writes either key empty, and Verify refuses a credential that
-// does.
+// project target is written {"project": ...} with no location or cluster key,
+// and Verify refuses a credential that writes either key empty. Mint refuses
+// a project target for now (row 19: the readers ship a release first).
 type Target struct {
 	Project  string `json:"project"`
 	Location string `json:"location,omitempty"`
@@ -463,6 +463,13 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	}
 	if err := c.validate(); err != nil {
 		return "", err
+	}
+	// The verifiers read a project target one release before anything mints
+	// one (#6667, docs/designs/profile-reads-with-no-cluster.md row 19), so
+	// Mint refuses it here whatever its caller checked. The minting release
+	// removes this with the gateway's resolution of the shape.
+	if c.Target != nil && c.Target.IsProject() {
+		return "", fmt.Errorf("a project target is not minted yet: the verifiers read it one release before the minter writes it")
 	}
 	if c.Expires.IsZero() {
 		return "", fmt.Errorf("a task credential needs an expiry")

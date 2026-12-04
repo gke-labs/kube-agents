@@ -468,7 +468,7 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	// A project target (#6667, docs/designs/profile-reads-with-no-cluster.md
 	// row 2): {project} with no location or cluster key, at the read tier
 	// (a child below a scheduled run) or unattended with a builtin schedule
-	// trigger (the run's top task). No other key set is a target, a key that
+	// trigger (the run's top task), and a script run's. No other key set is a target, a key that
 	// is present is never empty, and a permit never rides beside it. The
 	// release before refuses every one of these: its readers require all
 	// three keys, non-empty (test_task_credential.py holds that verdict).
@@ -486,18 +486,12 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(proxyFixture{Name: "a project target, unattended, a builtin schedule trigger",
 		Token: projectTarget(`{"project":"proj-a"},"trigger":`+scheduleTrigger, `"tier":"read"`, `"tier":"unattended"`),
 		Now:   fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectTopClaims})
-	mintedProject, err := Mint(kp, Claims{
-		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
-		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
-		Expires: mintNow.Add(10 * time.Minute), Target: &Target{Project: "proj-a"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mintedProjectClaims := mintedClaims
-	mintedProjectClaims.Target = &Target{Project: "proj-a"}
-	add(proxyFixture{Name: "a project target minted by taskcred.Mint", Token: mintedProject, Now: mintNow.Unix(), GoOK: true, ProxyOK: true,
-		Claims: &mintedProjectClaims})
+	projectScriptClaims := projectTopClaims
+	projectScriptClaims.Trigger = &scripted
+	add(proxyFixture{Name: "a project target, a builtin schedule trigger naming a script",
+		Token: projectTarget(`{"project":"proj-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`,
+			`"tier":"read"`, `"tier":"unattended"`),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &projectScriptClaims})
 	add(refused("a project target with a permit", projectTarget(`{"project":"proj-a"},"permits":["vcs:proposal-create"]`)))
 	add(refused("a project target with the unattended permit",
 		projectTarget(`{"project":"proj-a"},"permits":["vcs:unattended-write"],"trigger":`+scheduleTrigger)))

@@ -369,7 +369,7 @@ REPORT_RUN_REFUSED = (
 PROJECT_TARGET_ACCEPTED = (
     "a project target",
     "a project target, unattended, a builtin schedule trigger",
-    "a project target minted by taskcred.Mint",
+    "a project target, a builtin schedule trigger naming a script",
 )
 PROJECT_TARGET_REFUSED = (
     ("a project target with a permit", "project target may not carry permits"),

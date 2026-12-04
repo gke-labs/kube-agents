@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -222,34 +223,40 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 }
 
 // The script check reads the credential with taskcred.Verify and nothing of
-// its target, so it takes each target shape the verifier takes: none (a
-// report credential), a cluster, and a project (#6667,
-// docs/designs/profile-reads-with-no-cluster.md row 2). A partial target is
-// refused by the verifier, so by the check.
+// its target, so it takes each target shape the verifier takes: a cluster,
+// and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
+// which nothing mints yet, so the case is the shared fixture's hand-signed one.
 func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
-	kp, pub := signingKey(t)
-	now := time.Now()
-	mint := func(target *taskcred.Target) (string, error) {
-		return taskcred.Mint(kp, taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "unattended", Pod: pwPod,
-			PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
-			Expires: now.Add(10 * time.Minute), Target: target,
-			Trigger: &taskcred.Trigger{Name: "schedule/stall-watch", Origin: lib.TriggerOriginBuiltin, Script: "stall-watch"}})
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for name, target := range map[string]*taskcred.Target{
-		"no target": nil,
-		"a cluster": {Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"},
-		"a project": {Project: "proj-a"},
-	} {
-		tok, err := mint(target)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"a builtin schedule trigger naming a script":                   true,
+		"a project target, a builtin schedule trigger naming a script": true,
+	}
+	for _, c := range file.Cases {
+		if !want[c.Name] {
+			continue
 		}
-		if err := verifyScriptCredential(tok, []string{pub}, now, "t1", pwPod, "stall-watch"); err != nil {
-			t.Errorf("%s: %v", name, err)
+		delete(want, c.Name)
+		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit"); err != nil {
+			t.Errorf("%s: %v", c.Name, err)
 		}
 	}
-	if _, err := mint(&taskcred.Target{Project: "proj-a", Location: "us-central1"}); err == nil {
-		t.Error("minted a target with a location and no cluster")
+	for name := range want {
+		t.Errorf("the shared fixtures have no case %q", name)
 	}
 }
 

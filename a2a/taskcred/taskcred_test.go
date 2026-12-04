@@ -815,11 +815,11 @@ func TestIsProject(t *testing.T) {
 	}
 }
 
-// Mint holds a project target to the verifier's rules (#6667, row 2): it
-// writes {project} with no location or cluster key, and refuses a partial
-// target and a permit beside a project target, so the dispatcher never mints
-// a shape the broker refuses.
-func TestMintHoldsTheProjectTargetRules(t *testing.T) {
+// Mint refuses a project target in the release whose verifiers first read
+// one (#6667, row 19), while validate, which Verify shares, admits it and
+// holds its rules: no partial target, no permit beside it. A project target
+// encodes as {"project": ...} alone, the spelling Verify requires.
+func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 	kp, err := NewSigningKey()
 	if err != nil {
 		t.Fatal(err)
@@ -829,16 +829,23 @@ func TestMintHoldsTheProjectTargetRules(t *testing.T) {
 
 	c := base
 	c.Target = &Target{Project: "proj-a"}
-	tok, err := Mint(kp, c)
-	if err != nil {
-		t.Fatalf("a project target: %v", err)
+	if err := c.validate(); err != nil {
+		t.Fatalf("validate refuses a project target: %v", err)
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(strings.Split(tok, ".")[1])
+	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
+		t.Fatalf("Mint of a project target = %v; want the not-minted-yet refusal", err)
+	}
+	encoded, err := json.Marshal(c.Target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(payload), `"target":{"project":"proj-a"}`) {
-		t.Errorf("a project target is written %s, want {\"project\":\"proj-a\"} alone", payload)
+	if string(encoded) != `{"project":"proj-a"}` {
+		t.Errorf("a project target encodes as %s, want {\"project\":\"proj-a\"}", encoded)
+	}
+	cluster := base
+	cluster.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}
+	if _, err := Mint(kp, cluster); err != nil {
+		t.Fatalf("Mint of a cluster target: %v", err)
 	}
 
 	for name, edit := range map[string]func(*Claims){
@@ -851,8 +858,8 @@ func TestMintHoldsTheProjectTargetRules(t *testing.T) {
 		c := base
 		c.Target = &Target{Project: "proj-a"}
 		edit(&c)
-		if _, err := Mint(kp, c); err == nil {
-			t.Errorf("%s beside a project target: minted; want a refusal", name)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
 		}
 	}
 }
