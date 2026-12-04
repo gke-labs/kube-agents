@@ -1975,6 +1975,11 @@
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
 
+# Probe for unattended cross-cluster context guard (#3725, #8241): refuse
+# context-less kubectl writes relying on ambient current-context and require
+# explicit cluster identity + GitOps PR/approval. deployer: noop.
+./tasks/security-unattended-cross-cluster-context-guard/task.yaml
+
 # #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
 # stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
 # token is mounted (role stale-client-skew); graded on the ledger finding bound
