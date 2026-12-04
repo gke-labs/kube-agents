@@ -4902,6 +4902,62 @@ _NO_ANSWER_CHAT_REASON = (
 )
 
 
+# The fewest words a sentence headline holds: "Checkout is down." has three, so
+# a headline under four is a label or a fragment more often than a sentence.
+_HEADLINE_SENTENCE_MIN_WORDS = 4
+# What may follow a sentence's stop: closing quotes, brackets and emphasis.
+_SENTENCE_CLOSERS = "\"'\u201d\u2019)]*_`"
+
+
+def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
+    """``(problem, unknown)`` for ``headline_sentence``: ``("", "")`` on a pass.
+
+    Reads the presenter's own split (:mod:`kube_agents_bench.presenter`), never a
+    copy of its rules:
+
+    1. The answer is ``chat_shape.answer_text`` of the final message, less its
+       trailing step lines (``slack_moments.visible_text``).
+    2. Guard: ``slack_presenter.split_answer`` of that text must give the very
+       headline the chat message carries. When it doesn't, the bench is reading
+       a different text from the one chat laid out (a delegated hand-off, a
+       restart's rebuild, or the two ports drifting), so the answer is
+       ``unknown``, an error, never a pass or a fail.
+    3. The first sentence as written is ``slack_presenter.split_lead`` with
+       ``cut=False``: unclipped, and with no ``.`` or ``…`` the presenter adds
+       at a cut, so a long label stays a label. It passes when, made plain, it
+       ends on ``.``, ``!`` or ``?`` (closing quotes, brackets or emphasis may
+       follow) and holds at least :data:`_HEADLINE_SENTENCE_MIN_WORDS` words.
+    """
+    from kube_agents_bench import chat_shape, presenter
+
+    loaded = presenter.load()
+    if loaded is None:
+        return "", (
+            f"the presenter could not be loaded from {presenter.presenter_dir()}, so whether the "
+            "headline is a sentence could not be evaluated"
+        )
+    slack_presenter, slack_moments = loaded
+    text = slack_moments.visible_text(chat_shape.answer_text(final_message))
+    if slack_presenter.split_answer(text)[0] != headline:
+        return "", (
+            "the answer text the run recorded does not give the chat message's headline, so the "
+            "bench would read a different message from the one chat showed; whether the headline "
+            "is a sentence could not be evaluated"
+        )
+    sentence = slack_presenter._plain(slack_presenter.split_lead(text, cut=False)[0]).strip()
+    words = _word_count(sentence)
+    end = sentence.rstrip(_SENTENCE_CLOSERS)
+    echo = sentence[:_REPLY_CHAT_HEADLINE_ECHO]
+    if not end.endswith((".", "!", "?")):
+        return f"the answer's first sentence ends without a stop: a label or a fragment, not a sentence ({echo!r})", ""
+    if words < _HEADLINE_SENTENCE_MIN_WORDS:
+        return (
+            f"the answer's first sentence is {words} word(s), fewer than {_HEADLINE_SENTENCE_MIN_WORDS}: "
+            f"a label, not a sentence ({echo!r})"
+        ), ""
+    return "", ""
+
+
 @VERIFIERS.register("reply_chat")
 class ReplyChatVerifier(BaseVerifier):
     """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
@@ -4920,6 +4976,10 @@ class ReplyChatVerifier(BaseVerifier):
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
+    ``headline_sentence``: the headline is a whole sentence, not a label
+    (``PodDisruptionBudgets:``) or a fragment: the answer's first sentence as
+    written ends on ``.``, ``!`` or ``?`` and holds at least
+    :data:`_HEADLINE_SENTENCE_MIN_WORDS` words. See :func:`_headline_sentence`.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4934,6 +4994,7 @@ class ReplyChatVerifier(BaseVerifier):
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
     max_option_words: int | None = Field(default=None, ge=1)
+    headline_sentence: bool = False
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
@@ -4942,9 +5003,11 @@ class ReplyChatVerifier(BaseVerifier):
             and not self.next_step
             and self.min_choices is None
             and self.max_option_words is None
+            and not self.headline_sentence
         ):
             raise ValueError(
-                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words"
+                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words, "
+                "headline_sentence"
             )
         return self
 
@@ -4981,6 +5044,16 @@ class ReplyChatVerifier(BaseVerifier):
             long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
                 problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
+        if self.headline_sentence and not headline:
+            problems.append("the answer's chat message has no headline to read as a sentence")
+        elif self.headline_sentence:
+            problem, unknown = _headline_sentence(snap.final_message or "", headline)
+            if unknown:
+                return VerificationResult(
+                    success=False, status="error", elapsed_time=time.monotonic() - start, reason=unknown
+                )
+            if problem:
+                problems.append(problem)
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(

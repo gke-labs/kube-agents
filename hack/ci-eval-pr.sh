@@ -133,6 +133,9 @@ readonly EVAL_VERDICT_OUTCOME_NOT_EVALUATED="not_evaluated"
 # place of the target's. Both relative to the repository root.
 readonly EVAL_GRADER_TREE="bench"
 readonly EVAL_GRADER_CASES_DIR="tasks"
+# The presenter files the grader reads (pin_grader_presenter), paths from the
+# repository root, all in one directory three levels down.
+readonly EVAL_GRADER_PRESENTER_FILES=(agents/platform/scripts/slack_presenter.py agents/platform/scripts/slack_moments.py)
 # The seeded fleet's catalog inside that tree, which the fleet step reads.
 readonly EVAL_FLEET_CATALOG="tf/fleet/fixtures.json"
 # Where `uv sync` builds the grader's environment inside that tree, relative
@@ -1244,6 +1247,21 @@ pin_grader() { # <repo root> <sha> <out>
   cp -R "${repo}/${EVAL_GRADER_TREE}/${EVAL_GRADER_CASES_DIR}" "${out}/${EVAL_GRADER_TREE}/${EVAL_GRADER_CASES_DIR}"
 }
 
+# The Hermes Slack presenter's two files at <sha>, extracted to <out>/presenter:
+# reply_chat's headline_sentence reads the presenter's own split
+# (bench/kube_agents_bench/presenter.py), and the grader extracted above is
+# bench/ alone, so the files come from the same commit as the rest of the
+# grader rather than from the change. Prints the directory.
+pin_grader_presenter() { # <repo root> <sha> <out>
+  local repo="$1" sha="$2" out="$3/presenter"
+  mkdir -p "${out}" || return 1
+  git -C "${repo}" archive "${sha}" "${EVAL_GRADER_PRESENTER_FILES[@]}" | tar -x -C "${out}" --strip-components=3 || return 1
+  for f in "${EVAL_GRADER_PRESENTER_FILES[@]}"; do
+    [ -f "${out}/${f##*/}" ] || return 1
+  done
+  echo "${out}"
+}
+
 GRADER_BENCH_DIR=""
 if grader_pin_applies; then
   if [ -z "${PULL_BASE_SHA:-}" ] || ! git -C "${SCRIPT_DIR}/.." cat-file -e "${PULL_BASE_SHA}^{commit}" 2>/dev/null; then
@@ -1256,6 +1274,11 @@ if grader_pin_applies; then
     exit 1
   fi
   GRADER_BENCH_DIR="${GRADER_ROOT}/${EVAL_GRADER_TREE}"
+  if ! KUBE_AGENTS_PRESENTER_DIR="$(pin_grader_presenter "${SCRIPT_DIR}/.." "${PULL_BASE_SHA}" "${GRADER_ROOT}")"; then
+    echo "ERROR: could not extract the presenter (${EVAL_GRADER_PRESENTER_FILES[*]}) at PULL_BASE_SHA=${PULL_BASE_SHA} into ${GRADER_ROOT}; the run does not grade the change with its own." >&2
+    exit 1
+  fi
+  export KUBE_AGENTS_PRESENTER_DIR
   # Set, not defaulted: a catalog from the job's environment would be one the
   # change did not have to get past review.
   export FLEET_CATALOG="${GRADER_BENCH_DIR}/${EVAL_FLEET_CATALOG}"
