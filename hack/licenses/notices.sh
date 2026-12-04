@@ -9,14 +9,15 @@
 #   hack/licenses/allowed-licenses.txt (the module's own packages excepted:
 #   they are this repository's, under its LICENSE).
 # save: runs check, then writes <out-dir>/third_party/<module>/ (each
-#   dependency's LICENSE, and its NOTICE where it has one), <out-dir>/LICENSE
+#   dependency's LICENSE, and its NOTICE where it has one, plus the Go
+#   standard library's under third_party/go/), <out-dir>/LICENSE
 #   (this repository's) and <out-dir>/README.
 #
 # go-licenses is built from hack/licenses/go.mod, where its version is pinned,
 # unless GO_LICENSES_BIN names a binary already built from it. LICENSE_FILE
 # overrides where this repository's LICENSE is read from (an image build copies
 # it next to this script).
-set -euo pipefail
+set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 usage() { sed -n '5,6p' "$0" >&2; exit 2; }
@@ -33,9 +34,18 @@ esac
 allowed=$(grep -v '^[[:space:]]*\(#\|$\)' "$here/allowed-licenses.txt" | paste -sd, -)
 bin=${GO_LICENSES_BIN:-}
 if [ -z "$bin" ]; then
-  bin=$(mktemp -d)/go-licenses
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  bin=$tmp/go-licenses
   go -C "$here" build -o "$bin" github.com/google/go-licenses/v2
 fi
+# An out-dir is relative to where the script was run, not to <module-dir>.
+if [ "$mode" = save ]; then
+  mkdir -p "$out"
+  out=$(cd "$out" && pwd)
+fi
+# The dependency set the images build: no cgo, linux.
+export CGO_ENABLED=0 GOOS=linux
 
 cd "$mod"
 own=$(go list -m)
@@ -43,13 +53,17 @@ own=$(go list -m)
 [ "$mode" = save ] || exit 0
 
 license=${LICENSE_FILE:-$here/../../LICENSE}
-mkdir -p "$out"
 "$bin" save "$@" --ignore "$own" --save_path "$out/third_party"
 cp "$license" "$out/LICENSE"
+# The Go standard library and runtime, linked into every Go binary, which
+# go-licenses does not list.
+mkdir -p "$out/third_party/go"
+cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$out/third_party/go/"
 {
   echo "Licenses for the software in this image built from https://github.com/gke-labs/kube-agents."
   echo
   echo "LICENSE: kube-agents, Apache License 2.0."
   printf 'third_party/: the license of each Go module compiled into%s\n' "$(for pkg in "$@"; do printf ' %s' "$(basename "$pkg")"; done)"
-  echo "(by module path), with its NOTICE file where it has one."
+  echo "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go"
+  echo "standard library and runtime, linked into each of them."
 } > "$out/README"
