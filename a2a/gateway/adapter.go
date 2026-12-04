@@ -79,7 +79,8 @@ type InboundMessage struct {
 	Parameters map[string]string
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
-	// (lib.ReplyToPart). The console door sets it from its frame's replyTo.
+	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
+	// the inject door from its request's.
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -131,9 +132,16 @@ type InboundMessage struct {
 	// message shortcut on someone's message: the conversation is the thread
 	// under that message, MessageID names it, and Text quotes it. A sender
 	// the gateway cannot verify gets no refusal in that thread, which the
-	// channel reads; the adapter tells them privately. False on every other
-	// path, and on every backend but Slack.
+	// channel reads; the Slack adapter tells them privately. False on every
+	// other path, and on every backend but Slack and Microsoft Teams
+	// (teams_shortcut.go), whose message action it marks the same way.
 	Shortcut bool
+	// ShortcutID names one use of the shortcut, where MessageID names the
+	// message it was used on: two members can use it on one message, and a
+	// typed turn can carry that message's id too. The adapter sets it to
+	// anything unique to the use and gets it back with the verdict
+	// (ShortcutVerifiedObserver). Empty where the adapter does not need it.
+	ShortcutID string
 	// Viewer is the sender as the backend addresses a message to one reader
 	// alone: Google Chat's `users/<id>` resource name, which a click's event
 	// carries beside the email in AuthorID, and which a private post names
@@ -262,9 +270,24 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. Called once
 // per message, on the conversation's inbox worker before the session lock
-// is taken: record and return.
+// is taken: record and return. A shortcut's turn is told to a
+// ShortcutVerifiedObserver instead, when the adapter is one.
 type VerifiedObserver interface {
 	InboundVerified(conversation, messageID string, verified bool)
+}
+
+// ShortcutVerifiedObserver is the optional extension an Adapter implements
+// to take the verdict on a shortcut's turn (InboundMessage.Shortcut) apart
+// from every other turn's. A shortcut's MessageID is the message it was
+// used on, which a typed turn in the same conversation, or another use of
+// the shortcut, can carry too, so that id alone does not say whose verdict
+// it is: shortcutID is the turn's InboundMessage.ShortcutID. An adapter
+// that implements it gets a shortcut's verdict here and not through
+// InboundVerified; one that does not gets it through InboundVerified as
+// before. A turn parked at the session cap gets its verdict again when it
+// is handed over. Called as InboundVerified is: record and return.
+type ShortcutVerifiedObserver interface {
+	ShortcutVerified(conversation, messageID, shortcutID string, verified bool)
 }
 
 // StatusShower is the optional extension an Adapter implements when its

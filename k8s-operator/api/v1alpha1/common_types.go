@@ -2217,9 +2217,10 @@ type SecuritySpec struct {
 	// True omits `secrets` from the ClusterRole.
 	// False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
 	// strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-	// Absent (nil) grants `secrets` on a new install where the ClusterRole does
-	// not exist yet (when the operator holds `list` and `watch` on `secrets`).
-	// On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+	// Absent (nil) omits `secrets` on a new install where the ClusterRole does
+	// not exist yet. On an existing install, absent preserves the existing
+	// ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
 }
@@ -2917,10 +2918,11 @@ type AgentSpec struct {
 // ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
 // variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
 // the credential broker, the A2A gateway, the Teams inbound receiver and
-// kube-proxy, and the chart sets them on LiteLLM. The agent container gets
-// none. Egress is added to the egress policies of the A2A gateway, the Teams
-// inbound receiver and LiteLLM, so a pod that is told to use the proxy can
-// also reach it; the policies of the broker and kube-proxy limit no egress.
+// kube-proxy, and the chart sets them on LiteLLM and the GitHub token minter.
+// The agent container gets none. Egress is added to the egress policies of
+// the A2A gateway, the Teams inbound receiver, LiteLLM and the token minter,
+// so a pod that is told to use the proxy can also reach it; the policies of
+// the broker and kube-proxy limit no egress.
 // With a proxy set here, literal proxy entries in spec.deployment.env reach
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
@@ -2967,8 +2969,9 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM. The agent
-	// container gets nothing. It needs httpsProxy.
+	// out of the cluster, and the chart does the same for LiteLLM and the
+	// GitHub token minter. The agent container gets nothing. It needs
+	// httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
 }
@@ -4250,13 +4253,14 @@ type ManagedRepoEntry struct {
 // SessionWorkerSpec configures the session pods the A2A gateway spawns.
 type SessionWorkerSpec struct {
 	// Type is the harness the session worker image runs. Absent is
-	// claude-code. The operator passes it to the gateway as
-	// A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-	// to each session pod as A2A_HARNESS, which the worker adapter's
-	// harness selector reads. It is pod configuration only: no route, bus
-	// subject or permission depends on it. claude-code is the only value
-	// accepted today.
-	// +kubebuilder:validation:Enum=claude-code
+	// core-agent, the harness the worker image carries. The operator passes
+	// it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+	// gateway passes it to each session pod as A2A_HARNESS, which the worker
+	// adapter's harness selector reads. It is pod configuration only: no
+	// route, bus subject or permission depends on it. claude-code is still
+	// accepted so an existing install validates, but the worker image no
+	// longer carries it.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
 }

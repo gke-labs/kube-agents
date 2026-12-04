@@ -600,7 +600,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.6
+    tag: v1.108.18
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -913,7 +913,7 @@ hindsight:
     # this tag — the pg15 line among them. Read them there before changing it.
     image:
       repository: docker.io/pgvector/pgvector
-      tag: "0.8.7-pg15@sha256:88164492558c9773a1e17a8305abaca7863e05b3d8bbcdb792774890a2047e06"
+      tag: "0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638"
       pullPolicy: IfNotPresent
     # Ephemeral storage is the run and tmp emptyDirs' sizeLimits (64Mi and 1Gi,
     # templates/hindsight.yaml) plus 64Mi for the container's logs; the limit
@@ -1054,7 +1054,7 @@ a2aBus:
       tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5"
+      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -1167,6 +1167,9 @@ platformAgent:
   # passes through, except that with litellm.otel=true an otlp-collector-namespace
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
+  # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
+  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
+  # no A2A console, which requires NetworkPolicy enforcement.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth
@@ -1670,6 +1673,54 @@ platformAgent:
     # entry for it fails the render while this key is set. The site's chatops
     # page, "One incident per workload", has the rules.
     incidentWorkloadDedupSeconds: 3600
+    # Earned Autonomy pilot preset. When enabled is true, expands into
+    # KUBEAGENTS_* entries in spec.deployment.env so a pilot does not have to
+    # set the raw switches by hand:
+    #
+    #   KUBEAGENTS_DIAL="on"
+    #   KUBEAGENTS_POST_MERGE_CHECK="report"
+    #   KUBEAGENTS_AUTOMERGE="<mode>"              # "practice" (default) or "on"
+    #   KUBEAGENTS_DIAL_ADMINS="<admins joined>"   # emitted only when admins is non-empty
+    #   KUBEAGENTS_AUTOMERGE_MAX_RISK="<maxRisk>"  # emitted only when maxRisk is non-empty
+    #
+    # Leave enabled false (the default) to render no entries. Multi-project
+    # fleets that also need GKE_PROJECTS for clusters/<cluster>/ environment
+    # resolution keep setting GKE_PROJECTS in env above.
+    #
+    # admins takes Slack member IDs (U... or W..., matching ^[UW][A-Z0-9]{2,20}$).
+    # Emails and display names are rejected. Leaving admins empty omits
+    # KUBEAGENTS_DIAL_ADMINS, so the operator pins it empty and the Slack Home
+    # tab dial panel stays read-only for everyone.
+    #
+    # mode selects KUBEAGENTS_AUTOMERGE: "practice" marks qualifying pull
+    # requests with kube-agents:would-auto-merge and performs no unattended
+    # merges; "on" enables auto-merge signals for your merge pipeline. Quote
+    # "on" and "off" in YAML files so YAML 1.1 parsers do not read them as
+    # booleans.
+    #
+    # maxRisk optionally sets KUBEAGENTS_AUTOMERGE_MAX_RISK ("", "off", "low",
+    # or "medium"). Empty (the default) omits the variable; "off" emits "off".
+    # The credential broker treats both unset and "off" as disabling risk-tier
+    # auto-merge even when mode is "on".
+    #
+    # An explicit entry with the same name in env above wins over the preset
+    # without creating duplicate env names. For KUBEAGENTS_DIAL,
+    # KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+    # non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+    # while enabled is true, because the operator forwards only literal values
+    # to the agent pod's managed .env and the shell sandbox. For
+    # KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides the preset
+    # because the credential broker receives valueFrom entries.
+    #
+    # Changing KUBEAGENTS_DIAL, KUBEAGENTS_POST_MERGE_CHECK, or
+    # KUBEAGENTS_AUTOMERGE rolls the agent, sandbox, and credential-broker
+    # pods; KUBEAGENTS_AUTOMERGE_MAX_RISK applies to the credential-broker pod,
+    # and KUBEAGENTS_DIAL_ADMINS applies to the agent pod.
+    autonomyPilot:
+      enabled: false
+      admins: []
+      mode: practice
+      maxRisk: ""
     # The credential-proxy container's requests and limits, forwarded to the CR as
     # spec.deployment.credentialProxy.resources when any key is set. Each key
     # merges over the operator's defaults (500m CPU and 1Gi requests, or 2 CPU
@@ -1891,12 +1942,13 @@ platformAgent:
       serviceAccountEmail: ""
     # Omit core `secrets` (`get`, `list`, `watch`) from the reader ClusterRole
     # (`kubeagents:minimal:<ns>:<name>`).
-    # - `null` (unset): new installs grant `secrets` read access (`<name>-kube-proxy`
-    #   strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-    #   Existing installs keep the `secrets` permission their ClusterRole already holds.
+    # - `null` (unset): new installs omit `secrets`. Existing installs keep the
+    #   `secrets` permission their ClusterRole already holds; one whose ClusterRole
+    #   was deleted or renamed is treated as new.
     # - `true`: omit `secrets` from the reader ClusterRole.
-    # - `false`: grant `secrets` on the reader ClusterRole, including on upgraded
-    #   existing installs.
+    # - `false`: grant `secrets` on the reader ClusterRole, on new and existing
+    #   installs (`<name>-kube-proxy` strips secret payloads from every response
+    #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly
@@ -2020,7 +2072,7 @@ platformAgent:
   # through one (PlatformAgent.spec.proxy). The operator sets HTTP_PROXY,
   # HTTPS_PROXY and NO_PROXY, in both spellings, on the credential broker, the
   # A2A gateway, the Teams inbound receiver and kube-proxy, and this chart sets
-  # them on LiteLLM. The agent container and the GitHub token minter get none.
+  # them on LiteLLM and the GitHub token minter. The agent container gets none.
   # NO_PROXY always holds localhost, the cluster's .svc and .cluster.local
   # names, the metadata server and the Kubernetes API address, and on LiteLLM
   # the host of a litellm.openaiCompatible.apiBase the chart reaches directly
@@ -2030,7 +2082,9 @@ platformAgent:
   # in the form networkPolicy.additionalEgress takes: a NetworkPolicy cannot
   # name a host, so the egress policies of the A2A gateway, the Teams inbound
   # receiver and LiteLLM reach a proxy on a private address only through these
-  # rules (the policies of the broker and kube-proxy limit no egress). A proxy
+  # rules (the policies of the broker and kube-proxy limit no egress). The
+  # token minter's policy, which this chart renders, gains the same rules as
+  # written; the values schema holds egress to the PlatformAgent's rules. A proxy
   # needs the operator and the PlatformAgent enabled, which manage LiteLLM's
   # policy, unless litellm.networkPolicy is off. A proxy URL
   # carries no credentials. Empty, the default, sets nothing; literal proxy
@@ -2044,7 +2098,8 @@ platformAgent:
   # holds that CA's private key can read and change those requests. It needs
   # httpsProxy. A pod reads the bundle when it starts: restart the credential
   # broker and its exec tier, the A2A gateway, the Teams inbound receiver,
-  # kube-proxy and LiteLLM after creating or changing the Secret.
+  # kube-proxy, LiteLLM and the token minter after creating or changing the
+  # Secret.
   #
   #   proxy:
   #     httpsProxy: http://proxy.corp.example:3128
@@ -2235,7 +2290,12 @@ platformAgent:
       # Bot Framework user IDs (from.id). An inbound Teams activity carries no UPN or email.
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
-      # Set to true to allow any authenticated user in the tenant to interact with the bot.
+      # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
+      # Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+      # channel or a group chat is refused. A guest account of the install's tenant is served, and an
+      # Entra object ID listed in allowedUsers admits one outside person.
+      # On the hermes backend the check is on the conversation's tenant, not each sender's: there
+      # a member of another organization is admitted too.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
@@ -2512,3 +2572,42 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # Profiles of your own, one AgentProfile per entry. name is the profile's
+  # name, its address on the bus. An entry sets what the cluster profile above
+  # lets you set, plus parameters; only name, description and persona.image
+  # are required, and the rest defaults as shown. persona.image is your
+  # image's full reference, with a tag or a digest (a bare repository is
+  # refused), used as written: global.imageRegistry does not rewrite it.
+  # parameters repeats the list the persona image declares, in its order:
+  # the design has the worker refuse a task when the profile's list and the
+  # persona's differ, and nothing checks a custom profile's list for you.
+  # A name is a lowercase DNS label of at most 44 characters, and not one of
+  # tse, cluster, fleet-audit, platform or session. Off unless
+  # platformAgent.enabled, like the built-ins.
+  #
+  #   custom:
+  #     - name: finops
+  #       description: Answers cost questions from billing and usage data.
+  #       persona:
+  #         image: registry.example/personas/finops:1.0
+  #       harness:
+  #         image:
+  #           repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+  #           tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+  #         model: model-default
+  #         maxTurns: 90
+  #       allowedTiers:
+  #         - read
+  #       parameters: []
+  #       lifecycle:
+  #         activeDeadlineSeconds: 1800
+  #         ttlSecondsAfterFinished: 600
+  #       concurrency: 1
+  #       resources:
+  #         requests:
+  #           cpu: 250m
+  #           memory: 512Mi
+  #         limits:
+  #           cpu: "1"
+  #           memory: 2Gi
+  custom: []

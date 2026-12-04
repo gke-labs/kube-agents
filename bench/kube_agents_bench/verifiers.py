@@ -2656,6 +2656,9 @@ AuditId = Literal[
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:
 # a typo fails at spec-load time, as `AuditId` does for the stream.
 AuditStatus = Literal["OPENED", "UPDATED", "CLEAN", "HELD", "NO_FORGE", "STORE_LEDGER"]
+# The grades a fleet audit gives a finding, `SEVERITIES` in the fleet-audit
+# skill's `audit_report.py`; a misspelt grade fails at load, not as a quiet miss.
+FindingSeverity = Literal["critical", "major", "minor"]
 
 # Environment names carrying the read credential, in precedence order. See
 # LedgerIssueContainsVerifier's docstring for what it has to be. A literal
@@ -4881,9 +4884,16 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+def _word_count(text: str) -> int:
+    """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
+
+
 # How much of the answer's headline a reply_chat reason quotes, so a failure
 # names the message it read without echoing a long answer.
 _REPLY_CHAT_HEADLINE_ECHO = 80
+# And how much of the first over-long option label it quotes.
+_REPLY_CHAT_LABEL_ECHO = 60
 
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
@@ -4907,6 +4917,9 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
+    ``max_option_words``: every option (a choice that is not a next step) is
+    at most this many words: a short name for the button, not a sentence. It
+    reads no option as a pass, so pair it with ``min_choices``.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4920,11 +4933,19 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
+    max_option_words: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
-        if not self.headline and not self.next_step and self.min_choices is None:
-            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        if (
+            not self.headline
+            and not self.next_step
+            and self.min_choices is None
+            and self.max_option_words is None
+        ):
+            raise ValueError(
+                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words"
+            )
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4956,6 +4977,10 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        if self.max_option_words is not None:
+            long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
+            if long:
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(
@@ -10199,6 +10224,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "autoscaler-out-of-resources", "dangling-compute-class", "ccc-unbacked-manual-fallback",
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
+        "nap-multifamily-node-affinity",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
@@ -11156,7 +11182,7 @@ def report_store_command(
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
-    the ``title``, ``recommendation`` and ``remediation`` of each finding whose id contains
+    the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
     every fragment (``findings``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
@@ -11183,7 +11209,7 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
             }}
         if {fragments!r}:
             entry[{_LISTED_FINDINGS_KEY!r}] = [
-                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
             ]
@@ -11330,7 +11356,10 @@ class StoredFindingCheck(BaseModel):
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
-    impact, which ``finish`` keeps with the title, is not read). ``planted_mark`` is
+    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    the finding's ``severity`` as stored, the grade the collector computed and
+    the run published, read as data rather than from a ledger body that may
+    list or cut a finding by its grade. ``planted_mark`` is
     the mark of a previous run the case's stack planted: when no envelope of
     the store holds it, the plant is gone and the check is an error, not a pass.
     """
@@ -11346,6 +11375,7 @@ class StoredFindingCheck(BaseModel):
     forbidden_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
+    severity: FindingSeverity | None = None
     planted_mark: str | None = None
 
     @model_validator(mode="after")
@@ -11403,6 +11433,8 @@ class StoredFindingCheck(BaseModel):
         kept = [word for word in self.title_lacks if word in title]
         if kept:
             found.append(f"its title holds {kept}")
+        if self.severity is not None and finding.get("severity") != self.severity:
+            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
         return found
 
 
@@ -11619,7 +11651,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     it: what the collector observed and ``finish`` published, read where it was
     stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
     also carries ids a run held without finding them.
-    ``finding`` reads one finding's title, recommendation and remediation as data
+    ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
 
     No envelope from this run is a fail: the audit published nothing where the

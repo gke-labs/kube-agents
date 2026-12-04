@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -65,11 +66,27 @@ const (
 	agentScheduleReasonProfileNotFound   = "ProfileNotFound"
 	agentScheduleReasonProfileDisallowed = "ProfileTierDisallowed"
 	agentScheduleReasonNoPlatformAgent   = "NoPlatformAgent"
-	// agentScheduleReasonUserDeferred: a schedule the PlatformAgent didn't
-	// render. User schedules are deferred to Track 7 (#5624; decided B on
-	// #5635): which identity the gateway resolves a creator's tier from is
-	// open, so none fires, and the gateway refuses origin user anyway.
+	// agentScheduleReasonUserDeferred: a user schedule that is admitted (a
+	// creator, within the limits, its profile exists, the creator policy in
+	// place and the creator written under it) but doesn't fire yet:
+	// the gateway takes user submissions from Track 7's fire path (#5624),
+	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
+	// stamped on it (a migrated job, or one written around the broker), or a
+	// creator not written under the live creator policy (created-under-policy
+	// isn't its uid), so no one's tier to run at. The schedule tool's update
+	// adopts it.
+	agentScheduleReasonNeedsAdoption = "NeedsAdoption"
+	// agentScheduleReasonUserLimitExceeded: a user schedule beyond the
+	// install's maxUserSchedules oldest, or firing more often than every
+	// userScheduleMinInterval (design section 6; the reconciler is the
+	// backstop for anything written around the broker).
+	agentScheduleReasonUserLimitExceeded = "UserLimitExceeded"
+	// agentScheduleReasonCreatorPolicyMissing: the AgentSchedule creator
+	// admission policy isn't in place as shipped (creatorPolicyInPlace), so
+	// no user schedule is admitted.
+	agentScheduleReasonCreatorPolicyMissing = "CreatorPolicyMissing"
 	// agentScheduleReasonBuiltinNotFromOperator: labelled builtin, but not
 	// one of the built-in schedules the install's PlatformAgent renders (a
 	// schedule someone else labelled, say, before the admission policy
@@ -228,6 +245,21 @@ type AgentScheduleReconciler struct {
 	// BuiltinNames, when set, replaces the built-in set the PlatformAgent
 	// renders (agentScheduleBuiltinNames). Tests set it.
 	BuiltinNames func(*agentv1alpha1.PlatformAgent) []string
+	// APIReader reads the AgentSchedule creator admission policy uncached
+	// (creatorPolicyInPlace): the operator may get it by name and nothing
+	// more, so a cached read, which lists and watches, would be refused.
+	APIReader client.Reader
+	// CreatorPolicySignalled, when set, replaces the chart's signal that it
+	// rendered the creator admission policy (A2A_AGENTSCHEDULE_CREATOR_POLICY).
+	// Tests set it.
+	CreatorPolicySignalled func() bool
+	// OperatorUsername, when set, replaces the operator's own username as
+	// the API server reports it (operatorUsername), the one identity the
+	// creator policy may exempt. Tests set it.
+	OperatorUsername func(context.Context) (string, error)
+
+	selfMu   sync.Mutex
+	selfName string
 }
 
 func (r *AgentScheduleReconciler) now() time.Time {
@@ -340,6 +372,7 @@ func runNowKey(sched *agentv1alpha1.AgentSchedule, token string) string {
 	return fmt.Sprintf("run-now/%s/%s/%s", sched.Namespace, sched.Name, token)
 }
 
+// +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-agentschedule-creator,verbs=get
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=agentschedules,verbs=get;list;watch
 // +kubebuilder:rbac:groups=kubeagents.x-k8s.io,resources=agentschedules/status,verbs=get;update
 
@@ -360,7 +393,13 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	if !accepted {
-		// Nothing fires; a profile or spec change requeues it.
+		// Nothing fires; a profile or spec change requeues it. Nothing
+		// watches the creator admission policy, which Helm may apply after
+		// the operator rolls, so a schedule waiting on it is retried.
+		if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil &&
+			c.Reason == agentScheduleReasonCreatorPolicyMissing {
+			return ctrl.Result{RequeueAfter: creatorPolicyRetry}, r.writeStatus(ctx, &sched, pass)
+		}
 		return ctrl.Result{}, r.writeStatus(ctx, &sched, pass)
 	}
 	if sched.Status.NextScheduleTime != nil && sched.Status.Schedule != sched.Spec.Schedule {
@@ -397,9 +436,11 @@ func (r *AgentScheduleReconciler) forgetNamespace(namespace string) {
 	}
 }
 
-// accept sets the Accepted condition: the schedule parses, and its profile
-// exists, allows the unattended tier, and lists the schedule's script if it
-// names one. The gateway checks the tier again at every submission, and the
+// accept sets the Accepted condition: the schedule parses and its name is
+// valid; for a built-in, its profile exists, allows the unattended tier, and
+// lists the schedule's script if it names one; for a user schedule,
+// userScheduleProblem's checks (a creator, the limits, the profile exists,
+// no tier check). The gateway checks the tier again at every submission, and the
 // dispatcher the script, since a profile can change after this ran.
 func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alpha1.AgentSchedule, pass *schedulePass) (cron.Schedule, *agentv1alpha1.PlatformAgent, bool, error) {
 	cond := metav1.Condition{Type: agentv1alpha1.AgentScheduleConditionAccepted, ObservedGeneration: sched.Generation}
@@ -445,11 +486,17 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		return nil, nil, false, nil
 	}
 	if origin != agentv1alpha1.AgentScheduleOriginBuiltin {
-		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonUserDeferred
-		cond.Message = "only schedules the PlatformAgent renders run for now; user schedules wait on Track 7 (#5624)"
-		if sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin {
+		cond.Status = metav1.ConditionFalse
+		switch {
+		case sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin:
 			cond.Reason = agentScheduleReasonBuiltinNotFromOperator
 			cond.Message = "labelled builtin, but not a built-in schedule this install's PlatformAgent renders, so it runs as nothing"
+		default:
+			reason, msg, err := r.userScheduleProblem(ctx, sched, agent, cronSched)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			cond.Reason, cond.Message = reason, msg
 		}
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
@@ -957,15 +1004,22 @@ func ptrTime(t time.Time) *metav1.Time {
 }
 
 // schedulesForProfile maps an AgentProfile event to the schedules that name
-// it, so a tier change re-runs their Accepted check.
+// it, so a tier change re-runs their Accepted check, and to every user
+// schedule beside it, whose place under the cap depends on which profiles
+// exist.
 func (r *AgentScheduleReconciler) schedulesForProfile(ctx context.Context, obj client.Object) []reconcile.Request {
 	var list agentv1alpha1.AgentScheduleList
 	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
 		return nil
 	}
 	var reqs []reconcile.Request
-	for _, s := range list.Items {
-		if s.Spec.ProfileRef.Name == obj.GetName() {
+	for i := range list.Items {
+		s := &list.Items[i]
+		// A user schedule on any profile, too: only one whose profile exists
+		// counts toward the cap, so creating or deleting a profile can move
+		// another profile's schedule across it.
+		if s.Spec.ProfileRef.Name == obj.GetName() ||
+			(s.Labels[agentv1alpha1.AgentScheduleOriginLabel] != agentv1alpha1.AgentScheduleOriginBuiltin && metav1.GetControllerOf(s) == nil) {
 			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name}})
 		}
 	}
@@ -1011,6 +1065,238 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A user schedule's place under the cap depends on its neighbours:
+		// one created, deleted, adopted (annotated) or re-timed re-queues the
+		// others. Status writes change none of these, so they don't fan out.
+		Watches(&agentv1alpha1.AgentSchedule{}, handler.EnqueueRequestsFromMapFunc(r.userSchedulesInNamespace),
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
 		Named("agentschedule").
 		Complete(r)
+}
+
+// maxUserSchedules and userScheduleMinInterval are design section 6's limits
+// on user schedules: an install admits its 32 oldest, and none may fire more
+// often than every 5 minutes.
+const (
+	maxUserSchedules        = 32
+	userScheduleMinInterval = 5 * time.Minute
+)
+
+// userScheduleIntervalFrom and userScheduleIntervalSpan are where and how far
+// a schedule's fire times are walked to find its shortest gap: a leap year
+// and the common year after it (2024 and 2025), plus a day into the next, so
+// every month end is crossed, 29 February and the 28 February that runs
+// straight into 1 March included. A fixed start makes the answer a property
+// of the expression alone, not of when it was asked, so it is cached per
+// expression and never changes under a schedule that didn't. It can miss a
+// gap that appears only when a day of the week falls on a particular date in
+// a year it doesn't walk.
+var (
+	userScheduleIntervalFrom = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	userScheduleIntervalSpan = (366 + 365 + 1) * 24 * time.Hour
+	shortestIntervalCache    sync.Map // expression -> time.Duration
+)
+
+// userScheduleProblem is a user schedule's Accepted reason and message:
+// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
+// ProfileNotFound with no profile, CreatorPolicyMissing without the creator
+// admission policy in place, NeedsAdoption with a creator not written under
+// it (its provenance), UserLimitExceeded past the cap, and otherwise
+// admitted, which still reads UserSchedulesDeferred: the run's tier
+// is its creator's, resolved by the gateway when it fires, so no tier is
+// checked here, and the gateway takes user submissions only from Track 7's
+// fire path (#5624). The checks before the cap make the schedule fully
+// admissible, so the cap compares it only with schedules as admissible.
+func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
+	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
+	if !hasUserScheduleCreator(sched) {
+		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("no creator: %s and %s are unset or not a backend and a pseudonymous subject, so there is no one whose tier it could run at; the schedule tool's update (not shipped yet) adopts it",
+			agentv1alpha1.AgentScheduleCreatedByBackendAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation), nil
+	}
+	if gap := shortestFireInterval(sched.Spec.Schedule, cronSched); gap < userScheduleMinInterval {
+		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("it fires as often as every %s; a user schedule may fire at most every 5 minutes", gap), nil
+	}
+	var profile agentv1alpha1.AgentProfile
+	err := r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	switch {
+	case apierrors.IsNotFound(err):
+		return agentScheduleReasonProfileNotFound, fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name), nil
+	case err != nil:
+		return "", "", err
+	}
+	// The creator admission policy next, since only it keeps anyone but the
+	// schedule tool from naming a creator: without it in place no user
+	// schedule is admitted. Then the creator's provenance, the live policy's
+	// uid, so a creator written before it, or under an earlier copy, isn't
+	// trusted. Both come before the cap, which counts only schedules as
+	// admissible as this one.
+	signalled := agentScheduleCreatorPolicySignalled
+	if r.CreatorPolicySignalled != nil {
+		signalled = r.CreatorPolicySignalled
+	}
+	self := r.operatorUsername
+	if r.OperatorUsername != nil {
+		self = r.OperatorUsername
+	}
+	policyUID, why, err := creatorPolicyInPlace(ctx, signalled(), r.APIReader, self, sched.Namespace)
+	if err != nil {
+		return "", "", err
+	}
+	if policyUID == "" {
+		return agentScheduleReasonCreatorPolicyMissing, why + "; until it is in place no user schedule is admitted, because anyone who can write an AgentSchedule could name its creator", nil
+	}
+	if !creatorWrittenUnder(sched, policyUID) {
+		return agentScheduleReasonNeedsAdoption, fmt.Sprintf("its creator wasn't written under the creator admission policy in force: %s doesn't name it, so the creator may predate the policy or an earlier copy of it; the schedule tool's update (not shipped yet) adopts it",
+			agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation), nil
+	}
+	over, err := r.beyondUserScheduleCap(ctx, sched, agent, policyUID)
+	if err != nil {
+		return "", "", err
+	}
+	if over {
+		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
+	}
+	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
+}
+
+// creatorWrittenUnder is whether sched's creator provenance names policyUID,
+// the creator admission policy in force.
+func creatorWrittenUnder(sched *agentv1alpha1.AgentSchedule, policyUID types.UID) bool {
+	return policyUID != "" && sched.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] == string(policyUID)
+}
+
+// hasUserScheduleCreator is whether the creator annotations name a requester
+// in the form the gateway resolves a tier for (a2a/lib.ValidateRequester): a
+// backend that is a dot-free DNS-1123 label, and a subject that is "hmac:"
+// and 32 lowercase hex digits. Either one missing, padded or in another form
+// is no creator.
+func hasUserScheduleCreator(sched *agentv1alpha1.AgentSchedule) bool {
+	backend := sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation]
+	return len(validation.IsDNS1123Label(backend)) == 0 &&
+		validCreatorSubject(sched.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation])
+}
+
+// creatorSubjectPrefix and creatorSubjectHexLen are the gateway's pseudonym:
+// "hmac:" and the first 16 bytes of an HMAC-SHA256 in lowercase hex
+// (a2a/lib.RequesterSubjectPrefix).
+const (
+	creatorSubjectPrefix = "hmac:"
+	creatorSubjectHexLen = 32
+)
+
+// validCreatorSubject is whether s is the gateway's pseudonym.
+func validCreatorSubject(s string) bool {
+	hex, ok := strings.CutPrefix(s, creatorSubjectPrefix)
+	if !ok || len(hex) != creatorSubjectHexLen {
+		return false
+	}
+	for i := 0; i < len(hex); i++ {
+		if c := hex[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// shortestFireInterval is the shortest gap between consecutive fire times of
+// expr (parsed as s), walked over userScheduleIntervalSpan from
+// userScheduleIntervalFrom and cached per expression. The walk stops at the
+// first gap under the floor. A schedule that fires once or never in the span
+// reads as the span.
+func shortestFireInterval(expr string, s cron.Schedule) time.Duration {
+	if v, ok := shortestIntervalCache.Load(expr); ok {
+		return v.(time.Duration)
+	}
+	shortest := userScheduleIntervalSpan
+	end := userScheduleIntervalFrom.Add(userScheduleIntervalSpan)
+	for prev := s.Next(userScheduleIntervalFrom); !prev.IsZero() && !prev.After(end); {
+		next := s.Next(prev)
+		if next.IsZero() {
+			break
+		}
+		if gap := next.Sub(prev); gap < shortest {
+			shortest = gap
+		}
+		if shortest < userScheduleMinInterval {
+			break
+		}
+		prev = next
+	}
+	shortestIntervalCache.Store(expr, shortest)
+	return shortest
+}
+
+// beyondUserScheduleCap is whether sched is past the install's
+// maxUserSchedules oldest admissible user schedules, by creation time (name
+// breaks a tie). Another schedule counts only if it would be admitted itself
+// (userScheduleAdmissible) with its creator written under the policy in force
+// (policyUID), so one that can never run takes no place: nor can a creator
+// forged before the policy fill the cap.
+func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sched *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, policyUID types.UID) (bool, error) {
+	var all agentv1alpha1.AgentScheduleList
+	if err := r.List(ctx, &all, client.InNamespace(sched.Namespace)); err != nil {
+		return false, err
+	}
+	var profiles agentv1alpha1.AgentProfileList
+	if err := r.List(ctx, &profiles, client.InNamespace(sched.Namespace)); err != nil {
+		return false, err
+	}
+	known := make(map[string]bool, len(profiles.Items))
+	for i := range profiles.Items {
+		known[profiles.Items[i].Name] = true
+	}
+	builtins := r.builtinNames(agent)
+	now := r.now()
+	ahead := 0
+	for i := range all.Items {
+		o := &all.Items[i]
+		if o.Name == sched.Name || !userScheduleAdmissible(o, agent, builtins, known, now) || !creatorWrittenUnder(o, policyUID) {
+			continue
+		}
+		if o.CreationTimestamp.Before(&sched.CreationTimestamp) ||
+			(o.CreationTimestamp.Equal(&sched.CreationTimestamp) && o.Name < sched.Name) {
+			ahead++
+		}
+	}
+	return ahead >= maxUserSchedules, nil
+}
+
+// userScheduleAdmissible is whether o would be admitted but for the cap: a
+// user schedule, not being deleted, whose name the trigger can carry, whose
+// prompt or script is valid for a user schedule, that matches a date, has a
+// creator, keeps the floor, and whose profile exists. accept's own checks,
+// in the same terms, so the cap counts exactly the schedules that run.
+func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, now time.Time) bool {
+	if o.DeletionTimestamp != nil ||
+		agentScheduleOrigin(o, agent, builtins) != agentv1alpha1.AgentScheduleOriginUser ||
+		o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin ||
+		len(validation.IsDNS1123Label(o.Name)) > 0 ||
+		agentScheduleScriptProblem(o, agentv1alpha1.AgentScheduleOriginUser) != "" ||
+		!hasUserScheduleCreator(o) || !profiles[o.Spec.ProfileRef.Name] {
+		return false
+	}
+	cs, err := parseAgentSchedule(o.Spec.Schedule)
+	if err != nil || cs.Next(now).IsZero() {
+		return false
+	}
+	return shortestFireInterval(o.Spec.Schedule, cs) >= userScheduleMinInterval
+}
+
+// userSchedulesInNamespace re-queues the user schedules beside a schedule
+// that was created, deleted, relabelled or re-annotated (a creator stamped,
+// say), since each one's place under the cap depends on the others.
+func (r *AgentScheduleReconciler) userSchedulesInNamespace(ctx context.Context, obj client.Object) []reconcile.Request {
+	var all agentv1alpha1.AgentScheduleList
+	if err := r.List(ctx, &all, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var reqs []reconcile.Request
+	for i := range all.Items {
+		o := &all.Items[i]
+		if o.Name == obj.GetName() || o.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin || metav1.GetControllerOf(o) != nil {
+			continue
+		}
+		reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(o)})
+	}
+	return reqs
 }

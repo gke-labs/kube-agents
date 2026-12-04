@@ -138,6 +138,31 @@ the unreadable server. The check also runs when the provision Job is re-created 
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
 has been provisioned. It doesn't repair a server that drops out of a running bus.
 
+**Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
+upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
+ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
+check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
+minutes on a provisioned bus of more than one server that is settled (no roll, conversion or
+provisioning Job running), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. The read
+goes to each server's monitor port, which the bus fence admits by the operator's own identity, so it
+runs with or without the metrics exporter; without that identity the condition is removed.
+
+A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
+`False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
+again. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
+its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
+leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed
+at all, it says the bus can't place or change streams and isn't one stray to restart. A `False` that
+named a server since back, while another left a moment ago, gives way to `True` (`NoneOutsideLong`).
+
+`Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`, ranked below the reasons that report
+lost function and above the spec's resource refusals. `Ready` doesn't: every bus stream is created at
+the bus's replica count, so with one server out the others still hold each stream's quorum, and what's
+lost is the room for one more failure. Measured on a provisioned three-server bus across 27 restarts,
+with and without a `nats.conf` change, a restarted server was listed current within about a second of
+its pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
 and once per operator start (an in-memory record per agent, so a restart or leader failover repeats it once,
@@ -320,7 +345,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Seven KV buckets ride the same JetStream deployment:
+Eight KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -329,8 +354,8 @@ Seven KV buckets ride the same JetStream deployment:
   gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
   in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
-  writer by grant, and since the 8/31 narrowing the only reader too: no other user
-  holds `$KV.session-state.>` on either side, and the web user's consumer-create route
+  writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact's
+  `kv-compact` principal below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the
   per-stream enumeration. One write route survives and is the deliver-subject residue
   recorded with the web user below, not an exception to it: a consumer created on a
@@ -340,6 +365,37 @@ Seven KV buckets ride the same JetStream deployment:
   is a statement about grants, not a property the subject list enforces. The residue's
   closes are the residue paragraph's: the callout, or a separate account with an
   export/import.
+
+  The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
+  as routine (a finished task, a door task, an ended session, a released warm pod), so
+  every delete leaves a delete marker that stays until something purges it. With
+  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
+  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
+  migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
+  last message, headers only, and purges each marker older than 30 minutes up to the
+  marker's own sequence, so a marker younger than that stays for a watcher that hasn't
+  caught up, and a key the gateway writes again while the compact runs keeps its new value
+  (a purge of the whole key, as `nats kv compact` does, took that value too). `kv-compact` holds
+  `STREAM.INFO`, a consumer create filtered to the whole bucket, consumer delete, flow
+  control and `STREAM.PURGE` on `KV_session-state`, and nothing on any other stream, no
+  topic and no account-level request. Neither `provision` nor the gateway holds a purge
+  anywhere. What its grants can't take away: it could read every value in the bucket, the
+  bounded copy of a task's ask included, since its consumer create can't be held to
+  headers only (the compact asks for headers only and reads no value); the purge's subject filter and keep count are body
+  fields, so it could purge the whole bucket, live keys included, not just markers; its
+  consumer delete takes any consumer name on `KV_session-state`, the gateway's own watchers
+  there included (they end, and the gateway makes them again); and its consumer create
+  carries the deliver-subject residue below. A run that fails is one
+  failed Job an hour: no retry, a five-minute deadline, removed an hour after it finishes.
+  The first run after an upgrade can be one: a completed provision Job doesn't show the
+  callouts serve a map with `kv-compact` in it yet. The compact holds every listed
+  marker's key and sequence in memory before it purges, so its pod has its own 768Mi memory limit
+  and a `GOMEMLIMIT` of 640MiB, so the Go runtime collects before the limit rather than
+  letting its heap reach twice the live set; in a bucket near full, a run purges until its
+  deadline and the next hour's carries on. No compact starts while a bus migration holds
+  provisioning; one already running then finishes or fails inside its five-minute deadline.
+
 - `cap` - capability entries per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`), which landed on KV-backed
   capabilities. **Armed 9/9**, and the one bucket here whose grant story is a read
@@ -392,6 +448,14 @@ Seven KV buckets ride the same JetStream deployment:
   every later run's record. Provision and seed hold CREATE and INFO on it for the
   info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
   record holds (section 4).
+- `SCHEDULE_THREADS` - the home-channel thread each schedule posts into for one UTC day,
+  keyed `<jobKey>.<YYYY-MM-DD>`, so a gateway failover keeps posting into the day's
+  thread. The first post of a day claims the key with a create before it posts, so two
+  replicas overlapping on it open one thread. The gateway is its only reader and writer
+  by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
+  A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
+  seed hold CREATE and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
 
 ## Accounts and connection-time authorization
 
@@ -737,8 +801,10 @@ Layout:
   its consumer names are derived from the pod the API server attested rather than chosen
   by the client, so the grant can name them exactly instead of by prefix. The two
   pre-created `TASKS` durables are the other case: their names are fixed, so a deny can name
-  them exactly too. The real close is a
-  separate account with an export/import, which stays open.
+  them exactly too. `kv-compact`'s consumer create on `KV_session-state` carries the same
+  residue: its name token is any (the compact's consumer name is random) and its deliver
+  subject is the body's, so it can aim a replay of the session registry anywhere. The real
+  close is a separate account with an export/import, which stays open.
 
   **The probe subject.** `a2a.topics.shared.probe` is provisioned into `TOPICS-STATE`
   with **no writer in any user's publish list** - the single deliberate exception to the
@@ -760,7 +826,7 @@ Layout:
   (the auth callout, the agent pod - whose sidecars, the Hermes bridge included, share
   its labels - the A2A gateway, the capability verifier, the AgentProfile dispatcher (when
   rendered), session pods by the spawner's
-  labels, the provision Job,
+  labels, the provision Job, the hourly session-state compact Job,
   and the hand-applied seed Job; **amended 10/6:** and the operator's own pod, by the
   `kubeagents.x-k8s.io/a2a-bus-client: operator` label from the operator's namespace,
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
@@ -867,7 +933,10 @@ Layout:
   publish on `chat.notify.gchat`, `chat.notify.slack`, `chat.notify.teams` and `chat.notify.console` (one subject per
   backend the gateway can hold, and the console's) and subscribe on `chat.notify.reply.agent.>`;
   the gateway user gains the matching grants (subscribe on the four request subjects, publish on
-  the reply namespace). No other
+  the reply namespace). **Amended 11/24:** on an eval install (the operator's
+  `A2A_INJECT_BACKEND`), the agent also publishes, and the gateway also subscribes to,
+  `chat.notify.inject`, the inject door's route, with APP's export and TRUSTED's import of it
+  beside the console's; exactly that subject, and none of it is rendered with the flag off. No other
   principal holds either subject. The reply namespace is its own rather than the agent's
   `_INBOX`, so the gateway cannot publish into the inbox where the agent reads its JetStream
   replies. Core NATS, like the console subjects: the provision Job is untouched.

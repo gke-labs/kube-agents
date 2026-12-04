@@ -241,6 +241,19 @@ over it is answered `429 Too Many Requests` with `Retry-After: 1`, which client-
 `portforward` and `proxy` subresources stay open for as long as the caller follows them, and take
 no slot.
 
+Gauges on the metrics listener show how full the proxy is.
+`kubeagents_kube_proxy_in_flight_slots_in_use` is the shared slots held right now and
+`kubeagents_kube_proxy_in_flight_slots_capacity` is the cap, so the first over the second is the
+saturation; both are `0` when there is no cap. `kubeagents_kube_proxy_long_running_requests` is
+the admitted watches and long-running subresource requests open, which take no slot.
+`kubeagents_kube_proxy_in_flight_requests` counts every request the handler is working on, those
+long-running ones and the ones it is about to refuse included, so it is not comparable with the
+cap. `kubeagents_kube_proxy_in_flight_slots_refused_total` counts the requests the shared cap
+answered `429`. It is the shared cap's part of `outcome="throttled"` in
+`kubeagents_kube_proxy_requests_total`, which counts every `429`; the per-caller and group part
+is `kubeagents_kube_proxy_rejected_requests_total` under the `caller_*` reasons below, where the
+shared cap's `429` is not counted.
+
 That cap does not stop one caller from holding all of it, or from opening watches without end.
 `Config.CallerLimits` does. It returns, for a caller, a `CallerLimits`: `MaxInFlight`, the most
 requests of the kind the shared cap counts that the caller may have in flight, and

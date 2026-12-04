@@ -25,6 +25,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/askkind"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
@@ -233,8 +234,9 @@ type Config struct {
 	CapabilityOptional bool
 
 	// StopOnWriteRefusal stops the harness at the first definitive write
-	// refusal the broker client recorded in WriteRefusalFile (refusal.go)
-	// and ends the task failed with the refused verb, and the rule where
+	// refusal, or kubectl write attempt, the broker client recorded in
+	// WriteRefusalFile (refusal.go) and ends the task failed with the
+	// refused verb, and the rule where
 	// the reason names one. No tool output is read for it. applyDefaults sets
 	// it for a profile pod (ProfileExecutor) and for a session pod with a
 	// WriteRefusalDir; a test sets it directly.
@@ -253,7 +255,7 @@ type Config struct {
 	WriteRefusalDir string
 
 	// TurnCredentialFile is a session pod's per-turn credential file
-	// (CREDENTIAL_PROXY_TASK_TOKEN_FILE, on a tmpfs emptyDir the gateway
+	// (CREDENTIAL_PROXY_SESSION_TOKEN_FILE, on a tmpfs emptyDir the gateway
 	// mounts). Every turn removes whatever is there first, writes the token
 	// of a turn whose submission carries a sessionTurnCredential part, names
 	// the file in that turn's harness environment only, and removes it when
@@ -538,6 +540,11 @@ type adapter struct {
 	// harnessModel is the model the harness named at init, carried onto
 	// each turn's usage part.
 	harnessModel string
+	// progressTail is the end of a streamed progress piece held back
+	// because it may still become a step line (chatanswer.HeldStepTail): it
+	// goes in front of the next piece, or out on its own at the turn's next
+	// tool call or result, or the stream's end (flushProgressTail).
+	progressTail string
 	// costSeen is the last result line's total_cost_usd, and costKnown
 	// whether one has been read: the harness reports a running total for
 	// the process, so a turn's cost is the difference from the line before
@@ -1221,13 +1228,16 @@ const (
 	stopDeadline     supervisorStop = "deadline"
 	stopAbandoned    supervisorStop = "abandoned"
 	stopWriteRefused supervisorStop = "write-refused"
-	// stopDelegated is a record only in respawn mode: a delegation can't
-	// precede a respawn. The next process's steer is taken only at a turn's
-	// result, and the delegate arm refuses once one is taken (nextPrompt)
-	// or the result is in; a delegation before the result ends the turn
-	// with no steer taken, so the loop ends the task with the delegation
-	// line before any respawn decision. TestNoSupervisorStopStartsAnotherProcess
-	// pins that behaviour; this record backs it up.
+	// stopDelegated is a record only in respawn mode: a session's
+	// delegation can't precede a respawn. The next process's steer is taken
+	// only at a turn's result, and the delegate arm refuses once one is
+	// taken (nextPrompt) or the result is in; a delegation before the
+	// result ends the turn with no steer taken, so the loop ends the task
+	// with the delegation line before any respawn decision.
+	// TestNoSupervisorStopStartsAnotherProcess pins that behaviour; this
+	// record backs it up. A profile task's delegation (a.dispatched) is not
+	// a stop: it opens a wait, and its delivery starts the next process
+	// (#7894, waitingBetweenProcesses).
 	stopDelegated supervisorStop = "delegated"
 	// stopEvicted: SIGTERM; supervise returns from that arm at once.
 	stopEvicted supervisorStop = "evicted"
@@ -1245,7 +1255,11 @@ var supervisorStops = []supervisorStop{stopDecided, stopCanceled, stopDeadline, 
 // does not go onto the running harness's stdin. Its stdin is closed instead,
 // and once it has exited, drained and been reaped with everything it started
 // (killLeftovers), the driver prepares the next turn and respawn starts a
-// fresh harness on the same conversation with the steer as its prompt.
+// fresh harness on the same conversation with the steer as its prompt. A
+// profile task's delivery of its children's results (writeDelivery) starts
+// the next process the same way; between its hand-off turn's clean exit and
+// that delivery no process is alive, and the loop runs on
+// (waitingBetweenProcesses, #7894).
 func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-chan string, cancelCh <-chan struct{}, delegateCh <-chan delegateAsk, respawn *respawner) (Result, error) {
 	log := a.log
 	started := time.Now()
@@ -1328,8 +1342,10 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		held       []string
 		// nextPrompt is the held steer the next process starts with, in
 		// respawn mode: taken at a turn boundary, sent once the current
-		// process is gone.
-		nextPrompt string
+		// process is gone. It is the children's delivery instead when
+		// nextIsDelivery is set (#7894), which is never refused as a steer.
+		nextPrompt     string
+		nextIsDelivery bool
 		// halted is every stop recorded for the task (halt). A respawn
 		// needs it empty.
 		halted []supervisorStop
@@ -1389,11 +1405,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			held, nextPrompt = nil, ""
 			return
 		}
-		// A steer taken for the next process (respawn mode) never ran.
-		if nextPrompt != "" {
+		// A steer taken for the next process (respawn mode) never ran. A
+		// delivery taken for it is no one's message, so nothing is refused.
+		if nextPrompt != "" && !nextIsDelivery {
 			a.publishSteerRefusal(nextPrompt, "")
-			nextPrompt = ""
 		}
+		nextPrompt, nextIsDelivery = "", false
 		for _, text := range held {
 			a.publishSteerRefusal(text, "")
 		}
@@ -1420,8 +1437,23 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	// writeDelivery writes the children's ends onto stdin as one user turn,
 	// counted like a steer, so the result that settles it is the
 	// deliverable. A driver that holds steers prepares the turn first, as it
-	// does for a held steer; its failure ends the task.
+	// does for a held steer; its failure ends the task. In respawn mode it
+	// takes the delivery as the next process's prompt instead, and
+	// respawner.prepare prepares that turn (#7894).
 	writeDelivery := func(text string) {
+		// One turn per process (respawn mode, #7894): the delivery is the
+		// next process's prompt, started on a fresh process that resumes the
+		// conversation once this one is gone, as a held steer is. The
+		// respawn prepares that turn (respawner.prepare).
+		if respawn != nil {
+			nextPrompt, nextIsDelivery = text, true
+			deliveryAhead = pendingTurns
+			pendingTurns++
+			a.turnCommitted = true
+			proc.closeStdin()
+			log.Info("delegated tasks' results start the next harness process", "task", a.taskID)
+			return
+		}
 		if holdSteers {
 			if err := a.cfg.driver().PrepareTurn(ctx, a.turnDirs(proc.cmd.Env)); err != nil {
 				log.Warn("preparing the delivery turn failed; ending the task", "task", a.taskID, "err", err)
@@ -1473,6 +1505,17 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	// the model: held for the turn's result, or written and queued behind
 	// the running turn.
 	deliveryUnread := func() bool { return heldWhy != "" || deliveryAhead > 0 }
+	// waitingBetweenProcesses is a one-turn-per-process task (respawn mode)
+	// whose harness exited cleanly at its hand-off turn's result while its
+	// children run (#7894): no process is alive, and the task stays open on
+	// the children's ends, the reserve, a steer, cancel, the deadline and
+	// eviction until its delivery starts the next process. A process that
+	// exited with an error, or any stop, ends the wait as it ends the task.
+	waitingBetweenProcesses := func() bool {
+		return respawn != nil && exited && waitErr == nil && wait != nil && !wait.delivered &&
+			nextPrompt == "" && !sawResult && !canceled && !deadlineHit && refused == nil &&
+			len(halted) == 0 && !a.abandoned() && !a.failClosed()
+	}
 	deliver := func(why string) {
 		if wait == nil || wait.delivered {
 			return
@@ -1484,7 +1527,10 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
-		if holdSteers && pendingTurns > 0 {
+		// A steer already taken for the next process (respawn mode) runs
+		// first: the delivery waits for that turn's result, as it waits for
+		// a running turn's.
+		if (holdSteers && pendingTurns > 0) || (respawn != nil && nextPrompt != "") {
 			heldWhy = why
 			log.Info("delivery held until the turn boundary", "task", a.taskID)
 			return
@@ -1498,12 +1544,28 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 	}()
 
 	events := proc.events
+	// waitsWithNoProcess is the loop's own test of it: also everything the
+	// hand-off process wrote has been read and its turn's result absorbed
+	// (no turn pending, no read error). A process that exits without its
+	// turn's result is a task that ended, not one that waits; the arms
+	// still take a child's end, a reserve or a steer in the moment between
+	// the reap and the last read (waitingBetweenProcesses), since their
+	// result follows.
+	waitsWithNoProcess := func() bool {
+		return waitingBetweenProcesses() && events == nil && pendingTurns <= 0 && proc.scanErr() == nil
+	}
 	for {
-		for events != nil || !exited {
+		for events != nil || !exited || waitsWithNoProcess() {
 			select {
 			case evs, ok := <-events:
 				if !ok {
 					events = nil
+					// A stream that ends with no result, a crash say, still
+					// shows the prose its last piece held back; a refused or
+					// abandoned one publishes none.
+					if refused == nil && !a.abandoned() {
+						a.flushProgressTail(ctx)
+					}
 					continue
 				}
 				// An abandoned task's stdout is drained, not published: the
@@ -1543,7 +1605,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 							// SIGTERM to the process group, SIGKILL after
 							// KillGrace. The loop still drains its stdout and
 							// reaps it before the terminal below.
-							log.Info("the broker refused a write; stopping the harness",
+							log.Info("a write was refused or attempted and not made; stopping the harness",
 								"task", a.taskID, "rule", refused.rule, "verb", refused.verb)
 							proc.closeStdin()
 							proc.kill(a.cfg.KillGrace)
@@ -1570,15 +1632,26 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						if answerscrub.OpensWithUnstructuredReasoning(ev.Text) {
 							break
 						}
-						if text := a.scrub(ev.Text); text != "" {
-							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+						// The step line is the result's button, not prose: the
+						// last text block repeats on progress, where a reader
+						// takes its last line, so it goes there without it
+						// (chatanswer.VisibleText), as the result's text does.
+						// A streamed piece can end partway into a step line
+						// that the next piece finishes, so an open one at its end
+						// waits for it.
+						piece := ev.Text
+						if ev.Delta {
+							piece, a.progressTail = chatanswer.HeldStepTail(a.progressTail + piece)
 						}
+						a.publishProgress(ctx, piece)
 					case EventActivity:
+						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
+						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
 						// one all read tokens.
@@ -1658,7 +1731,10 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						} else if pendingTurns <= 0 && wait != nil && !wait.delivered {
 							// A turn that ends while the children run is not the
 							// deliverable: stdin stays open for the delivery turn,
-							// and the stream says what the task is waiting on.
+							// and the stream says what the task is waiting on. A
+							// one-turn-per-process harness exits instead, and the
+							// delivery starts the next process
+							// (waitingBetweenProcesses).
 							pendingTurns = 0
 							log.Info("turn result absorbed; waiting on delegated tasks",
 								"task", a.taskID, "outstanding", wait.outstanding())
@@ -1706,7 +1782,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					log.Info("steer for an abandoned task dropped", "task", a.taskID)
 					continue
 				}
-				if sawResult || exited || refused != nil {
+				if sawResult || (exited && !waitingBetweenProcesses()) || refused != nil {
 					// Post-deliverable steer: the deliverable is chosen and
 					// the harness is wrapping up, so this correction cannot be
 					// absorbed. The payload spec requires the refusal be
@@ -1720,8 +1796,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					a.publishSteerRefusal(text, "")
 					continue
 				}
-				if holdSteers {
-					// Written after this turn's result and PrepareTurn.
+				if holdSteers || waitingBetweenProcesses() {
+					// Written after this turn's result and PrepareTurn; with
+					// no process alive, the next process takes it.
 					held = append(held, text)
 					log.Info("steer held until the turn boundary", "task", a.taskID)
 					continue
@@ -1776,8 +1853,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				// Cancel and the deadline end the turn when they fire, not when
 				// the harness finally dies: a call in that window would publish
 				// a child and turn the canceled task into a completed one.
-				// In respawn mode a held steer taken for the next process
-				// (nextPrompt) means this process's turn has its result.
+				// In respawn mode a held steer or a delivery taken for the
+				// next process (nextPrompt) means this process's turn has its
+				// result.
 				if sawResult || nextPrompt != "" || exited || canceled || deadlineHit || refused != nil || stopForAbandon() || a.failClosed() {
 					ask.reply <- delegateReply{Message: "this turn has already ended"}
 					continue
@@ -1829,7 +1907,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 				if stopForAbandon() {
 					continue
 				}
-				if wait == nil || wait.delivered || sawResult || exited || canceled || deadlineHit || refused != nil {
+				if wait == nil || wait.delivered || sawResult || (exited && !waitingBetweenProcesses()) || canceled || deadlineHit || refused != nil {
 					log.Warn("child result with no open wait dropped", "task", a.taskID)
 					continue
 				}
@@ -1867,7 +1945,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 
 			case <-reserveC:
 				reserveC = nil
-				if sawResult || exited || canceled || deadlineHit || refused != nil || stopForAbandon() {
+				if sawResult || (exited && !waitingBetweenProcesses()) || canceled || deadlineHit || refused != nil || stopForAbandon() {
 					continue
 				}
 				deliver("deadline-reserve")
@@ -1940,15 +2018,16 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			break
 		}
 		// Fail closed: the next process starts only when no stop was
-		// recorded (halt) and the last process exited cleanly after its stdin
-		// closed. A stop that ends the process with a signal or a non-zero
+		// recorded (halt) and the last process exited cleanly (after its stdin
+		// closed, or on its own at a hand-off turn's result). A stop that ends the process with a signal or a non-zero
 		// exit leaves an exit error, so one that forgot to record itself still
 		// starts nothing; a harness that exits 0 on SIGTERM is caught only by
 		// the record. Stops that arrived
 		// while the loop wound down are taken first (pendingStops), and again
 		// after PrepareTurn, the last moment before the spawn. A steer refused
 		// here is refused after the loop (refuseHeld), unless the task was
-		// abandoned.
+		// abandoned; a delivery taken for the next process is nobody's
+		// message and isn't refused.
 		left := a.cfg.TaskDeadline - time.Since(started)
 		if left <= a.cfg.KillGrace && !deadlineHit {
 			deadlineHit = true
@@ -1956,7 +2035,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		pendingStops()
 		if len(halted) > 0 || a.abandoned() || waitErr != nil || a.failClosed() {
-			log.Info("no further harness process for the held steer; refusing it",
+			log.Info("no further harness process for the next turn",
 				"task", a.taskID, "stops", halted, "exitErr", waitErr)
 			break
 		}
@@ -1969,21 +2048,27 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		pendingStops()
 		if len(halted) > 0 || a.abandoned() {
-			log.Info("a stop arrived while the next turn was prepared; refusing the held steer", "task", a.taskID, "stops", halted)
+			log.Info("a stop arrived while the next turn was prepared; no further harness process", "task", a.taskID, "stops", halted)
 			break
 		}
-		prompt := nextPrompt
-		nextPrompt = ""
+		prompt, isDelivery := nextPrompt, nextIsDelivery
+		nextPrompt, nextIsDelivery = "", false
 		next, err := respawn.start(prompt, a.cfg.TaskDeadline-time.Since(started))
 		if err != nil {
 			log.Warn("starting the next harness process failed; ending the task", "task", a.taskID, "err", err)
 			sawResult, resultErr, resultText = true, "spawn-failed"+reasonDetailSeparator+err.Error(), ""
 			a.respawnRefused = true
 			halt(stopDecided)
-			a.publishSteerRefusal(prompt, "")
+			if !isDelivery {
+				a.publishSteerRefusal(prompt, "")
+			}
 			break
 		}
-		log.Info("held steer started a fresh harness process", "task", a.taskID)
+		if isDelivery {
+			log.Info("the delegated tasks' results started a fresh harness process", "task", a.taskID)
+		} else {
+			log.Info("held steer started a fresh harness process", "task", a.taskID)
+		}
 		proc = next
 		events, exited, waitErr, reapTook = proc.events, false, nil, 0
 		startReap(proc)
@@ -2067,15 +2152,23 @@ func (a *adapter) endRefused(r *writeRefusal) (Result, error) {
 	// failed, not rejected: work ran before the refusal, and rejected means
 	// refused before the start (spec-a2a-payloads.md).
 	state := lib.StateFailed
-	return Result{State: state}, a.finalize(state, writeRefusedReason(r), "")
+	return Result{State: state}, a.finalize(state, writeRefusedReason(r, a.cfg.WriteRefusalDir != ""), "")
 }
 
 // completeWith publishes the deliverable and the completed terminal: the
 // harness's clean result, a delegating turn's one-line result, or a script
 // run's output. The deliverable is scrubbed (publishResult). A result that
-// cannot be published fails the task with the publish error.
+// cannot be published fails the task with the publish error. A script run
+// takes no chat layout (completeWithLayout): its stdout is tool output, not a
+// model answer, so structure read off it would be invented.
 func (a *adapter) completeWith(resultText string) (Result, error) {
-	if err := a.publishResult(resultText); err != nil {
+	return a.completeWithLayout(resultText, true)
+}
+
+// completeWithLayout is completeWith, laying the answer out as a chat
+// message when layout is set.
+func (a *adapter) completeWithLayout(resultText string, layout bool) (Result, error) {
+	if err := a.publishResult(resultText, layout); err != nil {
 		state := lib.StateFailed
 		ferr := a.finalize(state, "reason: bus-publish-failed at result - "+err.Error(), "")
 		return Result{State: state}, ferr
@@ -2153,6 +2246,29 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 	a.publishArtifactChunks(ctx, name, []lib.Part{part}, last)
 }
 
+// publishProgress publishes a piece of the model's prose as progress,
+// scrubbed and without a step line at its end (chatanswer.VisibleText), as
+// the result's text is: the step line is the result's button, and a reader
+// of progress takes its last line.
+func (a *adapter) publishProgress(ctx context.Context, piece string) {
+	if piece == "" {
+		return
+	}
+	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+	}
+}
+
+// flushProgressTail publishes a held progress tail on its own, at the turn's
+// next tool call or result, or when the stream ends: a step line held whole
+// comes off there (chatanswer.VisibleText), since nothing followed it, and
+// any other line goes out as it was written.
+func (a *adapter) flushProgressTail(ctx context.Context) {
+	tail := a.progressTail
+	a.progressTail = ""
+	a.publishProgress(ctx, tail)
+}
+
 // publishArtifactChunks is publishArtifactChunk for a chunk of several parts
 // in one artifact-update: a progress line's text and the chat message that
 // marks it.
@@ -2202,6 +2318,28 @@ func (a *adapter) publishArtifactPart(ctx context.Context, name string, part lib
 // publishArtifactParts is publishArtifactPart for several parts in one
 // update.
 func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts []lib.Part, appendChunk, last bool) error {
+	env, err := a.artifactEnvelope(name, parts, appendChunk, last)
+	if err != nil {
+		return err
+	}
+	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
+// publishArtifactPartsAcked is publishArtifactParts for an update the task
+// cannot end without, a chunk of its result: the envelope is built once and
+// published through publishAcked, so an ack lost to a dropped connection is
+// answered by a resend of the same envelope, which the stream stores once.
+func (a *adapter) publishArtifactPartsAcked(ctx context.Context, name string, parts []lib.Part, appendChunk, last bool) error {
+	env, err := a.artifactEnvelope(name, parts, appendChunk, last)
+	if err != nil {
+		return err
+	}
+	return a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
+// artifactEnvelope builds one artifact-update envelope for this task: parts
+// on the named artifact, under a fresh envelopeId.
+func (a *adapter) artifactEnvelope(name string, parts []lib.Part, appendChunk, last bool) (*lib.Envelope, error) {
 	update := lib.ArtifactUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2215,13 +2353,13 @@ func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts [
 	}
 	payload, err := json.Marshal(update)
 	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
+		return nil, fmt.Errorf("marshal: %w", err)
 	}
 	env, err := lib.NewArtifactUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
 	if err != nil {
-		return fmt.Errorf("envelope: %w", err)
+		return nil, fmt.Errorf("envelope: %w", err)
 	}
-	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+	return env, nil
 }
 
 // publishDelegate publishes the session's delegate request as the reserved
@@ -2271,18 +2409,47 @@ func (a *adapter) scrubParameters(params map[string]string) map[string]string {
 
 // publishResult publishes the deliverable as the result artifact, scrubbed
 // (scrub) and then chunked. Empty output still yields one empty chunk:
-// completed must carry a result artifact (assertion 18).
-func (a *adapter) publishResult(text string) error {
+// completed must carry a result artifact (assertion 18). With layout, the
+// last chunk also carries the answer's kube-agents.chat/v1 message, read off
+// the scrubbed text (chatanswer.ResultPart), so every field it lays out is
+// text the scrub already passed; an answer it can't lay out goes as text
+// alone. A last chunk the bus refuses as too large with it goes out without
+// it: the text is the deliverable (spec-a2a-payloads, "Chat messages", Size).
+func (a *adapter) publishResult(text string, layout bool) error {
 	if a.failClosed() {
 		return errPanicked
 	}
 	a.seam(seamResult, a.taskID)
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
-	chunks := chunkString(a.scrub(text), resultChunkSize)
+	scrubbed := a.scrub(text)
+	shown := scrubbed
+	var chat []lib.Part
+	if layout {
+		if part, ok := chatanswer.ResultPart(scrubbed); ok {
+			chat = []lib.Part{part}
+		}
+		// The text a person reads carries no step line: the step is the chat
+		// message's button, and a backend that shows the text alone shows no
+		// bracketed line either (the Hermes bridge's rule, chatanswer.VisibleOr).
+		shown = chatanswer.VisibleOr(scrubbed)
+	}
+	chunks := chunkString(shown, resultChunkSize)
 	for i, chunk := range chunks {
-		if err := a.publishArtifactPart(ctx, lib.ArtifactResult, lib.Part{Kind: "text", Text: chunk},
-			i > 0, i == len(chunks)-1); err != nil {
+		last := i == len(chunks)-1
+		parts := []lib.Part{{Kind: "text", Text: chunk}}
+		if last {
+			parts = append(parts, chat...)
+		}
+		// Acked: the result is a publish the task cannot end without, so a
+		// chunk whose ack is lost is sent again (publishAcked).
+		err := a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts, i > 0, last)
+		var refused *lib.A2AError
+		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
+			a.log.Warn("result too large with its chat message; published as text", "err", err)
+			err = a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts[:1], i > 0, last)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -2414,44 +2581,16 @@ func (a *adapter) recordTerminal(err error) {
 }
 
 // publishTerminal publishes the terminal status-update and logs its outcome.
+// The envelope is built once and published through publishAcked, so an ack
+// lost to a dropped connection is answered by a resend of the same envelope
+// and not by a wait for the whole budget.
 func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
 
-	var err error
-	if reason == "" {
-		err = a.exec.PublishStatus(ctx, state, true)
-	} else {
-		text := reason
-		if answerscrub.OpensWithUnstructuredReasoning(evidence) {
-			// The same rule as the result: withheld, not attached.
-			evidence = ""
-		}
-		if evidence = a.scrub(evidence); evidence != "" {
-			text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
-		}
-		update := lib.StatusUpdate{
-			TaskID:    a.taskID,
-			ContextID: a.contextID,
-			Status: lib.TaskStatus{
-				State: state,
-				Message: &lib.Message{
-					Role:      "agent",
-					MessageID: "msg-" + nuid.Next(),
-					Parts:     []lib.Part{{Kind: "text", Text: text}},
-				},
-			},
-			Final: true,
-		}
-		var payload []byte
-		payload, err = json.Marshal(update)
-		if err == nil {
-			var env *lib.Envelope
-			env, err = lib.NewStatusUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
-			if err == nil {
-				err = a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
-			}
-		}
+	env, err := a.terminalEnvelope(state, reason, evidence)
+	if err == nil {
+		err = a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
 	}
 	if err != nil {
 		// The supervisor (the gateway for session pods) sweeps tasks whose
@@ -2464,6 +2603,41 @@ func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) 
 	}
 	a.clearSeen()
 	return err
+}
+
+// terminalEnvelope builds the terminal status-update envelope: the bare state
+// when there is no reason, otherwise the reason as the status message, with
+// the scrubbed evidence (partial output) after it when there is any.
+func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string) (*lib.Envelope, error) {
+	if reason == "" {
+		return a.exec.StatusEnvelope(state, true)
+	}
+	text := reason
+	if answerscrub.OpensWithUnstructuredReasoning(evidence) {
+		// The same rule as the result: withheld, not attached.
+		evidence = ""
+	}
+	if evidence = a.scrub(evidence); evidence != "" {
+		text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
+	}
+	update := lib.StatusUpdate{
+		TaskID:    a.taskID,
+		ContextID: a.contextID,
+		Status: lib.TaskStatus{
+			State: state,
+			Message: &lib.Message{
+				Role:      "agent",
+				MessageID: "msg-" + nuid.Next(),
+				Parts:     []lib.Part{{Kind: "text", Text: text}},
+			},
+		},
+		Final: true,
+	}
+	payload, err := json.Marshal(update)
+	if err != nil {
+		return nil, err
+	}
+	return lib.NewStatusUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
 }
 
 // scrub is what of a model-written text this task publishes: the task's seen

@@ -268,7 +268,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-role-table-admits-any-role",
         "agents/platform/scripts/credential_proxy.py",
-        ('        if not needed or not principal.role or principal.role in needed:\n            return True\n',
+        ('        if not needed or principal.role in needed:\n            return True\n',
          '        if True:\n            return True\n'),
         "test_A3_the_handler_asks_the_role_table_and_the_task_gate_for_a_profile_caller",
         "treat a role the table does not list for a route as the no-role "
@@ -899,6 +899,26 @@ MUTATIONS: list[Mutation] = [
         "return the caller's filter when the install excludes nothing, as "
         "filter_with_exclusion does, so the log rule holds only on an install "
         "that excludes a cluster",
+    ),
+    Mutation(
+        "A3-exclusion-keeps-an-excluded-clusters-node-entries",
+        "agents/platform/scripts/scope_exclude.py",
+        ('    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}{LOG_CLAUSE_AND}{audit_term}"\n',
+         '    return cluster_term\n'),
+        "test_A3_a_logging_read_leaves_out_an_excluded_clusters_node_entries",
+        "keep the clause to the cluster label alone, the form it had before, so "
+        "a node's serial console entries, which carry no cluster label, reach the reader. "
+        "NOISY by construction against D15's help-flag differential and the profile "
+        "relay test, which pin the whole clause",
+    ),
+    Mutation(
+        "A3-serial-port-read-of-an-excluded-node",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("        if re.match(pattern, name):\n",
+         "        if False:\n"),
+        "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
+        "let the serial port read through, so the agent reads an excluded "
+        "cluster's node console directly instead of through Logging",
     ),
     Mutation(
         "A3-inject-auth",
@@ -2724,7 +2744,7 @@ Mutation(
     ),
     Mutation(
         "D1-platform-role-reaches-secrets",
-        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-scoped-sa.yaml",
         (
             "      - serviceaccounts\n      - secrets\n    verbs:\n      - get\n      - list\n      - watch",
             "      - serviceaccounts\n      - secrets\n    verbs:\n      - get\n      - list\n      - watch\n      - patch",
@@ -3123,6 +3143,56 @@ Mutation(
         "test_A3_the_minted_claims_reach_the_grant_unchanged",
         "rebuild the authority block as a struct literal after the mint, "
         "naming an interactive claim the grant doesn't carry",
+    ),
+    Mutation(
+        "A3-run-claims-trigger-grant-interactive",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\t\tTrigger:  trigger,\n", "\t\t\tTrigger:  trigger,\n\t\t\tInteractive: true,\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "mint a schedule's grant as interactive, outside mintTaskCapability "
+        "where the run-claims rows look",
+    ),
+    Mutation(
+        "A3-run-claims-trigger-entry-assigned-at-the-call",
+        "a2a/gateway/trigger_ingress.go",
+        ("""\t\tminted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t})
+""", """\t\te := capability.Entry{
+\t\t\tTier:     capability.TierUnattended,
+\t\t\tScope:    route.Scope,
+\t\t\tProfile:  route.Profile,
+\t\t\tDelegate: profileGrantDelegate,
+\t\t\tTrigger:  trigger,
+\t\t}
+\t\te.Interactive = true
+\t\tminted, err := g.mintTriggerGrant(ctx, taskID, e)
+"""),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "bind the trigger's Entry to a local and set the interactive claim "
+        "by assignment before minting it, at the call site",
+    ),
+    Mutation(
+        "A3-run-claims-plain-root-requester",
+        "a2a/gateway/authority.go",
+        ("\t\tDelegate: delegate,\n",
+         "\t\tDelegate: delegate,\n\t\tRequester: &capability.Requester{},\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "name a requester on the plain root mintCapability writes, a grant "
+        "no run-claims check reads",
+    ),
+    Mutation(
+        "A3-run-claims-trigger-grant-assigned",
+        "a2a/gateway/trigger_ingress.go",
+        ("\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n",
+         "\te.Interactive = true\n\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "set the interactive claim on a trigger's grant by assignment rather "
+        "than in its literal",
     ),
     Mutation(
         "A3-run-claims-comment-on-the-case-line",
@@ -4131,6 +4201,17 @@ Mutation(
         "grant the static bridge publish on the console notify subject, so "
         "a task the bridge runs can put a report into any console "
         "conversation whose context it knows, without the agent",
+    ),
+    Mutation(
+        "A3-bridge-sends-an-inject-notify",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"$KV.runtime-state.>",',
+         '\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"chat.notify.inject",\n\t\t"$KV.runtime-state.>",'),
+        "test_A3_a_notify_has_one_writer_and_its_answer_has_one",
+        "grant the static bridge publish on the inject door's notify subject, "
+        "so a task the bridge runs can put a report into an eval "
+        "conversation without the agent. The harness then scores text the "
+        "agent never sent",
     ),
     Mutation(
         "A3-agent-answers-its-own-notify",

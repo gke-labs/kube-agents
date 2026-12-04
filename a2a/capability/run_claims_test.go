@@ -219,7 +219,9 @@ func TestAScheduledRunSurvivesEveryHop(t *testing.T) {
 }
 
 // profile.run permits only when each run claim the request names is the
-// grant's, both ways, as with the trigger.
+// grant's, both ways, as with the trigger, and says it checked them. The one
+// unchecked permit, a request naming none against a grant binding some, is
+// TestAStrippedRequestNeverPassesAClaimGatedCheck's.
 func TestPermitsProfileMatchesTheRunClaims(t *testing.T) {
 	interactive := interactiveGrant()
 	scheduled := scheduledGrant()
@@ -247,28 +249,32 @@ func TestPermitsProfileMatchesTheRunClaims(t *testing.T) {
 		{"another scheduled run", scheduled, RunClaims{Requester: ptr(testRequester), ScheduledRun: ptr(otherRun)}, "scheduled run is not the grant's"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := PermitsProfile(tc.e, "tse", TierRead, targetInScope, nil, tc.claims)
+			checked, err := PermitsProfile(tc.e, "tse", TierRead, targetInScope, nil, tc.claims)
 			if tc.rule == "" {
-				if err != nil {
-					t.Fatalf("should be permitted: %v", err)
+				if err != nil || !checked {
+					t.Fatalf("should be permitted, checked: checked %v, err %v", checked, err)
 				}
 				return
 			}
 			mustRefuse(t, err, tc.rule)
+			if checked {
+				t.Fatal("a refusal says it checked the claims")
+			}
 		})
 	}
 }
 
-// Over the wire: the verifier reads the request's run claims, and a request
-// naming none (today's dispatcher) is refused against a grant binding one.
+// Over the wire: the verifier reads the request's run claims, permits the
+// grant's own as checked, and refuses one the grant lacks. A request naming
+// none (a dispatcher from before #7644) is TestAStrippedRequestNeverPassesAClaimGatedCheck's.
 func TestTheVerifierMatchesTheRunClaimsAgainstTheGrant(t *testing.T) {
 	s := newStore()
 	ref := s.write(t, rootKey(t, gwTask), interactiveGrant())
-	if got := askRun(t, s, podA, ref, RunClaims{Requester: ptr(testRequester), Interactive: true}); !got.Allowed {
-		t.Fatalf("the grant's own claims should be permitted: %+v", got)
+	if got := askRun(t, s, podA, ref, RunClaims{Requester: ptr(testRequester), Interactive: true}); !got.Allowed || !got.RunClaimsChecked {
+		t.Fatalf("the grant's own claims should be permitted, checked: %+v", got)
 	}
-	if got := askRun(t, s, podA, ref, RunClaims{}); got.Allowed || !strings.Contains(got.Reason, "requester is not the grant's") {
-		t.Fatalf("no claims against an interactive grant should be refused: %+v", got)
+	if got := askRun(t, s, podA, ref, RunClaims{Requester: ptr(testRequester)}); got.Allowed || !strings.Contains(got.Reason, "interactive claim is not the grant's") {
+		t.Fatalf("some but not all of the grant's claims should be refused: %+v", got)
 	}
 	plain := s.write(t, rootKey(t, "gw-task-2"), profileGrant(TierRead, "tse"))
 	if got := askRun(t, s, podA, plain, RunClaims{ScheduledRun: ptr(testScheduledRun)}); got.Allowed || !strings.Contains(got.Reason, "scheduled run is not the grant's") {
@@ -355,27 +361,69 @@ func TestAnUnattendedModeTierUnderAnotherNameTakesNoInteractiveOrScheduledRun(t 
 
 // The planner's three-layer test, layer 1 (layer 2 is the dispatcher's
 // TestAStrippedRequestNeverPassesAClaimGatedCheck; layer 3 is the broker's
-// test_a_stripped_request_never_passes_a_claim_gated_check): a request with
-// its run claims stripped, against a grant binding requester and interactive,
-// is refused by PermitsProfile, which holds each claim equal to the grant's
-// both ways, and so the verifier never answers it allowed (and never says it
-// checked the claims, RunClaimsChecked).
+// test_a_stripped_request_never_passes_a_claim_gated_check), as the downgrade
+// (#7733) leaves it: a request with every run claim stripped, against a grant
+// binding requester and interactive, is permitted (a dispatcher from before
+// #7644 forwards none) but never as checked, so no caller mints a claim for
+// it. A request with only some stripped still differs from the grant, and is
+// refused both by PermitsProfile and over the wire. Every grant that binds a
+// claim gets the downgrade; one binding none answers a claimless request as
+// checked, the claims being equal. A grant binding a scheduled run never
+// gets it: that claim restricts, so stripping it is refused.
 func TestAStrippedRequestNeverPassesAClaimGatedCheck(t *testing.T) {
-	g := interactiveGrant()
+	// A scheduled run is a deny marker, not an authority, so a grant binding
+	// one never gets the downgrade: a request stripped of it is refused.
+	t.Run("every claim stripped against a scheduled grant", func(t *testing.T) {
+		if _, err := PermitsProfile(scheduledGrant(), "tse", TierRead, targetInScope, nil, RunClaims{}); err == nil {
+			t.Fatal("PermitsProfile permitted a claimless request against a grant binding a scheduled run")
+		}
+		s := newStore()
+		ref := s.write(t, rootKey(t, gwTask), scheduledGrant())
+		if got := askRun(t, s, podA, ref, RunClaims{}); got.Allowed || got.RunClaimsChecked {
+			t.Fatalf("the verifier answered %+v; want refused", got)
+		}
+	})
+	for name, g := range map[string]Entry{
+		"an interactive grant": interactiveGrant(),
+	} {
+		t.Run("every claim stripped against "+name, func(t *testing.T) {
+			checked, err := PermitsProfile(g, "tse", TierRead, targetInScope, nil, RunClaims{})
+			if err != nil || checked {
+				t.Fatalf("PermitsProfile: checked %v, err %v; want permitted unchecked", checked, err)
+			}
+			s := newStore()
+			ref := s.write(t, rootKey(t, gwTask), g)
+			if got := askRun(t, s, podA, ref, RunClaims{}); !got.Allowed || got.RunClaimsChecked {
+				t.Fatalf("the verifier answered %+v; want allowed, unchecked", got)
+			}
+		})
+	}
 	for name, stripped := range map[string]RunClaims{
-		"every claim stripped":   {},
 		"interactive stripped":   {Requester: ptr(testRequester)},
 		"the requester stripped": {Interactive: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := PermitsProfile(g, "tse", TierRead, targetInScope, nil, stripped); err == nil {
-				t.Fatal("PermitsProfile permitted a stripped request")
+			if _, err := PermitsProfile(interactiveGrant(), "tse", TierRead, targetInScope, nil, stripped); err == nil {
+				t.Fatal("PermitsProfile permitted a partly stripped request")
 			}
 			s := newStore()
 			ref := s.write(t, rootKey(t, gwTask), interactiveGrant())
 			if got := askRun(t, s, podA, ref, stripped); got.Allowed || got.RunClaimsChecked {
-				t.Fatalf("the verifier answered a stripped request %+v", got)
+				t.Fatalf("the verifier answered a partly stripped request %+v", got)
 			}
 		})
+	}
+	// The rest of the grant still binds: a claimless request is refused on
+	// another profile or tier, as any request is.
+	g := interactiveGrant()
+	if _, err := PermitsProfile(g, "other", TierRead, targetInScope, nil, RunClaims{}); err == nil {
+		t.Error("the downgrade permitted another profile")
+	}
+	if _, err := PermitsProfile(g, "tse", TierRead, targetInScope, &Trigger{Name: "nightly", Origin: "builtin"}, RunClaims{}); err == nil {
+		t.Error("the downgrade permitted a trigger the grant lacks")
+	}
+	// A plain grant and a claimless request are equal, so checked.
+	if checked, err := PermitsProfile(profileGrant(TierRead, "tse"), "tse", TierRead, targetInScope, nil, RunClaims{}); err != nil || !checked {
+		t.Errorf("none against a plain grant: checked %v, err %v; want checked", checked, err)
 	}
 }

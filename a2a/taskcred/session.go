@@ -1,8 +1,11 @@
 package taskcred
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -63,8 +66,12 @@ func (s SessionKeys) Overlaps(taskKeys []string) bool {
 // VerifySession checks a session credential and returns its claims: Verify
 // for AudienceCredentialProxy against the session-signing keys alone, and
 // then the claims-only shape (ClaimsOnly) and nothing else. A credential with
-// a target, a permit, a trigger or a scheduled run is refused, whatever key
-// signed it. Binding to the caller's pod, pod UID and profile is the
+// a target, a permit, a trigger, a scheduled run or a report run is refused, whatever key
+// signed it, and so is one that carries a target, trigger, scheduled_run or report_run
+// claim at all, null included: Verify reads a null there as absent, and the
+// Python reader (task_credential.verify_session) refuses it, so the session
+// shape is held to the stricter of the two. The expiry is held to maxLifetime
+// as Verify holds it. Binding to the caller's pod, pod UID and profile is the
 // verifier's, as for Verify.
 func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime, skew time.Duration) (Claims, error) {
 	if trusted.Empty() {
@@ -75,7 +82,45 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 		return Claims{}, fmt.Errorf("session credential: %w", err)
 	}
 	if !c.ClaimsOnly() {
-		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger or scheduled run")
+		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger, scheduled run or report run")
+	}
+	present, err := sessionAbsentClaimsPresent(token)
+	if err != nil {
+		return Claims{}, fmt.Errorf("session credential: %w", err)
+	}
+	if present != "" {
+		return Claims{}, fmt.Errorf("a session credential must be claims-only: it carries a %s claim, even as null", present)
 	}
 	return c, nil
+}
+
+// sessionAbsentClaims are the nats claims a session credential never carries,
+// in any spelling. permits and requester need no entry: Verify refuses a null
+// permits claim, and a null requester is not claims-only.
+var sessionAbsentClaims = []string{"target", "trigger", "scheduled_run", "report_run"}
+
+// sessionAbsentClaimsPresent names the first of sessionAbsentClaims the
+// token's nats block carries, whatever its value, or "". The token has passed
+// Verify, so its payload is canonical JSON with exact, unrepeated keys.
+func sessionAbsentClaimsPresent(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", fmt.Errorf("not a JWT")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", fmt.Errorf("payload: %w", err)
+	}
+	var doc struct {
+		Nats map[string]json.RawMessage `json:"nats"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("payload: %w", err)
+	}
+	for _, name := range sessionAbsentClaims {
+		if _, ok := doc.Nats[name]; ok {
+			return name, nil
+		}
+	}
+	return "", nil
 }

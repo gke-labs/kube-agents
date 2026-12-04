@@ -30,7 +30,6 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/cache/synctrack"
 )
@@ -191,10 +190,10 @@ var errorHandlerOnce sync.Once
 // hold their own bounded entries), and a store would otherwise grow with the
 // event backlog of every watched cluster for no reader.
 type watcher struct {
-	client kubernetes.Interface
+	client clusterClient
 	// watchClient opens the Events watch: cluster.WatchClient, or client when
 	// that is nil (see targetCluster.WatchClient and watchConfig).
-	watchClient kubernetes.Interface
+	watchClient coreV1Client
 	dispatcher  eventDispatcher
 	cluster     targetCluster
 	// forbiddenHold is the wait applied by handleWatchError after a 403 and by
@@ -253,7 +252,7 @@ type watcher struct {
 
 // newWatcher constructs a watcher. There is no resync period: a resync
 // re-fires every object a store holds, and this watcher holds none.
-func newWatcher(client kubernetes.Interface, dispatcher eventDispatcher, cluster targetCluster) *watcher {
+func newWatcher(client clusterClient, dispatcher eventDispatcher, cluster targetCluster) *watcher {
 	watchClient := cluster.WatchClient
 	if watchClient == nil {
 		watchClient = client

@@ -241,8 +241,9 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			want = append(want, a2aReportStoreURLEnvVar, a2aReportStoreTokenFileEnvVar)
 			// The tiers file (#3659), appended after the gateway is built.
 			want = append(want, a2aTiersFileEnvVar)
-			// The session-signing seed's path, appended after the tiers file.
-			want = append(want, a2aSessionSigningSeedFileEnvVar)
+			// The session-signing seed's path, appended after the tiers file,
+			// and the credential lifetime ceiling beside it.
+			want = append(want, a2aSessionSigningSeedFileEnvVar, credentialProxyTaskCredentialMaxLifetimeEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}

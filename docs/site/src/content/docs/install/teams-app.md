@@ -76,10 +76,17 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
+The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "sent" dialog and is never answered.
+
+An app uploaded from an earlier sample has no such entry, and Teams no longer accepts that sample's manifest. Teams currently refuses an upload without the `supportsChannelFeatures` line, which its manifest schema marks optional. The refusal reads "Update your manifest to include `supportsChannelFeatures=tier1`": the earlier sample at version 1.16, and manifests at 1.24 and 1.30 without the line, were each refused that way. To add the action, copy the sample's `$schema`, `manifestVersion` and `supportsChannelFeatures` line, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, and put the sample's `composeExtensions` block in your manifest. Then raise its `version` and upload the package again.
+
+The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. On the chat gateway, with `allowAllUsers` on and `tenantId` set, a sender from another organization in a channel or a group chat gets no answer and is told once. A guest account of your own tenant is still served. To admit one outside person, add their Entra object id to `allowedUsers`. Where the Planning Agent serves Teams, the tenant check is on the conversation, not on each sender, so with `allowAllUsers` on such a member can use the agent. There, keep `allowedUsers` to a list, or keep the app out of shared channels.
+
 ## Talk to the bot
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
+- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)).
 
 ## Verify
 
@@ -91,6 +98,7 @@ If nothing comes back:
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
 - A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
+- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The gateway's log has a line for each.
 
 ## The chat gateway
 

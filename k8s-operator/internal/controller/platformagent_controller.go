@@ -562,6 +562,15 @@ type PlatformAgentReconciler struct {
 	// while it is held (holdUnknownBusMigrationLeg). A restart sends it once
 	// more. Keyed by ObjectKey, value "<run>/<phase>".
 	heldBusMigrationWarned sync.Map
+	// a2aKVCompactFailureLogged holds the UIDs of failed session-state
+	// compact Jobs already logged, each against its agent's key, so a failed
+	// run is logged once rather than on every pass until its TTL
+	// (reconcileA2ASessionStateCompact).
+	a2aKVCompactFailureLogged sync.Map
+	// a2aKVCompactForeignLogged holds, per agent key, the UID of the latest
+	// Job under a compact name the agent does not control, so it is said
+	// once rather than every pass. One entry per agent, replaced each time.
+	a2aKVCompactForeignLogged sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -1058,8 +1067,9 @@ type PlatformAgentReconciler struct {
 // a value out of one; stampSecretEnvHash reads the values of the Secret keys a pod consumes as
 // environment and digests them onto the pod template, so rotating one rolls the pod
 // (platformagent_secret_hash.go). `list` and `watch` are escalation prevention only:
-// buildMinimalPlatformRole grants `get`/`list`/`watch` on `secrets` to the agent's audit
-// ClusterRole (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
+// the agent's audit ClusterRole can carry `get`/`list`/`watch` on `secrets` (when
+// spec.security.disallowSecretsRead is false, or an existing install's live role already holds
+// the rule; resolveMinimalRoleSecretsRead) (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
 // `.data`, `.stringData` and `last-applied-configuration`), and the API server refuses a grant
 // the operator does not hold. The operator itself never lists or watches a Secret: every read
 // goes by name through r.APIReader (a2aReader), never the manager's cache, because a cached Get
@@ -1274,6 +1284,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -1507,10 +1518,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
-	// CA to the copy and still removes them when the gate goes off.
-	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
+	// CA to the copy and still removes the pod read when the gate goes off.
+	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Whether this pass points AgentProfile workers' kubectl at kube-proxy:
+	// on, off, or keep what is applied, for the profile fence, the warm pools
+	// and the Job templates rendered below (kube_proxy_profiles.go). A pass
+	// that reaches the fence without this reading keeps too.
+	ctx = withProfileKubeProxyRoute(ctx, kubeProxyProfiles.route())
 	// The session-signing public key, for the broker's session role, which
 	// renders only under the session pods' cluster view. Read after
 	// kube-proxy, which never renders it, so a failed read leaves kube-proxy's
@@ -1806,6 +1823,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.builtinSchedulesRequeue > 0 {
 			requeue = min(requeue, a2aState.builtinSchedulesRequeue)
 		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
+		}
 		// So can the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
 	}
@@ -1843,6 +1864,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// And a tier drain's end (#5850), which nothing watched marks.
 		if a2aState.drainEndRequeue > 0 {
 			requeue = min(requeue, a2aState.drainEndRequeue)
+		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
 		// And the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
@@ -1924,6 +1949,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
+	}
+	// The next session-state compact Job: nothing watched marks the hour.
+	if a2aState.kvCompactRequeue > 0 {
+		requeueAfter = min(requeueAfter, a2aState.kvCompactRequeue)
 	}
 	// An exec tier short of its count: the scheduler's verdict lands on a pod,
 	// which is not watched, so the pass that reads it has to be asked for.
@@ -2031,7 +2060,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 			r.profileNamespaceFailure(ctx, agent, "delete the credential broker's pod-read Role on deletion", err)
 		}
 		// And kube-proxy's, with its CA bundle copy.
-		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
+		if err := r.deleteKubeProxyProfileNamespace(ctx, agent, true); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)
 		}
 		r.kubeProxyProfileObjectsAbsent.Delete(client.ObjectKeyFromObject(agent))
@@ -4238,6 +4267,15 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
+	// The A2A console requires NetworkPolicy enforcement. A refused pass never
+	// reaches reconcileA2A, so a console left running on an install recorded
+	// as enforcing none is removed here too, before the A2AConsole condition
+	// says it isn't run. Its bus login goes on the next full pass.
+	if a2aConsoleRefused(agent) {
+		if err := r.removeA2AConsole(ctx, agent); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return goerrors.Join(errs...)
 }
 
@@ -4670,7 +4708,10 @@ func (r *PlatformAgentReconciler) resolveMinimalRoleSecretsRead(ctx context.Cont
 	var existing rbacv1.ClusterRole
 	err := r.Get(ctx, client.ObjectKey{Name: minimalRoleName}, &existing)
 	if errors.IsNotFound(err) {
-		return true, nil
+		// A new install defaults to no `secrets` rule. An existing install whose
+		// minimal ClusterRole was deleted or renamed reads as new here and comes
+		// back without the rule; spec.security.disallowSecretsRead: false adds it.
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("failed to read minimal ClusterRole %s: %w", minimalRoleName, err)
@@ -5600,6 +5641,16 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonSlackConnectionFailed
 		degradedMsg = slackFailed.Message
+	} else if outside := busMetaOutsideCondition(agent); outside != nil {
+		// Degraded only, as the poller reasons above: the bus-stream poller
+		// owns A2ABusServersCurrent (platformagent_a2a_bus_meta_poll.go).
+		// Lost redundancy rather than lost function, since the other
+		// servers hold every stream's quorum, so it ranks below the reasons
+		// above and above the resource refusals, which leave workloads on
+		// defaults that still serve.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonA2ABusServerOutsideMetaGroup
+		degradedMsg = outside.Message
 	} else if reason, msg := specResourceDegraded(agent); reason != "" {
 		// The spec's resource, exec-tier, and admission refusals, last: the
 		// resource and exec checks leave workloads at the operator's defaults,
@@ -6039,6 +6090,13 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
+		if owner == client.ObjectKeyFromObject(agent) {
+			r.a2aKVCompactFailureLogged.Delete(uid)
+		}
+		return true
+	})
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()
@@ -6989,8 +7047,9 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		!credentialProxyExecReadyCurrent(agent, execReady) {
 		return false
 	}
-	// Degraded following poller-owned conditions (BusStreamsPresent and
-	// SlackConnected) on a park (#5707): read from the agent itself, so the
+	// Degraded following poller-owned conditions (BusStreamsPresent,
+	// SlackConnected and A2ABusServersCurrent) on a park (#5707): read from
+	// the agent itself, so the
 	// live re-check below judges the live object.
 	if edit, _ := parkBusStreamsDegraded(agent); edit != busStreamsDegradedKeep {
 		return false
@@ -7125,8 +7184,9 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
-	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing
-	// and SlackConnected / SlackConnectionFailed) follow their pollers here
+	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
+	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
+	// A2ABusServerOutsideMetaGroup) follow their pollers here
 	// through a park (parkBusStreamsDegraded).
 	edit, busStreams := parkBusStreamsDegraded(agent)
 	applyParkBusStreamsDegraded(agent, edit, busStreams, now)

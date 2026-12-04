@@ -375,6 +375,13 @@ const (
 	pemBegin             = "-----BEGIN "
 )
 
+// kvCompactHourRe is the UTC hour the session-state compact Job's name ends
+// in (YYYYMMDDHH): the wall clock of the run, so the golden holds a
+// placeholder for it.
+var kvCompactHourRe = regexp.MustCompile(`-a2a-kv-compact-[0-9]{10}$`)
+
+const kvCompactHourPlaceholder = "-a2a-kv-compact-<UTC_HOUR>"
+
 // renderedConfigKeys are Secret keys holding a config the operator renders
 // around generated values: nats.conf carries the bus passwords and the
 // callout's public keys, and the rest of it (accounts, permissions, allow
@@ -462,6 +469,8 @@ func CleanAndMarshalResources(t *testing.T, resources []client.Object) string {
 			redactLatchTimes(t, obj.Spec.Template.Spec.Containers)
 		case *appsv1.StatefulSet:
 			redactHashAnnotations(t, obj.Spec.Template.Annotations)
+		case *batchv1.Job:
+			obj.Name = kvCompactHourRe.ReplaceAllString(obj.Name, kvCompactHourPlaceholder)
 		case *corev1.ConfigMap:
 			// Omit the massive leader_elect.py script from golden files for readability
 			if _, exists := obj.Data["leader_elect.py"]; exists {

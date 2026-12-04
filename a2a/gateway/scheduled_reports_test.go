@@ -489,16 +489,24 @@ func TestAScheduledPostThatOutlastsItsTimeIsUnknownAndNotRetried(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), scheduledKVReserve+500*time.Millisecond)
 	defer cancel()
 	try := terminalTry{redeliverable: true, delivery: 1}
-	for _, taskID := range []string{"task-00000000000000a1", "task-00000000000000a2"} {
+	// Two schedules, so the second's post doesn't wait behind the first's
+	// thread claim for the day (schedule_threads.go).
+	for i, taskID := range []string{"task-00000000000000a1", "task-00000000000000a2"} {
 		rec, ref, s := scheduledChatRun(taskID)
+		jobKey := "compliance-audit"
+		if i == 1 {
+			jobKey = "drift-audit"
+			ref.Delivery = &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: jobKey}
+			rec.Delivery = ref.Delivery
+		}
 		start := time.Now()
 		if r.g.deliverScheduledReport(ctx, rec, ref, taskID, s, "Two findings.", try) {
-			t.Fatalf("%s: a post whose outcome is unknown was handed back", taskID)
+			t.Fatalf("%s: a post whose outcome is unknown was handed back: %+v", taskID, readScheduledReport(t, r, jobKey, taskID))
 		}
 		if waited := time.Since(start); waited > 5*time.Second {
 			t.Fatalf("%s: the post waited %s, past its own timeout", taskID, waited)
 		}
-		rep := readScheduledReport(t, r, "compliance-audit", taskID)
+		rep := readScheduledReport(t, r, jobKey, taskID)
 		if rep == nil || rep.Status != scheduledPostUnknown || rep.Attempts != 1 || !rep.PostStartedAt.IsZero() {
 			t.Fatalf("%s: record = %+v, want post_unknown after one attempt", taskID, rep)
 		}
@@ -668,5 +676,97 @@ func TestACanceledScheduledRunDeliversNoReport(t *testing.T) {
 	}
 	if rep := readScheduledReport(t, tr.rig, "compliance-audit", taskID); rep != nil {
 		t.Fatalf("record = %+v, want none for a canceled run", rep)
+	}
+}
+
+// TestAThreadReplyUnderAScheduledReportCarriesTheReport: a scheduled report the
+// route posted into the home channel is kept under the thread it landed in, so
+// the first human turn in that thread carries it as a pushedReport part, as a
+// turn under a card's report does.
+func TestAThreadReplyUnderAScheduledReportCarriesTheReport(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	const home, landed = "C9HOME", "1796167726.843039"
+	n, err := NewSlackNotifier(&fakeNotifyPoster{landsIn: landed}, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.SetConversations(r.g.Conversations(r.adapter))
+	n.jobs, n.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
+	go n.work()
+	t.Cleanup(func() { close(n.jobs) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	const report = "Scheduled report: two findings on np-quartz-7."
+	post, err := n.postHomeReport(ctx, home, "", report)
+	if err != nil || post.ThreadID != landed {
+		t.Fatalf("post = %+v, err %v", post, err)
+	}
+	thread := slackConversationID("", home, landed)
+	busyTurn(r, thread, "slack", "which findings?")
+	origin := r.awaitTask(t, "platform")
+	got, found, err := lib.PushedReportOf(messageParts(t, origin))
+	if err != nil || !found || got != (lib.PushedReport{Text: report}) {
+		t.Fatalf("pushedReport part = %+v found=%v err=%v, want the scheduled report", got, found, err)
+	}
+}
+
+// TestAFailedScheduledReportPostKeepsNothing: a post that did not land keeps no
+// report for a thread.
+func TestAFailedScheduledReportPostKeepsNothing(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	const home, landed = "C9HOME", "1796167726.843039"
+	n, err := NewSlackNotifier(&fakeNotifyPoster{landsIn: landed, failAt: 1}, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.SetConversations(r.g.Conversations(r.adapter))
+	n.jobs, n.done = make(chan notifyJob, notifyQueueDepth), make(chan struct{})
+	go n.work()
+	t.Cleanup(func() { close(n.jobs) })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := n.postHomeReport(ctx, home, "", "Scheduled report."); err == nil {
+		t.Fatal("a failed post answered as posted")
+	}
+	if _, _, ok := r.g.reports.latest(slackConversationID("", home, landed)); ok {
+		t.Fatal("a report that never landed was kept for its thread")
+	}
+}
+
+// TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder: the key a scheduled
+// report is kept under is the session key the backend gives a reply in that
+// thread; a post with no thread of its own, or one outside the home, keeps
+// nothing.
+func TestTheHomeThreadKeyIsTheKeyAReplyThereArrivesUnder(t *testing.T) {
+	t.Parallel()
+	slack, err := NewSlackNotifier(&fakeNotifyPoster{}, "C9HOME", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gchat := newTestNotifier(t, &fakeNotifyPoster{})
+	teams, err := NewTeamsNotifier(&fakeNotifyPoster{}, "19:home@thread.tacv2", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		n            *Notifier
+		home, landed string
+		want         string
+	}{
+		{slack, "C9HOME", "1796167726.843039", slackConversationID("", "C9HOME", "1796167726.843039")},
+		{slack, "C9HOME", "", ""},
+		{gchat, testHome, testHome + "/threads/t1", gchatConversationID(testHome, testHome+"/threads/t1", sessionKindGroup)},
+		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2;messageid=1", teamsConversationID("19:home@thread.tacv2;messageid=1")},
+		{teams, "19:home@thread.tacv2", "19:home@thread.tacv2", ""},
+		{teams, "19:home@thread.tacv2", "19:other@thread.tacv2;messageid=1", ""},
+	} {
+		if got := c.n.homeThreadConversation(c.home, c.landed); got != c.want {
+			t.Errorf("%s %q %q: key = %q, want %q", c.n.backend, c.home, c.landed, got, c.want)
+		}
+		if c.want != "" && !lib.ThreadKeyedConversation(c.want) {
+			t.Errorf("%q is not a thread key", c.want)
+		}
 	}
 }
