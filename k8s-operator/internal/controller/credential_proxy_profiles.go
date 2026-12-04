@@ -46,12 +46,15 @@ import (
 //   - the task-signing public key, the public half of
 //     ensureA2ATaskSigningKeySecret's seed, so the broker trusts the key the
 //     dispatcher signs with and no other;
-//   - the identity map's ServiceAccounts on CREDENTIAL_PROXY_ALLOWED_CALLERS;
+//   - the identity map in its own Secret (profile_identities_secret.go): the
+//     broker admits the profile audience from the map's keys, so they are not
+//     on CREDENTIAL_PROXY_ALLOWED_CALLERS;
 //   - an ingress peer for the profile namespace on the broker's fence, and an
 //     egress rule to the broker on the profile namespace's.
 //
-// Nothing renders without a profile identity, so an install with no
-// AgentProfile confers no profile role and admits no profile namespace.
+// Nothing but the map's Secret, "{}", and its volume renders without a profile
+// identity, so an install with no AgentProfile confers no profile role and
+// admits no profile namespace.
 const (
 	// credentialProxyProfileAudience is the profile workers' audience.
 	// Spelled identically in credential_proxy.py, whose default it is.

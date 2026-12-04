@@ -317,10 +317,12 @@ func credentialProxyExecTierLimitBytes(size string) string {
 //     included) and no env read from one (chat, Teams and plugin credentials),
 //     dropped by source rather than by name so a Secret the broker gains later
 //     does not reach N exec pods; and no forge, relay or workspace settings.
-//     The one Secret volume kept, by name, is the outbound proxy's CA bundle
+//     Two Secret volumes are kept, by name. The outbound proxy's CA bundle
 //     (outboundCAVolumeName): it holds public certificates, the exec pod
 //     keeps the proxy variables, and a brokered command sent through a proxy
-//     that re-signs HTTPS fails on the certificate without it;
+//     that re-signs HTTPS fails on the certificate without it. And the
+//     profile identity map (profileIdentitiesVolumeName), which names
+//     ServiceAccounts and which an exec pod binds profile callers to;
 //   - no github-token-minter token, which is projected rather than a Secret.
 func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, broker *appsv1.Deployment) *appsv1.Deployment {
 	dep := broker.DeepCopy()
