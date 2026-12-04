@@ -17,22 +17,35 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
 
 // toolLogHarness is a toolLog over a buffer and a clock the test moves, fed
-// with Claude Code stream-json lines through the Claude decoder: the path a
-// profile task's tool events take.
+// with a harness's lines through its driver's decoder: the path a profile
+// task's tool events take. newToolLogHarness reads Claude Code stream-json
+// lines, newCoreAgentToolLogHarness core-agent-harness lines.
 type toolLogHarness struct {
-	t   *testing.T
-	log *toolLog
-	buf *bytes.Buffer
-	now time.Time
+	t       *testing.T
+	log     *toolLog
+	buf     *bytes.Buffer
+	now     time.Time
+	decoder Decoder
 }
 
 func newToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
 	t.Helper()
-	h := &toolLogHarness{t: t, buf: &bytes.Buffer{}, now: time.Unix(1_700_000_000, 0)}
+	h := &toolLogHarness{t: t, buf: &bytes.Buffer{}, now: time.Unix(1_700_000_000, 0), decoder: claudeDecoder{}}
 	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills})
+	return h
+}
+
+// newCoreAgentToolLogHarness is the harness over the core-agent decoder,
+// after the init line that opens a turn: the decoder ignores a line before it.
+func newCoreAgentToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
+	t.Helper()
+	h := newToolLogHarness(t, skills...)
+	h.decoder = coreAgentDriver{}.NewDecoder()
+	h.feed(`{"type":"init","session":"s1","model":"m"}`)
 	return h
 }
 
@@ -41,7 +54,7 @@ func newToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
 // tool events to the log, as the adapter's event loop does.
 func (h *toolLogHarness) feed(line string) {
 	h.t.Helper()
-	evs, err := claudeDecoder{}.Decode([]byte(line))
+	evs, err := h.decoder.Decode([]byte(line))
 	if err != nil {
 		h.t.Fatalf("decode %s: %v", line, err)
 	}
@@ -194,6 +207,126 @@ func TestTheSkillKeyHoldsOnlyASkillOfThePersona(t *testing.T) {
 				t.Errorf("the log holds the input:\n%s", h.buf.String())
 			}
 		})
+	}
+}
+
+func coreAgentCall(id, tool, input string) string {
+	return fmt.Sprintf(`{"type":"tool_call","id":%q,"tool":%q,"input":%s}`, id, tool, input)
+}
+
+func coreAgentAnswer(id, tool, text string, failed bool) string {
+	return fmt.Sprintf(`{"type":"tool_result","id":%q,"tool":%q,"text":%q,"failed":%t}`, id, tool, text, failed)
+}
+
+// A core-agent tool call that succeeds leaves the same two lines as a Claude
+// Code one: the end line has the call id of the start line and the duration,
+// and neither has the input or the result.
+func TestACoreAgentToolCallLeavesAStartLineAndAnEndLine(t *testing.T) {
+	h := newCoreAgentToolLogHarness(t)
+	h.feed(coreAgentCall("call-1", "bash", `{"command":"echo INPUT-MARKER"}`))
+	h.advance(1500 * time.Millisecond)
+	h.feed(coreAgentAnswer("call-1", "bash", `{"stdout":"RESULT-MARKER"}`, false))
+
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-1", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-1", "tool": "bash", "status": "ok", "durationMs": float64(1500)},
+	)
+	for _, marker := range []string{"INPUT-MARKER", "RESULT-MARKER", "audit_event"} {
+		if strings.Contains(h.buf.String(), marker) {
+			t.Errorf("the log holds %q:\n%s", marker, h.buf.String())
+		}
+	}
+}
+
+// A core-agent result the harness flags as failed ends the call with status
+// error.
+func TestACoreAgentToolCallThatFailsEndsWithStatusError(t *testing.T) {
+	h := newCoreAgentToolLogHarness(t)
+	h.feed(coreAgentCall("call-1", "bash", `{"command":"false"}`))
+	h.advance(20 * time.Millisecond)
+	h.feed(coreAgentAnswer("call-1", "bash", `{"error":"exit status 1"}`, true))
+
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-1", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-1", "tool": "bash", "status": "error", "durationMs": float64(20)},
+	)
+}
+
+// Two core-agent calls that run at the same time, answered in the other
+// order, each end with their own call id, tool and duration.
+func TestTwoParallelCoreAgentToolCallsEachEndWithTheirOwnIDAndDuration(t *testing.T) {
+	h := newCoreAgentToolLogHarness(t)
+	h.feed(coreAgentCall("call-a", "bash", `{"command":"a"}`))
+	h.feed(coreAgentCall("call-b", "list_skills", `{}`))
+	h.advance(300 * time.Millisecond)
+	h.feed(coreAgentAnswer("call-b", "list_skills", `{"skills":[]}`, false))
+	h.advance(900 * time.Millisecond)
+	h.feed(coreAgentAnswer("call-a", "bash", `{"error":"a"}`, true))
+
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-a", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "call-b", "tool": "list_skills", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-b", "tool": "list_skills", "status": "ok", "durationMs": float64(300)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-a", "tool": "bash", "status": "error", "durationMs": float64(1200)},
+	)
+}
+
+// The skill key is on both lines of a core-agent load_skill call and on no
+// other tool's, by the same rule as for Claude Code's Skill tool.
+func TestTheSkillKeyOfACoreAgentCallHoldsOnlyASkillOfThePersona(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, input string
+		want              any // the skill key's value, or nil for no key
+	}{
+		{"a skill of the persona", "load_skill", `{"name":"triage"}`, "triage"},
+		{"a skill the persona does not have", "load_skill", `{"name":"free text INPUT-MARKER"}`, "other"},
+		{"a skill call with no name", "load_skill", `{"args":"INPUT-MARKER"}`, "other"},
+		{"a skill call whose name is not a string", "load_skill", `{"name":7}`, "other"},
+		{"a skill call whose key has another case", "load_skill", `{"Name":"triage"}`, "other"},
+		{"a skill call with no input object", "load_skill", `"INPUT-MARKER"`, "other"},
+		{"the tool that reads a file of a skill", "load_skill_resource", `{"skill_name":"triage","resource_path":"a"}`, nil},
+		{"another tool with a name key in its input", "bash", `{"name":"triage"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreAgentToolLogHarness(t, "notes", "triage")
+			h.feed(coreAgentCall("call-1", tc.tool, tc.input))
+			h.feed(coreAgentAnswer("call-1", tc.tool, `{"result":"loaded"}`, false))
+			lines := h.lines()
+			if len(lines) != 2 {
+				t.Fatalf("%d lines, want 2: %v", len(lines), lines)
+			}
+			for i, line := range lines {
+				if got, has := line["skill"]; got != tc.want || has != (tc.want != nil) {
+					t.Errorf("line %d: skill %v (present %t), want %v", i, got, has, tc.want)
+				}
+			}
+			if strings.Contains(h.buf.String(), "INPUT-MARKER") {
+				t.Errorf("the log holds the input:\n%s", h.buf.String())
+			}
+		})
+	}
+}
+
+// The core-agent driver reads exactly one tool of the persona's skills
+// toolset as a skill call (coreAgentSkillTool). With that name apart from
+// the toolset's names, a skill call logs no skill key.
+func TestTheCoreAgentDriverReadsOneSkillToolAsASkillCall(t *testing.T) {
+	var read []string
+	for _, tool := range toolgrant.CoreAgentSkillTools {
+		d := coreAgentDriver{}.NewDecoder()
+		if _, err := d.Decode([]byte(`{"type":"init","session":"s1","model":"m"}`)); err != nil {
+			t.Fatal(err)
+		}
+		evs, err := d.Decode([]byte(coreAgentCall("call-1", tool, `{"name":"triage"}`)))
+		if err != nil || len(evs) != 1 {
+			t.Fatalf("a call of the skills tool %q decodes to %v, %v; want one event", tool, evs, err)
+		}
+		if evs[0].SkillCall {
+			read = append(read, tool)
+		}
+	}
+	if !slices.Equal(read, []string{coreAgentSkillTool}) {
+		t.Errorf("the driver reads %v of the skills toolset %v as a skill call, want only %q", read, toolgrant.CoreAgentSkillTools, coreAgentSkillTool)
 	}
 }
 

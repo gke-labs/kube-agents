@@ -448,6 +448,11 @@ type busStreamStreak struct {
 	restartWarnedFor time.Time
 	// unknown counts polls in a row that had nothing to judge by.
 	unknown int
+	// metaOutside is when this poller first saw each server outside the
+	// JetStream meta group, cleared when it rejoins or a roll intervenes
+	// (pollBusMeta, #7907). In memory: an operator restart starts the clock
+	// again, which only delays the report.
+	metaOutside map[string]time.Time
 }
 
 // BusStreamPoller runs the check on the leader, off the reconcile path.
@@ -531,34 +536,47 @@ func (p *BusStreamPoller) streak(agent *agentv1alpha1.PlatformAgent) *busStreamS
 	return s
 }
 
-// pollAgent is one CR's poll. It writes BusStreamsPresent and nothing else of
+// pollAgent is one CR's poll. It writes BusStreamsPresent and, through
+// pollBusMeta, A2ABusServersCurrent, and nothing else of
 // the status, re-runs the provision Job when a loss is confirmed, and
 // restarts TASKS' clients once TASKS is back after a loss (restartTasksClients).
 func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	if agent.DeletionTimestamp != nil || !busProvisioned(agent) {
 		delete(p.streaks, agent.UID)
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
 		return p.removeCondition(ctx, agent)
 	}
-	if a2aNATSExporterOmitted() {
-		delete(p.streaks, agent.UID)
-		return p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
-			fmt.Sprintf("The A2A bus runs without its metrics exporter (%s is set and %s is not), so the operator cannot see whether the provisioned streams are still on the bus. Set %s to a copy of the exporter image to turn the check on.",
-				a2aNATSImageEnvVar, a2aNATSExporterImageEnvVar, a2aNATSExporterImageEnvVar))
-	}
 	if _, _, ok := operatorBusPrincipal(); !ok {
-		// The bus fence admits the operator to the exporter by its namespace
-		// and its pod's bus-client label (a2aOperatorNATSPeers), and renders
+		// The bus fence admits the operator to the exporter, and to each
+		// server's monitor port the meta check reads, by its namespace and
+		// its pod's bus-client label (a2aOperatorNATSPeers), and renders
 		// that peer only when the operator knows its namespace and service
-		// account; without them there is no such peer, and every scrape
-		// would fail.
+		// account; without them there is no such peer, and every read would
+		// fail. A meta verdict written before is removed, not left to hold
+		// Degraded.
 		delete(p.streaks, agent.UID)
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
 		return p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
 			fmt.Sprintf("The operator does not know its own namespace and service account (%s, %s), so the A2A bus fence admits it to no exporter and it cannot see whether the provisioned streams are still on the bus.",
 				operatorNamespaceEnvVar, operatorServiceAccountEnvVar))
 	}
 	streak := p.streak(agent)
 	now := p.now()
-	record := readBusReprovisionRecord(agent)
+	// Without the exporter there is no stream check, but the meta check reads
+	// the monitor port directly and still runs below.
+	exporterOmitted := a2aNATSExporterOmitted()
+	if exporterOmitted {
+		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
+		if err := p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
+			fmt.Sprintf("The A2A bus runs without its metrics exporter (%s is set and %s is not), so the operator cannot see whether the provisioned streams are still on the bus. Set %s to a copy of the exporter image to turn the check on.",
+				a2aNATSImageEnvVar, a2aNATSExporterImageEnvVar, a2aNATSExporterImageEnvVar)); err != nil {
+			return err
+		}
+	}
 
 	sts, settled, err := p.busSettled(ctx, agent)
 	if err != nil {
@@ -573,8 +591,19 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		// the Job is about to create, or a server still joining, is not a
 		// loss. The run starts again afterwards.
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
+		streak.metaOutside = nil
 		return nil
 	}
+	// The meta check's own failure (a read error, or a status write that
+	// lost its retries) waits for the next poll and doesn't hold the stream
+	// check back.
+	if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
+		logf.FromContext(ctx).Error(err, "the A2A bus meta-group check failed; trying again next poll", "agent", agent.Name)
+	}
+	if exporterOmitted {
+		return nil
+	}
+	record := readBusReprovisionRecord(agent)
 
 	readings := p.scrapeServers(ctx, agent, sts)
 	verdict := busStreamsVerdictFor(int(busServers(sts)), readings)
@@ -1215,24 +1244,25 @@ func (p *BusStreamPoller) writeRecord(ctx context.Context, agent *agentv1alpha1.
 	return p.writeBusState(ctx, agent, &record, nil, false)
 }
 
-// writeCondition sets BusStreamsPresent, the one status field this poller
-// owns, when it differs. The patch carries the resource version, so a status
+// writeCondition sets BusStreamsPresent when it differs (setCondition). The patch carries the resource version, so a status
 // write the reconciler made since the read fails it rather than being
 // overwritten; the next poll writes it again.
 func (p *BusStreamPoller) writeCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, status metav1.ConditionStatus, reason, message string) error {
-	if existing := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType); existing != nil &&
-		existing.Status == status && existing.Reason == reason && existing.Message == message {
+	return p.setCondition(ctx, agent, metav1.Condition{Type: busStreamsPresentConditionType, Status: status, Reason: reason, Message: message})
+}
+
+// setCondition writes one of the poller's conditions, skipping a write that
+// would change nothing. Each caller names the Type by its constant, so the
+// documentation test can find every condition written.
+func (p *BusStreamPoller) setCondition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, cond metav1.Condition) error {
+	if existing := meta.FindStatusCondition(agent.Status.Conditions, cond.Type); existing != nil &&
+		existing.Status == cond.Status && existing.Reason == cond.Reason && existing.Message == cond.Message {
 		return nil
 	}
 	for attempt := 0; ; attempt++ {
 		base := agent.DeepCopy()
-		meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
-			Type:               busStreamsPresentConditionType,
-			Status:             status,
-			Reason:             reason,
-			Message:            message,
-			ObservedGeneration: agent.Generation,
-		})
+		cond.ObservedGeneration = agent.Generation
+		meta.SetStatusCondition(&agent.Status.Conditions, cond)
 		err := p.r.Status().Patch(ctx, agent, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 		if err == nil || !apierrors.IsConflict(err) || attempt == 2 {
 			return err

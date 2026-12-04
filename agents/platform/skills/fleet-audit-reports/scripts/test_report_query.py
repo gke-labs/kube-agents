@@ -15,6 +15,7 @@ leaking the document fails here rather than in a context window.
 """
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -1395,6 +1396,419 @@ class TestUnfinishedRun(StoreTestCase):
         self.assertIsNone(self.ok("show", AUDIT, "--run", self.STAMP)["unfinished_run"])
         # The ring holds the reports alone.
         self.assertEqual(1, row["runs"])
+
+
+class TestCompare(StoreTestCase):
+    """`compare`: one canary run, found by its task, against the live run nearest it."""
+
+    CANARY = "compliance-audit-canary"
+    TODAY = "20260826T062000.000000Z"
+
+    @staticmethod
+    def document(findings, clusters, skipped=(), withheld=None):
+        """A document with per-cluster check coverage and, optionally, withheld postures."""
+        body = {
+            "audit": AUDIT,
+            "scope": {"clusters": list(clusters), "skipped": list(skipped)},
+            "findings": findings,
+        }
+        if withheld is not None:
+            body[report_query.POSTURES_WITHHELD_KEY] = {
+                "findings": withheld,
+                "unsearched": [REPO],
+                "run_record": False,
+            }
+        return body
+
+    @staticmethod
+    def cluster(name, ran=("netpol-missing",), na=()):
+        return {
+            "name": name,
+            "checks_run": [{"check": c, "command": f"kubectl get {c}"} for c in ran],
+            "checks_not_applicable": [{"check": c, "reason": "autopilot"} for c in na],
+        }
+
+    def write_canary(self, stamp, task, findings, *, document=None, sidecar_digest=None, **overrides):
+        """A canary ring entry and the writer sidecar the broker stamps beside it."""
+        if document:
+            overrides["document"] = document
+        name = self.write_run(self.CANARY, stamp, findings, shadow=True, **overrides)
+        runs = self.stream_dir(self.CANARY) / "runs"
+        digest = sidecar_digest or hashlib.sha256((runs / name).read_bytes()).hexdigest()
+        writer = f"{report_query.WRITER_BUILTIN}:{self.CANARY}:{task}"
+        (runs / f"{stamp}{report_query.WRITER_SUFFIX}").write_text(
+            json.dumps({"writer": writer, "sha256": digest}), encoding="utf-8"
+        )
+        return name
+
+    def compare(self, task, *extra):
+        return self.ok("compare", self.CANARY, "--task", task, "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG, *extra)
+
+    def test_the_canary_run_is_the_one_its_task_wrote_not_latest(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_canary("20260827T062000.000000Z", "task-tomorrow", [finding("b")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary"]["run"], f"{self.TODAY}.json")
+        self.assertEqual(payload["in_both"], 1)
+
+    def test_a_task_with_no_entry_is_a_died_run_not_a_pass(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused("compare", self.CANARY, "--task", "task-gone", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG)
+        self.assertTrue(payload["died"])
+        self.assertIn("task-gone", payload["error"])
+
+    def test_a_sidecar_whose_digest_does_not_match_its_entry_is_named_not_read(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")], sidecar_digest="0" * 64)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused("compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG)
+        # The task wrote here and the bytes changed: a torn entry, not a death.
+        self.assertNotIn("died", payload)
+        self.assertEqual(payload["unreadable_runs"], [f"{self.TODAY}.json"])
+
+    def test_another_tasks_sidecar_never_counts(self):
+        self.write_canary(self.TODAY, "task-other", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused("compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG)
+        self.assertTrue(payload["died"])
+
+    def test_the_canary_needs_the_shadow_opt_in(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused("compare", self.CANARY, "--task", "task-today", "--against", AUDIT)
+        self.assertTrue(payload["shadow"])
+
+    def test_against_must_name_a_live_stream(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run("other-canary", "20260826T062100.000000Z", [finding("a")], shadow=True)
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-today", "--against", "other-canary", report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertIn("--against names the live audit's", payload["error"])
+
+    def test_the_pair_is_the_live_run_nearest_in_time_inside_the_window(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260825T062100.000000Z", [finding("a")])
+        self.write_run(AUDIT, "20260826T040000.000000Z", [finding("a")])
+        self.write_run(AUDIT, "20260826T062500.000000Z", [finding("a")])
+        self.write_run(AUDIT, "20260826T080000.000000Z", [finding("a")])
+        self.write_run(AUDIT, "20260826T180000.000000Z", [finding("a")])
+        payload = self.compare("task-today")
+        self.assertEqual(payload["live"]["run"], "20260826T062500.000000Z.json")
+        self.assertEqual(payload["window_hours"], report_query.DEFAULT_PAIR_WINDOW_HOURS)
+
+    def test_no_live_run_inside_the_window_is_refused(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260825T062100.000000Z", [finding("a")])
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertIn("within 3h", payload["error"])
+
+    def test_an_unreadable_live_entry_that_may_be_the_pair_is_named_and_a_far_one_is_not(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062500.000000Z", [finding("a")])
+        runs = self.stream_dir(AUDIT) / "runs"
+        (runs / "20260826T062100.000000Z.json").write_text("{torn", encoding="utf-8")
+        (runs / "20260819T062100.000000Z.json").write_text("{torn", encoding="utf-8")
+        payload = self.compare("task-today")
+        self.assertEqual(payload["live"]["run"], "20260826T062500.000000Z.json")
+        self.assertEqual(payload["unreadable_live_runs"], ["20260826T062100.000000Z.json"])
+
+    def test_against_run_names_the_pair_whatever_the_time(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260820T062100.000000Z", [finding("a")])
+        payload = self.compare("task-today", "--against-run", "20260820T062100.000000Z")
+        self.assertEqual(payload["live"]["run"], "20260820T062100.000000Z.json")
+        self.assertIsNone(payload["window_hours"])
+
+    def test_each_absence_is_grouped_by_why(self):
+        writer = report_query._writer_helpers()
+        declared_finding = finding("placeholder", check="hostpath-mount")
+        declared_finding["id"] = writer.derive_finding_id(declared_finding)
+        declared_entry = {k: declared_finding[k] for k in ("check", "cluster", "namespace", "object")}
+        canary_doc = self.document(
+            [finding("a"), finding("c")],
+            [
+                self.cluster("prod-us-east", ran=("netpol-missing", "hostpath-mount"), na=("host-namespace",)),
+            ],
+            skipped=[{"cluster": "dr-west", "reason": "workload dump NotFound"}],
+            withheld=[finding("w", check="default-sa-automount")],
+        )
+        canary_doc["declared"] = [declared_entry]
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        live = [
+            finding("a"),
+            finding("w", check="default-sa-automount"),
+            declared_finding,
+            finding("n", cluster="dr-west"),
+            finding("x", check="host-namespace"),
+            finding("r", check="cluster-admin-binding"),
+            finding("s", cluster="never-listed"),
+            finding("m"),
+        ]
+        live_doc = self.document(
+            live,
+            [
+                self.cluster(
+                    "prod-us-east",
+                    ran=("netpol-missing", "default-sa-automount", "host-namespace", "cluster-admin-binding", "hostpath-mount"),
+                ),
+                self.cluster("dr-west"),
+                self.cluster("never-listed"),
+            ],
+        )
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(payload["in_both"], 1)
+        ids = {reason: [f["id"] for f in group["items"]] for reason, group in payload["live_only"].items()}
+        self.assertEqual(
+            ids,
+            {
+                report_query.COMPARE_WITHHELD: ["w"],
+                report_query.COMPARE_DECLARED: [declared_finding["id"]],
+                report_query.COMPARE_NOT_APPLICABLE: ["x"],
+                report_query.COMPARE_NOT_AUDITED: ["n", "s"],
+                report_query.COMPARE_NOT_RUN: ["r"],
+                report_query.COMPARE_MISSED: ["m"],
+            },
+        )
+        canary_only = {reason: [f["id"] for f in group["items"]] for reason, group in payload["canary_only"].items()}
+        self.assertEqual(canary_only[report_query.COMPARE_MISSED], ["c"])
+        self.assertEqual(payload["canary"]["postures_withheld"], 1)
+        self.assertEqual(payload["canary"]["declared"], 1)
+        # Skipped, and absent from its scope while the live run audited it.
+        self.assertEqual(payload["canary"]["clusters_not_audited"]["items"], ["dr-west", "never-listed"])
+        self.assertEqual(payload["canary"]["clusters_audited"]["items"], ["prod-us-east"])
+
+    def test_a_canary_that_listed_no_cluster_audited_none(self):
+        self.write_canary(self.TODAY, "task-today", [], document=self.document([], []))
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=self.document([], [self.cluster("prod-us-east")]))
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary"]["clusters_not_audited"]["items"], ["prod-us-east"])
+
+    def local_time_is_not_utc(self):
+        """Run under a zone west of UTC, so a naive timestamp read as local time is hours off."""
+        env = patch.dict(os.environ, {"TZ": "EST5EDT"})
+        env.start()
+        time.tzset()
+
+        def restore():
+            env.stop()
+            time.tzset()
+
+        self.addCleanup(restore)
+
+    def test_the_pair_is_read_start_against_start(self):
+        self.local_time_is_not_utc()
+        self.write_canary(self.TODAY, "task-today", [finding("a")], started_at="2026-08-26T06:20:00+00:00")
+        # Started nearest, finished far later: start is what pairs.
+        self.write_run(
+            AUDIT, "20260826T090000.000000Z", [finding("a")], started_at="2026-08-26T06:21:00"
+        )
+        self.write_run(
+            AUDIT, "20260826T080000.000000Z", [finding("a")], started_at="2026-08-26T07:59:00+00:00"
+        )
+        payload = self.compare("task-today")
+        self.assertEqual(payload["paired_on"], "started_at")
+        self.assertEqual(payload["live"]["run"], "20260826T090000.000000Z.json")
+
+    def test_a_canary_stream_that_does_not_exist_yet_is_a_died_run(self):
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-first", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertTrue(payload["died"])
+
+    def test_an_unreadable_sidecar_is_named_not_called_died(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        sidecar = self.stream_dir(self.CANARY) / "runs" / f"{self.TODAY}{report_query.WRITER_SUFFIX}"
+        sidecar.write_bytes(b"\xff not json")
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertNotIn("died", payload)
+        self.assertEqual(payload["unreadable_runs"], [f"{self.TODAY}.json"])
+
+    def test_a_check_the_live_run_covered_and_the_canary_did_not_is_short_without_a_finding(self):
+        self.write_canary(
+            self.TODAY, "task-today", [], document=self.document([], [self.cluster("prod-us-east", ran=("netpol-missing",))])
+        )
+        live_doc = self.document(
+            [], [self.cluster("prod-us-east", ran=("netpol-missing", "hostpath-mount"), na=("host-namespace",))]
+        )
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(
+            payload["canary"]["checks_short"]["items"],
+            ["prod-us-east: host-namespace", "prod-us-east: hostpath-mount"],
+        )
+        self.assertEqual(payload["live"]["checks_short"]["total"], 0)
+
+    def test_a_cluster_both_runs_skipped_is_not_short(self):
+        skipped = [{"cluster": "dr-west", "reason": "unreachable"}]
+        self.write_canary(
+            self.TODAY, "task-today", [], document=self.document([], [self.cluster("prod-us-east")], skipped=skipped)
+        )
+        self.write_run(
+            AUDIT, "20260826T062100.000000Z", [], document=self.document([], [self.cluster("prod-us-east")], skipped=skipped)
+        )
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary"]["clusters_short"]["total"], 0)
+        self.assertEqual(payload["canary"]["clusters_not_audited"]["items"], ["dr-west"])
+
+    def test_a_finding_on_a_target_neither_run_lists_is_left_to_the_writer(self):
+        # The cost stream files unattributable disks under `project/<id>`, a
+        # target scope doesn't list; the writer counts it as checked.
+        canary_doc = self.document([finding("p", cluster="project/acme")], [self.cluster("prod-us-east")])
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=self.document([], [self.cluster("prod-us-east")]))
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_MISSED]["total"], 1)
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_NOT_AUDITED]["total"], 0)
+
+    def test_a_declared_entry_matches_a_published_id_clipped_for_length(self):
+        writer = report_query._writer_helpers()
+        long = finding("placeholder", check="hostpath-mount")
+        long["object"] = "Deployment/" + "a" * 150
+        long["id"] = writer.published_id(long)
+        self.assertNotEqual(long["id"], writer.derive_finding_id(long))
+        canary_doc = self.document([], [self.cluster("prod-us-east", ran=("hostpath-mount",))])
+        canary_doc["declared"] = [{k: long[k] for k in ("check", "cluster", "namespace", "object")}]
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        live_doc = self.document([long], [self.cluster("prod-us-east", ran=("hostpath-mount",))])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(payload["live_only"][report_query.COMPARE_DECLARED]["total"], 1)
+
+    def test_a_malformed_document_is_an_error_answer_not_a_traceback(self):
+        for field, value in (("declared", 5), ("postures_withheld", {"findings": 5}), ("postures_withheld", 5)):
+            with self.subTest(field=field, value=value):
+                canary_doc = self.document([], [self.cluster("prod-us-east")])
+                canary_doc[field] = value
+                self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+                self.write_run(AUDIT, "20260826T062100.000000Z", [])
+                payload = self.refused(
+                    "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+                )
+                self.assertIn(field, payload["error"])
+        canary_doc = self.document([], [{"name": "prod-us-east", "checks_run": 5}])
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        payload = self.refused(
+            "compare", self.CANARY, "--task", "task-today", "--against", AUDIT, report_query.INCLUDE_SHADOW_FLAG
+        )
+        self.assertIn("checks_run", payload["error"])
+
+    def test_a_live_withheld_posture_is_not_a_canary_extra(self):
+        canary_doc = self.document([finding("w", check="default-sa-automount")], [self.cluster("prod-us-east")])
+        self.write_canary(self.TODAY, "task-today", [], document=canary_doc)
+        live_doc = self.document(
+            [], [self.cluster("prod-us-east")], withheld=[finding("w", check="default-sa-automount")]
+        )
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], document=live_doc)
+        payload = self.compare("task-today")
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_WITHHELD]["total"], 1)
+        self.assertEqual(payload["canary_only"][report_query.COMPARE_MISSED]["total"], 0)
+
+    def test_the_lists_are_bounded_and_carry_no_prose(self):
+        many = [finding(f"f{i:03d}") for i in range(5)]
+        self.write_canary(self.TODAY, "task-today", [], document=self.document([], [self.cluster("prod-us-east")]))
+        self.write_run(AUDIT, "20260826T062100.000000Z", many)
+        payload = self.compare("task-today", "--limit", "2")
+        missed = payload["live_only"][report_query.COMPARE_MISSED]
+        self.assertEqual((missed["total"], missed["truncated"], len(missed["items"])), (5, True, 2))
+        self.assertNotIn(PROSE, json.dumps(payload))
+
+    def test_silence_and_the_id_scheme_are_reported(self):
+        self.write_canary(self.TODAY, "task-today", [])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")], id_scheme=1)
+        payload = self.compare("task-today")
+        self.assertEqual(payload["clean"], {"canary": True, "live": False})
+        self.assertFalse(payload["id_scheme_match"])
+
+    def test_runs_that_state_no_id_scheme_are_not_known_to_match(self):
+        self.write_canary(self.TODAY, "task-today", [], id_scheme=None)
+        self.write_run(AUDIT, "20260826T062100.000000Z", [], id_scheme=None)
+        self.assertFalse(self.compare("task-today")["id_scheme_match"])
+
+    def test_it_writes_nothing_and_opens_no_connection(self):
+        """Read-only, whoever runs it: no file opened for writing, no filesystem
+        change, no socket, and the store byte-for-byte as it was."""
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a"), finding("m")])
+
+        def snapshot():
+            return {
+                str(path): path.read_bytes() for path in sorted(Path(self.root).rglob("*")) if path.is_file()
+            }
+
+        before = snapshot()
+        report_query._writer_helpers()  # imported before the watch: loading a module isn't the subject
+        real_open = open
+        writes = []
+
+        def watching_open(file, mode="r", *args, **kwargs):
+            if any(flag in mode for flag in "wax+"):
+                writes.append((file, mode))
+            return real_open(file, mode, *args, **kwargs)
+
+        def refuse(name):
+            def call(*args, **kwargs):
+                writes.append((name, args))
+                raise AssertionError(f"compare called {name}")
+
+            return call
+
+        mutators = ("replace", "rename", "remove", "unlink", "mkdir", "makedirs", "rmdir", "chmod", "write", "truncate")
+        real_os_open = os.open
+        write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+        def watching_os_open(path, flags, *args, **kwargs):
+            if flags & write_flags:
+                writes.append((path, flags))
+            return real_os_open(path, flags, *args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("builtins.open", watching_open))
+            stack.enter_context(patch("io.open", watching_open))
+            stack.enter_context(patch("os.open", watching_os_open))
+            for method in ("write_text", "write_bytes", "touch"):
+                stack.enter_context(patch.object(Path, method, refuse(f"Path.{method}")))
+            for name in mutators:
+                stack.enter_context(patch(f"os.{name}", refuse(f"os.{name}")))
+            stack.enter_context(patch("socket.socket.connect", refuse("socket.connect")))
+            payload = self.compare("task-today")
+        self.assertEqual(payload["in_both"], 1)
+        self.assertEqual(writes, [])
+        self.assertEqual(snapshot(), before)
+
+    def test_the_skill_text_does_not_offer_it(self):
+        skill = Path(report_query.__file__).resolve().parents[1] / "SKILL.md"
+        self.assertNotIn("compare", skill.read_text(encoding="utf-8"))
+
+    def test_a_stream_name_that_walks_out_of_the_store_is_refused_before_anything_reads_it(self):
+        self.write_canary(self.TODAY, "task-today", [finding("a")])
+        self.write_run(AUDIT, "20260826T062100.000000Z", [finding("a")])
+        cases = (
+            ("--against", ["compare", self.CANARY, "--task", "task-today", "--against", "../outside"]),
+            ("stream", ["compare", "../outside", "--task", "task-today", "--against", AUDIT]),
+        )
+        for what, argv in cases:
+            with self.subTest(what=what), patch.object(
+                report_query.report_status, "project_stream", side_effect=AssertionError("projected")
+            ) as projected:
+                payload = self.refused(*argv, report_query.INCLUDE_SHADOW_FLAG)
+                self.assertIn("is not a name inside the report store", payload["error"])
+                self.assertNotIn("died", payload)
+                projected.assert_not_called()
+
+    def test_help_does_not_offer_it(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            report_query.main(["--help"])
+        self.assertNotIn("compare", out.getvalue())
 
 
 if __name__ == "__main__":

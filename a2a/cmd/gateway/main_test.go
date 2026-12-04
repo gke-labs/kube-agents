@@ -309,6 +309,77 @@ func TestChatNotifiersArmOnePerBackend(t *testing.T) {
 	}
 }
 
+// TestTheInjectRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
+// inject notify gate: with no inject door (A2A_INJECT_LISTEN and its token
+// unset, which is every install but an eval one) there is no route on
+// chat.notify.inject, so the gateway neither subscribes to nor answers it;
+// with the door armed the route is on that subject and no other.
+func TestTheInjectRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
+	conversations := func(gateway.Adapter) gateway.NotifyConversations { return stubConversations{} }
+	if n := injectNotifier(nil, conversations, slog.Default()); n != nil {
+		t.Fatalf("no inject door, yet a route on %s", n.Subject())
+	}
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "inject-route-test-token"}
+	if !cfg.InjectArmed() {
+		t.Fatal("the test config does not arm the inject door")
+	}
+	door, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := injectNotifier(door, conversations, slog.Default())
+	if n == nil {
+		t.Fatal("the inject door is armed, yet it has no route")
+	}
+	if n.Subject() != lib.NotifySubjectInject || n.Subject() == lib.NotifySubjectConsole {
+		t.Fatalf("route subject = %q, want %q", n.Subject(), lib.NotifySubjectInject)
+	}
+	if !n.ServesConversations() {
+		t.Fatal("the inject route does not serve conversations")
+	}
+}
+
+// keepingConversations is stubConversations that also keeps planted
+// reports, as the gateway's own conversations do.
+type keepingConversations struct{ stubConversations }
+
+func (keepingConversations) KeepPlantedReport(string, string, string) {}
+
+// TestThePlantRouteArmsOnlyWithTheInjectDoor holds the gateway half of the
+// plant route's gate: the door's plant route stays refused (404) until
+// realMain hands an armed door the gateway's report keeper, which it does
+// beside the inject notify route. A door built without that hand-over, and
+// every install with no inject door, has no plant route at all.
+func TestThePlantRouteArmsOnlyWithTheInjectDoor(t *testing.T) {
+	cfg := &gateway.Config{InjectListen: "127.0.0.1:0", InjectToken: "inject-plant-test-token"}
+	door, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if door.PlantArmed() {
+		t.Fatal("a door nothing armed takes plants")
+	}
+	keeping := func(gateway.Adapter) gateway.NotifyConversations { return keepingConversations{} }
+	if injectNotifier(door, keeping, slog.Default()) == nil || !door.PlantArmed() {
+		t.Fatal("the armed inject door has no plant route")
+	}
+	// Conversations that keep no reports arm no plant: a plant there would
+	// be kept nowhere, and no turn could carry it.
+	bare, err := newInjectDoor(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub := func(gateway.Adapter) gateway.NotifyConversations { return stubConversations{} }
+	if injectNotifier(bare, stub, slog.Default()); bare.PlantArmed() {
+		t.Fatal("a door whose conversations keep nothing takes plants")
+	}
+	// A production-shaped config arms no inject door, so there is no door to
+	// plant on.
+	if (&gateway.Config{}).InjectArmed() {
+		t.Fatal("a config with no inject listen address arms the inject door")
+	}
+}
+
 // TestComposeAdaptersKeepsTheDoorOnTop builds the stack realMain drives with
 // both doors in it, the case nothing else exercises. The inject door has to
 // sit above the mux: the gateway finds its probe and observers by type

@@ -1,4 +1,4 @@
-package claudecode
+package coreagent_test
 
 import (
 	"bytes"
@@ -14,11 +14,10 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
-// The fleet-audit persona (#5623): the parent of the install's fleet-wide
+// The fleet-audit persona (#5623, fleetAuditPersonaDir): the parent of the install's fleet-wide
 // audits. Its report scripts are in the worker image (/opt/kube-agents/scripts/fleet-audit,
 // a2a/Dockerfile.worker), copied from their sources at build time, so the
 // persona carries only text.
-const fleetAuditPersonaDir = "../../../../agents/fleet-audit/persona"
 
 // fleetAuditVendored maps each vendored file of the persona's fleet-audit
 // skill to the source it copies: its source with only
@@ -39,16 +38,13 @@ var fleetAuditReferenceEdits = map[string][]tseSkillEdit{
 	},
 }
 
-// The persona loads and renders for Claude Code without a warning, with its
+// The persona loads and renders for core-agent, with its
 // one skill, no MCP server, and one optional parameter, dry_run, a name the
 // gateway accepts (lib.TaskParameterNameRE): it runs fleet-wide, so a task
 // names no target.
 func TestTheFleetAuditPersonaRendersWhole(t *testing.T) {
 	p := load(t, fleetAuditPersonaDir)
-	out := render(t, p, persona.Target{Relay: relay})
-	if len(out.Warnings) != 0 {
-		t.Errorf("the fleet-audit persona renders with warnings: %q", out.Warnings)
-	}
+	grantsExactly(t, renderShipped(t, p), persona.ToolReadFile, persona.ToolShell)
 	var skills []string
 	for _, s := range p.Skills {
 		skills = append(skills, s.Name)
