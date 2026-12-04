@@ -345,8 +345,9 @@ type AgentScheduleStatus struct {
 	// SkipCounts counts slots that did not run.
 	// +optional
 	SkipCounts AgentScheduleSkipCounts `json:"skipCounts,omitempty"`
-	// PostFailed counts runs whose report the gateway couldn't post to chat
-	// after its redeliveries (Delivery post_failed).
+	// PostFailed counts runs whose report the gateway couldn't post to chat,
+	// after its redeliveries or with no time left to try (Delivery
+	// post_failed).
 	// +optional
 	PostFailed int64 `json:"postFailed,omitempty"`
 	// PostUnknown counts runs whose report post started or timed out with no

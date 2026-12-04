@@ -131,8 +131,10 @@ func TestARunWithNoTimeLeftOnATryThatCanGoBackGoesBackUntried(t *testing.T) {
 
 // TestAPostingRecordPastTheStaleBoundReadsPostUnknown: the status a trigger
 // status reply carries is post_unknown for a record whose post started
-// longer than scheduledPostStale ago with no outcome, even with no writer
-// coming back to settle it. The stored record is left as it is.
+// longer than scheduledStatusStale ago with no outcome, even with no writer
+// coming back to settle it. Inside that bound, past scheduledPostStale, a
+// writer may still be recording the outcome, so it still reads posting.
+// The stored record is left as it is.
 func TestAPostingRecordPastTheStaleBoundReadsPostUnknown(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
@@ -149,13 +151,13 @@ func TestAPostingRecordPastTheStaleBoundReadsPostUnknown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	put("task-00000000000000e4", ScheduledReport{Status: scheduledPosting, PostStartedAt: clock.now().Add(-scheduledPostStale)})
-	put("task-00000000000000e5", ScheduledReport{Status: scheduledPosting, PostStartedAt: clock.now().Add(-scheduledPostStale + time.Second)})
+	put("task-00000000000000e4", ScheduledReport{Status: scheduledPosting, PostStartedAt: clock.now().Add(-scheduledStatusStale)})
+	put("task-00000000000000e5", ScheduledReport{Status: scheduledPosting, PostStartedAt: clock.now().Add(-scheduledStatusStale + time.Second)})
 	put("task-00000000000000e6", ScheduledReport{Status: scheduledPosting})
 
 	for taskID, want := range map[string]string{
 		"task-00000000000000e4": scheduledPostUnknown, // past the bound
-		"task-00000000000000e5": scheduledPosting,     // may still be in flight
+		"task-00000000000000e5": scheduledPosting,     // its outcome may still be on the way
 		"task-00000000000000e6": scheduledPosting,     // no post started
 	} {
 		got, err := r.g.scheduledReportStatus(context.Background(), "compliance-audit", taskID)

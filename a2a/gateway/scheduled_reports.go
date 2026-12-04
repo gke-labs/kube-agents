@@ -86,6 +86,14 @@ const (
 	// as dead: the post's own time, plus the reserve its thread and
 	// outcome writes run in.
 	scheduledPostStale = scheduledPostTimeout + scheduledKVReserve
+	// scheduledStatusStale is the age past which the status reader
+	// (scheduledReportStatus) answers post_unknown for a record still
+	// posting. The operator keeps the first final answer it reads, so this
+	// waits longer than scheduledPostStale: past a writer whose outcome
+	// write is still retrying (each try scheduledKVTimeout, then the
+	// read-back), and past another replica's clock running ahead
+	// (scheduleClaimSkew).
+	scheduledStatusStale = scheduledPostStale + scheduleClaimSkew
 	// scheduledKVReserve is what a post leaves of the batch's budget for
 	// the record writes after it.
 	scheduledKVReserve = 10 * time.Second
@@ -579,7 +587,7 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 	if err != nil || r == nil {
 		return "", err
 	}
-	if r.Status == scheduledPosting && !r.PostStartedAt.IsZero() && g.scheduleClock().Sub(r.PostStartedAt) >= scheduledPostStale {
+	if r.Status == scheduledPosting && !r.PostStartedAt.IsZero() && g.scheduleClock().Sub(r.PostStartedAt) >= scheduledStatusStale {
 		// A post that started and recorded no outcome in time: what a
 		// redelivery would record. The stored record is left as it is.
 		return scheduledPostUnknown, nil
