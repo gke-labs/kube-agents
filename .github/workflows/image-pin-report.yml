@@ -6,8 +6,9 @@ name: Image Pin Report
 # the report is the job summary.
 #
 # It is a report and not a gate. The run changes no pin, opens no pull request
-# and no issue, and neither an old pin nor a registry that does not answer
-# makes it red. It is on no pull request and in no required check.
+# and no issue. An old pin does not make it red, and a registry read that
+# fails shows as "not checked". It is on no pull request and in no required
+# check.
 
 on:
   schedule:
