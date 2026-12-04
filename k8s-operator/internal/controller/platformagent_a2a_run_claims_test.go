@@ -444,3 +444,32 @@ func TestTheRunClaimsSwitchRefusesADigestOnlyRunningImageAgainstLatest(t *testin
 		t.Error("A2A_MINT_RUN_CLAIMS rendered for a digest-only running operator")
 	}
 }
+
+// The annotation lists exactly the two rendered refs, in either order: one
+// image serving both is listed twice and passes, and a duplicate beside the
+// pair, a missing ref or an extra one does not.
+func TestTheRunClaimsAnnotationListsExactlyTheTwoRefs(t *testing.T) {
+	const gw, br = "example.com/a2a-gateway:v1", "example.com/credential-proxy:v1"
+	const same = "example.com/unified:v1"
+	for _, c := range []struct {
+		name, value, gateway, broker string
+		ok                           bool
+	}{
+		{name: "in order", value: gw + "," + br, gateway: gw, broker: br, ok: true},
+		{name: "reversed, with spaces", value: " " + br + " , " + gw, gateway: gw, broker: br, ok: true},
+		{name: "one image for both, listed twice", value: same + "," + same, gateway: same, broker: same, ok: true},
+		{name: "one image for both, listed once", value: same, gateway: same, broker: same},
+		{name: "a duplicate beside the pair", value: gw + "," + gw + "," + br, gateway: gw, broker: br},
+		{name: "the gateway twice", value: gw + "," + gw, gateway: gw, broker: br},
+		{name: "an extra ref", value: gw + "," + br + ",example.com/other:v1", gateway: gw, broker: br},
+		{name: "a stale ref", value: gw + ",example.com/credential-proxy:v0", gateway: gw, broker: br},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			agent := runClaimsTestAgent(ptr.To(true))
+			agent.Annotations = map[string]string{runClaimsImagesVerifiedAnnotation: c.value}
+			if got := runClaimsImagesVerified(agent, c.gateway, c.broker); got != c.ok {
+				t.Errorf("runClaimsImagesVerified(%q) = %v, want %v", c.value, got, c.ok)
+			}
+		})
+	}
+}

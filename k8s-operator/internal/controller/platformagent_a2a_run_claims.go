@@ -102,25 +102,20 @@ func runClaimsRequested(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // runClaimsImagesVerified is whether the annotation lists exactly the two
-// rendered refs: every comma-separated entry, trimmed, is one of them and
-// each of them is listed.
+// rendered refs: two comma-separated entries, trimmed, that are the gateway's
+// and the broker's in either order. Equal refs (one image serving both) are
+// listed twice, which the fix message spells out.
 func runClaimsImagesVerified(agent *agentv1alpha1.PlatformAgent, gateway, broker string) bool {
 	value, ok := agent.Annotations[runClaimsImagesVerifiedAnnotation]
 	if !ok {
 		return false
 	}
-	var sawGateway, sawBroker bool
-	for _, entry := range strings.Split(value, ",") {
-		switch strings.TrimSpace(entry) {
-		case gateway:
-			sawGateway = true
-		case broker:
-			sawBroker = true
-		default:
-			return false
-		}
+	entries := strings.Split(value, ",")
+	if len(entries) != 2 {
+		return false
 	}
-	return sawGateway && sawBroker
+	first, second := strings.TrimSpace(entries[0]), strings.TrimSpace(entries[1])
+	return (first == gateway && second == broker) || (first == broker && second == gateway)
 }
 
 // runClaimsAnnotationFix is the way out that keeps the images: the

@@ -56,6 +56,18 @@ import (
 	// +kubebuilder:scaffold:imports
 )
 
+// ownPodNameEnv names this pod (the kubelet sets HOSTNAME to it),
+// serviceAccountNamespaceFile is where the pod's namespace is mounted,
+// managerContainerName is the operator's container in it, and the two image
+// variables are the operator's own image and the agent image it derives from.
+const (
+	operatorImageEnv            = "OPERATOR_IMAGE"
+	platformAgentImageEnv       = "PLATFORM_AGENT_IMAGE"
+	ownPodNameEnv               = "HOSTNAME"
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace" // #nosec G101 -- a path, not a credential
+	managerContainerName        = "manager"
+)
+
 const (
 	// operatorMemoryLimitEnv carries the manager container's memory limit in
 	// bytes. Both install paths set it through the Downward API from the
@@ -299,9 +311,9 @@ func main() {
 	// release. Unread (off the cluster, or the GET failed), the guard refuses.
 	if runningImage := discoverOwnImage(mgr.GetAPIReader()); runningImage != "" {
 		controller.SetRunningOperatorImage(runningImage)
-		if os.Getenv("OPERATOR_IMAGE") == "" && os.Getenv("PLATFORM_AGENT_IMAGE") == "" {
+		if os.Getenv(operatorImageEnv) == "" && os.Getenv(platformAgentImageEnv) == "" {
 			setupLog.Info("Auto-discovered operator container image from pod spec", "image", runningImage)
-			_ = os.Setenv("OPERATOR_IMAGE", runningImage)
+			_ = os.Setenv(operatorImageEnv, runningImage)
 		}
 	}
 
@@ -536,15 +548,6 @@ func main() {
 		os.Exit(1)
 	}
 }
-
-// ownPodNameEnv names this pod (the kubelet sets HOSTNAME to it),
-// serviceAccountNamespaceFile is where the pod's namespace is mounted, and
-// managerContainerName is the operator's container in it.
-const (
-	ownPodNameEnv               = "HOSTNAME"
-	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace" // #nosec G101 -- a path, not a credential
-	managerContainerName        = "manager"
-)
 
 // discoverOwnImage is the image of this pod's manager container (or its only
 // container), read through the API from the pod named by HOSTNAME in the
