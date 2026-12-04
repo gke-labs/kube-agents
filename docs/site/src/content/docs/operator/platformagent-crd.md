@@ -639,7 +639,8 @@ it, set as [Operator settings](/kube-agents/install/quickstart-gke/#operator-set
 `"true"` turns the view on on any route, and `"false"` turns it off on the session route too. Unset or empty, it follows the route, and any other value is off. The flag doesn't change the route itself.
 
 Whoever can set `spec.harness.tuning.defaultRoute` on the PlatformAgent turns the view on with it; whoever runs the operator can turn it off for every install with `"false"`. On a `fleet`-tier install, a session
-pod's cluster-wide `kubectl` lists need more than the default session memory limit ([What each pod
+pod's memory limit defaults to 6 GiB so that its cluster-wide `kubectl` lists fit the kubectl
+admission, all but the full-object Pod lists ([What each pod
 needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)).
 
 **The per-run limits are opt-in.** The operator pins nothing of its own there: what a fleet needs

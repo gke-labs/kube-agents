@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Image plumbing shared by the plugin installers. Source it; running it does nothing.
 #
-# Plugin images in this directory use `FROM busybox:musl` (or a single tar layer)
+# Plugin images in this directory use `FROM debian:trixie-slim` (or a single tar layer)
 # plus a COPY of the plugin tree, so the image can either be mounted via native Kubernetes
 # ImageVolumeSource (on GKE Standard) or staged via an init container on platforms that
 # restrict image volumes (such as GKE Autopilot). That is what makes a local build practical,
@@ -930,7 +930,7 @@ plugin_image_crane_publish() {
     ) || return 1
 
     # Published under a staging tag and moved onto the real one, never assembled in
-    # place. When a base image is specified in Dockerfile (e.g. busybox:musl), crane appends
+    # place. When a base image is specified in Dockerfile (e.g. debian:trixie-slim), crane appends
     # onto that base; otherwise it appends onto an empty scratch base.
     if [ -n "$base_image" ] && [ "$base_image" != "scratch" ]; then
         "$PLUGIN_CRANE_BIN" append -b "$base_image" -f "$layer" -t "$staging" || return 1
