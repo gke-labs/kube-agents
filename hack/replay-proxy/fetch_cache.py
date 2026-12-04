@@ -100,8 +100,9 @@ first record, and the newest night is every such build that started within
 NIGHT_SPAN_HOURS of the newest one. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its objects and runs are fetched as before. A build's records all name its job, so it
-reads the newest record of each build; only when the night's builds name more
+night, here or in `--night-out`; its objects and runs are fetched as
+before. A build's records all name its job, so it reads the newest record
+of each build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
 records confirmed answers to the most keys (a key's several alternates
 counting once), saying so on stderr. Any listed key
