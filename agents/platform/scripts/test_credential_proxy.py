@@ -21376,8 +21376,14 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     CALLER = "system:serviceaccount:kubeagents-system:kubeagents-platform-agent-shell"
     ALLOWED = "/v1/gcp/monitoring.googleapis.com/v3/projects/kagents-dev/timeSeries"
+    # The audit records' broker_pod is the host name, so a fixed one keeps the
+    # "project not in the record" checks off whatever host runs them (#8298).
+    BROKER_POD = "broker-test-0"
 
     def setUp(self):
+        broker_pod = mock.patch.object(credential_proxy, "_broker_pod", return_value=self.BROKER_POD)
+        broker_pod.start()
+        self.addCleanup(broker_pod.stop)
         owner = self
         self.upstream_requests = []
         self.upstream_bodies = []
@@ -22251,7 +22257,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             "subcommand": "monitoring",
             "broker_tier": credential_proxy.BROKER_TIER_STATEFUL,
             "class": credential_proxy.CLASS_INTERACTIVE,
-            "broker_pod": credential_proxy._broker_pod(),
+            "broker_pod": self.BROKER_POD,
         }
         self.assertEqual({**shared, "status": "started"}, started)
         self.assertEqual(200, completed.pop("upstream_status"))
