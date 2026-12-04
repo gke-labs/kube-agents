@@ -2524,14 +2524,38 @@ def collect_fleet(
     now = now or datetime.now(timezone.utc)
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
     discovery = discover_fleet(project, run=run)
+    all_clusters, command_by_project, failed_projects = sweep_projects(
+        discovery.projects, run=run, max_workers=max_workers, now=now
+    )
+    return vote_manifest(
+        all_clusters,
+        command_for=lambda c: command_by_project.get(c.get("_project", "")),
+        failed_projects=failed_projects,
+        discovery=discovery,
+        cohort_independent=lambda clusters: kubelet_cfs_quota_candidates(
+            clusters,
+            command_by_project=command_by_project,
+            run=run,
+            max_workers=max_workers,
+            kubeconfigs=kubeconfigs,
+        ),
+        now=now,
+        started_at=started_at,
+    )
 
+
+def sweep_projects(
+    projects: list[str], *, run: RunFn, max_workers: int, now: datetime
+) -> tuple[list[dict], dict[str, dict], dict[str, str]]:
+    """Every project's `clusters list`, read in a pool: the clusters, each
+    project's command record, and each project whose listing failed."""
     all_clusters: list[dict] = []
     command_by_project: dict[str, dict] = {}
     failed_projects: dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures = {
             pool.submit(collect_project, p, run=run, now=now): p
-            for p in discovery.projects
+            for p in projects
         }
         for future in as_completed(futures):
             try:
@@ -2557,7 +2581,26 @@ def collect_fleet(
             # outcome `ZONE_TIMEOUT_MARKER` exists to prevent.
             if error:
                 failed_projects[futures[future]] = error
+    return all_clusters, command_by_project, failed_projects
 
+
+def vote_manifest(
+    all_clusters: list[dict],
+    *,
+    command_for: Callable[[dict], dict | None],
+    failed_projects: dict[str, str],
+    discovery: Discovery,
+    cohort_independent: Callable[[list[dict]], tuple],
+    now: datetime,
+    started_at: str,
+) -> dict:
+    """The cohort vote over every cluster and the manifest it makes.
+
+    The sweep calls it on the clusters it listed (`collect_fleet`), and a
+    profile parent calls it on its children's records (`vote_records`).
+    `command_for` is the listing call a cluster's evidence names, and
+    `cohort_independent` the §4.17 check, which reads one cluster at a time:
+    the sweep runs it, and a parent takes each child's own result."""
     # Before anything reads a cluster's name: `compute_drift` writes names into
     # `peers:` lists and candidate objects, and the entry loop below writes the
     # manifest's own key.
@@ -2574,13 +2617,7 @@ def collect_fleet(
         checks_run.setdefault(cluster_key, []).extend(slugs)
     for cluster_key, found in unlabelled_candidates.items():
         candidates.setdefault(cluster_key, []).extend(found)
-    cfs_run, cfs_candidates, cfs_na, cfs_limits, cfs_cmd_overrides = kubelet_cfs_quota_candidates(
-        all_clusters,
-        command_by_project=command_by_project,
-        run=run,
-        max_workers=max_workers,
-        kubeconfigs=kubeconfigs,
-    )
+    cfs_run, cfs_candidates, cfs_na, cfs_limits, cfs_cmd_overrides = cohort_independent(all_clusters)
     for cluster_key, slugs in cfs_run.items():
         checks_run.setdefault(cluster_key, []).extend(slugs)
     for cluster_key, found in cfs_candidates.items():
@@ -2608,7 +2645,7 @@ def collect_fleet(
     entries = []
     for c in all_clusters:
         project_name = c.get("_project", "")
-        record = command_by_project.get(project_name)
+        record = command_for(c)
         cluster_key = ckey(c)
         ran = checks_run.get(cluster_key, [])
         commands = [
