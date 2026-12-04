@@ -42,6 +42,7 @@ _HOLD_READ_TIMEOUT_SECONDS = 5.0
 _HOLD_ENTER_TIMEOUT_SECONDS = 5.0
 _HOLD_JOIN_TIMEOUT_SECONDS = 10.0
 _HOLD_POLL_INTERVAL_SECONDS = 0.01
+_SEQUENTIAL_RENDER_COUNT = 2
 
 _FAKE_HELM_SCRIPT = """#!/usr/bin/env python3
 import os, sys, yaml
@@ -1205,6 +1206,22 @@ class HelmSecurityRegressionTests(unittest.TestCase):
             ht.join(timeout=_HOLD_JOIN_TIMEOUT_SECONDS)
             self.assertFalse(ht.is_alive(), "holder render thread did not finish after release")
             self.assertEqual(holder_status, [200])
+
+            # Back-to-back renders on a single-slot server succeed because the slot
+            # is released before sending the HTTP response.
+            ok_tar = _make_tar({"chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n"})
+            seq_body = json.dumps(
+                {"archive_b64": base64.b64encode(ok_tar).decode("ascii"), "chart_dir": "chart"}
+            ).encode("utf-8")
+            for _ in range(_SEQUENTIAL_RENDER_COUNT):
+                seq_req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv2.server_port}/v1/render",
+                    data=seq_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(seq_req, timeout=_HOLD_READ_TIMEOUT_SECONDS) as seq_resp:
+                    self.assertEqual(seq_resp.status, 200)
         finally:
             srv2.shutdown()
             srv2.server_close()
