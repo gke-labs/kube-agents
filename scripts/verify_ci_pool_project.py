@@ -39,6 +39,20 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+# What a pool project must have for the agent under test, in a module of its
+# own because the fleet reconcile's requirements backfill applies it to every
+# registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
+# that module (scripts/OWNERS). The names are this script's as before.
+from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+    PLATFORM_GSA_MEMBER_TEMPLATE,
+    PLATFORM_GSA_ROLES,
+    REQUIRED_APIS,
+    ROLE_STAGE_LIVE,
+)
 from gitops_seed_files import (  # noqa: E402
     GITOPS_INTENT_NOTE_CONTENT,
     GITOPS_INTENT_NOTE_MESSAGE,
@@ -431,43 +445,6 @@ _RUN_DEADLINE: Optional[float] = None
 # timeout the call sites already read as "unverified", not enough to overrun.
 NET_TIMEOUT_FLOOR_SECONDS = 1.0
 
-REQUIRED_APIS = {
-    # bench/tf/fleet declares google_compute_disk (the planted orphan-pd-* the
-    # cost audit looks for), so the fleet stack depends on Compute directly and
-    # not only transitively through GKE.
-    "compute.googleapis.com",
-    "container.googleapis.com",
-    # The private zone eval.internal that resolves the self-managed forges'
-    # hosts for the host cluster (section 5.8).
-    "dns.googleapis.com",
-    "cloudbuild.googleapis.com",
-    "artifactregistry.googleapis.com",
-    "aiplatform.googleapis.com",
-    "logging.googleapis.com",
-    "monitoring.googleapis.com",
-    # The observability nightly case reads the install's traces through the
-    # broker's relay; the composition enables this for the same reason.
-    "cloudtrace.googleapis.com",
-    # The readiness report's rollout-sequence precheck lists the fleet host
-    # project's RolloutSequences through the GKE Hub API; the composition
-    # enables it for the same reason.
-    "gkehub.googleapis.com",
-    # The cost and upgrade-readiness audits corroborate findings with Cloud
-    # Recommender recommendations and GKE DiagnosisInsights; the composition
-    # enables it for the same reason.
-    "recommender.googleapis.com",
-    # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
-    # a fleet feature that needs the Config Management API.
-    "anthosconfigmanagement.googleapis.com",
-    "iam.googleapis.com",
-    "cloudkms.googleapis.com",
-    # The eval nightlies' Gemini Developer API key (check_gemini_api_key): the
-    # key, the secret that holds its string, and the API the key calls.
-    "apikeys.googleapis.com",
-    "secretmanager.googleapis.com",
-    "generativelanguage.googleapis.com",
-}
-
 HOST_CLUSTER = "platform-agent-host"
 # seeded-d is deliberately absent. Pool projects applied before bench/tf/fleet
 # grew slot d do not have it, so listing it would make the hourly pool-state
@@ -508,7 +485,7 @@ FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
 # The platform GSA's calendar-mode advice role missing (the constants it is
-# built from are beside PLATFORM_GSA_ROLES below). One id for every project,
+# built from are beside PLATFORM_GSA_ROLES in scripts/pool_requirements.py). One id for every project,
 # unlike the other platform-gsa/missing ids, which carry the role name: this
 # role's full name embeds the project id, and the pool-state scan groups
 # findings by id to tell "the pool drifted" from "one project is odd".
@@ -529,7 +506,6 @@ REPAIR_CALENDAR_MODE_ROLE_PERMISSIONS = (
 # repairs re-activate the role with the one permission in the same paste, so
 # a role that was also widened comes back narrow rather than live as it was.
 ROLE_STAGE_DISABLED = "DISABLED"
-ROLE_STAGE_LIVE = "GA"
 REPAIR_CALENDAR_MODE_ROLE_UNDELETE = (
     "gcloud iam roles undelete {role_id} --project={project_id}; "
     "gcloud iam roles update {role_id} --project={project_id} --stage=" + ROLE_STAGE_LIVE + " --permissions={permission} "
@@ -1261,19 +1237,6 @@ FLEET_RECONCILER_BUCKET_LIST_ROLE = "roles/storage.legacyBucketReader"
 FLEET_RECONCILER_BUCKET_ROLE = "roles/storage.objectAdmin"
 FLEET_RECONCILER_STATE_PREFIX = "seeded-fleet/"
 
-# The agent's own identity, checked in both directions -- a missing role fails
-# and so does an extra one, unlike the Prow runner above. That account is
-# infrastructure and a superset is harmless; this one is the subject under test,
-# where an extra role means a case passed on the grant rather than on the agent.
-# Boskos leases at random, so one over-privileged project flakes whichever pull
-# request happens to draw it.
-#
-# This duplicates `local.read_only_roles` in terraform/examples/full-install,
-# which is what the install passes to the IAM module. A test asserts the two are
-# equal, and that the module's own default matches, so narrowing either fails in
-# CI here rather than failing correctly-provisioned projects weeks later.
-PLATFORM_GSA_MEMBER_TEMPLATE = "serviceAccount:kubeagents-platform-gsa@{project_id}.iam.gserviceaccount.com"
-
 # The LiteLLM gateway's identity holds exactly this set and nothing else --
 # it is a network-exposed proxy forwarding attacker-influenceable prompt
 # content, so the set is closed in both directions like the platform GSA's
@@ -1287,41 +1250,6 @@ LITELLM_GSA_ROLES = {"roles/aiplatform.user"}
 # Neither belongs on a pool project at all. Called out separately because the
 # two checks above scan for one literal member each and would not see these.
 _PUBLIC_MEMBERS = {"allUsers", "allAuthenticatedUsers"}
-
-PLATFORM_GSA_ROLES = {
-    "roles/container.clusterViewer",
-    "roles/container.viewer",
-    "roles/compute.viewer",
-    "roles/monitoring.viewer",
-    "roles/logging.viewer",
-    "roles/gkehub.viewer",
-    "roles/recommender.viewer",
-    "roles/cloudtrace.user",
-    "roles/iam.serviceAccountUser",
-    "roles/iam.securityReviewer",
-    "roles/mcp.toolUser",
-    "roles/serviceusage.serviceUsageConsumer",
-}
-
-# Beside the read-only set, not in it: the project custom role carrying
-# compute.advice.calendarMode alone, which the full-install composition
-# creates under `enable_calendar_mode_advice = true` (the kube-agents-iam
-# module's `calendar_mode_advice_role_id`; PlatformGsaRolesMatchTerraformTest
-# pins the id). The pool turns it on because the nightly's
-# obtainability-window-planning-probe runs `gcloud beta compute advice
-# calendar-mode`, which no viewer role authorizes: without it the agent under
-# test blocks on the permission and the case fails every night on a credential
-# rather than on the agent's reasoning (#1833). A project provisioned before
-# the switch existed reports it missing here; the reconcile's requirements
-# backfill creates and binds it on its next pass, and the hand repair below
-# does the same sooner, since section 8 of docs/ci-pool-projects.md forbids
-# re-running the provisioning.
-PLATFORM_GSA_CALENDAR_MODE_ROLE_ID = "kubeAgentsCalendarModeAdvice"
-PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE = "projects/{project_id}/roles/" + PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
-PLATFORM_GSA_CALENDAR_MODE_PERMISSION = "compute.advice.calendarMode"
-# The title the role is created with, here and by the reconcile's backfill;
-# the kube-agents-iam module gives the role it creates the same one.
-PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE = "Calendar Mode Advice (read-only)"
 
 
 class Finding:
