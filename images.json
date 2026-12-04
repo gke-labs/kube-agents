@@ -202,7 +202,7 @@
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
     },
     {
-      "name": "nats-hop-2.12.15",
+      "name": "nats-hop-2-12-15",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
       "tag": "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6",
@@ -211,7 +211,7 @@
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. Nothing reads the variable yet."
     },
     {
-      "name": "nats-hop-2.14.10",
+      "name": "nats-hop-2-14-10",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
       "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",

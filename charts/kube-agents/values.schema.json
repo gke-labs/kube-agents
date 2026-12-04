@@ -951,9 +951,9 @@
                 "type": "string",
                 "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
               },
-              "name": { "type": "string", "minLength": 1 },
-              "repository": { "type": "string", "minLength": 1 },
-              "tag": { "type": "string", "minLength": 1 }
+              "name": { "type": "string", "pattern": "^[^,=]+$" },
+              "repository": { "type": "string", "pattern": "^[^,=]+$" },
+              "tag": { "type": "string", "pattern": "^[^,=]+$" }
             }
           }
         },

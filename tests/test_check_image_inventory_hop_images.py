@@ -41,8 +41,8 @@ _D0 = "sha256:" + "0" * 64
 _INVENTORY = {
     "images": [
         {"name": "nats", "repository": "docker.io/library/nats", "tag": f"2.10.29-alpine@{_D0}", "override": "A2A_NATS_IMAGE"},
-        {"name": "nats-hop-2.12.15", "repository": "docker.io/library/nats", "tag": f"2.12.15-alpine@{_D1}", "override": "A2A_NATS_HOP_IMAGES"},
-        {"name": "nats-hop-2.14.10", "repository": "docker.io/library/nats", "tag": f"2.14.10-alpine@{_D2}", "override": "A2A_NATS_HOP_IMAGES"},
+        {"name": "nats-hop-2-12-15", "repository": "docker.io/library/nats", "tag": f"2.12.15-alpine@{_D1}", "override": "A2A_NATS_HOP_IMAGES"},
+        {"name": "nats-hop-2-14-10", "repository": "docker.io/library/nats", "tag": f"2.14.10-alpine@{_D2}", "override": "A2A_NATS_HOP_IMAGES"},
     ]
 }
 
@@ -51,8 +51,8 @@ _GOOD = (
     f"2.14.10=docker.io/library/nats:2.14.10-alpine@{_D2}"
 )
 _GOOD_MIRRORED = (
-    f"2.12.15={_MIRROR}/nats-hop-2.12.15:2.12.15-alpine,"
-    f"2.14.10={_MIRROR}/nats-hop-2.14.10:2.14.10-alpine"
+    f"2.12.15={_MIRROR}/nats-hop-2-12-15:2.12.15-alpine,"
+    f"2.14.10={_MIRROR}/nats-hop-2-14-10:2.14.10-alpine"
 )
 
 
@@ -98,7 +98,7 @@ class HopImagesCheckTest(unittest.TestCase):
     def test_a_drifted_digest_is_reported(self):
         result = _check(_GOOD.replace(_D2, "sha256:" + "9" * 64))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("lists hop image 'nats-hop-2.14.10'", result.stderr)
+        self.assertIn("lists hop image 'nats-hop-2-14-10'", result.stderr)
 
     def test_a_missing_render_is_reported(self):
         result = _check(None)
@@ -119,9 +119,9 @@ class HopImagesCheckTest(unittest.TestCase):
     def test_a_mirrored_hop_under_the_repository_name_is_reported(self):
         """Mirrored, the copy is at the entry's name; <prefix>/nats:<tag> was
         never pushed."""
-        result = _check(_GOOD_MIRRORED.replace("/nats-hop-2.12.15:", "/nats:"), 1)
+        result = _check(_GOOD_MIRRORED.replace("/nats-hop-2-12-15:", "/nats:"), 1)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("lists hop image 'nats-hop-2.12.15'", result.stderr)
+        self.assertIn("lists hop image 'nats-hop-2-12-15'", result.stderr)
 
     def test_the_bus_repository_keeps_its_one_pin(self):
         result = _run("pin_of_repo docker.io/library/nats")

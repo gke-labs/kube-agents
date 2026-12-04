@@ -210,11 +210,11 @@ images.json through a render without a2aBus.
 */}}
 {{- define "kube-agents.a2aBusHopImageDefaults" -}}
 - version: "2.12.15"
-  name: nats-hop-2.12.15
+  name: nats-hop-2-12-15
   repository: docker.io/library/nats
   tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
 - version: "2.14.10"
-  name: nats-hop-2.14.10
+  name: nats-hop-2-14-10
   repository: docker.io/library/nats
   tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 {{- end }}

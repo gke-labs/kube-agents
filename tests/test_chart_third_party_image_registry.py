@@ -327,7 +327,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """A2A_NATS_HOP_IMAGES lists each hop as version=image, the image at its
         images.json pin, digest included, in the inventory's order."""
         hops = self._inventory_hops()
-        self.assertEqual([h["name"] for h in hops], ["nats-hop-2.12.15", "nats-hop-2.14.10"])
+        self.assertEqual([h["name"] for h in hops], ["nats-hop-2-12-15", "nats-hop-2-14-10"])
         want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
         for args in ((), ("--set", "a2aBus=null")):
             with self.subTest(args=args):
@@ -340,8 +340,8 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         defaults, for a --reuse-values upgrade from before a2aBus."""
         third_mirror = "registry.example.invalid/mirror"
         want = (
-            f"2.12.15={third_mirror}/nats-hop-2.12.15:2.12.15-alpine,"
-            f"2.14.10={third_mirror}/nats-hop-2.14.10:2.14.10-alpine"
+            f"2.12.15={third_mirror}/nats-hop-2-12-15:2.12.15-alpine,"
+            f"2.14.10={third_mirror}/nats-hop-2-14-10:2.14.10-alpine"
         )
         for args in ((), ("--set", "a2aBus=null")):
             with self.subTest(args=args):
@@ -360,7 +360,7 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         """An install that lists its own hops renders exactly those."""
         env = self._operator_env(_render_chart(
             "--set", "a2aBus.hopImages[0].version=2.12.15",
-            "--set", "a2aBus.hopImages[0].name=nats-hop-2.12.15",
+            "--set", "a2aBus.hopImages[0].name=nats-hop-2-12-15",
             "--set", "a2aBus.hopImages[0].repository=registry.example.invalid/nats",
             "--set-string", "a2aBus.hopImages[0].tag=2.12.15-alpine",
         ))
