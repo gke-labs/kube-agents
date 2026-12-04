@@ -695,11 +695,22 @@ const jobNameLabel = "batch.kubernetes.io/job-name"
 // an extended-duration pod, whose mutation (a node affinity, a raised CPU
 // request) the Job admission policy refuses.
 //
-// It is named after the (profile, tier)'s param (dispatchJobParamName), lives
-// beside it in the profile namespace and goes with it. A cross-namespace
+// It is named by its (profile, tier) alone (dispatchJobBudgetName), lives
+// beside the params in the profile namespace and goes when its tier has left
+// Job mode and its last Job pod has finished. A cross-namespace
 // owner reference to the AgentProfile isn't allowed, so the agent's labels
 // mark it, as they mark the params.
-func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec) *policyv1.PodDisruptionBudget {
+// dispatchJobBudgetName is the budget's name for (profile, tier): always
+// the tier form of a param's name, never the profile form a profile's
+// unattended-mode tier's param takes. That one moves to another tier when the
+// unattended-mode tier is replaced, and a budget named by it would move its
+// selector off the old tier's running Job pods mid-drain.
+func dispatchJobBudgetName(profile, tier string) string {
+	return dispatchJobTierTemplatePrefix + profile + "." + tier
+}
+
+func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, tmpl *corev1.PodTemplateSpec) *policyv1.PodDisruptionBudget {
+	name := dispatchJobBudgetName(tmpl.Labels[agentProfileNameLabel], tmpl.Labels[agentProfileTierLabel])
 	labels := a2aLabels(agent, "dispatcher")
 	labels[dispatchJobBudgetLabel] = "true"
 	labels[agentProfileNameLabel] = tmpl.Labels[agentProfileNameLabel]
@@ -749,9 +760,7 @@ func dispatchJobBudgetIsOurs(pdb *policyv1.PodDisruptionBudget, agent *agentv1al
 	if profile == "" || tier == "" {
 		return false
 	}
-	// dispatchJobParamName's two forms: the profile's unattended-mode
-	// tier's, and any other tier's.
-	return pdb.Name == dispatchJobTemplatePrefix+profile || pdb.Name == dispatchJobTierTemplatePrefix+profile+"."+tier
+	return pdb.Name == dispatchJobBudgetName(profile, tier)
 }
 
 // dispatchJobBudgetHoldsPods is whether pdb's selector matches a pod that
@@ -776,13 +785,17 @@ func (r *PlatformAgentReconciler) dispatchJobBudgetHoldsPods(ctx context.Context
 // reconcileDispatchJobBudgets writes a budget for every (profile, tier) param
 // in want and deletes this agent's budgets for any other.
 func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec) error {
-	names := make([]string, 0, len(want))
-	for name := range want {
+	byBudget := make(map[string]*corev1.PodTemplateSpec, len(want))
+	for _, tmpl := range want {
+		byBudget[dispatchJobBudgetName(tmpl.Labels[agentProfileNameLabel], tmpl.Labels[agentProfileTierLabel])] = tmpl
+	}
+	names := make([]string, 0, len(byBudget))
+	for name := range byBudget {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		pdb := buildDispatchJobBudget(agent, name, want[name])
+		pdb := buildDispatchJobBudget(agent, byBudget[name])
 		// A hand-set maxUnavailable would merge with minAvailable and the
 		// apply be refused on every pass, failing Job mode for the agent.
 		if err := r.clearForeignPDBBudgetFieldFrom(ctx, r.a2aReader(), pdb); err != nil {
@@ -792,7 +805,7 @@ func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Contex
 			return fmt.Errorf("apply the Job budget %s: %w", name, err)
 		}
 	}
-	return r.deleteDispatchJobBudgets(ctx, agent, want)
+	return r.deleteDispatchJobBudgets(ctx, agent, byBudget)
 }
 
 // deleteDispatchJobBudgets deletes this agent's Job budgets whose (profile,

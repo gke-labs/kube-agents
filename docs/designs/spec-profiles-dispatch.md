@@ -716,8 +716,8 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   (`MaxProfileCeiling`), so a cluster-autoscaler scale-down or a node drain doesn't end a
   one-shot task with nothing to retry it (#8135); a pod that isn't Ready may still be evicted
   (`unhealthyPodEvictionPolicy: AlwaysAllow`). Warm-pool pods aren't held. The budget is named
-  after the tier's `DispatchJobTemplate` param, and it goes once the tier has left Job mode and
-  its last Job pod has finished. A budget, not the autoscaler's `safe-to-evict` annotation: on
+  by its profile and tier alone (`kube-agents-dispatch-job-tier-<profile>.<tier>`), and it goes
+  once the tier has left Job mode and its last Job pod has finished. A budget, not the autoscaler's `safe-to-evict` annotation: on
   GKE Autopilot that annotation makes the pod an extended-duration pod, whose mutation the Job
   admission policy refuses. A Job that never comes up, fails or doesn't take the task
   is deleted, and the task fails `no-worker`. Jobs count against the same caps. The Job is

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
 	"slices"
@@ -1400,12 +1401,12 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	pns := profileNamespaceName(agent)
 	other := a2aTestAgent()
 	other.Name = "other-agent"
-	foreign := buildDispatchJobBudget(other, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
+	foreign := buildDispatchJobBudget(other,
 		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "gone", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
 	withCommonLabels(foreign, other)
-	// This agent's labels and the marker, but a name that isn't the param
-	// name its labels stand for: not ours to delete either.
-	mislabelled := buildDispatchJobBudget(agent, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
+	// This agent's labels and the marker, but a name that isn't the one
+	// its labels stand for: not ours to delete either.
+	mislabelled := buildDispatchJobBudget(agent,
 		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "else", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
 	withCommonLabels(mislabelled, agent)
 	mislabelled.Name = mislabelled.Name + "-x"
@@ -1435,6 +1436,7 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	wantNames := map[string]bool{}
 	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{a, b}, false, "") {
 		for name, tmpl := range set {
+			name = dispatchJobBudgetName(tmpl.Labels[agentProfileNameLabel], tmpl.Labels[agentProfileTierLabel])
 			wantNames[name] = true
 			got, ok := budgets()[name]
 			if !ok {
@@ -1479,9 +1481,9 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	var bName string
 	var bLabels map[string]string
 	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{b}, false, "") {
-		for name, tmpl := range set {
+		for _, tmpl := range set {
 			if tmpl.Labels[agentProfileTierLabel] == agentv1alpha1.AgentProfileTierUnattended {
-				bName, bLabels = name, tmpl.Labels
+				bName, bLabels = dispatchJobBudgetName(tmpl.Labels[agentProfileNameLabel], tmpl.Labels[agentProfileTierLabel]), tmpl.Labels
 			}
 		}
 	}
@@ -1506,8 +1508,8 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	pass(a) // b's last Job is done
 	aNames := map[string]bool{}
 	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{a}, false, "") {
-		for name := range set {
-			aNames[name] = true
+		for _, tmpl := range set {
+			aNames[dispatchJobBudgetName(tmpl.Labels[agentProfileNameLabel], tmpl.Labels[agentProfileTierLabel])] = true
 		}
 	}
 	got := budgets()
@@ -1557,7 +1559,8 @@ func TestAHandSetMaxUnavailableOnAJobBudgetIsCleared(t *testing.T) {
 	if tmpl == nil {
 		t.Fatal("no unattended Job template for the profile")
 	}
-	edited := buildDispatchJobBudget(agent, name, tmpl)
+	edited := buildDispatchJobBudget(agent, tmpl)
+	name = edited.Name
 	withCommonLabels(edited, agent)
 	edited.Spec.MinAvailable = nil
 	edited.Spec.MaxUnavailable = ptr.To(intstr.FromInt32(1))
@@ -1592,5 +1595,77 @@ func TestAHandSetMaxUnavailableOnAJobBudgetIsCleared(t *testing.T) {
 	}
 	if got.Spec.MaxUnavailable != nil || got.Spec.MinAvailable == nil {
 		t.Errorf("budget %s: maxUnavailable %v minAvailable %v, want the hand-set maxUnavailable gone and minAvailable set", name, got.Spec.MaxUnavailable, got.Spec.MinAvailable)
+	}
+}
+
+// A profile's unattended-mode tier replaced by another while the old one
+// drains: the old tier's param name passes to the new tier, so a budget named
+// by the param would move its selector off the draining tier's running Job
+// pods. Budgets are named by (profile, tier), so the draining tier's stays,
+// held by the running-pod guard, until its last Job pod is done.
+func TestReplacingTheUnattendedTierKeepsTheDrainingTiersBudget(t *testing.T) {
+	agent := a2aTestAgent()
+	pns := profileNamespaceName(agent)
+	r, c := jobTemplateTestReconciler(t, agent)
+	ctx := context.Background()
+	p := testAgentProfile(agent.Namespace, "tse", func(*agentv1alpha1.AgentProfile) {})
+	tierTemplate := func(tier string) *corev1.PodTemplateSpec {
+		return &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			a2aComponentLabel: agentProfileWorkerComponent, agentProfileNameLabel: p.Name, agentProfileTierLabel: tier,
+		}}}
+	}
+	param := dispatchJobTemplatePrefix + p.Name // the unattended-mode tier's, whichever tier that is
+	budgets := func() map[string]policyv1.PodDisruptionBudget {
+		t.Helper()
+		var list policyv1.PodDisruptionBudgetList
+		if err := c.List(ctx, &list, client.InNamespace(pns)); err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]policyv1.PodDisruptionBudget{}
+		for _, b := range list.Items {
+			got[b.Name] = b
+		}
+		return got
+	}
+	pass := func(tier string) {
+		t.Helper()
+		if err := r.reconcileDispatchJobBudgets(ctx, agent, map[string]*corev1.PodTemplateSpec{param: tierTemplate(tier)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nightly, weekly := dispatchJobBudgetName(p.Name, "nightly"), dispatchJobBudgetName(p.Name, "weekly")
+
+	pass("nightly")
+	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "dispatch-nightly-x", Namespace: pns, Labels: map[string]string{jobNameLabel: "dispatch-nightly"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "w"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	for k, v := range tierTemplate("nightly").Labels {
+		running.Labels[k] = v
+	}
+	if err := c.Create(ctx, running); err != nil {
+		t.Fatal(err)
+	}
+
+	pass("weekly") // weekly becomes the unattended-mode tier; nightly drains
+	got := budgets()
+	held, ok := got[nightly]
+	if !ok {
+		t.Fatalf("nightly's budget went while its Job still runs (budgets %v)", slices.Collect(maps.Keys(got)))
+	}
+	if sel := held.Spec.Selector.MatchLabels[agentProfileTierLabel]; sel != "nightly" {
+		t.Errorf("nightly's budget selects tier %q, want nightly", sel)
+	}
+	if _, ok := got[weekly]; !ok {
+		t.Error("weekly has no budget")
+	}
+
+	running.Status.Phase = corev1.PodSucceeded
+	if err := c.Status().Update(ctx, running); err != nil {
+		if err := c.Update(ctx, running); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass("weekly") // nightly's last Job is done
+	if _, ok := budgets()[nightly]; ok {
+		t.Error("nightly's budget stayed after its last Job pod finished")
 	}
 }
