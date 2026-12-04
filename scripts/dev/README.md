@@ -27,7 +27,8 @@ them.
 
 `measure_kubectl_admission_overhead.sh` times the admission on every command in the shell
 sandbox. On a session pod the wrapper skips the admission for commands it never charges, and for
-every command when the tier fits the pod's memory limit. To time the admission there, run in a pod
+every command when the tier fits the pod's memory limit, except under gVisor, where it never
+skips them all. To time the admission there, run in a pod
 where the tier does not fit (`KUBEAGENTS_KUBECTL_COST_TIER=fleet` on a 2Gi pod, for example), or
 call `/usr/local/libexec/kubectl-admit` directly.
 
