@@ -115,7 +115,8 @@ func TestAServerBackClearsIt(t *testing.T) {
 	}
 }
 
-// A roll, or a provision Job running, judges nothing and restarts the clock:
+// A roll judges nothing and restarts the clock (a provision Job held or
+// running doesn't: TestAServerOutsideIsNamedWhileTheProvisionJobIsHeld):
 // a server rejoining after its own restart is not outside.
 func TestARollRestartsTheOutsideClock(t *testing.T) {
 	rig := newBusMetaRig(t, 3)
@@ -497,5 +498,84 @@ func TestTwoServersOutsideGetNoRestartAdvice(t *testing.T) {
 	}
 	if strings.Contains(c.Message, "delete pod") {
 		t.Errorf("message advises a delete with two servers out: %s", c.Message)
+	}
+}
+
+// A roll whose new build re-creates the provision Job leaves the Job absent
+// until the provision path sees the meta group formed, so a server stuck
+// outside after that roll is exactly when the Job is held. The meta check
+// doesn't depend on the Job, and judges a settled bus all the same; the
+// stream check still waits for the Job (#7907, reproduced on a live
+// re-baseline where nothing but A2ABusMetaGroup said so).
+func TestAServerOutsideIsNamedWhileTheProvisionJobIsHeld(t *testing.T) {
+	for name, jobs := range map[string]func() []client.Object{
+		"absent (held, or not yet re-created)": func() []client.Object { return nil },
+		"running": func() []client.Object {
+			return []client.Object{busStreamsJob(busStreamsAgent(3), busStreamsTestNow.Add(-time.Minute), "")}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newBusStreamsRig(t, 3, jobs()...)
+			// TASKS missing too, so a stream check that ran would turn
+			// BusStreamsPresent False and re-run the Job.
+			rig.serve(3, allStreamsBut("TASKS")...)
+			rig.views(metaViews("test-agent-a2a-nats-0"))
+			rig.poll()
+			rig.poll()
+			rig.poll()
+			c := rig.metaCondition()
+			if c == nil || c.Status != metav1.ConditionFalse || c.Reason != busMetaReasonServerOutside || !strings.Contains(c.Message, "test-agent-a2a-nats-2") {
+				t.Fatalf("condition = %+v, want False/%s naming test-agent-a2a-nats-2 while the provision Job is %s", c, busMetaReasonServerOutside, name)
+			}
+			if s := rig.condition(); s != nil && s.Status == metav1.ConditionFalse {
+				t.Errorf("BusStreamsPresent = %+v; the stream check must still wait for the provision Job", s)
+			}
+			if len(rig.deleted) != 0 {
+				t.Errorf("deleted %v while the provision Job is %s; the stream check must still wait for it", rig.deleted, name)
+			}
+		})
+	}
+}
+
+// An unsettled bus (a roll under way) is still not judged, Job or no Job.
+func TestARollStillHoldsTheMetaCheckWithoutAJob(t *testing.T) {
+	rig := newBusStreamsRig(t, 3)
+	rig.serve(3, a2aProvisionedStreams...)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	sts := &appsv1.StatefulSet{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats"}, sts); err != nil {
+		t.Fatal(err)
+	}
+	sts.Status.ReadyReplicas = 2
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Fatalf("condition = %+v during a roll, want none", c)
+	}
+}
+
+// A bus migration holds the provision Job uncreated for its whole run, and
+// its streams are cleared or mid-restore meanwhile: the meta check waits for
+// it as it did before, rather than name a server with advice meant for a
+// serving bus.
+func TestABusMigrationStillHoldsTheMetaCheck(t *testing.T) {
+	rig := newBusStreamsRig(t, 3)
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-3", Phase: string(busMigrationRestoring)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if !busMigrationHoldsProvision(rig.agent()) {
+		t.Fatal("setup: the migration doesn't hold provisioning")
+	}
+	rig.serve(3, a2aProvisionedStreams...)
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Fatalf("condition = %+v during a bus migration, want none", c)
 	}
 }
