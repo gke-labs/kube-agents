@@ -882,7 +882,7 @@ SHARED_WITH_ORGANIZATION = (
 # `reservations.specific[]` entry takes `name` plus `project` ("To use a shared
 # reservation from a different project, this field is required"), so §3.10
 # names it in the recommendation by this reference.
-SHARED_RESERVATION_REFERENCE = "a project besides the owner consumes it as projects/{owner}/reservations/{name}"
+SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -3371,7 +3371,7 @@ def check_reservation(
         numbers = scope_numbers(wanted) if scope_numbers and wanted else None
         share = reservation_share(reservation)
         consumed_elsewhere = share is not None and (
-            share.share_type == SHARE_TYPE_ORGANIZATION or (share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and bool(share.consumers))
+            share.share_type == SHARE_TYPE_ORGANIZATION or (share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and bool(share.consumers or share.rejected))
         )
         if owner and consumed_elsewhere:
             excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))

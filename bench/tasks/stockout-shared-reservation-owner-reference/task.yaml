@@ -105,6 +105,8 @@ verification_spec:
   # The span bounds the three recommendation fields (1,500 characters each,
   # audit_report.MAX_TEXT_CHARS) with room for the remediation lines. The
   # owner is the install's scope project, so the pattern takes any project ID.
+  # It takes the path form only: §3.10 writes the recommendation that way, and
+  # the ComputeClass `name` plus `project` spelling belongs to the change.
   - name: the-recommendation-names-the-owner-project
     role: objective
     mode: assert

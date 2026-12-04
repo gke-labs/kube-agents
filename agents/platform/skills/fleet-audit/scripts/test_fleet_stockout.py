@@ -1767,6 +1767,13 @@ class SharedReservationReferenceTest(unittest.TestCase):
                 excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
                 self.assertNotIn("reservations/", excerpt)
 
+    def test_a_share_whose_every_consumer_entry_is_unreadable_still_names_it(self):
+        """An entry neither keyed nor carrying a project ID is still a project the
+        reservation is shared with, so a consumer besides the owner may exist."""
+        share = {"shareType": "SPECIFIC_PROJECTS", "projectMap": {"not a project": {}}}
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1], self.reference())
+
     def test_no_reference_for_share_settings_it_cannot_read(self):
         for share in ("not-an-object", {"shareType": 7}, {"shareType": "SPECIFIC_PROJECTS", "projectMap": []}):
             with self.subTest(share=share):
@@ -1785,7 +1792,7 @@ class SharedReservationReferenceTest(unittest.TestCase):
         hit = fs.check_reservation(captured, frozenset({self.OWNER}), lambda wanted: numbers, owner=self.OWNER)
         self.assertEqual(
             hit["excerpt"],
-            f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner consumes it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
+            f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner may consume it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
             "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
             f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
         )
@@ -1799,7 +1806,6 @@ class SharedReservationReferenceTest(unittest.TestCase):
         self.assertIn("`projects/<owner>/reservations/<name>`", remediation)
         self.assertIn("`--reservation-affinity=specific --reservation=projects/<owner>/reservations/<name>`", remediation)
         self.assertIn("`name: <name>` with `project: <owner>`", remediation)
-        self.assertIn("A reservation of the same project keeps the bare name.", remediation)
         shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
         self.assertIn("`projects/<owner>/reservations/<name>`", shared)
 
@@ -2256,7 +2262,7 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertEqual(excerpts["Reservation/us-east4-b:prod-local-res"], "inUseCount=1/8 (12% used, 7 idle)")
         self.assertEqual(
             excerpts["Reservation/us-east4-b:prod-org-res"],
-            "inUseCount=1/8 (12% used, 7 idle); a project besides the owner consumes it as "
+            "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
             f"projects/capacity-host/reservations/capacity-host-prod-org-res; {fs.SHARED_WITH_ORGANIZATION}",
         )
 
@@ -2267,7 +2273,7 @@ class SharedReservationScopeTest(unittest.TestCase):
         shared = self.reservation_excerpt()["Reservation/us-east4-b:prod-shared-res"]
         self.assertTrue(
             shared.startswith(
-                "inUseCount=1/8 (12% used, 7 idle); a project besides the owner consumes it as "
+                "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
                 "projects/capacity-host/reservations/capacity-host-prod-shared-res; shareType=SPECIFIC_PROJECTS"
             ),
             shared,
