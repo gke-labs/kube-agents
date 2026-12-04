@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Tests for scripts/python_test_shards.py.
+
+The script decides which shard job runs each Python test file. A file it
+leaves out of every shard never runs and the required check stays green, so
+the cases here hold the split to a partition for every input class: recorded
+and unrecorded files, a stale entry, a repeated file, more shards than files,
+and a malformed shard. tests/test_python_test_sweep.py holds the Makefile's
+side: what make passes in and does with the answer.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts import python_test_shards as shards  # noqa: E402
+
+SCRIPT = _REPO_ROOT / "scripts" / "python_test_shards.py"
+DURATIONS_FILE = _REPO_ROOT / "scripts" / "python_test_durations.tsv"
+#: One shard job's log as `gh run view --log` prints it: job, step and
+#: timestamp before each line of the sweep's output.
+LOG_PREFIX = "Run Python Unit Tests (shard 1/5)\tRun Python unit tests under coverage\t2026-12-04T17:30:00.0000000Z "
+
+
+def log(*lines: str) -> str:
+    return "".join(f"{LOG_PREFIX}{line}\n" for line in lines)
+
+
+class SplitTest(unittest.TestCase):
+    FILES = [f"tests/test_{name}.py" for name in "abcdefghij"]
+    DURATIONS = {"tests/test_c.py": 100.0, "tests/test_h.py": 60.0, "tests/test_a.py": 40.0, "tests/test_gone.py": 500.0}
+
+    def test_every_count_holds_each_file_once(self):
+        for count in range(1, len(self.FILES) + 3):
+            with self.subTest(count=count):
+                split = shards.split(self.FILES, self.DURATIONS, count)
+                self.assertEqual(len(split), count)
+                self.assertEqual(sorted(name for shard in split for name in shard), sorted(self.FILES))
+
+    def test_one_shard_is_the_files_longest_first_then_by_path(self):
+        (order,) = shards.split(self.FILES, self.DURATIONS, 1)
+        self.assertEqual(order[:3], ["tests/test_c.py", "tests/test_h.py", "tests/test_a.py"])
+        self.assertEqual(order[3:], sorted(order[3:]))
+
+    def test_each_shard_keeps_the_longest_first_order(self):
+        (order,) = shards.split(self.FILES, self.DURATIONS, 1)
+        for shard in shards.split(self.FILES, self.DURATIONS, 3):
+            self.assertEqual(shard, [name for name in order if name in shard])
+
+    def test_the_long_files_go_to_different_shards(self):
+        split = shards.split(self.FILES, self.DURATIONS, 3)
+        self.assertEqual([shard[0] for shard in split], ["tests/test_c.py", "tests/test_h.py", "tests/test_a.py"])
+
+    def test_the_shards_take_about_the_same_time(self):
+        # Greedy longest-first: no shard is above the lightest by more than
+        # the heaviest file that is not alone in its shard.
+        durations = {name: float(seconds) for seconds, name in zip((90, 70, 50, 30, 30, 20, 10, 10, 5, 5), self.FILES)}
+        split = shards.split(self.FILES, durations, 3)
+        loads = [sum(durations[name] for name in shard) for shard in split]
+        self.assertLessEqual(max(loads) - min(loads), 30)
+
+    def test_a_file_with_no_duration_is_still_in_one_shard(self):
+        split = shards.split(self.FILES, {}, 4)
+        self.assertEqual(sorted(name for shard in split for name in shard), sorted(self.FILES))
+        self.assertEqual([len(shard) for shard in split], [3, 3, 2, 2])
+
+    def test_a_duration_for_a_file_not_given_adds_no_file(self):
+        split = shards.split(self.FILES, self.DURATIONS, 2)
+        self.assertNotIn("tests/test_gone.py", [name for shard in split for name in shard])
+
+    def test_a_file_given_twice_is_in_one_shard_once(self):
+        split = shards.split([*self.FILES, self.FILES[0]], self.DURATIONS, 2)
+        self.assertEqual(sorted(name for shard in split for name in shard), sorted(self.FILES))
+
+    def test_the_split_does_not_depend_on_the_order_the_files_arrive_in(self):
+        self.assertEqual(
+            shards.split(self.FILES, self.DURATIONS, 3),
+            shards.split(list(reversed(self.FILES)), self.DURATIONS, 3),
+        )
+
+
+class AssignTest(unittest.TestCase):
+    FILES = ["tests/test_a.py", "tests/test_b.py"]
+
+    def test_a_shard_is_its_part_of_the_split(self):
+        self.assertEqual(shards.assign(self.FILES, {}, "1/2"), ["tests/test_a.py"])
+        self.assertEqual(shards.assign(self.FILES, {}, "2/2"), ["tests/test_b.py"])
+
+    def test_a_malformed_shard_is_the_bad_word(self):
+        for value in ("", "0/3", "4/3", "1/0", "x", "1", "2/x", "1/3/9", "1 2/3", "01/2", "1/2\n", "-1/2"):
+            with self.subTest(value=value):
+                self.assertEqual(shards.assign(self.FILES, {}, value), [shards.BAD_SHARD_WORD])
+
+    def test_a_shard_with_no_file_is_the_bad_word(self):
+        self.assertEqual(shards.assign(self.FILES, {}, "3/3"), [shards.BAD_SHARD_WORD])
+        self.assertEqual(shards.assign([], {}, "1/1"), [shards.BAD_SHARD_WORD])
+
+
+class RecordTest(unittest.TestCase):
+    def test_a_block_gives_its_last_ran_line(self):
+        text = log(
+            "    ok  tests/test_a.py",
+            "==> tests/test_a.py",
+            "Ran 3 tests in 1.000s",
+            "....",
+            "Ran 12 tests in 41.250s",
+            "",
+            "OK",
+            "==> tests/test_b.py",
+            "Ran 1 test in 7.600s",
+        )
+        self.assertEqual(shards.read_log(text), {"tests/test_a.py": 41.25, "tests/test_b.py": 7.6})
+
+    def test_a_raw_log_without_the_job_and_step_reads_the_same(self):
+        text = "2026-12-04T17:30:00.0000000Z ==> tests/test_a.py\n2026-12-04T17:30:01.0000000Z Ran 2 tests in 9.000s\n"
+        self.assertEqual(shards.read_log(text), {"tests/test_a.py": 9.0})
+
+    def test_a_ran_line_before_any_block_is_not_read(self):
+        self.assertEqual(shards.read_log(log("Ran 2 tests in 9.000s")), {})
+
+    def test_the_file_holds_the_median_of_the_logs_and_leaves_out_short_files(self):
+        logs = [
+            log("==> tests/test_a.py", "Ran 1 test in 10.000s", "==> tests/test_short.py", "Ran 1 test in 0.200s"),
+            log("==> tests/test_a.py", "Ran 1 test in 90.000s", "==> scripts/test_b.py", "Ran 1 test in 6.400s"),
+            log("==> tests/test_a.py", "Ran 1 test in 20.000s"),
+        ]
+        text = shards.record(logs)
+        self.assertEqual(text, shards.DURATIONS_HEADER + "6\tscripts/test_b.py\n20\ttests/test_a.py\n")
+
+    def test_what_record_writes_is_what_read_durations_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "durations.tsv")
+            path.write_text(shards.record([log("==> tests/test_a.py", "Ran 1 test in 20.000s")]))
+            self.assertEqual(shards.read_durations(path), {"tests/test_a.py": 20.0})
+
+    def test_a_missing_durations_file_is_an_empty_record(self):
+        self.assertEqual(shards.read_durations(Path("/nonexistent/durations.tsv")), {})
+
+
+class CommandLineTest(unittest.TestCase):
+    def run_script(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True)
+
+    def test_assign_prints_the_shard_one_file_to_a_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = Path(tmp, "durations.tsv")
+            durations.write_text("# comment\n30\ttests/test_b.py\n")
+            done = self.run_script("assign", str(durations), "1/1", stdin="tests/test_a.py\ntests/test_b.py\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, "tests/test_b.py\ntests/test_a.py\n")
+
+    def test_assign_prints_the_bad_word_for_a_malformed_shard(self):
+        done = self.run_script("assign", str(DURATIONS_FILE), "2/1", stdin="tests/test_a.py\n")
+        self.assertEqual(done.stdout.split(), [shards.BAD_SHARD_WORD])
+
+    def test_record_writes_the_durations_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_log, durations = Path(tmp, "shard.log"), Path(tmp, "durations.tsv")
+            shard_log.write_text(log("==> tests/test_a.py", "Ran 1 test in 20.000s"))
+            done = self.run_script("record", str(durations), str(shard_log))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0})
+
+    def test_anything_else_is_a_usage_error(self):
+        for args in ((), ("assign",), ("assign", "x"), ("record", "x"), ("split", "a", "b")):
+            with self.subTest(args=args):
+                done = self.run_script(*args)
+                self.assertEqual(done.returncode, shards.EXIT_USAGE)
+                self.assertIn("usage:", done.stderr)
+
+
+class CheckedInDurationsTest(unittest.TestCase):
+    def test_the_file_is_one_record_would_write(self):
+        text = DURATIONS_FILE.read_text()
+        self.assertTrue(text.startswith(shards.DURATIONS_HEADER))
+        durations = shards.read_durations(DURATIONS_FILE)
+        self.assertTrue(durations)
+        names = [line.split(shards.FIELD_SEPARATOR)[1] for line in text[len(shards.DURATIONS_HEADER) :].splitlines()]
+        self.assertEqual(names, sorted(names))
+        self.assertEqual(len(names), len(set(names)), "a file has two durations")
+        self.assertGreaterEqual(min(durations.values()), shards.MIN_RECORDED_SECONDS)
+
+
+if __name__ == "__main__":
+    unittest.main()
