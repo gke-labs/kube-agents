@@ -197,18 +197,18 @@ def test_a_view_on_session_that_never_runs_bash_reads_as_view_off():
 @pytest.mark.parametrize(
     "call",
     [
-        _call("Read", {"file_path": "/home/node/.claude/skills/gke-workload-troubleshooting/SKILL.md"}),
+        _call("Read", {"file_path": "/usr/share/kube-agents/persona/session/skills/gke-workload-troubleshooting/SKILL.md"}),
         _call("Glob", {"pattern": "**/SKILL.md"}),
-        _call("Glob", {"pattern": "*", "path": "/home/node/.claude/skills"}),
-        _call("Grep", {"pattern": "OOMKilled", "path": "/home/node/.claude/skills"}),
+        _call("Glob", {"pattern": "*", "path": "/usr/share/kube-agents/persona/session/skills"}),
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr/share/kube-agents/persona/session/skills"}),
         # Through a parent of the skills tree, naming no skill file.
-        _call("Grep", {"pattern": "OOMKilled", "path": "/home/node/.claude"}),
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr/share/kube-agents/persona/session"}),
         _call("Glob", {"pattern": "**/*.md", "path": "/home/node"}),
         _call("Grep", {"pattern": "gke-", "glob": "**/SKILL.md"}),
         _call("Glob", {"pattern": "/home/node/**/*.md"}),
         _call("Glob", {"pattern": "**/*.md", "path": "/"}),
         _call("Grep", {"pattern": "OOMKilled", "path": "/home/node"}),
-        _call("Read", {"file_path": "/home/node/.claude/CLAUDE.md"}),
+        _call("Read", {"file_path": "/usr/share/kube-agents/persona/session/instructions.md"}),
         # A recursive glob over the home or the root with no Markdown leaf
         # still lists the skill files.
         _call("Glob", {"pattern": "**/*", "path": "/home/node"}),
@@ -217,10 +217,27 @@ def test_a_view_on_session_that_never_runs_bash_reads_as_view_off():
         _call("Glob", {"pattern": "/home/node/**"}),
         _call("Glob", {"pattern": "/home/node/**/*"}),
         _call("Glob", {"pattern": "~/**/kubectl"}),
+        # Above core-agent's skills tree, naming no skill file.
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr/share/kube-agents"}),
+        _call("Grep", {"pattern": "OOMKilled", "path": "/usr"}),
+        _call("Glob", {"pattern": "**/*.md", "path": "/usr/share"}),
+        _call("Glob", {"pattern": "/usr/share/**/*.md"}),
     ],
 )
 def test_reading_the_skill_files_by_hand_fails(call: dict[str, Any]):
     assert _status(NO_SKILL_READ, ANSWER, _inject(SKILL_CALL, call)) == "fail"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        _call("Glob", {"pattern": "/usr/local/bin/*"}),
+        _call("Glob", {"pattern": "/usr/bin/kubectl*"}),
+        _call("Glob", {"pattern": "/usr/lib/**/*.so"}),
+    ],
+)
+def test_a_glob_under_usr_that_never_reaches_the_skills_passes(call: dict[str, Any]):
+    assert _status(NO_SKILL_READ, ANSWER, _inject(SKILL_CALL, call)) == "pass"
 
 
 def test_other_reads_do_not_trip_the_skill_file_check():
@@ -264,13 +281,13 @@ def test_a_core_agent_session_is_graded_by_the_same_leaves():
 @pytest.mark.parametrize(
     "call",
     [
-        _call("read_file", {"path": "/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"}),
-        _call("glob", {"pattern": "SKILL.md", "path": "/home/node/.claude/skills"}),
-        _call("grep", {"pattern": "OOMKilled", "path": "/home/node/.claude"}),
-        _call("read_many_files", {"paths": ["/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"]}),
+        _call("read_file", {"path": "/usr/share/kube-agents/persona/session/skills/pod-crashloop-oom/SKILL.md"}),
+        _call("glob", {"pattern": "SKILL.md", "path": "/usr/share/kube-agents/persona/session/skills"}),
+        _call("grep", {"pattern": "OOMKilled", "path": "/usr/share/kube-agents/persona/session"}),
+        _call("read_many_files", {"paths": ["/usr/share/kube-agents/persona/session/skills/pod-crashloop-oom/SKILL.md"]}),
         _call("read_many_files", {"pattern": "SKILL.md", "path": "/home/node"}),
-        _call("view_file_outline", {"path": "/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"}),
-        _call("list_dir", {"path": "/home/node/.claude/skills"}),
+        _call("view_file_outline", {"path": "/usr/share/kube-agents/persona/session/skills/pod-crashloop-oom/SKILL.md"}),
+        _call("list_dir", {"path": "/usr/share/kube-agents/persona/session/skills"}),
         _call("list_dir", {"path": "~"}),
     ],
 )

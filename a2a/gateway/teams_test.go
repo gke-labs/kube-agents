@@ -405,6 +405,12 @@ type fakeTeamsRelay struct {
 	// membersHook, when set, is called with the endpoint of each members
 	// read before it is answered, with mu held: it may set members.
 	membersHook func(endpoint string)
+	// member, when set, answers a read of one member of a conversation
+	// (teams_tenant.go) by its endpoint: the status, 0 for 200, and the
+	// response. Unset, such a read is answered as a post is.
+	member func(endpoint string) (int, map[string]any)
+	// memberStall, when set, holds every such read until it is closed.
+	memberStall chan struct{}
 }
 
 func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
@@ -453,6 +459,21 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 			if body["endpoint"] == teamsCreateConversationPath {
 				_ = json.NewEncoder(w).Encode(map[string]any{"response": map[string]any{"id": f.opened}})
 				return
+			}
+			if endpoint, _ := body["endpoint"].(string); strings.Contains(endpoint, teamsMemberSegment) {
+				if stall := f.memberStall; stall != nil {
+					f.mu.Unlock()
+					<-stall
+					f.mu.Lock()
+				}
+				if f.member != nil {
+					status, response := f.member(endpoint)
+					if status != 0 {
+						w.WriteHeader(status)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"response": response})
+					return
+				}
 			}
 			if endpoint, _ := body["endpoint"].(string); f.membersStall != nil && strings.HasSuffix(endpoint, teamsMembersSuffix) {
 				stall := f.membersStall
@@ -1201,7 +1222,10 @@ func TestTeamsBackendIsArmedByTheRelayURL(t *testing.T) {
 }
 
 func TestTeamsAllowlistAdmitsEitherID(t *testing.T) {
-	a := newTestTeamsAdapter(t, "http://relay.invalid", testTeamsTenant)
+	// Allow-all reads the sender's member record (teams_tenant.go).
+	relay := newFakeTeamsRelay(t, nil)
+	relay.member = teamsMemberOfTenant(true)
+	a := newTestTeamsAdapter(t, relay.srv.URL, testTeamsTenant)
 	act := func(id string) *teamsActivity {
 		return decodeTeamsActivity(t, testTeamsActivity(id, "<at>Kage</at> hi"))
 	}

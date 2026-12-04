@@ -964,7 +964,12 @@ between the attempts, so the code was not the cause; the issue is where the occu
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.

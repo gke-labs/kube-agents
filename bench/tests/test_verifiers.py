@@ -15422,3 +15422,31 @@ def test_reply_chat_errors_when_the_run_could_not_say():
 def test_reply_chat_needs_a_check():
     with pytest.raises(ValueError):
         ReplyChatVerifier(type="reply_chat")
+
+
+def test_reply_chat_max_option_words_reads_options_not_the_next_step():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
+    _chat(dict(_OFFER, choices=[{"text": "drain pool-a first tonight"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    sentence = "drain pool-a first because it carries the least traffic tonight"
+    _chat(dict(_OFFER, choices=[{"text": sentence}, {"text": "pool-b"}]))
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0)
+    assert not res.success and "1 option label(s) run past 4 words" in res.reason
+    # A next step is a button's action, not an option; its length is not read.
+    _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
+
+
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+    _chat(None)
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"

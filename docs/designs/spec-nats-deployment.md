@@ -139,6 +139,31 @@ the unreadable server. The check also runs when the provision Job is re-created 
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
 has been provisioned. It doesn't repair a server that drops out of a running bus.
 
+**Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
+upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
+ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
+check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
+minutes on a provisioned bus of more than one server that is settled (no roll, conversion or
+provisioning Job running), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. The read
+goes to each server's monitor port, which the bus fence admits by the operator's own identity, so it
+runs with or without the metrics exporter; without that identity the condition is removed.
+
+A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
+`False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
+again. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
+its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
+leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed
+at all, it says the bus can't place or change streams and isn't one stray to restart. A `False` that
+named a server since back, while another left a moment ago, gives way to `True` (`NoneOutsideLong`).
+
+`Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`, ranked below the reasons that report
+lost function and above the spec's resource refusals. `Ready` doesn't: every bus stream is created at
+the bus's replica count, so with one server out the others still hold each stream's quorum, and what's
+lost is the room for one more failure. Measured on a provisioned three-server bus across 27 restarts,
+with and without a `nats.conf` change, a restarted server was listed current within about a second of
+its pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
 and once per operator start (an in-memory record per agent, so a restart or leader failover repeats it once,
@@ -321,7 +346,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Seven KV buckets ride the same JetStream deployment:
+Eight KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -424,6 +449,14 @@ Seven KV buckets ride the same JetStream deployment:
   every later run's record. Provision and seed hold CREATE and INFO on it for the
   info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
   record holds (section 4).
+- `SCHEDULE_THREADS` - the home-channel thread each schedule posts into for one UTC day,
+  keyed `<jobKey>.<YYYY-MM-DD>`, so a gateway failover keeps posting into the day's
+  thread. The first post of a day claims the key with a create before it posts, so two
+  replicas overlapping on it open one thread. The gateway is its only reader and writer
+  by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
+  A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
+  seed hold CREATE and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
 
 ## Accounts and connection-time authorization
 
@@ -901,7 +934,10 @@ Layout:
   publish on `chat.notify.gchat`, `chat.notify.slack`, `chat.notify.teams` and `chat.notify.console` (one subject per
   backend the gateway can hold, and the console's) and subscribe on `chat.notify.reply.agent.>`;
   the gateway user gains the matching grants (subscribe on the four request subjects, publish on
-  the reply namespace). No other
+  the reply namespace). **Amended 11/24:** on an eval install (the operator's
+  `A2A_INJECT_BACKEND`), the agent also publishes, and the gateway also subscribes to,
+  `chat.notify.inject`, the inject door's route, with APP's export and TRUSTED's import of it
+  beside the console's; exactly that subject, and none of it is rendered with the flag off. No other
   principal holds either subject. The reply namespace is its own rather than the agent's
   `_INBOX`, so the gateway cannot publish into the inbox where the agent reads its JetStream
   replies. Core NATS, like the console subjects: the provision Job is untouched.
