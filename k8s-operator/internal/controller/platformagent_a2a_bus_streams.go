@@ -1166,7 +1166,7 @@ func busServers(sts *appsv1.StatefulSet) int32 {
 
 // busSettled is busStatefulSetSettled through the reconciler's reader.
 func (p *BusStreamPoller) busSettled(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*appsv1.StatefulSet, bool, error) {
-	return busStatefulSetSettled(ctx, p.r.a2aReader(), agent)
+	return p.r.busStatefulSetSettled(ctx, agent)
 }
 
 // scrapeServers reads each bus server's exporter. The pods are read by the

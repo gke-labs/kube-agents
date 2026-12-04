@@ -117,7 +117,7 @@ func tasksRaiseVerdict(in tasksRaiseInputs) (bool, string) {
 // revision and not being deleted, as scrapeServers counts them. a2aBusVarz
 // checks that the answer is that server's own.
 func (r *PlatformAgentReconciler) tasksRaiseGate(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, string, error) {
-	sts, settled, err := busStatefulSetSettled(ctx, r.a2aReader(), agent)
+	sts, settled, err := r.busStatefulSetSettled(ctx, agent)
 	if err != nil {
 		return false, "", err
 	}
@@ -160,10 +160,12 @@ func (r *PlatformAgentReconciler) tasksRaiseGate(ctx context.Context, agent *age
 // at rest: the controller has seen its spec, every replica is updated and
 // ready on one revision, and it runs the server count the CR resolves to (not
 // mid-conversion). Only a StatefulSet this CR controls counts; any other, or
-// none, is (nil, false).
-func busStatefulSetSettled(ctx context.Context, reader client.Reader, agent *agentv1alpha1.PlatformAgent) (*appsv1.StatefulSet, bool, error) {
+// none, is (nil, false). A method, read through a2aReader, so the walk over
+// pod-bearing builders (TestTheWalkCallsEveryPodBearingBuilder) doesn't take
+// this reader for one.
+func (r *PlatformAgentReconciler) busStatefulSetSettled(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*appsv1.StatefulSet, bool, error) {
 	sts := &appsv1.StatefulSet{}
-	if err := reader.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); err != nil {
+	if err := r.a2aReader().Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); err != nil {
 		return nil, false, client.IgnoreNotFound(err)
 	}
 	if owner := metav1.GetControllerOf(sts); owner == nil || owner.UID != agent.UID {

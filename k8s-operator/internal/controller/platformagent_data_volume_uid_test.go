@@ -117,6 +117,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	provision := buildA2AProvisionJob(agent)
 	provisionThird := a2aProvisionJobForm(agent, true)
 	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
+	tasksRaise := buildA2ATasksRaiseJob(agent, 200)
 	// The bus migration's pin and unpin Jobs share one builder, its
 	// snapshot, restore and rollback pods another, and its hashing pod a
 	// third; none mounts the agent's claim.
@@ -146,6 +147,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildA2AProvisionJob", provision.Name, provision.Spec.Template.Spec},
 		{"a2aProvisionJobForm", provisionThird.Name, provisionThird.Spec.Template.Spec},
 		{"buildA2ASessionStateCompactJob", kvCompact.Name, kvCompact.Spec.Template.Spec},
+		{"buildA2ATasksRaiseJob", tasksRaise.Name, tasksRaise.Spec.Template.Spec},
 		{"buildBusMigrationJob", busPin.Name, busPin.Spec.Template.Spec},
 		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
 		{"buildBusHashPod", busHash.Name, busHash.Spec},
