@@ -116,8 +116,7 @@ audit that keeps them (the upgrade retrospective). Separate caps let the two
 grow independently. The broker lets only the run's own task write its
 records, or the shell write the one-time seed's
 (credential_proxy.report_run_record_permitted). Which record is current is the
-reader's to decide (report_status.current_record): the record of the run
-`latest` came from, else the seed.
+reader's to decide (report_status.current_run_record).
 
 The path is read from the raw request path, not the decoded one, because the
 key's `%2F` is what keeps it one segment. The token is never logged.
@@ -255,6 +254,9 @@ REPORT_RECORD_DIR = "_report"
 REPORT_RECORD_NAME_RE = re.compile(rf"^{REPORT_RECORD_PREFIX}(?P<run>{_RUN_ID})\Z")
 REPORT_RECORD_HISTORY = 14
 REPORT_RECORD_MAX_BYTES = 1 << 20
+# The one-time seed's run id (credential_proxy.REPORT_SEED_RUN): never pruned,
+# so a stream whose runs never saved a record still has it to start from.
+SEED_RUN = "seed"
 
 AUDIT_REPORTS_PREFIX = "/v1/audit-reports"
 AUDIT_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
@@ -1315,11 +1317,16 @@ class _KeptRecord:
     dir: str
     history: int
     max_bytes: int
+    # Run ids the prune never removes: the one-time seed a live stream starts
+    # from until a run of its own saves a record (#5619).
+    kept_runs: tuple[str, ...] = ()
 
 
 DECLARED_RECORD = _KeptRecord("declared-intent record", DECLARED_NAME_RE, DECLARED_DIR, DECLARED_HISTORY, DECLARED_MAX_BYTES)
-STATE_RECORD = _KeptRecord("state record", STATE_NAME_RE, STATE_DIR, STATE_HISTORY, STATE_MAX_BYTES)
-REPORT_RECORD = _KeptRecord("report record", REPORT_RECORD_NAME_RE, REPORT_RECORD_DIR, REPORT_RECORD_HISTORY, REPORT_RECORD_MAX_BYTES)
+STATE_RECORD = _KeptRecord("state record", STATE_NAME_RE, STATE_DIR, STATE_HISTORY, STATE_MAX_BYTES, (SEED_RUN,))
+REPORT_RECORD = _KeptRecord(
+    "report record", REPORT_RECORD_NAME_RE, REPORT_RECORD_DIR, REPORT_RECORD_HISTORY, REPORT_RECORD_MAX_BYTES, (SEED_RUN,)
+)
 # Every kept record kind, in the order _handle_store tries their names.
 KEPT_RECORDS = (DECLARED_RECORD, STATE_RECORD, REPORT_RECORD)
 
@@ -1389,7 +1396,7 @@ def _handle_kept(
 # A temp file _write_at left behind (a crash between create and rename) is
 # dropped by the prune once it is this old; a younger one may be a write in
 # flight in another listener.
-DECLARED_STALE_TEMP_SECONDS = 3600
+KEPT_STALE_TEMP_SECONDS = 3600
 
 
 def _prune_kept(kind: _KeptRecord, dir_fd: int) -> None:
@@ -1411,9 +1418,10 @@ def _prune_kept(kind: _KeptRecord, dir_fd: int) -> None:
         if stat.S_ISDIR(info.st_mode):
             continue
         if stem is not None and RUN_ID_RE.match(stem) and stat.S_ISREG(info.st_mode):
-            records.append((info.st_mtime_ns, entry))
+            if stem not in kind.kept_runs:
+                records.append((info.st_mtime_ns, entry))
             continue
-        if entry.startswith(".") and now - info.st_mtime < DECLARED_STALE_TEMP_SECONDS:
+        if entry.startswith(".") and now - info.st_mtime < KEPT_STALE_TEMP_SECONDS:
             continue
         _unlink_quietly(dir_fd, entry)
     records.sort()

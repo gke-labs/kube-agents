@@ -75,6 +75,8 @@ class FakeBroker:
         self.run_records = True
         # (audit, key) -> the writer stamp GET latest answers in REPORT_WRITER_HEADER.
         self.latest_writers: dict[tuple[str, str], str] = {}
+        # (audit, key, stamp) -> the writer stamp GET runs/<stamp> answers.
+        self.run_writers: dict[tuple[str, str, str], str] = {}
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -123,6 +125,8 @@ class FakeBroker:
         parts = path[len(PREFIX) + 1:].split("/")
         if method == "GET" and len(parts) == 3 and parts[2] == "latest":
             return self.latest_writers.get((parts[0], parts[1]))
+        if method == "GET" and len(parts) == 4 and parts[2] == "runs":
+            return self.run_writers.get((parts[0], parts[1], parts[3]))
         return None
 
     def stream(self, audit: str, key: str) -> dict:
@@ -541,34 +545,56 @@ class TestRunRecords(BrokerTestCase):
                 store.read_run_record(prefix, self.STREAM, REPO, run)
         self.assertEqual([], self.broker.calls())
 
-    def test_the_current_record_is_the_one_of_the_run_latest_came_from(self):
-        store = self.store()
-        prefix = report_status.STATE_RECORD_PREFIX
-        store.write_run_record(prefix, self.STREAM, REPO, "task-1", self.record("task-1"))
-        store.write_run_record(prefix, self.STREAM, REPO, "task-2", self.record("task-2"))
-        self.broker.stream(self.STREAM, KEY)["latest"] = b"{}"
-        self.broker.latest_writers[(self.STREAM, KEY)] = f"builtin-schedule:{self.STREAM}:task-1"
-        # task-2 saved a state and died before finish: latest is still task-1's.
-        self.assertEqual(("task-1", self.record("task-1")), report_status.current_run_record(store, prefix, self.STREAM, REPO))
+    def publish(self, minute: int, task: str | None, latest: bool = True) -> None:
+        """A ring entry of this stream, stamped as the broker stamps a profile task's (None: the shell's)."""
+        stamp = stamp_name(NOW + timedelta(minutes=minute))[: -len(".json")]
+        stream = self.broker.stream(self.STREAM, KEY)
+        stream["runs"][stamp] = self.envelope(minute)
+        writer = f"builtin-schedule:{self.STREAM}:{task}" if task else "shell"
+        self.broker.run_writers[(self.STREAM, KEY, stamp)] = writer
+        if latest:
+            stream["latest"] = stream["runs"][stamp]
+            self.broker.latest_writers[(self.STREAM, KEY)] = writer
 
-    def test_the_seed_stands_in_until_a_run_of_this_stream_finishes(self):
-        store = self.store()
-        prefix = report_status.STATE_RECORD_PREFIX
-        self.assertIsNone(report_status.current_run_record(store, prefix, self.STREAM, REPO))
-        store.write_run_record(prefix, self.STREAM, REPO, report_status.SEED_RUN, self.record("seed"))
-        cases = (
-            ("no latest", None, None),
-            ("a shell latest", b"{}", "shell"),
-            ("another stream's stamp", b"{}", "builtin-schedule:compliance-audit:task-1"),
-            ("a run with no record", b"{}", f"builtin-schedule:{self.STREAM}:task-9"),
-        )
-        for name, latest, writer in cases:
+    def current(self):
+        return report_status.current_run_record(self.store(), report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def save(self, run: str):
+        self.store().write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, run, self.record(run))
+
+    def test_the_current_record_is_the_one_of_the_run_latest_came_from(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        # task-2 saved a state and died before finish: no ring entry, so latest is still task-1's.
+        self.save("task-2")
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_a_published_run_whose_save_failed_is_passed_over_for_the_one_before(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.publish(2, "task-2")  # its save was refused; finish still moved latest
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+
+    def test_the_seed_stands_in_until_a_run_of_this_stream_saves_a_record(self):
+        self.assertIsNone(self.current())
+        self.save(report_status.SEED_RUN)
+        self.assertEqual(("seed", self.record("seed")), self.current())
+        for name, task in (("a shell run", None), ("another stream's stamp is not this stream's", None)):
             with self.subTest(name):
-                self.broker.stream(self.STREAM, KEY)["latest"] = latest
-                self.broker.latest_writers.pop((self.STREAM, KEY), None)
-                if writer:
-                    self.broker.latest_writers[(self.STREAM, KEY)] = writer
-                self.assertEqual(("seed", self.record("seed")), report_status.current_run_record(store, prefix, self.STREAM, REPO))
+                self.publish(1, task)
+                self.assertEqual(("seed", self.record("seed")), self.current())
+        # A run of this stream that saved nothing: the seed still stands in.
+        self.publish(2, "task-9")
+        self.assertEqual(("seed", self.record("seed")), self.current())
+
+    def test_runs_that_published_with_no_record_and_no_seed_fail_closed(self):
+        self.publish(1, "task-1")
+        with self.assertRaises(report_status.ReportStoreError):
+            self.current()
+
+    def test_a_shell_run_alone_is_still_a_first_run(self):
+        self.publish(1, None)
+        self.assertIsNone(self.current())
 
     def test_a_broker_without_the_routes_fails_closed(self):
         # A broker older than the records answers their routes 404 `not_found`:

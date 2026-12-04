@@ -16,6 +16,7 @@ import errno
 import inspect
 import io
 import json
+import shutil
 import os
 import re
 import stat
@@ -2256,6 +2257,7 @@ class MemoryRecordStore:
     def __init__(self):
         self.records: dict[tuple[str, str, str], bytes] = {}
         self.writer: str | None = None
+        self.ring: dict[str, str] = {}
         self.refuse_writes: Exception | None = None
         self.refuse_reads: Exception | None = None
 
@@ -2263,6 +2265,13 @@ class MemoryRecordStore:
         if self.refuse_reads:
             raise self.refuse_reads
         return self.writer
+
+    def list_runs(self, audit_id, repo):
+        # The ring as the broker lists it: one entry per finished run, its writer beside it.
+        return [f"{stamp}.json" for stamp in sorted(self.ring)]
+
+    def run_writer(self, audit_id, repo, name):
+        return self.ring.get(name[: -len(".json")])
 
     def read_run_record(self, prefix, audit_id, repo, run):
         if self.refuse_reads:
@@ -2295,15 +2304,16 @@ class BrokerStateTest(unittest.TestCase):
         self.run_id = "task-1"
 
     def state(self, run=None):
-        return ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", run or self.run_id)
+        return ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", run or self.run_id, True)
 
     def collect(self, fleet=None, now=NOW, **overrides):
         with mock.patch.object(ur, "broker_state", return_value=self.state()), redirect_stderr(io.StringIO()):
             return ur.collect(args(**overrides), run=fleet or FakeFleet(), now=now, session=FakeSession())
 
     def finished(self, run):
-        # `finish` wrote the run's ring entry, and the broker stamped latest with its task.
+        # `finish` wrote the run's ring entry, and the broker stamped it and latest with its task.
         self.store.writer = f"builtin-schedule:{ur.AUDIT_ID}:{run}"
+        self.store.ring[f"20261008T18{len(self.store.ring):04d}.000000Z"] = self.store.writer
 
     def test_a_full_run_saves_its_state_and_report_as_records_and_writes_no_file(self):
         result = self.collect(manifest_file=str(self.home / "manifest.json"))
@@ -2378,10 +2388,14 @@ class BrokerStateTest(unittest.TestCase):
                 self.assertFalse(result["baseline_saved"])
                 self.assertIn(ur.BASELINE_NOT_SAVED_TEXT.format(error="")[:-1], result["manifest"]["limitations"])
                 self.assertEqual({}, self.store.records)
+                # What `finish` reads: the drafted document's coverage gaps, so the run is partial.
+                document = audit_report.draft_findings(result["manifest"], ur.AUDIT_ID)
+                gaps = audit_report.coverage_gaps(document)
+                self.assertTrue(any(ur.BASELINE_NOT_SAVED_TARGET in gap and "baseline not saved" in gap for gap in gaps), gaps)
 
     def test_a_run_with_no_task_id_saves_nothing_and_says_so(self):
         self.run_id = ""
-        with mock.patch.object(ur, "broker_state", return_value=ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", None)), \
+        with mock.patch.object(ur, "broker_state", return_value=ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", None, True)), \
                 redirect_stderr(io.StringIO()):
             result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
         self.assertIn("no task id", result["manifest"]["limitations"])
@@ -2404,6 +2418,15 @@ class BrokerStateTest(unittest.TestCase):
                 with self.assertRaises(ur.StateUnreadable):
                     self.collect()
                 self.assertEqual([(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0")], list(self.store.records))
+
+    def test_a_run_that_writes_nothing_saves_no_record_and_reports_no_gap(self):
+        # An on-demand run, or another audit's schedule: it reads and writes none.
+        with mock.patch.object(ur, "broker_state", return_value=self.state()._replace(writes=False)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
 
     def test_main_takes_no_lock_on_profile_work(self):
         with mock.patch.object(ur, "broker_state", return_value=self.state()), \
@@ -2441,8 +2464,47 @@ class BrokerStateTest(unittest.TestCase):
         before = dict(self.store.records)
         rc, line = self.export()
         self.assertEqual(0, rc)
-        self.assertIn("already has a seed", line)
+        self.assertIn("already has its state and report seed", line)
         self.assertEqual(before, self.store.records)
+
+    def test_a_half_finished_seed_is_completed_on_retry(self):
+        self.seed_files()
+        # A first export wrote state-seed and the store refused report-seed.
+        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = b"{}"
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        self.assertEqual(b"{}", self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")])
+        self.assertEqual("# report\n", self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")["markdown"])
+
+    def test_a_file_store_a_run_would_refuse_is_not_seeded(self):
+        cases = (
+            ("guards absent beside a ledger", lambda: (self.home / ur.GUARDS_FILENAME).unlink(), "absent beside"),
+            ("a reset pending its baseline", lambda: (self.home / ur.RESET_MARKER_FILENAME).write_text("{}"), "reset is pending"),
+            ("a crash record", lambda: ((self.home / ur.LEDGER_FILENAME).rename(self.home / (ur.LEDGER_FILENAME + ".unreadable-20261122T180159Z"))), "crash record"),
+        )
+        for name, damage, said in cases:
+            with self.subTest(name):
+                for path in list(self.home.iterdir()):
+                    shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
+                self.store = MemoryRecordStore()
+                self.seed_files()
+                damage()
+                rc, line = self.export()
+                self.assertEqual(ur.EXIT_USAGE, rc)
+                self.assertIn(said, line)
+                self.assertEqual({}, self.store.records)
+
+    def test_a_run_holding_the_lock_holds_the_seed(self):
+        self.seed_files()
+        with mock.patch.object(ur, "acquire_lock", return_value=None):
+            rc, line = self.export()
+        self.assertEqual(1, rc)
+        self.assertEqual({}, self.store.records)
+
+    def test_export_takes_no_other_mode_flag(self):
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", "--dry-run"]))
+        self.assertIn("no other mode flag", err.getvalue())
 
     def test_no_ledger_means_nothing_to_seed(self):
         rc, line = self.export()
@@ -2455,6 +2517,54 @@ class BrokerStateTest(unittest.TestCase):
         rc, line = self.export()
         self.assertEqual(ur.EXIT_USAGE, rc)
         self.assertIn("could not take the seed", line)
+
+
+class BrokerStateChoiceTest(unittest.TestCase):
+    """Which runs keep the broker's records (#5619): profile work, never the shell sandbox."""
+
+    def choose(self, task="task-1", store="broker", trigger=ur.AUDIT_ID, repo="acme/fleet"):
+        broker = mock.Mock(spec=report_status.BrokerReportStore)
+        chosen = broker if store == "broker" else "/opt/data/fleet-audit/reports"
+        repo_of = mock.Mock(side_effect=repo) if isinstance(repo, Exception) else mock.Mock(return_value=repo)
+        with mock.patch.object(report_status, "task_id_from_credential", return_value=task), \
+                mock.patch.object(report_status, "select_report_store", return_value=(chosen, "line")), \
+                mock.patch.object(report_status, "BrokerReportStore", type(broker)), \
+                mock.patch.object(report_status, "task_trigger_stream", return_value=trigger), \
+                mock.patch.object(audit_report, "shadow_store_repo", repo_of):
+            return ur.broker_state()
+
+    def test_the_shell_sandbox_keeps_the_file_store_with_the_switch_on(self):
+        # The shell has FLEET_AUDIT_REPORT_STORE=broker too, and no task credential.
+        self.assertIsNone(self.choose(task=None))
+        self.assertIsNone(self.choose(task=""))
+
+    def test_the_file_store_switch_keeps_the_file_store(self):
+        self.assertIsNone(self.choose(store="file"))
+
+    def test_a_scheduled_run_writes_its_own_stream_or_its_canarys(self):
+        for trigger in (ur.AUDIT_ID, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((trigger, "task-1", True, "acme/fleet"), (state.stream, state.run, state.writes, state.repo))
+
+    def test_another_audits_schedule_or_no_trigger_reads_this_audits_stream_and_writes_nothing(self):
+        for trigger in ("fleet-consistency-drift", None):
+            with self.subTest(trigger=trigger):
+                state = self.choose(trigger=trigger)
+                self.assertEqual((ur.AUDIT_ID, False), (state.stream, state.writes))
+
+    def test_an_unreadable_install_key_is_one_line_not_a_traceback(self):
+        with self.assertRaises(ur.StateUnreadable):
+            self.choose(repo=RuntimeError("managed_repos could not be read"))
+
+    def test_main_on_the_shell_takes_the_lock_as_before(self):
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.object(ur, "acquire_lock", return_value=None) as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_called_once()
 
 
 class LedgerAndGuardsTest(unittest.TestCase):

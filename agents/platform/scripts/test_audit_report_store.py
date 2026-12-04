@@ -1457,7 +1457,7 @@ class DeclaredRecordTests(StoreTestCase):
         (self.records / "stray").write_text("x")
         stale = self.records / ".task-9.json.0011223344556677.tmp"
         stale.write_text("x")
-        old = time.time() - store.DECLARED_STALE_TEMP_SECONDS - 60
+        old = time.time() - store.KEPT_STALE_TEMP_SECONDS - 60
         os.utime(stale, (old, old))
         young = self.records / ".task-8.json.8899aabbccddeeff.tmp"
         young.write_text("x")
@@ -1509,6 +1509,20 @@ class ReportRecordTests(DeclaredRecordTests):
 
     KIND = store.REPORT_RECORD
     PREFIX = store.REPORT_RECORD_PREFIX
+
+    def test_the_seed_is_never_pruned(self) -> None:
+        for kind, prefix in ((store.STATE_RECORD, store.STATE_PREFIX), (store.REPORT_RECORD, store.REPORT_RECORD_PREFIX)):
+            with self.subTest(prefix=prefix):
+                records = self.root / kind.dir / "compliance-audit" / "acme" / "gitops"
+                seed = json.dumps({"run_id": store.SEED_RUN}).encode()
+                self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}{store.SEED_RUN}", seed).status_code)
+                os.utime(records / f"{store.SEED_RUN}.json", ns=(0, 0))
+                for i in range(kind.history + 3):
+                    body = json.dumps({"run_id": f"task-{i}"}).encode()
+                    self.assertEqual(204, self.call("PUT", f"{STREAM}/runs/{prefix}task-{i}", body).status_code)
+                names = sorted(p.name for p in records.iterdir())
+                self.assertIn(f"{store.SEED_RUN}.json", names)
+                self.assertEqual(kind.history + 1, len(names))
 
     def test_each_kind_keeps_its_own_records(self) -> None:
         # One run's three records live apart: none is another's, none is a ring entry.

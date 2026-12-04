@@ -1894,6 +1894,7 @@ class RunRecordRouteTest(RoutesTestCase):
             ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-1"), None),
             ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-2"), cp.RULE_REPORT_RUN_RECORD),
             ((cp.CALLER_ROLE_PROFILE, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(task="seed"), self.ROUTE, f"{self.PREFIX}seed"), cp.RULE_REPORT_RUN_RECORD),
             ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}seed"), None),
             ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
             ((cp.CALLER_ROLE_A2A_REPORTS, task, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),

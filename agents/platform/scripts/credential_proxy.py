@@ -4256,9 +4256,10 @@ def report_write_permitted(
 ) -> str | None:
     """The rule a write to the store breaks, or None when the caller may write.
 
-    A write is a ring entry, a run-start record (decided here exactly as a
-    ring entry, nothing here reads the route; report_run_start_permitted then
-    binds a profile task to its own record), latest, or dropping latest. A
+    A write is a ring entry, a run-start record or a state or report record
+    (decided here exactly as a ring entry, nothing here reads the route;
+    report_run_start_permitted or report_run_record_permitted then binds a
+    profile task to its own record), latest, or dropping latest. A
     declared-intent record is not decided here: report_declared_permitted alone
     decides it. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
@@ -4347,7 +4348,9 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
     if role == CALLER_ROLE_SHELL:
         return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
-    if not isinstance(task_id, str) or not task_id or run_name != f"{prefix}{task_id}":
+    # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
+    # refused by name anyway, so the seed stays the shell's alone.
+    if not isinstance(task_id, str) or not task_id or task_id == REPORT_SEED_RUN or run_name != f"{prefix}{task_id}":
         return RULE_REPORT_RUN_RECORD
     return None
 

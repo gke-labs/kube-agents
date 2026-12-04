@@ -1254,24 +1254,47 @@ def _broker_opener() -> urllib.request.OpenerDirector:
 
 
 def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, repo: str) -> tuple[str, bytes] | None:
-    """The current state or report record (#5619) of a stream: `(run, bytes)`, or None.
+    """The current state or report record (#5619) of a stream: `(run, bytes)`, or None for a first run.
 
-    The record of the run `latest` came from, which the broker stamped
-    `builtin-schedule:<audit>:<task>`: a run that died before `finish` wrote no
-    ring entry, so it never moves the baseline, whatever record it saved.
-    Failing that (no `latest`, a shell-written one, or no record for its run),
-    the one-time seed's. None when neither exists: a first run. A store that
-    can't answer raises, as every read does, and is never read as a first run.
+    The record of the newest run this stream published that saved one: first
+    the run `latest` came from, which the broker stamped
+    `builtin-schedule:<audit>:<task>`, then the ring's other runs, newest
+    first. A run that died before `finish` wrote no ring entry, so it never
+    moves the baseline, whatever record it saved; a run whose save failed is
+    passed over for the one before it. Failing every run, the shell's one-time
+    seed. None only when no run of this stream has published either: a first
+    run. A stream whose runs published and none saved a record, with no seed,
+    raises ReportStoreError, because a run from no state would announce every
+    held finding resolved. A store that can't answer raises, as every read does.
     """
-    writer = store.latest_writer(audit_id, repo)
     stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
-    if writer and writer.startswith(stamp):
-        run = writer[len(stamp):]
+
+    def own_run(writer: str | None) -> str | None:
+        return writer[len(stamp):] if writer and writer.startswith(stamp) else None
+
+    published = False
+    candidates = [own_run(store.latest_writer(audit_id, repo))]
+    names = store.list_runs(audit_id, repo)
+    for name in reversed(names):
+        candidates.append(own_run(store.run_writer(audit_id, repo, name)))
+    seen: set[str] = set()
+    for run in candidates:
+        if run is None or run in seen:
+            continue
+        seen.add(run)
+        published = True
         data = store.read_run_record(prefix, audit_id, repo, run)
         if data is not None:
             return run, data
     data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
-    return (SEED_RUN, data) if data is not None else None
+    if data is not None:
+        return SEED_RUN, data
+    if published:
+        raise ReportStoreError(
+            f"{audit_id}'s runs published and none saved a {prefix}record, and there is no seed: "
+            "nothing to start from but an empty state, which would read every held finding as resolved"
+        )
+    return None
 
 
 class BrokerReportStore(str):
@@ -1459,6 +1482,14 @@ class BrokerReportStore(str):
         """Who wrote `latest`, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or absent."""
         try:
             _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "latest"))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    def run_writer(self, audit_id: str, repo: str, name: str) -> str | None:
+        """Who wrote one ring entry, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or gone."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "runs", self._stamp(name)))
         except FileNotFoundError:
             return None
         return headers.get(REPORT_WRITER_HEADER.lower())
