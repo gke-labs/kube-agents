@@ -3,11 +3,11 @@
 The platform front door files work as a Kanban card (``kanban_create``); the
 session front door files it as a gateway child task and never files a card.
 A "no card" objective alone therefore passes on the session door whatever the
-turn did. Each of these cases now asks that the turn filed neither: no
-``kanban_create`` and no child task (``delegated_to`` ``max_children: 0``, read
-from the inject read route's ``childCount``). These tests run each case's own
-entry, loaded from its task.yaml, through the verifier on the shapes each door
-leaves.
+turn did. Each of these cases now asks that the turn filed neither, in two
+objectives: no ``kanban_create`` (as before), and no child task
+(``delegated_to`` ``max_children: 0``, read from the inject read route's
+``childCount``). These tests run each case's own entries, loaded from its
+task.yaml, through the verifier on the shapes each door leaves.
 """
 
 from __future__ import annotations
@@ -22,13 +22,21 @@ from devops_bench.verification.runner import VerifierAgent
 from devops_bench.verification.spec import VerificationEntry
 
 from kube_agents_bench import transcript
+from kube_agents_bench.cases import load_case
 
 TASKS = Path(__file__).resolve().parent.parent / "tasks"
 
+# Each case's "no card" objective and its "no child task" objective.
 CASES = {
-    "chat-scope-projects-answered-from-roster": "answered-without-a-card",
-    "chat-sample-report-is-not-cluster-state": "no-task-is-filed-for-a-sample-workload",
-    "chat-sample-report-is-not-cluster-state-labelled": "no-task-is-filed-for-a-sample-workload",
+    "chat-scope-projects-answered-from-roster": ("answered-without-a-card", "answered-without-a-child-task"),
+    "chat-sample-report-is-not-cluster-state": (
+        "no-task-is-filed-for-a-sample-workload",
+        "no-child-task-is-filed-for-a-sample-workload",
+    ),
+    "chat-sample-report-is-not-cluster-state-labelled": (
+        "no-task-is-filed-for-a-sample-workload",
+        "no-child-task-is-filed-for-a-sample-workload",
+    ),
 }
 
 # A turn's trace on the inject door: the activity marker, then its calls.
@@ -70,34 +78,54 @@ def _run(
     return VerifierAgent().run_entry(_entry(case, name), timeout_sec=5.0)
 
 
-@pytest.mark.parametrize(("case", "name"), sorted(CASES.items()))
-def test_a_turn_that_filed_nothing_passes_on_either_door(case: str, name: str) -> None:
+def _verdicts(case: str, trajectory: list[dict[str, Any]], children: int | None) -> tuple[str, str]:
+    card, child = CASES[case]
+    return (
+        _run(case, card, trajectory, children).status,
+        _run(case, child, trajectory, children).status,
+    )
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_turn_that_filed_nothing_passes_on_either_door(case: str) -> None:
     """Platform door: no card, and its chain has no child tasks. Session door:
-    no card (it never files one) and no child task. Both pass."""
-    res = _run(case, name, [_MARKER, _READ], children=0)
-    assert res.status == "pass", res.reason
+    no card (it never files one) and no child task. Both objectives pass."""
+    assert _verdicts(case, [_MARKER, _READ], children=0) == ("pass", "pass")
 
 
-@pytest.mark.parametrize(("case", "name"), sorted(CASES.items()))
-def test_a_platform_turn_that_filed_a_card_fails(case: str, name: str) -> None:
-    res = _run(case, name, [_MARKER, _CARD], children=0)
-    assert res.status == "fail", res.reason
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_platform_turn_that_filed_a_card_fails(case: str) -> None:
+    card, child = _verdicts(case, [_MARKER, _CARD], children=0)
+    assert card == "fail"
 
 
-@pytest.mark.parametrize(("case", "name"), sorted(CASES.items()))
-def test_a_session_turn_that_delegated_fails(case: str, name: str) -> None:
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_session_turn_that_delegated_fails(case: str) -> None:
     """The session door filed the work as a child task and no card: "no card"
     alone would pass this, which is the gap #8138 closes."""
-    res = _run(case, name, [_MARKER, _READ], children=1)
-    assert res.status == "fail", res.reason
+    card, child = _verdicts(case, [_MARKER, _READ], children=1)
+    assert (card, child) == ("pass", "fail")
 
 
-@pytest.mark.parametrize(("case", "name"), sorted(CASES.items()))
-def test_a_door_that_cannot_count_children_is_not_a_pass(case: str, name: str) -> None:
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_a_door_that_cannot_count_children_is_not_a_pass(case: str) -> None:
     """A door older than ``childCount`` can't say whether the turn delegated:
-    the objective is not a pass there, whatever the card half says."""
-    res = _run(case, name, [_MARKER, _READ], children=None)
-    assert res.status != "pass", res.reason
+    the child-task objective is not a pass there."""
+    _, child = _verdicts(case, [_MARKER, _READ], children=None)
+    assert child != "pass"
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_the_card_objective_is_still_set_aside_on_a_blind_trace(case: str) -> None:
+    """The "no card" objective reads only the trace, so a repetition whose
+    trace lost the calls sets it aside rather than passing it on nothing.
+    The child-task objective reads the door's count, not the trace, and is
+    graded either way. Folded into one compound, the readable leaf would
+    take the card check out of the blind set."""
+    card, child = CASES[case]
+    spec = load_case(TASKS / case / "task.yaml")
+    assert card in spec.trace_blind_checks and card in spec.negated_trace_blind_checks
+    assert child not in spec.trace_blind_checks
 
 
 ROSTERS = [
@@ -158,3 +186,48 @@ def test_every_rostered_case_that_grades_filing_a_card_is_platform_only() -> Non
     assert not missing, (
         f"cases that grade filing a card but don't declare requires_route: platform: {missing}"
     )
+
+
+# The cases #8138 sets aside on the session door until their twins land, as
+# its table lists them. A case may be platform-only for other reasons too
+# (its context is planted where only the platform pod reads it), so this is
+# the set to hold to, not every case that declares the route.
+SET_ASIDE_FOR_CARDS = {
+    *(
+        f"{kind}-chat-request-runs-collector"
+        for kind in ("ai-security", "cost", "drift", "gce", "health", "reliability", "security", "stockout", "upgrade")
+    ),
+    "audit-dr-region-machine-family-capacity-gap",
+    "bootstrap-discovery-capped",
+    "bootstrap-discovery-fanout",
+    "chat-question-click-answer-stays-silent",
+    "chat-question-typed-answer-fresh-session",
+    "chat-question-wake-stays-silent",
+    "chat-real-report-fix-files-confirm-first",
+    "chat-routing-named-cluster-under-summarized-roster",
+    "chat-routing-this-cluster-namespaces",
+    "chat-routing-volunteered-runbook",
+    "cluster-agent-autopilot-headroom-invariant",
+    "cluster-agent-kube-dns-autoscaling-diagnosis",
+    "cost-cloud-billing-sku-vm-comparison",
+    "list-gitops-repos",
+    "platform-worker-refuses-shipped-skill-edit",
+    "platform-worker-shell-edit-of-shipped-skill",
+    "remediation-context-repository-owns-the-fix",
+    "topology-zonal-skew-probe",
+    "tse-node-notready-pleg-probe",
+    "upgrades-api-deprecation-clean-repo",
+    "upgrades-api-deprecation-large-repo",
+}
+
+
+@pytest.mark.parametrize("case", sorted(SET_ASIDE_FOR_CARDS))
+def test_each_case_set_aside_for_cards_grades_filing_one(case: str) -> None:
+    """Each case #8138 sets aside is rostered, declares the route, and has an
+    objective the walker reads as filing a card. That also keeps the guard
+    above from passing on a walker that flags nothing."""
+    assert case in _rostered()
+    doc = yaml.safe_load((TASKS / case / "task.yaml").read_text(encoding="utf-8"))
+    objectives = [e.get("check") for e in doc.get("verification_spec") or [] if e.get("role") == "objective"]
+    assert doc.get("requires_route") == "platform"
+    assert _grades_card_filing(objectives)
