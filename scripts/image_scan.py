@@ -184,6 +184,8 @@ def findings(scan: dict) -> dict[str, dict]:
                 severity = "UNKNOWN"
             key = f"{vulnerability['VulnerabilityID']} {vulnerability['PkgName']}"
             finding = {
+                "id": str(vulnerability["VulnerabilityID"]),
+                "package": str(vulnerability["PkgName"]),
                 "severity": severity,
                 "installed": vulnerability.get("InstalledVersion", ""),
                 "fixed": vulnerability.get("FixedVersion", ""),
@@ -395,7 +397,9 @@ def build_report(rows: list[dict], work: Path, baseline: dict | None, release: s
         next_findings.update(in_baseline)
     if not_scanned:
         # An image that was not scanned keeps its last known state, so that its next good scan still shows
-        # what is new. A hash does not say which image it is of, so each old finding stays for this one run.
+        # what is new. The list has no part for an image, so each old finding stays until a run scans each
+        # image. Until then, a finding that left a scanned image and comes back is not counted as new; code
+        # scanning still has it.
         next_names.update(image["name"] for image in not_scanned if image["name"] in old_names)
         next_findings.update(old_findings)
     return {
@@ -451,11 +455,11 @@ def render_summary(report: dict) -> str:
     else:
         listed = [finding for finding in new_findings if finding["fixed"] or public_output == OUTPUT_IDS]
     for finding in listed[:NEW_FINDINGS_SHOWN]:
-        vulnerability, package = finding["key"].split(" ", 1)
-        fix = f"fixed in {finding['fixed']}" if finding["fixed"] else "no fix yet"
+        # The id, the package and the versions come from an image and from the vulnerability data: show them as code.
+        fix = f"fixed in {as_code(str(finding['fixed']))}" if finding["fixed"] else "no fix yet"
         lines.append(
-            f"- `{finding['name']}`: {vulnerability} in `{package}` {finding['installed']} "
-            f"({finding['severity'].capitalize()}, {fix})"
+            f"- `{finding['name']}`: {as_code(finding['id'])} in {as_code(finding['package'])} "
+            f"{as_code(str(finding['installed']))} ({finding['severity'].capitalize()}, {fix})"
         )
     if len(listed) > NEW_FINDINGS_SHOWN:
         lines.append(f"- and {len(listed) - NEW_FINDINGS_SHOWN} more with the same form")

@@ -122,7 +122,8 @@ class ImageListTest(unittest.TestCase):
         self.assertEqual([item["name"] for item in rows], shipped)
         self.assertGreaterEqual(len(rows), 30)
         for item in rows:
-            self.assertFalse(item["pull"].startswith("docker.io/"), item)
+            # The registry is the text before the first "/": compare the whole of it.
+            self.assertNotEqual(item["pull"].split("/", 1)[0], "docker.io", item)
 
 
 class ReduceTest(unittest.TestCase):
@@ -158,7 +159,7 @@ class ReduceTest(unittest.TestCase):
             self.assertEqual(reduced["counts"], {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 1, "LOW": 1, "UNKNOWN": 0})
             self.assertEqual(reduced["with_fix"], 2)
             self.assertEqual(sorted(reduced["alerts"]), ["CVE-1 a", "CVE-2 a", "CVE-3 a"])
-            self.assertEqual(reduced["alerts"]["CVE-1 a"], {"severity": "CRITICAL", "installed": "1.0", "fixed": "2"})
+            self.assertEqual(reduced["alerts"]["CVE-1 a"], {"id": "CVE-1", "package": "a", "severity": "CRITICAL", "installed": "1.0", "fixed": "2"})
             self.assertTrue(reduced["packages"])
 
     def test_a_result_with_no_result_block_has_no_package_list(self):
@@ -465,7 +466,7 @@ class ReportTest(WorkFolder):
         self.assertEqual({image["name"]: image["new"] for image in report["images"]}, {"api": 1, "db": 0, "web": None})
         summary = image_scan.render_summary(report)
         self.assertIn("### New Critical and High findings since the baseline: 1", summary)
-        self.assertIn("- `api`: CVE-2 in `a` 1.0 (Critical, fixed in 2)", summary)
+        self.assertIn("- `api`: `CVE-2` in `a` `1.0` (Critical, fixed in `2`)", summary)
         self.assertIn("| `web` | 0 | 1 | 0 | 0 | 0 | 0 | no baseline |", summary)
         self.assertIn("Baseline: the scan of release 1.2.2 ([run](https://example.invalid/run/1)).", summary)
 
@@ -476,7 +477,7 @@ class ReportTest(WorkFolder):
         old = baseline(["api"])
         summary = image_scan.render_summary(self.build(old, IDS_WITH_FIX))
         self.assertIn("### New Critical and High findings since the baseline: 2", summary)
-        self.assertIn("- `api`: CVE-2 in `a`", summary)
+        self.assertIn("- `api`: `CVE-2` in `a`", summary)
         self.assertNotIn("CVE-1", summary)
         self.assertIn("- 1 new findings have no fix yet; this report does not name them", summary)
         # The same data with `ids` names both.
@@ -512,6 +513,26 @@ class ReportTest(WorkFolder):
         self.assertNotIn("| Image |", summary)
         self.assertNotIn("`api`", summary)
         self.assertIn("3 images scanned (0 of them with no package list), 0 not scanned.", summary)
+
+    def test_a_text_of_an_image_shows_as_code_in_the_list_of_new_findings(self):
+        # A package name, an id and a version come from an image that another party built.
+        hostile = {
+            "VulnerabilityID": "CVE-3 [id](https://example.invalid)",
+            "PkgName": "pkg` [click](https://example.invalid) `",
+            "Severity": "HIGH",
+            "InstalledVersion": "1.0\n### a heading",
+            "FixedVersion": "2 <b>x</b>",
+        }
+        self.reduced("api", hostile)
+        self.reduced("db")
+        self.reduced("web")
+        summary = image_scan.render_summary(self.build(baseline(["api"])))
+        self.assertIn(
+            "- `api`: `CVE-3 [id](https://example.invalid)` in `pkg\x27 [click](https://example.invalid) \x27` "
+            "`1.0 ### a heading` (High, fixed in `2 <b>x</b>`)",
+            summary,
+        )
+        self.assertNotIn("\n### a heading", summary)
 
     def test_a_first_run_counts_no_finding_as_new(self):
         for name in ("api", "db", "web"):
@@ -636,7 +657,7 @@ class ReportTest(WorkFolder):
         self.reduced("db")
         self.reduced("web")
         summary = image_scan.render_summary(self.build(baseline(["api"])))
-        self.assertEqual(summary.count("- `api`: CVE-"), image_scan.NEW_FINDINGS_SHOWN)
+        self.assertEqual(summary.count("- `api`: `CVE-"), image_scan.NEW_FINDINGS_SHOWN)
         self.assertIn("- and 5 more", summary)
 
 
