@@ -553,6 +553,18 @@ class RemoveProfileOnDisk(unittest.TestCase):
             for h in test_homes:
                 self.assertFalse((self.sandbox / h).exists())
 
+    def test_remove_profile_homes_batches_survivor_mapping_across_batches(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            test_homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c", "d")]
+
+            def mock_remote(ssh, command, **kwargs):
+                stdout = "left 1\n" if "profiles/cluster-c" in command else ""
+                return subprocess.CompletedProcess(ssh, 0, stdout, "")
+
+            with unittest.mock.patch.object(sm, "remote", mock_remote):
+                left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), test_homes)
+            self.assertEqual(["profiles/cluster-c"], left)
+
 class Candidates(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
