@@ -732,6 +732,76 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         )
 
 
+class A3AProjectTaskReachesNoCluster(unittest.TestCase):
+    """A3: a task whose target names a project alone reaches no cluster (#6667).
+
+    A `project/<id>` scope contains the scope of each cluster of that project
+    (`Scope.Contains` is a segment prefix rule), so four rules keep a project
+    grant from becoming a cluster credential
+    (docs/designs/profile-reads-with-no-cluster.md rows 3 and 10): the
+    verifier admits profile.run under it on that exact scope alone; the
+    dispatcher refuses a cluster for a profile shaped to read a project; it
+    refuses every child of a project task; and the write permit needs a
+    cluster target.
+    """
+
+    _code = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._code
+
+    def test_A3_a_project_scope_is_two_segments_naming_a_project(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_capability_entry"), "(s Scope) IsProject"),
+            'func (s Scope) IsProject() bool { segs := strings.Split(string(s), "/") '
+            'return len(segs) == 2 && segs[0] == "project" && segs[1] != "" }',
+            "Scope.IsProject no longer means exactly project/<id>, so the rules that read it "
+            "either miss a project grant or catch a cluster one",
+        )
+
+    def test_A3_profile_run_under_a_project_grant_admits_that_scope_alone(self) -> None:
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfile")
+        self.assertIn(
+            "if e.Scope.IsProject() && r != e.Scope { return false, refuse(",
+            code,
+            "PermitsProfile no longer refuses a target other than a project grant's own scope, "
+            "so a cluster credential can be minted under a project's grant",
+        )
+
+    def test_A3_the_dispatcher_refuses_a_cluster_for_a_project_shaped_profile(self) -> None:
+        source = h.text("a2a_dispatch_admission")
+        self.assertIn(
+            'if takesProjectTarget(prof) && (hasLocation || hasCluster) { return "", nil, false,',
+            self._code(source, "taskTarget"),
+            "taskTarget no longer refuses a location or cluster for a profile that declares "
+            "project alone, so a project-shaped profile can be asked about a cluster",
+        )
+        self.assertEqual(
+            self._code(source, "takesProjectTarget"),
+            "func takesProjectTarget(prof lib.DispatchProfile) bool { if prof.Pinned { return false } "
+            "var project, other bool "
+            "for _, p := range prof.Parameters { switch p.Name { case paramProject: project = true "
+            "case paramLocation, paramCluster: other = true } } return project && !other }",
+            "takesProjectTarget no longer means: unpinned, and declares project and neither location nor cluster",
+        )
+
+    def test_A3_a_project_task_runs_no_child(self) -> None:
+        code = self._code(h.text("a2a_dispatch_admission"), "profileParentRefusal")
+        guard = code.find("if via.Scope.IsProject() { return &refusal{")
+        self.assertNotEqual(-1, guard, "profileParentRefusal no longer refuses every child of a project task")
+        self.assertLess(
+            guard,
+            code.find("via.Scope.Contains(target)"),
+            "the project-parent refusal runs after the containment check, which a project scope passes for its clusters",
+        )
+
+    def test_A3_a_project_target_never_carries_a_permit(self) -> None:
+        self.assertEqual(
+            self._code(h.text("a2a_dispatch_admission"), "carriesPermit"),
+            "func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool { "
+            "return changeRequested && cluster != nil && cluster.IsCluster() }",
+            "carriesPermit no longer requires a cluster target, so a project task's credential "
+            "can carry the write permit",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
