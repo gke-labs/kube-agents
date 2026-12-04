@@ -83,7 +83,8 @@ type triggerSubmitWire struct {
 	Delivery              scheduleDeliveryWire `json:"delivery"`
 	// Creator is a user schedule's creator (lib.TriggerSubmit.Creator,
 	// #5624): the gateway runs it at that person's tier, and refuses it
-	// creator_unauthorized when the install no longer accepts them.
+	// creator_unauthorized when the install, or the target profile's
+	// allowlist, no longer accepts them.
 	Creator *triggerCreatorWire `json:"creator,omitempty"`
 }
 

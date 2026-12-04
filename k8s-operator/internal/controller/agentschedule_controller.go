@@ -139,10 +139,11 @@ var ErrScheduleGatewayUnavailable = errors.New("the gateway did not accept the s
 var ErrScheduleRateLimited = errors.New("the gateway refused the submission under the trigger's rate cap")
 
 // ErrScheduleCreatorUnauthorized is the gateway refusing a user schedule's
-// run because its creator no longer has an identity the install accepts
-// (#5624): the slot is counted and dropped, never retried, and nothing falls
-// back to another tier.
-var ErrScheduleCreatorUnauthorized = errors.New("the gateway refused the run: its creator no longer has an identity this install accepts")
+// run because its creator is no longer accepted (#5624): the install no
+// longer has an identity for them, or the target profile's allowlist excludes
+// them. The slot is counted and dropped, never retried, and nothing falls back
+// to another tier.
+var ErrScheduleCreatorUnauthorized = errors.New("the gateway refused the run: its creator isn't accepted by this install or by the target profile")
 
 // ErrScheduleRunClaimsOff is the gateway refusing a user schedule's run
 // because it mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user run

@@ -370,9 +370,9 @@ const (
 	TriggerRefusedTierNotAllowed = "tier_not_allowed"
 	TriggerRefusedUnavailable    = "unavailable"
 	// TriggerRefusedCreatorUnauthorized refuses a user schedule's run whose
-	// creator no longer has an identity the install accepts (#5624): the
-	// backend is off, or its allowlist no longer admits them. Not retried;
-	// the reconciler counts it in skipCounts.creatorUnauthorized.
+	// creator isn't accepted (#5624): the backend is off, its allowlist no
+	// longer admits them, or the target profile's allowlist excludes them.
+	// Not retried; the reconciler counts it in skipCounts.creatorUnauthorized.
 	TriggerRefusedCreatorUnauthorized = "creator_unauthorized"
 	// TriggerRefusedRunClaimsOff refuses every user schedule's run while the
 	// gateway mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user

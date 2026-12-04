@@ -269,9 +269,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		TaskID: taskID, Profile: ref.Addressee, FinishedAt: time.Now().UTC(),
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
-	if ref.Requester != nil {
-		report.TriggerName = ref.Requester.Subject
-	}
+	report.TriggerName = scheduledRunTriggerName(ref)
 	// The run's own delivery, recorded on its entry at submit; the
 	// conversation's is the newest submission's, read only for an entry
 	// from before the field.
@@ -522,10 +520,24 @@ func scheduledRunJobKey(rec *SessionRecord, taskID string) string {
 	if d != nil && d.JobKey != "" {
 		return d.JobKey
 	}
-	if ref.Requester != nil && ref.Requester.Subject != "" {
-		return scheduledJobKeyFromTrigger(ref.Requester.Subject)
+	if name := scheduledRunTriggerName(ref); name != "" {
+		return scheduledJobKeyFromTrigger(name)
 	}
 	return scheduledJobKeyFromTrigger(strings.TrimPrefix(rec.Key, triggerConversationPrefix))
+}
+
+// scheduledRunTriggerName is a trigger run's trigger name: a built-in run's
+// requester names it, and a user schedule's run (#5624), whose requester is
+// its creator, is `schedule/<name>` from the schedule it belongs to. "" when
+// neither says.
+func scheduledRunTriggerName(ref TaskRef) string {
+	if ref.Requester != nil && ref.Requester.Backend == triggerRequesterBackend && ref.Requester.Subject != "" {
+		return ref.Requester.Subject
+	}
+	if _, name, ok := strings.Cut(ref.ScheduledRun, "/"); ok && name != "" {
+		return lib.TriggerSourceSchedule + "/" + name
+	}
+	return ""
 }
 
 // scheduledRunStatus is the delivery status of rec's run taskID, "" when no

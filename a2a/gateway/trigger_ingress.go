@@ -765,7 +765,17 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 	if ref.Canceled {
 		return lib.TriggerStopReply{Result: lib.TriggerStopStopped}
 	}
-	if run.Trigger == nil {
+	// The cancel's authority equals the grant's, as the run was published
+	// with: a built-in run's trigger, or for a user schedule's run (#5624)
+	// no trigger and the run claims its grant binds.
+	var triggerName string
+	var trigger *capability.Trigger
+	switch {
+	case run.Creator != nil:
+		triggerName = source + "/" + q.Schedule.Name
+	case run.Trigger != nil:
+		triggerName, trigger = run.Trigger.Name, run.Trigger
+	default:
 		// A run recorded before its trigger was kept: the cancel's authority
 		// has to equal the grant's trigger, which this record can't say.
 		return refuse(lib.TriggerRefusedInvalid, "the run predates the record of its trigger; it ends at its deadline")
@@ -774,7 +784,8 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 	if correlation == "" {
 		correlation = run.CorrelationID
 	}
-	authority := g.triggerAuthority(rec, run.Trigger.Name, run.Trigger)
+	authority := g.triggerAuthority(rec, triggerName, trigger)
+	authority.RunClaims = run.RunClaims
 	env, err := lib.NewCancelEnvelope(gatewayParty, q.TaskID, rec.ContextID, correlation,
 		lib.WithTo(lib.Party{Session: ref.Addressee}),
 		lib.WithAuthority(authority.Render(run.Capability)))

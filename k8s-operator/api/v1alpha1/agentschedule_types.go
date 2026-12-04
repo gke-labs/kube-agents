@@ -261,7 +261,8 @@ type AgentScheduleSkipCounts struct {
 	// RateLimited: the gateway refused the run under the trigger's cap.
 	RateLimited int64 `json:"rateLimited"`
 	// CreatorUnauthorized: the gateway refused a user schedule's run because
-	// its creator no longer has an identity the install accepts.
+	// its creator isn't accepted: the install no longer has an identity for
+	// them, or the target profile's allowlist excludes them.
 	// +optional
 	CreatorUnauthorized int64 `json:"creatorUnauthorized,omitempty"`
 	// RunClaimsOff: the gateway refused a user schedule's run because it

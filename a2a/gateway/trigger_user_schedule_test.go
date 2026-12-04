@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -506,5 +507,67 @@ func TestAUserRunsChildWithoutItsScheduledRunIsNotStarted(t *testing.T) {
 		if _, _, kind, _, ok := lib.ParseSubmitSubject(m.Subject); ok && kind == lib.SubmitKindChild {
 			t.Fatalf("a child was started on %s", m.Subject)
 		}
+	}
+}
+
+// A user schedule's run is stopped as a built-in one is: its cancel's
+// authority carries no trigger and the run claims its grant binds, so it
+// matches the grant (#5624).
+func TestAUserSchedulesRunIsStoppedWithItsClaims(t *testing.T) {
+	tr := startUserScheduleRig(t, true, nil)
+	var mu sync.Mutex
+	var cancels []*nats.Msg
+	if _, err := tr.nc.Subscribe("a2a.tasks.fleet-audit.*.in", func(m *nats.Msg) {
+		mu.Lock()
+		cancels = append(cancels, m)
+		mu.Unlock()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := goodUserScheduleSubmit(tr, userScheduleCreator)
+	reply := tr.submit(t, "schedule", s)
+	if reply.Refused != nil {
+		t.Fatalf("refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	grantEnv := envelopeOf(t, tr.submissions()[0])
+	if got := tr.stop(t, s, reply.TaskID); got.Result != lib.TriggerStopStopped {
+		t.Fatalf("the user schedule's stop = %+v, want stopped", got)
+	}
+	waitFor(t, "the cancel", func() bool { mu.Lock(); defer mu.Unlock(); return len(cancels) == 1 })
+	mu.Lock()
+	cancel := cancels[0]
+	mu.Unlock()
+	env := envelopeOf(t, cancel)
+	if trig, err := capability.TriggerFromAuthority(env.Authority); err != nil || trig != nil {
+		t.Fatalf("the cancel's authority claims trigger %+v (%v); the user run's grant binds none", trig, err)
+	}
+	got, err := capability.RunClaimsFromAuthority(env.Authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := capability.RunClaimsFromAuthority(grantEnv.Authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Requester == nil || want.Requester == nil || *got.Requester != *want.Requester ||
+		got.ScheduledRun == nil || want.ScheduledRun == nil || *got.ScheduledRun != *want.ScheduledRun || got.Interactive {
+		t.Fatalf("the cancel's run claims %+v, the submission's %+v: they must be equal", got, want)
+	}
+}
+
+// A user schedule's run names its schedule, never its creator, as the trigger
+// its report belongs to.
+func TestAUserSchedulesRunsTriggerNameIsTheSchedules(t *testing.T) {
+	creator := TaskRequester{Backend: gchatBackend, Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	if got := scheduledRunTriggerName(TaskRef{Requester: &creator, ScheduledRun: "kubeagents-system/morning-check"}); got != "schedule/morning-check" {
+		t.Fatalf("a user run's trigger name = %q, want schedule/morning-check", got)
+	}
+	builtin := TaskRequester{Backend: triggerRequesterBackend, Subject: "schedule/compliance-audit"}
+	if got := scheduledRunTriggerName(TaskRef{Requester: &builtin}); got != "schedule/compliance-audit" {
+		t.Fatalf("a built-in run's trigger name = %q", got)
+	}
+	if got := scheduledRunTriggerName(TaskRef{Requester: &creator}); got != "" {
+		t.Fatalf("a person's task with no schedule names trigger %q", got)
 	}
 }
