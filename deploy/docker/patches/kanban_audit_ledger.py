@@ -312,8 +312,29 @@ REQUEST_REFUSAL = (
 
 REQUEST_NOT_PUBLISHED_PREFIX = (
     "⚠️ **Not published:** the {name} you asked for did not run, so it "
-    "published no findings issue. What follows is not the audit's report.\n\n"
+    "published no findings issue.{guide} What follows is not the audit's report.\n\n"
 )
+#: The sentence that a :data:`REQUEST_NOT_PUBLISHED_PREFIX` note carries for a
+#: stream in :data:`RUN_REQUESTS`: the words that ask for the full audit (#5076).
+#: Not an order, because the chat front door reads a done card's result again
+#: on a later turn and must not take the sentence as its own instruction.
+REQUEST_GUIDE = ' To get the full audit with a findings issue, ask: "{request}".'
+#: The run request a person can send for each stream, in words the gate's own
+#: matcher (:func:`requested_audit`) reads as that stream's run by its SOP; a
+#: test holds every entry to that and to :data:`AUDIT_NAMES`. The SOP name is
+#: content the person sends, not plumbing.
+RUN_REQUESTS = {
+    "compliance-audit": "Run the compliance audit following the compliance-audit SOP",
+    "security-patch-orchestrator": "Run the patch readiness audit following the security-patch-orchestrator SOP",
+    "obtainability-audit": "Run the obtainability audit following the obtainability-audit SOP",
+    "fleet-wide-cost-analysis": "Run the fleet cost audit following the fleet-wide-cost-analysis SOP",
+    "fleet-consistency-drift": "Run the drift audit following the fleet-consistency-drift SOP",
+    "ai-security-audit": "Run the AI security audit following the ai-security-audit SOP",
+    "stockout-prevention": "Run the stockout audit following the stockout-prevention SOP",
+    "gcp-networking-fabric-audit": "Run the networking audit following the gcp-networking-fabric-audit SOP",
+    "gce-compute-fleet-audit": "Run the compute fleet audit following the gce-compute-fleet-audit SOP",
+    "upgrade-retrospective": "Run the upgrade retrospective following the upgrade-retrospective SOP",
+}
 
 NOT_PUBLISHED_PREFIX = (
     "⚠️ **Not published:** the {name} started but did not finish, so it "
@@ -601,6 +622,14 @@ def _append(text: str, lines: str) -> str:
     return gate.append_section(text, lines.strip("\n"))
 
 
+def request_not_published_prefix(audit: str | None) -> str:
+    """The "Not published" note for a run card that ran no audit, with the
+    words that ask for the full audit when the stream has them."""
+    request = RUN_REQUESTS.get(str(audit or ""))
+    guide = REQUEST_GUIDE.format(request=request) if request else ""
+    return REQUEST_NOT_PUBLISHED_PREFIX.format(name=audit_name(audit), guide=guide)
+
+
 def audit_name(audit: str | None) -> str:
     """The human name of ``audit`` for a "Not published" line."""
     return AUDIT_NAMES.get(str(audit or ""), UNNAMED_AUDIT)
@@ -651,7 +680,7 @@ def _require_requested_run(key, connect, result, nudge_spent):
         return None, result
     if audit is None:
         return None, result
-    marked = REQUEST_NOT_PUBLISHED_PREFIX.format(name=audit_name(audit)) + ("" if result is None else str(result))
+    marked = request_not_published_prefix(audit) + ("" if result is None else str(result))
     if nudge_spent:
         logger.warning(
             "kanban_audit_ledger: %s asked for the %s audit and completes with no "

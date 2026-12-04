@@ -824,7 +824,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.assertEqual(kept, CHAT_ANSWER)
         status, saved = self.card_row()
         self.assertEqual(status, "running")
-        self.assertTrue(saved.startswith(kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET])))
+        self.assertTrue(saved.startswith(kal.request_not_published_prefix(NET)))
         self.assertTrue(saved.endswith(CHAT_ANSWER))
 
     def test_the_retry_is_accepted_and_says_not_published(self):
@@ -832,7 +832,7 @@ class TestACardThatAsksForARun(RequestFixture):
         self.complete(CHAT_ANSWER)
         err, kept = self.complete(CHAT_ANSWER)
         self.assertIsNone(err)
-        self.assertEqual(kept, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.AUDIT_NAMES[NET]) + CHAT_ANSWER)
+        self.assertEqual(kept, kal.request_not_published_prefix(NET) + CHAT_ANSWER)
 
     def test_a_stale_refusal_earns_a_fresh_one(self):
         self.complete(CHAT_ANSWER)
@@ -1027,13 +1027,45 @@ class TestRequestedAudit(unittest.TestCase):
         self.assertEqual(kal.AUDIT_IDS, tuple(kal.AUDIT_NAMES))
 
     def test_a_not_published_line_names_the_audit_without_plumbing(self):
-        for prefix in (kal.REQUEST_NOT_PUBLISHED_PREFIX, kal.NOT_PUBLISHED_PREFIX):
-            line = prefix.format(name=kal.audit_name(NET))
+        """The stream id may stand only inside the quoted request a person sends."""
+        request = '"' + kal.RUN_REQUESTS[NET] + '"'
+        for line in (kal.request_not_published_prefix(NET), kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET))):
             self.assertIn("GCP Networking Fabric & VPC IPAM Audit", line)
+            outside = line.replace(request, "")
             for plumbing in (NET, "`", "card"):
-                self.assertNotIn(plumbing, line)
+                self.assertNotIn(plumbing, outside)
             self.assertNotIn("ledger", line)
         self.assertEqual(kal.audit_name(kal.UNKNOWN_AUDIT), kal.UNNAMED_AUDIT)
+
+    def test_every_stream_has_a_run_request(self):
+        self.assertEqual(list(kal.RUN_REQUESTS), list(kal.AUDIT_NAMES))
+
+    def test_each_run_request_is_read_as_that_streams_run(self):
+        """A person who sends the suggested words asks for the audit the note names (#5076)."""
+        for stream, request in kal.RUN_REQUESTS.items():
+            with self.subTest(stream=stream):
+                self.assertEqual(kal.requested_audit("", request), stream)
+                self.assertEqual(kal.requested_audit(request, ""), stream)
+
+    def test_the_request_note_carries_its_streams_request(self):
+        for stream, request in kal.RUN_REQUESTS.items():
+            with self.subTest(stream=stream):
+                note = kal.request_not_published_prefix(stream)
+                self.assertIn(f'ask: "{request}".', note)
+                self.assertTrue(note.startswith("⚠️ **Not published:** the " + kal.AUDIT_NAMES[stream]))
+                self.assertTrue(note.endswith("What follows is not the audit's report.\n\n"))
+
+    def test_the_request_note_of_an_unnamed_stream_has_no_request(self):
+        note = kal.request_not_published_prefix(kal.UNKNOWN_AUDIT)
+        self.assertNotIn("ask:", note)
+        self.assertEqual(note, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.UNNAMED_AUDIT, guide=""))
+
+    def test_the_request_is_not_an_order(self):
+        """The front door reads a done card's result again; the sentence must not read as its instruction."""
+        self.assertTrue(kal.REQUEST_GUIDE.lstrip().startswith("To get the full audit"))
+
+    def test_the_start_without_finish_note_is_unchanged(self):
+        self.assertNotIn("ask:", kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET)))
 
 
 if __name__ == "__main__":

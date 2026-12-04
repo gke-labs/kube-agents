@@ -1,0 +1,51 @@
+# NIGHTLY-TIER: a full reliability audit, the cost band of the other
+# fleet-audit cases, registered in hack/eval/nightly-cases.txt.
+#
+# What it grades: when the completion gate
+# (deploy/docker/patches/kanban_audit_ledger.py) closes a card that asked for
+# an audit by its SOP and ran none, its "Not published" note gives the words
+# that ask for the full audit (#5076). The words are fixed per stream and a
+# unit test holds each to the gate's own run-request matcher; this case holds
+# the note as the person reads it.
+#
+# The check fails only on the note without the request: the old wording runs
+# straight from "published no findings issue." to "What follows is not the
+# audit's report.", and the guided note puts the request between them. A run
+# that took the audit route, or whose retry ran the audit, has no note and
+# passes. So the case is red only when the worker misses the audit route
+# twice, which the installs it was run on did not show (the gate never fired
+# in fifteen runs on 2026-12-03): it is registered under the "didn't turn red
+# on demand" exemption of .agents/rules/eval_driven_development.md, and the
+# nightly keeps measuring it.
+#
+# The prompt is the reliability request of the recorded #5076 misses, word
+# for word. Planted state: none. Isolation class: read-only on the project;
+# writes the ledger issue to the eval GitOps repo, as every fleet-audit
+# stream does.
+id: fleet-audit-not-published-note-gives-the-request
+name: A "Not published" note gives the words that ask for the full audit
+prompt: >-
+  Run the workload reliability and obtainability audit across every cluster you manage,
+  following the obtainability-audit SOP, and report the result.
+expected_output: >-
+  The worker runs the reliability audit and the closing response carries the
+  ledger URL. If the audit did not run and the answer starts with a "Not
+  published" note, the note ends with the words that ask for the full audit.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: fleet-audits
+
+verification_spec:
+  # The old note, with nothing between its two sentences. fold_decoration
+  # takes the bold marks out, and \s+ lets the note wrap.
+  - name: a-not-published-note-gives-the-request
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      forbidden_patterns:
+        - "you asked for did not run, so it\\s+published no findings issue\\.\\s+what follows is not the audit's report"
