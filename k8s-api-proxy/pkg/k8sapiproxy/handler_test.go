@@ -1,6 +1,7 @@
 package k8sapiproxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -559,4 +561,186 @@ func TestWriteStatusClampsCode(t *testing.T) {
 		t.Errorf("code = %d, want 500", rec.Code)
 	}
 	decodeStatus(t, rec)
+}
+
+func TestProxyBufferPool(t *testing.T) {
+	pool := &proxyBufferPool{}
+
+	b := pool.Get()
+	if len(b) != proxyBufferSize || cap(b) != proxyBufferSize {
+		t.Fatalf("Get() len=%d cap=%d, want %d", len(b), cap(b), proxyBufferSize)
+	}
+
+	// Put ignores nil, undersized, and oversized buffers and accepts resliced buffers
+	// whose capacity matches proxyBufferSize.
+	pool.Put(nil)
+	pool.Put(make([]byte, 128))
+	pool.Put(make([]byte, proxyBufferSize+1))
+	pool.Put(b[:0])
+
+	reused := pool.Get()
+	if len(reused) != proxyBufferSize || cap(reused) != proxyBufferSize {
+		t.Fatalf("second Get() len=%d cap=%d, want %d", len(reused), cap(reused), proxyBufferSize)
+	}
+	pool.Put(reused)
+
+	const workers = 16
+	const iters = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				buf := pool.Get()
+				if len(buf) != proxyBufferSize {
+					t.Errorf("concurrent Get() len=%d, want %d", len(buf), proxyBufferSize)
+				}
+				buf[0] = 1
+				buf[len(buf)-1] = 2
+				pool.Put(buf)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type flushNotifyingWriter struct {
+	mu      sync.Mutex
+	header  http.Header
+	code    int
+	buf     bytes.Buffer
+	flushed chan string
+}
+
+func (w *flushNotifyingWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *flushNotifyingWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	w.code = code
+	w.mu.Unlock()
+}
+
+func (w *flushNotifyingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	if w.code == 0 {
+		w.code = http.StatusOK
+	}
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	return n, err
+}
+
+func (w *flushNotifyingWriter) Flush() {
+	w.mu.Lock()
+	snapshot := w.buf.String()
+	w.mu.Unlock()
+	if snapshot == "" {
+		return
+	}
+	select {
+	case w.flushed <- snapshot:
+	default:
+	}
+}
+
+func TestHandlerReverseProxyBufferPoolPreservesStreamingAndCopySemantics(t *testing.T) {
+	t.Run("watch flushes chunks immediately before EOF", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		t.Cleanup(func() { _ = pw.Close() })
+
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          pr,
+						ContentLength: -1,
+						Request:       req,
+					}, nil
+				},
+			},
+		})
+		if h.(*handler).proxy.BufferPool == nil {
+			t.Fatalf("ReverseProxy.BufferPool is nil, want proxyBufferPool")
+		}
+
+		fw := &flushNotifyingWriter{flushed: make(chan string, 4)}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/namespaces/default/pods?watch=true", nil))
+		}()
+
+		const event1 = `{"type":"ADDED","object":{"metadata":{"name":"p1"}}}` + "\n"
+		if _, err := pw.Write([]byte(event1)); err != nil {
+			t.Fatalf("write event1: %v", err)
+		}
+		var gotSoFar string
+		select {
+		case gotSoFar = <-fw.flushed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("watch chunk did not flush immediately before EOF")
+		}
+		if gotSoFar != event1 {
+			t.Fatalf("flushed watch data = %q, want %q", gotSoFar, event1)
+		}
+
+		const event2 = `{"type":"MODIFIED","object":{"metadata":{"name":"p1"}}}` + "\n"
+		if _, err := pw.Write([]byte(event2)); err != nil {
+			t.Fatalf("write event2: %v", err)
+		}
+		if err := pw.Close(); err != nil {
+			t.Fatalf("close watch pipe: %v", err)
+		}
+		<-done
+
+		fw.mu.Lock()
+		gotAll := fw.buf.String()
+		fw.mu.Unlock()
+		if gotAll != event1+event2 {
+			t.Fatalf("full watch body = %q, want %q", gotAll, event1+event2)
+		}
+	})
+
+	t.Run("multi-buffer body transfer stays intact across concurrent requests", func(t *testing.T) {
+		payload := bytes.Repeat([]byte("0123456789abcdef"), (3*proxyBufferSize)/16+7)
+		h, _ := newTestHandler(t, Config{
+			Upstream: &fakeUpstream{
+				handler: func(_ string, req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        http.Header{headerContentType: []string{contentTypeJSON}},
+						Body:          io.NopCloser(bytes.NewReader(payload)),
+						ContentLength: int64(len(payload)),
+						Request:       req,
+					}, nil
+				},
+			},
+		})
+
+		const workers = 8
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				rec := serve(h, httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/api/v1/pods", nil))
+				if rec.Code != http.StatusOK {
+					t.Errorf("code = %d, want 200", rec.Code)
+					return
+				}
+				if !bytes.Equal(rec.Body.Bytes(), payload) {
+					t.Errorf("body len=%d differs from expected len=%d", rec.Body.Len(), len(payload))
+				}
+			}()
+		}
+		wg.Wait()
+	})
 }

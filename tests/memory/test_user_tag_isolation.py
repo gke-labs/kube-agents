@@ -38,6 +38,7 @@ if os.path.isdir(_HERMES):
     sys.path.insert(0, _HERMES)
 sys.path.insert(0, os.path.join(_REPO, "agents", "chat", "plugins", "memory"))
 sys.path.insert(0, os.path.join(_REPO, "agents", "chat", "scripts"))
+_GATEWAY_GOLDEN = os.path.join(_REPO, "a2a", "usermemory", "testdata", "user_tags.json")
 
 try:
     from . import _stubs  # noqa: F401
@@ -118,6 +119,19 @@ class TestUserTagIsolation(unittest.TestCase):
                 self.assertEqual(mfi.sanitize_user_id(raw), sanitize_user_id(raw), raw)
         for edge in ("", "   ", "@@@", "  alice@corp.example  ", "slackbot"):
             self.assertEqual(mfi.sanitize_user_id(edge), sanitize_user_id(edge), repr(edge))
+
+    def test_the_gateway_tag_agrees_with_the_provider(self):
+        """The A2A gateway builds the same tag in Go (a2a/usermemory); its golden
+        file holds this function's outputs, and the Go test holds the Go side to
+        the same file. A drift on either side splits one person into two."""
+        with open(_GATEWAY_GOLDEN, encoding="utf-8") as f:
+            cases = json.load(f)
+        self.assertTrue(cases)
+        for case in cases:
+            raw = case["input"]
+            self.assertEqual(sanitize_user_id(raw), case["sanitized"], repr(raw))
+            want_tag = f"{USER_TAG_PREFIX}{case['sanitized']}" if case["sanitized"] else ""
+            self.assertEqual(case["tag"], want_tag, repr(raw))
 
     def test_a2a_session_resolves_identity_and_chat_type_from_session_kv(self):
         """Under spec.mode: next, hermes-bridge records user_id and chat_type in session_kv.db."""

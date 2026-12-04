@@ -182,8 +182,12 @@ the failure reasons.
 - The broker already rewrites the filter of a logging read, on the exec route and on the Cloud
   API relay, to drop the entries of an excluded cluster. The same rewrite is the means of this
   rule for a `gcloud logging read` of the profile role. A `kubectl logs` cannot take a clause,
-  so the broker refuses one in either namespace. These are the two routes that give the profile
-  role a log read, and a conformance row holds each.
+  so the broker refuses one in either namespace. A worker whose `kubectl` goes through
+  `kube-proxy` reads a container log as a request for the `log` subresource, and the task
+  credential gate of `kube-proxy` refuses that request in either namespace. These are the three
+  routes that give the profile role a log read, and a conformance row holds each: the rows of the
+  two broker routes run the rule, and the row of the `kube-proxy` route holds its wiring, with the
+  rule's behaviour in the Go tests beside the gate.
 - A duty that must read the install's own logs gets a grant of its own.
 
 The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) proposes to

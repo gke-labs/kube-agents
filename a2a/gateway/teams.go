@@ -965,6 +965,26 @@ func teamsHasThreadToken(id string) bool {
 	return strings.Contains(strings.ToLower(id), teamsThreadToken)
 }
 
+// teamsThreadTokenIndex is where the thread suffix teamsHasThreadToken
+// reports starts in id, or -1 when there is none. It lowers rune by rune,
+// as strings.ToLower does, and counts in id's own bytes: an index into the
+// lowered copy is off wherever a rune's lower case has another length.
+func teamsThreadTokenIndex(id string) int {
+	for start := range id {
+		matched := 0
+		for _, r := range id[start:] {
+			if matched == len(teamsThreadToken) || unicode.ToLower(r) != rune(teamsThreadToken[matched]) {
+				break
+			}
+			matched++
+		}
+		if matched == len(teamsThreadToken) {
+			return start
+		}
+	}
+	return -1
+}
+
 // teamsIsChannelID reports a channel conversation id with no thread suffix:
 // the one place a top-level post starts a thread.
 func teamsIsChannelID(id string) bool {
@@ -1116,7 +1136,10 @@ func (a *TeamsAdapter) EditNotifyMessage(home, thread, messageID string, m OutMe
 // never kept, and no kept answer is served past its time.
 func (a *TeamsAdapter) Roster(conversation string) ([]string, bool, error) {
 	keyed := teamsConversationFromID(conversation)
-	convID, _, _ := strings.Cut(keyed, teamsThreadToken)
+	convID := keyed
+	if at := teamsThreadTokenIndex(keyed); at >= 0 {
+		convID = keyed[:at]
+	}
 	if !teamsIsConversationID(convID) {
 		return nil, false, fmt.Errorf("teams: not a teams conversation: %q", conversation)
 	}
