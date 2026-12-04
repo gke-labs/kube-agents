@@ -12489,6 +12489,23 @@ class GracefulDrainTest(unittest.TestCase):
                 handler._leave_in_flight()  # what handle_one_request does once answered
                 self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
 
+    def test_a_k8s_request_with_a_raw_semicolon_leaves_the_count_and_is_then_refused(self):
+        # A request that leaves the count as a long poll and has a raw `;` is
+        # refused before it reaches a cluster.
+        in_flight = CredentialProxyHandler.in_flight
+        k8s = credential_proxy.watcher_policy.WATCHER_K8S_PREFIX
+        handler, captured = self._handler(k8s + "kagents-dev/us-central1/prod/api/v1/events?watch=1&limit=5;x=y")
+        handler.command, handler.headers, handler.principal = "GET", {}, None
+        handler._watcher_cluster_endpoint = mock.Mock(return_value=None)
+        in_flight.enter()
+        handler._counted_in_flight = True
+        self.assertFalse(handler._refused_while_draining("GET"))
+        self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
+        handler._handle_watcher_k8s()
+        handler._watcher_cluster_endpoint.assert_not_called()
+        self.assertEqual(HTTPStatus.BAD_REQUEST, captured["status"])
+        self.assertEqual(credential_proxy.API_RELAY_BAD_QUERY, captured["payload"]["code"])
+
     def test_a_request_is_in_flight_from_its_request_line_until_it_is_answered(self):
         # Counted once the request line has arrived (parse_request), not from
         # handle_one_request's entry, where a kept-open connection waits for
