@@ -513,6 +513,10 @@ type Gateway struct {
 	termWaitBus atomic.Bool
 	// which the provision Job creates, so Readiness names that wait.
 	termWaiting atomic.Bool
+	// heartbeatEvery paces the session turn end heartbeat
+	// (sessionTurnEndHeartbeatLoop); zero is
+	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
+	heartbeatEvery time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1109,6 +1113,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	if g.warmPoolOn() {
 		go g.warmPoolLoop(ctx)
 	}
+	// The heartbeat stops with the run, before RunWith returns, so a
+	// replica that lost its lease has published its last one by then.
+	heartbeatStopped := make(chan struct{})
+	if g.heartbeatsSessionTurnEnds() {
+		go func() {
+			defer close(heartbeatStopped)
+			g.sessionTurnEndHeartbeatLoop(ctx)
+		}()
+	} else {
+		close(heartbeatStopped)
+	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
 	// turn whose queue is full); per-conversation order is the queue's job,
@@ -1120,6 +1135,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	cancel(nil)
 	<-bound
 	<-watched
+	<-heartbeatStopped
 	// The adapter's own failure wins over a give-up that raced it.
 	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return busErr
@@ -3347,6 +3363,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
@@ -3715,6 +3734,9 @@ type taskStart struct {
 	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
 	// profile task's below a scheduled run, or a wake's continuing one.
 	Scheduled bool
+	// ScheduledRun is the user schedule the task's chain runs for, copied
+	// from the parent's entry (TaskRef.ScheduledRun).
+	ScheduledRun string
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -3889,6 +3911,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
 	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
+	}
 
 	// A turn for the conversation's own session pod carries the agents its
 	// requester may delegate to, which the pod's delegate tool names. Per
@@ -3933,10 +3968,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
+	var sessionCredential *SessionCredentialRef
 	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
-		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
+			sessionCredential = &cred
 		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
@@ -4069,6 +4106,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// onto, or a qualifying session turn's (with or without its
 		// credential): only this task's, never inherited.
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential: sessionCredential,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4109,6 +4149,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
 	if ts.SubmissionKey != "" && ref.rootID() == taskID {
 		ref.SubmissionKey = ts.SubmissionKey
 	}
@@ -4126,7 +4167,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
+	untrimmed := rec.Tasks
 	trimmed := rec.trimHistory()
+	trimmed = rec.keepUnpublished(untrimmed, trimmed, g.publishTrimmedSessionTurnEnds(held, trimmed, time.Now()))
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}

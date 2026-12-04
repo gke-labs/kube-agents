@@ -3975,6 +3975,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 					// Session pods, by the spawner's labels (see
 					// a2aSessionComponent above).
 					{PodSelector: &metav1.LabelSelector{MatchLabels: a2aSessionPodSelector()}},
+					// The credential broker, whose revocation process
+					// subscribes to session turn ends when it verifies
+					// session credentials
+					// (credential_proxy_session_revocations.go). Here
+					// either way: reaching the port grants nothing without
+					// the token its grant is keyed on.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: credentialProxySelector(agent)}},
 					// The provision Job's pods.
 					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
 						labelPartOf:       a2aPartOf,
