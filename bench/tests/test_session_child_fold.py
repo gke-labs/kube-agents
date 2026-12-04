@@ -216,18 +216,33 @@ def test_a_child_s_answer_cut_inside_a_fence_or_a_table_still_matches() -> None:
         "| node | ready |\n| --- | --- |\n| a | yes |\n",
         "| node | ready |\n| --- | --- |\n| b | yes |",
     ]
-    sections, runs = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, children))
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, children))
     assert sections == [
         f"Result of delegated task kid-fence:\n{fenced}",
         f"Result of delegated task kid-table:\n{table}",
     ]
-    assert runs == [posts[0] + posts[1], posts[2] + posts[3]]
+    assert lifted == {0, 1, 2, 3}
 
 
-def test_a_folded_child_s_posts_leave_the_text_once() -> None:
-    """Each folded child's posts come out of the turn's text once, with the
-    posts either side kept apart."""
-    text = "ack.east: 14 nodes Ready\nwest: 9 nodes ReadyBoth clusters are healthy."
-    run = "east: 14 nodes Ready\nwest: 9 nodes Ready"
-    assert harness._lift_posts(text, [run]) == "ack.\n\nBoth clusters are healthy."
-    assert harness._lift_posts(text, ["not posted"]) == text
+def test_a_folded_child_s_posts_leave_the_text_by_position() -> None:
+    """A child's posts are taken out where they were matched, not wherever
+    their text first appears: a session post that happens to contain the
+    child's answer stays whole, and the child's own post is the one lifted."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="done")
+    posts = ["Checking: not done yet, asking platform.", "done", "All finished."]
+    fold = _fold(inject.ROUTE_SESSION, posts, [child])
+    sections, lifted = harness._session_child_fold(fold)
+    assert sections == ["Result of delegated task kid-1:\ndone"] and lifted == {1}
+    text = "".join(posts)
+    assert harness._lift_posts(text, posts, lifted) == "Checking: not done yet, asking platform.\n\nAll finished."
+    # Text that is not the posts' join (a stream-adopted result) is left alone.
+    assert harness._lift_posts("something else", posts, lifted) == "something else"
+
+
+def test_two_children_with_the_same_answer_each_take_their_own_post() -> None:
+    """Two children that returned the same text each match a post of their
+    own, so both posts are lifted and both sections are kept."""
+    kids = [inject.ProbeChild(f"kid-{n}", state="completed", final=True, result="ok") for n in (1, 2)]
+    posts = ["On it.", "ok", "ok", "Both fine."]
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, kids))
+    assert len(sections) == 2 and lifted == {1, 2}
