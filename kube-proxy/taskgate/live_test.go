@@ -427,6 +427,19 @@ func TestPinnedFileIdentitiesLoadOnlyThePinnedMap(t *testing.T) {
 		t.Error("the operator's map, written back, is not loaded")
 	}
 
+	// A map that only takes a worker away loads past the pin, so an unbind is not held
+	// to the roll; one that changes a worker's tier does not.
+	writeIdentityFile(t, path, `{"`+testWorker+`": {"profile": "a", "tier": "c"}}`)
+	f.check()
+	if id, _, _ := f.Live().lookup(testWorker); id.Tier == "c" {
+		t.Error("a file that re-scopes a worker was loaded past the pin")
+	}
+	writeIdentityFile(t, path, "{}")
+	f.check()
+	if _, worker, revoked := f.Live().lookup(testWorker); worker || !revoked {
+		t.Errorf("a narrowing file: worker=%v revoked=%v, want the worker revoked past the pin", worker, revoked)
+	}
+
 	// A pinned file that is wrong at startup leaves no workers.
 	other := identityFile(t, entryFor(testSecondUser))
 	g := NewPinnedFileIdentities(other, generationOf(operators), time.Hour, slog.New(slog.DiscardHandler))

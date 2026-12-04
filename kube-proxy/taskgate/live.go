@@ -317,14 +317,19 @@ func (f *FileIdentities) check() {
 	}
 	sum := sha256.Sum256(raw)
 	generation := hex.EncodeToString(sum[:])
-	if f.pin != "" && generation != f.pin {
-		f.fail(fmt.Errorf("the file's SHA-256 %s is not the %s the proxy was rendered with (%s): it is not the map the operator wrote", generation, IdentitiesSHA256Env, f.pin))
-		return
-	}
 	workers, err := ParseIdentityMap(string(raw))
 	if err != nil {
 		// lastStat is kept, so an unchanged bad file is counted once, not every interval.
 		f.fail(err)
+		return
+	}
+	// Pinned, a map other than the operator's loads only if it narrows the one the gate
+	// runs with (every worker it names is already one, with the same profile and tier):
+	// an unbind then takes effect on the reload rather than waiting for the roll that
+	// brings the new pin, and an edited file can take workers away, which any edit could,
+	// but never add one or change one's profile or tier.
+	if f.pin != "" && generation != f.pin && !f.narrows(workers) {
+		f.fail(fmt.Errorf("the file's SHA-256 %s is not the %s the proxy was rendered with (%s), and it adds or changes a worker: it is not the map the operator wrote", generation, IdentitiesSHA256Env, f.pin))
 		return
 	}
 	if workers == nil {
@@ -346,6 +351,18 @@ func (f *FileIdentities) check() {
 	f.lastBytes, f.loaded, f.lastFailure = raw, true, ""
 	f.logger.Info(reloadedMessage, logKeyPath, f.path, logKeyGeneration, generation,
 		logKeyWorkers, len(workers), logKeyRevoked, len(changed), logKeyClosed, closed)
+}
+
+// narrows reports whether every worker in workers is a worker of the map the gate runs
+// with, under the same identity.
+func (f *FileIdentities) narrows(workers map[string]Identity) bool {
+	snap := f.live.cur.Load()
+	for user, id := range workers {
+		if was, ok := snap.workers[user]; !ok || was != id {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *FileIdentities) fail(err error) {

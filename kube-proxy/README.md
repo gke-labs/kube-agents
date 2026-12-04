@@ -191,8 +191,10 @@ above. It lets the map change without restarting the proxy. When it is set:
   gate (`caller.task-credential`). It is never passed as a caller outside the map.
 - A file that can't be read or parsed keeps the map last loaded, and so does a blank one: a map with
   no workers is written `{}`. With `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256` set, so does a file
-  whose hex SHA-256 is not that value. The operator renders it from the map it wrote, so a file
-  edited in place of the operator's is not loaded. The failure is logged and counted
+  whose hex SHA-256 is not that value, unless it only narrows the map loaded: every worker it names
+  is already one, with the same profile and tier. The operator renders the value from the map it
+  wrote, so an unbind takes effect on the reload, and a file edited in place of the operator's can
+  take workers away but never add one or change one. The failure is logged and counted
   in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
   that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
   the file.
