@@ -329,7 +329,11 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
         hops = self._inventory_hops()
         self.assertEqual([h["name"] for h in hops], ["nats-hop-2-12-15", "nats-hop-2-14-10"])
         want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
-        for args in ((), ("--set", "a2aBus=null")):
+        # The key absent while a2aBus.images is set is what `helm upgrade
+        # --reuse-values` from a release before hopImages renders: the old
+        # values carry a2aBus.images and no hopImages, and helm doesn't merge
+        # the new chart's values.yaml in. a2aBus=null is a release before a2aBus.
+        for args in ((), ("--set", "a2aBus.hopImages=null"), ("--set", "a2aBus=null")):
             with self.subTest(args=args):
                 self.assertEqual(self._operator_env(_render_chart(*args))["A2A_NATS_HOP_IMAGES"], want)
 
@@ -343,7 +347,11 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             f"2.12.15={third_mirror}/nats-hop-2-12-15:2.12.15-alpine,"
             f"2.14.10={third_mirror}/nats-hop-2-14-10:2.14.10-alpine"
         )
-        for args in ((), ("--set", "a2aBus=null")):
+        # The key absent while a2aBus.images is set is what `helm upgrade
+        # --reuse-values` from a release before hopImages renders: the old
+        # values carry a2aBus.images and no hopImages, and helm doesn't merge
+        # the new chart's values.yaml in. a2aBus=null is a release before a2aBus.
+        for args in ((), ("--set", "a2aBus.hopImages=null"), ("--set", "a2aBus=null")):
             with self.subTest(args=args):
                 env = self._operator_env(_render_chart(*args, "--set", f"global.thirdPartyImageRegistry={third_mirror}"))
                 self.assertEqual(env["A2A_NATS_HOP_IMAGES"], want)
