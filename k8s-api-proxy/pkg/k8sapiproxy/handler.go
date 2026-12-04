@@ -69,6 +69,9 @@ type Config struct {
 	// Holds refuses every request to a cluster spec.hold names, at the same point;
 	// nil holds nothing.
 	Holds *Holds
+	// Streams tracks the long-running requests the handler forwards, by caller, so the
+	// embedder can end those of a caller it revokes (Streams.Close); nil tracks none.
+	Streams *Streams
 	// Authorize decides whether an authenticated caller may make this request, for a rule
 	// the embedder owns, such as one that binds a caller to the clusters it may reach. It
 	// runs on every request that names a cluster and classifies as an API request: after
@@ -193,6 +196,8 @@ type handler struct {
 	slots chan struct{}
 	// callers counts each limited caller's open requests; nil when Config.CallerLimits is.
 	callers *callerLimiter
+	// streams is Config.Streams.
+	streams *Streams
 }
 
 // NewHandler returns an http.Handler that authenticates the caller, resolves the target
@@ -268,6 +273,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 		factory:          NewRequestInfoFactory(),
 		slots:            slots,
 		callers:          newCallerLimiter(cfg.CallerLimits, cfg.MaxInFlight, logger),
+		streams:          cfg.Streams,
 		proxy: &httputil.ReverseProxy{
 			// Rewrite rather than Director: the reverse proxy then also drops the caller's
 			// Forwarded, X-Forwarded-For, X-Forwarded-Host and X-Forwarded-Proto headers. The
@@ -482,6 +488,16 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	} else {
 		h.metrics.addLongRunning(1)
 		defer h.metrics.addLongRunning(-1)
+		streamCtx, untrack := h.streams.track(out.Context(), caller)
+		defer untrack()
+		// Deferred after untrack, so it runs first: a stream Streams.Close ended says so in
+		// its audit event, whatever outcome the reverse proxy left there.
+		defer func() {
+			if errors.Is(context.Cause(streamCtx), ErrStreamClosed) {
+				ev.Err = ErrStreamClosed
+			}
+		}()
+		out = out.WithContext(streamCtx)
 	}
 
 	sanitizeRequestHeaders(out.Header, h.extraHeaders, h.policy.permitsUpgrade(info))

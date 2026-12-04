@@ -384,6 +384,20 @@ others. The two per-caller flags stay the limits of a caller it does not answer 
 `MaxInFlight` or `MaxLongRunning` it returns as zero takes the flag's value, and a negative one is
 no limit for that caller whatever the flag says. Its key and group fields are used as returned.
 
+`Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
+`NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
+caller: a `watch`, a log follow, and an `exec`, `attach` or `port-forward` stream. A caller is
+authenticated once, when its request arrives, so a stream opened before the caller lost access
+otherwise runs until it ends by itself. `Streams.Close(match)` ends every tracked stream whose
+caller `match` reports true. A watch or log follow stops at the upstream, and an upgraded connection
+is closed. The audit event of each stream it ends carries `k8sapiproxy.ErrStreamClosed` as its
+error. Requests that aren't long-running are never tracked. Nil tracks nothing, which is what the
+stock binary does.
+
+`Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`,
+for example one reusing a metric name the server exports.
+
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
 way is held to its pod like any other TokenReview caller, so the proxy's ServiceAccount needs `get`
@@ -720,6 +734,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `k8sapiproxy.Streams`, `Metrics.Register` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.
