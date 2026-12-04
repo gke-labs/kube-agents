@@ -2277,5 +2277,185 @@ class DiagnosisInsightTest(unittest.TestCase):
         self.assertEqual(len(extracted), 1)
         self.assertEqual(extracted[0]["node_pools"], ["gpu-pool"])
 
+
+class NodePoolReadinessTest(unittest.TestCase):
+    def test_evaluate_node_pool_readiness_attributes_structured_and_text_findings_per_pool(self):
+        pools = [
+            {"name": "pool-1", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "pool-10", "version": "1.32.1-gke.1000", "parsed": (1, 32, 1, 1000)},
+            {"name": "gpu-pool", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "ccc-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "gpu-driver",
+                    "entry": 18,
+                    "pool": "pool gpu-pool",
+                    "text": "Deployment ml/trainer: CUDA 12.4 above pool gpu-pool target driver",
+                },
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "pools": [{"pool": "pool-1", "max_surge": 1}],
+                    "text": "regional CPUS short on pool-1",
+                },
+            ],
+            "risks": [
+                {
+                    "rule": "compute-class-pool-taint",
+                    "entry": 12,
+                    "pool": "ccc-pool",
+                    "text": "pool ccc-pool (1.34 -> 1.35): carries label cloud.google.com/compute-class=general-ccc",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "pools_crossing": ["pool-10"],
+                    "text": "Deployment app/w: selects on label dropped on pool-10",
+                },
+            ],
+            "unknown": [
+                {
+                    "rule": "cgroup-v2-runtime",
+                    "entry": 14,
+                    "can_block": False,
+                    "reason": "pool-10 carries no effectiveCgroupMode",
+                    "text": "cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode",
+                }
+            ],
+            "notes": [
+                "cgroup-v2-runtime: pool-10 already on cgroup v2",
+            ],
+        }
+        rows = r.evaluate_node_pool_readiness(pools, skew, rules)
+        by_name = {row["name"]: row for row in rows}
+        self.assertEqual(list(by_name), ["pool-1", "pool-10", "gpu-pool", "ccc-pool"])
+
+        # pool-1 gets its surge-capacity blocker and does NOT match pool-10's text notes/unknowns.
+        self.assertEqual(by_name["pool-1"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["pool-1"]["blocking"]], ["surge-capacity"])
+        self.assertEqual(by_name["pool-1"]["risks"], [])
+        self.assertEqual(by_name["pool-1"]["notes"], [])
+
+        # pool-10 is 3 minors behind 1.35 (skew blocks), gets removed-node-label risk, and token-bounded pool-10 note/unknown.
+        self.assertEqual(by_name["pool-10"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual(by_name["pool-10"]["skew"]["verdict"], r.SKEW_BLOCKS)
+        self.assertEqual([ri["rule"] for ri in by_name["pool-10"]["risks"]], ["removed-node-label"])
+        self.assertEqual(len(by_name["pool-10"]["unknown"]), 1)
+        self.assertEqual(by_name["pool-10"]["notes"], ["cgroup-v2-runtime: pool-10 already on cgroup v2"])
+        self.assertIn("cgroup-v2-runtime: pool-10 carries no effectiveCgroupMode", by_name["pool-10"]["note"])
+
+        # gpu-pool normalizes "pool gpu-pool" -> "gpu-pool" and is blocked.
+        self.assertEqual(by_name["gpu-pool"]["status"], r.READINESS_BLOCKED)
+        self.assertEqual([b["rule"] for b in by_name["gpu-pool"]["blocking"]], ["gpu-driver"])
+
+        # ccc-pool has only a risk and is ready.
+        self.assertEqual(by_name["ccc-pool"]["status"], r.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_name["ccc-pool"]["risks"]], ["compute-class-pool-taint"])
+
+    def test_unhyphenated_pool_names_do_not_match_common_english_words_in_cluster_notes(self):
+        pools = [
+            {"name": "default", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "nodes", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+            {"name": "v2", "version": "1.35.8-gke.1796000", "parsed": (1, 35, 8, 1796000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [],
+            "risks": [],
+            "unknown": [
+                {
+                    "rule": "orphan-node-objects",
+                    "entry": 22,
+                    "can_block": True,
+                    "reason": "the nodes read failed (forbidden), so no Node could be checked",
+                    "text": "orphan-node-objects: the nodes read failed (forbidden), so no Node could be checked",
+                }
+            ],
+            "notes": [
+                "changed-defaults: gitRepo volume is disabled by default in 1.33",
+                "orphan-node-objects: 0 orphan Node(s) (3 nodes, 3 instances in the project)",
+                "cgroup-v2-runtime: every pool already on cgroup v2",
+                "container-runtime: pool default (cos_containerd) runs containerd 2",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        self.assertEqual(rows["nodes"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["nodes"]["unknown"], [])
+        self.assertEqual(rows["nodes"]["notes"], [])
+        self.assertEqual(rows["v2"]["notes"], [])
+        # Pool "default" matches only the note that explicitly says "pool default", not "disabled by default".
+        self.assertEqual(rows["default"]["notes"], ["container-runtime: pool default (cos_containerd) runs containerd 2"])
+
+    def test_multi_pool_lists_match_every_unhyphenated_pool_and_explicit_none_pool_stays_cluster_scoped(self):
+        pools = [
+            {"name": "alpha", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "beta", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+            {"name": "default-pool", "version": "1.34.13-gke.1051000", "parsed": (1, 34, 13, 1051000)},
+        ]
+        target = (1, 35, 8, 1796000)
+        skew = r.evaluate_skew(target, pools, autopilot=False)
+        rules = {
+            "blocking": [
+                {
+                    "rule": "cluster-status-age",
+                    "entry": 23,
+                    "pool": None,
+                    "text": "cluster prod is DEGRADED with no RUNNING operation (newest operation: op-1 (UPGRADE_NODES on default-pool, DONE, started 2026-09-14T14:00:00Z))",
+                },
+                {
+                    "rule": "lb-connection-draining",
+                    "entry": 25,
+                    "pools": [],
+                    "text": "backendService bs-1 (connectionDraining.drainingTimeoutSec=0) backs NEG neg-1 of Service prod/default-pool",
+                },
+            ],
+            "risks": [
+                {
+                    "rule": "retired-registry",
+                    "entry": 11,
+                    "pools_below_target": [],
+                    "text": "Deployment prod/default-pool pulls k8s.gcr.io/pause:3.6",
+                },
+            ],
+            "unknown": [
+                {
+                    "rule": "surge-capacity",
+                    "entry": 2,
+                    "can_block": True,
+                    "reason": "pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                    "text": "surge-capacity: pod range headroom for the surge node(s) of pool(s) alpha (maxSurge 1), beta (maxSurge 2): nodes not read (timeout), so the free blocks were not counted",
+                },
+                {
+                    "rule": "removed-node-label",
+                    "entry": 12,
+                    "can_block": True,
+                    "reason": "Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                    "text": "removed-node-label: Deployment app/w: selects on beta.kubernetes.io/os=linux (nodeSelector), dropped at 1.24; the version of pool(s) alpha, beta did not parse, so whether they cross the drop in this upgrade is unknown",
+                },
+            ],
+            "notes": [
+                "node-image-coupled-agent: DaemonSet kube-system/agent: pool(s) alpha, beta are below the target and get a new node image in this upgrade",
+            ],
+        }
+        rows = {row["name"]: row for row in r.evaluate_node_pool_readiness(pools, skew, rules)}
+        for name in ("alpha", "beta"):
+            self.assertEqual(rows[name]["status"], r.READINESS_UNKNOWN)
+            self.assertEqual([u["rule"] for u in rows[name]["unknown"]], ["surge-capacity", "removed-node-label"])
+            self.assertEqual(len(rows[name]["notes"]), 1)
+        # Cluster-scoped findings with `"pool": None` or an empty structured pool list (`"pools": []`, `"pools_below_target": []`) are not attributed to default-pool despite its name appearing in `text`.
+        self.assertEqual(rows["default-pool"]["status"], r.READINESS_READY)
+        self.assertEqual(rows["default-pool"]["blocking"], [])
+        self.assertEqual(rows["default-pool"]["risks"], [])
+
+    def test_check_compute_class_pool_taint_is_exported_and_registered(self):
+        self.assertIs(r.check_compute_class_pool_taint, r.compute_class_pool_taint.check_compute_class_pool_taint)
+        self.assertIn(r.compute_class_pool_taint, r.EXTRA_RULES)
+
+
 if __name__ == "__main__":
     unittest.main()
