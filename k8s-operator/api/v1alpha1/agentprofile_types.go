@@ -101,11 +101,13 @@ type AgentProfileSpec struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 
 	// Delegates lets this profile's tasks hand tasks on to other profiles.
-	// The gateway refuses a delegation from a task of a profile without it.
-	// Profile workers have no delegate tool yet (the pool sets
-	// A2A_DELEGATE_TOOL=off); when they do, it will be offered only with
-	// this set. A child it starts is held to the gateway's delegation checks
-	// (tier, scope, chain, the target's allow-lists) whatever this says.
+	// With it set, the profile's worker offers each task a delegate tool,
+	// and a task that delegates stays open until its children report back
+	// (or its deadline nears), then answers from their reports. A task that
+	// is itself a delegated child gets no tool. The gateway refuses a
+	// delegation from a task of a profile without it, and a child it starts
+	// is held to the gateway's delegation checks (tier, scope, chain, the
+	// target's allow-lists) whatever this says.
 	// +optional
 	Delegates bool `json:"delegates,omitempty"`
 
@@ -276,22 +278,27 @@ type AgentProfileHarness struct {
 	// +optional
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 
-	// Type is the harness the worker image runs. Absent is claude-code. The
-	// operator passes it to the worker as A2A_HARNESS, which the worker
-	// adapter's harness selector reads to pick its stream driver, argv and
-	// env, and persona adapter. It is passed only when set, so a profile that
-	// leaves it out renders as it did before the field existed. It is pod
-	// configuration only: it is not on the profile's card, and no bus
-	// subject or permission depends on it. claude-code is the only value
-	// accepted today.
-	// +kubebuilder:validation:Enum=claude-code
+	// Type is the harness the worker image runs. Absent is core-agent, the
+	// harness the worker image carries. The operator passes it to the worker
+	// as A2A_HARNESS, which the worker adapter's harness selector reads to
+	// pick its stream driver, argv and env, and persona adapter. It is passed
+	// only when set. It is pod configuration only: it is not on the profile's
+	// card, and no bus subject or permission depends on it. claude-code is
+	// still accepted so an existing profile validates, but the worker image no
+	// longer carries it, and the operator refuses such a profile with a
+	// condition.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
 }
 
 // AgentProfileHarnessClaudeCode is the AgentProfile harness type for Claude
-// Code, and what an absent type means.
+// Code, which the worker image no longer carries.
 const AgentProfileHarnessClaudeCode = "claude-code"
+
+// AgentProfileHarnessCoreAgent is the AgentProfile harness type for
+// core-agent, and what an absent type means.
+const AgentProfileHarnessCoreAgent = "core-agent"
 
 // AgentProfileBus holds the profile's blackboard grants, written without the
 // a2a.topics. prefix.

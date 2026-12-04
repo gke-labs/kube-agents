@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -423,5 +425,37 @@ func TestKnownBackendNameFollowsTheArmTable(t *testing.T) {
 		if knownBackendName(name) {
 			t.Errorf("knownBackendName(%q) = true", name)
 		}
+	}
+}
+
+// shortcutObservingAdapter takes a shortcut's verdict apart
+// (ShortcutVerifiedObserver) and records it as "messageID/shortcutID:verified".
+type shortcutObservingAdapter struct {
+	*fakeAdapter
+	shortcuts []string
+}
+
+func (a *shortcutObservingAdapter) ShortcutVerified(_, messageID, shortcutID string, verified bool) {
+	a.shortcuts = append(a.shortcuts, fmt.Sprintf("%s/%s:%t", messageID, shortcutID, verified))
+}
+
+// A shortcut's verdict reaches a backend that takes it apart on that call
+// and no other, and a backend that does not as any turn's verdict.
+func TestAShortcutsVerdictIsRoutedApartWhereTheBackendTakesIt(t *testing.T) {
+	plain := newFakeAdapter()
+	apart := &shortcutObservingAdapter{fakeAdapter: newFakeAdapter()}
+	m := newTestMux(t, map[string]Adapter{"discord": plain, "console": apart})
+	g := &Gateway{adapter: &sideDoorAdapter{primary: m}}
+	g.observeInboundVerified(InboundMessage{Conversation: "console:tab-1", MessageID: "m1", Shortcut: true, ShortcutID: "use-1"}, true)
+	g.observeInboundVerified(InboundMessage{Conversation: "console:tab-1", MessageID: "m2"}, false)
+	g.observeInboundVerified(InboundMessage{Conversation: "discord:g1/c1", MessageID: "m3", Shortcut: true}, true)
+	if got, want := apart.shortcuts, []string{"m1/use-1:true"}; !slices.Equal(got, want) {
+		t.Errorf("shortcut verdicts on the backend that takes them apart: %v, want %v", got, want)
+	}
+	if got, want := apart.verifiedCalls(), []string{"m2:false"}; !slices.Equal(got, want) {
+		t.Errorf("other verdicts on that backend: %v, want %v", got, want)
+	}
+	if got, want := plain.verifiedCalls(), []string{"m3:true"}; !slices.Equal(got, want) {
+		t.Errorf("verdicts on the backend that does not: %v, want %v", got, want)
 	}
 }

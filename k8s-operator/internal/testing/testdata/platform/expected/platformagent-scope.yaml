@@ -83,7 +83,6 @@ rules:
       - limitranges
       - configmaps
       - serviceaccounts
-      - secrets
     verbs:
       - get
       - list
@@ -2507,6 +2506,9 @@ spec:
             - mountPath: /etc/a2a-nats-ca
               name: a2a-nats-ca
               readOnly: true
+            - mountPath: /etc/kube-agents/schedule-destinations
+              name: schedule-destinations
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -2804,6 +2806,11 @@ spec:
             name: platformagent-chat-home
             optional: true
           name: chat-home
+        - configMap:
+            defaultMode: 292
+            name: platformagent-schedule-destinations
+            optional: true
+          name: schedule-destinations
         - name: a2a-bus-token
           projected:
             sources:
@@ -3155,6 +3162,28 @@ metadata:
 ---
 apiVersion: v1
 data:
+  session-signing-public: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+  session-signing-seed: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: session-signing-key
+  name: platformagent-a2a-session-signing-key
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
   ca.crt: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
   ca.key: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
 kind: Secret
@@ -3249,7 +3278,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "a061086025c30f47",
+      "version": "353759f5ca286257",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3305,6 +3334,24 @@ data:
             "subscribe": [
               "a2a.topics.>",
               "_INBOX.provision.>"
+            ]
+          }
+        },
+        {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-kv-compact",
+          "user": "kv-compact",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "$JS.API.STREAM.INFO.KV_session-state",
+              "$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+              "$JS.API.CONSUMER.DELETE.KV_session-state.*",
+              "$JS.FC.KV_session-state.>",
+              "$JS.API.STREAM.PURGE.KV_session-state",
+              "_INBOX.kv-compact.>"
+            ],
+            "subscribe": [
+              "_INBOX.kv-compact.>"
             ]
           }
         },
@@ -3484,7 +3531,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: a061086025c30f47
+    kubeagents.x-k8s.io/a2a-authmap-version: 353759f5ca286257
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -3530,6 +3577,25 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
   name: platformagent-a2a-provision
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: kv-compact
+  name: platformagent-a2a-kv-compact
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -5187,6 +5253,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: kv-compact
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: bus-migration
         - podSelector:
             matchLabels:
@@ -5819,7 +5889,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "40"
+    pods: "41"
 status: {}
 ---
 apiVersion: v1
@@ -6204,6 +6274,27 @@ metadata:
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: gateway
   name: platformagent-chat-home
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+---
+apiVersion: v1
+data:
+  destinations.json: "{}"
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: a2a-next
+    kubeagents.x-k8s.io/a2a-component: gateway
+  name: platformagent-schedule-destinations
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1

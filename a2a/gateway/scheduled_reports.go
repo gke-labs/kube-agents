@@ -227,9 +227,8 @@ type homePost struct {
 // homeReporter posts a report to the install's home channel through the
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
-// text there. thread is "" for a new message; one thread per schedule per UTC
-// day (the design's SCHEDULE_THREADS) passes the day's thread here in a
-// later change.
+// text there. thread is "" for a new message, or the schedule's thread for
+// the UTC day (postScheduledReport, schedule_threads.go).
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
@@ -387,7 +386,8 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	// Into the schedule's thread for the UTC day, or a new one
 	// (schedule_threads.go).
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	post, postErr := g.postScheduledReport(postCtx, reporter, home, report)
+	canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
+	post, postErr := g.postScheduledReport(postCtx, reporter, home, report, canWait)
 	cancel()
 	report.Attempts++
 	report.PostStartedAt = time.Time{}
@@ -626,10 +626,54 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 		if r.Error != "" {
 			return homePost{}, errors.New(r.Error)
 		}
+		n.keepHomeReport(home, r, text)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
 	case <-ctx.Done():
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
 	}
+}
+
+// keepHomeReport keeps a scheduled report that landed for the reply under it,
+// as the notify route keeps a card's report (reply, Report): under the thread
+// it landed in, with no root, for the next human turn that opens a task there
+// to carry once as a pushedReport part. A reply in the thread names no task, so
+// the thread's key is what finds it. Which executor reads the part is the
+// route's business (the hermes-bridge frames it; spec-chatops-gateway.md).
+func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
+	if r.MessageID == "" {
+		return
+	}
+	conversation := n.homeThreadConversation(home, r.ThreadID)
+	if conversation == "" || !lib.ThreadKeyedConversation(conversation) {
+		return
+	}
+	if keeper, ok := n.conv.(notifyReportKeeper); ok {
+		keeper.KeepReport(conversation, "", text)
+	}
+}
+
+// homeThreadConversation is the session key a reply in the home thread a post
+// landed in arrives under (landed: the poster's thread), or "" when there is
+// none to name. On Teams the poster answers a channel post with the thread's
+// conversation id (teamsNotifyLanded: the channel and ";messageid=" the root),
+// which is the key a reply there joins; a chat with no threads keeps nothing.
+func (n *Notifier) homeThreadConversation(home, landed string) string {
+	if home == "" || landed == "" {
+		return ""
+	}
+	switch n.backend {
+	case lib.NotifyPlatformSlack:
+		return slackConversationID("", home, landed)
+	case lib.NotifyPlatformGchat:
+		// A threaded space's reply key. An unthreaded space or a group chat
+		// has no thread to reply in, so a report kept here is never taken.
+		return gchatConversationID(home, landed, sessionKindGroup)
+	case lib.NotifyPlatformTeams:
+		if teamsThreadInHome(landed, home) && landed != home {
+			return teamsConversationID(landed)
+		}
+	}
+	return ""
 }
 
 // errPostOutcomeUnknown is postHomeReport's answer when it stopped waiting:

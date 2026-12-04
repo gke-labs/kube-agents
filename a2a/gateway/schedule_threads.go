@@ -76,7 +76,11 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // can't be read or kept costs the thread, never the report: it posts as a
 // new message. The thread's reads spend at most scheduleThreadShare of the
 // post's time, and its writes after the post run in scheduledKVReserve.
-func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport) (homePost, error) {
+//
+// canWait says whether the run's terminal can come back for another try. A
+// run that finds another's live claim on the day waits for it only then;
+// one that can't come back posts as a new message past the claim.
+func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport, canWait bool) (homePost, error) {
 	key := scheduleThreadKey(report.JobKey, report.FinishedAt)
 	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "threadKey", key}
 
@@ -84,18 +88,30 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 	thread, rev, owned, err := g.dayThread(lookupCtx, g.threadStore(lookupCtx), key, report.TaskID)
 	cancel()
 	if errors.Is(err, errThreadClaimBusy) {
-		return homePost{}, fmt.Errorf("%s: %w", key, err)
+		if canWait {
+			return homePost{}, fmt.Errorf("%s: %w", key, err)
+		}
+		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
+		post, err := reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		if err != nil {
+			return post, err
+		}
+		// Kept against the message it landed as, as every other post is.
+		g.keepIncident(ctx, post, report, logArgs)
+		return post, nil
 	}
 	if ctx.Err() != nil {
 		// The thread's reads used the post's time and nothing was queued:
 		// a failed post, tried again, and never one whose outcome is unknown.
 		return homePost{}, fmt.Errorf("the day's thread on %s was not read in time: %w", key, ctx.Err())
 	}
-	// The writes after the post, bounded so the post's outcome is still
-	// recorded inside scheduledPostStale.
-	writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), scheduledKVReserve/2)
-	defer cancelWrite()
-	threads := g.threadStore(writeCtx)
+	// The writes after the post, each bounded from when it starts, after the
+	// post returned, so a slow post never spends their time and the post's
+	// outcome is still recorded inside scheduledPostStale.
+	afterPost := func() (scheduledStore, context.CancelFunc) {
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scheduledKVReserve/2)
+		return g.threadStore(writeCtx), cancel
+	}
 
 	var post homePost
 	switch {
@@ -110,7 +126,9 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
 			if post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat); err == nil {
+				threads, done := afterPost()
 				g.keepDayThread(threads, key, post, rev, logArgs)
+				done()
 			}
 		}
 	case owned:
@@ -120,13 +138,17 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			// It may yet land: the claim stays, and goes stale.
 		case err != nil:
 			// Unclaimed, so the day's next report opens the thread.
+			threads, done := afterPost()
 			if derr := threads.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 				return kv.Delete(ctx, key, jetstream.LastRevision(rev))
 			}); derr != nil {
 				g.log.Warn("schedule thread claim not released", append(logArgs, "err", derr)...)
 			}
+			done()
 		default:
+			threads, done := afterPost()
 			g.keepDayThread(threads, key, post, rev, logArgs)
+			done()
 		}
 	default:
 		// A thread in another channel: the home channel changed today. A

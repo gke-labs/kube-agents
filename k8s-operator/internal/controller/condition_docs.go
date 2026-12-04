@@ -28,7 +28,8 @@ type conditionDoc struct {
 // degradedConditionReasons are the reasons the Degraded condition carries,
 // for its row, in the order updateStatusReady ranks them. A parked pass reads
 // this order (degradedRanksAbove) when following poller-owned Degraded reasons
-// (A2ABusStreamsMissing and SlackConnectionFailed), so a new reason goes where
+// (A2ABusStreamsMissing, SlackConnectionFailed and
+// A2ABusServerOutsideMetaGroup), so a new reason goes where
 // the chain puts it. Listed by constant, so a renamed reason fails to compile;
 // a new reason has to be added here by hand (the writer passes it as a value,
 // which the completeness test cannot follow).
@@ -39,6 +40,7 @@ var degradedConditionReasons = []string{
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,
+	conditionReasonA2ABusServerOutsideMetaGroup,
 	conditionReasonInvalidCredentialProxyResources,
 	conditionReasonInvalidAgentAPIAuthResources,
 	conditionReasonInvalidShellSandboxResources,
@@ -71,9 +73,14 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each.",
 	},
 	{
+		Type:    a2aConsoleCondition,
+		Written: "While the PlatformAgent carries kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted",
+		Meaning: "`status: False`, `Reason: NetworkPolicyNotEnforced`, with a Warning event: the A2A console requires NetworkPolicy enforcement, so the operator runs no `<agent>-a2a-console`. Removed once the annotation is gone: the cluster enforces NetworkPolicy and the installer has run again, or, on a direct Helm install that set it, it is removed from `platformAgent.annotations`.",
+	},
+	{
 		Type:    sessionHarnessCondition,
 		Written: "While spec.harness.sessionWorker.type names a harness this operator doesn't render",
-		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `claude-code`. Removed once the value is supported or unset.",
+		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",
 	},
 	{
 		Type:    dispatcherCeilingCondition,
@@ -126,6 +133,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the streams and KV buckets the provisioning Job creates are still on the bus, read every five minutes from the bus's metrics exporter on port 7777. `True`, `AllPresent`: every one was seen. `False`, `StreamsMissing`: three polls in a row found the ones the message names missing, and the operator deletes the completed provisioning Job so it runs again and recreates them (`Reprovisioning` while it runs); once `TASKS` is back after a loss, however it came back, the operator restarts the A2A gateway and the agent pod whose client container has been running since before the loss, because their `TASKS` consumers don't come back on their own (`A2ABusClientsRestarted`); one that started since binds by itself, and a restart that fails is retried on every poll, with `Reprovisioning` saying so. A loss of `TASKS` counts once three polls in a row saw it, or once the operator re-runs the Job while it's missing. It's kept in the `kubeagents.x-k8s.io/a2a-bus-tasks-lost` annotation, so removing the re-run record doesn't clear an owed restart; removing that annotation does. Re-runs are at most one per 15 minutes and three per 6 hours, recorded in the `kubeagents.x-k8s.io/a2a-bus-reprovision` annotation. A re-run that completed without bringing some of them back stops the re-runs for exactly those names (`ReprovisionDidNotRestore`), each lifted on its own once seen back or all of them when the annotation is removed. A loss of any other stream is still confirmed and re-run while a stop holds, and its message names the stopped ones. A failed Job is not re-run. While `False`, `Degraded` reads `A2ABusStreamsMissing`. `Unknown`, `DetectionUnavailable`: the bus runs without its exporter ([`A2A_NATS_EXPORTER_IMAGE`](/kube-agents/deploy/docker-images/)). `Unknown`, `ExporterUnreachable`: three polls in a row had no usable answer. No verdict is taken while the bus rolls, converts or provisions, and the condition keeps its last one meanwhile, however long that lasts; the bus's own conditions report the rollout.",
 	},
 	{
+		Type:    busMetaCurrentConditionType,
+		Written: "Once `BusProvisioned` is True on a bus of more than one server, by the five-minute bus poll while the bus is settled (no roll, conversion or provisioning Job running). Removed on a one-server bus, and while the operator doesn't know its own namespace and service account (it then can't reach the servers)",
+		Meaning: "Whether every bus server is in the JetStream meta group, read from each server's `/jsz` on its monitor port (with or without the metrics exporter). `True`, `AllCurrent`: the servers agree on a meta leader that lists every other server as current. `False`, `ServerOutsideMetaGroup`: a server has been outside the meta group for at least 5 minutes, either not listed as current by the leader the others agree on, or with no leader agreed at all. For one stray, the other servers still hold every stream's quorum, so the bus serves but one more server down stops it, and the message names the server, the leader, since when, and the `kubectl delete pod` that usually brings it back. With more than one server outside under an agreed leader, it says to leave the pods as they are. With no leader agreed, the message says the bus can't place or change streams and that it isn't one stray to restart. `Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`; `Ready` doesn't. `True`, `NoneOutsideLong`: a server named earlier has rejoined while another has been outside less than 5 minutes. A healthy server is listed current within seconds of its pod turning Ready, so one still outside after 5 minutes is stuck, not slow. A poll that can't read a server leaves the condition and the clock as they stand; a server not running (usually one being restarted) restarts the clock. A server the condition already names stays named while it's still outside, across an operator restart or a roll, from the time kept in the `kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. `A2ABusMetaGroup` is the provisioning Job's own check and is separate.",
+	},
+	{
 		Type:    a2aVerifierConditionType,
 		Written: "While the capability verifier's Deployment exists and has no ready replica. A pass that cannot read the Deployment leaves it as it stands",
 		Meaning: "`status: False`, `Reason: VerifierNotReady`. A capability check that gets no answer is refused, so every submission is refused terminally while this holds. The CR stays `Ready`: the verifier is on the request path, not the readiness path. Check the `<agent>-a2a-verifier` Deployment's pods and their logs, including the previous container's: a verifier that cannot bind its capability bucket exits, and its log says why. Removed once a replica is ready.",
@@ -167,7 +179,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    homeChannelUnsetConditionType,
-		Written: "While the A2A gateway holds a chat backend whose `homeChannel` is empty (Google Chat, Slack, or Microsoft Teams with the operator's `A2A_TEAMS_BACKEND` switch on, any of them) and no learned channel or space is admitted for it",
+		Written: "While the A2A gateway holds a chat backend whose `homeChannel` is empty (Google Chat, Slack, or Microsoft Teams when the gateway serves it under `spec.integration.teams.backend`, any of them) and no learned channel or space is admitted for it",
 		Meaning: "`status: True`, `Reason: NoHomeChannel`. Conversation replies still arrive. When another platform has a home channel, proactive posts go there meanwhile (Chat's first, then Slack's, then Teams'). When no platform has one, the gateway refuses them and keeps them for one digest once a channel is set. The message names each platform; the `install.env` key beside the field only for the platforms the installer configures. Not `Degraded`; `Ready` is unaffected. Written and cleared on a pass that ends `Ready` or `Provisioning`, and on one that renders the A2A stack and then parks `Degraded` (`ShellSandboxKeysMissing`, `A2AProvisionFailed`); a refusal that returns before the render leaves it as it stands. Set `homeChannel`, or under `homeChannelPolicy` `auto` mention the agent in a channel or a space, or on Slack pick one on the Home tab ([`spec.integration`](#specintegration) has the admission rule).",
 	},
 	{
@@ -177,8 +189,8 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    noChatPlatformConditionType,
-		Written: "While neither Google Chat nor Slack is enabled, and the gateway's Microsoft Teams backend is not armed",
-		Meaning: "`status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`, or `spec.integration.teams` on an operator running with `A2A_TEAMS_BACKEND=true`) to clear it.",
+		Written: "While neither Google Chat nor Slack is enabled, and the gateway does not serve Microsoft Teams (`spec.integration.teams.backend`)",
+		Meaning: "`status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the A2A console's chat pane (on an install that enforces NetworkPolicy), or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`, or `spec.integration.teams` with `enabled: true`, unless `backend` is `hermes` or the operator's `A2A_TEAMS_BACKEND=false` applies) to clear it.",
 	},
 	{
 		Type:    shellSandboxImagePinnedConditionType,

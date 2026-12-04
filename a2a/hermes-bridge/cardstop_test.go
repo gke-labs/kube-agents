@@ -501,7 +501,7 @@ func TestCardStopResult_IsBounded(t *testing.T) {
 			PriorStatus string `json:"prior_status"`
 		}{ID: "t", Title: long, PriorStatus: "running"})
 	}
-	got := cardStopResult(&r)
+	got := cardStopResult(&r, nil)
 	if len(got.Stopped) != cardStopListMax || !got.ListsCut || got.Truncated {
 		t.Fatalf("result = %d stopped, listsCut %v, truncated %v; want %d, true, false",
 			len(got.Stopped), got.ListsCut, got.Truncated, cardStopListMax)
@@ -722,5 +722,76 @@ func TestCardStop_AClosingBridgeStartsNoStop(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	if n := len(store.seen()); n != 0 {
 		t.Fatalf("session-kv requests = %d, want 0: no stop starts once the bridge is closing", n)
+	}
+}
+
+// The in-turn card wait's cancel (finalizeWaitCanceled) passes the run's
+// seen values: a stopped card whose title names one reaches the canceled
+// terminal with the value redacted.
+func TestAWaitCanceledResultScrubsWithTheRunsSeenValues(t *testing.T) {
+	_, url := startServer(t)
+	store := newStopStore(t, http.StatusOK, `{"session_id":"x","board":true,`+
+		`"stopped":[{"id":"t_1","title":"Check nodes for `+seenValue+`","prior_status":"running"}],"settled":[],"failed":[]}`)
+	b := startAPIBridge(t, url, newAPIStub(t, nil), withStore(store))
+	sessionID := "a2a-ctx-wait-cancel"
+	run := &taskRun{
+		origin: &lib.Envelope{TaskID: "task-wait-cancel", ContextID: "ctx-wait-cancel", CorrelationID: "corr-wait-cancel"},
+		state:  stateRunning,
+	}
+	act := newSessionActivityState(sessionID, false)
+	act.secrets.Add(seenValue)
+	run.act.Store(act)
+	run.canceled.Store(true)
+	// No activity publisher runs for this hand-built state; mark it joined so
+	// the terminal's waitActivity doesn't wait out activityPublishTimeout.
+	close(act.done)
+	b.finalizeWaitCanceled(run, context.Background(), context.Canceled, 1, sessionID, true)
+	events := replayEvents(t, url, "task-wait-cancel")
+	var sawCard bool
+	for _, env := range events {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "t_1") {
+			sawCard = true
+		}
+		if strings.Contains(string(raw), seenValue[:7]) {
+			t.Errorf("a published event carries the seen value: %s", raw)
+		}
+	}
+	if !sawCard {
+		t.Fatalf("no published event names the stopped card; %d events", len(events))
+	}
+}
+
+// On an eval install (Config.InjectRoute) a card stop on an inject
+// conversation names that conversation to session-kv, as the bridge records
+// a route for it: session-kv seeds the stop with the conversation's cards
+// that have no session by it. Without the flag it names none, as for any
+// conversation the notify route doesn't serve.
+func TestCardStop_NamesTheInjectConversationOnlyWhenArmed(t *testing.T) {
+	for _, armed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("armed=%v", armed), func(t *testing.T) {
+			_, url := startServer(t)
+			store := newStopStore(t, http.StatusOK, stopAnswer)
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) {
+				withStore(store)(c)
+				c.InjectRoute = armed
+			})
+			c := gatewayClient(t, url)
+
+			submitCardStop(t, c, "task-stop", "ctx-stop", "inject:eval-1", nil)
+			waitTerminal(t, c, "task-stop")
+			want := ""
+			if armed {
+				want = "inject:eval-1"
+			}
+			posts := store.seen()
+			if len(posts) != 1 || posts[0].body.Conversation != want {
+				t.Fatalf("session-kv requests = %+v, want one naming conversation %q", posts, want)
+			}
+		})
 	}
 }

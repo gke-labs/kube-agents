@@ -187,6 +187,10 @@ check_base_image envoy deploy/docker/Dockerfile ENVOY_IMAGE ENVOY_VERSION
 check_base_image golang deploy/docker/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image golang deploy/kube-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static deploy/kube-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
+# The stock proxy image is built and published but no install pulls it, so it has
+# no first-party inventory entry (nothing should mirror it); its bases are held here.
+check_base_image golang deploy/k8s-api-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static deploy/k8s-api-proxy/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
@@ -350,6 +354,7 @@ check_go_directive() {
 
 check_go_directive deploy/docker/Dockerfile GOLANG_VERSION
 check_go_directive deploy/kube-proxy/Dockerfile GOLANG_VERSION kube-proxy/go.mod
+check_go_directive deploy/k8s-api-proxy/Dockerfile GOLANG_VERSION k8s-api-proxy/go.mod
 check_go_directive k8s-operator/Dockerfile GOLANG_VERSION
 check_go_directive a2a/Dockerfile.authcallout GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
@@ -537,18 +542,19 @@ bus_image_env_refs() {
   image_env_refs "$BUS_IMAGE_ENV_NAME_RE" | sort -u
 }
 
-# Split a reference into repository and tag. The digest, if any, goes first;
-# the tag is then the part after a colon in the final path segment, so a
-# registry port (host:5000/name) is not mistaken for one. ref_pin keeps the
-# digest (tag@sha256:...), because that is the form images.json pins a tag and
-# a digest together with and what the chart's default render must match byte for
-# byte. Three env vars reach that branch: A2A_NATS_IMAGE, A2A_NATS_RELOADER_IMAGE
-# and A2A_NATS_EXPORTER_IMAGE, which the default render carries with their
-# digests (the mirrored render drops them, since `make mirror-images` pushes by
-# tag). images.json pins four more entries as tag@digest — hindsight-api,
-# hindsight-postgresql, busybox and, through tags.env, the Hermes base. busybox
-# and the Hermes base are build-time; the Hindsight pair reaches that branch
-# through the hindsight toggle's default render, digests included.
+# Split a reference into repository and tag. The digest, if any, goes first; the
+# tag is then the part after a colon in the final path segment, so a registry
+# port (host:5000/name) is not mistaken for one. ref_pin keeps the digest
+# (tag@sha256:...), because that is the form images.json pins a tag and a digest
+# together with and what the chart's default render must match byte for byte.
+# Four env vars reach that branch: A2A_NATS_IMAGE, A2A_PROVISION_IMAGE,
+# A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
+# carries with their digests (the mirrored render drops them, since `make
+# mirror-images` pushes by tag). images.json pins four more entries as
+# tag@digest — hindsight-api, hindsight-postgresql, busybox and, through
+# tags.env, the Hermes base. busybox and the Hermes base are build-time; the
+# Hindsight pair reaches that branch through the hindsight toggle's default
+# render, digests included.
 split_ref() {
   local ref=${1%%@*} digest=""
   case "$1" in

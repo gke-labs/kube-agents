@@ -135,7 +135,9 @@ kubectl cost table the shell's admission charges, which the operator passes only
 lowercase word, before either reaches that Pod. The tier also goes, normalised the same way, to
 the A2A gateway, which sets it on the session Pods it starts under the cluster view, since their
 kubectl runs the same admission, and to the credential broker (stateful and exec tiers), whose
-kubectl admission charges profile workers' cluster-wide reads from the same table; it is reserved
+kubectl admission charges the cluster-wide reads of profile workers whose kubectl it runs from the
+same table (a worker routed through kube-proxy runs the admission in its own pod, at the default
+tier: the operator sets the variable on no worker pod); it is reserved
 there, so `spec.deployment.env` cannot pass a raw value through. Literal `HTTP_PROXY`,
 `HTTPS_PROXY`, `NO_PROXY`, `http_proxy`, `https_proxy`, and `no_proxy` entries from
 `spec.deployment.env` (`a2aGatewayProxyEnvNames` in
@@ -270,7 +272,7 @@ caller, `kubeagents-credential-proxy` for the sandbox, `kubeagents-credential-pr
 the gateway, `kubeagents-credential-proxy-watcher` for the gateway's `agent-api-auth` container
 alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go through the
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
-audit-report reader on every install, when Google Chat is enabled, `kubeagents-credential-proxy-a2a-chat`
+audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
 for that receiver, which reaches one route by one method) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`.
@@ -1176,6 +1178,14 @@ runtime's own serialisation. The shell role alone may call it;
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.
+
+### Remote MCP servers
+
+`POST /v1/mcp/<server>` relays one JSON-RPC message to a remote MCP server on the credential
+runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py` names each
+server and the exact tools it may call; each server in the table today is a Google API host. A
+proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
+in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md); nothing of it is built.
 
 ### Chat
 

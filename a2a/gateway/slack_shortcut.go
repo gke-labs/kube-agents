@@ -91,6 +91,11 @@ const (
 	// task starts, so the channel sees who asked: a small line just above the
 	// bot's first reply, the clicker by their Slack name, never a mention.
 	slackShortcutCredit = "%s asked me to look at this" // #nosec G101 -- a message format, not a credential
+
+	// slackShortcutKeyPrefix begins the key a shortcut's waiting entry is
+	// kept under, apart from the typed message it was used on, which the
+	// rest of the key names too; no conversation id begins with it.
+	slackShortcutKeyPrefix = "shortcut\n"
 )
 
 // slackShortcutPlaceholderNames are the names Slack gives a conversation that
@@ -116,6 +121,19 @@ type slackShortcutPayload struct {
 		Name string `json:"name"`
 	} `json:"channel"`
 	Message slackShortcutMessage `json:"message"`
+}
+
+// slackCredit is a verified shortcut's line naming who asked, waiting for
+// its task to start, and the use of the shortcut it is for (the payload's
+// action_ts).
+type slackCredit struct {
+	line string
+	id   string
+}
+
+// slackShortcutKey is the key a shortcut's waiting entry is kept under.
+func slackShortcutKey(conversation, messageID string) string {
+	return slackShortcutKeyPrefix + slackPendingKey(conversation, messageID)
 }
 
 // slackShortcutMessage is the message the shortcut was used on.
@@ -304,27 +322,31 @@ func (s *SlackAdapter) shortcut(ctx context.Context, raw json.RawMessage, handle
 		MessageID:    p.Message.TS,
 		Text: fmt.Sprintf(slackShortcutAsk, slackShortcutWhere(p.Channel.Name),
 			shortcutAskQuoted(s.shortcutAuthor(ctx, p.Message), quoted)),
-		Shortcut:  true,
-		ArrivedAt: arrived,
+		Shortcut: true,
+		// action_ts names the use: the dedupe above lets one turn through
+		// per action_ts in a channel, so no two turns of a conversation
+		// share it.
+		ShortcutID: p.ActionTS,
+		ArrivedAt:  arrived,
 	}
 	clicker := s.slackUserNameContext(ctx, p.User.ID)
 	if runCtx.Err() != nil {
 		// Shutting down: no new work, as the pump starts none (Run).
 		return
 	}
-	key := slackPendingKey(msg.Conversation, msg.MessageID)
+	key := slackShortcutKey(msg.Conversation, msg.MessageID)
 	s.mu.Lock()
 	if _, waiting := s.uxLocked().pending[key]; waiting {
-		// The message is already an ask waiting on the gateway's word on its
-		// sender (another shortcut on it, or the typed ask it is): the pending
-		// entry is keyed by the message, so a second would take the first's
-		// place and its verdict, crediting or refusing the wrong member.
+		// Another shortcut on the message is already waiting on the
+		// gateway's word on its sender: a shortcut's entry is keyed by the
+		// message, so a second would take the first's place. The typed ask
+		// the message is waits under its own key and does not count.
 		s.mu.Unlock()
 		s.log.Info("slack: dropping a shortcut on a message already waiting as an ask", "channel", p.Channel.ID, "ts", p.Message.TS)
 		return
 	}
 	s.addPendingLocked(key, slackPending{conversation: msg.Conversation,
-		author: msg.AuthorID, text: quoted, shortcut: true, responseURL: p.ResponseURL, clicker: clicker})
+		author: msg.AuthorID, text: quoted, shortcutID: p.ActionTS, responseURL: p.ResponseURL, clicker: clicker})
 	s.mu.Unlock()
 	handler(msg)
 }
@@ -450,12 +472,56 @@ func slackShortcutQuoted(m slackShortcutMessage) string {
 	return shortcutAskClip(slackUnescaper.Replace(strings.Join(parts, "\n")), shortcutAskQuoteMax)
 }
 
-// creditLocked holds line until the shortcut's own task starts in
-// conversation (creditShortcut). Caller holds s.mu.
-func (s *SlackAdapter) creditLocked(conversation, line string) {
+// ShortcutVerified takes the gateway's word on a shortcut's sender
+// (ShortcutVerifiedObserver). A shortcut answers no question: it is an ask
+// about a message, so a verified one titles the thread after that message
+// and credits the clicker when its task starts, and a clicker the gateway
+// refused is told so where only they can see it. The verdict names the use
+// (shortcutID), so neither a typed message that is also the picked one nor
+// another use on that message is taken for it. A turn parked at the session
+// cap is handed over again, and its second verdict finds its entry already
+// taken: it leaves its own line as it is, and clears a line another use
+// left there since, which would name that clicker over this task.
+func (s *SlackAdapter) ShortcutVerified(conversation, messageID, shortcutID string, verified bool) {
+	key := slackShortcutKey(conversation, messageID)
+	s.mu.Lock()
+	ux := s.uxLocked()
+	p, ok := ux.pending[key]
+	if !ok || p.shortcutID != shortcutID {
+		if c, waiting := ux.credits[conversation]; waiting && verified && c.id != shortcutID {
+			s.uncreditLocked(conversation)
+		}
+		s.mu.Unlock()
+		return
+	}
+	delete(ux.pending, key)
+	// Its slot too, so the cap counts messages still waiting.
+	forget(&ux.pendingOrder, key)
+	if !verified {
+		s.mu.Unlock()
+		s.goSession(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), slackShortcutTimeout)
+			defer cancel()
+			s.respondPrivately(ctx, p.responseURL, unverifiedNotice(slackBackend, p.author))
+		})
+		return
+	}
+	s.creditLocked(conversation, slackCredit{line: fmt.Sprintf(slackShortcutCredit, p.clicker), id: shortcutID})
+	s.mu.Unlock()
+	s.noteAsk(conversation, p.text)
+	// The clicker asked, so a question the task posts waits on them (the
+	// Home tab's "waiting on you"), as for a typed ask. The tab looks the
+	// asker up by member id, so a guest's "T…:U…" is cut to theirs.
+	s.noteAsker(conversation, slackMemberOf(p.author))
+}
+
+// creditLocked holds credit until the shortcut's own task starts in
+// conversation (creditShortcut), in place of one already waiting there.
+// Caller holds s.mu.
+func (s *SlackAdapter) creditLocked(conversation string, credit slackCredit) {
 	ux := s.uxLocked()
 	remember(&ux.creditsOrder, conversation, func(k string) { delete(ux.credits, k) })
-	ux.credits[conversation] = line
+	ux.credits[conversation] = credit
 }
 
 // uncreditLocked forgets conversation's waiting credit line. Caller holds
@@ -472,11 +538,11 @@ func (s *SlackAdapter) uncreditLocked(conversation string) {
 // posted yet, and Slack shows the task's first reply under it as one block
 // from the bot. It is the task's start, not a post, that takes the line: a
 // turn routed as a steer starts nothing, and any other verified turn clears
-// a line still waiting (InboundVerified), so it never names someone over a
-// reply that is not to their ask.
+// a line still waiting (InboundVerified, ShortcutVerified), so it never
+// names someone over a reply that is not to their ask.
 func (s *SlackAdapter) creditShortcut(conversation string) {
 	s.mu.Lock()
-	line, ok := s.uxLocked().credits[conversation]
+	credit, ok := s.uxLocked().credits[conversation]
 	if ok {
 		s.uncreditLocked(conversation)
 	}
@@ -484,6 +550,7 @@ func (s *SlackAdapter) creditShortcut(conversation string) {
 	if !ok {
 		return
 	}
+	line := credit.line
 	channel, thread, ok := slackChannelThread(conversation)
 	if !ok || thread == "" {
 		return

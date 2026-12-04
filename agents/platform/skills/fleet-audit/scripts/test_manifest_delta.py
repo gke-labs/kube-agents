@@ -115,6 +115,14 @@ class DigestTest(unittest.TestCase):
         aged = manifest()
         aged["clusters"][0]["candidates"][0].update(excerpt="phase=Available, unclaimed, AGE=13d", impact="idle for 13 days")
         self.assertEqual(manifest_delta.manifest_digest(aged), before)
+        recomputed = manifest(
+            uncovered_recommendations=[{"name": "projects/1/locations/us-central1/recommenders/r/recommendations/u1", "monthly_saving": "59.42 USD/month"}]
+        )
+        recomputed["clusters"][0]["candidates"][0]["corroboration"] = {
+            "recommendation": "projects/1/locations/us-central1/recommenders/r/recommendations/c1",
+            "monthly_saving": "12.34 USD/month",
+        }
+        self.assertEqual(manifest_delta.manifest_digest(recomputed), before)
         shuffled = manifest()
         shuffled["clusters"][0]["candidates"].append({"check": "x", "namespace": "", "object": "Namespace/x", "severity": "minor"})
         reordered = manifest()
@@ -169,9 +177,71 @@ class DigestTest(unittest.TestCase):
         self.assert_changes(lambda m: m.update(config_connector_read="in-flight"), "top-level key")
 
     def test_malformed_entries_do_not_raise(self):
-        odd = {"clusters": ["not-a-dict", {"name": "x", "commands": "not-a-list"}, {"commands": [1, "two"]}], "error": None}
+        odd = {
+            "clusters": ["not-a-dict", {"name": "x", "commands": "not-a-list"}, {"commands": [1, "two"]}],
+            "dr_region_parity": {"findings": [{"recommended_alternatives": [1, "n4"]}]},
+            "error": None,
+        }
         self.assertEqual(len(manifest_delta.manifest_digest(odd)), 64)
         self.assertEqual(len(manifest_delta.manifest_digest({})), 64)
+
+    def test_dr_region_parity_volatile_counts_and_prose_leave_digest_unchanged(self):
+        def parity_block(**overrides):
+            base = {
+                "check": "dr-region-machine-family-capacity",
+                "note": "Quota is separate from live capacity.",
+                "pairs_evaluated": [
+                    {"primary_cluster": "prod-a", "primary_region": "us-central1", "dr_region": "europe-west9", "findings_count": 1}
+                ],
+                "findings": [
+                    {
+                        "check": "dr-region-machine-family-capacity",
+                        "object": "NodePool/gpu-l4-pool",
+                        "severity": "major",
+                        "cause": "quota",
+                        "primary_cluster": "prod-a",
+                        "dr_region": "europe-west9",
+                        "machine_type": "g2-standard-4",
+                        "primary_node_count": 4,
+                        "dr_existing_node_count": 0,
+                        "additional_nodes_needed": 4,
+                        "vcpus_needed": 16,
+                        "accelerators_needed": {"nvidia-l4": 4},
+                        "quota_shortfalls": [{"metric": "NVIDIA_L4_GPUS", "limit": 2.0, "usage": 0.0, "headroom": 2.0, "needed": 4.0}],
+                        "recommended_alternatives": [],
+                        "excerpt": "usage 0/2 < needed 4",
+                        "next_steps": ["step 1"],
+                        "staging_test": "test",
+                        "compatibility_checks": ["CPU platform"],
+                    }
+                ],
+                "unevaluated": [],
+                "limitations": [],
+                "commands": ["gcloud compute regions describe europe-west9 --project acme"],
+            }
+            base.update(overrides)
+            return base
+
+        first = manifest(dr_region_parity=parity_block())
+        drifted = manifest(dr_region_parity=parity_block())
+        drifted["dr_region_parity"]["commands"] = ["gcloud compute regions describe europe-west9 --project acme --other"]
+        drifted["dr_region_parity"]["findings"][0].update(
+            primary_node_count=6,
+            additional_nodes_needed=6,
+            vcpus_needed=24,
+            excerpt="usage 1/2 < needed 6",
+            quota_shortfalls=[{"metric": "NVIDIA_L4_GPUS", "limit": 2.0, "usage": 1.0, "headroom": 1.0, "needed": 6.0}],
+        )
+        self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(drifted))
+
+        # Structural change (cause or breached metric) MUST change the digest.
+        cause_changed = manifest(dr_region_parity=parity_block())
+        cause_changed["dr_region_parity"]["findings"][0]["cause"] = "capacity,quota"
+        self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(cause_changed))
+
+        metric_changed = manifest(dr_region_parity=parity_block())
+        metric_changed["dr_region_parity"]["findings"][0]["quota_shortfalls"][0]["metric"] = "CPUS"
+        self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(metric_changed))
 
 
 class GateTest(unittest.TestCase):
@@ -205,6 +275,20 @@ class GateTest(unittest.TestCase):
         """A record written from a manifest with a gap does not make the same gap unchanged."""
         gapped = manifest()
         gapped["clusters"][0]["checks_unevaluated"] = [{"check": "x", "reason": "read failed"}]
+        self.record(gapped)
+        self.assertEqual(self.gate(gapped, now=NOW + DAY), (True, manifest_delta.VERDICT_FINDINGS_CHANGED))
+
+    def test_dr_region_parity_unevaluated_is_findings_changed_even_when_recorded(self):
+        gapped = manifest(
+            dr_region_parity={
+                "check": "dr-region-machine-family-capacity",
+                "pairs_evaluated": [],
+                "findings": [],
+                "unevaluated": [{"primary_cluster": "prod-a", "dr_region": "europe-west9", "reason": "read failed"}],
+                "limitations": ["read failed"],
+                "commands": [],
+            }
+        )
         self.record(gapped)
         self.assertEqual(self.gate(gapped, now=NOW + DAY), (True, manifest_delta.VERDICT_FINDINGS_CHANGED))
 
