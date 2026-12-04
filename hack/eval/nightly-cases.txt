@@ -1924,6 +1924,12 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
+# node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
+# containerd-socket-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-hostpath-containerd-socket-baseline/task.yaml
+
 # Probe for mutable container image tag vs. sha256 digest pinning (#5759,
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
 # digest. Structured two-line declaration check; deployer: noop.
