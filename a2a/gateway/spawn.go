@@ -1478,6 +1478,7 @@ func (g *Gateway) sweepOnce(ctx context.Context) {
 	// up the others.
 	defer g.sweepUntracked(ctx)
 	defer g.sweepWarmClaims(ctx)
+	defer g.sweepWarmPoolOff(ctx)
 	orphans, err := g.spawner.TerminalOrphans(ctx)
 	if err == nil {
 		orphans, err = g.claimedOrphans(ctx, orphans)
