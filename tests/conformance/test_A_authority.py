@@ -1216,7 +1216,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("a trigger that binds no stream", write(grant=trigger(stream=""))),
             ("no trigger", write(grant=None)),
             ("a user origin", write(grant=trigger(origin="user"))),
-            ("a profile outside the allowlist", write(profile="auditor")),
+            # Outside the allowlist, a profile writes only with its own
+            # stream's trigger (#5622, the next test): never without one, or
+            # with another stream's.
+            ("a profile outside the allowlist with no trigger", write(profile="auditor", grant=None)),
+            ("a profile outside the allowlist with another stream's trigger",
+             write(profile="auditor", grant=trigger("obtainability-audit"))),
             ("no task credential", write(profile=None)),
             ("the wrong repository key", write(request_key="acme%2Fterraform")),
             ("no_forge beside a GitOps repository", write(request_key="no_forge%2Flocal")),
