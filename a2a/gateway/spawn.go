@@ -1473,12 +1473,14 @@ func isTaskNotFound(err error) bool {
 func (g *Gateway) sweepOnce(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassTimeout)
 	defer cancel()
-	// The untracked pass and the warm claim drop run whatever the orphan
-	// list does: each lists for itself, and an API blip there must not hold
-	// up the others.
+	// The untracked pass, the warm claim drop and, with no pool, the warm
+	// pod sweep run whatever the orphan list does: each lists for itself,
+	// and an API blip there must not hold up the others. Deferred calls run
+	// last first, so the pool-off sweep, which reads TASKS once per warm pod,
+	// runs after the other two and can't spend the pass's time before them.
+	defer g.sweepWarmPoolOff(ctx)
 	defer g.sweepUntracked(ctx)
 	defer g.sweepWarmClaims(ctx)
-	defer g.sweepWarmPoolOff(ctx)
 	orphans, err := g.spawner.TerminalOrphans(ctx)
 	if err == nil {
 		orphans, err = g.claimedOrphans(ctx, orphans)

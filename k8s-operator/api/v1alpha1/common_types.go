@@ -1265,10 +1265,11 @@ type TuningSpec struct {
 	// spare runs without a warm pod (status.effectiveWarmSessions) rather
 	// than losing a session, and a new stream is created with room for
 	// them. On the platform route, which an unset defaultRoute means, no
-	// warm pod runs and nothing is rendered for one. Moving to the platform
-	// route or to 0 deletes the unclaimed warm pods the session route left,
-	// on the gateway's next sweep after its roll. A change rolls the gateway
-	// on the session route.
+	// warm pod runs and nothing is rendered for one. Once the gateway keeps
+	// no pool (the platform route, 0, or a cap or TASKS with room for none),
+	// its sweep deletes the unclaimed warm pods nothing was sent to, about a
+	// minute after it takes over. A change rolls the gateway on the session
+	// route.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional
