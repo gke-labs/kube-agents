@@ -158,6 +158,20 @@ class SlackLaneRunTest(unittest.TestCase):
                 [],
             ),
             (
+                "status-failed",
+                {
+                    "folder": "case-a",
+                    "status": "failed",
+                    "error": None,
+                    "errors": [],
+                    "verification_status": "evaluated",
+                    "verification_report": [
+                        {"name": "ok-check", "success": True, "status": "pass"},
+                    ],
+                },
+                [],
+            ),
+            (
                 "verification-parse-errors",
                 {
                     "folder": "case-a",
@@ -371,6 +385,14 @@ class SlackLaneRunTest(unittest.TestCase):
                 ("*Use ``foo`bar`` here.* Done.", "**Use ``foo`bar`` here.** Done."),
             ):
                 self.assertEqual(slack.card_post_text({"ts": "1.6", "user": "UBOT", "text": raw_text}), want)
+
+            # Linear time on pathological unclosed '*' lines (no regex backtracking).
+            import time
+
+            pathological = "*" + "a*b" * 2000 + " "
+            t0 = time.monotonic()
+            self.assertEqual(slack.card_post_text({"ts": "1.7", "user": "UBOT", "text": pathological}), pathological)
+            self.assertLess(time.monotonic() - t0, 0.5)
 
 
 if __name__ == "__main__":

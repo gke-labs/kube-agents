@@ -679,3 +679,12 @@ def test_question_marks_inside_choice_labels_still_split_all_options():
 def test_slack_bold_lead_handles_inner_asterisks_and_double_backticks(text, expected):
     post = {"ts": "1800000010.000100", "user": BOT, "text": text}
     assert slack.card_post_text(post) == expected
+
+
+def test_slack_bold_lead_is_linear_on_pathological_unclosed_asterisks():
+    import time
+
+    pathological = "*" + "a*b" * 2000 + " "
+    start = time.monotonic()
+    assert slack.card_post_text({"ts": "1800000010.000200", "user": BOT, "text": pathological}) == pathological
+    assert time.monotonic() - start < 0.5

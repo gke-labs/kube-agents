@@ -78,14 +78,12 @@ _NON_CHOICE_ACTION_PREFIXES = ("kage.link.", "kage_board.", "kage.board.")
 # ("Which one? • Option A • Option B"): ignores earlier prose bullets and
 # ignores any "?" appearing inside the choice labels themselves.
 _QUESTION_OPTION_BOUNDARY = re.compile(r"\?(?=[ \t]* • )")
-# A leading Slack mrkdwn bold span (*...*, single asterisks) on a delegated
-# card result, allowing single/double-backtick code spans and inner bare "*"
-# characters (such as *not* or /a/*b that toMrkdwn's mdBoldRE preserves):
-# Slack renders it bold, while Markdown verifiers (answer_first) expect **...**.
-_SLACK_BOLD_LEAD = re.compile(
-    r"\A\*(?!\*|\s)((?:``[^\n]+?``|`[^`\n]+`|\*(?![\s*\n])[^\n*`]+?(?<!\s)\*|(?<=\S)\*(?![\s*\n])|[^\n*`])+?(?<!\s))"
-    r"\*(?=$|\n|\s|[.!?](?:\s|$)|[:\u2014\u2013]\s)"
-)
+# Characters that may immediately precede an inner Slack *emphasis* opener
+# inside an outer bold lead (e.g. "*Note: *not* recommended.*" or
+# "*All pods (including *coredns*) are Running.*").
+_INNER_EM_BEFORE = frozenset(" \t([\"'\u2014\u2013")
+_BOLD_CLOSE_SENTENCE_END = frozenset(".!?")
+_BOLD_CLOSE_CLAUSE = frozenset(":\u2014\u2013")
 # The trailing attribution appended to a question post's fallback text
 # (deploy/docker/patches/slack_ux_moments.py QUESTION_CARD_NOTE).
 _QUESTION_CARD_SUFFIX = re.compile(r"\s*\(Question from card [^)]+\.\)\s*$")
@@ -277,6 +275,67 @@ def is_progress(msg: dict) -> bool:
             or STATUS_LINE_PATTERN.fullmatch(text) is not None)
 
 
+def _is_bold_close_after(line: str, pos: int) -> bool:
+    """Whether ``line[pos:]`` is a valid boundary after a closing Slack bold ``*``."""
+    if pos >= len(line):
+        return True
+    ch = line[pos]
+    if ch.isspace():
+        return True
+    if ch in _BOLD_CLOSE_SENTENCE_END and (pos + 1 >= len(line) or line[pos + 1].isspace()):
+        return True
+    if ch in _BOLD_CLOSE_CLAUSE and pos + 1 < len(line) and line[pos + 1].isspace():
+        return True
+    return False
+
+
+def _normalize_slack_bold_lead(text: str) -> str:
+    """Convert a leading Slack mrkdwn ``*bold*`` span on the first line to ``**bold**``.
+
+    Uses a single linear pass (O(n), zero regex backtracking) so pathological
+    unclosed ``*`` lines cannot stall the grader. Preserves single/double
+    backtick spans, inner ``*emphasis*`` pairs, and bare in-word/path ``*``.
+    """
+    first_line, sep, rest = text.partition("\n")
+    if len(first_line) < 3 or first_line[0] != "*" or first_line[1] in ("*", " ", "\t"):
+        return text
+    in_inner_em = False
+    i = 1
+    n = len(first_line)
+    while i < n:
+        if first_line.startswith("``", i):
+            end = first_line.find("``", i + 2)
+            if end >= 0:
+                i = end + 2
+                continue
+        elif first_line[i] == "`":
+            end = first_line.find("`", i + 1)
+            if end >= 0:
+                i = end + 1
+                continue
+        elif first_line[i] == "*":
+            prev_ch = first_line[i - 1]
+            next_ch = first_line[i + 1] if i + 1 < n else ""
+            if (
+                not in_inner_em
+                and prev_ch in _INNER_EM_BEFORE
+                and next_ch
+                and not next_ch.isspace()
+                and next_ch != "*"
+            ):
+                in_inner_em = True
+                i += 1
+                continue
+            if in_inner_em and not prev_ch.isspace():
+                in_inner_em = False
+                i += 1
+                continue
+            if not in_inner_em and i > 1 and not prev_ch.isspace() and _is_bold_close_after(first_line, i + 1):
+                return f"**{first_line[1:i]}**{first_line[i + 1:]}{sep}{rest}"
+        i += 1
+    return text
+
+
 def card_post_text(msg: dict) -> str:
     """Normalize a delegated card's Slack fallback text back to the Markdown
     shape the shared verifiers expect.
@@ -297,7 +356,7 @@ def card_post_text(msg: dict) -> str:
             head, tail = text[: match.end()], text[match.end() :]
             text = head + tail.replace(_INLINE_OPTION_BULLET, "\n• ")
         return text
-    return _SLACK_BOLD_LEAD.sub(r"**\1**", text, count=1)
+    return _normalize_slack_bold_lead(text)
 
 
 def post_id(msg: dict) -> str:
