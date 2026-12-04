@@ -4260,7 +4260,7 @@ class ScriptRunParameterTests(unittest.TestCase):
 
     def setUp(self) -> None:
         names = [f"{p}{n}" for n, *_ in self.SETTINGS for p in ("KA_PARAM_", "LEEWAY_WATCH_")]
-        names += ["KA_PARAM_PROJECT", "GCP_PROJECT_ID"]
+        names += ["KA_PARAM_MANAGEMENT_PROJECT", "GCP_PROJECT_ID"]
         env = mock.patch.dict(os.environ, {})
         env.start()
         self.addCleanup(env.stop)
@@ -4289,11 +4289,16 @@ class ScriptRunParameterTests(unittest.TestCase):
         self.assertEqual("", watch.management_project())
         with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "env-proj"}):
             self.assertEqual("env-proj", watch.management_project())
-            with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "param-proj"}):
+            with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}):
                 self.assertEqual("param-proj", watch.management_project())
 
+    def test_a_bare_project_parameter_is_not_read(self) -> None:
+        # Admission refuses a lone `project` (a2a/dispatch/admission.go).
+        with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "bare-proj"}):
+            self.assertEqual("", watch.management_project())
+
     def test_a_project_that_would_read_as_a_flag_is_refused_naming_the_variable(self) -> None:
-        for name, value in (("KA_PARAM_PROJECT", "--impersonate-service-account=x"), ("GCP_PROJECT_ID", "a b")):
+        for name, value in (("KA_PARAM_MANAGEMENT_PROJECT", "--impersonate-service-account=x"), ("GCP_PROJECT_ID", "a b")):
             with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
                 with self.assertRaises(watch.NoProject) as caught:
                     watch.management_project()
@@ -4301,7 +4306,7 @@ class ScriptRunParameterTests(unittest.TestCase):
                 self.assertNotIn(value, str(caught.exception))
 
     def test_the_sweep_uses_the_parameter_project_with_no_scope_and_no_profiles(self) -> None:
-        with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "param-proj"}), mock.patch.object(
+        with mock.patch.dict(os.environ, {"KA_PARAM_MANAGEMENT_PROJECT": "param-proj"}), mock.patch.object(
             watch, "roster_projects", return_value=set()
         ), mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("no gcloud config read")):
             self.assertEqual(["param-proj"], watch.projects(scope=None))

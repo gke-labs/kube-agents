@@ -129,7 +129,7 @@ CR's `spec.deployment.env`, which the operator's allowlist carries. A script
 run on the helpers profile (#5622), whose environment is cleared, reads each
 from its task parameter first (`KA_PARAM_` and the name without
 `LEEWAY_WATCH_`, as `KA_PARAM_MIN_SEVERITY`), and the management project from
-`KA_PARAM_PROJECT`.
+`KA_PARAM_MANAGEMENT_PROJECT`.
 `LEEWAY_WATCH_CLUSTERS`, `LEEWAY_WATCH_PROJECTS`, and `LEEWAY_WATCH_HOME` are
 not carried; they are overrides for runs started by hand in the pod. Pass
 `--dry-run` when probing narrower or wider thresholds by hand: it previews the
@@ -277,13 +277,16 @@ MANAGEMENT_PROJECT_ENV = "GCP_PROJECT_ID"
 # worker's hand-off variables and its schedule's parameters as KA_PARAM_<NAME>
 # (a2a/worker-adapter/script.go). So each setting above is read from its
 # parameter first, KA_PARAM_ plus the name without LEEWAY_WATCH_
-# (KA_PARAM_MIN_SEVERITY), and the management project from KA_PARAM_PROJECT,
+# (KA_PARAM_MIN_SEVERITY), and the management project from KA_PARAM_MANAGEMENT_PROJECT,
 # then from the container's environment as the roster's run reads it.
 PARAM_ENV_PREFIX = "KA_PARAM_"
 # What a quiet tick prints: the scheduled-report silence marker.
 SILENT_MARKER = "[SILENT]"
 WATCH_ENV_PREFIX = "LEEWAY_WATCH_"
-MANAGEMENT_PROJECT_PARAM_ENV = "KA_PARAM_PROJECT"
+# Not KA_PARAM_PROJECT: dispatch admission reads a `project` parameter as part
+# of a cluster target and refuses one without location and cluster
+# (a2a/dispatch/admission.go, taskTarget).
+MANAGEMENT_PROJECT_PARAM_ENV = "KA_PARAM_MANAGEMENT_PROJECT"
 # What a management project must look like before it reaches an argv: plain,
 # numeric, domain-scoped (example.com:proj) or partitioned, as the CRD's
 # projectId patterns admit. One starting with "-" would read as a flag.
@@ -797,7 +800,7 @@ def setting(env: str) -> str:
 
 
 def management_project() -> str:
-    """The management project, from KA_PARAM_PROJECT or GCP_PROJECT_ID, "" when
+    """The management project, from KA_PARAM_MANAGEMENT_PROJECT or GCP_PROJECT_ID, "" when
     neither is set. Raises NoProject, naming the variable and not the value,
     for one that isn't a project id."""
     for name in (MANAGEMENT_PROJECT_PARAM_ENV, MANAGEMENT_PROJECT_ENV):
