@@ -338,6 +338,10 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 # there. Only the plain token shapes take part: the header value, a URL's
 # password and the PEM block have forms of their own.
 WRAPPED_TOKEN_JOINERS = "-_."
+# The shapes that aren't one token: named here rather than read off
+# _TOOL_OUTPUT_OWN_FORMS, so the head list doesn't change with how tool
+# output spells them.
+_WRAPPED_TOKEN_NOT_TOKENS = (PRIVATE_KEY_SHAPE_NAME, HEADER_VALUE_SHAPE_NAME, URL_PASSWORD_SHAPE_NAME)
 WRAPPED_TOKEN_ENDS = ")]}>"
 # The head is found by itself and the line after it is read from where the
 # head ends, so a head that isn't followed by a wrap costs no backtracking
@@ -347,7 +351,7 @@ WRAPPED_TOKEN_HEAD = re.compile(
     "|".join(
         "(?:" + _tool_output_form(pattern).pattern + ")"
         for name, pattern in CREDENTIAL_SHAPES
-        if name not in _TOOL_OUTPUT_OWN_FORMS
+        if name not in _WRAPPED_TOKEN_NOT_TOKENS
     )
 )
 WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*")
