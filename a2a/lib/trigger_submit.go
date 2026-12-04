@@ -130,9 +130,12 @@ type TriggerSubmit struct {
 	Skills []string `json:"skills,omitempty"`
 	// Parameters are the task's parameters, as any submission's.
 	Parameters map[string]string `json:"parameters,omitempty"`
-	// ActiveDeadlineSeconds bounds the run; zero takes the profile's.
+	// ActiveDeadlineSeconds is validated and not yet applied: the run has
+	// the profile's deadline (#8276). Applying it needs the schedule
+	// reconciler's Lost deadline to follow first, or an older operator
+	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns bounds the run's turns; zero takes the profile's.
+	// MaxTurns is validated and not yet applied: the run has the profile's.
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`

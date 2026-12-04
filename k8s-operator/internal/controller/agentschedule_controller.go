@@ -119,6 +119,11 @@ const (
 	// agentScheduleLostGrace is how long past its active deadline a run may
 	// go without a terminal before it is recorded Lost (design section 2).
 	agentScheduleLostGrace = 5 * time.Minute
+	// agentScheduleJobStart mirrors the dispatcher's default jobStartSeconds
+	// (a2a/dispatch/job.go defaultJobStart), which the operator doesn't
+	// override: how long a Job-mode task's pod may take to be Ready before
+	// its deadline starts.
+	agentScheduleJobStart = 5 * time.Minute
 	// agentScheduleActivePoll is how often a run in flight is checked for
 	// its terminal while no event says it ended.
 	agentScheduleActivePoll = 30 * time.Second
@@ -236,7 +241,10 @@ func init() {
 // out only once the status write that records them succeeds (a conflict's
 // retry would count them again), and the run deadline its profile sets.
 type schedulePass struct {
-	metrics        []prometheus.Counter
+	metrics []prometheus.Counter
+	// activeDeadline is how long after submission a run may still be
+	// legitimately running: the profile's queue timeout, the Job's start
+	// and the profile's capped deadline.
 	activeDeadline time.Duration
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
@@ -535,13 +543,19 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	default:
 		cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 		cond.Message = "the schedule parses and its profile allows the unattended tier"
-		// The run is bounded by the profile's deadline: the dispatcher sizes
-		// the Job and the task's deadline from it and never sees the
-		// schedule's own (#8276). A script run's spec.scripts[].timeoutSeconds
-		// ends the script sooner, but the task still has the profile's
-		// deadline, so a run is recorded Lost only past that.
-		pass.activeDeadline = durationOr(&profile.Spec.Lifecycle.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline)
-		cond.Message += unappliedRunLimits(sched, pass.activeDeadline)
+		// The run is bounded by the profile's deadline, capped as the
+		// dispatcher's copy is: the dispatcher sizes the Job and the task's
+		// deadline from it and never sees the schedule's own (#8276). A
+		// script run's spec.scripts[].timeoutSeconds ends the script sooner,
+		// but the task still has the profile's deadline. That clock starts
+		// at the offer, after the queue and the Job's start, so a run is
+		// recorded Lost only past all three.
+		applied := agentScheduleDefaultActiveDeadline
+		if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
+			applied = time.Duration(d) * time.Second
+		}
+		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
+		cond.Message += unappliedRunLimits(sched, applied)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
@@ -559,7 +573,7 @@ func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duratio
 		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
 	}
 	if t := sched.Spec.MaxTurns; t != nil {
-		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's", *t))
+		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's turn limit or the worker's default", *t))
 	}
 	if len(notes) == 0 {
 		return ""

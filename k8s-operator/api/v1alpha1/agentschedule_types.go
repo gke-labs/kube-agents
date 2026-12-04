@@ -216,10 +216,12 @@ type AgentScheduleSpec struct {
 
 	// ActiveDeadlineSeconds is a deadline for each run that isn't applied
 	// yet: the gateway validates it and doesn't pass it to the run, so a run
-	// is bounded by the profile's lifecycle.activeDeadlineSeconds, the
-	// ceiling its Job runs under, and a run that reported no terminal past
-	// that, plus a grace, is recorded Lost. A value other than the profile's
-	// is noted on the Accepted condition. Set a helper script's own bound
+	// is bounded by the profile's lifecycle.activeDeadlineSeconds (capped by
+	// the install's maxTaskDeadlineSeconds), counted from when the run
+	// starts. A run that reported no terminal past the profile's queue
+	// timeout, its Job's start, that deadline and a grace is recorded Lost. A
+	// value other than the deadline runs get is noted on the Accepted
+	// condition. Set a helper script's own bound
 	// with the profile's spec.scripts[].timeoutSeconds.
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=86400

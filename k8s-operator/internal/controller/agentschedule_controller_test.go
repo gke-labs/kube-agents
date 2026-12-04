@@ -135,6 +135,10 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 		// The run deadline the dispatcher applies, equal to the fixture
 		// schedule's own, so the deadline tests read either way (#8276).
 		p.Spec.Lifecycle.ActiveDeadlineSeconds = 3600
+		// Ten minutes of queue: a run is Lost only past the queue, the
+		// Job's five-minute start, the deadline and five minutes' grace,
+		// so 20 minutes past the deadline.
+		p.Spec.QueueTimeoutSeconds = 600
 	})
 	sched := &agentv1alpha1.AgentSchedule{
 		ObjectMeta: metav1.ObjectMeta{
@@ -393,11 +397,11 @@ func TestAgentScheduleARunPastItsDeadlineIsLost(t *testing.T) {
 	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) { s.Spec.Schedule = "0 6 * * *" })
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(7, 4))
+	f.at(t, hourAt(7, 19))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was given up inside its deadline plus grace")
+		t.Fatal("the run was given up inside its queue, Job start, deadline and grace")
 	}
-	f.at(t, hourAt(7, 6))
+	f.at(t, hourAt(7, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskID != "" {
 		t.Fatalf("status = %+v", s.Status)
 	}
@@ -1139,7 +1143,7 @@ func TestAgentScheduleATrackerErrorStillHonoursTheDeadline(t *testing.T) {
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
 		t.Fatal("a tracker error settled the run inside its deadline")
 	}
-	f.at(t, hourAt(7, 6))
+	f.at(t, hourAt(7, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskID != "" {
 		t.Fatalf("status = %+v; want Lost past the deadline", s.Status)
 	}
@@ -1175,11 +1179,11 @@ func TestAgentScheduleTheRunDeadlineDefaultsToTheProfiles(t *testing.T) {
 	}
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(7, 10))
+	f.at(t, hourAt(8, 19))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was Lost at 70 minutes under a profile that allows two hours")
+		t.Fatal("the run was Lost inside a profile that allows two hours, plus queue, Job start and grace")
 	}
-	f.at(t, hourAt(8, 6))
+	f.at(t, hourAt(8, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
 	}
@@ -1198,6 +1202,45 @@ func (f *scheduleFixture) setProfileDeadline(t *testing.T, seconds int64) {
 	}
 }
 
+// setMaxTaskDeadline sets the install's cap on a profile's task deadline.
+func (f *scheduleFixture) setMaxTaskDeadline(t *testing.T, seconds int) {
+	t.Helper()
+	var a agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Spec.Harness == nil {
+		a.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+	}
+	if a.Spec.Harness.Tuning == nil {
+		a.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{}
+	}
+	a.Spec.Harness.Tuning.Profiles = &agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(seconds)}
+	if err := f.c.Update(context.Background(), &a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A capped profile deadline is the one runs get, so Lost comes at the cap:
+// profile 3600 capped at 1800, plus the queue, Job start and grace.
+func TestAgentScheduleACappedProfileDeadlineIsLostAtTheCap(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setMaxTaskDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the capped deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the capped 30 minutes", s.Status)
+	}
+}
+
 // A schedule's own deadline shorter than its profile's doesn't end the run
 // (the dispatcher applies the profile's, #8276), so the run isn't recorded
 // Lost while it can still be running: Forbid holds.
@@ -1209,11 +1252,11 @@ func TestAgentScheduleAShorterScheduleDeadlineDoesNotLoseARunTheProfileStillAllo
 	f.setProfileDeadline(t, 7200)
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(7, 10))
+	f.at(t, hourAt(8, 19))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was Lost at 70 minutes under a profile that allows two hours")
+		t.Fatal("the run was Lost inside a profile that allows two hours, plus queue, Job start and grace")
 	}
-	f.at(t, hourAt(8, 6))
+	f.at(t, hourAt(8, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
 	}
@@ -1230,11 +1273,11 @@ func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
 	f.setProfileDeadline(t, 1800)
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(6, 30))
+	f.at(t, hourAt(6, 49))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was Lost inside the profile's deadline")
+		t.Fatal("the run was Lost inside the profile's deadline, plus queue, Job start and grace")
 	}
-	f.at(t, hourAt(6, 36))
+	f.at(t, hourAt(6, 51))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's 30 minutes plus grace", s.Status)
 	}
@@ -1247,13 +1290,17 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 		name     string
 		deadline *int64
 		turns    *int32
+		maxTask  int
 		want     []string
 		notWant  []string
 	}{
 		{name: "equal", deadline: ptr.To[int64](3600), notWant: []string{"not applied"}},
 		{name: "unset", notWant: []string{"not applied"}},
 		{name: "differs", deadline: ptr.To[int64](900), want: []string{"spec.activeDeadlineSeconds 900 is not applied", "profile's 3600"}},
-		{name: "turns", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), want: []string{"spec.maxTurns 50 is not applied"}},
+		{name: "turns", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), want: []string{"spec.maxTurns 50 is not applied"}, notWant: []string{"activeDeadlineSeconds"}},
+		// The install caps the profile's 3600 at 1800, so 1800 is what runs get.
+		{name: "capped equal", deadline: ptr.To[int64](1800), maxTask: 1800, notWant: []string{"not applied"}},
+		{name: "capped differs", deadline: ptr.To[int64](3600), maxTask: 1800, want: []string{"spec.activeDeadlineSeconds 3600 is not applied", "profile's 1800"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1261,6 +1308,9 @@ func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) 
 				s.Spec.ActiveDeadlineSeconds = tc.deadline
 				s.Spec.MaxTurns = tc.turns
 			})
+			if tc.maxTask > 0 {
+				f.setMaxTaskDeadline(t, tc.maxTask)
+			}
 			f.at(t, hourAt(0, 45))
 			cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
 			if cond == nil || cond.Status != metav1.ConditionTrue {
