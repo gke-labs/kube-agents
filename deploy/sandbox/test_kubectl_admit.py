@@ -45,6 +45,11 @@ TABLE = {"tiers": {
 # another pin, or another table version, fails as before, so the next bump can't ride on it. The
 # re-profile sets this to None in the same change; a table that matches the pin fails while it is set.
 PIN_AHEAD_OF_TABLE = ("1.36.7", "v1.35.10")
+# The images that install kubectl-costs.json beside their kubectl: the sandbox and the session worker.
+TABLE_IMAGE_DOCKERFILES = (
+    Path(__file__).with_name("Dockerfile"),
+    Path(__file__).resolve().parents[2] / "a2a" / "Dockerfile.worker",
+)
 
 
 def parsed(*argv):
@@ -199,12 +204,14 @@ class CostTest(unittest.TestCase):
                         self.assertTrue(listed, name)
 
     def test_the_table_is_measured_with_the_kubectl_the_image_pins(self):
-        dockerfile = Path(__file__).with_name("Dockerfile").read_text()
-        pin = next(l.split("=", 1)[1] for l in dockerfile.splitlines() if l.startswith("ARG KUBECTL_VERSION="))
-        for tier, column in json.loads(TABLE_PATH.read_text())["tiers"].items():
-            with self.subTest(tier=tier):
-                # A kubectl bump re-profiles every tier (.agents/skills/update-kubectl-cost-table).
-                self.assertIsNone(table_version_problem(pin, column["kubectl"], PIN_AHEAD_OF_TABLE))
+        # Both images carry the table, so both pins are held to it.
+        for dockerfile in TABLE_IMAGE_DOCKERFILES:
+            lines = dockerfile.read_text().splitlines()
+            pin = next(l.split("=", 1)[1] for l in lines if l.startswith("ARG KUBECTL_VERSION="))
+            for tier, column in json.loads(TABLE_PATH.read_text())["tiers"].items():
+                with self.subTest(dockerfile=dockerfile.name, tier=tier):
+                    # A kubectl bump re-profiles every tier (.agents/skills/update-kubectl-cost-table).
+                    self.assertIsNone(table_version_problem(pin, column["kubectl"], PIN_AHEAD_OF_TABLE))
 
     def test_a_pin_ahead_of_the_table_stands_only_as_the_listed_pair(self):
         ahead = ("1.36.7", "v1.35.10")
