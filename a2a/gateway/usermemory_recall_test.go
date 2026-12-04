@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -376,5 +377,44 @@ func TestParseUserMemoryRecallTimeout(t *testing.T) {
 		if got != tc.want || (err != nil) != tc.invalid {
 			t.Errorf("%q = %s err %v, want %s invalid %v", tc.raw, got, err, tc.want, tc.invalid)
 		}
+	}
+}
+
+// errRecaller fails every recall with err.
+type errRecaller struct{ err error }
+
+func (e errRecaller) RecallScoped(context.Context, string, memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+	return nil, e.err
+}
+
+// A failed recall's log line never carries the error's text: the Hindsight
+// client folds the response body into its error, and that body can echo
+// the person's message or a note.
+func TestAFailedRecallLogsNoErrorText(t *testing.T) {
+	logs := &lockedBuffer{}
+	g := &Gateway{
+		cfg:        &Config{UserMemoryRecallTimeout: time.Second},
+		log:        slog.New(slog.NewTextHandler(logs, nil)),
+		ps:         NewPseudonymizer([]byte("test-salt")),
+		userMemory: errRecaller{errors.New("hindsight POST /memories/recall returned 500: canary-note-text")},
+	}
+	authority := Authority{
+		Requester: AuthorityRequester{Principal: "hmac:0123456789abcdef0123456789abcdef", Backend: "discord", VerifiedBy: "discord-principal-map"},
+		Audience:  AuthorityAudience{Conversation: "discord:dm-1", Kind: "dm"},
+	}
+	r := g.startUserMemoryRecall(context.Background(), &SessionRecord{}, authority, TaskRequester{Backend: "discord", Subject: "s"}, "canary-message-text")
+	if r == nil {
+		t.Fatal("no recall started for an attributed turn")
+	}
+	part, _, ok := g.joinUserMemoryRecall(r, "")
+	if !ok {
+		t.Fatal("no part")
+	}
+	um, _, err := lib.UserMemoryOf([]lib.Part{part})
+	if err != nil || um.Status != lib.UserMemoryUnreachable {
+		t.Fatalf("part = %+v err %v, want unreachable", um, err)
+	}
+	if out := logs.String(); !strings.Contains(out, "outcome=error") || strings.Contains(out, "canary") {
+		t.Fatalf("log = %q: want the outcome and no error or message text", out)
 	}
 }

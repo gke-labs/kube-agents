@@ -178,8 +178,11 @@ func (g *Gateway) joinUserMemoryRecall(r *memoryRecall, session string) (part li
 	um, outcome := buildUserMemory(r.scope, standing, topical, errs, timedOut)
 	g.metrics.userMemoryRecalled(outcome)
 	if outcome == recallOutcomeError || outcome == recallOutcomeTimeout {
+		// Never the errors' text: the Hindsight client folds a failed
+		// response's body into its error, and that body can echo the
+		// person's message or a note back.
 		g.log.Warn("user memory recall did not complete; the turn goes ahead without it",
-			"outcome", outcome, "state", r.scope.State, "err", errors.Join(errs...))
+			"outcome", outcome, "state", r.scope.State, "errors", len(errs))
 	}
 	part, err := lib.UserMemoryPart(um)
 	if err != nil {
