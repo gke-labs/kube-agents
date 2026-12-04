@@ -138,12 +138,12 @@ not apply to a worker: a worker limit set to `0` is no limit for workers, whatev
 
 The gate reads four environment variables, the ones the broker reads, in the same formats (the map can come from a file instead: [below](#the-identity-map-from-a-file)):
 
-| Variable                              | Value                                                                                                                                                                      |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`.                                  |
-| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker, and whenever `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` is set. |
-| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                                                          |
-| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                            |
+| Variable                              | Value                                                                                                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`.                         |
+| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker, and for a gate that reads the map from a file (below). |
+| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                                                 |
+| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                   |
 
 The operator renders all four on `<agent>-kube-proxy` in an install with `AgentProfile` identities,
 with the values it gives the broker
@@ -175,9 +175,12 @@ above. It lets the map change without restarting the proxy. When it is set:
 
 - The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
   it is set.
-- The gate is on, whatever the file holds. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required: the
-  file without it stops the binary at startup. The keys, the lifetime and the worker limits are read
-  as above.
+- The gate is on, whatever the file holds. The keys, the lifetime and the worker limits are read as
+  above. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required, but its absence does not stop the binary,
+  since that would take every agent's `kubectl` down over a configuration slip. The proxy starts and
+  serves every other caller. It admits no worker, since there is no profile audience to present,
+  and doesn't read the file. It logs an error, and reports the generation below as
+  `unconfigured`.
 - The file is checked every second and reloaded when it changes. The profile audience's callers
   follow it, so a ServiceAccount the reload adds is admitted on its next request, and one the reload
   drops is refused at authentication. Mount the file as a whole volume or directory, not with
@@ -192,8 +195,8 @@ above. It lets the map change without restarting the proxy. When it is set:
   that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
   the file.
 - `kubeagents_kube_proxy_profile_gate_info{generation="<sha256>"}` is `1` for the map the gate runs
-  with. The label is the hex SHA-256 of the file's bytes as last loaded, or empty before any map has
-  loaded. A bad file never changes it, so a reader can tell which map every replica has loaded by
+  with. The label is the hex SHA-256 of the file's bytes as last loaded, empty before any map has
+  loaded, or `unconfigured` without the profile audience. A bad file never changes it, so a reader can tell which map every replica has loaded by
   comparing the label with the hash of what it wrote.
 
 ## Refusals

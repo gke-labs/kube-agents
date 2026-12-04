@@ -27,7 +27,7 @@ const (
 	// unbound. Set, it is the only source of the map: IdentitiesEnv is ignored even if
 	// present, so a rollout never has two maps in play. The file is re-read when it changes,
 	// so a binding reaches the proxy without a restart. With it set the gate is on, with or
-	// without workers in the file, and ProfileAudienceEnv is required.
+	// without workers in the file, and ProfileAudienceEnv is required (ErrNoProfileAudience).
 	IdentitiesFileEnv = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE" // #nosec G101 -- an environment variable name
 
 	// DefaultIdentitiesCheckInterval is how often the file is checked for a change.
@@ -35,11 +35,16 @@ const (
 
 	// gateInfoMetric is a gauge set to 1 for the identity map the gate runs with, labelled
 	// with its generation: the hex SHA-256 of the file's bytes as last parsed and validated,
-	// or "" before any map has loaded. A writer can compute the same hash from what it
+	// "" before any map has loaded, or UnconfiguredGeneration without the profile audience. A writer can compute the same hash from what it
 	// wrote and wait until every replica reports it.
 	gateInfoMetric     = "kubeagents_kube_proxy_profile_gate_info"
 	gateGenerationKey  = "generation"
 	gateReloadFailures = "kubeagents_kube_proxy_profile_gate_reload_failures_total"
+
+	// UnconfiguredGeneration is the generation reported by a proxy given the identity file
+	// without the profile audience. It is no file's hash, so nothing waiting for a replica
+	// to report a map ever takes that replica as having loaded one.
+	UnconfiguredGeneration = "unconfigured"
 
 	reloadedMessage     = "the profile identity map was reloaded"
 	reloadFailedMessage = "the profile identity map file could not be loaded; the gate keeps the map it runs with"
@@ -49,6 +54,34 @@ const (
 	logKeyClosed        = "closedStreams"
 	logKeyRevoked       = "revoked"
 )
+
+// ErrNoProfileAudience is LoadFileConfig's error when IdentitiesFileEnv is set and
+// ProfileAudienceEnv is not.
+var ErrNoProfileAudience = errors.New("the profile identity map file is set without the profile audience, so no worker can be admitted")
+
+// UnconfiguredCollectors are the gate's metrics for a proxy given the identity file without
+// the profile audience: the info gauge at UnconfiguredGeneration and a zero reload failure
+// count. The proxy serves every other caller as without the gate. No worker can
+// authenticate, since there is no profile audience to present.
+func UnconfiguredCollectors() []prometheus.Collector {
+	info := newGateInfo()
+	info.WithLabelValues(UnconfiguredGeneration).Set(1)
+	return []prometheus.Collector{info, newGateReloadFailures()}
+}
+
+func newGateInfo() *prometheus.GaugeVec {
+	return prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: gateInfoMetric,
+		Help: "1 for the profile identity map the task credential gate runs with, labelled with its generation: the hex SHA-256 of the file as last loaded, empty before any has loaded, or \"unconfigured\" when the profile audience is unset.",
+	}, []string{gateGenerationKey})
+}
+
+func newGateReloadFailures() prometheus.Counter {
+	return prometheus.NewCounter(prometheus.CounterOpts{
+		Name: gateReloadFailures,
+		Help: "Changes to the profile identity map file that could not be loaded, so the gate kept the map it ran with.",
+	})
+}
 
 // errEmptyIdentitiesFile is the load failure of a blank identity map file.
 var errEmptyIdentitiesFile = errors.New("the identity map file is empty; a map with no workers is written {}")
@@ -201,14 +234,8 @@ func NewFileIdentities(path string, interval time.Duration, logger *slog.Logger)
 		callers:  &tokenreview.CallerList{},
 		streams:  k8sapiproxy.NewStreams(),
 		logger:   logger,
-		info: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: gateInfoMetric,
-			Help: "1 for the profile identity map the task credential gate runs with, labelled with its generation: the hex SHA-256 of the file as last loaded, or empty before any has loaded.",
-		}, []string{gateGenerationKey}),
-		failures: prometheus.NewCounter(prometheus.CounterOpts{
-			Name: gateReloadFailures,
-			Help: "Changes to the profile identity map file that could not be loaded, so the gate kept the map it ran with.",
-		}),
+		info:     newGateInfo(),
+		failures: newGateReloadFailures(),
 	}
 	f.live.publish(map[string]Identity{}, "")
 	f.info.WithLabelValues("").Set(1)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -313,9 +314,9 @@ func TestLoadFileConfig(t *testing.T) {
 	if cfg == nil || cfg.Live != live || cfg.ProfileAudience != testAudience || cfg.Identities != nil {
 		t.Fatalf("cfg = %+v, want the gate on with live and no env map", cfg)
 	}
-	// A file with no audience would gate nobody: an error, never a gate that is quietly off.
-	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || err == nil || !strings.Contains(err.Error(), IdentitiesFileEnv) {
-		t.Errorf("no audience: cfg %+v err %v, want an error naming %s", cfg, err, IdentitiesFileEnv)
+	// A file with no audience admits no worker: ErrNoProfileAudience, for the binary to report.
+	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || !errors.Is(err, ErrNoProfileAudience) || !strings.Contains(err.Error(), IdentitiesFileEnv) {
+		t.Errorf("no audience: cfg %+v err %v, want ErrNoProfileAudience naming %s", cfg, err, IdentitiesFileEnv)
 	}
 }
 

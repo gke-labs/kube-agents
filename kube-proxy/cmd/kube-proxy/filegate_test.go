@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/client-go/rest"
 
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -328,5 +330,50 @@ func TestFileGateRefusesAWorkerAuthenticatedBeforeTheReload(t *testing.T) {
 	}
 	if got := audit.last(); got != taskgate.ReasonTaskCredential {
 		t.Errorf("audit reason = %q, want %q", got, taskgate.ReasonTaskCredential)
+	}
+}
+
+// The identity file without the profile audience is no reason to stop, since that would take
+// every agent's kubectl down over a render slip. The proxy serves, admits no worker, never
+// reads the file, logs the problem, and reports the generation as unconfigured, so nothing
+// waiting for it to load a map sees one loaded.
+func TestFileGateWithoutTheAudienceServesUnconfigured(t *testing.T) {
+	var logs strings.Builder
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	path := filepath.Join(t.TempDir(), "identities.json")
+	writeFileLater(t, path, "not json")
+	opts, run, err := options(nil, envOf(map[string]string{taskgate.IdentitiesFileEnv: path}), logger)
+	if err != nil || run == nil {
+		t.Fatalf("options: run %v err %v, want a server", run != nil, err)
+	}
+	if opts.Authorize != nil || len(opts.ReloadableAudienceCallers) != 0 || len(opts.AudienceCallers) != 0 || opts.Streams != nil {
+		t.Errorf("opts = %+v, want no gate and no profile audience", opts)
+	}
+	if !strings.Contains(logs.String(), gateUnconfiguredMessage) {
+		t.Errorf("log = %s, want the unconfigured message", logs.String())
+	}
+	reg := prometheus.NewPedanticRegistry()
+	for _, c := range opts.Collectors {
+		if err := reg.Register(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, fam := range families {
+		for _, m := range fam.GetMetric() {
+			for _, l := range m.GetLabel() {
+				got = append(got, fam.GetName()+"="+l.GetValue())
+			}
+			if c := m.GetCounter(); c != nil && c.GetValue() != 0 {
+				t.Errorf("%s = %v, want 0: the file must not be read", fam.GetName(), c.GetValue())
+			}
+		}
+	}
+	if want := []string{"kubeagents_kube_proxy_profile_gate_info=" + taskgate.UnconfiguredGeneration}; !slices.Equal(got, want) {
+		t.Errorf("labels = %v, want %v", got, want)
 	}
 }

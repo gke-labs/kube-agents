@@ -30,6 +30,10 @@ const (
 	// flagValueSeparator joins a flag to a value given in the same argument.
 	flagValueSeparator = "="
 
+	// gateUnconfiguredMessage is logged when the identity file is set without the profile
+	// audience: the proxy serves, and admits no worker.
+	gateUnconfiguredMessage = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
+
 	// workersNotAdmittedFormat is the startup error of a gate whose workers the server
 	// cannot admit for the profile audience. Its arguments are the profile audience's
 	// variable, the identity map's, and the server's own error.
@@ -126,16 +130,26 @@ func options(args []string, getenv func(string) string, logger *slog.Logger) (pr
 // re-reads the file until its context ends.
 func fileOptions(opts proxyserver.Options, path string, args []string, getenv func(string) string, logger *slog.Logger) (proxyserver.Options, func(context.Context), error) {
 	noReload := func(context.Context) {}
-	files := taskgate.NewFileIdentities(path, taskgate.DefaultIdentitiesCheckInterval, logger)
-	cfg, err := taskgate.LoadFileConfig(getenv, files.Live())
+	files := &taskgate.FileIdentities{}
+	cfg, err := taskgate.LoadFileConfig(getenv, nil)
+	if errors.Is(err, taskgate.ErrNoProfileAudience) {
+		// Not a reason to stop: that would take every agent's kubectl down over a render slip.
+		// No worker can authenticate without the audience, every other caller is served as
+		// without the gate, and the generation says unconfigured, so nothing waiting for this
+		// replica to load a map ever sees it loaded.
+		logger.Error(gateUnconfiguredMessage, "error", err.Error())
+		opts.Collectors = taskgate.UnconfiguredCollectors()
+		return opts, noReload, nil
+	}
+	if err == nil {
+		files = taskgate.NewFileIdentities(path, taskgate.DefaultIdentitiesCheckInterval, logger)
+		cfg.Live = files.Live()
+	}
 	if err != nil {
 		if !asksForVersionOrHelp(args) {
 			return proxyserver.Options{}, nil, err
 		}
 		opts.Authorize = refuseAll
-		return opts, noReload, nil
-	}
-	if cfg == nil {
 		return opts, noReload, nil
 	}
 	opts.Authorize = taskgate.FromConfig(*cfg, logger)
