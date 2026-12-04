@@ -432,7 +432,10 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 // neither location nor cluster, and isn't pinned: the shape of a profile
 // whose tasks read a project and no cluster (#6667, row 3). A pinned profile
 // keeps its cluster target (row 4): the gateway sets its three target
-// parameters from the pin whatever its card declares.
+// parameters from the pin whatever its card declares. Whether project is
+// required doesn't matter here: refusing a cluster for a card that declares
+// project optionally refuses more than row 3 needs, never less, and the
+// gateway already refuses either parameter for such a card.
 func takesProjectTarget(prof lib.DispatchProfile) bool {
 	if prof.Pinned {
 		return false

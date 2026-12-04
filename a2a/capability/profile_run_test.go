@@ -36,6 +36,10 @@ func TestPermitsProfile(t *testing.T) {
 		refuse  string // "" = allowed
 	}{
 		{"the grant's own profile, tier and an in-scope target", read, "tse", TierRead, targetInScope, ""},
+		// #6667 row 3: under a project's grant, the project's own scope alone.
+		{"a project grant runs its project's own scope", projectGrant, "tse", TierRead, "project/P", ""},
+		{"a project grant admits no cluster of that project", projectGrant, "tse", TierRead, "project/P/location/L/cluster/C", "admits that project's scope alone"},
+		{"a project grant admits no other project", projectGrant, "tse", TierRead, "project/Q", "outside the capability's scope"},
 		{"an unattended grant runs its profile", profileGrant(TierUnattended, "triage"), "triage", TierUnattended, targetInScope, ""},
 		{"a target outside the grant's scope", read, "tse", TierRead, targetOutOfScope, "outside the capability's scope"},
 		{"an empty target", read, "tse", TierRead, "", "not a well-formed scope"},

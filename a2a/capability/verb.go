@@ -138,7 +138,8 @@ func Permits(e Entry, v Verb, r Scope) error {
 
 // PermitsProfile answers profile.run: does grant e permit running profile at
 // tier for target r. On top of Permits (the verb is in the tier's set and the
-// target is in scope, exactly the grant's own scope when that is a project's), the request's tier must be the grant's own tier and the
+// target is in scope, exactly the grant's own scope when that is a
+// project's), the request's tier must be the grant's own tier and the
 // request's profile the one the grant was minted for, and the request's
 // trigger the grant's (nil only against a grant that binds none, #4685), and
 // so must each of its run claims (RunClaims), but for the downgrade below.

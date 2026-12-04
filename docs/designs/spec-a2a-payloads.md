@@ -231,7 +231,8 @@ carries the parent's `profileChain` (the waiting profile tasks above the parent,
 its `scope`. The dispatcher reads those for one purpose, to refuse: a child whose `session` names a
 profile it dispatches is refused when it lacks `scope` (an older gateway's, which never checked),
 when its profile is already on the chain (the chain's head may start one child of its own
-profile), or when its target lies outside the parent's scope. Nothing reads `via` as a reason to
+profile), when the parent's scope is a project's (`project/<id>`, #6667: a project task runs no
+child), or when its target lies outside the parent's scope. Nothing reads `via` as a reason to
 admit a task. The worker adapter reads a wake's `via.delegate` (#6861) only to decide whether to
 offer that wake the delegate tool. It grants nothing the gateway doesn't check again: every
 delegation the wake asks for meets the gateway's checks as any turn's does.
