@@ -33,12 +33,14 @@ def test_the_probe_reads_the_children_it_can_name() -> None:
             "executorState": "completed",
             "final": True,
             "result": "ok",
+            "terminalSource": "executor",
         },
         {
             "taskId": "kid-2",
             "executorState": "input-required",
             "question": "east or west?",
             "result": 7,
+            "terminalSource": ["supervisor"],
         },
         {"taskId": "kid-3", "unread": True},
         {"addressee": "platform"},
@@ -49,7 +51,12 @@ def test_the_probe_reads_the_children_it_can_name() -> None:
     assert probe is not None
     assert probe.children == (
         inject.ProbeChild(
-            "kid-1", addressee="platform", state="completed", final=True, result="ok"
+            "kid-1",
+            addressee="platform",
+            state="completed",
+            final=True,
+            result="ok",
+            terminal_source="executor",
         ),
         inject.ProbeChild("kid-2", state="input-required", question="east or west?"),
         inject.ProbeChild("kid-3", unread=True),

@@ -816,7 +816,11 @@ class ProbeChild:
     ``state`` is ``""`` when its stream holds no events, and ``unread`` says
     the door could not read the stream, so only the id and addressee are
     known. ``result`` is its result's text, ``reason`` its terminal message's,
-    ``question`` the ask of a child paused input-required.
+    ``question`` the ask of a child paused input-required. ``terminal_source``
+    is whose word a final child's end is, ``"executor"`` or ``"supervisor"``
+    (the gateway or dispatcher wrote it), and ``""`` until it is final or on
+    a door older than the field. Read it with ``state``: an executor that
+    failed on its own account still reads ``"executor"``.
     """
 
     task_id: str
@@ -827,6 +831,7 @@ class ProbeChild:
     result: str = ""
     reason: str = ""
     question: str = ""
+    terminal_source: str = ""
 
 
 def _children(raw: Any) -> tuple[ProbeChild, ...] | None:
@@ -854,6 +859,7 @@ def _children(raw: Any) -> tuple[ProbeChild, ...] | None:
                 result=text("result"),
                 reason=text("reason"),
                 question=text("question"),
+                terminal_source=text("terminalSource"),
             )
         )
     return tuple(out)
