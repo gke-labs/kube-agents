@@ -435,9 +435,15 @@ TPU_TOPOLOGY_DELIMITER = "x"
 TPU_TOPOLOGY_DIM_RE = re.compile(r"^[1-9]\d*$")
 TPU_TOPOLOGY_MIN_DIMS = 2
 TPU_MAX_SINGLE_HOST_CHIPS = 8
+TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE: dict[str, int] = {}
+for _tpu_type, _tpu_chips in TPU_SINGLE_HOST_TOPOLOGIES:
+    TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE[_tpu_type] = max(
+        TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(_tpu_type, 0), _tpu_chips
+    )
 TPU_TAINT_VALUE = "present"
 TAINT_EFFECT_NO_SCHEDULE = "NoSchedule"
-K8S_NODE_CONDITION_TAINT_PREFIX = "node.kubernetes.io/"
+GKE_NODE_READINESS_TAINT_PREFIX = "readiness.k8s.io/"
+TPU_ACCELERATOR_COUNT_LABEL = "cloud.google.com/gke-accelerator-count"
 NODE_INSTANCE_TYPE_LABEL = "node.kubernetes.io/instance-type"
 TPU_NAP_LIMIT_SEVERITY = "major"
 TPU_NAP_LIMIT_IMPACT = (
@@ -2728,17 +2734,17 @@ def _pod_single_node_label(template_spec: dict, key: str) -> str:
     return next(iter(matched)) if len(matched) == 1 else ""
 
 
-def _custom_tpu_blocking_taints(
-    taints: Sequence[dict] | None, *, ignore_node_conditions: bool = False
-) -> tuple[tuple[str, str, str], ...]:
-    """Extract custom `NoSchedule`/`NoExecute` taints on a TPU pool or node.
+def _custom_tpu_blocking_taints(taints: Sequence[dict] | None) -> tuple[tuple[str, str, str], ...]:
+    """Extract standing custom `NoSchedule`/`NoExecute` taints on a TPU pool or node.
 
     Skips GKE's default `google.com/tpu=present:NoSchedule` taint (auto-tolerated
-    by GKE's TPU admission webhook on Pods requesting `google.com/tpu`), and on
-    live `Node` objects also skips transient `node.kubernetes.io/*` condition taints.
+    by GKE's TPU admission webhook on Pods requesting `google.com/tpu`), node-state
+    and Cluster Autoscaler startup taints (`collect._is_node_state_taint`), and
+    GKE Node Readiness Controller `readiness.k8s.io/*` startup taints.
     """
     if not taints:
         return ()
+    from collect import _is_node_state_taint
     from upgrade_retrospective import BLOCKING_TAINT_EFFECTS
 
     out: set[tuple[str, str, str]] = set()
@@ -2752,7 +2758,7 @@ def _custom_tpu_blocking_taints(
         value = str(taint.get("value") or "")
         if key == TPU_RESOURCE and value == TPU_TAINT_VALUE and effect == TAINT_EFFECT_NO_SCHEDULE:
             continue
-        if ignore_node_conditions and key.startswith(K8S_NODE_CONDITION_TAINT_PREFIX):
+        if _is_node_state_taint(key) or key.startswith(GKE_NODE_READINESS_TAINT_PREFIX):
             continue
         out.add((key, value, effect))
     return tuple(sorted(out))
@@ -2804,12 +2810,11 @@ def _existing_tpu_pools(
         chips = (
             _parse_tpu_quantity((status.get("capacity") or {}).get(TPU_RESOURCE))
             or _parse_tpu_quantity((status.get("allocatable") or {}).get(TPU_RESOURCE))
+            or _parse_tpu_quantity(labels.get(TPU_ACCELERATOR_COUNT_LABEL))
             or pool_chips_by_name.get(pool_name)
             or _machine_type_tpu_chips(str(labels.get(NODE_INSTANCE_TYPE_LABEL) or ""))
         )
-        node_taints = _custom_tpu_blocking_taints(
-            (node.get("spec") or {}).get("taints"), ignore_node_conditions=True
-        )
+        node_taints = _custom_tpu_blocking_taints((node.get("spec") or {}).get("taints"))
         merged_taints = tuple(sorted(set(node_taints) | set(pool_taints_by_name.get(pool_name, ()))))
         caps.add(
             TpuPoolCapability(
@@ -2884,9 +2889,10 @@ def _tpu_pool_matches_workload(
                 return True
         else:
             pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None
+            max_single_host = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(cap.tpu_type, TPU_MAX_SINGLE_HOST_CHIPS)
             is_multihost = pool_topo_chips is not None and (
                 (cap.chips_per_node is not None and pool_topo_chips > cap.chips_per_node)
-                or (cap.chips_per_node is None and pool_topo_chips > TPU_MAX_SINGLE_HOST_CHIPS)
+                or (cap.chips_per_node is None and pool_topo_chips > max_single_host)
             )
             if not is_multihost and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
                 return True

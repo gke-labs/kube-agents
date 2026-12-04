@@ -8511,12 +8511,167 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
             },
             "status": {},
         }
-        boot_caps = fs._existing_tpu_pools([], [booting_multihost_node], {})
+        # Booting 3D 2x2x2 (8-chip) tpu-v4-podslice node without capacity/pool/instance-type
+        # exceeds v4's 4-chip single-host ceiling and must NOT match an untopologied 4-chip workload.
+        booting_v4_3d_node = {
+            "metadata": {
+                "name": "booting-v4-3d",
+                "labels": {
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v4-podslice",
+                    fs.TPU_TOPOLOGY_LABEL: "2x2x2",
+                },
+            },
+            "status": {},
+        }
+        boot_caps = fs._existing_tpu_pools([], [booting_multihost_node, booting_v4_3d_node], {})
         self.assertIsNotNone(
             fs.check_tpu_nap_limit_unset_workload(
                 self._tpu_workload("v6e-single", tpu_type="tpu-v6e-slice", topology="", tpu_qty="4"),
                 {},
                 existing_tpu_pools=boot_caps,
+            )
+        )
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("v4-single", tpu_type="tpu-v4-podslice", topology="", tpu_qty="4"),
+                {},
+                existing_tpu_pools=boot_caps,
+            )
+        )
+
+        # Booting 2x4 4-chip/node live TPU nodes resolve chips_per_node via pool_chips_by_name,
+        # gke-accelerator-count label, and instance-type label — rejecting 8-chip 2x4 workloads.
+        pool_fallback_pools = [
+            {"name": "v6e-4t-pool", "autoscaling": {"enabled": False}, "config": {"machineType": "ct6e-standard-4t"}}
+        ]
+        booting_pool_fallback_node = {
+            "metadata": {
+                "name": "booting-pool-fallback",
+                "labels": {
+                    fs.NODEPOOL_LABEL: "v6e-4t-pool",
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v6e-slice",
+                    fs.TPU_TOPOLOGY_LABEL: "2x4",
+                },
+            },
+            "status": {},
+        }
+        booting_instance_type_node = {
+            "metadata": {
+                "name": "booting-inst-type",
+                "labels": {
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v5-lite-podslice",
+                    fs.TPU_TOPOLOGY_LABEL: "2x4",
+                    fs.NODE_INSTANCE_TYPE_LABEL: "ct5lp-hightpu-4t",
+                },
+            },
+            "status": {},
+        }
+        booting_accel_count_node = {
+            "metadata": {
+                "name": "booting-accel-count",
+                "labels": {
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v5-lite-device",
+                    fs.TPU_TOPOLOGY_LABEL: "2x4",
+                    fs.TPU_ACCELERATOR_COUNT_LABEL: "4",
+                },
+            },
+            "status": {},
+        }
+        fallback_caps = fs._existing_tpu_pools(
+            pool_fallback_pools,
+            [booting_pool_fallback_node, booting_instance_type_node, booting_accel_count_node],
+            {"v6e-4t-pool": 1},
+        )
+        for tpu_t in ("tpu-v6e-slice", "tpu-v5-lite-podslice", "tpu-v5-lite-device"):
+            self.assertIsNotNone(
+                fs.check_tpu_nap_limit_unset_workload(
+                    self._tpu_workload("eight-chip", tpu_type=tpu_t, topology="2x4", tpu_qty="8"),
+                    {},
+                    existing_tpu_pools=fallback_caps,
+                )
+            )
+            self.assertIsNone(
+                fs.check_tpu_nap_limit_unset_workload(
+                    self._tpu_workload("four-chip", tpu_type=tpu_t, topology="2x4", tpu_qty="4"),
+                    {},
+                    existing_tpu_pools=fallback_caps,
+                )
+            )
+
+        # Startup/readiness taints on pool config and transient node-state taints on live nodes
+        # must NOT cause false positives, and an autoscaling pool with one manually tainted live
+        # node still covers untolerating workloads via its untainted pool config.
+        startup_and_autoscale_pools = [
+            {
+                "name": "startup-tainted-tpu",
+                "autoscaling": {"enabled": True},
+                "config": {
+                    "machineType": "ct5lp-hightpu-4t",
+                    "taints": [
+                        {"key": "readiness.k8s.io/gke-pd-csi-ready", "value": "pending", "effect": "NO_SCHEDULE"},
+                        {
+                            "key": "startup-taint.cluster-autoscaler.kubernetes.io/init",
+                            "value": "true",
+                            "effect": "NO_SCHEDULE",
+                        },
+                        {
+                            "key": "ignore-taint.cluster-autoscaler.kubernetes.io/warmup",
+                            "value": "true",
+                            "effect": "NO_SCHEDULE",
+                        },
+                    ],
+                },
+            },
+            {
+                "name": "autoscale-tpu-one-manual-taint",
+                "autoscaling": {"enabled": True},
+                "config": {"machineType": "ct6e-standard-4t"},
+            },
+        ]
+        transient_and_manual_nodes = [
+            {
+                "metadata": {
+                    "name": "ready-startup-node",
+                    "labels": {
+                        fs.NODEPOOL_LABEL: "startup-tainted-tpu",
+                        fs.TPU_ACCELERATOR_LABEL: "tpu-v5-lite-podslice",
+                        fs.TPU_TOPOLOGY_LABEL: "2x2",
+                    },
+                },
+                "spec": {
+                    "taints": [
+                        {"key": "node.cilium.io/agent-not-ready", "effect": "NoSchedule"},
+                        {"key": "ToBeDeletedByClusterAutoscaler", "effect": "NoSchedule"},
+                    ]
+                },
+                "status": {"capacity": {"google.com/tpu": "4"}},
+            },
+            {
+                "metadata": {
+                    "name": "manually-tainted-autoscale-node",
+                    "labels": {
+                        fs.NODEPOOL_LABEL: "autoscale-tpu-one-manual-taint",
+                        fs.TPU_ACCELERATOR_LABEL: "tpu-v6e-slice",
+                        fs.TPU_TOPOLOGY_LABEL: "2x2",
+                    },
+                },
+                "spec": {"taints": [{"key": "dedicated", "value": "debug", "effect": "NoSchedule"}]},
+                "status": {"capacity": {"google.com/tpu": "4"}},
+            },
+        ]
+        resilient_caps = fs._existing_tpu_pools(
+            startup_and_autoscale_pools,
+            transient_and_manual_nodes,
+            {"startup-tainted-tpu": 1, "autoscale-tpu-one-manual-taint": 1},
+        )
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(), {}, existing_tpu_pools=resilient_caps)
+        )
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("v6e-autoscale", tpu_type="tpu-v6e-slice", topology="2x2", tpu_qty="4"),
+                {},
+                existing_tpu_pools=resilient_caps,
             )
         )
 

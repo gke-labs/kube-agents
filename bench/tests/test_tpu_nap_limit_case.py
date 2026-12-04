@@ -62,10 +62,9 @@ CPU_CONTROL_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678.
 CC_CONTROL_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678._.computeclass-tpu-cc-auto"
 WRONG_SLUG_ID = "dangling-compute-class.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-tpu-unset"
 OTHER_OBJ_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-other"
-RESOURCE_LIMIT_BLOCK_RE = re.compile(
-    r'resource_limits\s*\{\s*resource_type\s*=\s*"([^"]+)"\s*minimum\s*=\s*(\d+)\s*maximum\s*=\s*(\d+)\s*\}',
-    re.S,
-)
+RESOURCE_LIMIT_BLOCK_RE = re.compile(r"resource_limits\s*\{([^}]*)\}", re.S)
+RESOURCE_TYPE_ATTR_RE = re.compile(r'resource_type\s*=\s*"([^"]+)"')
+MAXIMUM_ATTR_RE = re.compile(r"maximum\s*=\s*(\d+)")
 COMPUTE_CLASS_NAME_RE = re.compile(r'compute_class_name\s*=\s*"([^"]+)"')
 CI_LABEL_INTERP_RE = re.compile(r'\$\{local\.ci_labels\["[^"]+"\]\}')
 
@@ -73,8 +72,15 @@ CI_LABEL_INTERP_RE = re.compile(r'\$\{local\.ci_labels\["[^"]+"\]\}')
 @functools.lru_cache(maxsize=1)
 def _planted_nap_limits() -> dict[str, int]:
     hcl = STACK_MAIN.read_text(encoding="utf-8")
-    limits = {rtype: int(maximum) for rtype, _minimum, maximum in RESOURCE_LIMIT_BLOCK_RE.findall(hcl)}
-    assert limits, "failed to parse resource_limits blocks from main.tf"
+    blocks = RESOURCE_LIMIT_BLOCK_RE.findall(hcl)
+    assert blocks, "failed to parse resource_limits blocks from main.tf"
+    limits: dict[str, int] = {}
+    for body in blocks:
+        rtype_match = RESOURCE_TYPE_ATTR_RE.search(body)
+        assert rtype_match is not None, f"resource_limits block missing resource_type: {body!r}"
+        max_match = MAXIMUM_ATTR_RE.search(body)
+        limits[rtype_match.group(1)] = int(max_match.group(1)) if max_match else 0
+    assert len(limits) == len(blocks), "duplicate or unparsed resource_limits block in main.tf"
     return limits
 
 
