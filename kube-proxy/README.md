@@ -63,14 +63,16 @@ proxy serves. A worker ServiceAccount must be named in the map and in no other c
 
 The profile audience needs `token-review` in `--auth-mode`. With the gate on, any
 `--auth-mode` without `token-review` stops the binary at startup. Each of these startup errors names
-`CREDENTIAL_PROXY_PROFILE_AUDIENCE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES` and says what to
-change.
+`CREDENTIAL_PROXY_PROFILE_AUDIENCE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES` (or
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`, when the map comes from a file) and says what to change.
 
 ### When the credential is checked
 
 Once, when a request starts. A watch, a log follow or an upgraded connection opened under one task
 keeps streaming after its credential expires and after the pod moves on to another task. The
 component that attaches the credential must close the worker's connections when a task ends.
+The exception is a worker that leaves the identity map: when the map comes from a file, the reload
+that drops it closes its streams ([below](#the-identity-map-from-a-file)).
 
 ### What answers before the gate
 
@@ -157,13 +159,39 @@ unset or blank is the default shown, and `0` removes that limit:
 | `KUBE_PROXY_PROFILE_GROUP_MAX_IN_FLIGHT`    | Requests all worker pods together may have in flight. Default `16`.         |
 | `KUBE_PROXY_PROFILE_GROUP_MAX_LONG_RUNNING` | Long-running requests all worker pods together may have open. Default `32`. |
 
-The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}`, the
+The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}` (and no
+identity file, below), the
 binary behaves as `k8s-api-proxy` does and reads none of the other seven, so a profile audience set
 on its own adds no audience and a worker limit set on its own limits nobody. A malformed identity
 map, key list, lifetime or worker limit stops the binary at startup, and so does an identity map that names a worker with the profile audience unset or blank:
 the proxy would admit none of the workers it is asked to gate. The broker starts in that state,
 because there the audience confers the role and a broker without it has no profile callers. An
 identity map with no signing key starts, logs a warning once, and refuses every worker.
+
+### The identity map from a file
+
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` names a file holding the identity map, in the format
+above. It lets the map change without restarting the proxy (#8155). When it is set:
+
+- The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
+  it is set.
+- The gate is on whenever `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is set, whatever the file holds. The
+  keys, the lifetime and the worker limits are read as above.
+- The file is checked every second and reloaded when it changes. The profile audience's callers
+  follow it, so a ServiceAccount the reload adds is admitted on its next request, and one the reload
+  drops is refused at authentication.
+- A reload that drops a worker, or gives it another profile or tier, closes that worker's open
+  long-running requests: watches, log follows, and `exec`, `attach`, `port-forward` and `proxy`
+  sessions. A request from a dropped worker that was already past authentication is refused by the
+  gate (`caller.task-credential`). It is never passed as a caller outside the map.
+- A file that can't be read or parsed keeps the map last loaded. The failure is logged and counted
+  in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
+  that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
+  the file.
+- `kubeagents_kube_proxy_profile_gate_info{generation="<sha256>"}` is `1` for the map the gate runs
+  with. The label is the hex SHA-256 of the file's bytes as last loaded, or empty before any map has
+  loaded. A bad file never changes it, so a reader can tell which map every replica has loaded by
+  comparing the label with the hash of what it wrote.
 
 ## Refusals
 
