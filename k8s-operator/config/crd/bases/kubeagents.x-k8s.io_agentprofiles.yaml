@@ -168,8 +168,8 @@ spec:
                     maxTurns:
                       description: |-
                         MaxTurns is the turn budget: how many model calls one task's turn may
-                        make. The call past it is refused and the task fails with
-                        error_max_turns. Unset or 0 is the worker's default, 20.
+                        make. On core-agent the call past it is refused and the task fails
+                        with error_max_turns. Unset or 0 is the worker's default, 20.
                       format: int32
                       minimum: 0
                       type: integer

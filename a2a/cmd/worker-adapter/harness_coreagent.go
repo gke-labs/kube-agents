@@ -100,7 +100,7 @@ func (coreAgentBuilder) personaCovers(rel string) bool { return coreagent.Covers
 
 // coreAgentMaxTurns is the worker's turn budget for core-agent, which caps
 // each turn's model calls: A2A_MAX_TURNS (an AgentProfile's
-// spec.harness.maxTurns, or a scheduled run's), else defaultMaxTurns, the
+// spec.harness.maxTurns), else defaultMaxTurns, the
 // budget Claude Code's --max-turns gave the same workers. A value that isn't
 // a positive whole number stops the worker at start rather than run a turn
 // with no cap or a wrong one.

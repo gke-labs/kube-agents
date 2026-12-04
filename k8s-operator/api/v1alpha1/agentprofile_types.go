@@ -274,8 +274,8 @@ type AgentProfileHarness struct {
 	Model string `json:"model,omitempty"`
 
 	// MaxTurns is the turn budget: how many model calls one task's turn may
-	// make. The call past it is refused and the task fails with
-	// error_max_turns. Unset or 0 is the worker's default, 20.
+	// make. On core-agent the call past it is refused and the task fails
+	// with error_max_turns. Unset or 0 is the worker's default, 20.
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxTurns int32 `json:"maxTurns,omitempty"`

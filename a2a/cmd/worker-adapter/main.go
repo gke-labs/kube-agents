@@ -75,8 +75,8 @@ const (
 	// defaultModel is the profile-neutral alias LiteLLM routes; naming the
 	// concrete model belongs in the install, not here.
 	defaultModel = "model-default"
-	// defaultMaxTurns bounds one task's agent loop. A string because it is
-	// passed straight through as an argv value.
+	// defaultMaxTurns bounds one task's agent loop when A2A_MAX_TURNS is
+	// unset: a string, as the variable is, parsed by coreAgentMaxTurns.
 	defaultMaxTurns = "20"
 	// defaultAllowedTools is the harness tool surface, deliberately narrow:
 	// no Bash, no in-place edits, nothing that reaches the network. It has to
