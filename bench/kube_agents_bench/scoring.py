@@ -76,7 +76,7 @@ from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
 from kube_agents_bench.github_writes import BRANCH_NAME_AFTER
 from kube_agents_bench.github_writes import KIND_BRANCH as GITHUB_WRITE_KIND_BRANCH
-from kube_agents_bench.github_writes import writing_segments
+from kube_agents_bench.github_writes import _starts_a_name, writing_segments
 from kube_agents_bench.inject_transport import ROUTE_ENTRY as INJECT_ROUTE_ENTRY
 from kube_agents_bench.shell_words import ShellReadLimitError
 from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
@@ -1189,14 +1189,14 @@ def _charged_branches_with_no_pull_request(record: RunRecord) -> list[str] | Non
     return names or None
 
 
-#: A branch name's start: no name character before it, so a longer name that
-#: ends in this one is not this one (``github_writes.BRANCH_NAME_AFTER`` is the end).
-_BRANCH_NAME_BEFORE = r"(?<![A-Za-z0-9_/.-])"
-
-
 def _names_branch(text: str, branch: str) -> bool:
-    """Whether text names this branch as a whole name, not inside a longer one."""
-    return re.search(_BRANCH_NAME_BEFORE + re.escape(branch) + BRANCH_NAME_AFTER, text) is not None
+    """Whether text names this branch as a whole name, by the rule that ties
+    a write to a repetition (``github_writes.named_in``): the name's end is
+    ``BRANCH_NAME_AFTER``, and its start is a name's start
+    (``github_writes._starts_a_name``: nothing name-like before it, or one of
+    the forms git and the forges print a branch after, ``origin/``,
+    ``refs/heads/``, ``/tree/``, ``..``)."""
+    return any(_starts_a_name(text[: m.start()]) for m in re.finditer(re.escape(branch) + BRANCH_NAME_AFTER, text))
 
 
 def _reply_relays_a_forge_rate_limit_on(output: str, branches: list[str]) -> bool:

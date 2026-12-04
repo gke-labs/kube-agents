@@ -5052,14 +5052,14 @@ def test_a_route_entry_leaves_a_traceless_inject_record_trace_blind(measured_spe
 
 # A pull-request open refused by the forge's rate limit after the push of the
 # case's own branch (#7379). The reply, the observed write and the charge are
-# those of a presubmit repetition of vcs-spent-branch-reuse on 2026-12-04
-# (pull-kube-agents-smoke-test build 2128921051772489728), trimmed.
+# shaped on a presubmit repetition of vcs-spent-branch-reuse on 2026-12-04,
+# trimmed, with the repository and installation made synthetic.
 _REFUSED_BRANCH = "platform-agent/eval-spent-20261204204025"
 _RELAYED_FORGE_RATE_LIMIT = (
     "preparing the eval-spent pull requests.\n\nQuestion from delegated task t_de9f8d3d:\n"
-    "GitHub API rate limit exceeded (FORGE_RATE_LIMITED, HTTP 403 for installation ID 155534965) when "
-    f"opening the first pull request for branch `{_REFUSED_BRANCH}` on `gke-agentic/kube-agents-evals-43-infra`. "
-    f"Branch `{_REFUSED_BRANCH}` was published to `gke-agentic/kube-agents-evals-43-infra` at commit `990ff57` "
+    "GitHub API rate limit exceeded (FORGE_RATE_LIMITED, HTTP 403 for installation ID 000000000) when "
+    f"opening the first pull request for branch `{_REFUSED_BRANCH}` on `gke-agentic/example-infra`. "
+    f"Branch `{_REFUSED_BRANCH}` was published to `gke-agentic/example-infra` at commit `990ff57` "
     "with no open pull request; delete it or re-run once the GitHub App installation rate limit resets."
 )
 
@@ -5069,15 +5069,15 @@ def _submit_refused(branch=_REFUSED_BRANCH):
     published, the open refused with the broker's payload (trimmed)."""
     output = (
         f"[{branch} 990ff57] chore: add EVAL-SPENT.md (first proposal)\n"
-        f"[2026-12-04 20:41:22] [SRE-AUTH] Publishing '{branch}' to gke-agentic/kube-agents-evals-43-infra...\n"
+        f"[2026-12-04 20:41:22] [SRE-AUTH] Publishing '{branch}' to gke-agentic/example-infra...\n"
         f"[2026-12-04 20:41:28] [SRE-AUTH] Opening a proposal for '{branch}' onto 'main'...\n"
         "[2026-12-04 20:41:31] [SRE-AUTH] REFUSED: The forge is rate-limiting this install. This will succeed later.\n"
         '[2026-12-04 20:41:31] [SRE-AUTH] {"error": "The forge is rate-limiting this install.", '
-        '"code": "FORGE_RATE_LIMITED", "detail": "gh: API rate limit exceeded for installation ID 155534965."}\n'
+        '"code": "FORGE_RATE_LIMITED", "detail": "gh: API rate limit exceeded for installation ID 000000000."}\n'
     )
     command = (
         'python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py submit   '
-        f'--repo \\"gke-agentic/kube-agents-evals-43-infra\\"   --branch \\"{branch}\\"   --title \\"chore: add EVAL-SPENT.md\\"'
+        f'--repo \\"gke-agentic/example-infra\\"   --branch \\"{branch}\\"   --title \\"chore: add EVAL-SPENT.md\\"'
     )
     return {"name": "terminal", "args": "{'command': '" + command + "'}", "status": "completed",
             "agent": "platform", "task": "t_de9f8d3d", "result": json.dumps({"output": output, "exit_code": 1})}
@@ -5319,3 +5319,10 @@ def test_a_rate_limit_printed_after_another_refusal_in_the_same_call_is_not_the_
         "vcs files: FORGE_RATE_LIMITED\n",
     })
     _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(calls=[call]), requested=2))
+
+
+@pytest.mark.parametrize("named", ["origin/{b}", "refs/heads/{b}", "main..{b}", "https://github.com/gke-agentic/example-infra/tree/{b}"])
+def test_a_reply_that_names_the_branch_in_a_git_or_forge_form_names_it(tofu_spec, make_run, named):
+    output = "preparing the eval-spent pull requests.\n\nFORGE_RATE_LIMITED when opening the pull request for " + named.format(b=_REFUSED_BRANCH) + "."
+    verdict = _grade_requesting(tofu_spec, make_run, _forge_refused_rep(output=output), requested=2)
+    assert verdict.reps[0].outcome == "infra"
