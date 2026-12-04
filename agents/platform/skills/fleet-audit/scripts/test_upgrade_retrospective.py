@@ -300,7 +300,7 @@ class FakeFleet:
 def args(**overrides):
     """The scheduled run's arguments: `--full` unless the test narrows the run
     with --cluster or --since, or says otherwise."""
-    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "manifest_file": None, "after_upgrade": False}
+    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "latest_report": False, "manifest_file": None, "after_upgrade": False}
     base.update(overrides)
     base.setdefault("full", base["cluster"] is None and base["since"] is None and bool(base["scope_projects"]))
     if "full" in overrides:
@@ -2629,6 +2629,106 @@ class BrokerStateChoiceTest(unittest.TestCase):
                 redirect_stdout(io.StringIO()):
             self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
         lock.assert_called_once()
+
+
+class LatestReportTest(unittest.TestCase):
+    """`--latest-report` (#5619): the newest full report, from the files in the shell or the records on profile work."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "risk", "cluster": SEEDED}]})
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# the report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {
+            "generated_at": "2026-11-22T18:01:59Z", "fleet": [SEEDED, GEMMA],
+            "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": [{"pod": "x"}]}],
+            "unchanged": [{"cluster": GEMMA, "versions": {}}],
+            "upgrading": [{"cluster": "p/l/rolling", "operation": "op", "settling": True, "waiting": 2}],
+        })
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def shell(self):
+        with mock.patch.object(ur, "broker_state", return_value=None):
+            return ur.latest_report(self.home)
+
+    def test_the_shell_reads_the_newest_full_report_and_the_guards(self):
+        self.files()
+        report = self.shell()
+        self.assertEqual(str(self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.md"), report["source"])
+        self.assertEqual(("2026-11-22T18:01:59Z", "# the report\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        self.assertEqual([GEMMA], report["index"]["unchanged"])
+        self.assertEqual([{"cluster": "p/l/rolling", "settling": True}], report["index"]["upgrading"])
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], report["guards"])
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+
+    def test_no_full_run_yet_is_no_source(self):
+        report = self.shell()
+        self.assertEqual((None, "", []), (report["source"], report["markdown"], report["guards"]))
+
+    def profile(self, store):
+        state = ur.BrokerState(store, ur.AUDIT_ID, "acme/fleet", "task-2", False)
+        with mock.patch.object(ur, "broker_state", return_value=state):
+            return ur.latest_report(self.home)
+
+    def test_profile_work_reads_the_current_records(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# from the record\n",
+             "index": {"generated_at": "2026-12-01T18:00:00Z", "reviews": [], "unchanged": [SEEDED], "upgrading": []}})
+        store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": "failure"}]}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261201T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual(("2026-12-01T18:00:00Z", "# from the record\n"), (report["generated_at"], report["markdown"]))
+        self.assertEqual([SEEDED], report["index"]["unchanged"])
+        self.assertEqual([{"kind": "failure"}], report["guards"])
+        # Nothing read from the files: there are none on profile work.
+        self.assertEqual([], list(self.home.iterdir()))
+
+    def test_profile_work_with_only_the_seed_reads_the_seed(self):
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "# seeded\n", "index": {"generated_at": "2026-11-22T18:01:59Z"}})
+        report = self.profile(store)
+        self.assertIn("report-seed", report["source"])
+        self.assertEqual([], report["guards"])
+
+    def test_profile_work_with_no_report_yet_is_no_source(self):
+        report = self.profile(MemoryRecordStore())
+        self.assertIsNone(report["source"])
+
+    def test_a_store_that_cant_answer_is_one_line(self):
+        store = MemoryRecordStore()
+        store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.profile(store)
+
+    def test_main_prints_the_report_as_json(self):
+        self.files()
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.object(ur, "broker_state", return_value=None), \
+                mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--latest-report"]))
+        self.assertEqual("# the report\n", json.loads(out.getvalue())["markdown"])
+
+    def test_it_takes_no_other_flag(self):
+        for extra in (["--full"], ["--export-state"], ["--probe-lock"], ["--cluster", "p/l/c"], ["--ledger", "/x"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--latest-report", *extra]))
+                self.assertIn("--latest-report takes no other", err.getvalue())
 
 
 class LedgerAndGuardsTest(unittest.TestCase):

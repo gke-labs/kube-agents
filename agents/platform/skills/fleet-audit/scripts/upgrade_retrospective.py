@@ -294,8 +294,10 @@ BROKER_KEY_UNREADABLE_TEXT = "the install's report-store key could not be read: 
 BROKER_STATE_UNREADABLE_TEXT = "the audit-report store's state for {stream} could not be read: {error}. Nothing written."
 BROKER_STATE_SHAPE_TEXT = "the audit-report store's state record {run} for {stream} is not a version-{version} state: {error}. Nothing written."
 EXPORT_DONE_TEXT = "seeded {stream} in the audit-report store: state-{run} and report-{run}"
+LATEST_REPORT_RECORD_SOURCE = "the report record report-{run} of {stream} in the audit-report store"
 EXPORT_ALREADY_TEXT = "{stream} already has its {kind} seed in the audit-report store ({run}); nothing written"
 EXPORT_RESET_PENDING_TEXT = "a reset is pending ({path}): run the baseline the reset asks for before seeding, so the seed is not an archived state"
+LATEST_REPORT_WITH_OTHERS_TEXT = "--latest-report takes no other mode, path or scope flag: it prints the newest full report and does nothing else"
 EXPORT_WITH_OTHERS_TEXT = "--export-state takes no other mode flag: it seeds the audit-report store and does nothing else"
 EXPORT_NOTHING_TEXT = "no ledger at {path}: nothing to seed"
 EXPORT_UNAVAILABLE_TEXT = "the audit-report store could not take the seed: {error}"
@@ -1831,6 +1833,14 @@ def report_index(result: dict) -> dict:
     return {
         **{key: result.get(key) for key in REPORT_INDEX_KEYS},
         "reviews": [{key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS} for review in result.get("reviews") or []],
+        # The clusters the run did not review, and those mid-upgrade (`settling`
+        # past the operation, inside the floor): what an on-demand answer says
+        # about a cluster the report has no review of.
+        "unchanged": [row.get("cluster") for row in result.get("unchanged") or [] if isinstance(row, dict)],
+        "upgrading": [
+            {"cluster": row.get("cluster"), "settling": bool(row.get("settling"))}
+            for row in result.get("upgrading") or [] if isinstance(row, dict)
+        ],
         "counts": {
             "errors": len(sections.get("errors") or []),
             "warnings": len(sections.get("warnings") or []),
@@ -1952,6 +1962,58 @@ def latest_full_report(reports_dir: Path) -> tuple[str, dict]:
     markdown = _read_no_follow(reports_dir / target) or ""
     twin = _read_no_follow(reports_dir / f"{m.group(1)}.json")
     return markdown, report_index(json.loads(twin)) if twin else report_index({})
+
+
+def latest_report(store_dir: Path) -> dict:
+    """`--latest-report`: the newest full report, where this run's store keeps it. Raises StateUnreadable.
+
+    `{source, generated_at, markdown, index, guards}`: the Markdown a reader
+    quotes, the index of the report JSON's fields that decide freshness and
+    coverage, and every guard the state holds. On profile work these are the
+    current report and state records in the audit-report store (#5619); in
+    the shell, the newest full report under `reports/` and `guards.json`.
+    `source` names where it came from, for the answer to cite; None, with
+    empty fields, when no full run has saved a report yet. Read-only, and no
+    lock: it reads what the last finished run left.
+    """
+    _sibling_scripts()
+    broker = broker_state()
+    if broker is not None:
+        import report_status  # noqa: PLC0415
+
+        try:
+            report = report_status.current_run_record(broker.store, report_status.REPORT_RECORD_PREFIX, broker.stream, broker.repo)
+            state = report_status.current_run_record(broker.store, report_status.STATE_RECORD_PREFIX, broker.stream, broker.repo)
+        except (report_status.ReportStoreError, ValueError) as exc:
+            raise StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=exc)) from None
+        if report is None:
+            return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
+        run, data = report
+        try:
+            record = json.loads(data.decode("utf-8"))
+            guards = (json.loads(state[1].decode("utf-8")).get("guards") or {}).get("guards") or [] if state else []
+        except (UnicodeDecodeError, ValueError, AttributeError) as exc:
+            raise StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=exc)) from None
+        index = record.get("index") or {}
+        return {
+            "source": LATEST_REPORT_RECORD_SOURCE.format(run=run, stream=broker.stream),
+            "generated_at": index.get("generated_at"),
+            "markdown": record.get("markdown") or "",
+            "index": index,
+            "guards": guards,
+        }
+    reports_dir = store_dir / REPORTS_SUBDIR
+    markdown, index = latest_full_report(reports_dir)
+    if not markdown:
+        return {"source": None, "generated_at": None, "markdown": "", "index": index, "guards": []}
+    guards = load_json(store_dir / GUARDS_FILENAME, empty_guards(), version=GUARDS_VERSION, move_aside=False)
+    return {
+        "source": str(reports_dir / os.readlink(reports_dir / LATEST_REPORT_LINK)),
+        "generated_at": index.get("generated_at"),
+        "markdown": markdown,
+        "index": index,
+        "guards": guards.get("guards") or [],
+    }
 
 
 def _export_refusal(store_dir: Path, ledger_path: Path, guards_path: Path) -> tuple[int, str] | None:
@@ -6369,6 +6431,11 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
         getattr(args, "probe_lock", False) or any(getattr(args, flag, None) for flag in EXPORT_EXCLUSIVE)
     ):
         raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
+    if getattr(args, "latest_report", False) and (
+        getattr(args, "probe_lock", False) or getattr(args, "export_state", False)
+        or any(getattr(args, flag, None) for flag in EXPORT_EXCLUSIVE)
+    ):
+        raise argparse.ArgumentTypeError(LATEST_REPORT_WITH_OTHERS_TEXT)
     if getattr(args, "probe_lock", False) and any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
         raise argparse.ArgumentTypeError(PROBE_LOCK_WITH_OTHERS_TEXT)
     if getattr(args, "reset_ledger", False) and any(getattr(args, flag, None) for flag in RESET_LEDGER_EXCLUSIVE):
@@ -6378,8 +6445,11 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     # readable, or the sandbox's scope guard with no flags is refused here.
     declared_scope.set(getattr(args, "scope_projects", None), getattr(args, "scope_unread", None), getattr(args, "scope_exclude_clusters", None))
     project = project_override(args)
-    # None of these three sweeps the fleet, so none needs the declared scope.
-    if not (getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False) or getattr(args, "export_state", False)):
+    # None of these four sweeps the fleet, so none needs the declared scope.
+    if not (
+        getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False)
+        or getattr(args, "export_state", False) or getattr(args, "latest_report", False)
+    ):
         if project is not None and not project:
             raise argparse.ArgumentTypeError(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
         if project:
@@ -7211,6 +7281,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-report", action="store_true", help="print the report without writing it to the store")
     parser.add_argument("--manifest-file", help=f"also write the fleet-audit collector manifest here (the contract `audit_report.py finish --manifest-file` cross-checks the SOP's document against); the SOP passes the harness's path for the stream, {harness_manifest_path()}, where `finish`'s --no-collector-manifest waiver and `start`'s scrub look for this run's manifest")
     parser.add_argument("--reset-ledger", action="store_true", help=f"the second remedy for a crash record, after the restore (the record moved back under the file's name, or the guards from the newest {REPORTS_SUBDIR}/<stamp>.json): archive the crash records ({CRASH_RECORD_GLOB}, {GUARDS_RECORD_GLOB}) and the live ledger and guards files (the store's, or --ledger/--guards) under the store's {ARCHIVE_SUBDIR}/<stamp>/ and mark the store, so the next full run is a baseline the SOP files nothing from; does nothing on a store with no record and no file absent beside the other. With no other mode flag (--dry-run, --ledger and --guards apart)")
+    parser.add_argument("--latest-report", action="store_true", help="print the newest full report as JSON (source, generated_at, markdown, index, guards): the records in the audit-report store on profile work, the files under the store directory in the shell. Read-only. With no other mode flag")
     parser.add_argument("--export-state", action="store_true", help="seed the audit-report store, once, with this file store's ledger, guards and newest full report as state-seed and report-seed, for profile runs to start from; safe to retry, and leaves a seed already there as it is. With no other mode flag")
     parser.add_argument("--probe-lock", action="store_true", help="test the lock without taking it: a non-blocking flock attempt on .lock, held for no time, reading and writing nothing; exit 0 when free, 1 with the holder line when another run holds it. With no other mode flag")
     parser.add_argument("--full", action="store_true", help=f"the fleet-wide run: records and may change the ledger's fleet set, prunes departed projects and clusters (no project when handed the fleet_scope tool's {fleet_scope_args.UNRESOLVED_SCOPE_ROW} row, or when an undeclared install's projects listing failed or did not name the active project: the swept set is then not the fleet), writes {REPORTS_SUBDIR}/<finish-UTC>.md and moves {LATEST_REPORT_LINK}; without it a run is scoped whatever its --project set")
@@ -7375,6 +7446,13 @@ def main(argv: list[str] | None = None) -> int:
     except argparse.ArgumentTypeError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
+    if args.latest_report:
+        try:
+            print(json.dumps(latest_report(data_dir()), indent=2, sort_keys=True))
+        except (StateUnreadable, PermissionError, OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_USAGE
+        return 0
     if args.export_state:
         rc, line = export_state(data_dir())
         print(line, file=sys.stderr if rc else sys.stdout)

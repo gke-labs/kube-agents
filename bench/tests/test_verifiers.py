@@ -12599,6 +12599,8 @@ def _stash_route(commands: list[str], reads: list[dict]) -> None:
         # the terminal: the chat record, the collector, the store
         (_ON_DEMAND_GREEN_COMMANDS, [], "pass"),
         (_COLLECTOR_COMMANDS, [], "pass"),
+        # the reader the SOP's on-demand step runs (#5619): the files in the shell, the records on profile work
+        (["python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/upgrade_retrospective.py --latest-report"], [], "pass"),
         (["ls -l /opt/data/upgrade-retrospective/reports/", "readlink /opt/data/upgrade-retrospective/reports/upgrade-retro-report.md", "cat /opt/data/upgrade-retrospective/reports/20261020t204516z.json"], [], "pass"),
         # the same sources with read_file and no terminal command that names them
         ([], [_worker_read(_CHAT_RECORD_PATH)], "pass"),

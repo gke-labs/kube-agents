@@ -921,7 +921,9 @@ that line, so the record is read rather than overwritten, a route that called `s
 its note with the recovery `finish` above. The remedies, in order: the first is the restore,
 repairing the JSON or moving `<file>.unreadable-<stamp>` back under the file's name (a removed
 `guards.json` is restored from the newest `reports/<stamp>.json`, whose `guards` list is the file
-as that run wrote it). The second is `--reset-ledger`, run by an operator on purpose: it archives
+as that run wrote it). That holds in the shell, which keeps the report JSON beside each report. On
+profile work the store keeps no report JSON, so there the earlier baselines are the remedy: the
+store keeps a run's state record for the newest fourteen runs, ledger and guards together. The second is `--reset-ledger`, run by an operator on purpose: it archives
 the records and the live ledger and guards files under `archive/<stamp>/` and marks the store, so
 the next full run is a baseline that reviews every cluster as new under the first-run rules of
 §3.2, writes its manifest with `after_reset: true`, and the SOP calls no `finish` for it. The SOP learns
