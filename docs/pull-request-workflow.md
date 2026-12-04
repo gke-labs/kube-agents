@@ -292,16 +292,18 @@ request. It does not read the release date of a tag, so it also shows a release 
 days old.
 
 The same run can keep one tracking issue current with the pins that are due, so that the owners do
-not have to open the run. The issue has the label `images:pin-refresh`, and its assignee is the
-primary owner of the area. The run opens the issue when a pin is due, replaces its text each week,
-adds a comment when another pin becomes due, and closes the issue when no pin is due; if a person
-closes it while a pin is due, the next run opens it again. A pin that is older than the cadence and
-whose registry read failed is listed as not checked: it opens no issue, and it keeps an open issue
-open. Nothing writes until a maintainer starts it: a run by hand is a dry run that prints the action
-and sends only reads, a run by hand with `dry_run` off writes, and the weekly run writes only while
-the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes refuses a ref that is not
-`main`. [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the
-text of the issue.
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,

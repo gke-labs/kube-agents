@@ -396,6 +396,8 @@ class ReportTest(GitRepoCase):
         name, _, value = lines[1].partition("=")
         self.assertEqual(name, report.TRACKING_OUTPUT)
         data = json.loads(value)
+        self.assertEqual(sorted(data), ["made_at", "max_age_days", "pins", "pins_sha256"])
+        self.assertEqual(data["made_at"], NOW.strftime(report.TRACKING_TIME_FORMAT))
         self.assertEqual(data["max_age_days"], report.MAX_AGE_DAYS)
         self.assertEqual(data["pins_sha256"], report.pins_sha256(report.load_pins(self.repo.root)))
 
@@ -417,11 +419,11 @@ class ReportTest(GitRepoCase):
         self.assertNotIn("busy", value)
 
     def test_the_sum_over_the_pins_changes_with_a_name_a_tag_or_a_digest(self):
-        pins = [{"name": "a", "tag": "1.0.0", "digest": ""}]
+        pins = [{"name": "a", "repository": "reg.example/a", "tag": "1.0.0", "digest": ""}]
         base = report.pins_sha256(pins)
         self.assertRegex(base, r"^[0-9a-f]{64}$")
-        self.assertEqual(base, report.pins_sha256([dict(pins[0], repository="reg.example/a", line=3)]))
-        for change in ({"name": "b"}, {"tag": "1.0.1"}, {"digest": DIGEST_A}):
+        self.assertEqual(base, report.pins_sha256([dict(pins[0], source="images.json", line=3)]))
+        for change in ({"name": "b"}, {"repository": "reg.example/b"}, {"tag": "1.0.1"}, {"digest": DIGEST_A}):
             self.assertNotEqual(base, report.pins_sha256([dict(pins[0], **change)]), change)
         self.assertNotEqual(base, report.pins_sha256(pins * 2))
 

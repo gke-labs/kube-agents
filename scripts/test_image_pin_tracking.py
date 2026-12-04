@@ -53,7 +53,7 @@ def row(name, pin, age=100, patch=None, line=None, moved=None, failed=False):
         "name": name,
         "pin": pin,
         "age_days": age,
-        "over_cadence": age > CADENCE,
+        "over_cadence": age is not None and age > CADENCE,
         "newer_patch": patch,
         "newer_line": line,
         "digest_moved": moved,
@@ -140,12 +140,13 @@ class TrackingCase(unittest.TestCase):
         (self.root / "docs").mkdir()
         (self.root / "docs" / "ownership.md").write_text(OWNERSHIP, encoding="utf-8")
         self.github = FakeGitHub()
+        self.waits = []
         self.alpha = row("alpha", "1.0.0", patch="1.0.4", line="1.1.0")
         self.beta = row("beta", "2.0.0", age=45, moved=True)
         self.gamma_failed = row("gamma", "stable", failed=True)
 
     def data(self, *rows, cadence=CADENCE):
-        return json.dumps(report.tracking_data(report.load_pins(self.root), list(rows), cadence))
+        return json.dumps(report.tracking_data(report.load_pins(self.root), list(rows), cadence, NOW))
 
     def run_tracking(self, data, *argv, ref="refs/heads/main", token="t"):
         env = {"GITHUB_REF": ref, "GITHUB_REPOSITORY": REPO, tracking.DATA_ENV: data}
@@ -153,9 +154,10 @@ class TrackingCase(unittest.TestCase):
             env["GITHUB_TOKEN"] = token
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            # The shared client waits between two attempts; a test does not.
-            with mock.patch("github_api.time.sleep"):
-                code = tracking.main(["--root", str(self.root), *argv], opener=self.github.opener, now=NOW)
+            # The shared client waits between two attempts; a test gets the wait time and does not wait.
+            code = tracking.main(
+                ["--root", str(self.root), *argv], opener=self.github.opener, now=NOW, sleep=self.waits.append
+            )
         return code, out.getvalue(), err.getvalue()
 
 
@@ -176,16 +178,16 @@ class ActionTest(TrackingCase):
         self.assertIn("older than 30 days, with a newer version or digest upstream", body)
         self.assertIn("| `alpha` | `1.0.0` | 100 | `1.0.4` | `1.1.0` | — |", body)
         self.assertIn("| `beta` | `2.0.0` | 45 | — | — | **new digest** |", body)
-        self.assertIn("Not checked in this run: `gamma`. Each is older than 30 days, and a registry read failed", body)
+        self.assertIn("Not checked in this run: `gamma`. For each, a registry read failed on a pin that is older than 30 days", body)
         self.assertIn(f"[`docs/pull-request-workflow.md`](https://github.com/{REPO}/blob/main/docs/pull-request-workflow.md)", body)
         self.assertIn(f"(https://github.com/{REPO}/actions/workflows/image-pin-report.yml)", body)
         self.assertIn("This text is the state of 2026-12-07.", body)
         # The error text of a failed read is not in the data, so it cannot reach the issue.
         self.assertNotIn("busy", body)
         # The marker is the last line, and the next run reads the names from it.
-        self.assertEqual(body.splitlines()[-1], "<!-- image-pin-tracking due=alpha,beta,gamma -->")
-        self.assertEqual(tracking.marker_names(body), ["alpha", "beta", "gamma"])
-        self.assertEqual(tracking.marker_names(body.replace("\n", "\r\n")), ["alpha", "beta", "gamma"])
+        self.assertEqual(body.splitlines()[-1], "<!-- image-pin-tracking due=alpha,beta -->")
+        self.assertEqual(tracking.marker_names(body), ["alpha", "beta"])
+        self.assertEqual(tracking.marker_names(body.replace("\n", "\r\n")), ["alpha", "beta"])
 
     def test_an_open_issue_gets_the_new_text_and_a_comment_only_for_a_pin_that_is_new(self):
         self.run_tracking(self.data(self.alpha))
@@ -228,6 +230,9 @@ class ActionTest(TrackingCase):
         self.assertEqual(issue["state"], "open")
         self.assertIn("No pin is due in this run.", issue["body"])
         self.assertIn("Not checked in this run: `gamma`", issue["body"])
+        # The text says why the issue is open with no due pin, and when it closes.
+        self.assertIn("so the issue stays open while one is in this line", issue["body"])
+        self.assertIn("closes it when the report could check each old pin and finds none that is due", issue["body"])
         self.assertEqual(self.github.comments, {})
         # With no issue, a pin that is only not checked opens none.
         self.github.issues.clear()
@@ -235,6 +240,37 @@ class ActionTest(TrackingCase):
         code, out, _ = self.run_tracking(self.data(self.gamma_failed))
         self.assertEqual((code, self.github.writes()), (0, []))
         self.assertIn("nothing  (no pin is due, and no tracking issue is open; 0 due, 1 not checked)", out)
+
+    def test_a_pin_that_goes_from_not_checked_to_due_gets_its_comment(self):
+        # Week 1: alpha is due, and the read of gamma failed. Week 2: the read works, and gamma is due.
+        self.run_tracking(self.data(self.alpha, self.gamma_failed))
+        number = self.github.issues[0]["number"]
+        self.assertEqual(tracking.marker_names(self.github.issues[0]["body"]), ["alpha"])
+        self.github.calls.clear()
+        gamma_due = row("gamma", "stable", moved=True)
+        self.run_tracking(self.data(self.alpha, gamma_due))
+        self.assertEqual(self.github.writes(), [("POST", f"/issues/{number}/comments"), ("PATCH", f"/issues/{number}")])
+        self.assertEqual(self.github.comments[number], ["The report of 2026-12-07 adds to the pins that are due: `gamma`."])
+
+    def test_a_pin_with_no_age_and_something_newer_keeps_the_issue_open(self):
+        # git gave no age, so the report cannot say that the pin is not due: no close.
+        issue = self.github.add(7)
+        no_age = row("alpha", "1.0.0", age=None, patch="1.0.4")
+        data = json.loads(self.data(no_age))
+        self.assertEqual([(pin["name"], pin["age_days"], pin["not_checked"]) for pin in data["pins"]], [("alpha", None, True)])
+        code, out, _ = self.run_tracking(json.dumps(data))
+        self.assertEqual((code, issue["state"]), (0, "open"))
+        self.assertIn("update   #7 (0 due, 1 not checked)", out)
+        self.assertIn("Not checked in this run: `alpha`.", issue["body"])
+        # A pin with no age and nothing newer upstream is current: it is not in the data.
+        self.assertEqual(json.loads(self.data(row("alpha", "1.0.0", age=None)))["pins"], [])
+
+    def test_the_last_marker_of_a_text_is_the_one_that_counts(self):
+        body = "a person pasted this:\n<!-- image-pin-tracking due=old -->\ntext\n<!-- image-pin-tracking due=alpha,beta -->\n"
+        self.assertEqual(tracking.marker_names(body), ["alpha", "beta"])
+        self.assertEqual(tracking.marker_names("<!-- image-pin-tracking due= -->"), [])
+        self.assertIsNone(tracking.marker_names("no marker"))
+        self.assertIsNone(tracking.marker_names(None))
 
     def test_a_closed_issue_opens_again_when_a_pin_is_due_and_stays_closed_when_none_is(self):
         self.github.add(5, state="closed")
@@ -323,6 +359,36 @@ class GuardTest(TrackingCase):
         self.assertIn("the pins of this checkout are not the pins that the report read", err)
         self.assertEqual(self.github.calls, [])
 
+    def test_data_of_an_earlier_report_writes_nothing(self):
+        # A second attempt of only the job that writes gets the output of the report job of the first
+        # attempt. With no pin moved, the sum agrees; the time of the report is what tells.
+        def made(delta):
+            data = json.loads(self.data(self.alpha))
+            data["made_at"] = (NOW + delta).strftime(report.TRACKING_TIME_FORMAT)
+            return json.dumps(data)
+
+        hours, minutes = datetime.timedelta(hours=1), datetime.timedelta(minutes=1)
+        for delta in (-(tracking.DATA_MAX_AGE_HOURS * hours + minutes), -3 * 24 * hours,
+                      (tracking.DATA_CLOCK_SKEW_MINUTES + 1) * minutes):
+            code, _, err = self.run_tracking(made(delta))
+            self.assertEqual(code, 1, delta)
+            self.assertIn("with the data of an earlier report. Start a new run", err)
+        self.assertEqual(self.github.calls, [])
+        # The report of a run that is in time, also with a clock that is a little ahead: accepted.
+        for delta in (-(tracking.DATA_MAX_AGE_HOURS * hours - minutes), -minutes, 2 * minutes):
+            self.github = FakeGitHub()
+            code, _, _ = self.run_tracking(made(delta))
+            self.assertEqual((code, len(self.github.issues)), (0, 1), delta)
+
+    def test_the_wait_between_two_attempts_of_a_request_does_not_run_in_a_test(self):
+        # A comment that fails with a server error two times and then goes: two waits, given to the test.
+        self.github.add(7)
+        self.github.fail[("POST", f"/repos/{REPO}/issues/7/comments")] = [http_error(502), http_error(503)]
+        code, _, _ = self.run_tracking(self.data(self.alpha, self.beta))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.waits), 2)
+        self.assertEqual(len(self.github.comments[7]), 1)
+
     def test_data_of_another_form_writes_nothing(self):
         good = json.loads(self.data(self.alpha))
         pin = good["pins"][0]
@@ -350,6 +416,15 @@ class GuardTest(TrackingCase):
             "a not-checked value that is a text": changed(not_checked="tags: <b>busy</b>"),
             "an age that is a text": changed(age_days="100"),
             "an age at the cadence": changed(age_days=CADENCE),
+            "an age of very many days": changed(age_days=tracking.AGE_MAX_DAYS + 1),
+            "a due pin with no age": changed(age_days=None),
+            "a cadence of 0 days": json.dumps({**good, "max_age_days": 0}),
+            "a newer tag with a line end": changed(newer_patch="1.0.4\n"),
+            "a newer tag of very many characters": changed(newer_patch="1." + "0" * tracking.TAG_MAX_CHARS),
+            "a digest flag that is a number": changed(digest_moved=1),
+            "a time of another form": json.dumps({**good, "made_at": "yesterday"}),
+            "a time that is a number": json.dumps({**good, "made_at": 1796000000}),
+            "no time": json.dumps({k: v for k, v in good.items() if k != "made_at"}),
             "a pin that is not due and not unchecked": changed(newer_patch=None, newer_line=None),
         }
         for name, data in cases.items():

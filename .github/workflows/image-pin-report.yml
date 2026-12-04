@@ -92,8 +92,9 @@ jobs:
         id: report
         run: python3 scripts/image_pin_report.py --tracking-output "$GITHUB_OUTPUT"
 
-  # The two jobs below hold the token. They run no `crane` and read no
-  # registry: the report job, which has no token, did that.
+  # The two jobs below give the token to the tracking script. They run no
+  # `crane` and read no registry. The report job did that; its token can only
+  # read contents, and no script step of it gets the token.
   dry-run:
     name: Tracking issue, dry run
     needs: report
@@ -138,9 +139,10 @@ jobs:
       # A run that writes takes the script from the tip of main, and not from
       # the commit that started it: a dispatch from a branch would run the
       # script of that branch. The script also refuses to write when the ref of
-      # the run is not main, and when the pins of this checkout are not the
-      # pins that the report job read. So a second attempt of an old run, whose
-      # report job reads an old tree, fails here and writes nothing.
+      # the run is not main, when the pins of this checkout are not the pins
+      # that the report job read, and when the data of the report job is some
+      # hours old. So a second attempt of this job alone, days after its
+      # report, fails here and writes nothing.
       - name: Checkout main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

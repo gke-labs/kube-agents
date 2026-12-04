@@ -51,6 +51,8 @@ SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
 # The name of the step output that holds the data for the tracking issue;
 # image-pin-report.yml gives it to scripts/image_pin_tracking.py.
 TRACKING_OUTPUT = "tracking"
+# The form of the time of the report in that data (UTC).
+TRACKING_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 SECONDS_PER_DAY = 86400
 # A version tag names a patch release when it has this many numbers or more.
 PATCH_NUMBER_COUNT = 3
@@ -214,17 +216,29 @@ def is_due(row):
     return bool(row["over_cadence"] and (row["newer_patch"] or row["newer_line"] or row["digest_moved"]))
 
 
+def cannot_say(row):
+    """The report cannot say whether the pin is due: git gave no age and something is newer
+    upstream or a read failed, or the pin is older than the cadence and a read failed."""
+    if is_due(row):
+        return False
+    if row["age_days"] is None:
+        return bool(row["newer_patch"] or row["newer_line"] or row["digest_moved"] or row["not_checked"])
+    return bool(row["over_cadence"] and row["not_checked"])
+
+
 def pins_sha256(pins):
-    """One sum over the name and the pin of each reported entry. The tracking script
-    compares it with the pins of its own checkout before it writes."""
-    text = json.dumps([[pin["name"], pin["tag"], pin["digest"]] for pin in pins])
+    """One sum over the name, the repository and the pin of each reported entry, in the
+    order of the inventory. The tracking script compares it with the pins of its own
+    checkout before it writes, so data of a tree with other pins is refused."""
+    text = json.dumps([[pin["name"], pin["repository"], pin["tag"], pin["digest"]] for pin in pins])
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def tracking_data(pins, rows, max_age_days):
-    """What the tracking issue needs: each pin that is due, and each pin older than the
-    cadence with a read that failed (the report cannot say whether that one is due). The
-    error text of a failed read stays out: only the fact goes to the job that writes."""
+def tracking_data(pins, rows, max_age_days, now):
+    """What the tracking issue needs: each pin that is due, each pin of which the report
+    cannot say whether it is due (`not_checked`), and the time of the report, so that the
+    tracking script refuses old data. The error text of a failed read stays out: only the
+    fact goes to the job that writes."""
     listed = [
         {
             "name": r["name"],
@@ -233,12 +247,17 @@ def tracking_data(pins, rows, max_age_days):
             "newer_patch": r["newer_patch"],
             "newer_line": r["newer_line"],
             "digest_moved": r["digest_moved"],
-            "not_checked": bool(r["not_checked"]),
+            "not_checked": cannot_say(r),
         }
         for r in rows
-        if is_due(r) or (r["over_cadence"] and r["not_checked"])
+        if is_due(r) or cannot_say(r)
     ]
-    return {"max_age_days": max_age_days, "pins_sha256": pins_sha256(pins), "pins": listed}
+    return {
+        "made_at": now.astimezone(datetime.timezone.utc).strftime(TRACKING_TIME_FORMAT),
+        "max_age_days": max_age_days,
+        "pins_sha256": pins_sha256(pins),
+        "pins": listed,
+    }
 
 
 def _cell_text(text):
@@ -317,7 +336,7 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
     if args.tracking_output:
         # One line `name=value`: JSON with ASCII only has no line end in it.
         with open(args.tracking_output, "a", encoding="utf-8") as handle:
-            handle.write(f"{TRACKING_OUTPUT}={json.dumps(tracking_data(pins, rows, args.max_age_days))}\n")
+            handle.write(f"{TRACKING_OUTPUT}={json.dumps(tracking_data(pins, rows, args.max_age_days, now))}\n")
     return 0
 
 

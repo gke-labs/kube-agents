@@ -12,20 +12,25 @@ script gets that list from the report job and makes one issue agree with it:
     none                open             comment, then close as completed
     none                closed or none   nothing
 
-A pin that is older than the cadence and whose registry read failed is in the list as "not
-checked". Such a pin alone opens no issue, and it keeps an open issue open: the report
-cannot say that the pin is current.
+The report cannot say whether some pins are due: a pin that is older than the cadence and
+whose registry read failed, and a pin whose age git did not give. Such a pin is in the
+text as "not checked". Alone it opens no issue, and it keeps an open issue open: the
+report cannot say that the pin is current.
 
 The identity of the tracking issue is a label and a hidden marker on the last line of its
-text. The marker also holds the names of the pins in the list, so the next run knows which
-pin is new. The script replaces the whole text in each run; a person writes in comments.
-The request that opens the issue is sent one time only: after a server error or a lost
-answer the run stops, and the next run reads the issues. If two issues with the marker are
-open, the run names them and fails until a person closes one.
+text. The marker also holds the names of the pins that are due, so the next run knows
+which pin is new. While the issue is open, the script replaces the whole text in each
+run; a person writes in comments. The request that opens the issue is sent one time only:
+after a server error or a lost answer the run stops, and the next run reads the issues. If
+two issues with the marker are open, the run names them and fails until a person closes
+one.
 
-The data comes from another job, so the script checks it before use: each name and pin is
-one of this checkout, and the sum over the pins is the sum that the report made. A report
-of another commit fails that check and writes nothing.
+The data comes from another job, so the script checks it before use. Each value has the
+type and the form that the report writes. Each name and pin is one of this checkout, and
+the sum over the pins is the sum that the report made, so data of a tree with other pins
+writes nothing. The data also holds the time of the report: data that is older than
+DATA_MAX_AGE_HOURS writes nothing, so a second attempt of only the job that writes, days
+after the report, cannot put old registry reads into the issue.
 
 `.github/workflows/image-pin-report.yml` runs it. `--dry-run` prints the action and writes
 nothing: in a dry run the client refuses each request that is not a GET. A run that writes
@@ -116,7 +121,17 @@ NO_VALUE = "—"
 DATE_FORMAT = "%Y-%m-%d"
 # The keys of one pin in the data, as image_pin_report.tracking_data writes them.
 PIN_KEYS = ("name", "pin", "age_days", "newer_patch", "newer_line", "digest_moved", "not_checked")
-DATA_KEYS = ("max_age_days", "pins_sha256", "pins")
+DATA_KEYS = ("made_at", "max_age_days", "pins_sha256", "pins")
+# The report job has a limit of 60 minutes, and the job that writes starts behind it. Data
+# that is older than this is of an earlier report: a second attempt of this job alone.
+DATA_MAX_AGE_HOURS = 6
+# How far the clock of the report job can be ahead of the clock of this job.
+DATA_CLOCK_SKEW_MINUTES = 5
+# The most characters of a tag (the limit of a registry) and the most days of an age in the data.
+TAG_MAX_CHARS = 128
+AGE_MAX_DAYS = 36500
+NEW_DIGEST = "**new digest**"
+NO_PIN_DUE = "No pin is due in this run."
 
 TITLE = "images: refresh the pins of images.json that are due"
 BODY = """\
@@ -132,7 +147,7 @@ The refresh cadence and the steps of a refresh are in [`{refresh_doc}`]({refresh
 
 - The report finds no pin that is due: each pin above moved, or upstream has nothing newer for it.
 
-Do not close this issue by hand. The workflow closes it when no pin is due. If a person closes it before that, the workflow opens it again.
+Do not close this issue by hand. The workflow closes it when the report could check each old pin and finds none that is due. If a person closes it while a pin is due, the workflow opens it again.
 Write in comments only: the workflow replaces this text in each run. This text is the state of {date}.
 
 The workflow [`image-pin-report.yml`]({workflow_url}) opens, updates and closes this issue.
@@ -144,8 +159,9 @@ TABLE_HEAD = (
     "| --- | --- | --- | --- | --- | --- |",
 )
 NOT_CHECKED = (
-    "\nNot checked in this run: {names}. Each is older than {max_age_days} days, and a registry read failed, "
-    "so the report cannot say whether it is due.\n"
+    "\nNot checked in this run: {names}. For each, a registry read failed on a pin that is older than "
+    "{max_age_days} days, or git gave no age. The report cannot say whether these pins are due, so the issue "
+    "stays open while one is in this line.\n"
 )
 NEW_COMMENT = "The report of {date} adds to the pins that are due: {names}."
 REOPEN_COMMENT = "The report of {date} finds pins that are due: {names}. The workflow opens this issue again."
@@ -253,12 +269,28 @@ def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def read_data(text, pins):
+def _made_at(value):
+    """The time of the report in the data, or None if the value does not have its form."""
+    if not isinstance(value, str):
+        return None
+    try:
+        made = datetime.datetime.strptime(value, report.TRACKING_TIME_FORMAT)
+    except ValueError:
+        return None
+    return made.replace(tzinfo=datetime.timezone.utc)
+
+
+def _is_tag(value):
+    return isinstance(value, str) and len(value) <= TAG_MAX_CHARS and report.VERSION_RE.fullmatch(value) is not None
+
+
+def read_data(text, pins, now):
     """(max_age_days, the pins that are due, the pins that are not checked), each list by name.
 
     `pins` is `image_pin_report.load_pins` of this checkout. The data crossed a job border,
     so each value has the type and the form that the report writes, each name and pin is
-    one of `pins`, and the sum over the pins is the sum of this checkout. BadData if not.
+    one of `pins`, the sum over the pins is the sum of this checkout, and the report is not
+    older than DATA_MAX_AGE_HOURS. BadData if not.
     """
     try:
         data = json.loads(text)
@@ -266,13 +298,22 @@ def read_data(text, pins):
         raise BadData(f"the data is not JSON ({error})") from error
     if not isinstance(data, dict) or sorted(data) != sorted(DATA_KEYS):
         raise BadData(f"the data does not have the keys {', '.join(DATA_KEYS)}")
-    max_age_days, rows = data["max_age_days"], data["pins"]
-    if not _is_int(max_age_days) or max_age_days < 1 or not isinstance(rows, list):
+    max_age_days, rows, made = data["max_age_days"], data["pins"], _made_at(data["made_at"])
+    if not _is_int(max_age_days) or not 1 <= max_age_days <= AGE_MAX_DAYS or not isinstance(rows, list):
         raise BadData("max_age_days is not a number of days, or pins is not a list")
+    if made is None:
+        raise BadData("made_at is not the time of a report")
+    age = now - made
+    if age > datetime.timedelta(hours=DATA_MAX_AGE_HOURS) or age < -datetime.timedelta(minutes=DATA_CLOCK_SKEW_MINUTES):
+        raise BadData(
+            f"the report is of {data['made_at']}: it is older than {DATA_MAX_AGE_HOURS} hours, or its time is "
+            "ahead of this job. This is a second attempt of this job alone, with the data of an earlier report. "
+            "Start a new run"
+        )
     if data["pins_sha256"] != report.pins_sha256(pins):
         raise BadData(
             f"the pins of this checkout are not the pins that the report read: {report.INVENTORY} changed "
-            "between the two jobs, or the report read another commit. Start a new run"
+            "between the two jobs, or the report read another tree. Start a new run"
         )
     tag_of = {pin["name"]: pin["tag"] for pin in pins}
     due, not_checked, seen = [], [], set()
@@ -280,17 +321,22 @@ def read_data(text, pins):
         if not isinstance(row, dict) or sorted(row) != sorted(PIN_KEYS):
             raise BadData(f"a pin does not have the keys {', '.join(PIN_KEYS)}")
         name = row["name"]
-        if not isinstance(name, str) or not NAME_RE.fullmatch(name) or tag_of.get(name) != row["pin"] or name in seen:
+        if not isinstance(name, str) or tag_of.get(name) != row["pin"] or name in seen:
             raise BadData("a pin of the data is not a pin of this checkout, or it is there two times")
+        if not NAME_RE.fullmatch(name):
+            # The next run could not read this name back from the marker, and would open a second issue.
+            raise BadData(f"the name `{name}` of {report.INVENTORY} cannot be in the marker of the issue")
         seen.add(name)
-        newer = [row["newer_patch"], row["newer_line"]]
-        if not all(tag is None or (isinstance(tag, str) and report.VERSION_RE.match(tag)) for tag in newer):
+        newer, moved, age_days = [row["newer_patch"], row["newer_line"]], row["digest_moved"], row["age_days"]
+        if not all(tag is None or _is_tag(tag) for tag in newer):
             raise BadData(f"{name}: a newer tag does not have the form of a version tag")
-        if row["digest_moved"] not in (True, False, None) or not isinstance(row["not_checked"], bool):
+        if not (moved is None or isinstance(moved, bool)) or not isinstance(row["not_checked"], bool):
             raise BadData(f"{name}: digest_moved or not_checked is not a flag")
-        if not _is_int(row["age_days"]) or row["age_days"] <= max_age_days:
+        if not (age_days is None or (_is_int(age_days) and max_age_days < age_days <= AGE_MAX_DAYS)):
             raise BadData(f"{name}: the age is not more than the cadence of {max_age_days} days")
-        if any(newer) or row["digest_moved"] is True:
+        # Due: an age above the cadence and something newer upstream. Each other pin of the
+        # data must be one of which the report cannot say (`not_checked`).
+        if age_days is not None and (any(newer) or moved is True) and not row["not_checked"]:
             due.append(row)
         elif row["not_checked"]:
             not_checked.append(row)
@@ -346,10 +392,10 @@ def _names(rows):
 def render_body(repo, max_age_days, due, not_checked, now):
     rows = list(TABLE_HEAD)
     for row in due:
-        digest = "**new digest**" if row["digest_moved"] else NO_VALUE
+        digest = NEW_DIGEST if row["digest_moved"] else NO_VALUE
         cells = [_code(row["name"]), _code(row["pin"]), str(row["age_days"]), _code(row["newer_patch"]), _code(row["newer_line"]), digest]
         rows.append("| " + " | ".join(cells) + " |")
-    table = "\n".join(rows) if due else "No pin is due in this run."
+    table = "\n".join(rows) if due else NO_PIN_DUE
     return BODY.format(
         max_age_days=max_age_days,
         table=table,
@@ -359,7 +405,8 @@ def render_body(repo, max_age_days, due, not_checked, now):
         runs_url=RUNS_URL.format(repo=repo),
         workflow_url=FILE_URL.format(repo=repo, path=WORKFLOW_PATH),
         date=now.strftime(DATE_FORMAT),
-        marker=MARKER.format(names=NAME_SEPARATOR.join(row["name"] for row in [*due, *not_checked])),
+        # The names of the due pins only: a pin that goes from "not checked" to due is new, and gets its comment.
+        marker=MARKER.format(names=NAME_SEPARATOR.join(row["name"] for row in due)),
     )
 
 
@@ -418,7 +465,7 @@ def apply(api, action, issue, body, due, now, assignee):
 
 def track(api, repo, root, data_text, now, dry_run):
     """Read the data and the issues, print the action, and do it. Returns the exit code."""
-    max_age_days, due, not_checked = read_data(data_text, report.load_pins(root))
+    max_age_days, due, not_checked = read_data(data_text, report.load_pins(root), now)
     notes = []
     issues = tracking_issues(api, notes)
     for note in notes:
@@ -450,7 +497,7 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
-def main(argv=None, opener=urllib.request.urlopen, now=None):
+def main(argv=None, opener=urllib.request.urlopen, now=None, sleep=None):
     args = parse_args(argv)
     if not args.dry_run and args.ref != MAIN_REF:
         log(f"a run that writes needs the ref {MAIN_REF}; this ref is `{args.ref}`. Use --dry-run on a different ref.")
@@ -463,7 +510,7 @@ def main(argv=None, opener=urllib.request.urlopen, now=None):
     if not data_text:
         log(f"{DATA_ENV} is not set: the report job gave no data")
         return EXIT_FAILURE
-    api = GitHubAPI(args.repo, token, dry_run=args.dry_run, opener=opener)
+    api = GitHubAPI(args.repo, token, dry_run=args.dry_run, opener=opener, sleep=sleep)
     now = now or datetime.datetime.now(datetime.timezone.utc)
     try:
         return track(api, args.repo, args.root, data_text, now, args.dry_run)
