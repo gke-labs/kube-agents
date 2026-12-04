@@ -325,7 +325,8 @@ RUN mkdir -p /opt/credential-proxy/bin \
        done
 # No Node runtime and no JavaScript package manager, checked after every
 # package install above: none of them may bring one in as a dependency.
-RUN for program in node nodejs npm npx corepack yarn yarnpkg; do \
+# tests/test_worker_image_base.py holds this RUN, its place and its list.
+RUN for program in node nodejs npm npx pnpm pnpx yarn yarnpkg corepack bun bunx deno; do \
       if command -v "${program}" >/dev/null 2>&1; then \
         echo "unexpected JavaScript runtime or package manager in the worker image: ${program}" >&2; exit 1; \
       fi; \
