@@ -417,6 +417,15 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 # reads both headers back; change them together.
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
+# What the gateway's relay and chunker add to a session child's posts
+# (a2a/gateway relay.go, text.go): the mark ahead of a question posted to the
+# room, the fence that closes a chunk cut inside a fenced block (the next
+# chunk reopens it with a bare fence), and a pipe table's delimiter row, which
+# with its header row heads the next chunk of a table cut across posts.
+_ASK_MARK = "❓ "
+_CHUNK_FENCE = "```"
+_CHUNK_FENCE_CLOSE = "\n```"
+_TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
 
 # Appended to the opening turn's message id for the stop a stopped ask sends
 # (stop_hook), so the door's dedupe never answers it with the opening task.
@@ -1543,7 +1552,13 @@ def _append_delivered(
 
 
 def _session_child_sections(fold: inject.Fold) -> list[str]:
-    """The delegated-task sections of a session-routed turn, from its children (#8119).
+    """The delegated-task sections of a session-routed turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold)[0]
+
+
+def _session_child_fold(fold: inject.Fold) -> tuple[list[str], list[str]]:
+    """The delegated-task sections of a session-routed turn, from its children (#8119),
+    and the posts each was read from.
 
     On the session front door a turn delegates through the gateway's child
     tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
@@ -1558,50 +1573,88 @@ def _session_child_sections(fold: inject.Fold) -> list[str]:
     child's question; a fan-out child's question goes back to the session
     alone, and a stopped child's result is muted. So a child's text is folded
     only when the relay posted it: its answer as posts of its own, its question
-    as a post reading "❓ " and the ask (:func:`_posted_whole`). Text the
+    as a post reading "❓ " and the ask (:func:`_posted_run`). Text the
     session's own answer quotes, or that only appears inside a longer post,
     is not the relay's and is not folded; otherwise a check about what the
     person reads could pass on text nobody was shown as the child's. One
     section per child, its question when it asked one, as for a card.
+
+    The second list is each folded child's posts as the room got them, which
+    the caller lifts out of the turn's text (:func:`_lift_posts`) before the
+    sections go after it: the posts sit among the session's own, so leaving
+    them would put the child's words ahead of the first header, where the
+    checks read the session's acknowledgement, and quote them twice.
 
     A child's text the door cut to its bound ends in "…" and never matches,
     so that child is left out (a known gap: its answer was over any check's
     length anyway).
     """
     if fold.route != inject.ROUTE_SESSION or not fold.children:
-        return []
+        return [], []
     posts = fold.shown_posts
-    sections = []
+    sections, runs = [], []
     for child in fold.children:
-        if child.question and _posted_whole(posts, _ASK_MARK + child.question):
+        if child.question and (run := _posted_run(posts, _ASK_MARK + child.question)):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
-        elif child.state == "completed" and child.result and _posted_whole(posts, child.result):
+            runs.append(run)
+        elif child.state == "completed" and child.result and (run := _posted_run(posts, child.result)):
             sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
-    return sections
+            runs.append(run)
+    return sections, runs
 
 
-# The relay's prefix on a child's question posted to the room (relay.go).
-_ASK_MARK = "❓ "
+def _posted_run(posts: list[str], text: str) -> str:
+    """The run of consecutive whole posts that is ``text``, as posted, or "".
 
-
-def _posted_whole(posts: list[str], text: str) -> bool:
-    """Whether ``text`` is a run of consecutive whole posts: the gateway
-    chunks a long post, and the chunks are joined back with nothing between
-    them. Runs of whitespace compare as one, so a chunk cut on a line break
-    still matches; a post that only contains ``text`` does not."""
+    The gateway chunks a long post. Where a cut falls inside a fenced block
+    it closes the fence and reopens it in the next chunk, and where it falls
+    inside a pipe table the next chunk repeats the table's header and
+    delimiter rows; both are undone at each post boundary
+    (:func:`_rejoin_chunk`), and the plain join is tried too. Runs of
+    whitespace compare as one, so a chunk cut on a line break still matches;
+    a post that only contains ``text`` does not.
+    """
     want = _one_space(text)
     if not want:
-        return False
+        return ""
     for start in range(len(posts)):
-        run = ""
+        raw = rejoined = ""
         for post in posts[start:]:
-            run += post
-            got = _one_space(run)
-            if got == want:
-                return True
-            if not want.startswith(got):
+            rejoined = _rejoin_chunk(rejoined, post) if raw else post
+            raw += post
+            plain, undone = _one_space(raw), _one_space(rejoined)
+            if want in (plain, undone):
+                return raw
+            # A post cut inside a fence ends on the close the chunker added,
+            # which the next post's reopening takes back out.
+            pending = _one_space(rejoined.removesuffix(_CHUNK_FENCE_CLOSE))
+            if not any(want.startswith(got) for got in (plain, undone, pending)):
                 break
-    return False
+    return ""
+
+
+def _rejoin_chunk(head: str, post: str) -> str:
+    """``head`` followed by ``post`` with what the chunker added at the cut
+    between them taken back out: a fence it closed and reopened, or a table
+    head it carried into ``post``."""
+    if head.endswith(_CHUNK_FENCE_CLOSE) and post.startswith(_CHUNK_FENCE):
+        return head[: -len(_CHUNK_FENCE_CLOSE)] + post[len(_CHUNK_FENCE) :]
+    lines = post.split("\n", 2)
+    if len(lines) >= 2 and "|" in lines[0] and _TABLE_DELIMITER_ROW.match(lines[1]):
+        table_head = lines[0] + "\n" + lines[1]
+        if table_head in head:
+            return head + post[len(table_head) :]
+    return head + post
+
+
+def _lift_posts(text: str, runs: list[str]) -> str:
+    """``text`` with each of ``runs`` (a child's posts) taken out once, the
+    posts either side of it kept apart by a blank line."""
+    for run in runs:
+        at = text.find(run)
+        if at >= 0:
+            text = "\n\n".join(filter(None, [text[:at].rstrip(), text[at + len(run) :].strip()]))
+    return text
 
 
 def _one_space(text: str) -> str:
@@ -6628,10 +6681,11 @@ class KubeAgentsHarness(AgentHarness):
             # only where the room showed them, and there are no cards to wait
             # on (#8119). A door older than the list reports none, and the
             # turn falls through as before.
-            sections = _session_child_sections(exchange.fold)
+            sections, runs = _session_child_fold(exchange.fold)
             if sections:
-                result.output = _fold_sections(result.output, sections)
-                _append_final(result, sections)
+                result.output = _fold_sections(_lift_posts(result.output, runs), sections)
+                final = str(result.metadata.get("final_message") or "")
+                result.metadata["final_message"] = _fold_sections(_lift_posts(final, runs), sections)
                 return result
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""

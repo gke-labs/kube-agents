@@ -3375,10 +3375,39 @@ def test_a_session_child_s_posted_answer_is_graded_as_its_delegated_result(
 
     assert not result.errors, result.errors
     final = result.metadata["final_message"]
-    assert f"Result of delegated task kid-1:\n{CHILD_RESULT}" in final
-    assert SESSION_ANSWER in final
+    # The child's posts are lifted out of the session's text and go under
+    # their header after it: the session's own words lead, ahead of the first
+    # header where the checks read its acknowledgement, and the child's
+    # answer is quoted once.
+    assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}"
+    assert result.output == final
     assert "kid-2" not in final and FANOUT_QUESTION not in final
     assert len(stub_gateway.submissions) == 1
+
+
+def test_a_single_child_s_posted_question_is_lifted_out_of_the_acknowledgement(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single child's question is posted to the room as "❓ " and the ask.
+    It is folded as that child's question, and its post leaves the session's
+    text, so an acknowledgement check never reads the child's "?" as the
+    session asking."""
+    _session_turn(stub_gateway, monkeypatch, route=inject.ROUTE_SESSION, posted_child=False)
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text="On it: asking platform.", messageId="inj-ack"),
+        entry(3, inject.ENTRY_POST, text="❓ " + FANOUT_QUESTION, messageId="inj-ask"),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
+    ]
+    stub_gateway.probe_children = [
+        {"taskId": "kid-2", "addressee": "platform", "executorState": "input-required", "question": FANOUT_QUESTION},
+    ]
+
+    result = KubeAgentsHarness().run("check both clusters")
+
+    final = result.metadata["final_message"]
+    assert final == f"On it: asking platform.\n\nQuestion from delegated task kid-2:\n{FANOUT_QUESTION}"
+    assert result.output == final
 
 
 def test_a_session_child_s_answer_the_room_never_saw_is_not_folded(

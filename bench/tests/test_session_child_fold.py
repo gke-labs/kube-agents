@@ -197,3 +197,37 @@ def test_only_a_completed_child_with_an_answer_is_folded_as_a_result() -> None:
         harness._session_child_sections(_fold(inject.ROUTE_SESSION, posts, children))
         == []
     )
+
+
+def test_a_child_s_answer_cut_inside_a_fence_or_a_table_still_matches() -> None:
+    """The gateway's chunker closes a fence it cut inside and reopens it in
+    the next post, and repeats a cut table's header and delimiter rows at the
+    head of the next post. Both are undone at the post boundary, so the room
+    having seen the whole answer is what decides."""
+    fenced = "Pods:\n```\napi-1 Running\napi-2 Running\n```\nAll up."
+    table = "| node | ready |\n| --- | --- |\n| a | yes |\n| b | yes |"
+    children = [
+        inject.ProbeChild("kid-fence", state="completed", final=True, result=fenced),
+        inject.ProbeChild("kid-table", state="completed", final=True, result=table),
+    ]
+    posts = [
+        "Pods:\n```\napi-1 Running\n```",
+        "```\napi-2 Running\n```\nAll up.",
+        "| node | ready |\n| --- | --- |\n| a | yes |\n",
+        "| node | ready |\n| --- | --- |\n| b | yes |",
+    ]
+    sections, runs = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, children))
+    assert sections == [
+        f"Result of delegated task kid-fence:\n{fenced}",
+        f"Result of delegated task kid-table:\n{table}",
+    ]
+    assert runs == [posts[0] + posts[1], posts[2] + posts[3]]
+
+
+def test_a_folded_child_s_posts_leave_the_text_once() -> None:
+    """Each folded child's posts come out of the turn's text once, with the
+    posts either side kept apart."""
+    text = "ack.east: 14 nodes Ready\nwest: 9 nodes ReadyBoth clusters are healthy."
+    run = "east: 14 nodes Ready\nwest: 9 nodes Ready"
+    assert harness._lift_posts(text, [run]) == "ack.\n\nBoth clusters are healthy."
+    assert harness._lift_posts(text, ["not posted"]) == text
