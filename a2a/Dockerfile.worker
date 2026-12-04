@@ -298,11 +298,15 @@ RUN mkdir -p /scratch \
 COPY --from=build /out/core-agent-session/ /usr/share/kube-agents/persona/session/
 RUN chmod -R a-w /usr/share/kube-agents/persona/session
 USER node
+# The build this image came from, carried in worker-adapter mcp-relay's
+# User-Agent header (matching deploy/docker/Dockerfile).
+ARG KUBE_AGENTS_VERSION=dev
 # vcs_client's git and working copies: the image's git, and the worker's
 # scratch volume, which the worker empties after every task (the root
 # filesystem is read-only on a profile worker).
 ENV HOME=/home/node \
     KUBE_AGENTS_LOCAL_GIT=/usr/bin/git \
-    KUBE_AGENTS_VCS_ROOT=/scratch/vcs
+    KUBE_AGENTS_VCS_ROOT=/scratch/vcs \
+    KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 
 ENTRYPOINT ["/usr/local/bin/worker-adapter"]
