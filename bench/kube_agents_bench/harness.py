@@ -3190,6 +3190,14 @@ _KNOWN_DIRECTIVES = (
     burst_reads.DIRECTIVE,
     planted_report.DIRECTIVE,
 )
+# Directives this harness once acted on and no longer does, each with what the
+# case should say instead: still refused as unknown, but with a reason that
+# names the retirement rather than a grader older than the case.
+_RETIRED_DIRECTIVES = {
+    "[bench:reply-under-relayed-report]": (
+        f"retired (#8000); move the case to {planted_report.DIRECTIVE}, which plants the report it replies under"
+    ),
+}
 
 
 def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
@@ -4276,6 +4284,11 @@ class KubeAgentsHarness(AgentHarness):
         if replay is not None:
             return self._execute_card_wake(replay, workspace_path)
         unknown = _unknown_directive(prompt)
+        if unknown in _RETIRED_DIRECTIVES:
+            # Infrastructure, never sent to the agent, as any unknown directive.
+            return _infra_failure(
+                f"the prompt opens with {unknown!r}, a bench directive {_RETIRED_DIRECTIVES[unknown]}"
+            )
         if unknown:
             # Sent on, the directive would reach the agent as part of an
             # ordinary ask and the case would be graded on a run that never
