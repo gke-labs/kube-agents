@@ -1515,6 +1515,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy keeps the gate it is running with.
 	var brokerProfiles credentialProxyProfileRead
 	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
+	// The identity map's Secret, before either proxy names the map's hash.
+	// A failed write is a failed read: kube-proxy keeps the gate it runs
+	// with, and the broker step returns it.
+	if brokerProfiles.err == nil {
+		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+			brokerProfiles.err = err
+		}
+	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new

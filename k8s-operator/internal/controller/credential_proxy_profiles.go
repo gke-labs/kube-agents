@@ -128,7 +128,8 @@ func brokerProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles []agen
 	return out
 }
 
-// identitiesJSON is CREDENTIAL_PROXY_PROFILE_IDENTITIES: an object keyed by
+// identitiesJSON is the identity map file's content (and
+// CREDENTIAL_PROXY_PROFILE_IDENTITIES's format): an object keyed by
 // ServiceAccount user, each value {"profile", "tier"}. encoding/json writes map
 // keys sorted, so the pod template only changes when an identity does.
 func (c credentialProxyProfileConfig) identitiesJSON() string {
@@ -145,8 +146,7 @@ func (c credentialProxyProfileConfig) identitiesJSON() string {
 	return string(document)
 }
 
-// callers is the identity map's ServiceAccounts, sorted, for
-// CREDENTIAL_PROXY_ALLOWED_CALLERS.
+// callers is the identity map's ServiceAccounts, sorted.
 func (c credentialProxyProfileConfig) callers() []string {
 	seen := map[string]bool{}
 	var out []string
@@ -168,9 +168,13 @@ func credentialProxyProfileEnv(c credentialProxyProfileConfig) []corev1.EnvVar {
 	if !c.enabled() {
 		return nil
 	}
+	// The map itself is in the Secret both proxies mount
+	// (ensureProfileIdentitiesSecret); its hash changes the pod template
+	// when the map changes, so a binding still rolls each proxy.
 	env := []corev1.EnvVar{
 		{Name: credentialProxyProfileAudienceEnvVar, Value: credentialProxyProfileAudience},
-		{Name: credentialProxyProfileIdentitiesEnvVar, Value: c.identitiesJSON()},
+		{Name: credentialProxyProfileIdentitiesFileEnvVar, Value: profileIdentitiesFilePath()},
+		{Name: credentialProxyProfileIdentitiesSHA256EnvVar, Value: profileIdentitiesSHA256(c)},
 	}
 	// Defensive: credentialProxyProfileConfigFor ensures the key or errors,
 	// so an enabled config carries it. Were it empty, the broker would refuse

@@ -187,6 +187,13 @@ func TestKubeProxyGateEnvIsTheBrokers(t *testing.T) {
 	proxyEnv := kubeProxyContainerEnv(t, agent, gate)
 	brokerEnv := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, cfg)
 	for _, name := range kubeProxyGateEnvVars {
+		// Listed for carrying an older Deployment's gate, no longer rendered.
+		if name == credentialProxyProfileIdentitiesEnvVar {
+			if _, ok := brokerEnvValue(proxyEnv, name); ok {
+				t.Errorf("kube-proxy renders %s: the map is the Secret's", name)
+			}
+			continue
+		}
 		want, ok := brokerEnvValue(brokerEnv, name)
 		if !ok || want == "" {
 			t.Fatalf("the broker renders no %s", name)
@@ -200,7 +207,7 @@ func TestKubeProxyGateEnvIsTheBrokers(t *testing.T) {
 	}
 	rest := slices.DeleteFunc(slices.Clone(proxyEnv), func(e corev1.EnvVar) bool { return slices.Contains(kubeProxyGateEnvVars, e.Name) })
 	if !reflect.DeepEqual(rest, kubeProxyContainerEnv(t, agent, credentialProxyProfileConfig{})) {
-		t.Error("the gate changed kube-proxy's environment beyond its four variables")
+		t.Error("the gate changed kube-proxy's environment beyond its own variables")
 	}
 	for _, list := range []string{"CREDENTIAL_PROXY_ALLOWED_CALLERS", "CREDENTIAL_PROXY_SESSION_CALLERS"} {
 		value, ok := brokerEnvValue(proxyEnv, list)

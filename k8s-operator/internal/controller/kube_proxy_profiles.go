@@ -117,9 +117,15 @@ const (
 // kubeProxyGateEnvVars are the variables the kube-proxy binary's task
 // credential gate reads (kube-proxy/taskgate), which are the ones
 // credentialProxyProfileEnv renders.
+//
+// The environment's map is kept on the list, though no longer rendered, so a
+// pass whose profile read fails after an upgrade carries a Deployment that
+// still has it.
 var kubeProxyGateEnvVars = []string{
 	credentialProxyProfileAudienceEnvVar,
 	credentialProxyProfileIdentitiesEnvVar,
+	credentialProxyProfileIdentitiesFileEnvVar,
+	credentialProxyProfileIdentitiesSHA256EnvVar,
 	credentialProxyTaskSigningKeysEnvVar,
 	credentialProxyTaskCredentialMaxLifetimeEnvVar,
 }
