@@ -5437,5 +5437,63 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
         self.assertEqual(adv_ans["branch"], human_branch)
 
 
+
+class DeclaredIntentRecordTest(unittest.TestCase):
+    """`declared_intent_record` (#7950): the broker's own search of a managed repository's one revision."""
+
+    commit_in = RepositoryVerbTest.commit_in
+    REPOSITORY = SnapshotTest.REPOSITORY
+
+    def setUp(self):
+        SnapshotTest.setUp(self)
+        (self.seed / "knowledge").mkdir()
+        self.tip = self.commit_in(
+            self.seed, "knowledge/checkout.md",
+            "---\ntype: decision\ndeclares:\n  - check: default-sa-automount\n"
+            "    namespace: payments\n    object: Deployment/checkout\n---\nWhy.\n",
+            "a note",
+        )
+        git(self.seed, "push", "--quiet", "origin", "main")
+        self.roles: list[str] = []
+
+    make_broker = SnapshotTest.make_broker
+
+    def managed_broker(self, role="managed"):
+        return self.make_broker(repository_role=lambda forge, repo: self.roles.append(repo) or role)
+
+    def test_a_managed_repository_is_searched_at_its_tip_and_nothing_is_left(self):
+        record = self.managed_broker().declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([f"{self.REPOSITORY}@{self.tip}"], record["searched"])
+        self.assertEqual(
+            [("default-sa-automount", "knowledge/checkout.md")],
+            [(d["check"], d["path"]) for d in record["declarations"]],
+        )
+        self.assertEqual(("task-1", "broker"), (record["run_id"], record["computed_by"]))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_a_repository_the_install_does_not_manage_is_not_read(self):
+        for role in ("context", "unregistered"):
+            with self.subTest(role=role), self.assertRaises(WorkspaceError) as caught:
+                self.managed_broker(role).declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+            self.assertEqual((403, "DECLARED_INTENT_NOT_MANAGED"), (caught.exception.status, caught.exception.fields.get("code")))
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_the_snapshots_ceilings_hold(self):
+        broker = self.managed_broker()
+        broker.max_clone_bytes = 1
+        with self.assertRaises(WorkspaceError) as caught:
+            broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual(413, caught.exception.status)
+        self.assertEqual([], list(self.scratch.iterdir()))
+
+    def test_an_unsafe_archive_raises_and_leaves_nothing(self):
+        import declared_intent_search
+
+        broker = self.managed_broker()
+        with mock.patch.object(declared_intent_search, "extract_archive", side_effect=declared_intent_search.UnsafeArchive("x")):
+            with self.assertRaises(declared_intent_search.UnsafeArchive):
+                broker.declared_intent_record(self.REPOSITORY, "compliance-audit", "task-1")
+        self.assertEqual([], list(self.scratch.iterdir()))
+
 if __name__ == "__main__":
     unittest.main()

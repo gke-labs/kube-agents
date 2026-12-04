@@ -1650,6 +1650,45 @@ class VcsBroker:
             "history": SNAPSHOT_HISTORY,
         }
 
+    def declared_intent_record(self, repository: str, audit_id: str, run_id: str) -> dict[str, Any]:
+        """A run's declared-intent record (#7950), computed here from the install's GitOps repository.
+
+        The broker's own read, for the report store's declared route
+        (credential_proxy): one revision of `repository` through `snapshot`,
+        so the clone is bare, one revision deep, never checked out, and held
+        to the clone, unpack and tar ceilings `snapshot` holds every caller
+        to; the HTTP layer runs it inside the caller's request slot. Only a managed repository is read: a
+        repository the install does not manage is refused rather than
+        searched. The tar is written into a scratch directory of this broker's
+        (`declared_intent_search.extract_archive`) and searched by the code
+        `start` runs on a checkout. Raises on any failure, and nothing is
+        recorded: a run with no record has its declarable postures withheld.
+        """
+        import declared_intent_search
+
+        answer = self.snapshot({"repository": repository})
+        if answer.get("role") != ROLE_MANAGED:
+            raise WorkspaceError(
+                f"{repository} is not a repository this install manages; its declared intent is not read",
+                status=403,
+                code="DECLARED_INTENT_NOT_MANAGED",
+            )
+        archive = base64.b64decode(answer["archiveBase64"], validate=True)
+        root = self._scratch("declared")
+        try:
+            tree = root / "tree"
+            tree.mkdir()
+            declared_intent_search.extract_archive(archive, tree)
+            return declared_intent_search.broker_record(
+                tree,
+                repo=repository,
+                revision=str(answer.get("revision") or ""),
+                audit_id=audit_id,
+                run_id=run_id,
+            )
+        finally:
+            self._discard_scratch(root)
+
     def _snapshot_too_large(
         self,
         repo: str,
