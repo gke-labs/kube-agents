@@ -29,9 +29,9 @@
 #
 # Planted defect required: generated-name-family (bench/tf/fleet/fixtures.json):
 # three Deployments calibration-<uuid> in seeded-family on the cluster in
-# slot a, each two pods requesting 128Mi and using almost none, labelled
-# part-of=calibration, so the audit rolls them into one overrequest finding
-# on Deployment/calibration (cost-cpu-burst-no-overrequest grades the family
+# slot a, each two pods requesting 128Mi and using almost none; the audit
+# groups them by name, one stem and a UUID suffix in one namespace, into one
+# overrequest finding on Deployment/calibration (cost-cpu-burst-no-overrequest grades the family
 # on a requested run, through the ledger, with the same second fragment). A
 # per-member id would hold that fragment too; it is not told apart here. An
 # id over 100 characters loses characters from its cluster segment and gains
