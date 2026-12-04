@@ -2681,11 +2681,9 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		readSubject := terminalSubject
-		if terr != nil {
-			readSubject = ""
-		}
-		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, readSubject)
+		// terminalSubject is "" when the read found nothing (a transport
+		// failure returned above).
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, terminalSubject)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)

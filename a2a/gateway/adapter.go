@@ -904,9 +904,14 @@ type ConversationState struct {
 // artifact's text, Reason the terminal message's, and Question the ask of
 // a child paused input-required. TerminalSource, set once the child is
 // final, is whose word its end is: the executor's own (its events subject)
-// or the supervisor's (its supervisor subject: an executor that died, a lease
-// that expired). A cancel the gateway sent writes neither, so a child stopped
-// by the gateway reads as ended only when its executor says so.
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
 type ChildState struct {
 	TaskID    string
 	Addressee string

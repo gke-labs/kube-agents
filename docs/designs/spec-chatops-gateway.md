@@ -1620,7 +1620,7 @@ not be silent about it.
   root final carries all of it; and `children`, each child task the chain delegated, in the
   order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
   `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
-  child paused input-required (`question`), whose word a final child's end is (`terminalSource`: `executor`, from its events subject, or `supervisor`, from its supervisor subject when its executor died or its lease expired; a cancel the gateway sent writes neither), and `unread` when its stream could not be read; `[]`
+  child paused input-required (`question`), whose word a final child's end is (`terminalSource`: `executor`, from its events subject, which includes an executor that failed on its own account, or `supervisor`, from its supervisor subject, where the gateway or the dispatcher wrote the end, as for an expired lease, a pod that exited without a terminal, or a stop the supervisor completed; read it with `executorState`), and `unread` when its stream could not be read; `[]`
   when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
   the executor's as published, so what a child returned rather than what the room was shown, and
   are bounded like an entry;

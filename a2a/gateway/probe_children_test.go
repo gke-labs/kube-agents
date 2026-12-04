@@ -155,3 +155,67 @@ func TestInjectProbeCarriesTheChildrenOnlyOnAChainRead(t *testing.T) {
 		t.Errorf("third child = %v; want unread with no state", got[2])
 	}
 }
+
+// TestTheReadRouteSaysAChildEndedOnTheSupervisorsWord: a child whose end
+// the supervisor wrote reads terminalSource supervisor on the root's chain
+// read, whether the probe reached it as a chain link (a wake followed it,
+// so the probe folded the wake) or as the link it folded itself (a stopped
+// child wakes nothing, so the chain ends on it).
+func TestTheReadRouteSaysAChildEndedOnTheSupervisorsWord(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		conv   string
+		noWake bool
+	}{
+		{"a wake followed", "discord:g1/t-child-source-wake", false},
+		{"the chain ends on the child", "discord:g1/t-child-source-end", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, spawn := startRigWithSpawner(t)
+			ctx := context.Background()
+			conv := tc.conv
+			origin, _, child := delegated(t, r, spawn, conv, "")
+			end, note := lib.StateFailed, "executor died"
+			if tc.noWake {
+				// The requester's stop, completed by the supervisor: a
+				// canceled child that ends wakes nothing.
+				putRecord(t, r, conv, func(rec *SessionRecord) { rec.MarkCanceled(child.TaskID) })
+				end, note = lib.StateCanceled, "the requester's stop, completed by the supervisor"
+			}
+			if err := r.g.publishSupervisorTerminal(ctx, targetPlatform, child.TaskID, child.ContextID, child.CorrelationID, end, note); err != nil {
+				t.Fatal(err)
+			}
+			woken := func() bool {
+				rec, _ := r.g.reg.Get(ctx, conv)
+				for _, ref := range rec.Tasks {
+					if ref.Role == taskRoleWake && ref.ParentTaskID == child.TaskID {
+						return true
+					}
+				}
+				return false
+			}
+			if !tc.noWake {
+				// The wake on the record, so the probe folds the wake and
+				// reaches the child as a chain link.
+				waitFor(t, "the wake on the record", woken)
+			}
+			waitFor(t, "the child's end on the read route", func() bool {
+				st, err := r.g.probeConversation(withChainUsage(ctx), conv, origin.TaskID)
+				return err == nil && len(st.Children) == 1 && st.Children[0].Final
+			})
+			if tc.noWake && woken() {
+				t.Fatal("a wake followed the stopped child; the probe would not fold the child itself")
+			}
+			st, err := r.g.probeConversation(withChainUsage(ctx), conv, origin.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(st.Children) != 1 || st.Children[0].TaskID != child.TaskID ||
+				!st.Children[0].Final || st.Children[0].TerminalSource != TerminalFromSupervisor {
+				t.Fatalf("children = %+v; want %s final on the supervisor's word", st.Children, child.TaskID)
+			}
+		})
+	}
+}
