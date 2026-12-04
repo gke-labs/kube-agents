@@ -83,7 +83,6 @@ rules:
       - limitranges
       - configmaps
       - serviceaccounts
-      - secrets
     verbs:
       - get
       - list
@@ -6584,6 +6583,8 @@ spec:
               value: /etc/a2a-tiers/tiers.json
             - name: A2A_SESSION_SIGNING_SEED_FILE
               value: /var/run/kube-agents/session-signing/seed
+            - name: A2A_TASK_CREDENTIAL_MAX_LIFETIME
+              value: 6h0m0s
           image: ghcr.io/gke-labs/kube-agents/a2a-gateway:latest
           name: gateway
           ports:

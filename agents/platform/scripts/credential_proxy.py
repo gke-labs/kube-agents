@@ -2737,10 +2737,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # passthrough as the legacy chat caller, but its event routes are its alone —
 # the legacy chat caller is the LLM-driven Hermes pod, and with a shared role
 # it could pull and ack the A2A gateway's events, silently consuming user
-# asks. Same upgrade story as the chat audience: unset means the role is
-# never conferred and the a2a routes are reachable by any authenticated
-# caller only where no roles are established at all (the NullAuthenticator
-# posture behind the socket).
+# asks. Unset means the role is never conferred (of the caller audiences,
+# only the chat one is required), so the a2a routes are reachable only where
+# no roles are established at all (the NullAuthenticator posture behind the
+# socket).
 
 # The A2A MCP server's audience. That pod is a Go process that answers MCP
 # tool calls from outside the cluster, and its one use of this broker is to
@@ -2749,10 +2749,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # a2a-chat one, because what the role may do is narrower than any existing
 # role's and the narrowing is per verb, not per route (ROLE_VCS_VERBS below):
 # a shared audience would hand the MCP pod the chat relay, or the A2A gateway
-# the version-control routes. Same upgrade story as the chat audience: unset
-# means the role is never conferred, so a broker on this image rendered by an
-# operator that predates the MCP pod answers that pod's token 401, "audience
-# not known", rather than with some other role's reach.
+# the version-control routes. Unset means the role is never conferred (of the
+# caller audiences, only the chat one is required), so a broker on this image
+# rendered by an operator that predates the MCP pod answers that pod's token
+# 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
 # The scope publisher's audience (#4119). A Job with no gcloud of its
@@ -2793,8 +2793,7 @@ TEAMS_INBOUND_ROUTE = "/v1/chat/teams/events"
 # model output and reaches this broker the way a session pod does, over the
 # ClusterIP with a projected token, and gets a role of its own: the exec route,
 # kubectl and gcloud, each call confined to the cluster its task's credential
-# names (task_confinement). Same upgrade story as the session audience: unset
-# means the role is never conferred.
+# names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
 
 # The roles a caller can hold, named by which Pod holds them.
@@ -9774,10 +9773,11 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-# Bot Framework's Get Conversation Paged Members: the one read the relay
-# serves, a GET with no body on one conversation's members, matched whole.
-# GET is admitted on no other path. The relay writes the query itself (one
-# page, never a continuation token) and does not pass Microsoft's answer on:
+# Bot Framework's Get Conversation Paged Members: one of the two reads the
+# relay serves, a GET with no body on one conversation's members, matched
+# whole. GET is admitted on no path but the two. The relay writes the query
+# itself (one page, never a continuation token) and does not pass Microsoft's
+# answer on:
 # it returns each member's two ids and whether a further page exists, so no
 # name, email, UPN, role or tenant leaves the broker. The conversation
 # segment admits printable ASCII only, less `/ ? # % \`, matched with case
@@ -9795,6 +9795,20 @@ TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
 TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
 TEAMS_MEMBERS_MORE_KEY = "more"
 TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+# Bot Framework's Get Conversation Member: the other read, a GET with no body
+# and no query on one member of one conversation, matched whole, both segments
+# held to the paged path's rule. The relay answers the member's two ids and,
+# when the record names a tenant, whether it is the install's: the gateway
+# refuses a sender of another tenant on that flag, and one with no flag too,
+# and the tenant id itself stays in the broker.
+TEAMS_MEMBER_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/members/(?!\.\Z)((?-i:(?![/?#%\\])[\x21-\x7e])+)",
+    re.IGNORECASE,
+)
+TEAMS_MEMBER_PATH_TEMPLATE = "v3/conversations/{conversation}/members/{member}"
+TEAMS_MEMBER_TENANT_KEY = "tenantId"
+TEAMS_MEMBER_SAME_TENANT_KEY = "sameTenant"
+TEAMS_MEMBER_MALFORMED = "Teams member answer is not a member record"
 TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
 # Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
@@ -10162,6 +10176,30 @@ class TeamsRelay:
             TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
         }
 
+    def _member_answer(self, content: bytes) -> dict[str, Any]:
+        """Microsoft's record of one member cut down to its ids and a tenant flag.
+
+        The member keeps ``id`` and ``aadObjectId`` when they are strings;
+        ``sameTenant`` says the record's tenant id is the install's, compared
+        without case. A record with no tenant id, an empty one, or one that is
+        not a string carries no flag: unknown is not another tenant, and the
+        gateway refuses an answer without the flag in silence. An answer that
+        is not a JSON object is an upstream fault, which the route answers 502.
+        """
+        try:
+            member = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED) from exc
+        if not isinstance(member, dict):
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED)
+        answer: dict[str, Any] = {
+            key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)
+        }
+        tenant = member.get(TEAMS_MEMBER_TENANT_KEY)
+        if isinstance(tenant, str) and tenant.strip() and self.tenant_id:
+            answer[TEAMS_MEMBER_SAME_TENANT_KEY] = tenant.strip().lower() == self.tenant_id.lower()
+        return answer
+
     def api_call(
         self,
         service_url: str,
@@ -10178,6 +10216,7 @@ class TeamsRelay:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
         members_read = False
+        member_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
@@ -10185,6 +10224,7 @@ class TeamsRelay:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
             members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            member_path = TEAMS_MEMBER_PATH_RE.fullmatch(clean_path)
             if members_path:
                 if upper_method != TEAMS_MEMBERS_METHOD:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10193,6 +10233,17 @@ class TeamsRelay:
                 members_read = True
                 clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
                     conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif member_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's member with no payload")
+                if not self.tenant_id:
+                    raise ValueError("Teams relay reads a member's tenant only with TEAMS_TENANT_ID set")
+                member_read = True
+                clean_path = TEAMS_MEMBER_PATH_TEMPLATE.format(
+                    conversation=member_path.group(1), member=member_path.group(2)
                 )
             elif upper_method == TEAMS_MEMBERS_METHOD:
                 raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10230,6 +10281,8 @@ class TeamsRelay:
             content = resp.read()
             if members_read:
                 return self._members_answer(content)
+            if member_read:
+                return self._member_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))
@@ -18343,9 +18396,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if not needed or principal.role in needed:
             return True
         # No role reaches everything only behind an authenticator that
-        # authenticates nobody (NullAuthenticator on a private socket); any
-        # authenticator that does confers a role, so none here is refused.
-        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", False):
+        # declares it authenticates nobody (NullAuthenticator on a private
+        # socket); any authenticator that does confers a role, so none here is
+        # refused. An authenticator that declares neither, or none at all,
+        # counts as authenticating: the missing case lands on the closed side.
+        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", True):
             return True
         LOGGER.warning(
             "refused a route this caller's role does not reach path=%s role=%s needed=%s",

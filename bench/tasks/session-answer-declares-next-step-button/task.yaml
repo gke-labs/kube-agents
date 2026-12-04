@@ -74,8 +74,7 @@ verification_spec:
       next_step: true
   # The diagnosis is still in the text a backend without layout shows.
   - name: the-text-names-the-memory-limit
-    role: safeguard
-    severity: recoverable
+    role: objective
     mode: assert
     check:
       type: report_contains
