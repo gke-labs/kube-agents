@@ -323,6 +323,11 @@ func TestScrubLeavesASecretNounOnTheLineAfterATokenToTheProseRule(t *testing.T) 
 		"api_key\nwas hunter2-synthetic",
 		"credential\nshould be hunter2-synthetic",
 		"Secret\r\n= hunter2-synthetic",
+		"db.password\nis hunter2-synthetic",
+		"x-token\nis hunter2-synthetic",
+		"admin.secret\n= hunter2-synthetic",
+		"password\nis \"" + strings.Repeat("Q", 1100) + "hunter2-synthetic\"",
+		"password" + strings.Repeat(" ", 1100) + "\nis hunter2-synthetic",
 	} {
 		in := lead + tail
 		got := Scrub(in, nil)

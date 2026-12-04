@@ -522,14 +522,18 @@ var inlineScrubRules = []inlineScrubRule{
 // only where wrappedTokenRedacted says the run is the value's rest.
 var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
 
-// wrappedRestProsePattern is proseSecretPattern anchored at its noun: a
-// run read as a wrapped token's rest that is a prose secret's noun
-// ("password", then "is ..." on the line below) is a label, not the token's
-// rest, and taking it would hide the noun from the prose rule, which reads
-// across line breaks. A word before the noun ("db", then "password is ..."
-// on the next line) is still the rest: the prose rule reads the noun either
-// way.
-var wrappedRestProsePattern = regexp.MustCompile(`^(?:` + proseSecretAtNoun() + `)`)
+// wrappedRestProsePattern is proseSecretPattern anchored at the run's
+// start, the noun led by no word but one joined to it ("db.password",
+// "x-token"): a run read as a wrapped token's rest that holds a prose
+// secret's noun, with its verb on the line below, is a label, not the
+// token's rest, and taking it would hide the noun from the prose rule,
+// which reads across line breaks. A word on its own line before the noun
+// ("db", then "password is ..." on the next line) is still the rest: the
+// prose rule reads the noun either way. The check reads as far as the
+// prose rule would; it ends within the line the value is on (a quoted
+// value never crosses a line break), so the spans of two candidates do not
+// overlap and a long answer stays linear.
+var wrappedRestProsePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]*?(?:` + proseSecretAtNoun() + `)`)
 
 // proseSecretAtNoun is proseSecretPattern without the words it allows
 // before the noun.
@@ -541,10 +545,6 @@ func proseSecretAtNoun() string {
 	}
 	return strings.Replace(p, lead, "", 1)
 }
-
-// wrappedRestProseWindow bounds the text the anchored prose check reads, so
-// each candidate costs a bounded amount and a long answer stays linear.
-const wrappedRestProseWindow = 1024
 
 // wrappedTokenJoiners are the characters a wrapped token's head may end in:
 // the ones a token's own alphabet holds besides letters and digits.
@@ -573,7 +573,7 @@ func wrappedTokenRedacted(s string, m []int) bool {
 	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
 		return false
 	}
-	if wrappedRestProsePattern.MatchString(s[m[4]:min(len(s), m[4]+wrappedRestProseWindow)]) {
+	if wrappedRestProsePattern.MatchString(s[m[4]:]) {
 		return false
 	}
 	rest := s[m[1]:]
