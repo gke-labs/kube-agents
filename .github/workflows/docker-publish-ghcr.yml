@@ -127,7 +127,7 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign Controller Image (GHCR)
         env:
@@ -349,6 +349,8 @@ jobs:
             ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/a2a-worker:latest', env.IMAGE_REPOSITORY) || '' }}
             ghcr.io/${{ env.IMAGE_REPOSITORY }}/a2a-worker:${{ github.sha }}
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/a2a-worker:${{ github.sha }}
+          build-args: |
+            KUBE_AGENTS_VERSION=${{ github.sha }}
 
       # The cluster agent's persona image (#3658): the persona directory is
       # the build context, and the image's /files is what a profile worker
@@ -491,7 +493,7 @@ jobs:
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/web-console:${{ github.sha }}
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign Agent Images (GHCR)
         env:

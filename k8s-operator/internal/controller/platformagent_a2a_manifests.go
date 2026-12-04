@@ -128,7 +128,10 @@ const (
 	// a2aScheduledReportsBucket is lib.ScheduledReportsBucket: a schedule
 	// trigger's finished runs, written by the gateway alone.
 	a2aScheduledReportsBucket = "SCHEDULED_REPORTS"
-	a2aKVStreamPrefix         = "KV_"
+	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
+	// schedule's home-channel thread for a UTC day, the gateway's alone.
+	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
+	a2aKVStreamPrefix        = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -792,6 +795,9 @@ const (
 	a2aNotifyPlatformEnvVar = "A2A_NOTIFY_PLATFORM"
 	a2aNotifyPlatformGchat  = "google_chat"
 	a2aNotifyPlatformSlack  = "slack"
+	// a2aNotifyPlatformInject is the inject door's (lib.NotifyPlatformInject),
+	// named in A2A_NOTIFY_CONVERSATIONS under the eval flag alone.
+	a2aNotifyPlatformInject = "inject"
 	// The agent reads A2A_NOTIFY_PLATFORM and A2A_NOTIFY_CONVERSATIONS as
 	// comma-separated lists of the platform names above.
 	a2aNotifyPlatformSeparator = ","
@@ -928,9 +934,6 @@ const (
 	// a2aProvisionContainerName is the Job pod's one container, named because
 	// the report reader looks its termination state up by name.
 	a2aProvisionContainerName = "provision"
-	// a2aProvisionInboxPrefix is the inbox every connection as provision
-	// passes the CLI, the one its subscribe grant covers.
-	a2aProvisionInboxPrefix = "_INBOX.provision"
 	// a2aProvisionReportAnnotation is stamped on the provision Job once its
 	// report has been read, so the Event fires once per Job run and not on
 	// every pass that sees the same completed Job; the value says what was
@@ -1703,6 +1706,42 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
+// a2aInjectNotifyGrants is the inject door's chat.notify subject, exactly,
+// when the operator was deployed with the eval flag (A2A_INJECT_BACKEND), and
+// nothing otherwise: the agent's publish grant and the gateway's subscribe
+// grant both append it beside the console's, so the subject is reachable on
+// an eval install and on no other. One subject, no wildcard. Here rather
+// than in the identities file because tests/conformance resolves an appended
+// grant helper out of this file.
+func a2aInjectNotifyGrants() []string {
+	if !a2aInjectBackendEnabled() {
+		return nil
+	}
+	return []string{
+		a2aNotifySubjectInject,
+	}
+}
+
+// a2aInjectNotifyExportLines is APP's export of the inject door's notify
+// subject to TRUSTED, where the gateway reads it, and
+// a2aInjectNotifyImportLines is TRUSTED's import of it: the console's pair,
+// under the eval flag alone, "" otherwise.
+func a2aInjectNotifyExportLines() string {
+	var b strings.Builder
+	for _, subject := range a2aInjectNotifyGrants() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
+	}
+	return b.String()
+}
+
+func a2aInjectNotifyImportLines() string {
+	var b strings.Builder
+	for _, subject := range a2aInjectNotifyGrants() {
+		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -1832,6 +1871,17 @@ func a2aNotifyPlatforms(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 	if a2aTeamsNotifyArmed(agent) {
 		platforms = append(platforms, a2aNotifyPlatformTeams)
+	}
+	// The inject door's route (chat.notify.inject), last and only on an eval
+	// install: the gateway serves it only with the door armed, and the
+	// operator grants it only under the same flag (a2aInjectNotifyGrants).
+	// Naming it here is what arms the agent side: the kanban notifier's
+	// conversation stand-in and Hermes's inject platform, and the bridge's
+	// recording of an inject conversation's route (the bridge inherits this
+	// variable). Conversations only: the agent's home-post fallback leaves
+	// it out (chat_notify.CONVERSATION_ONLY_PLATFORMS).
+	if a2aInjectBackendEnabled() {
+		platforms = append(platforms, a2aNotifyPlatformInject)
 	}
 	return platforms
 }
@@ -2280,6 +2330,7 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
+	"KV_SCHEDULE_THREADS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2557,6 +2608,12 @@ func a2aAgentJetStreamGrants() []string {
 //     lists no keys. Create and Update are publishes on
 //     $KV.SCHEDULED_REPORTS.>.
 //
+//   - KV_SCHEDULE_THREADS, each schedule's home-channel thread for a UTC
+//     day (a2a/gateway/schedule_threads.go): the same two verbs, STREAM.INFO
+//     to bind it and DIRECT.GET for the day's entry. Its claim's create,
+//     the thread's update and a failed claim's delete are publishes on
+//     $KV.SCHEDULE_THREADS.>.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2640,6 +2697,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvFeedback := a2aKVStreamPrefix + a2aFeedbackBucket
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
+	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2662,6 +2720,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduledReports,
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
+		"$JS.API.STREAM.INFO." + kvScheduleThreads,
+		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
 	}
 }
 
@@ -3000,7 +3060,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountControl, profiles) + `    ]
@@ -3038,7 +3098,7 @@ accounts {
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4060,6 +4120,7 @@ if ! $NATS consumer info TASKS ` + a2aGatewayRelayDurable + ` --json 2>/dev/null
   exit 1
 fi`
 	}
+	server := a2aNATSAddress(agent)
 	// The reserve the refusal quotes is this CR's, not the default table's:
 	// a CR that declares a bridge at 6 is told the 44 it was sized for, and
 	// a CR that declares more workers than the bridge's default is told the
@@ -4251,7 +4312,7 @@ BUS_TOKEN="$(cat ` + a2aBusTokenPath + `/` + a2aBusTokenFile + `)"
 # lands on an inbox, and this principal may only subscribe under
 # _INBOX.provision.> — the CLI's default _INBOX.<nuid> would be refused and
 # every call would time out.
-NATS="` + a2aBusCLICommand(agent, a2aProvisionInboxPrefix) + `"
+NATS="nats --server ` + a2aNATSTLSScheme + server + ` --tlsca ` + a2aNATSCAFile() + ` --user ${BUS_USER} --password ${BUS_TOKEN} --inbox-prefix=_INBOX.provision"
 
 # max_consumers caps each stream. Consumer durability is a request-body
 # field, so no permission list can hold web to ephemeral ones (see the web user
@@ -4456,6 +4517,15 @@ $NATS kv info PROFILE_LEASES >/dev/null 2>&1 || $NATS kv add PROFILE_LEASES --hi
 # 25KB, so 256MiB holds about ten thousand, over a hundred runs a day for the
 # 90 days.
 $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --max-value-size=262144 --ttl=2160h
+
+# SCHEDULE_THREADS: the home-channel thread each schedule posts into for one
+# UTC day, keyed <jobKey>.<YYYY-MM-DD> (a2a/gateway/schedule_threads.go;
+# docs/designs/scheduling-on-profiles.md section 4, item 3). Written and read
+# only by the gateway, so a failover keeps posting into the day's thread.
+# History 1; a 48h max age keeps a day's entry past its day and then drops
+# it. An entry is a few hundred bytes: 8MiB holds tens of thousands, and a
+# value is capped at 4KiB.
+$NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -4892,106 +4962,82 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: a2aLabels(agent, "provision")},
-				Spec: a2aBusJobPodSpec(agent, a2aProvisionContainerName, a2aProvisionServiceAccountName(agent), a2aProvisionResources(), script, corev1.EnvVar{
-					// Every stream and bucket the script creates takes
-					// this, never a literal: one copy per server, up to
-					// three (a2aStreamReplicas).
-					Name:  a2aStreamReplicasEnv,
-					Value: strconv.Itoa(a2aStreamReplicas(agent)),
-				}),
+				Spec: corev1.PodSpec{
+					ImagePullSecrets: resolveImagePullSecrets(agent.Spec.Deployment),
+					RestartPolicy:    corev1.RestartPolicyNever,
+					// Its own ServiceAccount, holding no RBAC at all: the
+					// token exists to authenticate to the bus, not to talk to
+					// the API server. Automount stays off and the bus token is
+					// an explicit projected volume, so the only credential in
+					// this pod is the audience-bound one it actually needs.
+					ServiceAccountName:           a2aProvisionServiceAccountName(agent),
+					AutomountServiceAccountToken: ptr.To(false),
+					SecurityContext: &corev1.PodSecurityContext{
+						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+						RunAsNonRoot:   ptr.To(true),
+						RunAsUser:      ptr.To(int64(1000)),
+					},
+					// The nats CLI wants a writable HOME for its context
+					// directory even when every call passes --server, so the
+					// hardened read-only root needs somewhere to point it.
+					Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent), {
+						Name:         "tmp",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(a2aProvisionTmpSizeLimit))}},
+					}},
+					Containers: []corev1.Container{{
+						Name:            a2aProvisionContainerName,
+						Image:           a2aProvisionImage(),
+						Command:         []string{"sh", "-c", script},
+						SecurityContext: hardenedSecurityContext(),
+						Resources:       a2aProvisionResources(),
+						// nats-box ships WORKDIR /root and declares no USER,
+						// so it expects to run as root (measured with
+						// `crane config` on 0.14.5). The pod above runs it as
+						// 1000, which cannot so much as stat a 0700 root-owned
+						// directory: the Job died on "stat .: permission
+						// denied" after printing its provisioning JSON, and a
+						// fresh next install came up with a healthy bus and no
+						// streams at all (#1259).
+						//
+						// An image's WORKDIR is chosen for the user that image
+						// expects, so a render overriding the user owns the
+						// working directory too. See hardenedSecurityContext().
+						// This container wants a writable one rather than
+						// merely a traversable one, because it is also the nats
+						// CLI's HOME.
+						WorkingDir: a2aProvisionWritablePath,
+						Env: []corev1.EnvVar{{
+							Name: "HOME", Value: a2aProvisionWritablePath,
+						}, {
+							Name: "XDG_CONFIG_HOME", Value: a2aProvisionWritablePath,
+						}, {
+							// The ServiceAccount this Job claims to be.
+							// Unverified by construction: the callout
+							// derives the real identity from the TokenReview
+							// and never reads this. It is here so the
+							// connection is legible in a server-side log,
+							// not as any part of the decision.
+							Name:  "BUS_USER",
+							Value: a2aServiceAccountName(agent.Namespace, a2aProvisionServiceAccountName(agent)),
+						}, {
+							// Every stream and bucket the script creates takes
+							// this, never a literal: one copy per server, up to
+							// three (a2aStreamReplicas).
+							Name:  a2aStreamReplicasEnv,
+							Value: strconv.Itoa(a2aStreamReplicas(agent)),
+						}},
+						VolumeMounts: []corev1.VolumeMount{
+							{Name: "tmp", MountPath: a2aProvisionWritablePath},
+							a2aBusTokenVolumeMount(),
+							a2aNATSCABundleMount(),
+						},
+					}},
+				},
 			},
 		},
 	}
 	job.Name = a2aProvisionJobName(agent, job.Spec)
 	return job
-}
-
-// a2aBusJobPodSpec is the pod the operator's nats-box Jobs run: the provision
-// Job's and the session-state compact's (buildA2ASessionStateCompactJob). One
-// container named container running command under sh, as serviceAccount,
-// which is also the BUS_USER it claims, with the bus token projected, the bus
-// CA mounted and a writable HOME for the CLI; extraEnv follows the shared
-// variables. The provision Job's name digests this spec, so a change here
-// re-runs provisioning on every install, which is intended.
-func a2aBusJobPodSpec(agent *agentv1alpha1.PlatformAgent, container, serviceAccount string, resources corev1.ResourceRequirements, command string, extraEnv ...corev1.EnvVar) corev1.PodSpec {
-	return corev1.PodSpec{
-		ImagePullSecrets: resolveImagePullSecrets(agent.Spec.Deployment),
-		RestartPolicy:    corev1.RestartPolicyNever,
-		// Its own ServiceAccount, holding no RBAC at all: the
-		// token exists to authenticate to the bus, not to talk to
-		// the API server. Automount stays off and the bus token is
-		// an explicit projected volume, so the only credential in
-		// this pod is the audience-bound one it actually needs.
-		ServiceAccountName:           serviceAccount,
-		AutomountServiceAccountToken: ptr.To(false),
-		SecurityContext: &corev1.PodSecurityContext{
-			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			RunAsNonRoot:   ptr.To(true),
-			RunAsUser:      ptr.To(int64(1000)),
-		},
-		// The nats CLI wants a writable HOME for its context
-		// directory even when every call passes --server, so the
-		// hardened read-only root needs somewhere to point it.
-		Volumes: []corev1.Volume{a2aBusTokenVolumeSource(), a2aNATSCABundleVolume(agent), {
-			Name:         "tmp",
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: ptr.To(resource.MustParse(a2aProvisionTmpSizeLimit))}},
-		}},
-		Containers: []corev1.Container{{
-			Name:            container,
-			Image:           a2aProvisionImage(),
-			Command:         []string{"sh", "-c", command},
-			SecurityContext: hardenedSecurityContext(),
-			Resources:       resources,
-			// nats-box ships WORKDIR /root and declares no USER,
-			// so it expects to run as root (measured with
-			// `crane config` on 0.14.5). The pod above runs it as
-			// 1000, which cannot so much as stat a 0700 root-owned
-			// directory: the Job died on "stat .: permission
-			// denied" after printing its provisioning JSON, and a
-			// fresh next install came up with a healthy bus and no
-			// streams at all (#1259).
-			//
-			// An image's WORKDIR is chosen for the user that image
-			// expects, so a render overriding the user owns the
-			// working directory too. See hardenedSecurityContext().
-			// This container wants a writable one rather than
-			// merely a traversable one, because it is also the nats
-			// CLI's HOME.
-			WorkingDir: a2aProvisionWritablePath,
-			Env: append([]corev1.EnvVar{{
-				Name: "HOME", Value: a2aProvisionWritablePath,
-			}, {
-				Name: "XDG_CONFIG_HOME", Value: a2aProvisionWritablePath,
-			}, {
-				// The ServiceAccount this Job claims to be.
-				// Unverified by construction: the callout
-				// derives the real identity from the TokenReview
-				// and never reads this. It is here so the
-				// connection is legible in a server-side log,
-				// not as any part of the decision.
-				Name:  "BUS_USER",
-				Value: a2aServiceAccountName(agent.Namespace, serviceAccount),
-			}}, extraEnv...),
-			VolumeMounts: []corev1.VolumeMount{
-				{Name: "tmp", MountPath: a2aProvisionWritablePath},
-				a2aBusTokenVolumeMount(),
-				a2aNATSCABundleMount(),
-			},
-		}},
-	}
-}
-
-// a2aBusCLICommand is the nats CLI invocation, server and credentials
-// included, that a script in a2aBusJobPodSpec prefixes its calls with. It
-// reads BUS_USER and BUS_TOKEN from the script's environment.
-//
-// --inbox-prefix: every stream/kv call is a $JS.API request whose reply
-// lands on an inbox, and a principal may only subscribe under its own
-// _INBOX.<user>.> — the CLI's default _INBOX.<nuid> would be refused and
-// every call would time out.
-func a2aBusCLICommand(agent *agentv1alpha1.PlatformAgent, inboxPrefix string) string {
-	return "nats --server " + a2aNATSTLSScheme + a2aNATSAddress(agent) + " --tlsca " + a2aNATSCAFile() +
-		" --user ${BUS_USER} --password ${BUS_TOKEN} --inbox-prefix=" + inboxPrefix
 }
 
 // a2aProvisionJobName derives the provision Job's name from a digest of its
@@ -5687,13 +5733,18 @@ func a2aStandingPods(agent *agentv1alpha1.PlatformAgent) int64 {
 }
 
 // sessionQuantity is one of the session pod's resolved requests (request
-// true) or limits, as the gateway's env carries it.
+// true) or limits, as the gateway's env carries it, at the install's kubectl
+// cost tier (a fleet-tier install's memory limit defaults higher, #6988).
 func sessionQuantity(agent *agentv1alpha1.PlatformAgent, request bool, name corev1.ResourceName) string {
 	var override *corev1.ResourceRequirements
 	if limits := agentTuning(agent); limits != nil {
 		override = limits.SessionResources
 	}
-	resolved := agentv1alpha1.ResolveSessionResources(override)
+	tier, ok := kubectlCostTier(agent)
+	if !ok {
+		tier = ""
+	}
+	resolved := agentv1alpha1.ResolveSessionResourcesForTier(override, tier)
 	set := resolved.Limits
 	if request {
 		set = resolved.Requests
@@ -8021,7 +8072,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// The session worker's harness (spec.harness.sessionWorker.type), only
 	// when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway for it. The gateway
-	// reads unset as Claude Code.
+	// reads unset as core-agent, the worker image's harness.
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
 	}
@@ -8138,7 +8189,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
-	// mounted for the gateway alone; nothing in the gateway reads it yet.
+	// mounted for the gateway alone, which signs session turn credentials
+	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
@@ -10364,9 +10416,10 @@ func a2aSessionHarnessSpec(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // a2aSessionHarnessSupported is whether the operator renders a session
-// harness: claude-code. Antigravity joins when its worker isolation lands.
+// harness: core-agent, the harness the worker image carries. claude-code is
+// no longer in the image.
 func a2aSessionHarnessSupported(t string) bool {
-	return t == agentv1alpha1.AgentProfileHarnessClaudeCode
+	return t == agentv1alpha1.AgentProfileHarnessCoreAgent
 }
 
 // a2aSessionHarness is the session harness the gateway is given: the
@@ -10395,7 +10448,7 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 		}
 		return nil
 	}
-	msg := fmt.Sprintf("spec.harness.sessionWorker.type %q is not a harness this operator renders (supported: %s); session pods run the default harness, %s", t, agentv1alpha1.AgentProfileHarnessClaudeCode, agentv1alpha1.AgentProfileHarnessClaudeCode)
+	msg := fmt.Sprintf("spec.harness.sessionWorker.type %q is not a harness this operator renders (supported: %s); session pods run the default harness, %s", t, agentv1alpha1.AgentProfileHarnessCoreAgent, agentv1alpha1.AgentProfileHarnessCoreAgent)
 	prior := meta.FindStatusCondition(agent.Status.Conditions, sessionHarnessCondition)
 	first := prior == nil || prior.Reason != sessionHarnessReasonNotSupported || prior.Message != msg
 	if !meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{

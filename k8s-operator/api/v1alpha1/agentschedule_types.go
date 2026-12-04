@@ -41,6 +41,14 @@ const (
 	// with no creator, or one in another form, reads NeedsAdoption.
 	AgentScheduleCreatedByBackendAnnotation = "kubeagents.x-k8s.io/created-by-backend"
 	AgentScheduleCreatedBySubjectAnnotation = "kubeagents.x-k8s.io/created-by-subject"
+	// AgentScheduleCreatedUnderPolicyAnnotation is the creator's provenance
+	// (decided on #5624, 2026-12-01): the metadata.uid of the creator
+	// admission policy (kube-agents-agentschedule-creator) in force when the
+	// creator was stamped, stamped beside it by the same writer. Only an
+	// identity the policy exempts may set it, so a creator written before the
+	// policy existed, or under an earlier copy of it, can't carry the live
+	// policy's uid, and reads NeedsAdoption.
+	AgentScheduleCreatedUnderPolicyAnnotation = "kubeagents.x-k8s.io/created-under-policy"
 
 	// AgentScheduleRunNowAnnotation asks for one run now: setting it to a
 	// token the status has not handled yet starts a run, or adopts the one

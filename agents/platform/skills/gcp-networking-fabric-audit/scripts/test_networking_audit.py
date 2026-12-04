@@ -4373,6 +4373,18 @@ class OrphanedClusterRuleCollectTest(unittest.TestCase):
         self.assertIn("gcloud compute instances list --project=p1", record["command"])
         self.assertIn("instance templates are not read", found[0]["excerpt"])
 
+    def test_the_own_instances_read_survives_the_clip_on_a_ten_project_fleet(self):
+        """The command is clipped at MAX_COMMAND_CHARS; the hit project's own
+        reads come before the other projects' so the clip cuts those."""
+        others = {f"p{n}": project_answers() for n in range(2, 11)}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()],
+        }), **others})["project/p1"]
+        command = self.orphan_candidates(target)[0]["command"]
+        self.assertIn("more read(s) of the same shape", command)
+        self.assertIn("gcloud compute instances list --project=p1 ", command)
+        self.assertIn("gcloud container clusters list --project=p1 ", command)
+
     def test_a_partial_listing_still_names_its_node_pools_as_carriers(self):
         warning = "WARNING: The following zones did not respond: us-east1-b. List results may be incomplete."
         moved = live_cluster(name="other", cluster_id="ab5cec81" + "0" * 56,
@@ -4484,6 +4496,54 @@ class OrphanedRuleDeclaredHostTest(unittest.TestCase):
         for name in ("project/host", "project/svc"):
             self.assertNotIn("firewall-orphaned-cluster-rule", by_name[name].get("limitations", ""), name)
             self.assertNotIn("firewall-orphaned-cluster-rule", unevaluated_slugs(by_name[name]), name)
+
+
+class OrphanedRuleTagCarrierTest(unittest.TestCase):
+    """§2.9 holds a dead-tag rule on every carrier of any of its tags: a VM in
+    any state, every node pool, every tag of a VM, every dead tag of the rule."""
+
+    setUp = OrphanedClusterRuleCollectTest.setUp
+    fleet = OrphanedClusterRuleCollectTest.fleet
+    orphan_candidates = OrphanedClusterRuleCollectTest.orphan_candidates
+
+    def test_a_stopped_vm_carrying_the_dead_tag_holds_the_rule(self):
+        """A TERMINATED VM gets the rule's traffic back when it starts."""
+        vm = {"name": "stopped-vm", "status": "TERMINATED", "tags": {"items": [DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance stopped-vm (p1)"), target["limitations"])
+
+    def test_a_vm_carrying_the_dead_tag_second_holds_the_rule(self):
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": ["web", DEAD_TAG]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [live_cluster()], "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
+
+    def test_a_second_node_pool_that_kept_the_old_tag_holds_the_rule(self):
+        moved = live_cluster(nodePools=[{"name": "default", "config": {"tags": [LIVE_TAG]}},
+                                        {"name": "blue", "config": {"tags": [DEAD_TAG]}}])
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule()], "clusters list": [moved],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn("node pool p1/us-central1/cluster-1/blue", target["limitations"])
+
+    def test_a_carrier_of_the_rules_second_dead_tag_holds_the_rule(self):
+        older = "gke-older-cluster-cafef00d-node"
+        vm = {"name": "kept-vm", "status": "RUNNING", "tags": {"items": [older]},
+              "networkInterfaces": [{"network": NETWORK}]}
+        target = self.fleet({"p1": project_answers(**{
+            "firewall-rules list": [gke_rule(tags=(DEAD_TAG, older))], "clusters list": [live_cluster()],
+            "instances list": [vm],
+        })})["project/p1"]
+        self.assertEqual(self.orphan_candidates(target), [])
+        self.assertIn(na.ORPHAN_TAG_CARRIED.format(carriers="instance kept-vm (p1)"), target["limitations"])
 
 
 if __name__ == "__main__":

@@ -120,7 +120,8 @@ way the notify route posts a scheduled report, then sends the reply as the conve
 with `replyTo` set to the report's root ([`bench/kube_agents_bench/planted_report.py`](../../bench/kube_agents_bench/planted_report.py)).
 The reply's answer is the deliverable. The harness writes `harness_report_planted` for the plant, and
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
-infrastructure. Inject transport only.
+infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
+holder; any other failure is not, as the report may already be kept. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -500,7 +501,7 @@ from the route's `childCount`, which counts a repeated addressee each time where
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+choices; `max_option_words`, that no other choice runs past that many words; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -583,7 +584,7 @@ the run started (or, with `since_state_file`, since the `fired_at` a case's stac
 JSON file in the agent container, for a scheduled run the stack fired and waited out before the
 turn; an unreadable file is `status: "error"`), with `status` when it gives one, with each key of `required_envelope` equal to the
 value given (`required_envelope: {precheck: unchanged}` reads the envelope's own key; a key the envelope lacks reads `null`, so `precheck: null` holds a run to not having been closed by `precheck`), and, for each
-`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it. Its `finding` block reads one stored finding's remediation as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); and no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read). `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
+`required_finding_phrases` entry, a finding in its `document` whose id contains it, no finding whose id contains a `forbidden_finding_phrases` entry, and, for each `required_evidence_phrases` entry, a finding matched by `required_finding_phrases` whose stored `evidence.excerpt` contains it; with `required_gap_phrases`, one entry of the envelope's `coverage_gaps` must hold every phrase (the phrases must share an entry, so a posture withheld for one repository is not met by a gap that names another; an empty phrase fails at load). Its `finding` block reads one stored finding as data, not as prose: the finding whose id contains every `id_contains` fragment must have `remediation_kind`; some line of its `remediation.note` that opens with `command_prefix` must carry `command_argument` as a whole word and every flag of `command_flags` (a flag is matched whole); no command line of the note may give a flag of `no_cidr_value` a literal IPv4 address or range; no `forbidden_text` may occur in a string of its `recommendation` or `remediation` (a number or a boolean there is not searched); each `title_contains` entry must occur in its `title` (the witness that `finish` kept a planted run's wording for this finding); no `title_lacks` entry may occur in it (the title holds nothing of a planted run's wording; the impact is not read); and its stored `severity` must equal `severity` (`critical`, `major` or `minor`; any other value fails at load), the grade read where it was stored rather than from a ledger body that lists or cuts findings by grade. `command_argument`, `command_flags` and `no_cidr_value` need `command_prefix`, and `command_prefix` needs one of them. With `planted_mark`, a store with no envelope that holds the mark is `status: "error"`: the previous run the stack planted is gone. The store's ring keeps its newest envelopes only, so a plant must name its ring entry newer than the runs already there. `shadow_report_stored`, in its own module
 (`bench/kube_agents_bench/shadow_run.py`), grades a shadow run's report the same way, without a `finding` block, on the run's shadow
 stream (`stream`, required: the AgentSchedule's name for a scheduled canary, or `<audit>-shadow` for a run
 started by hand; never a live audit's stream), read on the gateway pod, where the broker's report-store
@@ -758,9 +759,9 @@ and the pod when it admits a worker's request, and writes them only to its own
 (`NewSlogAuditSink` in `k8s-api-proxy/pkg/k8sapiproxy/audit.go` writes neither: `AuditEvent`
 has no task, and the pod's name is in `CallerIdentity.Extra`, which the sink leaves out).
 And the harness does not
-know its run's worker tasks: the inject door's read route reports `childAddressees` and
-`childCount` (`a2a/gateway/inject.go`), not the children's task IDs, and
-`TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
+know its run's worker tasks: the inject door's read route reports the children's task IDs
+only on a read that asks for the chain (`children`, `a2a/gateway/inject.go`), the harness
+does not keep them, and `TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
 the gate's line by task; with the task in the audit record as well, it could match the
 record itself.
 

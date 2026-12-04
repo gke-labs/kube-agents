@@ -420,7 +420,8 @@ leave open:
   the TokenReview attests and to the session profile, and then admits the caller as the session
   role without one. The task-signing key never verifies a session caller's credential, and the
   session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
-  Nothing mints with it yet.
+  The gateway mints with it, behind `A2A_MINT_RUN_CLAIMS` (off by default), for a person's own
+  session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
   The [unattended write permit](unattended-write-permit.md) design proposes named version-control
   routes on both lists for a run that holds its permit; the lists are as stated here until then.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the

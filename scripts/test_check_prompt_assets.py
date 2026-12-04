@@ -195,14 +195,32 @@ class ProfileFixture:
             f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n{body}\n",
         )
 
-    def run(self) -> list[cpa.Finding]:
-        with mock.patch.object(cpa, "REPO", self.root):
+    def run(
+        self,
+        *,
+        legacy_long_descriptions: dict[str, int] | None = None,
+        legacy_get_credentials: dict[str, int] | None = None,
+    ) -> list[cpa.Finding]:
+        if legacy_long_descriptions is None:
+            legacy_long_descriptions = {}
+        if legacy_get_credentials is None:
+            legacy_get_credentials = {}
+        with (
+            mock.patch.object(cpa, "REPO", self.root),
+            mock.patch.object(
+                cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", legacy_long_descriptions
+            ),
+            mock.patch.object(
+                cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", legacy_get_credentials
+            ),
+        ):
             files = cpa.instruction_files()
             skills = cpa.skill_directories()
             return (
                 cpa.check_asset_paths(files)
                 + cpa.check_skill_refs(files, skills)
                 + cpa.check_skill_manifests(skills)
+                + cpa.check_cluster_skill_kubeconfig(files)
                 + cpa.check_cron_assets()
                 + cpa.check_cron_delivery()
             )
@@ -334,6 +352,560 @@ class SyntheticProfileTests(unittest.TestCase):
             "  onto its own lines.\n---\n\n# folded\n",
         )
         self.assertEqual([], self.fixture.rules())
+
+    def test_unquoted_colon_space_in_description_is_reported(self):
+        """A bare `: ` in a plain YAML scalar fails strict YAML parsers."""
+        self.fixture.write(
+            "agents/platform/skills/colon/SKILL.md",
+            "---\nname: colon\ndescription: Run audit: never skip steps.\n---\n\n# colon\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("unquoted ': '", findings[0].message)
+
+    def test_quoted_or_folded_colon_space_in_description_is_accepted(self):
+        self.fixture.write(
+            "agents/platform/skills/quoted/SKILL.md",
+            '---\nname: quoted\ndescription: "Run audit: never skip steps."\n---\n\n# quoted\n',
+        )
+        self.fixture.write(
+            "agents/platform/skills/folded-colon/SKILL.md",
+            "---\nname: folded-colon\ndescription: >-\n  Run audit: never skip steps.\n---\n\n# folded-colon\n",
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_unquoted_flow_indicator_prefix_in_description_is_reported(self):
+        for prefix in ("{", "[", "*", "&"):
+            with self.subTest(prefix=prefix):
+                self.fixture.write(
+                    "agents/platform/skills/flow/SKILL.md",
+                    f"---\nname: flow\ndescription: {prefix}not quoted\n---\n\n# flow\n",
+                )
+                findings = self.fixture.run()
+                self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+                self.assertIn(f"unquoted {prefix!r}", findings[0].message)
+
+    def test_duplicate_frontmatter_key_is_reported(self):
+        self.fixture.write(
+            "agents/platform/skills/dup/SKILL.md",
+            "---\nname: dup\ndescription: first\ndescription: second\n---\n\n# dup\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("duplicate key 'description'", findings[0].message)
+
+    def test_description_length_cap_is_enforced(self):
+        at_cap = "a" * cpa.MAX_SKILL_DESCRIPTION_BYTES
+        self.fixture.write(
+            "agents/platform/skills/exact-cap/SKILL.md",
+            f"---\nname: exact-cap\ndescription: {at_cap}\n---\n\n# exact-cap\n",
+        )
+        self.assertEqual([], self.fixture.rules())
+
+        over_cap = "a" * (cpa.MAX_SKILL_DESCRIPTION_BYTES + 1)
+        self.fixture.write(
+            "agents/platform/skills/over-cap/SKILL.md",
+            f"---\nname: over-cap\ndescription: >-\n  {over_cap}\n---\n\n# over-cap\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn(str(cpa.MAX_SKILL_DESCRIPTION_BYTES), findings[0].message)
+
+        # UTF-8 multi-byte parity with a2a/lib/persona/load.go: 1020 ASCII + 3
+        # em-dashes = 1023 chars but 1029 UTF-8 bytes, which must fail.
+        multibyte_over = ("a" * (cpa.MAX_SKILL_DESCRIPTION_BYTES - 4)) + "———"
+        self.fixture.write(
+            "agents/platform/skills/over-cap/SKILL.md",
+            f"---\nname: over-cap\ndescription: {multibyte_over}\n---\n\n# over-cap\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("UTF-8 bytes", findings[0].message)
+
+    def test_valid_yaml_flow_collections_on_non_scalar_keys_are_accepted(self):
+        self.fixture.write(
+            "agents/platform/skills/flow-meta/SKILL.md",
+            "---\nname: flow-meta\ndescription: Valid description.\n"
+            "tags: [gke, upgrades]\nmetadata: {category: Containers}\n---\n\n# flow-meta\n",
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_indented_plain_description_with_colon_space_is_reported(self):
+        """Indented plain scalars without `>-` still fail strict YAML on `: `."""
+        self.fixture.write(
+            "agents/platform/skills/indented-colon/SKILL.md",
+            "---\nname: indented-colon\ndescription:\n  Run audit: never skip.\n---\n\n# x\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("unquoted ': '", findings[0].message)
+
+    def test_multiline_plain_description_continuation_is_counted_and_checked(self):
+        half = "a" * 600
+        self.fixture.write(
+            "agents/platform/skills/wrapped-over/SKILL.md",
+            f"---\nname: wrapped-over\ndescription: {half}\n  {half}\n---\n\n# x\n",
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn(str(cpa.MAX_SKILL_DESCRIPTION_BYTES), findings[0].message)
+
+    def test_block_scalar_headers_with_indent_chomping_and_comments_are_accepted(self):
+        """YAML 1.2 block scalar headers (`|2-`, `>-2`, `>- # note`) are valid."""
+        body_at_cap = "Run audit: " + ("a" * (cpa.MAX_SKILL_DESCRIPTION_BYTES - 11))
+        for header in (
+            "|2-",
+            "|-2",
+            "|2+",
+            "|+2",
+            ">2-",
+            ">-2",
+            ">+2",
+            "|2",
+            ">2",
+            ">- # note",
+            "|2- # indent and chomping with comment",
+        ):
+            with self.subTest(header=header):
+                self.fixture.write(
+                    "agents/platform/skills/block-hdr/SKILL.md",
+                    f"---\nname: block-hdr\ndescription: {header}\n  {body_at_cap}\n---\n\n# x\n",
+                )
+                self.assertEqual([], self.fixture.rules())
+
+    def test_empty_block_scalar_with_indent_or_comment_is_reported(self):
+        for header in ("|2-", "|-2", ">- # note", "|+2 # comment"):
+            with self.subTest(header=header):
+                self.fixture.write(
+                    "agents/platform/skills/empty-block/SKILL.md",
+                    f"---\nname: empty-block\ndescription: {header}\n---\n\n# x\n",
+                )
+                self.assertEqual(["skill-manifest"], self.fixture.rules())
+
+    def test_quoted_scalars_with_trailing_comments_and_escapes_are_accepted(self):
+        valid_values = (
+            '"a: b" # comment',
+            "'a: b' # comment",
+            r'"escaped \" quote: ok" # comment',
+            r'"escaped backslash \\" # comment',
+            "'escaped '' quote: ok' # comment",
+            '"a: b"\n  # comment on next line',
+        )
+        for value in valid_values:
+            with self.subTest(value=value):
+                self.fixture.write(
+                    "agents/platform/skills/quoted-ok/SKILL.md",
+                    f"---\nname: quoted-ok\ndescription: {value}\n---\n\n# x\n",
+                )
+                self.assertEqual([], self.fixture.rules())
+
+    def test_composite_and_unterminated_quoted_scalars_are_reported(self):
+        bad_values = (
+            '"part 1: a" "part 2: b"',
+            "'part 1: a' 'part 2: b'",
+            '"a: b" # comment\n  extra text',
+            '"a: b"#no-space-before-hash',
+            '"unterminated quote',
+            "'unterminated single quote",
+            r'"ends with escaped quote\"',
+        )
+        for value in bad_values:
+            with self.subTest(value=value):
+                self.fixture.write(
+                    "agents/platform/skills/bad-quote/SKILL.md",
+                    f"---\nname: bad-quote\ndescription: {value}\n---\n\n# x\n",
+                )
+                self.assertEqual(["skill-manifest"], self.fixture.rules())
+
+    def test_empty_or_whitespace_only_quoted_descriptions_are_reported(self):
+        for value in ('""', '"   "', "''", "'   '", '"" # comment'):
+            with self.subTest(value=value):
+                self.fixture.write(
+                    "agents/platform/skills/empty-desc/SKILL.md",
+                    f"---\nname: empty-desc\ndescription: {value}\n---\n\n# x\n",
+                )
+                findings = self.fixture.run()
+                self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+                self.assertIn("empty", findings[0].message)
+
+    def test_block_and_flow_lists_on_description_are_reported(self):
+        list_forms = (
+            "\n  - item 1\n  - item 2",
+            "\n- item 1\n- item 2",
+            " - item 1",
+            " [item 1, item 2]",
+        )
+        for suffix in list_forms:
+            with self.subTest(suffix=suffix):
+                self.fixture.write(
+                    "agents/platform/skills/list-desc/SKILL.md",
+                    f"---\nname: list-desc\ndescription:{suffix}\n---\n\n# x\n",
+                )
+                self.assertEqual(["skill-manifest"], self.fixture.rules())
+
+    def test_reserved_and_special_yaml_leading_indicators_are_reported(self):
+        bad_values = (
+            "{a: 1}",
+            "[a, b]",
+            "*alias",
+            "&anchor value",
+            "@reserved",
+            "`reserved",
+            "%directive",
+            "!tag value",
+            "? mapping-key",
+            "- list-item",
+            ">0 invalid indent",
+            ">--- invalid header",
+        )
+        for value in bad_values:
+            with self.subTest(value=value):
+                self.fixture.write(
+                    "agents/platform/skills/reserved/SKILL.md",
+                    f"---\nname: reserved\ndescription: {value}\n---\n\n# x\n",
+                )
+                self.assertEqual(["skill-manifest"], self.fixture.rules())
+
+    def test_plain_scalar_with_colon_tab_or_trailing_colon_is_reported(self):
+        for value in (
+            "Run audit:\tnever skip.",
+            "Run audit:",
+            "Run audit: # comment",
+            "line one # comment\n  line two",
+        ):
+            with self.subTest(value=value):
+                self.fixture.write(
+                    "agents/platform/skills/colon-tab/SKILL.md",
+                    f"---\nname: colon-tab\ndescription: {value}\n---\n\n# x\n",
+                )
+                self.assertEqual(["skill-manifest"], self.fixture.rules())
+
+    def test_strict_yaml_grammar_edge_cases_are_rejected(self):
+        """Rejects invalid YAML shapes that naive line scanners miss."""
+        bad_frontmatters = (
+            "name: bad\ndescription:No space after colon",
+            "name:bad\ndescription: Valid text.",
+            "name: bad\ndescription: >-\n\tTab indented block.",
+            "name: bad\ndescription:\n\tTab indented plain.",
+            "name: bad\nstray garbage line\ndescription: Valid text.",
+            "name: bad\n- stray list\ndescription: Valid text.",
+            "  indented-first: 1\nname: bad\ndescription: Valid text.",
+            r'name: bad' + "\n" + r'description: "Match \d+ pods"',
+            "name: bad\ndescription: null",
+            "name: bad\ndescription: ~",
+            "name: bad\ndescription: true",
+            "name: bad\ndescription: 12345",
+            "name: bad\ndescription: >2\n one space indent",
+            "name: bad\ndescription: >-\n    line1\n  line2",
+            "name: bad\ndescription: >-\n  hello\n # comment\n  world",
+            "name: bad\ndescription: Valid text.\nmetadata:\n \ta: 1",
+            r'name: bad' + "\n" + r'description: "\U00110000"',
+            r'name: bad' + "\n" + r'description: "\uD800"',
+        )
+        for fm in bad_frontmatters:
+            with self.subTest(fm=fm):
+                self.fixture.write(
+                    "agents/platform/skills/bad/SKILL.md",
+                    f"---\n{fm}\n---\n\n# x\n",
+                )
+                self.assertIn("skill-manifest", self.fixture.rules())
+
+    def test_valid_yaml12_edge_cases_are_accepted(self):
+        """Double-quoted escaped newlines, commented lists, and trailing block comments."""
+        valid_frontmatters = (
+            'name: y12\ndescription: "hello \\\n  world"',
+            "name: y12\ndescription: Valid text.\ntags: # list\n- a\n- b",
+            "name: y12\ndescription: >2\n  hello\n # trailing comment",
+            "name: y12\ndescription: >-\n  hello\n # trailing comment",
+        )
+        for fm in valid_frontmatters:
+            with self.subTest(fm=fm):
+                self.fixture.write(
+                    "agents/platform/skills/y12/SKILL.md",
+                    f"---\n{fm}\n---\n\n# x\n",
+                )
+                self.assertEqual([], self.fixture.rules())
+
+    def test_quoted_and_commented_name_values_are_accepted(self):
+        for name_line in ('"quoted-name"', "'quoted-name'", "quoted-name # comment"):
+            with self.subTest(name_line=name_line):
+                self.fixture.write(
+                    "agents/platform/skills/quoted-name/SKILL.md",
+                    f"---\nname: {name_line}\ndescription: Valid text.\n---\n\n# x\n",
+                )
+                self.assertEqual([], self.fixture.rules())
+
+    def test_cluster_skill_get_credentials_in_unmirrored_skill_is_reported(self):
+        """Even cluster skills not mirrored into persona/skills/ are guarded."""
+        self.fixture.skill(
+            "gke-rightsizing-checks",
+            profile="cluster",
+            body=(
+                "Set the context once:\n\n"
+                "```bash\n"
+                "gcloud container clusters get-credentials <cluster_name> --region <cluster_location>\n"
+                "```\n"
+            ),
+        )
+        findings = self.fixture.run()
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertIn(
+            "agents/cluster/skills/gke-rightsizing-checks/SKILL.md:10",
+            findings[0].where,
+        )
+        # Prove the guard is wired through main() (what `make prompt-check` runs).
+        with (
+            mock.patch.object(cpa, "REPO", self.fixture.root),
+            mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
+            mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cpa.main(["--no-annotate"]), 1)
+
+    def test_cluster_skill_get_credentials_prohibition_lines_pass(self):
+        self.fixture.skill(
+            "gke-rightsizing-checks",
+            profile="cluster",
+            body=(
+                "Do not run `gcloud container clusters get-credentials`; your kubeconfig is already pinned.\n"
+                "- Never run `gcloud container clusters get-credentials`.\n"
+                "- Never run `gcloud container fleet memberships get-credentials`.\n"
+                "- Avoid calling `gcloud container clusters get-credentials`.\n"
+                "Pass `--project` to `gcloud`; do not run `gcloud container clusters get-credentials`.\n"
+                "Run `gcloud container clusters describe foo`, and never run `gcloud container clusters get-credentials`.\n"
+            ),
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_cluster_skill_get_credentials_in_prose_or_code_fence_is_reported(self):
+        bad_bodies = (
+            "Run `gcloud container clusters get-credentials foo --region us-central1` first.\n",
+            "Run `gcloud container fleet memberships get-credentials foo` first.\n",
+            "Run `gcloud container clusters get-credentials foo` — never skip this.\n",
+            "Do not skip preflight. Run `gcloud container clusters get-credentials foo`.\n",
+            "Do not run kubectl before you run `gcloud container clusters get-credentials <cluster>`.\n",
+            "Never run checks without `gcloud container clusters get-credentials <cluster>`.\n",
+            "Never run `gcloud config set project`; run `gcloud container clusters get-credentials foo`.\n",
+            "```bash\n# Do not run gcloud container clusters get-credentials foo\n```\n",
+            "```bash\ngcloud container fleet memberships get-credentials <cluster>\n```\n",
+            "```gcloud container clusters get-credentials foo --region us-central1```\n",
+        )
+        for body in bad_bodies:
+            with self.subTest(body=body):
+                self.fixture.skill(
+                    "gke-rightsizing-checks", profile="cluster", body=body
+                )
+                self.assertEqual(["cluster-skill-kubeconfig"], self.fixture.rules())
+
+    def test_cluster_skill_backslash_wrapped_get_credentials_is_reported_at_start_line(self):
+        """Backslash continuations join across lines and report the command's start line."""
+        cases = (
+            (
+                "Wrapped flags before container:\n\n"
+                "```bash\n"
+                'gcloud --project "$PROJECT_ID" \\   \n'
+                "  container clusters get-credentials <cluster> --region <loc>\n"
+                "```\n",
+                10,
+            ),
+            (
+                "Wrapped before get-credentials:\n\n"
+                "```bash\n"
+                "gcloud container clusters \\\n"
+                "  get-credentials <cluster> --region <loc>\n"
+                "```\n",
+                10,
+            ),
+            (
+                "Wrapped fleet memberships in prose:\n\n"
+                "Run `gcloud container fleet \\\n"
+                "  memberships get-credentials <cluster>`\n",
+                9,
+            ),
+            (
+                "Double backslash is not a continuation:\n\n"
+                "```bash\n"
+                "echo \\\\\n"
+                "gcloud container clusters get-credentials <cluster>\n"
+                "```\n",
+                11,
+            ),
+        )
+        for body, expected_line in cases:
+            with self.subTest(expected_line=expected_line, body=body):
+                self.fixture.skill(
+                    "gke-rightsizing-checks", profile="cluster", body=body
+                )
+                findings = self.fixture.run()
+                self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+                self.assertEqual(
+                    f"agents/cluster/skills/gke-rightsizing-checks/SKILL.md:{expected_line}",
+                    findings[0].where,
+                )
+
+    def test_trailing_backslash_before_closing_fence_does_not_swallow_fence(self):
+        """A trailing `\\` inside a fence must flush before closing the fence."""
+        self.fixture.skill(
+            "gke-rightsizing-checks",
+            profile="cluster",
+            body=(
+                "```bash\n"
+                "echo hi \\\n"
+                "```\n"
+                "Do not run `gcloud container clusters get-credentials`; kubeconfig is pinned.\n"
+            ),
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_inline_triple_backtick_span_does_not_open_fence(self):
+        """CommonMark §4.5: inline ```cmd``` must not poison later prohibition lines."""
+        self.fixture.skill(
+            "gke-rightsizing-checks",
+            profile="cluster",
+            body=(
+                "```kubectl get pods```\n"
+                "Do not run `gcloud container clusters get-credentials`; kubeconfig is pinned.\n"
+            ),
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_platform_skill_get_credentials_is_not_flagged(self):
+        """Platform skills manage a fleet and legitimately fetch per-cluster credentials."""
+        self.fixture.skill(
+            "fleet-upgrade-verification",
+            profile="platform",
+            body="```bash\ngcloud container clusters get-credentials foo --region us-central1\n```\n",
+        )
+        self.assertEqual([], self.fixture.rules())
+
+    def test_long_description_monotonic_ratchet(self):
+        """Pinned legacy ceilings pass at exact bytes; growth, shrink, fix, missing, or YAML error fail."""
+        ceiling = cpa.MAX_SKILL_DESCRIPTION_BYTES + 20
+        over_cap = "a" * ceiling
+        pinned = "agents/platform/skills/legacy-long/SKILL.md"
+        legacy = {pinned: ceiling}
+
+        # Pinned legacy skill with valid YAML at exact ceiling passes.
+        self.fixture.skill("legacy-long", description=over_cap)
+        self.assertEqual([], self.fixture.run(legacy_long_descriptions=legacy))
+
+        # Expanding the pinned skill beyond its ceiling fails immediately.
+        self.fixture.skill("legacy-long", description=over_cap + "b")
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("grew to", findings[0].message)
+
+        # Partially shrinking (still > 1024 but < ceiling) fails to lower ceiling.
+        self.fixture.skill(
+            "legacy-long", description="a" * (cpa.MAX_SKILL_DESCRIPTION_BYTES + 5)
+        )
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("lower its ceiling", findings[0].message)
+
+        # Restore pinned skill; a new unpinned skill > 1024 bytes fails immediately.
+        self.fixture.skill("legacy-long", description=over_cap)
+        self.fixture.skill("new-long", description=over_cap)
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertEqual("agents/platform/skills/new-long/SKILL.md", findings[0].where)
+        self.assertIn(str(cpa.MAX_SKILL_DESCRIPTION_BYTES), findings[0].message)
+
+        # Remove the unpinned skill; introduce a YAML syntax error on the pinned
+        # skill (unquoted `: `) -- YAML validation MUST still fail!
+        (self.fixture.root / "agents/platform/skills/new-long/SKILL.md").unlink()
+        (self.fixture.root / "agents/platform/skills/new-long").rmdir()
+        self.fixture.write(
+            pinned,
+            f"---\nname: legacy-long\ndescription: Run audit: {over_cap}\n---\n\n# x\n",
+        )
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertIn("unquoted ': '", findings[0].message)
+
+        # Shortening the pinned skill to <= 1024 bytes fails with stale-ratchet error.
+        self.fixture.skill("legacy-long", description="short enough now")
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertEqual(pinned, findings[0].where)
+        self.assertIn("LEGACY_LONG_DESCRIPTION_SKILLS", findings[0].message)
+
+        # Deleting the pinned skill fails with stale-ratchet error.
+        (self.fixture.root / pinned).unlink()
+        (self.fixture.root / "agents/platform/skills/legacy-long").rmdir()
+        findings = self.fixture.run(legacy_long_descriptions=legacy)
+        self.assertEqual(["skill-manifest"], [f.rule for f in findings])
+        self.assertEqual(pinned, findings[0].where)
+        self.assertIn("LEGACY_LONG_DESCRIPTION_SKILLS", findings[0].message)
+
+    def test_cluster_get_credentials_monotonic_ratchet(self):
+        """Pinned legacy ceilings pass at exact count; additions, reductions, fixes, or missing fail."""
+        pinned = "agents/cluster/skills/legacy-cluster/SKILL.md"
+        legacy = {pinned: 1}
+        bad_body = (
+            "```bash\n"
+            "gcloud container clusters get-credentials <cluster> --region <loc>\n"
+            "```\n"
+        )
+
+        # Pinned legacy skill with exact ceiling (1 violation) passes.
+        self.fixture.skill("legacy-cluster", profile="cluster", body=bad_body)
+        self.assertEqual([], self.fixture.run(legacy_get_credentials=legacy))
+
+        # Adding a second violation to the pinned skill fails immediately.
+        self.fixture.skill(
+            "legacy-cluster",
+            profile="cluster",
+            body=bad_body + "\nRun `gcloud container fleet memberships get-credentials <c>`.\n",
+        )
+        findings = self.fixture.run(legacy_get_credentials=legacy)
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertEqual(pinned, findings[0].where)
+        self.assertIn("ceiling 1", findings[0].message)
+
+        # Reducing violations below a >1 ceiling requires lowering the ceiling.
+        self.fixture.skill("legacy-cluster", profile="cluster", body=bad_body)
+        findings = self.fixture.run(legacy_get_credentials={pinned: 2})
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertIn("lower its ceiling", findings[0].message)
+
+        # New unpinned cluster skill fails immediately.
+        self.fixture.skill("new-cluster", profile="cluster", body=bad_body)
+        findings = self.fixture.run(legacy_get_credentials=legacy)
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertTrue(
+            findings[0].where.startswith("agents/cluster/skills/new-cluster/SKILL.md:")
+        )
+
+        # Remove the new skill; fix the pinned skill -> fails with stale-ratchet error.
+        (self.fixture.root / "agents/cluster/skills/new-cluster/SKILL.md").unlink()
+        (self.fixture.root / "agents/cluster/skills/new-cluster").rmdir()
+        self.fixture.skill(
+            "legacy-cluster",
+            profile="cluster",
+            body="Do not run `gcloud container clusters get-credentials`; kubeconfig is pinned.\n",
+        )
+        findings = self.fixture.run(legacy_get_credentials=legacy)
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertEqual(pinned, findings[0].where)
+        self.assertIn("LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", findings[0].message)
+
+        # Deleting the pinned skill fails with stale-ratchet error.
+        (self.fixture.root / pinned).unlink()
+        (self.fixture.root / "agents/cluster/skills/legacy-cluster").rmdir()
+        findings = self.fixture.run(legacy_get_credentials=legacy)
+        self.assertEqual(["cluster-skill-kubeconfig"], [f.rule for f in findings])
+        self.assertEqual(pinned, findings[0].where)
+        self.assertIn("LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", findings[0].message)
+
+    def test_real_repository_matches_default_monotonic_ratchets(self):
+        """Every committed ratchet entry is live on the real tree, with zero unpinned findings."""
+        with mock.patch.object(cpa, "REPO", REPO):
+            files = cpa.instruction_files()
+            skills = cpa.skill_directories()
+            self.assertEqual([], cpa.check_skill_manifests(skills))
+            self.assertEqual([], cpa.check_cluster_skill_kubeconfig(files))
 
     def test_a_cron_prompt_resolves_through_the_profile_home_model(self):
         """This rule used the whole of agents/<profile>/, unlike asset-path.
@@ -1064,6 +1636,7 @@ class RepositoryTests(unittest.TestCase):
                 cpa.check_asset_paths(files)
                 + cpa.check_skill_refs(files, skills)
                 + cpa.check_skill_manifests(skills)
+                + cpa.check_cluster_skill_kubeconfig(files)
                 + cpa.check_cron_assets()
                 + cpa.check_cron_risk()
             )
@@ -1497,10 +2070,13 @@ class AnnotationTests(unittest.TestCase):
                 "# Soul\n\nDefer to the `made-up-skill` skill for that.\n",
             )
             buffer = io.StringIO()
-            with mock.patch.object(cpa, "REPO", fixture.root), mock.patch.dict(
-                cpa.os.environ, environment, clear=True
-            ), contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(
-                io.StringIO()
+            with (
+                mock.patch.object(cpa, "REPO", fixture.root),
+                mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
+                mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
+                mock.patch.dict(cpa.os.environ, environment, clear=True),
+                contextlib.redirect_stdout(buffer),
+                contextlib.redirect_stderr(io.StringIO()),
             ):
                 self.assertEqual(cpa.main(argv), 1)
         return buffer.getvalue()
@@ -1520,10 +2096,13 @@ class AnnotationTests(unittest.TestCase):
                 '{"jobs": [{"id": "audit", "deliver": "gchat", "risk": "low"}]}',
             )
             errors = io.StringIO()
-            with mock.patch.object(cpa, "REPO", fixture.root), mock.patch.dict(
-                cpa.os.environ, {}, clear=True
-            ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
-                errors
+            with (
+                mock.patch.object(cpa, "REPO", fixture.root),
+                mock.patch.object(cpa, "LEGACY_LONG_DESCRIPTION_SKILLS", {}),
+                mock.patch.object(cpa, "LEGACY_CLUSTER_GET_CREDENTIALS_SKILLS", {}),
+                mock.patch.dict(cpa.os.environ, {}, clear=True),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(errors),
             ):
                 self.assertEqual(cpa.main([]), 1)
         self.assertIn("cron-deliver", errors.getvalue())

@@ -3031,7 +3031,16 @@ class CollectClusterTest(unittest.TestCase):
         declared = {e["check"]: e["reason"] for e in entry.get("checks_not_applicable") or []}
         # `spot-scarcity-risk` rides along because this fixture's cluster asks
         # for no Spot capacity at all, which is its own declared non-applicability.
-        self.assertEqual(set(declared), {"single-zone-nodepool", "spot-scarcity-risk", fs.UNBACKED_MANUAL_FALLBACK, fs.GPU_POOL_MISSING_TAINT})
+        self.assertEqual(
+            set(declared),
+            {
+                "single-zone-nodepool",
+                "spot-scarcity-risk",
+                fs.UNBACKED_MANUAL_FALLBACK,
+                fs.GPU_POOL_MISSING_TAINT,
+                fs.NAP_MULTIFAMILY_NODE_AFFINITY,
+            },
+        )
         self.assertIn("Autopilot", declared["single-zone-nodepool"])
 
     def test_autopilot_never_issues_the_node_pools_read(self):
@@ -3191,6 +3200,26 @@ class CollectClusterTest(unittest.TestCase):
 
     def issued_advice_reads(self):
         return [a for a in self.issued if a[:5] == ["gcloud", "beta", "compute", "advice", "capacity-history"]]
+
+    def test_an_autoscaler_read_of_a_cluster_named_with_the_time_word_keeps_its_window(self):
+        """gcloud and the relay add no bound to a filter that holds the word
+        timestamp, and the cluster's name is in this filter: the read writes its
+        own bound."""
+        self.run_with(cluster=dict(self.CLUSTER, name="prod-timestamp-authority"))
+        (read,) = [argv for argv in self.issued if argv[1:3] == ["logging", "read"]]
+        self.assertTrue(read[3].startswith('timestamp>="'), read[3])
+        self.run_with()
+        (read,) = [argv for argv in self.issued if argv[1:3] == ["logging", "read"]]
+        self.assertFalse(read[3].startswith("timestamp"), read[3])
+
+    def test_with_time_bound_writes_a_bound_only_when_the_word_is_there(self):
+        window = fs.timedelta(hours=24)
+        self.assertEqual(fs.with_time_bound('resource.labels.cluster_name="prod"', window), 'resource.labels.cluster_name="prod"')
+        bounded = fs.with_time_bound('resource.labels.cluster_name="prod-timestamp"', window)
+        start = fs.datetime.strptime(bounded.split('"')[1], fs.FILTER_TIME_FORMAT).replace(tzinfo=fs.timezone.utc)
+        age = fs.datetime.now(fs.timezone.utc) - start
+        self.assertTrue(fs.timedelta(hours=23, minutes=59) <= age <= fs.timedelta(hours=24, minutes=1), age)
+        self.assertTrue(bounded.endswith(' AND (resource.labels.cluster_name="prod-timestamp")'), bounded)
 
     def test_a_clean_autoscaler_window_records_the_read_it_made(self):
         """"Nothing in 24h" is the answer this check exists to give. Recording
@@ -7762,6 +7791,268 @@ class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
         )
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["cause"], fs.DR_CAUSE_QUOTA)
+
+
+def _workload_with_affinity(
+    kind: str,
+    name: str,
+    *,
+    ns: str = "prod",
+    affinity: object = None,
+    node_selector: dict | None = None,
+    labels: dict | None = None,
+    owner_references: list | None = None,
+    replicas: int | None = 1,
+) -> dict:
+    pod_spec: dict = {"containers": [{"name": "app"}]}
+    if affinity is not None:
+        pod_spec["affinity"] = affinity
+    if node_selector is not None:
+        pod_spec["nodeSelector"] = node_selector
+    meta: dict = {"name": name, "namespace": ns}
+    if labels is not None:
+        meta["labels"] = labels
+    if owner_references is not None:
+        meta["ownerReferences"] = owner_references
+    spec: dict = {"template": {"spec": pod_spec}}
+    if replicas is not None:
+        spec["replicas"] = replicas
+    return {"kind": kind, "metadata": meta, "spec": spec}
+
+
+def _required_machine_family_affinity(*term_values: list[str], operator: str = "In", key: str = fs.MACHINE_FAMILY_LABEL) -> dict:
+    return {
+        "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [
+                    {"matchExpressions": [{"key": key, "operator": operator, "values": values}]}
+                    for values in term_values
+                ]
+            }
+        }
+    }
+
+
+class NapMultifamilyNodeAffinityTest(unittest.TestCase):
+    """§3.16 nap-multifamily-node-affinity unit, integration, and SOP contract tests."""
+
+    SLUG = fs.NAP_MULTIFAMILY_NODE_AFFINITY
+
+    def test_flags_deployment_with_multifamily_required_in_affinity(self):
+        dep = _workload_with_affinity("Deployment", "multi-fam", ns="nap-affinity", affinity=_required_machine_family_affinity(["n2", "n2d"]))
+        hit = fs.check_nap_multifamily_node_affinity(dep)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "nap-affinity")
+        self.assertEqual(hit["object"], "Deployment/multi-fam")
+        self.assertIn(fs.MACHINE_FAMILY_LABEL, hit["excerpt"])
+        self.assertIn("n2, n2d", hit["excerpt"])
+        emitted = fs._emit(self.SLUG, hit)
+        self.assertEqual(emitted["severity"], "minor")
+        self.assertEqual(emitted["impact"], fs.NAP_MULTIFAMILY_IMPACT)
+
+    def test_flags_statefulset_with_multifamily_required_in_affinity(self):
+        sts = _workload_with_affinity("StatefulSet", "cache", ns="serving", affinity=_required_machine_family_affinity(["c3", "c3d", "n4"]))
+        hit = fs.check_nap_multifamily_node_affinity(sts)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["namespace"], "serving")
+        self.assertEqual(hit["object"], "StatefulSet/cache")
+        self.assertIn("c3, c3d, n4", hit["excerpt"])
+
+    def test_flags_when_one_term_of_several_lists_multiple_families(self):
+        dep = _workload_with_affinity(
+            "Deployment",
+            "mixed-terms",
+            affinity=_required_machine_family_affinity(["c3"], ["n2", "n2d"]),
+        )
+        hit = fs.check_nap_multifamily_node_affinity(dep)
+        self.assertIsNotNone(hit)
+        self.assertIn("n2, n2d", hit["excerpt"])
+
+    def test_single_value_and_duplicate_single_value_are_not_flagged(self):
+        for values in (["n2"], ["n2", "n2"], [" n2 ", "n2", ""]):
+            with self.subTest(values=values):
+                dep = _workload_with_affinity("Deployment", "single", affinity=_required_machine_family_affinity(values))
+                self.assertIsNone(fs.check_nap_multifamily_node_affinity(dep))
+
+    def test_separate_single_value_node_selector_terms_are_not_flagged(self):
+        # Live tests on GKE 1.36.4 showed NAP provisions a pool when each term
+        # names a single machine family; only a multi-value `In` list stalls.
+        dep = _workload_with_affinity("Deployment", "two-terms", affinity=_required_machine_family_affinity(["n2"], ["n2d"]))
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(dep))
+
+    def test_preferred_affinity_and_non_in_operators_are_not_flagged(self):
+        preferred = _workload_with_affinity(
+            "Deployment",
+            "prefer-fam",
+            affinity={
+                "nodeAffinity": {
+                    "preferredDuringSchedulingIgnoredDuringExecution": [
+                        {
+                            "weight": 100,
+                            "preference": {
+                                "matchExpressions": [
+                                    {"key": fs.MACHINE_FAMILY_LABEL, "operator": "In", "values": ["n2", "n2d"]}
+                                ]
+                            },
+                        }
+                    ]
+                }
+            },
+        )
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(preferred))
+        for operator in ("NotIn", "Exists", "DoesNotExist"):
+            with self.subTest(operator=operator):
+                dep = _workload_with_affinity(
+                    "Deployment",
+                    "non-in",
+                    affinity=_required_machine_family_affinity(["n2", "n2d"], operator=operator),
+                )
+                self.assertIsNone(fs.check_nap_multifamily_node_affinity(dep))
+
+    def test_other_label_keys_are_not_flagged(self):
+        dep = _workload_with_affinity(
+            "Deployment",
+            "multi-zone",
+            affinity=_required_machine_family_affinity(["us-central1-a", "us-central1-b"], key="topology.kubernetes.io/zone"),
+        )
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(dep))
+
+    def test_compute_class_selector_or_affinity_and_nodeselector_family_are_not_flagged(self):
+        via_ns = _workload_with_affinity(
+            "Deployment",
+            "with-cc-ns",
+            affinity=_required_machine_family_affinity(["n2", "n2d"]),
+            node_selector={fs.COMPUTE_CLASS_LABEL: "fallback-cc"},
+        )
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(via_ns))
+
+        via_affinity = _workload_with_affinity(
+            "Deployment",
+            "with-cc-affinity",
+            affinity={
+                "nodeAffinity": {
+                    "requiredDuringSchedulingIgnoredDuringExecution": {
+                        "nodeSelectorTerms": [
+                            {
+                                "matchExpressions": [
+                                    {"key": fs.COMPUTE_CLASS_LABEL, "operator": "In", "values": ["fallback-cc"]},
+                                    {"key": fs.MACHINE_FAMILY_LABEL, "operator": "In", "values": ["n2", "n2d"]},
+                                ]
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(via_affinity))
+
+        via_family_ns = _workload_with_affinity(
+            "Deployment",
+            "with-family-ns",
+            affinity=_required_machine_family_affinity(["n2", "n2d"]),
+            node_selector={fs.MACHINE_FAMILY_LABEL: "n2"},
+        )
+        self.assertIsNone(fs.check_nap_multifamily_node_affinity(via_family_ns))
+
+    def test_malformed_affinity_structures_do_not_raise(self):
+        bad_shapes = [
+            {"kind": "Deployment", "metadata": {"name": "a"}, "spec": "not-a-dict"},
+            _workload_with_affinity("Deployment", "a", affinity="bad"),
+            _workload_with_affinity("Deployment", "a", affinity={"nodeAffinity": "bad"}),
+            _workload_with_affinity("Deployment", "a", affinity={"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": []}}),
+            _workload_with_affinity(
+                "Deployment",
+                "a",
+                affinity={"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": ["bad", {"matchExpressions": ["bad", {"key": fs.MACHINE_FAMILY_LABEL, "operator": "In", "values": "n2"}]}]}}},
+            ),
+            {"kind": "", "metadata": {"name": "nameless"}, "spec": {"template": {"spec": {"affinity": _required_machine_family_affinity(["n2", "n2d"])}}}},
+        ]
+        for shape in bad_shapes:
+            with self.subTest(shape=shape):
+                self.assertIsNone(fs.check_nap_multifamily_node_affinity(shape))
+
+    def _run_cluster(self, *, cluster: dict, dump_items: list[dict], pools_rc: int = 0, pools_stderr: str = "") -> dict:
+        def fake_run(argv, env=None):
+            if argv[:3] == ["gcloud", "container", "clusters"]:
+                return run_of(0)
+            if argv[:3] == ["kubectl", "get", fs.COMPUTECLASS_KIND]:
+                return run_of(0, json.dumps({"items": []}))
+            if argv[:2] == ["kubectl", "get"] and fs.CAPACITY_BUFFER_RESOURCE in argv:
+                return run_of(0, json.dumps({"items": []}))
+            if argv[:2] == ["kubectl", "get"]:
+                return run_of(0, json.dumps({"items": dump_items}))
+            if argv[:3] == ["gcloud", "container", "node-pools"]:
+                return run_of(pools_rc, "[]" if pools_rc == 0 else "", pools_stderr)
+            if argv[:3] == ["gcloud", "logging", "read"]:
+                return run_of(0, "[]")
+            return run_of(0, "{}")
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                return fs.collect_cluster(cluster, run=fake_run)
+
+    def test_standard_nap_cluster_flags_positive_and_obeys_standard_exclusions(self):
+        cluster = {"name": "nap-std", "project": "acme", "location": "us-central1-a", "autopilot": False, "has_nap": True}
+        pos_dep = _workload_with_affinity("Deployment", "multi-fam", ns="nap-affinity", affinity=_required_machine_family_affinity(["n2", "n2d"]))
+        pos_sts = _workload_with_affinity("StatefulSet", "multi-sts", ns="nap-affinity", affinity=_required_machine_family_affinity(["c3", "c3d"]))
+        neg_single = _workload_with_affinity("Deployment", "single-fam", ns="nap-affinity", affinity=_required_machine_family_affinity(["e2"]))
+        excluded = [
+            _workload_with_affinity("Deployment", "sys-app", ns="kube-system", affinity=_required_machine_family_affinity(["n2", "n2d"])),
+            _workload_with_affinity("Deployment", "addon-app", ns="nap-affinity", labels={fs.ADDON_MANAGER_LABEL: "Reconcile"}, affinity=_required_machine_family_affinity(["n2", "n2d"])),
+            _workload_with_affinity("Deployment", "owned-app", ns="nap-affinity", owner_references=[{"kind": "App", "name": "x"}], affinity=_required_machine_family_affinity(["n2", "n2d"])),
+            _workload_with_affinity("Deployment", "exempt-app", ns="nap-affinity", labels={fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE}, affinity=_required_machine_family_affinity(["n2", "n2d"])),
+            _workload_with_affinity("Deployment", "scaled-zero", ns="nap-affinity", replicas=0, affinity=_required_machine_family_affinity(["n2", "n2d"])),
+        ]
+        entry = self._run_cluster(cluster=cluster, dump_items=[pos_dep, pos_sts, neg_single, *excluded])
+        self.assertEqual(entry["outcome"], "collected")
+        self.assertIn(self.SLUG, {c["check"] for c in entry["commands"]})
+        self.assertNotIn(self.SLUG, {e["check"] for e in entry.get("checks_not_applicable", [])})
+        filed = [c["object"] for c in entry["candidates"] if c["check"] == self.SLUG]
+        self.assertEqual(filed, ["Deployment/multi-fam", "StatefulSet/multi-sts"])
+
+    def test_standard_nap_cluster_evaluates_even_when_empty_or_pools_unreadable(self):
+        cluster = {"name": "nap-std", "project": "acme", "location": "us-central1-a", "autopilot": False, "has_nap": True}
+        empty_entry = self._run_cluster(cluster=cluster, dump_items=[])
+        self.assertIn(self.SLUG, {c["check"] for c in empty_entry["commands"]})
+        self.assertEqual([c for c in empty_entry["candidates"] if c["check"] == self.SLUG], [])
+
+        pos_dep = _workload_with_affinity("Deployment", "multi-fam", ns="nap-affinity", affinity=_required_machine_family_affinity(["n2", "n2d"]))
+        unreadable_pools = self._run_cluster(
+            cluster=cluster,
+            dump_items=[pos_dep],
+            pools_rc=1,
+            pools_stderr="PERMISSION_DENIED on container.nodePools.list",
+        )
+        self.assertIn(self.SLUG, {c["check"] for c in unreadable_pools["commands"]})
+        self.assertNotIn(self.SLUG, {e["check"] for e in unreadable_pools.get("checks_unevaluated", [])})
+        self.assertEqual(
+            [c["object"] for c in unreadable_pools["candidates"] if c["check"] == self.SLUG],
+            ["Deployment/multi-fam"],
+        )
+
+    def test_non_nap_standard_and_autopilot_clusters_declare_not_applicable(self):
+        pos_dep = _workload_with_affinity("Deployment", "multi-fam", ns="nap-affinity", affinity=_required_machine_family_affinity(["n2", "n2d"]))
+        cases = [
+            ({"name": "no-nap", "project": "acme", "location": "us-central1-a", "autopilot": False, "has_nap": False}, fs.NAP_MULTIFAMILY_NO_NAP_REASON),
+            ({"name": "ap", "project": "acme", "location": "us-central1", "autopilot": True, "has_nap": True}, fs.NAP_MULTIFAMILY_AUTOPILOT_REASON),
+        ]
+        for cluster, expected_reason in cases:
+            with self.subTest(cluster=cluster["name"]):
+                entry = self._run_cluster(cluster=cluster, dump_items=[pos_dep])
+                declared = {e["check"]: e["reason"] for e in entry.get("checks_not_applicable") or []}
+                self.assertEqual(declared.get(self.SLUG), expected_reason)
+                self.assertNotIn(self.SLUG, {c["check"] for c in entry["commands"]})
+                self.assertEqual([c for c in entry["candidates"] if c["check"] == self.SLUG], [])
+
+    def test_sop_and_audit_report_contract_match_collector(self):
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text(encoding="utf-8").split(f"(`{self.SLUG}`)")[1].split("\n### ")[0]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        remediation_line = next(line for line in section.splitlines() if line.startswith("- **Remediation:**"))
+        self.assertIn(f'"{fs.IMPACT[self.SLUG]}"', impact_line)
+        self.assertIn(audit_report.CHECK_PHRASES[self.SLUG].format(object="<object>"), remediation_line)
+        self.assertIn(self.SLUG, audit_report.AUDITS["stockout-prevention"].checks)
+        self.assertNotIn(self.SLUG, audit_report.UNNAMESPACED_CHECKS)
 
 
 if __name__ == "__main__":

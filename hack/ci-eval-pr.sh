@@ -178,8 +178,9 @@ readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # fence did not clear.
 readonly EVAL_FENCE_UNFENCED_DIR="fence-unfenced"
 readonly EVAL_FIXTURE_DRIFT_CHANGED_FILES="fixture-drift-changed-files.txt"
-# The opening chat turn's seconds beside results.json, where
-# bench/kube_agents_bench/scoring.py (_TIMING_FILE) reads them.
+# The opening chat turn's seconds and the seconds the model calls of the run's
+# opening turn and workers took, beside results.json, where bench/kube_agents_bench/scoring.py (_TIMING_FILE)
+# reads them.
 readonly EVAL_TIMING_FILE="timing.json"
 # The delivered reply's shape beside results.json, where
 # bench/kube_agents_bench/scoring.py (_SHAPE_FILE) reads it. Reported, never scored.
@@ -5077,6 +5078,8 @@ unit_cost_hint() {
     # (a percentage minAvailable that blocks every eviction). About 8 minutes
     # a repetition on a dev install (2026-12-01).
     obtainability-blocking-pdb-percent-min-available) echo 900 ;;
+    # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
+    obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
     # The obtainability audit's 3.23 baseline over a per-run namespaced stack
     # (two budgets over one Deployment). About 8 minutes a repetition on a
@@ -5096,7 +5099,7 @@ unit_cost_hint() {
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
     # orders it only among that phase's units.
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 900 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 900 ;;
     # The networking audit over the health-check-shadowed role, unmeasured:
     # the same full audit as networking-world-open-ingress.
     networking-health-check-shadowed) echo 900 ;;
@@ -5134,6 +5137,10 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # Full stockout-prevention audit after provisioning a per-run one-node
+    # NAP-enabled Standard cluster and three minimal Deployments (#2566).
+    # Unmeasured: audit band plus per-run cluster apply/destroy.
+    nap-multifamily-node-affinity) echo 1200 ;;
     # Written to outrun the worker turn budget: about 150 trivial model calls,
     # twice (the dispatcher retries the timed-out card once), on the agent's
     # own cluster. 13-26 min a repetition at 90 turns on a dev install on
@@ -5370,9 +5377,10 @@ unit_delegation_timeout() {
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
     obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
+    obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
     obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
     obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
@@ -6165,9 +6173,11 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   else
     unset EVAL_STREAM_STARTED_AT EVAL_AUDIT_STREAM EVAL_STREAM_REPO
   fi
-  # The harness writes the opening chat turn's seconds here (harness.py,
-  # KUBE_AGENTS_TIMING_FILE); removed first so a stale file from an earlier
-  # lease is never copied in for this repetition.
+  # The harness writes the opening chat turn's seconds here, and after the run
+  # the seconds the model calls of its opening turn and workers took
+  # (harness.py, KUBE_AGENTS_TIMING_FILE);
+  # removed first so a stale file from an earlier lease is never copied in for
+  # this repetition.
   local timing="${STATE_DIR}/${name}.rep${rep}.${EVAL_TIMING_FILE}"
   rm -f "${timing}"
   # The same for the delivered reply's shape (harness.py, KUBE_AGENTS_SHAPE_FILE).

@@ -8,7 +8,7 @@ import (
 	"unicode/utf8"
 )
 
-// Two more ports of the today presenter, beside split_answer's in chat.go,
+// Two more ports of the today presenter, beside split_answer's in answer.go,
 // on the same shared cases (testdata/chat_cases.json):
 //
 //   - clauseCut, slack_presenter.clause_cut: a first sentence too long for
@@ -685,6 +685,38 @@ func visibleText(answer string) string {
 		return answer
 	}
 	return strings.TrimRightFunc(strings.Join(lines[:end], "\n"), isPySpace)
+}
+
+// stepLineOpen is how a step line opens, matched without regard to case as
+// nextStepLine is.
+const stepLineOpen = "[next:"
+
+// heldStepTail is text cut before its last line when that line, trimmed on
+// the left, is or may still become a step line: a prefix of "[next:", a line
+// that opens with it and has no "]" yet, or a whole step line with any blank
+// lines after it. A harness
+// that streams prose in deltas can split a step line across two of them, and
+// each piece stripped on its own (visibleText) would let both halves
+// through; and a whole one is the answer's step only if nothing follows it,
+// which the next piece decides. The caller holds tail and puts it in front of
+// the next piece. Any other text comes back whole, with an empty tail.
+func heldStepTail(text string) (string, string) {
+	// A whole step line counts with any blank lines after it, which a delta
+	// can end on as well; an open one is open only while its line is.
+	body := strings.TrimRightFunc(text, isPySpace)
+	cut := strings.LastIndexByte(body, '\n') + 1
+	if body[cut:] != "" && stepShaped(body[cut:]) {
+		return text[:cut], text[cut:]
+	}
+	cut = strings.LastIndexByte(text, '\n') + 1
+	last := strings.ToLower(strings.TrimLeftFunc(text[cut:], isPySpace))
+	if last == "" {
+		return text, ""
+	}
+	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) {
+		return text[:cut], text[cut:]
+	}
+	return text, ""
 }
 
 // stepShaped is slack_moments._step_shaped: whether line, trimmed as the

@@ -757,7 +757,7 @@ type Config struct {
 	// SessionHarness is the harness every session pod runs, passed to it as
 	// A2A_HARNESS (A2A_SESSION_HARNESS, from the PlatformAgent's
 	// spec.harness.sessionWorker.type). Empty is the worker's default,
-	// Claude Code, and adds nothing to the pod.
+	// core-agent, and adds nothing to the pod.
 	SessionHarness string
 	// SessionHarnessRefused is an A2A_SESSION_HARNESS value outside
 	// sessionHarnesses (CRD or image skew). The gateway is shared by every
@@ -876,6 +876,24 @@ type Config struct {
 	// that forwards none is allowed unchecked by the verifier's downgrade
 	// (capability.PermitsProfile), so it mints none, and is not refused.
 	MintRunClaims bool
+
+	// SessionSigningSeedFile (A2A_SESSION_SIGNING_SEED_FILE) is the path of
+	// the session-signing seed (#5624, Track 7) the operator mounts on the
+	// gateway alone: the key the claims-only credential for a person's own
+	// session turn is signed with (sessionTurnCredential). Read on every
+	// mint, never kept, because the kubelet rewrites the mounted file in
+	// place when the Secret rotates. Empty mints none.
+	SessionSigningSeedFile string
+	// TaskCredentialMaxLifetime (A2A_TASK_CREDENTIAL_MAX_LIFETIME) caps a
+	// session turn credential's expiry from the time it is minted: the
+	// lifetime ceiling the credential broker holds it to, so the gateway
+	// never mints one the broker refuses as too long-lived. Zero is the
+	// default ceiling (taskcred.DefaultMaxLifetime).
+	// TaskCredentialMaxLifetimeInvalid is the reason a value that was set
+	// can't be used; the gateway then mints no session turn credential
+	// rather than guess at the cap, and still starts, as the callout does.
+	TaskCredentialMaxLifetime        time.Duration
+	TaskCredentialMaxLifetimeInvalid error
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
@@ -1088,6 +1106,41 @@ func (c *Config) A2ADoorArmed() bool { return c.A2ADoorListen != "" }
 // EnvMintRunClaims arms the run claims' mint (Config.MintRunClaims).
 const EnvMintRunClaims = "A2A_MINT_RUN_CLAIMS"
 
+// EnvSessionSigningSeedFile names the session-signing seed's path
+// (Config.SessionSigningSeedFile), as the operator renders it.
+const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
+
+// maxTaskCredentialMaxLifetime is the most A2A_TASK_CREDENTIAL_MAX_LIFETIME
+// may be, the callout's ceiling on it.
+const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
+
+// parseTaskCredentialMaxLifetime reads A2A_TASK_CREDENTIAL_MAX_LIFETIME by
+// the callout's rules (authcallout.ParseTaskCredentialMaxLifetime, which the
+// gateway can't import: the callout's tests import the gateway): empty is
+// (0, nil), the default; anything but a positive Go duration no greater than
+// seven days is an error.
+func parseTaskCredentialMaxLifetime(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q is not a Go duration: %w", EnvTaskCredentialMaxLifetime, raw, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s=%q is not positive", EnvTaskCredentialMaxLifetime, raw)
+	}
+	if d > maxTaskCredentialMaxLifetime {
+		return 0, fmt.Errorf("%s=%q is above the %s ceiling", EnvTaskCredentialMaxLifetime, raw, maxTaskCredentialMaxLifetime)
+	}
+	return d, nil
+}
+
+// EnvTaskCredentialMaxLifetime is the credential lifetime ceiling
+// (Config.TaskCredentialMaxLifetime), the callout's and the broker's.
+const EnvTaskCredentialMaxLifetime = "A2A_TASK_CREDENTIAL_MAX_LIFETIME" // #nosec G101 -- an env var name, not a credential
+
 // The values A2A_GATEWAY_BUS_AUTH takes.
 const (
 	BusAuthPassword = "password"
@@ -1222,6 +1275,8 @@ func FromEnv() (*Config, error) {
 	cfg.InjectPrincipalMapPath = envOr("A2A_INJECT_PRINCIPAL_MAP", defaultInjectPrincipalMapPath)
 	cfg.InjectConfirm = os.Getenv("A2A_INJECT_CONFIRM") == "true"
 	cfg.MintRunClaims = os.Getenv(EnvMintRunClaims) == envTrue
+	cfg.SessionSigningSeedFile = strings.TrimSpace(os.Getenv(EnvSessionSigningSeedFile))
+	cfg.TaskCredentialMaxLifetime, cfg.TaskCredentialMaxLifetimeInvalid = parseTaskCredentialMaxLifetime(os.Getenv(EnvTaskCredentialMaxLifetime))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}
@@ -1777,7 +1832,7 @@ const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
 // Antigravity joins when its worker isolation lands.
-var sessionHarnesses = map[string]bool{string(persona.ClaudeCode): true}
+var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a
 // value outside 1 to lib.DelegateRoundsCeiling is clamped into it, and any

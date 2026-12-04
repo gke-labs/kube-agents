@@ -287,8 +287,8 @@ func TestEveryCalloutPrincipalHasAClientThatCanPresentAToken(t *testing.T) {
 	// Deployment, through a2aBusTokenVolumeSource again — asserted directly
 	// rather than only promised, in
 	// TestTheVerifierDeploymentPresentsTheTokenItsGrantsAreKeyedOn; and
-	// the session-state compact Job, through a2aBusTokenVolumeSource in the
-	// same pod shape as the provisioning Job's (a2aBusJobPodSpec).
+	// the session-state compact Job, through a2aBusTokenVolumeSource
+	// (a2aKVCompactPodSpec).
 	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier"}
 	if !slices.Equal(got, want) {
 		t.Errorf("callout principals = %v, want %v.\nA new callout principal needs a rendered workload that mounts an a2a-bus token for its ServiceAccount (a2aBusTokenVolumeSource / a2aBusTokenVolumeMount). Without one the entry authorizes nobody and misreports who authenticates.", got, want)

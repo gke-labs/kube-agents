@@ -58,7 +58,7 @@ gcloud policy-intelligence troubleshoot-policy iam \
 | Creates the drift detector's Log Router sink                                                                                                                                                    | `logging.sinks.create`                                                                                                                                            | `roles/logging.configWriter`            |
 | Installs the chart's ClusterRoles, Roles and their bindings on the cluster                                                                                                                      | `container.clusterRoles.create`, `.bind` and `.escalate`, `container.clusterRoleBindings.create`, and the same for `container.roles` and `container.roleBindings` | `roles/container.admin`                 |
 
-So `Editor` plus those six roles covers what a stock install needs that Editor lacks. Options add to it. Google Chat grants its topic and subscription (`pubsub.*.setIamPolicy` again), or, with `--chat-project-id` naming another project, creates `kubeagents-chat-gsa` and its token-creator and Pub/Sub bindings there unless `--chat-manage-project=false` leaves that project's setup to its administrator. `--enable-stockout-investigator` creates its own sink, topic and subscription grants (the same permissions as the drift detector's), and the GitHub token minter grants its signing key and service account (`cloudkms.cryptoKeys.setIamPolicy`, `iam.serviceAccounts.setIamPolicy`). `--model-provider=vertex_ai` with `--vertex-project-id` naming another project grants the model gateway's service account `roles/aiplatform.user` there, which needs `resourcemanager.projects.setIamPolicy` in that project, or `--vertex-manage-serving-project=false` and the grant made by hand. `--scope-projects`, `--scope-shared-vpc-hosts` and `--scope-metrics-scopes` grant the agent read roles in every project they name or resolve to, which needs `resourcemanager.projects.setIamPolicy` in each, and nothing tests for it first. `--scope-folders` and `--scope-organizations` grant read roles on the folder or organisation, which needs `resourcemanager.folders.setIamPolicy` or `resourcemanager.organizations.setIamPolicy` there; the installer tests for those two before it applies anything.
+So `Editor` plus those six roles covers what a stock install needs that Editor lacks. Options add to it. Google Chat grants its topic and subscription (`pubsub.*.setIamPolicy` again), or, with `--chat-project-id` naming another project, creates `kubeagents-chat-gsa` and its token-creator and Pub/Sub bindings there unless `--chat-manage-project=false` leaves that project's setup to its administrator. `--enable-stockout-investigator` creates its own sink, topic and subscription grants (the same permissions as the drift detector's), and the GitHub token minter grants its signing key and service account (`cloudkms.cryptoKeys.setIamPolicy`, `iam.serviceAccounts.setIamPolicy`). `--model-provider=vertex_ai` with `--vertex-project-id` naming another project grants the model gateway's service account `roles/aiplatform.user` there, which needs `resourcemanager.projects.setIamPolicy` in that project, or `--vertex-manage-serving-project=false` and the grant made by hand. `--scope-projects`, `--scope-shared-vpc-hosts` and `--scope-metrics-scopes` grant the agent read roles in every project they name or resolve to, which needs `resourcemanager.projects.setIamPolicy` in each, and nothing tests for it first. `--scope-folders` and `--scope-organizations` grant read roles on the folder or organisation, which needs `resourcemanager.folders.setIamPolicy` or `resourcemanager.organizations.setIamPolicy` there; the installer tests for those two before it applies anything. `ENABLE_CALENDAR_MODE_ADVICE=true` in `install.env` (the composition's `enable_calendar_mode_advice`) creates a project custom role, which needs `iam.roles.create`, and `iam.roles.update` and `iam.roles.delete` to change it or turn it off later. Editor and the six roles above carry none of the three; `roles/iam.roleAdmin` carries all of them.
 
 What the install creates in your project:
 
@@ -155,7 +155,7 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 | One NATS server, GKE Standard | 31 | 5466m | 17328Mi | 40650m | 52064Mi | 26304Mi / 26304Mi | 5 | 148Gi | 39 |
 | Hindsight and the GitHub minter, GKE Standard | 37 | 6936m | 21008Mi | 49750m | 60192Mi | 27712Mi / 27712Mi | 8 | 236Gi | 47 |
 
-Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
+Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them). On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit defaults to 6Gi instead, with the request unchanged, so its cluster-wide `kubectl` lists fit the kubectl admission ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight counts that limit.
 
 The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 8 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
 
@@ -184,9 +184,9 @@ The A2A stack, per pod:
 
 `--accept-no-network-policy` installs onto a cluster that has neither Dataplane V2 nor the Calico addon
 without modifying it (unavailable when `--enable-web-console` / `WEB_CONSOLE_ENABLED=true` is enabled,
-because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`).
+because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`). The A2A console isn't run on such an install either (below).
 The install works: every NetworkPolicy it ships is accepted by the API server
-and enforced by nothing, so nothing crashes and nothing degrades functionally. What is lost is
+and enforced by nothing, so nothing crashes, and apart from the A2A console nothing degrades functionally. What is lost is
 confinement, and it is the confinement of kube-agents' own workloads rather than yours:
 
 - The agent pod's ingress restriction and its egress confinement. Enforced, external egress is port
@@ -204,6 +204,13 @@ and the `PlatformAgent` carries the annotation
 `kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted`, stamped by the Terraform
 composition from what it read on the cluster and dropped on the next apply once the cluster
 enforces. The pre-flight summary shows the choice as `NetworkPolicy Enforcement: Absent, accepted`.
+
+The A2A console requires NetworkPolicy enforcement too. On a `PlatformAgent` carrying that
+annotation, the operator runs no `<agent>-a2a-console`, and the `PlatformAgent` reports the
+`A2AConsole` condition as `False` with the reason `NetworkPolicyNotEnforced`. Once the cluster enforces and the installer has run again, which removes the annotation (or, on a direct Helm install that set it, once you remove it), the console comes back on the next reconcile. A direct Helm install, or a kind cluster, runs no enforcement check and stamps no
+annotation: on a cluster that enforces no NetworkPolicy, set
+`platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself,
+so that the operator holds the A2A console back there too.
 
 The choice has to survive the run. `install.sh` writes `ACCEPT_NO_NETWORK_POLICY=true` into the
 `install.env` it creates; if you already had one, add the key yourself, as the installer tells you

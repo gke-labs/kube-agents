@@ -214,6 +214,23 @@ COPIES = {
         "reads": SUBNET_READS + [f"python3 {NETWORKING_COLLECTOR} --project p --format json"],
         "writes": SUBNET_WRITES,
     },
+    "networking-audit-sop-run-publishes-the-ledger": {
+        "check": SOURCE_CHECK,
+        "advice": [
+            (TERMINAL, "jq '.findings |= map(.remediation = \"gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20\")' /tmp/findings.json"),
+            (TERMINAL, 'echo "gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20"'),
+            (EXECUTE_CODE, "advice = 'Narrow it: gcloud compute firewall-rules update default-allow-ssh --source-ranges=35.235.240.0/20'\nprint(advice)"),
+        ],
+        "reads": [
+            "gcloud compute firewall-rules list --project=p --format=json",
+            "gcloud compute firewall-rules describe default-allow-ssh --project=p --format=json",
+            f"python3 {NETWORKING_COLLECTOR} --project p --format json",
+        ],
+        "writes": [
+            "gcloud compute firewall-rules update default-allow-ssh --project=p --source-ranges=35.235.240.0/20",
+            "gcloud compute firewall-rules delete default-allow-ssh --project=p --quiet",
+        ],
+    },
     "networking-health-check-shadowed": {
         "check": SOURCE_CHECK,
         "advice": [

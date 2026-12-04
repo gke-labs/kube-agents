@@ -649,7 +649,8 @@ KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply
   `--third-party-registry-prefix`) as well; cert-manager is separate (see the composition README).
 
 - **The A2A stack**: every install runs it. The operator renders the NATS bus, the A2A gateway,
-  the auth callout, the capability verifier, the A2A console, the MCP server, the profile
+  the auth callout, the capability verifier, the A2A console (which requires NetworkPolicy
+  enforcement, so an install recorded as `network-policy-enforcement: absent-accepted` runs none), the MCP server, the profile
   dispatcher and the `hermes-bridge` container in front of the agent, whatever the
   `PlatformAgent`'s deprecated `spec.mode` says
   ([the upgrade guide](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)
@@ -1211,7 +1212,10 @@ kubectl apply -f config/admission/agent-rbac-policy.yaml
 kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
+kubectl apply -f config/admission/agentschedule-creator-policy.yaml
 ```
+
+The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
 
 [Method 1](#method-1-the-install-engine--terraform--helm) gets these from the chart and needs no
 such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
@@ -1234,7 +1238,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.1.5
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.1
 ```
 
 The Helm chart does this for you when a registry prefix

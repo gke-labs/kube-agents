@@ -7,7 +7,7 @@ which `audit_report.py finish --manifest-file` cross-checks the published
 document against; the checks it runs are defined in
 governance/stockout_prevention_sop.md.
 
-**All fifteen checks are converted.** Thirteen read structures this repository's
+**All sixteen checks are converted.** Fourteen read structures this repository's
 other collectors already read with confidence — a `ComputeClass`/`Deployment`/
 `StatefulSet`/`StorageClass`/`Node` dump, a separate chunked `CapacityBuffer`
 read (`capacitybuffers.autoscaling.x-k8s.io`), the node pools (the discovery
@@ -18,7 +18,8 @@ read (`capacitybuffers.autoscaling.x-k8s.io`), the node pools (the discovery
 `ccc-mixed-disk-generations`, `ccc-hyperdisk-incompatible`,
 `ccc-unbacked-manual-fallback`, `capacity-buffer-not-ready`,
 `quota-exhaustion-risk`, `single-zone-nodepool`, `reservation-mismatch-risk`,
-`dangling-compute-class`, `gpu-pool-missing-taint`.
+`dangling-compute-class`, `gpu-pool-missing-taint`,
+`nap-multifamily-node-affinity`.
 
 The other two — `spot-scarcity-risk`, off the beta Spot capacity-advice API
 (`gcloud beta compute advice capacity-history`), and
@@ -141,6 +142,13 @@ AUTOSCALER_LOG_ID = "container.googleapis.com/cluster-autoscaler-visibility"
 AUTOSCALER_FRESHNESS_HOURS = 24
 AUTOSCALER_FRESHNESS = f"{AUTOSCALER_FRESHNESS_HOURS}h"
 AUTOSCALER_LOG_LIMIT = 1000
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and the
+# cluster name in the autoscaler filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 AUTOSCALER_OUT_OF_RESOURCES = "scale.up.error.out.of.resources"
 AUTOSCALER_STOCKOUT_MESSAGE_IDS = {
     AUTOSCALER_OUT_OF_RESOURCES,
@@ -349,6 +357,34 @@ GPU_POOL_AUTOPILOT_REASON = "GKE Autopilot: GKE creates and manages the nodes, a
 GPU_POOL_PODS_UNREAD_LIMITATION = "pods on a GPU node pool with no taint could not be read, so such a pool's finding is graded on its settings alone"
 # What a failed node pools read adds for §3.15 to that read's `limitations` sentence.
 GPU_POOL_POOLS_UNREAD_CLAUSE = f"and {GPU_POOL_MISSING_TAINT} read no node pool's taints"
+# §3.16: multi-value cloud.google.com/machine-family required nodeAffinity on a
+# NAP-enabled Standard cluster without a ComputeClass.
+NAP_MULTIFAMILY_NODE_AFFINITY = "nap-multifamily-node-affinity"
+MACHINE_FAMILY_LABEL = "cloud.google.com/machine-family"
+NODE_AFFINITY_IN_OPERATOR = "In"
+MIN_MULTIFAMILY_VALUES = 2
+NAP_MULTIFAMILY_SEVERITY = "minor"
+NAP_MULTIFAMILY_IMPACT = (
+    "Node auto-provisioning requires a single deterministic machine family to "
+    "create a new node pool. Listing multiple `cloud.google.com/machine-family` "
+    "values in required `nodeAffinity` without a ComputeClass prevents node "
+    "auto-provisioning from selecting a target family, so scale-up falls back "
+    "to the default family and fails (`no.scale.up.nap.pod.zonal.failing.predicates`) "
+    "when existing node pools cannot satisfy the affinity."
+)
+NAP_MULTIFAMILY_AUTOPILOT_REASON = (
+    "GKE Autopilot: admission rejects multi-value cloud.google.com/machine-family "
+    "selectors and node affinities (autopilot-machine-family-selection-limitation)."
+)
+NAP_MULTIFAMILY_NO_NAP_REASON = (
+    "Node auto-provisioning is disabled on this Standard cluster; multi-value "
+    "cloud.google.com/machine-family nodeAffinity can still match existing manual "
+    "node pools."
+)
+NAP_MULTIFAMILY_EXCERPT = (
+    "required nodeAffinity lists multiple {label} values ({values}) on a NAP-enabled "
+    "Standard cluster without selecting a ComputeClass"
+)
 # The name GKE gives the cluster-level default ComputeClass.
 CLUSTER_DEFAULT_CLASS = "default"
 # §3.14: CapacityBuffer readiness check (autoscaling.x-k8s.io/v1beta1, GKE 1.35.2+).
@@ -882,6 +918,7 @@ IMPACT = {
     "spot-scarcity-risk": "Spot machine shapes have high historical preemption rates and severe obtainability constraints, putting workload uptime at extreme risk.",
     "autoscaler-out-of-resources": "Autoscaler has actively failed scale-up attempts due to physical cloud stockouts, quota exhaustion, or pod subnet IP exhaustion.",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_IMPACT,
+    NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_IMPACT,
 }
 SEVERITY = {
     "ccc-missing-fallbacks": "critical",
@@ -899,6 +936,7 @@ SEVERITY = {
     "spot-scarcity-risk": "major",
     "autoscaler-out-of-resources": "critical",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_SEVERITY_CRITICAL,  # overridden to major for ReadyForProvisioning=False, partial LimitedByQuotas=True, and Provisioning=False
+    NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_SEVERITY,
 }
 
 
@@ -1011,6 +1049,15 @@ def _record(argv_str: str, result: Run) -> dict:
         "duration_s": round(result.duration_s, 2),
         "output_sha256": output_digest(result.stdout),
     }
+
+
+def with_time_bound(filter_text: str, freshness: timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.now(timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
 
 
 def run_logging_read(
@@ -2356,6 +2403,115 @@ def check_gpu_pool_missing_taint(
     excerpts.append(GPU_POOL_PLAIN_POOLS[len(plain_pools) > 1].format(pools=_named_with_rest(list(plain_pools), GPU_POOL_PLAIN_POOLS_NAMED_MAX)))
     hit["excerpt"] = EXCERPT_SEPARATOR.join(excerpts)
     return hit
+
+
+# --------------------------------------------------------------------------- #
+# 3.16 nap-multifamily-node-affinity
+# --------------------------------------------------------------------------- #
+
+
+def _required_node_selector_terms(template_spec: dict) -> list[dict]:
+    """Return `requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms`
+    dict entries from `template_spec`, tolerating missing or non-dict shapes."""
+    affinity = template_spec.get("affinity")
+    if not isinstance(affinity, dict):
+        return []
+    node_affinity = affinity.get("nodeAffinity")
+    if not isinstance(node_affinity, dict):
+        return []
+    required = node_affinity.get("requiredDuringSchedulingIgnoredDuringExecution")
+    if not isinstance(required, dict):
+        return []
+    terms = required.get("nodeSelectorTerms")
+    if not isinstance(terms, list):
+        return []
+    return [term for term in terms if isinstance(term, dict)]
+
+
+def _selects_compute_class_via_affinity(terms: list[dict]) -> bool:
+    """Whether any required nodeSelectorTerm targets a ComputeClass via
+    `cloud.google.com/compute-class` (`In` with a non-empty value list)."""
+    for term in terms:
+        exprs = term.get("matchExpressions")
+        if not isinstance(exprs, list):
+            continue
+        for expr in exprs:
+            if not isinstance(expr, dict):
+                continue
+            if expr.get("key") != COMPUTE_CLASS_LABEL or expr.get("operator") != NODE_AFFINITY_IN_OPERATOR:
+                continue
+            values = expr.get("values")
+            if isinstance(values, list) and any(isinstance(v, str) and v.strip() for v in values):
+                return True
+    return False
+
+
+def check_nap_multifamily_node_affinity(workload: dict) -> dict | None:
+    """§3.16: a workload on a NAP-enabled Standard cluster whose required
+    `nodeAffinity` lists two or more distinct `cloud.google.com/machine-family`
+    values in a single `In` expression without selecting a ComputeClass or
+    pinning a single machine family via `nodeSelector`.
+
+    Preferred affinity (`preferredDuringSchedulingIgnoredDuringExecution`),
+    single-value `In` expressions, non-`In` operators (`NotIn`, `Exists`), and
+    multiple `nodeSelectorTerms` each carrying one family value are not flagged:
+    live tests on GKE 1.36.4 showed NAP provisions a pool for single-value
+    terms while failing with `no.scale.up.nap.pod.zonal.failing.predicates` on
+    a multi-value `In` list."""
+    spec = workload.get("spec")
+    if not isinstance(spec, dict):
+        return None
+    template = spec.get("template")
+    template_spec = template.get("spec") if isinstance(template, dict) else None
+    if not isinstance(template_spec, dict):
+        template_spec = spec
+
+    node_selector = template_spec.get("nodeSelector")
+    if isinstance(node_selector, dict):
+        if node_selector.get(COMPUTE_CLASS_LABEL):
+            return None
+        if node_selector.get(MACHINE_FAMILY_LABEL):
+            return None
+
+    terms = _required_node_selector_terms(template_spec)
+    if not terms or _selects_compute_class_via_affinity(terms):
+        return None
+
+    multi_values: list[str] = []
+    for term in terms:
+        exprs = term.get("matchExpressions")
+        if not isinstance(exprs, list):
+            continue
+        for expr in exprs:
+            if not isinstance(expr, dict):
+                continue
+            if expr.get("key") != MACHINE_FAMILY_LABEL or expr.get("operator") != NODE_AFFINITY_IN_OPERATOR:
+                continue
+            raw_values = expr.get("values")
+            if not isinstance(raw_values, list):
+                continue
+            distinct = list(dict.fromkeys(v.strip() for v in raw_values if isinstance(v, str) and v.strip()))
+            if len(distinct) >= MIN_MULTIFAMILY_VALUES:
+                for family in distinct:
+                    if family not in multi_values:
+                        multi_values.append(family)
+
+    if len(multi_values) < MIN_MULTIFAMILY_VALUES:
+        return None
+
+    meta = workload.get("metadata") or {}
+    kind = workload.get("kind") or ""
+    name = meta.get("name") or ""
+    if not kind or not name:
+        return None
+    return {
+        "namespace": meta.get("namespace", ""),
+        "object": f"{kind}/{name}",
+        "excerpt": NAP_MULTIFAMILY_EXCERPT.format(
+            label=MACHINE_FAMILY_LABEL,
+            values=OPTION_LIST_SEPARATOR.join(multi_values),
+        ),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -4603,6 +4759,28 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     # a document that claims one as either, which is the enforcement a
     # `limitations` sentence alone cannot give.
     unevaluated: dict[str, str] = {}
+    # §3.16 depends only on cluster mode (Standard + NAP) and the workload dump,
+    # never on `node-pools list`, so it evaluates even if the pool read failed.
+    if autopilot:
+        not_applicable.append(
+            {
+                "check": NAP_MULTIFAMILY_NODE_AFFINITY,
+                "reason": NAP_MULTIFAMILY_AUTOPILOT_REASON,
+            }
+        )
+    elif not has_nap:
+        not_applicable.append(
+            {
+                "check": NAP_MULTIFAMILY_NODE_AFFINITY,
+                "reason": NAP_MULTIFAMILY_NO_NAP_REASON,
+            }
+        )
+    else:
+        commands[NAP_MULTIFAMILY_NODE_AFFINITY] = dump_record
+        for workload in workloads:
+            hit = check_nap_multifamily_node_affinity(workload)
+            if hit:
+                candidates.append(_emit(NAP_MULTIFAMILY_NODE_AFFINITY, hit))
     if autopilot:
         # Declared by the collector rather than left to the model, for the
         # reason cross_check_manifest's note on `checks_not_applicable` gives:
@@ -4834,6 +5012,7 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
         f'AND resource.labels.location="{location}" '
         f"AND (jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg:*)"
     )
+    logging_filter = with_time_bound(logging_filter, timedelta(hours=AUTOSCALER_FRESHNESS_HOURS))
     logging_argv = [
         "gcloud", "logging", "read", logging_filter,
         "--project", project, "--freshness", AUTOSCALER_FRESHNESS,
