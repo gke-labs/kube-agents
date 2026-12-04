@@ -38,6 +38,7 @@ import (
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/stepmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/taskguard"
@@ -114,9 +115,16 @@ const (
 	submissionLookupBackoff  = 200 * time.Millisecond
 	cancelLookupAttempts     = 4
 	cancelLookupBackoff      = time.Second
-	// finalizePublishTimeout bounds the result+terminal publishes of one
-	// finalize; it must outlast a NATS reconnect, not a task.
+	// finalizePublishTimeout bounds the result publish of one finalize (and
+	// the hand-off artifact after it), and the turn and usage artifacts'
+	// own publishes; it must outlast a NATS reconnect, not a task.
 	finalizePublishTimeout = 20 * time.Second
+	// terminalPublishTimeout bounds a terminal publish, a finalize's and the
+	// panic path's. A finalize opens it as a window of its own, so a result
+	// that used all of finalizePublishTimeout leaves the terminal its full
+	// time; it too must outlast a NATS reconnect. A finalize on a stalled bus therefore holds the run for up
+	// to the two together.
+	terminalPublishTimeout = 20 * time.Second
 	// registryClearTimeout bounds the KV delete after a terminal publish.
 	registryClearTimeout = 10 * time.Second
 	// lookAheadTimeout bounds the worker's pre-spawn read of the task's in
@@ -493,6 +501,10 @@ type Bridge struct {
 	// part the last chunk carries: the kube-agents.chat/v1 DataPart (chat.go)
 	// for a turn, or the cardStop result part (cardstop.go) for a control.
 	resultPublish func(ctx context.Context, run *taskRun, output string, chat []byte) error
+	// resultWindow bounds a finalize's result publish, finalizePublishTimeout
+	// by default; a field so a test can have the result spend all of it
+	// without waiting the default out.
+	resultWindow time.Duration
 	// chatPart folds a completed task's answer into the chat message its
 	// result carries, resultChatPart by default; a field so a test can see
 	// when the fold returns against the publish window finalizeResult opens
@@ -591,6 +603,7 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	b.holdReplaySlot = func(release func()) { time.AfterFunc(lib.EphemeralConsumerInactiveThreshold, release) }
 	b.deliver = b.handle
 	b.resultPublish = b.publishResult
+	b.resultWindow = finalizePublishTimeout
 	b.chatPart = resultChatPart
 	b.responseCap = apiResponseCap
 	b.stdoutCap = cliStdoutCap
@@ -1285,7 +1298,7 @@ func (b *Bridge) publishTurnArtifact(run *taskRun, turn int, text string) (runni
 	if !running || run.panicked.Load() {
 		return false, nil
 	}
-	visible := visibleOr(scrubAnswer(run, text))
+	visible := chatanswer.VisibleOr(scrubAnswer(run, text))
 	if run.panicked.Load() {
 		return false, nil
 	}
@@ -2132,7 +2145,7 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 	// caller's own data part (finalizeData) takes its place. Folded before
 	// the publish window opens: the fold is CPU only, and scanning an answer
 	// at the read cap under load would otherwise spend the window the
-	// result and terminal publishes need.
+	// result publish needs.
 	var chat []byte
 	if resultOutput != nil {
 		chat = data
@@ -2142,13 +2155,13 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.resultWindow)
 	defer cancel()
 	if resultOutput != nil {
 		// The chat message is read from the scrubbed answer (resultOutput was
 		// replaced with scrubAnswer's copy above); the text a person sees
-		// carries no step line (visibleText).
-		if err := b.resultPublish(ctx, run, visibleOr(*resultOutput), chat); err != nil && copyOnly {
+		// carries no step line (chatanswer.VisibleText).
+		if err := b.resultPublish(ctx, run, chatanswer.VisibleOr(*resultOutput), chat); err != nil && copyOnly {
 			b.cfg.Logger.Error("result publish failed; the answer is on the stream as a turn, so the terminal keeps its state",
 				"task", run.origin.TaskID, "state", state, "err", err)
 		} else if err != nil {
@@ -2157,9 +2170,16 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 		}
 	}
 	b.publishHandoff(ctx, run, state)
-	err := b.publishTerminal(ctx, run, state, msg)
-	run.terminalTried = true
 	cancel()
+	// The terminal on a window of its own: a result that spent the one above
+	// (an answer near the cap on a slow pod, a bus that stalled mid-result)
+	// would otherwise hand the terminal an expired context, and the task
+	// would have no terminal until a restart's sweep.
+	tctx, tcancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
+	defer tcancel()
+	err := b.publishTerminal(tctx, run, state, msg)
+	run.terminalTried = true
+	tcancel()
 	// The task's answers are out: the values seen for their scrub go.
 	b.clearSeenSecrets(run)
 	return state, err
@@ -2203,9 +2223,9 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
-// Best-effort, like every artifact but the result, and on finalizeResult's
-// ctx, so a stalled bus can't spend time the terminal's publish budget
-// doesn't see.
+// Best-effort, like every artifact but the result, and on the result's
+// window, not the terminal's, so a stalled bus can't spend the terminal's
+// publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
 	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() {

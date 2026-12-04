@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ type threadedReporter struct {
 	posts   []threadPost
 	opened  int
 	fail    func(call int) bool
+	unknown func(call int) bool
 	hold    chan struct{}
 	started chan struct{}
 }
@@ -39,6 +41,9 @@ func (f *threadedReporter) postHomeReport(_ context.Context, home, thread, text 
 	f.posts = append(f.posts, threadPost{thread, text})
 	if f.fail != nil && f.fail(len(f.posts)) {
 		return homePost{}, errors.New("slack answered 503")
+	}
+	if f.unknown != nil && f.unknown(len(f.posts)) {
+		return homePost{}, fmt.Errorf("%w: test", errPostOutcomeUnknown)
 	}
 	if thread == "" {
 		f.opened++
@@ -485,5 +490,104 @@ func TestAHomeChannelChangedTodayPostsANewMessage(t *testing.T) {
 	}
 	if got := dayThreadOf(t, r, clock.now()); got == nil || got.ChatID != "C0OLD" || got.ThreadID != "told" {
 		t.Fatalf("the day's entry = %+v, want it left as it was", got)
+	}
+}
+
+// TestAPostThatCantComeBackPostsPastALiveClaim: a terminal that can't be
+// handed back (the heal's try, or an in-memory requeue) and finds another
+// run's live claim on the day posts its report as a new message, rather than
+// recording post_failed: the thread may cost the report its place in the
+// day's thread, never the report.
+func TestAPostThatCantComeBackPostsPastALiveClaim(t *testing.T) {
+	t.Parallel()
+	r, home, clock, incidents := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	rec, ref, s := scheduledChatRun("task-0000000000000071")
+	if r.g.deliverScheduledReport(shortPostCtx(t, 1500*time.Millisecond), rec, ref, ref.ID, s, "Past the claim.", terminalTry{redeliverable: false, delivery: 1}) {
+		t.Fatal("a terminal that can't come back was handed back")
+	}
+	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosted {
+		t.Fatalf("record = %+v, want posted as a new message", rep)
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].thread != "" || posts[0].text != "Past the claim." {
+		t.Fatalf("posts = %+v, want one new message", posts)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.Claim != "task-other" {
+		t.Fatalf("the live claim was disturbed: %+v", got)
+	}
+	// Kept against the message it landed as, like every other post.
+	if kept := incidents.all(); len(kept) != 1 || !strings.HasSuffix(kept[0], "|Past the claim.") {
+		t.Fatalf("incidents = %+v, want the report kept once", kept)
+	}
+}
+
+// TestASlowFirstPostStillRecordsTheDaysThread: the day's first post can take
+// longer than the thread writes' own bound (scheduledKVReserve/2). That bound
+// starts after the post returns, so the claim still becomes the day's thread
+// and the next report replies in it rather than opening a second one.
+func TestASlowFirstPostStillRecordsTheDaysThread(t *testing.T) {
+	t.Parallel()
+	r, home, clock, _ := threadRig(t)
+	home.hold, home.started = make(chan struct{}), make(chan struct{}, 1)
+	done := make(chan *ScheduledReport, 1)
+	go func() { done <- deliverRun(t, r, r.g, "task-0000000000000081", "Slow first post.") }()
+	<-home.started
+	time.Sleep(scheduledKVReserve/2 + time.Second)
+	close(home.hold)
+	if rep := <-done; rep.Status != scheduledPosted || rep.ThreadID != "t1" {
+		t.Fatalf("first record = %+v", rep)
+	}
+	if got := dayThreadOf(t, r, clock.now()); got == nil || got.ThreadID != "t1" || got.Claim != "" {
+		t.Fatalf("the day's entry = %+v, want the thread t1 and no claim", got)
+	}
+	home.hold = nil
+	if rep := deliverRun(t, r, r.g, "task-0000000000000082", "Second."); rep.ThreadID != "t1" {
+		t.Fatalf("second record = %+v, want a reply in t1", rep)
+	}
+}
+
+// TestAReplyWithAnUnknownOutcomeIsNotPostedAgain: a reply into the day's thread
+// whose outcome is unknown may yet land, so it is not posted again as a new
+// message (one report would then show twice); the record says post_unknown.
+func TestAReplyWithAnUnknownOutcomeIsNotPostedAgain(t *testing.T) {
+	t.Parallel()
+	r, home, _, _ := threadRig(t)
+	if rep := deliverRun(t, r, r.g, "task-0000000000000091", "First."); rep.ThreadID != "t1" {
+		t.Fatalf("first record = %+v", rep)
+	}
+	home.unknown = func(call int) bool { return call == 2 }
+	if rep := deliverRun(t, r, r.g, "task-0000000000000092", "Second."); rep.Status != scheduledPostUnknown {
+		t.Fatalf("second record = %+v, want post_unknown", rep)
+	}
+	if posts := home.all(); len(posts) != 2 || posts[1].thread != "t1" {
+		t.Fatalf("posts = %+v, want the reply into t1 once and nothing more", posts)
+	}
+}
+
+// TestALastAttemptPostsPastALiveClaim: a terminal that could be handed back but
+// has no delivery left is a last attempt, so it posts past another run's live
+// claim instead of waiting for a try it won't get.
+func TestALastAttemptPostsPastALiveClaim(t *testing.T) {
+	t.Parallel()
+	r, home, clock, _ := threadRig(t)
+	key := scheduleThreadKey("compliance-audit", clock.now())
+	if _, err := putScheduleThread(r.g.threadStore(context.Background()), key,
+		ScheduleThread{Claim: "task-other", CreatedAt: clock.now()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	rec, ref, s := scheduledChatRun("task-0000000000000093")
+	try := terminalTry{redeliverable: true, delivery: scheduledPostAttempts}
+	if r.g.deliverScheduledReport(shortPostCtx(t, 1500*time.Millisecond), rec, ref, ref.ID, s, "Last try.", try) {
+		t.Fatal("a last attempt was handed back")
+	}
+	if rep := readScheduledReport(t, r, "compliance-audit", ref.ID); rep.Status != scheduledPosted {
+		t.Fatalf("record = %+v, want posted as a new message", rep)
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].thread != "" {
+		t.Fatalf("posts = %+v, want one new message", posts)
 	}
 }

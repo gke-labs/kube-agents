@@ -178,8 +178,9 @@ Rules:
   swept, unread or excluded to the collectors as `--scope-network-hosts`, beside a sweep only.
   The networking audit runs its project-level checks there on Compute reads, so the host's
   firewall rules meet the service projects' instances, with the `roles/compute.viewer` the
-  host already holds; its cluster check is not applicable there, and its subnets are not
-  swept yet. A run narrowed to one project reads no host. The other collectors accept the flag and ignore it. A cluster on a host the
+  host already holds; its cluster check is not applicable there, and its subnets are
+  swept against the use of the service projects in the sweep: one attached but outside it, or
+  unread, makes the count a floor that the subnet's `limitations` names, not a clean verdict. A run narrowed to one project reads no host. The stockout collector counts the hosts in the declared scope when it splits a shared reservation's consumers (#2588); the other collectors accept the flag and ignore it. A cluster on a host the
   scope does not declare gets a `limitations` line naming the host, and nothing reads the host:
   reading outside the declaration is what the boundary forbids.
 - **`exclude.clusters` bounds fleet answers and the per-cluster audits, not only the roster.** Decided 2026-10-15
@@ -480,8 +481,8 @@ follow the selector type:
 `scope_roles` is a fixed allowlist of read roles intersected with `project_roles`, never
 `project_roles` itself, and it is what every grant outside the host project carries, whether the
 project was named or reached through a container. The allowlist is `container.clusterViewer`,
-`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer` and
-`iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
+`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer`,
+`recommender.viewer` and `iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
 in `terraform/examples/full-install/main.tf`, which the module default (`variable "project_roles"`
 in `terraform/modules/kube-agents-iam/variables.tf`) mirrors. The intersection matters on the
 `custom` permission set, where the operator names `project_roles` outright: a list that carries

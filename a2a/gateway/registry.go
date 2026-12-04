@@ -420,6 +420,27 @@ type TaskRef struct {
 	// which copy it from here rather than from anything the session wrote.
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// Interactive records that the task's grant carries the interactive run
+	// claim (runClaimsFor), or that it is a session turn that qualifies for a
+	// session turn credential, which claims the same (credentialed:
+	// mintsSessionTurnCredential at a person's tier), whether or not the mint
+	// itself succeeded: it is a person's own turn, which may do what only that
+	// person's turn may
+	// (#6791's schedule writes). A steer from anyone
+	// but its requester is refused (steerTask), so no one else's text rides
+	// that grant. Never copied to a child or a wake. False on entries written
+	// before it existed, and on every task while the mint is off.
+	Interactive bool `json:"interactive,omitempty"`
+	// InteractiveBelow marks a task minted below a turn whose grant carries
+	// the interactive claim, and InteractiveOwner is that turn's requester:
+	// the one person who may steer it (steerTask). Both are copied down the
+	// chain when each task is minted, so the rule holds even once the turn's
+	// own entry has left the history. The owner is a requester copy, so the
+	// ask bound clears it past AskTTL like the others; the mark stays, so
+	// the task then refuses every steer, as its turn's entry does once its
+	// Requester is cleared. Neither marks anything on the task's grant.
+	InteractiveBelow bool           `json:"interactiveBelow,omitempty"`
+	InteractiveOwner *TaskRequester `json:"interactiveOwner,omitempty"`
 	// WakeDelegate marks a wake the gateway let delegate again
 	// (wakeMayDelegate): its pod is started with the delegate tool on
 	// (delegateToolFor), and its submission's via says so to a reused pod's
@@ -499,17 +520,19 @@ type TaskRef struct {
 	// existed.
 	// StatusMsgID is the rolling-line message of a turn that delegated:
 	// the child takes ActiveTask, and with it the only other copy, so the
-	// parent's line is kept here to close on the parent's terminal. A batch
-	// child, which never takes ActiveTask, keeps its own line here too.
+	// parent's line is kept here to close on the parent's terminal
+	// (relayTerminal) or return to the active task (deliverChildResult).
+	// A batch child, which never takes ActiveTask, keeps its own line here too.
 	StatusMsgID string `json:"statusMsgId,omitempty"`
 	// Lineless marks a task started with no rolling line at all: its
 	// backend shows task status itself (startTaskWith). A canceled one has
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
-	// LineNote is a batch child's "(delegated to <addressee>)" note, kept
-	// with its line because the child never holds the active task, whose
-	// LineNote the single-child path reads.
+	// LineNote is the task's "(delegated to <addressee>)" note, kept on
+	// the entry so a batch child, an ending parent (relayTerminal), or a
+	// profile parent restored after its child ends (deliverChildResult)
+	// keeps its line note.
 	LineNote     string   `json:"lineNote,omitempty"`
 	Role         string   `json:"role,omitempty"`
 	ParentTaskID string   `json:"parentTaskId,omitempty"`

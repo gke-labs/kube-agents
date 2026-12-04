@@ -105,7 +105,7 @@ func (b *Bridge) panicTerminalLocked(run *taskRun) (tried bool, err error) {
 		a.signalStop()
 	}
 	run.state = stateDone
-	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
 	err = b.publishTerminal(ctx, run, lib.StateFailed, taskguard.Reason)
 	run.terminalTried = true

@@ -339,6 +339,15 @@ func (s *sideDoorAdapter) InboundVerified(conversation, messageID string, verifi
 	}
 }
 
+// ShortcutVerified reaches the primary as InboundVerified does
+// (shortcutVerified); a door has no shortcut.
+func (s *sideDoorAdapter) ShortcutVerified(conversation, messageID, shortcutID string, verified bool) {
+	if s.doorFor(conversation) != nil {
+		return
+	}
+	shortcutVerified(s.primary, InboundMessage{Conversation: conversation, MessageID: messageID, ShortcutID: shortcutID}, verified)
+}
+
 // OpenDirect goes to the chat stack, because the DM switch is a chat
 // affordance: the caller that will one day use it is a classifier deciding to
 // move a reply out of a room, which only a room has. Behind the mux a user id

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"log/slog"
 	"maps"
@@ -98,10 +99,12 @@ const (
 	// --upstream-token-file: the proxy then lends the file's identity to every peer.
 	unauthenticatedTokenWarning = "caller authentication is disabled and an upstream token is attached: a request from any peer that can reach the listen address is forwarded with the token file's identity; bind the listener to loopback or restrict who can reach it" // #nosec G101 -- a log message, not a credential
 
-	// defaultMaxInFlight keeps a replica under its 512Mi limit (kubeProxyMemoryLimit in
-	// k8s-operator/internal/controller/kube_proxy_manifests.go): at the 500-object pages
-	// kubectl reads, a forwarded list held about 9.5 MiB in flight and the proxy was
-	// OOMKilled at 43 to 48 in flight.
+	// defaultMaxInFlight was sized to keep a replica under a 512Mi memory limit: at the
+	// 500-object pages kubectl reads, a forwarded list held about 9.5 MiB in flight and
+	// the proxy was OOMKilled at 43 to 48 in flight. The operator's limit has since been
+	// raised and a response cache added (kubeProxyMemoryLimit in
+	// k8s-operator/internal/controller/kube_proxy_manifests.go), and the cap was not
+	// re-measured.
 	defaultMaxInFlight = 24
 
 	// otelShutdownTimeout bounds the flush of buffered spans on exit.
@@ -803,7 +806,7 @@ func NewHandler(ctx context.Context, fs *flag.FlagSet, args []string, opts Optio
 	if versionOnly {
 		return nil, errors.New("--version asks for no handler")
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := newLogger(os.Stdout)
 	return buildHandler(ctx, cfg, mode, logger, k8sapiproxy.NewMetrics(), nil)
 }
 
@@ -900,9 +903,17 @@ func newServer(ctx context.Context, cfg proxyConfig, mode k8sapiproxy.Mode, logg
 	return srv, true, nil
 }
 
+// newLogger is the logger NewHandler and serve hand the handler, and so the one the audit
+// sink writes through: one JSON object per record on w. The form is read outside this
+// module: bench/kube_agents_bench/kube_proxy_audit.py parses kube-proxy's container log for
+// these records, and a handler that wrote text would leave it none to find.
+func newLogger(w io.Writer) *slog.Logger {
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
 // serve builds the handler from cfg and serves it until ctx ends and the drain is over.
 func serve(ctx context.Context, cfg proxyConfig, mode k8sapiproxy.Mode, version string, tp trace.TracerProvider) error {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	logger := newLogger(os.Stdout)
 	metrics := k8sapiproxy.NewMetrics()
 	srv, tlsEnabled, err := newServer(ctx, cfg, mode, logger, metrics, tp)
 	if err != nil {

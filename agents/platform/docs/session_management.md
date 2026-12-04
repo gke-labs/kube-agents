@@ -440,16 +440,20 @@ CREATE TABLE post_merge_records(    -- POST /v1/post-merge/records
   health_at TEXT, health_checked_at TEXT,
   human_edited INTEGER, reverted_at TEXT, outcome TEXT, outcome_at TEXT,
   outcome_detail TEXT, reported_at TEXT, followup_state TEXT, followup_attempts INTEGER,
-  followup_detail TEXT, changed_paths TEXT
+  followup_detail TEXT, changed_paths TEXT, risk_level TEXT, reason_codes TEXT
 );
 ```
 
-One row per fix pull request the post-merge check follows, the first record of a url standing. The
-`pr_opened` plugin writes it when it claims a proposal whose record names the finding it fixes (the
-fleet audit sets it for a one-workload `no-pdb` fix) and the install's `KUBEAGENTS_POST_MERGE_CHECK`
-switch is not `off`; with the switch off nothing is written. The server derives `kind` from the
-finding id's first segment (the kinds in `scripts/fix_recipes/`, which the server and the plugin both read)
-and ignores any kind the caller sends; `project` and `location` come from the Cluster Agent profile
+One row per pull request the post-merge check follows, the first record of a url standing. The
+`pr_opened` plugin writes it when it claims a proposal while the install's `KUBEAGENTS_POST_MERGE_CHECK`
+switch is not `off`; with the switch off nothing is written. For a recipe fix whose record names the
+finding it fixes (the fleet audit sets it for a one-workload `no-pdb` fix), the server derives `kind`
+from the finding id's first segment (the kinds in `scripts/fix_recipes/`, which the server and the
+plugin both read) and ignores any kind the caller sends. For non-recipe proposals (`track_risk: true`),
+the server stores `kind = 'risk:pending'` and ignores any opener-supplied classification or target
+fields; `post_merge_check.py notice` classifies merged `risk:pending` rows through the credential
+broker's `proposal-classify-risk` and populates `kind = 'risk:<PRIMARY_REASON_CODE>'`, `risk_level`,
+`reason_codes`, and target coordinates (dropping non-trackable rows). `project` and `location` come from the Cluster Agent profile
 whose `cluster_identity` names that cluster (all three parts must match for the audit's qualified
 `<project>/<location>/<name>`), empty when none names it or the profiles that do disagree. The finding itself is
 still the opener's word, so the check verifies the fix rather than trusting the row. `repo` is read
@@ -498,7 +502,9 @@ starts with a fixed category (`apply`, `health`, `re-check`, `unreadable`, `out 
 `scope unknown`).
 
 - `verified_fixed`: the health window passed and the fleet audit's check (`recheck.py`, imported from
-  the image's copy of the skill) no longer fires.
+  the image's copy of the skill) no longer fires (recipe fixes).
+- `verified_healthy`: the reconciler applied a `risk:` change and its health window passed (no recipe
+  audit re-check applies).
 - `still_broken`: the health window failed, including a workload whose own reading is still not
   settled `HEALTH_SETTLE_LIMIT` past the window, or the check still fires.
 - `applied_not_rechecked`: applied, but the workload went away, its baseline could not be read or the

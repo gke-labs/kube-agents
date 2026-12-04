@@ -988,6 +988,9 @@ func (r *PlatformAgentReconciler) reconcileA2ACallout(ctx context.Context, agent
 		// The provision Job's identity, applied here so it exists before the
 		// Job that mounts a token for it.
 		buildA2AProvisionServiceAccount(agent),
+		// The session-state compact Job's identity, for the same reason
+		// (platformagent_a2a_kv_compact.go).
+		buildA2AKVCompactServiceAccount(agent),
 		// The session identity, applied here so it exists before the gateway
 		// can spawn a pod that names it. A pod naming a missing ServiceAccount
 		// is rejected by the API server, which the gateway would surface as a

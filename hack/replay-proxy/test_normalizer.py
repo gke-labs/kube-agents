@@ -210,6 +210,52 @@ class AgeTest(unittest.TestCase):
         self.assertNotEqual(fp(request("cpu: 120m")), fp(request("cpu: 250m")))
 
 
+class AttemptHeadingAgeTest(unittest.TestCase):
+    HEADING = "## Prior attempts on this task\n### Attempt 1 — completed (cluster-seeded-b, 2026-11-03 11:58, {age})\nnot on seeded-b"
+
+    def card(self, age):
+        return request(json.dumps({"worker_context": self.HEADING.format(age=age)}))
+
+    def test_a_card_polled_sooner_or_later_keys_alike(self):
+        self.assertEqual(fp(self.card("just now")), fp(self.card("1m ago")))
+        self.assertEqual(fp(self.card("1m ago")), fp(self.card("2h ago")))
+        self.assertEqual(norm(self.HEADING.format(age="just now")).splitlines()[1],
+                         "### Attempt 1 — completed (cluster-seeded-b, ⟦TIME_past_within_hour⟧, ⟦ATTEMPTAGE⟧)")
+
+    def test_escaped_line_breaks(self):
+        escaped = r"x\n### Attempt 2 — blocked ((unknown), 2026-11-03 11:58, {})\nwhich cluster?"
+        self.assertEqual(norm(escaped.format("just now")), norm(escaped.format("3m ago")))
+
+    def test_escaped_heading_last_in_a_raw_json_string(self):
+        # A tool result that is not a parseable document holds the card view escaped,
+        # its last line ending at the string's closing quote.
+        raw = r'{{"worker_context": "x\n### Attempt 1 — completed (p, 2026-11-03 11:58, {})"'
+        self.assertEqual(norm(raw.format("just now")), norm(raw.format("3m ago")))
+        self.assertIn("⟦ATTEMPTAGE⟧", norm(raw.format("just now")))
+
+    def test_what_the_heading_says_otherwise_stays_distinct(self):
+        self.assertNotEqual(fp(self.card("just now")), fp(request(json.dumps(
+            {"worker_context": self.HEADING.format(age="just now").replace("completed", "blocked")}))))
+        self.assertNotEqual(fp(self.card("just now")), fp(request(json.dumps(
+            {"worker_context": self.HEADING.format(age="just now").replace("11:58", "02:58")}))))
+
+    def test_an_answer_repeating_the_age_is_not_saved_and_the_token_never_restores(self):
+        for age, value in (("just now", "just now"), ("4m ago", "4m")):
+            mapping = normalizer.normalize_request(self.card(age), NOW).mapping
+            self.assertTrue(mapping.answer_repeats_age(f"attempt 1 finished {age}"), age)
+            self.assertIn(value, mapping.ages)
+            _, missing = mapping.restore("finished ⟦ATTEMPTAGE⟧")
+            self.assertEqual(missing, ["⟦ATTEMPTAGE⟧"])
+
+    def test_near_misses_stay_literal(self):
+        for text in ("I checked just now", "### Attempt 1 — completed (p, 2026-11-03 11:58, just now) and more",
+                     "- t_11111111 — x (2026-11-03 11:58, just now)",
+                     "comment from worker `p` at 2026-11-03 11:58, just now:",
+                     "### Attempt 1 — completed (p, 2026-11-03 11:58, 5s ago)", "### t_11111111 (completed just now)",
+                     "### Attempt 1 — completed (p, 11:58, 2m ago)"):
+            self.assertNotIn("ATTEMPTAGE", norm(text), text)
+
+
 class AgeColumnTest(unittest.TestCase):
     def test_a_line_below_the_header_that_is_not_a_row_keeps_its_text(self):
         # The AGE cell spans columns 60-67; on the JSON line below the table that
@@ -1065,6 +1111,40 @@ class RunNameTest(unittest.TestCase):
                          "gke-⟦EVALPROJECT_1⟧-default-pool-⟦NODE_1⟧ gke-seeded-a-pool-1-⟦NODE_2⟧")
         self.assertTrue(normalizer.Mapping().has_identifier("gke-⟦EVALPROJECT_1⟧-default-pool-abcdef12-x1y2"))
 
+    def test_gke_instance_group_and_pod_range_hashes_key_alike_across_installs(self):
+        url = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/instanceGroupManagers/"
+        a = f'"{url}gke-seeded-a-default-pool-5477da07-grp", "podRange": "gke-seeded-a-pods-98e91f16"'
+        b = f'"{url}gke-seeded-a-default-pool-6ce9d765-grp", "podRange": "gke-seeded-a-pods-a82bf1d1"'
+        self.assertEqual(norm(a), norm(b))
+        self.assertEqual(norm(a), f'"{url}gke-seeded-a-default-pool-⟦MIG_1⟧-grp", "podRange": "gke-seeded-a-pods-⟦PODRANGE_1⟧"')
+        self.assertEqual(norm("gk3-platform-agent-host-pool-1-b75c81cc-grp"), "gk3-platform-agent-host-pool-1-⟦MIG_1⟧-grp")
+
+    def test_each_instance_group_keeps_its_own_placeholder_and_its_pool(self):
+        two = norm("gke-c-default-pool-5477da07-grp gke-c-idle-pool-fbf17745-grp gke-c-default-pool-5477da07-grp")
+        self.assertEqual(two, "gke-c-default-pool-⟦MIG_1⟧-grp gke-c-idle-pool-⟦MIG_2⟧-grp gke-c-default-pool-⟦MIG_1⟧-grp")
+        # One group or two in a pool stays visible.
+        self.assertNotEqual(norm("gke-c-p-5477da07-grp gke-c-p-5477da07-grp"), norm("gke-c-p-5477da07-grp gke-c-p-fbf17745-grp"))
+
+    def test_autopilot_node_and_auto_provisioned_pool_names(self):
+        self.assertEqual(norm("gk3-platform-agent-host-nap-ecqiyonn-78409909-vhhm"),
+                         "gk3-platform-agent-host-nap-⟦NAP_1⟧-⟦NODE_1⟧")
+        self.assertEqual(norm("gk3-platform-agent-host-pool-1-b75c81cc-nl2v"), "gk3-platform-agent-host-pool-1-⟦NODE_1⟧")
+        self.assertEqual(norm("gk3-h-nap-clb9504h-20c9515c-grp"), "gk3-h-nap-⟦NAP_1⟧-⟦MIG_1⟧-grp")
+        self.assertEqual(norm("cloud.google.com/gke-nodepool=nap-ecqiyonn, nap-clb9504h, nap-ecqiyonn"),
+                         "cloud.google.com/gke-nodepool=nap-⟦NAP_1⟧, nap-⟦NAP_2⟧, nap-⟦NAP_1⟧")
+        self.assertEqual(norm("pool nap-ecqiyonn"), norm("pool nap-4pu76yto"))
+
+    def test_gke_hash_near_misses_stay_literal(self):
+        for raw in ("gke-c-p1-grp", "gke-prod-zero-grp", "gke-gpu-canary-pods", "gke-c-pool-5477da07-grp-a", "gke-c-pool-5477da07-grpxy",
+                    "gke-c-pods-98e91f16x", "gke-c-pods-98e91f1", "xgke-c-pool-5477da07-grp", "gk4-c-pool-5477da07-grp",
+                    "ac11-nap-location-any", "hermes-snap-71f7ba11963f", "nap-abcdefg", "nap-abcdefghi", "snap-abcdefgh",
+                    "nap-abcdefgh-other", "gk4-c-pool-1-b75c81cc-nl2v"):
+            with self.subTest(raw=raw):
+                self.assertEqual(norm(raw), raw)
+        # A pool named `pods` keeps its node and group shapes.
+        self.assertEqual(norm("gke-c-pods-5477da07-abcd gke-c-pods-5477da07-grp"),
+                         "gke-c-pods-⟦NODE_1⟧ gke-c-pods-⟦MIG_1⟧-grp")
+
     def test_a_tempfile_name_or_operation_after_a_dash_or_underscore_in_an_answer(self):
         # No pattern finds these shapes in the answer; the whole-token swap does,
         # because a suffix class may follow `-` or `_` (SUFFIX_CLASSES).
@@ -1081,6 +1161,132 @@ class RunNameTest(unittest.TestCase):
         # The operation's type and status are state and stay.
         self.assertNotEqual(norm(f"{op} (UPGRADE_NODES, DONE)"), norm(f"{op} (UPGRADE_NODES, RUNNING)"))
         self.assertEqual(norm("operation-999999999999-9f9999"), "operation-999999999999-9f9999")
+
+
+RECORDED_SHA = "dba2f1ee5b9aa5f835116e58aa154f233199537b"
+REPLAYED_SHA = "0045315ed5ba4ce8f1091c2dcbc7626fde7f2aaa"
+CONTEXT_SHA = "3f2a9c1d8e7b6a5f4c3d2e1f0a9b8c7d6e5f4a3b"
+
+
+def runbook_result(*shas, before="LAST SEEN   TYPE   REASON\n4m36s   Normal   NotTriggerScaleUp\n"):
+    """A terminal result holding runbook_lookup.py's JSON after other output, one searched repo per sha."""
+    lookup = {"status": "no_match", "query": "web FailedScheduling", "matches": [],
+              "searched_repos": [{"repo": f"acme/repo-{i}", "role": "managed", "ref": None, "sha": sha,
+                                  "runbooks_scanned": 0} for i, sha in enumerate(shas)]}
+    return json.dumps({"output": before + json.dumps(lookup, indent=2), "exit_code": 0, "error": None})
+
+
+class RunbookShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_gitops_head_key_alike(self):
+        self.assertEqual(fp(tool_conversation("terminal", runbook_result(RECORDED_SHA))),
+                         fp(tool_conversation("terminal", runbook_result(REPLAYED_SHA))))
+        # The lookup's JSON alone (parsed and walked by key), and with its quotes escaped once more.
+        self.assertEqual(norm(json.dumps({"sha": RECORDED_SHA})), norm(json.dumps({"sha": REPLAYED_SHA})))
+        self.assertEqual(norm(json.dumps(f'x "sha": "{RECORDED_SHA}"')[1:-1]), 'x \\"sha\\": \\"⟦COMMIT_1⟧\\"')
+
+    def test_different_shas_in_one_request_stay_distinct(self):
+        normalized = json.loads(norm(runbook_result(RECORDED_SHA, CONTEXT_SHA, RECORDED_SHA)))
+        repos = json.loads(normalized["output"].split("\n", 2)[2])["searched_repos"]
+        self.assertEqual([r["sha"] for r in repos], ["⟦COMMIT_1⟧", "⟦COMMIT_2⟧", "⟦COMMIT_1⟧"])
+        self.assertNotEqual(fp(tool_conversation("terminal", runbook_result(RECORDED_SHA, CONTEXT_SHA))),
+                            fp(tool_conversation("terminal", runbook_result(RECORDED_SHA, RECORDED_SHA))))
+
+    def test_an_answer_naming_the_sha_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(tool_conversation("terminal", runbook_result(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(tool_conversation("terminal", runbook_result(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"git -C repo checkout {RECORDED_SHA}")
+        self.assertEqual(stored, "git -C repo checkout ⟦COMMIT_1⟧")
+        self.assertEqual(replayed.restore(stored), (f"git -C repo checkout {REPLAYED_SHA}", []))
+
+    def spent_branch_request(self, revision, sha, prose):
+        """submit_suggestion naming the spent revision, then the branch's head as a `sha`, in prose or a JSON document."""
+        spent = f"'fix' was the source of a closed proposal. That proposal's last revision, {revision}, is not in 'main'."
+        head = json.dumps({"branch": "fix", "sha": sha})
+        if prose:
+            return tool_conversation("terminal", json.dumps({"output": spent + "\n" + head, "exit_code": 0}))
+        body = tool_conversation("terminal", head)
+        body["messages"][0]["content"] = spent
+        return body
+
+    def test_a_head_still_at_the_spent_revision_keys_apart_from_a_moved_one(self):
+        # The spent revision is a commit too: a head it abbreviates is the same
+        # commit, a head it does not is another, and the two must never key alike.
+        for prose in (True, False):
+            with self.subTest(prose=prose):
+                unchanged = fp(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, prose))
+                moved = fp(self.spent_branch_request(REPLAYED_SHA[:12], CONTEXT_SHA, prose))
+                self.assertNotEqual(unchanged, moved)
+                # A moved head keys alike across runs: neither run's head relates to its revision.
+                self.assertEqual(moved, fp(self.spent_branch_request(RECORDED_SHA[:12], CONTEXT_SHA, prose)))
+
+    def test_a_head_left_literal_beside_its_abbreviation_is_never_served_stale(self):
+        normalized = normalizer.normalize_request(self.spent_branch_request(RECORDED_SHA[:12], RECORDED_SHA, False), NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+        stored = normalized.mapping.apply_to_answer(f"git checkout {RECORDED_SHA}")
+        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+
+    def test_other_values_under_a_sha_key_stay(self):
+        for doc in ({"sha": RECORDED_SHA[:12]}, {"sha": ""}, {"sha": RECORDED_SHA.upper()}, {"sha": "main"},
+                    {"sha": RECORDED_SHA + "\n"},
+                    {"blob_sha": RECORDED_SHA}, {"sha256": RECORDED_SHA}):
+            with self.subTest(doc=doc):
+                self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
+                text = "x " + json.dumps(doc)
+                self.assertEqual(norm(text), text)
+
+
+RECORDED_CONTAINER = "29d5bd42f6e09137d935dcf8a4f1f29c61249c6c8a667cfcd0c70d9f1cc23bfb"
+REPLAYED_CONTAINER = "2ee878a0" + "1" * 56
+OTHER_CONTAINER = "894ec2d09c9c771a4e06e6e24b4224f54068da76112161333cafd6d2294595df"
+
+
+def pod_status(current, previous):
+    """A crashlooping container's status as `kubectl get pod -o yaml` gives it."""
+    return (f"    - containerID: containerd://{current}\n      restartCount: 3\n      lastState:\n"
+            f"        terminated:\n          containerID: containerd://{previous}\n          exitCode: 137\n")
+
+
+class ContainerIdTest(unittest.TestCase):
+    def test_runs_differing_only_in_container_ids_key_alike(self):
+        self.assertEqual(fp(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER))),
+                         fp(request(pod_status(REPLAYED_CONTAINER, "f" * 64))))
+        for scheme in ("containerd", "docker", "cri-o"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(norm(f"{scheme}://{RECORDED_CONTAINER}"), f"{scheme}://⟦CONTAINER_1⟧")
+        self.assertEqual(norm(json.dumps({"containerID": f"containerd://{RECORDED_CONTAINER}"})),
+                         '{"containerID": "containerd://⟦CONTAINER_1⟧"}')
+
+    def test_the_same_container_and_a_new_one_key_apart(self):
+        # Two reads naming the same container and naming two are different findings.
+        self.assertIn("containerd://⟦CONTAINER_1⟧", norm(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER)))
+        self.assertNotIn("⟦CONTAINER_2⟧", norm(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER)))
+        self.assertNotEqual(fp(request(pod_status(RECORDED_CONTAINER, RECORDED_CONTAINER))),
+                            fp(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER))))
+
+    def test_an_answer_naming_the_container_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER)), NOW).mapping
+        replayed = normalizer.normalize_request(request(pod_status(REPLAYED_CONTAINER, "f" * 64)), NOW).mapping
+        stored = recorded.apply_to_answer(f"| `lastState.containerID` | `containerd://{OTHER_CONTAINER}` |")
+        self.assertEqual(stored, "| `lastState.containerID` | `containerd://⟦CONTAINER_2⟧` |")
+        self.assertEqual(replayed.restore(stored), (f"| `lastState.containerID` | `containerd://{'f' * 64}` |", []))
+        self.assertFalse(recorded.identifier_left_literal(stored))
+
+    def test_an_answer_abbreviating_the_container_is_never_served_stale(self):
+        mapping = normalizer.normalize_request(request(pod_status(RECORDED_CONTAINER, OTHER_CONTAINER)), NOW).mapping
+        stored = mapping.apply_to_answer(f"container {RECORDED_CONTAINER[:12]} was OOMKilled")
+        self.assertTrue(mapping.identifier_left_literal(stored))
+
+    def test_other_hex_after_a_scheme_stays(self):
+        for text in ("containerRuntimeVersion: containerd://1.7.34",
+                     f"image: busybox@sha256:{RECORDED_CONTAINER}",
+                     f"imageID: docker://sha256:{RECORDED_CONTAINER}",
+                     f"containerd://{RECORDED_CONTAINER[:63]}",
+                     f"containerd://{RECORDED_CONTAINER}0",
+                     f"containerd://{RECORDED_CONTAINER.upper()}",
+                     f"xcontainerd://{RECORDED_CONTAINER}",
+                     "containerd://old"):
+            with self.subTest(text=text):
+                self.assertNotIn("CONTAINER", norm(text))
 
 
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
@@ -1478,6 +1684,28 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(mapping.apply_to_answer("drain gke-seeded-a-default-pool-1a2b3c4d-wxyz"),
                          "drain gke-seeded-a-default-pool-⟦NODE_1⟧")
         self.assertEqual(mapping.apply_to_answer("x7d4b9c8f6d-x2k9p"), "x7d4b9c8f6d-x2k9p")
+
+    def test_answer_names_and_restores_this_installs_gke_hashes(self):
+        recorded = normalizer.normalize_request(request(
+            "gke-seeded-a-idle-pool-fbf17745-grp gke-seeded-a-pods-98e91f16 gk3-h-nap-ecqiyonn-78409909-vhhm"), NOW).mapping
+        answer = recorded.apply_to_answer(
+            "resize gke-seeded-a-idle-pool-fbf17745-grp in gke-seeded-a-pods-98e91f16; drain gk3-h-nap-ecqiyonn-78409909-vhhm")
+        self.assertEqual(answer, "resize gke-seeded-a-idle-pool-⟦MIG_1⟧-grp in gke-seeded-a-pods-⟦PODRANGE_1⟧; "
+                                 "drain gk3-h-nap-⟦NAP_1⟧-⟦NODE_1⟧")
+        self.assertFalse(recorded.identifier_left_literal(answer))
+        # No pattern finds a group's hash without `-grp`; the whole-token swap does after its dash (SUFFIX_CLASSES).
+        self.assertEqual(recorded.apply_to_answer("template gke-seeded-a-idle-pool-fbf17745"),
+                         "template gke-seeded-a-idle-pool-⟦MIG_1⟧")
+        self.assertEqual(recorded.apply_to_answer("range pods-98e91f16, label pool_ecqiyonn"),
+                         "range pods-⟦PODRANGE_1⟧, label pool_⟦NAP_1⟧")
+        # A bare hash the answer repeats still counts as left literal.
+        self.assertTrue(recorded.identifier_left_literal("group fbf17745"))
+        current = normalizer.normalize_request(request(
+            "gke-seeded-a-idle-pool-67582b84-grp gke-seeded-a-pods-a82bf1d1 gk3-h-nap-clb9504h-20c9515c-bcwb"), NOW).mapping
+        restored, missing = current.restore(answer)
+        self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
+                                   "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
+        self.assertEqual(missing, [])
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping

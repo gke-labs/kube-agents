@@ -389,14 +389,14 @@ class PodAddressBindingTest(unittest.TestCase):
     def test_the_cache_is_never_longer_than_the_token_cache(self):
         binding = self.binding(cache_seconds=30.0)
         credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"a": ""}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
+            audience_roles={"a": credential_proxy.CALLER_ROLE_SHELL}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
             api_port="443", ca_file="", token_file=str(self.own_token), cache_seconds=5.0,
             pod_binding=binding,
         )
         self.assertEqual(5.0, binding.cache_seconds)
         binding = self.binding(cache_seconds=30.0)
         credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"a": ""}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
+            audience_roles={"a": credential_proxy.CALLER_ROLE_SHELL}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
             api_port="443", ca_file="", token_file=str(self.own_token), cache_seconds=60.0,
             pod_binding=binding,
         )
@@ -490,7 +490,7 @@ class ConcurrentLookupsTest(unittest.TestCase):
     def test_the_read_timeout_is_never_longer_than_the_token_reviews(self):
         binding = PodAddressBinding(api_host="10.0.0.1", api_port="443", ca_file="", token_file="/t")
         credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"a": ""}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
+            audience_roles={"a": credential_proxy.CALLER_ROLE_SHELL}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
             api_port="443", ca_file="", token_file="/t", timeout_seconds=4.0, pod_binding=binding,
         )
         self.assertEqual(4.0, binding.timeout_seconds)
@@ -653,6 +653,7 @@ class BuildAuthenticatorWiresTheBindingTest(unittest.TestCase):
         env = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": CALLER,
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
             "KUBERNETES_SERVICE_PORT": "6443",
             "CREDENTIAL_PROXY_KUBE_CA_FILE": "/ca.crt",
@@ -761,7 +762,7 @@ class _HandlerHarness:
 
         binding._read_pod = read_pod
         authenticator = credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"aud": ""}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
+            audience_roles={"aud": credential_proxy.CALLER_ROLE_SHELL}, allowed_callers=frozenset({CALLER}), api_host="10.0.0.1",
             api_port="443", ca_file="", token_file="/nonexistent", cache_seconds=0.0, pod_binding=binding,
         )
 

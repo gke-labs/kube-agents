@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1541,7 +1542,8 @@ func (g *Gateway) verifySender(msg InboundMessage) (backend, principal string, o
 		// counted as notified, so their first real ask still gets the notice.
 		//
 		// Nor for a shortcut: the conversation is a thread under someone
-		// else's message, and the adapter tells the clicker privately
+		// else's message. The Slack adapter tells the clicker privately;
+		// a Teams clicker has the receiver's confirmation and no more
 		// (InboundMessage.Shortcut).
 		//
 		// Nor for a press of a Stop button, Slack's, Google Chat's or
@@ -3300,8 +3302,12 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // The addressee is the one the task was published to, which is what ingress
 // logged; after a Delegate re-home rec.Addressee is not it, so each caller
 // passes the one it holds. Chat already showed the user the reason; the log
-// keeps only its token (reasonToken), so a failing install's log says how
-// each task ended without copying executor output into it.
+// keeps its token (reasonToken), and for an executor's failed terminal a
+// cause classified from its detail (terminalCause): fixed words and a status
+// code only, never the executor's text. Without it a failure whose token
+// says nothing on its own (a harness's API error reads "success", #7966)
+// can only be explained from the task store, which a torn-down install
+// doesn't keep.
 //
 // The state and reason are the ones the adapter and the read route report:
 // a session turn whose delegate request minted no child ends failed with
@@ -3313,14 +3319,106 @@ func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, 
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
-	g.log.Info("task terminal",
+	attrs := []any{
 		"taskId", taskID,
 		"conversation", rec.Key,
 		"addressee", addressee,
 		"state", state,
 		"source", source,
-		"reason", reasonToken(reason))
+		"reason", reasonToken(reason),
+	}
+	if state == lib.StateFailed && source == TerminalFromExecutor {
+		if c := terminalCause(reason); c != "" {
+			attrs = append(attrs, "cause", c)
+		}
+	}
+	g.log.Info("task terminal", attrs...)
 }
+
+var (
+	// claudeAPIErrorStatus is Claude Code's API error result line with a
+	// status code: "API Error: 529 ...".
+	claudeAPIErrorStatus = regexp.MustCompile(`^API Error: ([1-5][0-9]{2})\b`)
+	// genaiErrorStatus is a genai.APIError as core-models surfaces it in
+	// core-agent's error detail: "Error 500, Message: ...".
+	genaiErrorStatus = regexp.MustCompile(`\bError ([1-5][0-9]{2}), Message:`)
+	// providerErrorTypes are the error type words a harness's API error may
+	// carry (an Anthropic-format error event, a mid-stream one included,
+	// names one and no status code). Only these reach a cause.
+	providerErrorTypes = []string{"overloaded_error", "rate_limit_error", "api_error", "invalid_request_error",
+		"authentication_error", "permission_error", "not_found_error", "request_too_large", "timeout_error"}
+)
+
+// terminalCause classifies a failed executor terminal's message into a short
+// cause made only of fixed words and a status code, so the "task terminal"
+// line can say why a task failed (#7966: a harness's API error reads
+// "success" as its token) without copying executor text into a log CI
+// collects as public. It reads two shapes:
+//   - The token error_during_execution (core-agent's, and agy's) with its
+//     error on the reason line: core-models' cut stream gives
+//     "incomplete-stream" (a core-models release after v0.16.1 adds it),
+//     a genai.APIError gives "api-error-<status>", and an expired
+//     deadline or core-models' header timeout gives "timeout". Otherwise
+//     the next shape is tried, since Claude Code uses the token too.
+//   - Claude Code (the worker adapter puts the result text after a
+//     "partial output:" heading): if the first non-blank line after the
+//     reason line starts "API Error", the cause is "api-error", then the
+//     status code if one follows, then the known error type word that
+//     comes first on the line; "Request timed out" and "Connection error"
+//     give "api-error-timeout" and "api-error-connection".
+//
+// Anything else gives no cause.
+func terminalCause(message string) string {
+	first, rest, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		switch {
+		case strings.Contains(first, "streamed answer ended before the model finished it"):
+			return "incomplete-stream"
+		case genaiErrorStatus.MatchString(first):
+			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		case strings.Contains(first, "context deadline exceeded"),
+			strings.Contains(first, "no response headers within the header timeout"):
+			return "timeout"
+		}
+		// Claude Code also ends a turn with this token; its error, if any,
+		// is after the heading as below.
+	}
+	for _, line := range strings.Split(rest, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || line == "partial output:" {
+			continue
+		}
+		if !strings.HasPrefix(line, "API Error") {
+			return ""
+		}
+		switch {
+		case strings.HasPrefix(line, "API Error: Request timed out"):
+			return "api-error-timeout"
+		case strings.HasPrefix(line, "API Error: Connection error"):
+			return "api-error-connection"
+		}
+		cause := "api-error"
+		if m := claudeAPIErrorStatus.FindStringSubmatch(line); m != nil {
+			cause += "-" + m[1]
+		}
+		at, kind := -1, ""
+		for _, t := range providerErrorTypes {
+			if i := strings.Index(line, t); i >= 0 && (at < 0 || i < at) {
+				at, kind = i, t
+			}
+		}
+		if kind != "" {
+			cause += "-" + kind
+		}
+		return cause
+	}
+	return ""
+}
+
+// coreAgentFailedReason is the worker adapter's reason token for a core-agent
+// turn that failed (driver_coreagent.go), whose detail follows on the same
+// line.
+const coreAgentFailedReason = "error_during_execution"
 
 // observeDelivered, observeEnded and observeCancel are the three above as a
 // task of the record is announced: under its chain's root, and only for the
@@ -3443,8 +3541,13 @@ func (g *Gateway) observeMessageDropped(conversation, authorID string) {
 }
 
 // observeInboundVerified tells a VerifiedObserver whether a message passed
-// sender verification. See VerifiedObserver.
+// sender verification. A shortcut's turn goes to a ShortcutVerifiedObserver
+// when the adapter is one. See VerifiedObserver.
 func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
+	if msg.Shortcut {
+		shortcutVerified(g.adapter, msg, verified)
+		return
+	}
 	if observer, ok := g.adapter.(VerifiedObserver); ok {
 		observer.InboundVerified(msg.Conversation, msg.MessageID, verified)
 	}
@@ -3790,6 +3893,21 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			extra = append(extra, part)
 		}
 	}
+	// A person's own turn on the conversation's own session pod carries a
+	// claims-only credential for the broker (#5624, Track 7) when every
+	// condition holds (mintsSessionTurnCredential) and the mint succeeds
+	// (sessionTurnCredential); otherwise it runs without one, as before.
+	// A turn that qualifies is marked Interactive below whether or not the
+	// mint succeeds, so the steer rule holds it to its requester's text
+	// alone and doesn't vary with a transient failure (a cold pod, an
+	// unreadable seed).
+	credentialed := false
+	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
+		credentialed = true
+		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+			extra = append(extra, part)
+		}
+	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
 	// it may delegate to and the width, which its worker's delegate tool
@@ -3912,15 +4030,29 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Depth:        ts.Depth,
 		RootTaskID:   ts.RootTaskID,
 		Request:      ts.Request,
+		LineNote:     ts.LineNote,
 		// What a child of this task inherits (handleDelegateRequest).
 		ChangeRequested: ts.ChangeRequested,
 		WakeDelegate:    ts.WakeDelegate,
+		// The grant's own claim, from the block startTaskWith rendered it
+		// onto, or a qualifying session turn's (with or without its
+		// credential): only this task's, never inherited.
+		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
 	}
+	if ts.ParentTaskID != "" {
+		if owner, ok := interactiveOwner(rec, ts.ParentTaskID); ok {
+			ref.InteractiveBelow = true
+			if owner != nil {
+				o := *owner
+				ref.InteractiveOwner = &o
+			}
+		}
+	}
 	if ts.KeepActive {
-		ref.StatusMsgID, ref.LineNote = statusMsgID, ts.LineNote
+		ref.StatusMsgID = statusMsgID
 	}
 	ref.BatchIndex, ref.Target, ref.BatchRound = ts.BatchIndex, ts.Target, ts.BatchRound
 	ref.Lineless = lineless
@@ -4121,11 +4253,42 @@ var steerRefusalWhy = map[string]string{
 
 // ruleSteerChangeRequested names the refusal of a steer into a task that
 // holds ChangeRequested (steerTask), and noticeSteerChangeRequested is what
-// its conversation is told.
+// its conversation is told. ruleSteerNotRequester and noticeSteerNotRequester
+// are the same for a steer into a task whose grant carries the interactive
+// claim, or any task below such a turn, from someone other than that turn's
+// requester. noticeSteerOwnerCleared replaces the latter once the ask bound has
+// cleared who the requester was, when every steer is refused.
 const (
+	ruleSteerNotRequester      = "steer-not-requester"
+	noticeSteerNotRequester    = "⚠️ not sent: the running task was asked for by someone else, and only they can add to it while it runs. Ask for what you need in a new message once it's done."
+	noticeSteerOwnerCleared    = "⚠️ not sent: the running task has been going long enough that it no longer takes more input. Ask for what you need in a new message once it's done."
 	ruleSteerChangeRequested   = "steer-change-requested"
 	noticeSteerChangeRequested = "⚠️ not sent: the running task is making a confirmed change, and what it's asked to do can't change while it runs. Stop it, then send what you want as a new confirm."
 )
+
+// interactiveOwner reports whether taskID is, or sits below, a turn whose
+// grant carries the interactive run claim, and if so whose turn it is: the
+// task's own requester, the owner copied onto it when it was minted
+// (TaskRef.InteractiveOwner), or its chain root's requester (nil when the
+// entry records none, which refuses every steer).
+func interactiveOwner(rec *SessionRecord, taskID string) (*TaskRequester, bool) {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok {
+		return nil, false
+	}
+	if ref.Interactive {
+		return ref.Requester, true
+	}
+	if ref.InteractiveBelow || ref.InteractiveOwner != nil {
+		return ref.InteractiveOwner, true
+	}
+	if ref.RootTaskID != "" && ref.RootTaskID != ref.ID {
+		if root, ok := rec.TaskRefFor(ref.RootTaskID); ok && root.Interactive {
+			return root.Requester, true
+		}
+	}
+	return nil, false
+}
 
 // steerTask forwards a message that arrived while the task runs as a
 // follow-up on the same taskId — injected, absorbed at the executor's next
@@ -4167,6 +4330,25 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		g.log.Warn("steer refused", "rule", ruleSteerChangeRequested, "taskId", active.TaskID, "conversation", rec.Key,
 			"steerBackend", author.Backend, "steerAuthor", author.Subject)
 		g.post(rec.Key, noticeSteerChangeRequested)
+		return
+	}
+	// A task whose grant carries the interactive claim is its requester's
+	// own turn, and may do what only that person's turn may. A steer from
+	// anyone else would put their text under that grant, so it is refused,
+	// before the author is recorded, whatever their tier. The same holds for
+	// a task below such a turn: its grant lacks the claim, but what it
+	// reports goes back to the turn that holds it.
+	if owner, ok := interactiveOwner(rec, active.TaskID); ok && (owner == nil || *owner != author) {
+		g.log.Warn("steer refused", "rule", ruleSteerNotRequester, "taskId", active.TaskID, "conversation", rec.Key,
+			"steerBackend", author.Backend, "steerAuthor", author.Subject, "ownerCleared", owner == nil)
+		// Past AskTTL the ask bound has cleared who the requester was, so
+		// even their own steer is refused; the notice says that rather than
+		// naming someone else.
+		if owner == nil {
+			g.post(rec.Key, noticeSteerOwnerCleared)
+		} else {
+			g.post(rec.Key, noticeSteerNotRequester)
+		}
 		return
 	}
 	// A profile task's grant was minted once, at its authors' tier: a steer

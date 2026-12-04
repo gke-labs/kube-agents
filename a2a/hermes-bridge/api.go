@@ -20,6 +20,7 @@ import (
 	"time"
 
 	lib "github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatanswer"
 )
 
 // The API executor: a task is a turn in the conversation's Hermes session,
@@ -512,7 +513,7 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// the subprocess path.
 			if routeLost {
 				// Above a declared step's line, which has to stay last.
-				text = withNote(text, routeLostNote)
+				text = chatanswer.WithNote(text, routeLostNote)
 			}
 			b.finalize(run, lib.StateCompleted, "", &text)
 			return

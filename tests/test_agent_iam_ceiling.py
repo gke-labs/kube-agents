@@ -55,6 +55,7 @@ READ_ONLY_ROLES = [
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -88,6 +89,9 @@ ROLE_APIS = {
     # The readiness report's rollout-sequence precheck lists RolloutSequences
     # through the GKE Hub API.
     "roles/gkehub.viewer": "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights.
+    "roles/recommender.viewer": "recommender.googleapis.com",
 }
 
 # Values a human or a stale vars.sh might plausibly carry. Everything here that
