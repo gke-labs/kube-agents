@@ -3143,6 +3143,13 @@ PROFILE_API_RELAY_ENTRY_REFUSED = (
     " and no other entry"
 )
 PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+# A project target (#6667) gets no Cloud API relay read: what the relay grants a
+# project task is the broker-surface design's to decide
+# (docs/designs/profile-reads-with-no-cluster.md row 16).
+PROFILE_API_RELAY_PROJECT_TASK = (
+    "a profile task whose target is a project and no cluster gets no Cloud API relay read; its gcloud reads "
+    "of its project go through /v1/exec"
+)
 PROFILE_API_RELAY_NO_PROJECT = (
     "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
 )
@@ -3253,6 +3260,8 @@ def profile_api_relay_refusal(
     target = getattr(principal, "task_target", None)
     if target is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if not isinstance(target, ClusterTarget):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK
     if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
@@ -6527,9 +6536,10 @@ class Principal:
     pod: str = ""
     pod_uid: str = ""
     # A profile caller's verified task credential (task_credential.TaskClaims)
-    # and its target as a cluster triple; None without one.
+    # and its target: a cluster triple, or a project alone (#6667,
+    # task_confinement.ProjectTarget); None without one.
     task: Any = None
-    task_target: ClusterTarget | None = None
+    task_target: "ClusterTarget | task_confinement.ProjectTarget | None" = None
 
     def describe(self) -> str:
         # The pod is deliberately NOT here. This string is the `principal`
@@ -7799,7 +7809,9 @@ class ProfileTaskGate:
 
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
-        or tier, or names a target that isn't a GKE cluster. A report
+        or tier, or names a target that isn't a GKE cluster or a project a
+        GKE context could name. A project target (#6667) is admitted with a
+        ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
 
@@ -7843,9 +7855,18 @@ class ProfileTaskGate:
             # The verifier admits no other targetless shape; refused here too
             # so a later one it learns is no task with a target of None.
             raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
+        if claims.target.is_project:
+            # A project target (#6667): confined to its project, with no
+            # cluster (task_confinement.ProjectTarget).
+            project = task_confinement.project_target_from_claims(claims.target.project)
+            if project is None:
+                raise TaskCredentialRefused(
+                    f"the task credential's target project is not a GCP project id (jti {claims.jti})"
+                )
+            return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=project)
         if not claims.target.is_cluster:
-            # A target that names a project alone (#6667) is confined by no
-            # rule here yet: refused, never read as a cluster.
+            # The verifier admits no third shape; refused here too, never read
+            # as a cluster.
             raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
@@ -19929,7 +19950,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if principal.task_target is not None:
                 try:
                     target = principal.task_target
-                    self.exclusions.check(target.project, target.location, target.cluster)
+                    if isinstance(target, task_confinement.ProjectTarget):
+                        # Row 8 of profile-reads-with-no-cluster.md: an excluded
+                        # project, a number entry, or a hold on every cluster
+                        # refuses a project task; a hold on some doesn't.
+                        self.exclusions.check_project(
+                            target.project, os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+                        )
+                    else:
+                        self.exclusions.check(target.project, target.location, target.cluster)
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return

@@ -36,6 +36,11 @@ cluster's Kubernetes API that refuses an excluded cluster refuses a held one. A
 metadata read checks the exclusions alone (`include_holds=False`), since a hold
 leaves the cluster's metadata readable.
 
+A project target's task (#6667) is checked against `exclude.projects` too
+(`Exclusions.check_project`), by the gateway's match rules, and against
+`spec.hold.all`; a hold on some clusters leaves it running, since a hold leaves
+their metadata readable.
+
 Standard library only. No refusal message repeats caller text beyond the three
 name parts, each of which the caller's target already held to `[a-z0-9-]`; a
 hold's reason is the operator's text, with control characters dropped and its
@@ -44,6 +49,7 @@ length capped.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -60,6 +66,7 @@ RULE_HOLD_UNREADABLE = "scope.hold-unreadable"
 
 EXCLUDE_KEY = "exclude"
 CLUSTERS_KEY = "clusters"
+PROJECTS_KEY = "projects"
 HOLD_ALL_KEY = "all"
 HOLD_REASON_KEY = "reason"
 # The CRD caps spec.hold.reason at 256; the broker holds it to that too.
@@ -106,6 +113,41 @@ def parse_exclusions(document: object) -> frozenset[tuple[str, str, str]]:
     if entries is None:
         return frozenset()
     return _parse_cluster_refs(entries, "exclude.clusters")
+
+
+def parse_project_exclusions(document: object) -> tuple[str, ...]:
+    """The `exclude.projects` entries a rendered `scope.json` declares: project
+    IDs, shell-style globs over IDs, or project numbers.
+
+    Raises ValueError on a list that isn't the shape the operator renders. Only
+    a project target's check reads it (Exclusions.check_project), so a
+    malformed list refuses every project target and leaves the cluster checks
+    as they were.
+    """
+    if not isinstance(document, dict):
+        raise ValueError("scope.json is not an object")
+    exclude = document.get(EXCLUDE_KEY)
+    if exclude is None:
+        return ()
+    if not isinstance(exclude, dict):
+        raise ValueError("scope.json's exclude is not an object")
+    entries = exclude.get(PROJECTS_KEY)
+    if entries is None:
+        return ()
+    if not isinstance(entries, list) or not all(isinstance(e, str) and e for e in entries):
+        raise ValueError("exclude.projects is not a list of non-empty strings")
+    return tuple(entries)
+
+
+def project_excluded(project: str, patterns: tuple[str, ...]) -> bool:
+    """Whether an `exclude.projects` entry drops ``project``, by the gateway's
+    rule (projectExcluded in a2a/gateway/profiles.go, after the reconcile's
+    _excluded_by): an entry is an ID or a shell-style glob over IDs, matched
+    case-sensitively; a project named by its number matches only an equal
+    entry. A number entry against an ID is check_project's to decide."""
+    if PROJECT_NUMBER.match(project):
+        return project in patterns
+    return any(fnmatch.fnmatchcase(project, pattern) for pattern in patterns)
 
 
 def _parse_cluster_refs(entries: object, label: str) -> frozenset[tuple[str, str, str]]:
@@ -323,6 +365,23 @@ class Holds:
                 " projects/<project>/locations/<location>/clusters/<cluster>; name it that way",
             )
 
+    def check_all(self) -> None:
+        """Raise HeldCluster when every cluster is on hold, or the hold file
+        can't be read: a project target's task (#6667) is refused then, and
+        only then, since a hold on some clusters leaves their metadata
+        readable."""
+        state, error = self._load()
+        if error is not None:
+            raise HeldCluster(
+                RULE_HOLD_UNREADABLE,
+                f"{error}, so the broker can't tell whether every cluster is on hold and runs no project task until it can",
+            )
+        if state.held_all:
+            raise HeldCluster(
+                RULE_HELD_CLUSTER,
+                f"every cluster is on hold (spec.hold.all){state.reason_suffix()}. {HOLD_STOP_NOTICE}",
+            )
+
     def check(self, project: str, location: str, cluster: str) -> None:
         """Raise HeldCluster when an operator's hold pauses this cluster."""
         state, error = self._load()
@@ -372,26 +431,41 @@ class Exclusions:
         self._seen: tuple | None = None
         self._triples: frozenset[tuple[str, str, str]] = frozenset()
         self._error: str | None = None
+        self._projects: tuple[str, ...] = ()
+        self._projects_error: str | None = None
 
     def _load(self) -> tuple[frozenset[tuple[str, str, str]], str | None]:
+        triples, error, _, _ = self._load_all()
+        return triples, error
+
+    def _load_all(self) -> tuple[frozenset[tuple[str, str, str]], str | None, tuple[str, ...], str | None]:
+        """The excluded clusters and their error, and the `exclude.projects`
+        entries and theirs, from one read of the file."""
         path = self._path()
         if not path:
-            return frozenset(), None
+            return frozenset(), None, (), None
         try:
             stat = os.stat(path)
         except OSError:
-            return frozenset(), "the install's scope file can't be read"
+            unreadable = "the install's scope file can't be read"
+            return frozenset(), unreadable, (), unreadable
         identity = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
         with self._lock:
             if identity != self._seen:
+                document = None
                 try:
                     with open(path, encoding="utf-8") as stream:
-                        self._triples, self._error = parse_exclusions(json.load(stream)), None
+                        document = json.load(stream)
+                    self._triples, self._error = parse_exclusions(document), None
                 except (OSError, ValueError):
                     # json.JSONDecodeError and UnicodeDecodeError are ValueErrors.
                     self._triples, self._error = frozenset(), "the install's scope file can't be parsed"
+                try:
+                    self._projects, self._projects_error = parse_project_exclusions(document), None
+                except ValueError:
+                    self._projects, self._projects_error = (), "the install's scope file can't be parsed"
                 self._seen = identity
-            return self._triples, self._error
+            return self._triples, self._error, self._projects, self._projects_error
 
     def check_unnamed(self, include_holds: bool = True) -> None:
         """Raise ExcludedCluster for a call that reaches a cluster this broker can't name.
@@ -439,6 +513,48 @@ class Exclusions:
             )
         if include_holds:
             self.holds.check(project, location, cluster)
+
+    def check_project(self, project: str, management: str) -> None:
+        """Raise ExcludedCluster when a project target's task must not run (#6667,
+        docs/designs/profile-reads-with-no-cluster.md row 8).
+
+        The project is refused when an `exclude.projects` entry matches it by
+        the gateway's rule (project_excluded). The management project, when the
+        broker knows it, is never excluded that way. A number entry can't be
+        tied to an ID without the resolved set, so while one is declared every
+        project task but the management project's is refused. A project named
+        by its number is refused while anything is excluded, as for a cluster
+        target. A hold on every cluster refuses the task; a hold on some
+        clusters leaves their metadata readable, so it doesn't. A scope or hold
+        file the broker can't read refuses the task.
+        """
+        triples, error, patterns, projects_error = self._load_all()
+        if error is not None or projects_error is not None:
+            raise ExcludedCluster(
+                RULE_EXCLUDE_UNREADABLE,
+                f"{error or projects_error}, so the broker can't tell whether project {project} is excluded"
+                " and runs no project task until it can",
+            )
+        if PROJECT_NUMBER.match(project) and (triples or patterns):
+            raise ExcludedCluster(
+                RULE_EXCLUDED_CLUSTER,
+                f"project {project} is named by its number while this install excludes"
+                " by project ID; name the project by its ID",
+            )
+        if not management or project != management:
+            if project_excluded(project, patterns):
+                raise ExcludedCluster(
+                    RULE_EXCLUDED_CLUSTER,
+                    f"project {project} is excluded by this install's spec.scope.exclude.projects;"
+                    " a task doesn't read it",
+                )
+            if any(PROJECT_NUMBER.match(pattern) for pattern in patterns):
+                raise ExcludedCluster(
+                    RULE_EXCLUDED_CLUSTER,
+                    f"this install excludes a project by its number, which the broker can't tie to"
+                    f" project {project}, so it runs a project task only for the management project",
+                )
+        self.holds.check_all()
 
     def check_name(self, project: str, cluster: str) -> None:
         """Raise ExcludedCluster when a cluster named without its location (a
