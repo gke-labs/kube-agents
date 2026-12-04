@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -1519,7 +1521,7 @@ func TestKubeProxyProfileWiringWaitsForTheProfileFence(t *testing.T) {
 				if got := appliedKubeProxyAdmitsProfiles(t, cl, agent); got != tc.wantPeerAndObj {
 					t.Errorf("the applied NetworkPolicy admits the profile namespace: %v, want %v", got, tc.wantPeerAndObj)
 				}
-				_, hasGate := brokerEnvValue(appliedKubeProxyDeployment(t, cl, agent).Spec.Template.Spec.Containers[0].Env, credentialProxyProfileIdentitiesEnvVar)
+				_, hasGate := brokerEnvValue(appliedKubeProxyDeployment(t, cl, agent).Spec.Template.Spec.Containers[0].Env, credentialProxyProfileIdentitiesFileEnvVar)
 				if hasGate != tc.wantGate {
 					t.Errorf("the applied Deployment carries the identity map: %v, want %v", hasGate, tc.wantGate)
 				}
@@ -1633,8 +1635,8 @@ func TestAFailedProfileReadKeepsKubeProxysGate(t *testing.T) {
 	}
 	_, readable := reconcile(credentialProxyProfileRead{config: cfg})
 	want := gateEnv()
-	if len(want) != len(kubeProxyGateEnvVars) {
-		t.Fatalf("the readable pass rendered gate variables %+v, want all of %v", want, kubeProxyGateEnvVars)
+	if !reflect.DeepEqual(want, kubeProxyProfileEnv(cfg)) {
+		t.Fatalf("the readable pass rendered gate variables %+v, want %+v", want, kubeProxyProfileEnv(cfg))
 	}
 
 	// The read fails: the Deployment is byte for byte the readable pass's.
@@ -1705,6 +1707,9 @@ func TestTheReconcileRendersOneProfileConfigurationOnKubeProxyAndTheBroker(t *te
 	}
 	proxyEnv := appliedKubeProxyDeployment(t, cl, agent).Spec.Template.Spec.Containers[0].Env
 	for _, name := range kubeProxyGateEnvVars {
+		if name == credentialProxyProfileIdentitiesEnvVar {
+			continue // carried from an older Deployment, never rendered
+		}
 		want, ok := brokerEnvValue(broker.Spec.Template.Spec.Containers[0].Env, name)
 		if !ok || want == "" {
 			t.Fatalf("the broker renders no %s for a bound profile", name)
@@ -1715,6 +1720,35 @@ func TestTheReconcileRendersOneProfileConfigurationOnKubeProxyAndTheBroker(t *te
 	}
 	if !appliedKubeProxyAdmitsProfiles(t, cl, agent) {
 		t.Error("kube-proxy does not admit the fenced profile namespace")
+	}
+	// The one map both read: the Secret's, owned by the PlatformAgent, whose
+	// hash both name, and which both mount whole at the path both name.
+	secret := &corev1.Secret{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, secret); err != nil {
+		t.Fatalf("the profile identity Secret: %v", err)
+	}
+	if !metav1.IsControlledBy(secret, agent) {
+		t.Errorf("the profile identity Secret's owners %v, want the PlatformAgent", secret.OwnerReferences)
+	}
+	sum := sha256.Sum256(secret.Data[profileIdentitiesKey])
+	if got, _ := brokerEnvValue(proxyEnv, credentialProxyProfileIdentitiesSHA256EnvVar); got != hex.EncodeToString(sum[:]) {
+		t.Errorf("the rendered hash %q is not the Secret's map's", got)
+	}
+	var mapped map[string]map[string]string
+	if err := json.Unmarshal(secret.Data[profileIdentitiesKey], &mapped); err != nil || len(mapped) == 0 {
+		t.Errorf("the Secret's map %q: %v, want the bound profile's workers", secret.Data[profileIdentitiesKey], err)
+	}
+	for _, spec := range []corev1.PodSpec{broker.Spec.Template.Spec, appliedKubeProxyDeployment(t, cl, agent).Spec.Template.Spec} {
+		if !slices.ContainsFunc(spec.Volumes, func(v corev1.Volume) bool {
+			return v.Secret != nil && v.Secret.SecretName == profileIdentitiesSecretName(agent)
+		}) {
+			t.Error("a proxy does not mount the profile identity Secret")
+		}
+		if !slices.ContainsFunc(spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == profileIdentitiesVolumeName && m.MountPath == profileIdentitiesDir && m.SubPath == ""
+		}) {
+			t.Error("a proxy does not mount the profile identity volume whole at its directory")
+		}
 	}
 	for name, obj := range kubeProxyProfileNamespaceObjects(agent) {
 		if err := cl.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: obj.GetName()}, obj); err != nil {
