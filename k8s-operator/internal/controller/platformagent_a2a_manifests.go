@@ -530,7 +530,12 @@ const (
 	// on `…events` before it, and refusing those folds every recent task
 	// non-terminal. A flip that needed a new image would not get made.
 	a2aStrictEventsWriterEnvVar = "A2A_STRICT_EVENTS_WRITER"
-	a2aWorkerImageName          = "a2a-worker"
+	// a2aUserMemoryRecallEnvVar is read from the CONTROLLER's environment and
+	// rendered onto the gateway on Hindsight installs when it is "true": the
+	// switch for per-user memory recall, off until retain and the explicit
+	// memory operations land and the memory evals pass.
+	a2aUserMemoryRecallEnvVar = "A2A_USER_MEMORY_RECALL"
+	a2aWorkerImageName        = "a2a-worker"
 
 	// a2aCardStopEnvVar is a third controller-read override, rendered onto
 	// the gateway under the same name: whether a chat `stop` also stops the
@@ -1644,6 +1649,13 @@ func a2aStrictEventsWriter() string {
 		return "true"
 	}
 	return "false"
+}
+
+// a2aUserMemoryRecall is the controller's A2A_USER_MEMORY_RECALL: on for an
+// explicit "true" only, so a typo leaves recall off, the behaviour every
+// install has had.
+func a2aUserMemoryRecall() bool {
+	return os.Getenv(a2aUserMemoryRecallEnvVar) == "true"
 }
 
 // a2aCardStop renders "false" for anything but an explicit "true", as
@@ -7937,6 +7949,30 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
+	// The Hindsight endpoint, only on an install whose memory provider is
+	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
+	// for deploying Hindsight): the gateway recalls and retains per-user
+	// memory for the session route there (#6538), so session pods need no
+	// path to Hindsight. hindsight-api's NetworkPolicy already admits the
+	// gateway, and the gateway's egress policy admits hindsight-api under the
+	// same gate (buildA2AGatewayEgressPolicy). Gated, unlike the platform
+	// pod's copy, because the gateway reads the variable's presence as "this
+	// install chose Hindsight memory", and an install without it keeps the
+	// gateway's env, and its pod, as they were. The chart decides whether to
+	// deploy Hindsight from its own values (kube-agents.hindsightEnabled); a
+	// CR that names the provider while the chart deploys none leaves the
+	// gateway a URL with nothing behind it, which its recall reports as
+	// unreachable, the platform pod's behaviour on the same install.
+	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
+		env = append(env, corev1.EnvVar{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)})
+		// Per-user memory recall for session-route turns (#8071): off
+		// unless the controller's own environment says exactly "true", and
+		// rendered only then, so an install that hasn't opted in keeps the
+		// gateway's env, and its pod, as they were.
+		if a2aUserMemoryRecall() {
+			env = append(env, corev1.EnvVar{Name: a2aUserMemoryRecallEnvVar, Value: "true"})
+		}
+	}
 	env = append(env, []corev1.EnvVar{
 		// Always on (see a2aConsoleDoorEnvVar): the gateway starts
 		// on the console door when the install configures no chat

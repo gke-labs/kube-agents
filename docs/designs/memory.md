@@ -312,7 +312,7 @@ When `--memory=hindsight` is enabled, the Helm chart and operator deploy two wor
    - Exposes Prometheus metrics (`/metrics`, including `hindsight_operation_duration_seconds`) on port `8888`, scraped by GKE Managed Prometheus via [`podmonitoring.yaml`](../../k8s-operator/config/integrations/hindsight/podmonitoring.yaml).
    - Sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` so the baked-in embedding model (`BAAI/bge-small-en-v1.5`) and cross-encoder reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`) run completely offline without internet egress.
    - Routes LLM fact extraction and observation consolidation through the cluster's existing LiteLLM inference gateway (`HINDSIGHT_API_LLM_BASE_URL=http://inference-gateway/v1`, model `model-default`) with `HINDSIGHT_API_LLM_TEMPERATURE=none` so models that reject explicit temperature parameters do not fail extraction.
-   - Connects to the namespace-local service URL injected by [`platformagent_manifests.go`](../../k8s-operator/internal/controller/platformagent_manifests.go): `http://hindsight-api.<namespace>.svc.cluster.local:8888` (`agents/chat/defaults/hindsight/config.json` and `agents/platform/hindsight/config.json` intentionally omit `api_url` so `HINDSIGHT_API_URL` governs endpoint selection).
+   - Connects to the namespace-local service URL injected by [`platformagent_manifests.go`](../../k8s-operator/internal/controller/platformagent_manifests.go) (`hindsightAPIURL`, on the platform pod, the curator, and the A2A gateway when the provider is Hindsight-backed, whose egress policy then admits port `8888`): `http://hindsight-api.<namespace>.svc.cluster.local:8888` (`agents/chat/defaults/hindsight/config.json` and `agents/platform/hindsight/config.json` intentionally omit `api_url` so `HINDSIGHT_API_URL` governs endpoint selection).
 2. **`hindsight-postgresql` (`StatefulSet`, single replica, port `5432`)**:
    - Runs a single-replica `pgvector/pgvector` pod (PostgreSQL 15 with HNSW vector indexing and `hnsw.iterative_scan` enabled) backed by an `8Gi` `ReadWriteOnce` PersistentVolumeClaim (`data-hindsight-postgresql-0`). At $\approx 1.8\text{ KB}$ per memory unit (384-dimensional embedding plus text), an $8\text{ GiB}$ volume holds roughly one million memory units.
 3. **`NetworkPolicy` isolation ([`networkpolicy.yaml`](../../k8s-operator/config/integrations/hindsight/networkpolicy.yaml) and [`charts/kube-agents/templates/hindsight.yaml`](../../charts/kube-agents/templates/hindsight.yaml))**:
@@ -411,6 +411,44 @@ This design guarantees three safety properties in `kube_agents_memory`:
 - **No shared `"default"` bucket**: Neither provider ever falls back to `"default"` when `user_id` is empty.
 - **No accidental leak from DMs or group chats into shared memory**: In `unattributable` interactive sessions, a human is speaking, so an unqualified `memory_retain` call is refused with a clear explanation instead of writing the user's statement to `scope:shared`. Only genuine background cron/watcher runs (`unattended`) default unqualified `memory_retain` calls to `scope:shared`.
 - **No silent fake confirmations**: When personal memory is disabled in an interactive session, the system prompt explicitly forbids the model from replying _"Noted"_ or _"I'll remember that"_ and instructs it to explain why personal memory is unavailable.
+
+#### On the A2A gateway's session route
+
+The front door (#6538) runs sessions on the A2A gateway's session route, whose pods have no path to
+Hindsight. There, the gateway decides each turn's scope from the verified authority
+([`a2a/usermemory`](../../a2a/usermemory/scope.go)) and does the recalling itself. Recall is behind
+`A2A_USER_MEMORY_RECALL`, which is off by default (#8071).
+
+| Gateway state  | Turn                                                                                                                   | Recall tags                 |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| attributed     | one verified person in a DM, on a per-person door (chat backends, the A2A door's Google and Entra classes)             | `user:<id>`, `scope:shared` |
+| shared space   | a group                                                                                                                | `scope:shared`              |
+| unattributable | console, inject or the A2A door's static-bearer class; a missing or `default` identity; a turn a second person steered | `scope:shared`              |
+| unattended     | a scheduled run                                                                                                        | `scope:shared`              |
+| wake           | a session woken by a finished child                                                                                    | none                        |
+| profile child  | a task delegated to a profile                                                                                          | none                        |
+
+- **The table is the classifier's:** recall runs only for a human turn's submission, where no steer
+  is recorded yet (steers reach the task once it runs), and never for a scheduled run. The steered and
+  unattended rows apply where the classifier is consulted after the turn, as retaining notes will
+  (#8072).
+- **Stricter than the provider in three ways:**
+  - An empty or unknown audience kind is not taken as a DM.
+  - A turn a second person steered, or whose author record overflowed, is unattributable.
+  - A missing conversation key is no identity.
+- **The personal tag matches the provider's byte for byte:** `user:` plus `sanitize_user_id`. A golden
+  file (`a2a/usermemory/testdata/user_tags.json`) holds both sides to it, so memories already filed
+  from A2A-path Hermes turns carry over.
+- **How the notes reach the model:**
+  - The notes ride the submission as a `userMemory` data part, never the user's text.
+  - The core-agent harness preloads them onto the user message as a read-only memory mount. That
+    keeps the system prompt's cache, as the provider does. No memory tool is offered: the block
+    holds every note the turn may read.
+  - The read status (`found`, `no_match`, `unreachable`) is kept: a turn with no notes gets a
+    one-line note saying which.
+  - A recall that fails or misses its deadline never holds the turn.
+- **Not yet on the gateway path:** retaining notes and the explicit remember, forget and list
+  operations land in #8072 and #8073.
 
 #### How conversational memories are captured, recalled, and reported
 

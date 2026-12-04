@@ -1010,6 +1010,56 @@ the profiles the delegation would accept and offers a batch up to the width. A s
 the part (from a gateway that predates it) leaves the tool naming only `platform`, which a profile
 parent may not reach, with no batch.
 
+## Per-user memory (added 12/4)
+
+The gateway is the one place a turn's conversational memory scope is decided. It holds the verified
+authority, and session pods get no path to Hindsight (#6538).
+
+**Recall (#8071)** is off unless `A2A_USER_MEMORY_RECALL=true`.
+
+- **Where the switch comes from:** the operator renders it onto the gateway only on an install whose
+  memory provider is Hindsight-backed, and only when the controller's own environment sets it to
+  exactly `true`. It stays off until retain and the explicit memory operations land and the memory
+  evals pass.
+- **Which turns:** each human turn on the session route.
+  - **Classification:** the gateway classifies the turn (`a2a/usermemory.Classify`) and recalls from
+    the conversational bank (`kube-agents-memory`, the Hermes provider's bank).
+    - A verified person in a DM: their personal tag and the shared tag.
+    - A group: the shared tag alone.
+    - Console, inject, the static-bearer door class, or a missing or default identity: the shared tag
+      alone.
+    - A wake, a profile child, a profile route, a `delegate:` turn and a scheduled run recall nothing
+      and carry no part.
+  - **Timing:** the recall starts before the turn's placement (a warm claim or a fresh name) and
+    joins just before the submission is built. A cold spawn runs after the submission is published,
+    because the pod is told its sequence, so recall can't overlap it. The deadline sits on every
+    turn's path.
+- **Queries:** two, both at budget `low`.
+  - A standing-profile query, sent to an incarnation until a turn carrying it completes there: the
+    worker keeps only completed turns in its history. The record's `memoryStandingPending` names the
+    turn that carried it, and `memoryStandingFor` the incarnation and scope that hold it once that
+    turn completes. A failed or stopped turn leaves the next turn to send it again. A worker that
+    loses its history some other way (a container restart, or compaction dropping it) is not sent it
+    again until its next incarnation.
+  - The message itself, capped as `capAsk` caps it.
+- **Deadline:** `A2A_USER_MEMORY_RECALL_TIMEOUT` (default `2500ms`, at most `10s`) covers both
+  queries together. The operator doesn't render it, so on an operator install the default holds
+  unless the variable is added through the operator's extra environment.
+- **Never holds the turn:** a recall past it, or one that fails, never holds or fails the turn. The
+  turn goes ahead with the `userMemory` part saying `unreachable` (or `found`, with what the other
+  query returned, when only one query failed), the outcome is counted
+  (`kubeagents_a2a_gateway_user_memory_recalls_total`), and the log line carries the outcome alone,
+  never the error's text, which can echo a note.
+- **The part:** whatever was recalled rides the submission as a `userMemory` data part
+  (`spec-a2a-payloads.md`), never the user's text. So the notes stay out of `TaskRef.Request`, the
+  rehydration primer and status cards.
+- **The audit line:** each recall logs `user memory recall` with the conversation, the scope state
+  and the tags it reads by kind (`personal`, `shared`), never a tag itself, so the log shows a group
+  turn reading the team's notes alone.
+- **A refused turn:** a turn refused after its recall started (at the session cap, or because
+  placement failed) never uses it. The recall's calls stop, and it is counted as `abandoned`. A turn
+  parked at the cap starts a recall each time it is retried.
+
 ## Session lifecycle
 
 The session manager is the demo's chatops code generalized from one-shot workers to
@@ -3958,8 +4008,10 @@ with neither door armed; it renders on every install now so that it is not (deci
 10/6 on #2473). It is Ingress-only. The gateway's own dials are governed by a second policy,
 `<name>-a2a-gateway-egress` (#6553), which renders and goes with the fence: cluster DNS, the
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
-link-local and shared addresses, for Slack, Discord and the A2A door's token check. Google Chat
-reaches Google through the broker's relay.
+link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
+install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
+the gateway recalls and retains for the session route. Google Chat reaches Google through the
+broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body
