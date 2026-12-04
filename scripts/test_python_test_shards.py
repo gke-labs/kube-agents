@@ -151,10 +151,11 @@ class RecordTest(unittest.TestCase):
 
 class CommandLineTest(unittest.TestCase):
     def run_script(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
-        # From the repository root: `record` keeps an entry while its file exists there.
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True, cwd=_REPO_ROOT
-        )
+        # Not from the repository root: `record` finds the sweep's files from the script's own place.
+        with tempfile.TemporaryDirectory() as cwd:
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True, cwd=cwd
+            )
 
     def test_assign_prints_the_shard_one_file_to_a_line(self):
         with tempfile.TemporaryDirectory() as tmp:

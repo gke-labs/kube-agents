@@ -26,9 +26,8 @@ more green runs of ``.github/workflows/python-tests.yml``:
 
 It reads each file's ``==> <path>`` block and the block's last
 ``Ran N tests in S s`` line. A file in more than one log gets the median. A
-file in no log keeps its entry while the file exists, so run it from the
-repository root; the logs of some of the shards then leave the other shards'
-entries as they were. Use the logs of green runs: a red file's block can hold
+file in no log keeps its entry while the file exists, so the logs of some of
+the shards leave the other shards' entries as they were. Use the logs of green runs: a red file's block can hold
 output that looks like another block.
 """
 
@@ -68,6 +67,8 @@ USAGE = (
     "       python_test_shards.py record <durations-file> <shard-log>..."
 )
 EXIT_USAGE = 2
+#: The sweep's paths are relative to this: the repository root.
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def read_durations(path: Path) -> dict[str, float]:
@@ -148,7 +149,8 @@ def main(argv: list[str]) -> int:
         print("\n".join(assign(files, read_durations(Path(argv[1])), argv[2])))
         return 0
     if len(argv) >= 3 and argv[0] == "record":
-        previous = {name: seconds for name, seconds in read_durations(Path(argv[1])).items() if Path(name).is_file()}
+        recorded = read_durations(Path(argv[1]))
+        previous = {name: seconds for name, seconds in recorded.items() if (REPO_ROOT / name).is_file()}
         text = record([Path(log).read_text(errors="replace") for log in argv[2:]], previous)
         Path(argv[1]).write_text(text)
         return 0
