@@ -614,7 +614,12 @@ class HelmHelpersProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_not_rendered_by_default(self):
-        self.assertNotIn('name: "helpers"', self._render().stdout)
+        found = [
+            doc
+            for doc in yaml.safe_load_all(self._render().stdout)
+            if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] == "helpers"
+        ]
+        self.assertEqual(found, [])
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_enabled_renders_the_persona_mirrored_at_unattended_with_no_scripts(self):
