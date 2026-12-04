@@ -218,7 +218,7 @@ func (d *agyDecoder) step(s *agyStepUpdate) []Event {
 	}
 	switch {
 	case s.StepType == "agent_response" && s.TextDelta != "":
-		return []Event{{Kind: EventProgress, Text: s.TextDelta}}
+		return []Event{{Kind: EventProgress, Text: s.TextDelta, Delta: true}}
 	case s.StepType == "tool" && s.State == "ACTIVE":
 		var input json.RawMessage
 		if s.ToolInfo != nil {

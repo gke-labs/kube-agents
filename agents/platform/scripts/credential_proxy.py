@@ -3898,7 +3898,7 @@ def required_roles(path: str) -> tuple[str, ...]:
 # decodes to an empty, `.` or `..` part or a control character, in any escaping.
 # A run is the ring's `%Y%m%dT%H%M%S.%fZ` stamp
 # (audit_report.REPORT_STAMP_FORMAT). The routes validate each segment again.
-# The one other run name is a run-start record's (#6812), `started-<run id>`
+# One other run name is a run-start record's (#6812), `started-<run id>`
 # (REPORT_RUN_START_PREFIX), admitted on the GET and PUT of one run alone,
 # under a run write's rules and, for a profile task, only for its own task id
 # (report_run_start_permitted; fleet-audit-report-store.md §3).
@@ -3909,6 +3909,13 @@ _REPORT_RUN_STAMP = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
 # label; test_audit_report_routes.py holds them equal.
 REPORT_RUN_START_PREFIX = "started-"
 _REPORT_RUN_START = rf"{REPORT_RUN_START_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+# The other is a run's declared-intent record (#7950), `declared-<run id>`
+# (REPORT_DECLARED_PREFIX): the result of the declared-intent search a task
+# below a scheduled built-in run ran for it, written only by a task whose
+# credential names that run (report_declared_permitted) and read under the
+# read rules. Mirrored from audit_report_store.DECLARED_PREFIX.
+REPORT_DECLARED_PREFIX = "declared-"
+_REPORT_DECLARED = rf"{REPORT_DECLARED_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -3943,6 +3950,11 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
     # start's run-start record, and finish's done mark on it.
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),
+    # A run's declared-intent record (#7950): finish reads its own run's back;
+    # the PUT is decided by report_declared_permitted alone, which no report
+    # credential passes (it names no report run).
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
+    ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
     ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),
     ("DELETE", re.compile(f"{_REPORT_STREAM}/latest")),
 )
@@ -4036,6 +4048,12 @@ RULE_REPORT_REPOSITORY_KEY = "audit-report.repository-key"
 # A profile task's PUT of a run-start record named for any run but its own
 # task (#6812): it may write its own record alone (report_run_start_permitted).
 RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
+# A PUT of a declared-intent record (#7950) by a caller whose credential names
+# no report run, names another stream, or names another run than the path's.
+RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
+RULE_REPORT_DECLARED_NO_RUN = "audit-report.declared-no-report-run"
+RULE_REPORT_DECLARED_STREAM = "audit-report.declared-stream"
+RULE_REPORT_DECLARED_RUN = "audit-report.declared-run"
 # The A2A gateway's report reader (#5618): a write, a route other than one
 # report, and a key segment other than REPORT_A2A_PUBLISH_KEY are each their
 # own refusal.
@@ -4073,14 +4091,16 @@ REPORT_WRITER_RE = re.compile(
 RULE_REPORT_WRITER = "audit-report.writer"
 
 # What a store path asks for, by its shape under REPORT_CREDENTIAL_ROUTES:
-# the stream list, one stream's latest, its run index, one run, or one
-# run-start record (#6812). A run-start record is never REPORT_ROUTE_RUN, so it
-# carries no writer stamp and the A2A report reader cannot read it.
+# the stream list, one stream's latest, its run index, one run, one run-start
+# record (#6812), or one run's declared-intent record (#7950). Neither record
+# is REPORT_ROUTE_RUN, so neither carries a writer stamp, and the A2A report
+# reader can read neither.
 REPORT_ROUTE_LIST = "list"
 REPORT_ROUTE_LATEST = "latest"
 REPORT_ROUTE_RUNS = "runs"
 REPORT_ROUTE_RUN = "run"
 REPORT_ROUTE_RUN_START = "run-start"
+REPORT_ROUTE_DECLARED = "declared"
 # The reads the A2A gateway's report reader makes: one finished report, never an
 # index or a run-start record.
 REPORT_A2A_READ_ROUTES = frozenset({REPORT_ROUTE_LATEST, REPORT_ROUTE_RUN})
@@ -4140,6 +4160,8 @@ def report_route_kind(path: str) -> str | None:
     if len(segments) == _REPORT_RUN_SEGMENTS and segments[5] == "runs":
         if segments[6].startswith(REPORT_RUN_START_PREFIX):
             return REPORT_ROUTE_RUN_START
+        if segments[6].startswith(REPORT_DECLARED_PREFIX):
+            return REPORT_ROUTE_DECLARED
         return REPORT_ROUTE_RUN
     return None
 
@@ -4206,7 +4228,9 @@ def report_write_permitted(
 
     A write is a ring entry, a run-start record (decided here exactly as a
     ring entry, nothing here reads the route; report_run_start_permitted then
-    binds a profile task to its own record), latest, or dropping latest. ``key`` is the
+    binds a profile task to its own record), latest, or dropping latest. A
+    declared-intent record is not decided here: report_declared_permitted alone
+    decides it. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
     ``gitops_key``, the key `finish` publishes to (report_publish_store_key),
     or, when that rule yields no repository (``gitops_key`` None),
@@ -4271,6 +4295,43 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     if not isinstance(task_id, str) or not task_id or run_name != f"{REPORT_RUN_START_PREFIX}{task_id}":
         return RULE_REPORT_RUN_START_TASK
+    return None
+
+
+def report_declared_permitted(
+    role: Any, task: Any, audit_id: Any, key: Any, run_name: Any, gitops_key: str | None
+) -> str | None:
+    """The rule a PUT of a declared-intent record (#7950) breaks, or None when the caller may write it.
+
+    The record is the result of the declared-intent search a task below a
+    scheduled built-in run ran for that run. Only a profile caller whose
+    verified task credential names a report run may write one, and only that
+    run's: ``audit_id`` (the path's stream) must be the report run's stream,
+    ``run_name`` (the path's last segment) `declared-<its task>`, and ``key``
+    the install's own (``gitops_key``, else REPORT_NO_FORGE_STORE_KEY), as a
+    ring write's. Nothing else decides it: report_write_permitted is not
+    asked, so a trigger holder (the run itself) writes none, and a report run
+    reaches no other write. REPORT_PROFILES_ENV is not asked either: the
+    report run, which only a verified grant chain carries, is the authority,
+    and listing the searching task's profile there would let all its tasks
+    read every stream. The shell and the a2a-reports role write none.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_REPORT_DECLARED_ROLE
+    if task is None:
+        return RULE_REPORT_NO_TASK
+    report_run = getattr(task, "report_run", None)
+    if report_run is None:
+        return RULE_REPORT_DECLARED_NO_RUN
+    stream = getattr(report_run, "stream", None)
+    if not isinstance(stream, str) or not stream or stream != audit_id:
+        return RULE_REPORT_DECLARED_STREAM
+    run_task = getattr(report_run, "task", None)
+    if not isinstance(run_task, str) or not run_task or run_name != f"{REPORT_DECLARED_PREFIX}{run_task}":
+        return RULE_REPORT_DECLARED_RUN
+    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+    if not isinstance(key, str) or not isinstance(writable, str) or not writable or key != writable:
+        return RULE_REPORT_REPOSITORY_KEY
     return None
 
 
@@ -18846,16 +18907,21 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         },
                     )
                     return
-            rule = report_write_permitted(
-                role,
-                profile,
-                getattr(task, "trigger", None) if task is not None else None,
-                segments[3],
-                segments[4],
-                gitops_key,
-                self.report_profiles,
-                registered,
-            )
+            if report_route_kind(path) == REPORT_ROUTE_DECLARED:
+                # Its own rule alone (report_declared_permitted), relayed
+                # unstamped like a run-start record: it is no report.
+                rule = report_declared_permitted(role, task, segments[3], segments[4], segments[-1], gitops_key)
+            else:
+                rule = report_write_permitted(
+                    role,
+                    profile,
+                    getattr(task, "trigger", None) if task is not None else None,
+                    segments[3],
+                    segments[4],
+                    gitops_key,
+                    self.report_profiles,
+                    registered,
+                )
             # The PUT of a ring entry carries the writer stamp, made from the
             # verified caller and nothing the request says. A run-start record
             # (REPORT_ROUTE_RUN_START) is relayed unstamped: it is no report,
