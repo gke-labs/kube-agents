@@ -326,20 +326,28 @@ class RepoKindSummaryAndFormattingTest(unittest.TestCase):
             record(days_ago(1), kind="", environment="dev"),
         ]
         summary = clean_merges.repo_kind_summary(rows, NOW)
-        self.assertEqual(summary[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 3, "reverted": 3, "total": 6})
+        # The row merged 10d ago and reverted 1d ago (past REVERT_WINDOW) counts only as
+        # reverted, never double-counted in both clean and reverted.
+        self.assertEqual(summary[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 2, "reverted": 3, "total": 6})
         self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-pdb")], {"clean": 1, "reverted": 0, "total": 1})
         self.assertEqual(summary[(clean_merges.repo_key(OTHER), "no-limits")], {"clean": 0, "reverted": 0, "total": 3})
         self.assertNotIn((clean_merges.repo_key(OTHER), "unmerged-only"), summary)
         self.assertEqual(len(summary), 3)
 
+        # Single late-reverted PR must not render as "1 merged and verified, 1 reverted".
+        late_only = clean_merges.repo_kind_summary(
+            [record(days_ago(10), environment="dev", reverted_at=days_ago(1))], NOW
+        )
+        self.assertEqual(late_only[(clean_merges.repo_key(REPO), "no-pdb")], {"clean": 0, "reverted": 1, "total": 1})
+
     def test_format_pr_track_record_handles_zero_clean_and_reverted_counts(self):
         self.assertEqual(
             clean_merges.format_pr_track_record("no-pdb", 0, 0),
-            f"**Track record (no-pdb in this repo):** first `no-pdb` fix PR in this repo {clean_merges.TRACK_RECORD_MARKER}",
+            f"**Track record (no-pdb in this repo):** no merged `no-pdb` fix PRs recorded in this repo yet {clean_merges.TRACK_RECORD_MARKER}",
         )
         self.assertEqual(
             clean_merges.format_pr_track_record("no-pdb", 0, 0, total=0),
-            f"**Track record (no-pdb in this repo):** first `no-pdb` fix PR in this repo {clean_merges.TRACK_RECORD_MARKER}",
+            f"**Track record (no-pdb in this repo):** no merged `no-pdb` fix PRs recorded in this repo yet {clean_merges.TRACK_RECORD_MARKER}",
         )
         self.assertEqual(
             clean_merges.format_pr_track_record("no-pdb", 0, 0, total=2),

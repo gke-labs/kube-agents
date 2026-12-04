@@ -67,7 +67,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]*>")
 _MD_BLOCK_PREFIX_RE = re.compile(r"^(?:[ \t]*(?:>|#+|[-\*\+]|\d+[.)]))+[ \t]*")
 _MD_INLINE_DELIMS_RE = re.compile(r"[*_~`]+")
 _SPOOFED_TRACK_RECORD_RE = re.compile(r"^\s*track\s+record\b.*:", re.IGNORECASE)
-TRACK_RECORD_FIRST_TEMPLATE = "**Track record ({kind} in this repo):** first `{kind}` fix PR in this repo {marker}"
+TRACK_RECORD_FIRST_TEMPLATE = "**Track record ({kind} in this repo):** no merged `{kind}` fix PRs recorded in this repo yet {marker}"
 TRACK_RECORD_PRIOR_ZERO_TEMPLATE = (
     "**Track record ({kind} in this repo):** 0 merged and verified after rollout, 0 reverted "
     "({total} prior recorded) {marker}"
@@ -244,10 +244,10 @@ def repo_kind_summary(rows: list[dict[str, Any]], now: datetime) -> dict[tuple[s
         entry = groups.setdefault((key, kind), {"clean": 0, "reverted": 0, "total": 0})
         if merged:
             entry["total"] += 1
-        if is_clean(row, now):
-            entry["clean"] += 1
         if reverted:
             entry["reverted"] += 1
+        elif is_clean(row, now):
+            entry["clean"] += 1
     return groups
 
 

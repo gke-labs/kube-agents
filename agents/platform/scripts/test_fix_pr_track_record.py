@@ -217,27 +217,29 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
         body = "## Safety checks\n\n**Auto-merge:** eligible.\n\n<!-- automerge-safety: eligible -->\n\n---\n\nFooter"
         res = broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": body, "source": "platform-agent/fix", "target": "main"})
         expected = clean_merges.format_pr_track_record("no-pdb", 12, 0)
-        self.assertIn(f"<!-- automerge-safety: eligible -->\n\n{expected}\n\n---", res["proposal"]["body"])
-        self.assertEqual(forge.body, res["proposal"]["body"])
+        self.assertIn(f"<!-- automerge-safety: eligible -->\n\n{expected}\n\n---", forge.body)
+        # Stamped text stays on the forge PR body and is not echoed back to the model.
+        self.assertEqual(res["proposal"]["body"], body)
+        self.assertNotIn(clean_merges.TRACK_RECORD_MARKER, res["proposal"]["body"])
 
     def test_stamps_clean_merges_with_reverts(self):
         forge = _FakeForge(NO_PDB_DIFF)
         broker = _make_broker(self._tmp.name, forge, lambda repo, kind: (7, 2))
-        res = broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "## Files\n\n---\n\nFooter", "source": "platform-agent/fix", "target": "main"})
-        self.assertIn("7 merged and verified after rollout, 2 reverted", res["proposal"]["body"])
+        broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "## Files\n\n---\n\nFooter", "source": "platform-agent/fix", "target": "main"})
+        self.assertIn("7 merged and verified after rollout, 2 reverted", forge.body)
 
     def test_stamps_first_fix_pr_when_zero_prior_merges(self):
         forge = _FakeForge(NO_PDB_DIFF)
         broker = _make_broker(self._tmp.name, forge, lambda repo, kind: (0, 0, 0))
-        res = broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"})
-        self.assertIn("first `no-pdb` fix PR in this repo", res["proposal"]["body"])
+        broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"})
+        self.assertIn("no merged `no-pdb` fix PRs recorded in this repo yet", forge.body)
 
     def test_stamps_prior_recorded_when_earlier_prs_exist_but_none_clean_or_reverted(self):
         forge = _FakeForge(NO_PDB_DIFF)
         broker = _make_broker(self._tmp.name, forge, lambda repo, kind: (0, 0, 2))
-        res = broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"})
-        self.assertNotIn("first `no-pdb` fix PR", res["proposal"]["body"])
-        self.assertIn("0 merged and verified after rollout, 0 reverted (2 prior recorded)", res["proposal"]["body"])
+        broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"})
+        self.assertNotIn("no merged `no-pdb` fix PRs recorded", forge.body)
+        self.assertIn("0 merged and verified after rollout, 0 reverted (2 prior recorded)", forge.body)
 
     def test_omits_line_and_succeeds_when_store_unavailable_or_raises(self):
         for reader in (lambda repo, kind: None, mock.Mock(side_effect=RuntimeError("db down"))):
@@ -246,7 +248,7 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
                 broker = _make_broker(self._tmp.name, forge, reader)
                 res = broker.proposal_create({"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"})
                 self.assertEqual(res["proposal"]["number"], 42)
-                self.assertEqual(res["proposal"]["body"], "Adds PDB.")
+                self.assertEqual(forge.body, "Adds PDB.")
                 self.assertNotIn("proposal-update", [c[0] for c in forge.calls])
 
     def test_strips_spoofed_track_record_from_caller_body(self):
@@ -258,22 +260,23 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
                 # Non-fix PR: spoofed line is stripped and never replaced.
                 forge_other = _FakeForge(OTHER_DIFF)
                 broker_other = _make_broker(self._tmp.name, forge_other, lambda repo, kind: (12, 0))
-                res_other = broker_other.proposal_create({"repository": REPO_URL, "title": "docs", "body": spoofed, "source": "platform-agent/docs", "target": "main"})
-                self.assertEqual(res_other["proposal"]["body"], "Body.")
-                self.assertNotIn("999", res_other["proposal"]["body"])
+                broker_other.proposal_create({"repository": REPO_URL, "title": "docs", "body": spoofed, "source": "platform-agent/docs", "target": "main"})
+                self.assertEqual(forge_other.body, "Body.")
+                self.assertNotIn("999", forge_other.body)
 
                 # Fix PR: spoofed count is replaced with broker's deterministic count.
                 forge_fix = _FakeForge(NO_PDB_DIFF)
                 broker_fix = _make_broker(self._tmp.name, forge_fix, lambda repo, kind: (3, 1))
-                res_fix = broker_fix.proposal_create({"repository": REPO_URL, "title": "fix", "body": spoofed, "source": "platform-agent/fix", "target": "main"})
-                self.assertNotIn("999", res_fix["proposal"]["body"])
-                self.assertIn("3 merged and verified after rollout, 1 reverted", res_fix["proposal"]["body"])
+                broker_fix.proposal_create({"repository": REPO_URL, "title": "fix", "body": spoofed, "source": "platform-agent/fix", "target": "main"})
+                self.assertNotIn("999", forge_fix.body)
+                self.assertIn("3 merged and verified after rollout, 1 reverted", forge_fix.body)
 
     def test_proposal_update_body_restamps_track_record(self):
         forge = _FakeForge(NO_PDB_DIFF)
         broker = _make_broker(self._tmp.name, forge, lambda repo, kind: (4, 0, 4))
         res = broker.proposal_update({"repository": REPO_URL, "number": 42, "body": "Refreshed body."})
-        self.assertIn("4 merged and verified after rollout, 0 reverted", res["proposal"]["body"])
+        self.assertIn("4 merged and verified after rollout, 0 reverted", forge.body)
+        self.assertEqual(res["proposal"]["body"], "Refreshed body.")
 
     def test_bitbucket_datacenter_looks_up_proposal_web_url(self):
         bb_clone = "https://bb.example.com/scm/KEY/slug.git"
@@ -311,11 +314,11 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
         bound = vcs_broker.Binding(forge, "KEY/slug", lambda: mock.Mock(), mock.Mock())
         broker._bind = lambda payload: bound
 
-        res = broker.proposal_create(
+        broker.proposal_create(
             {"repository": bb_clone, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"}
         )
         self.assertEqual(seen, [(bb_web, "no-pdb")])
-        self.assertIn("6 merged and verified after rollout, 1 reverted", res["proposal"]["body"])
+        self.assertIn("6 merged and verified after rollout, 1 reverted", forge.body)
 
     def _run_git(self, cwd: Path, *args: str) -> str:
         res = subprocess.run(
@@ -391,7 +394,8 @@ class BrokerTrackRecordStampingTest(unittest.TestCase):
         created = broker.proposal_create(
             {"repository": REPO_URL, "title": "fix", "body": "Adds PDB.", "source": "platform-agent/fix", "target": "main"}
         )
-        self.assertIn(clean_merges.TRACK_RECORD_MARKER, created["proposal"]["body"])
+        self.assertIn(clean_merges.TRACK_RECORD_MARKER, forge.body)
+        self.assertNotIn(clean_merges.TRACK_RECORD_MARKER, created["proposal"]["body"])
 
         # After the push, the PR diff is no longer a recognized recipe.
         forge.diff = OTHER_DIFF

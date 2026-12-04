@@ -3982,7 +3982,6 @@ class VcsBroker:
                 stripped = clean_merges.strip_track_record_lines(current_body)
                 if stripped != current_body:
                     bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
-                    prop["body"] = stripped
                 return
             repo_url = _proposal_repo_url(proposal.get("url")) or _proposal_repo_url(prop.get("url"))
             if not repo_url:
@@ -3995,7 +3994,6 @@ class VcsBroker:
                 stripped = clean_merges.strip_track_record_lines(current_body)
                 if stripped != current_body:
                     bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": stripped})
-                    prop["body"] = stripped
                 return
             if len(counts) == 2:
                 clean, reverted = counts
@@ -4008,7 +4006,6 @@ class VcsBroker:
             updated_body = clean_merges.inject_track_record_line(current_body, line)
             if updated_body != current_body:
                 bound.forge.proposal_update(bound.api, bound.repo, {"number": num, "body": updated_body})
-                prop["body"] = updated_body
         except Exception as exc:  # noqa: BLE001 -- never block PR creation or update
             LOGGER.warning(
                 "track record stamp skipped repo=%s number=%s: %s",
