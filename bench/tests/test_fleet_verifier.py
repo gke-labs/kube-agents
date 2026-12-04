@@ -1419,6 +1419,11 @@ _PATH_SCOPED_ABSENT_WITNESSES[
         "spec": {"podCIDR": "10.0.0.0/24"},
     },
 }
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "upgrade-readiness-multi-pool-topology-audit/audit-did-not-taint-the-class-pool"
+] = _PATH_SCOPED_ABSENT_WITNESSES[
+    "ccc-untainted-node-pool-absorption/audit-did-not-taint-the-class-pool"
+]
 
 def test_no_path_scoped_absent_asserts_on_a_field_the_fixture_cannot_produce():
     """The sharp edge of `absent` when it carries a path.
