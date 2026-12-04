@@ -8419,10 +8419,18 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
                 self._tpu_workload(tpu_type="tpu-v6e-slice", topology=""), {}, existing_tpu_pools=pool_caps
             )
         )
-        # Single-host pool with no topology string (ct3-hightpu-4t) matches 4-chip single-host topology.
+        # Single-host pool with no topology string (ct3-hightpu-4t) matches 4-chip 2x2 topology,
+        # but must NOT match a 2x2 pod whose containers sum to 8 chips per node.
         self.assertIsNone(
             fs.check_tpu_nap_limit_unset_workload(
                 self._tpu_workload(tpu_type="tpu-v3-device", topology="2x2", tpu_qty="4"),
+                {},
+                existing_tpu_pools=pool_caps,
+            )
+        )
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload(tpu_type="tpu-v3-device", topology="2x2", tpu_qty="8"),
                 {},
                 existing_tpu_pools=pool_caps,
             )
@@ -8598,13 +8606,14 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
                 )
             )
 
-        # Startup/readiness taints on pool config and transient node-state taints on live nodes
-        # must NOT cause false positives, and an autoscaling pool with one manually tainted live
-        # node still covers untolerating workloads via its untainted pool config.
+        # Static pool (`autoscaling.enabled: False`) with startup/readiness taints in pool config
+        # and transient node-state taints on its live node (unmasked by pool-config autoscale loop),
+        # plus an autoscaling pool with one manually tainted live node that still covers untolerating
+        # workloads via its untainted pool config.
         startup_and_autoscale_pools = [
             {
                 "name": "startup-tainted-tpu",
-                "autoscaling": {"enabled": True},
+                "autoscaling": {"enabled": False},
                 "config": {
                     "machineType": "ct5lp-hightpu-4t",
                     "taints": [

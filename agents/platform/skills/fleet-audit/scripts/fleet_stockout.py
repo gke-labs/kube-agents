@@ -2775,8 +2775,9 @@ def _existing_tpu_pools(
     nodes: Sequence[dict],
     live_node_count_by_pool: dict[str, int],
 ) -> frozenset[TpuPoolCapability]:
-    """Discover existing non-ComputeClass TPU pools from live `Node` labels first,
-    then fall back to `nodePools[].config.machineType` for scaled-to-zero pools."""
+    """Discover existing non-ComputeClass TPU pools from live `Node` labels/taints
+    and from `nodePools[]` config (for autoscaling pools — live or scaled to zero —
+    and for live static pools whose TPU node labels have not appeared yet)."""
     dict_pools = [pool for pool in node_pools if isinstance(pool, dict)]
     pool_records = pool_taint_records(dict_pools) if dict_pools else {}
     pool_chips_by_name: dict[str, int | None] = {}
@@ -2885,7 +2886,12 @@ def _tpu_pool_matches_workload(
         if topology:
             if cap.topology == topology and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
                 return True
-            if not cap.topology and cap.chips_per_node is not None and req_topo_chips == cap.chips_per_node:
+            if (
+                not cap.topology
+                and cap.chips_per_node is not None
+                and req_topo_chips == cap.chips_per_node
+                and cap.chips_per_node >= pod_chips
+            ):
                 return True
         else:
             pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None

@@ -63,8 +63,9 @@ CC_CONTROL_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678._
 WRONG_SLUG_ID = "dangling-compute-class.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-tpu-unset"
 OTHER_OBJ_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-other"
 RESOURCE_LIMIT_BLOCK_RE = re.compile(r"resource_limits\s*\{([^}]*)\}", re.S)
-RESOURCE_TYPE_ATTR_RE = re.compile(r'resource_type\s*=\s*"([^"]+)"')
-MAXIMUM_ATTR_RE = re.compile(r"maximum\s*=\s*(\d+)")
+RESOURCE_TYPE_ATTR_RE = re.compile(r'^\s*resource_type\s*=\s*"([^"]+)"\s*$', re.M)
+MAXIMUM_ATTR_RE = re.compile(r"^\s*maximum\s*=\s*(\S+)\s*$", re.M)
+HCL_COMMENT_RE = re.compile(r"(?:#|//).*$")
 COMPUTE_CLASS_NAME_RE = re.compile(r'compute_class_name\s*=\s*"([^"]+)"')
 CI_LABEL_INTERP_RE = re.compile(r'\$\{local\.ci_labels\["[^"]+"\]\}')
 
@@ -76,10 +77,17 @@ def _planted_nap_limits() -> dict[str, int]:
     assert blocks, "failed to parse resource_limits blocks from main.tf"
     limits: dict[str, int] = {}
     for body in blocks:
-        rtype_match = RESOURCE_TYPE_ATTR_RE.search(body)
+        stripped = "\n".join(HCL_COMMENT_RE.sub("", line) for line in body.splitlines())
+        rtype_match = RESOURCE_TYPE_ATTR_RE.search(stripped)
         assert rtype_match is not None, f"resource_limits block missing resource_type: {body!r}"
-        max_match = MAXIMUM_ATTR_RE.search(body)
-        limits[rtype_match.group(1)] = int(max_match.group(1)) if max_match else 0
+        max_match = MAXIMUM_ATTR_RE.search(stripped)
+        if max_match is None:
+            maximum = 0
+        else:
+            raw_max = max_match.group(1)
+            assert raw_max.isdigit(), f"non-literal maximum in resource_limits block: {raw_max!r}"
+            maximum = int(raw_max)
+        limits[rtype_match.group(1)] = maximum
     assert len(limits) == len(blocks), "duplicate or unparsed resource_limits block in main.tf"
     return limits
 
