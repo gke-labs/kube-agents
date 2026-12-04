@@ -483,8 +483,8 @@ note reads the later run's id.
 
 **The agent.** The Planning Agent has no file tools; a question about an audit is delegated to the
 platform specialist, which runs in the same shell `finish` does. The `fleet-audit-reports` skill
-answers from the store through `report_query.py`, whose subcommands (`streams`, `show`, `findings`,
-`finding`, `checks`, `diff`, `runs`) each return one small JSON object. `streams` returns a row per
+answers from the store through `report_query.py`, whose agent-facing subcommands (`streams`, `show`,
+`findings`, `finding`, `checks`, `diff`, `runs`) each return one small JSON object. `streams` returns a row per
 stream and repository; the others take `--repo`, which may be omitted when the stream has published
 to exactly one. An owner directory that cannot be listed makes every per-stream answer the unreadable
 one `streams` gives, not "no record". Every answer is bounded and
@@ -516,6 +516,21 @@ unless `--include-shadow` asks for it. That flag is for the canary's comparison 
 for an answer to a person. A stream is a shadow run's when its newest envelope carries `shadow: true`,
 which is enough because a shadow run never writes to a live audit's stream. The broker's raw routes
 don't filter; a reader that goes around these two must check the key itself.
+
+`report_query.py compare` is that comparison, and `--help` does not list it. It reads one canary run,
+found by its task: the ring entry whose writer sidecar names `builtin-schedule:<stream>:<task>` and
+holds the digest of the entry's bytes. A shadow run records no run start, so a canary that died before
+`finish` leaves `latest` on an older run, and only the task tells the two apart. The canary run is
+paired with the live stream's run nearest it in time, start against start (finish against finish
+where the canary records no start), within `--window-hours`, or with the run `--against-run` names.
+A finding one run holds and the other lacks is grouped by why, using the writer's own rules
+(`published_id`, `unread_target_reason`). The other run may have withheld it pending a
+declared-intent search, declared it intended, found the check inapplicable on that cluster, skipped
+or not listed a cluster this run audited, or not run the check there. Only `missed` remains, where by
+the writer's rules the other run checked that target and found nothing. Coverage no finding shows (a
+cluster or check one run covered and the other didn't) is listed per run. A slot whose task wrote no
+entry is reported as a died run. `scripts/dev/audit_canary_compare.py` runs the comparison for each of a canary
+AgentSchedule's `recentRuns` and gives each slot a verdict.
 
 ## 7. Rejected alternatives
 

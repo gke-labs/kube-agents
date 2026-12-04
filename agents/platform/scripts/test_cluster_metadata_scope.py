@@ -570,6 +570,20 @@ class NamespaceLogClauseTest(unittest.TestCase):
     def test_the_clause_is_one_term_that_names_each_namespace_in_order(self):
         self.assertEqual(self.CLAUSE, cluster_metadata_scope.namespace_log_clause(self.NAMESPACES))
 
+    def test_a_namespace_named_with_the_time_word_leaves_the_reads_time_bound_on(self):
+        """gcloud adds no --freshness bound to a filter that holds the word
+        timestamp; the clause matches the same namespaces without it."""
+        namespaces = frozenset({"timestamp-ops", "kubeagents-system"})
+        clause = cluster_metadata_scope.namespace_log_clause(namespaces)
+        self.assertNotIn("timestamp", clause)
+        out = self.rewrite(["gcloud", "logging", "read", "severity>=ERROR"], namespaces)
+        self.assertNotIn("timestamp", out[3])
+        regex = clause.split("=~", 1)[1].split('"')[1]
+        for name in namespaces:
+            with self.subTest(name=name):
+                self.assertRegex(name, regex)
+        self.assertNotRegex("timestam-ops", regex)
+
     def test_a_filter_gets_the_clause_anded_on(self):
         out = self.rewrite(["gcloud", "logging", "read", "severity>=ERROR", "--limit=5"])
         self.assertEqual(["gcloud", "logging", "read", f"(\nseverity>=ERROR\n) AND {self.CLAUSE}", "--limit=5"], out)
