@@ -3347,8 +3347,9 @@ var (
 //     comes first on the line; "Request timed out" and "Connection error"
 //     give "api-error-timeout" and "api-error-connection".
 //
-// Anything else under error_during_execution gives "unknown" (#7966): a
-// failed turn whose detail matches no shape here still says so, rather than
+// Anything else under error_during_execution (core-agent's token, which
+// Claude Code also uses) gives "unknown" (#7966): a failed turn whose detail
+// matches no shape here still says so, rather than
 // logging no cause at all, which reads the same as a line from before the
 // cause existed. Any other token with no match gives no cause.
 func terminalCause(message string) string {

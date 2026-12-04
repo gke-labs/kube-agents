@@ -262,6 +262,9 @@ func TestTerminalCause(t *testing.T) {
 		// reason not classified here (#7966), never the text itself.
 		"reason: error_during_execution - turn: model returned no usable content": "unknown",
 		"reason: error_during_execution":                                          "unknown",
+		// Claude Code ends a turn with the same token: no API error after its
+		// heading is a miss too.
+		"reason: error_during_execution\npartial output:\nsome text": "unknown",
 		// Claude Code's error_during_execution result falls through to its shape.
 		"reason: error_during_execution\npartial output:\nAPI Error: 529 overloaded_error": "api-error-529-overloaded_error",
 		// The type word that comes first on the line wins, whatever the list order.
