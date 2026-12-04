@@ -436,6 +436,22 @@ func TestHandlerMaxInFlight(t *testing.T) {
 	if want := `outcome="throttled",resource="namespaces",status_code="429"`; !strings.Contains(scrapeMetricsText(t, metrics), want) {
 		t.Errorf("metrics lack %q", want)
 	}
+	// The held request has the one slot; the refused one took none and is counted as refused
+	// by the shared cap, beside the throttled outcome above and not as a rejection.
+	for _, want := range []string{
+		"kubeagents_kube_proxy_in_flight_slots_in_use 1\n",
+		"kubeagents_kube_proxy_in_flight_slots_capacity 1\n",
+		"kubeagents_kube_proxy_long_running_requests 0\n",
+		"kubeagents_kube_proxy_in_flight_slots_refused_total 1\n",
+		`kubeagents_kube_proxy_requests_total{dry_run="false",mode="read-only-dry-run",outcome="throttled",resource="namespaces",status_code="429",subresource="none",verb="list"} 1` + "\n",
+	} {
+		if exposition := scrapeMetricsText(t, metrics); !strings.Contains(exposition, want) {
+			t.Errorf("metrics lack %q\n%s", want, exposition)
+		}
+	}
+	if exposition := scrapeMetricsText(t, metrics); strings.Contains(exposition, rejectedRequestsTotalName+"{") {
+		t.Errorf("the shared cap's 429 was counted as a rejection:\n%s", exposition)
+	}
 	for name, path := range map[string]string{
 		"watch": "/api/v1/namespaces?watch=true",
 		"log":   "/api/v1/namespaces/default/pods/web/log",
@@ -452,6 +468,9 @@ func TestHandlerMaxInFlight(t *testing.T) {
 	release()
 	if rec := <-held; rec.Code != http.StatusOK {
 		t.Fatalf("held request: code = %d, want 200", rec.Code)
+	}
+	if want := "kubeagents_kube_proxy_in_flight_slots_in_use 0\n"; !strings.Contains(scrapeMetricsText(t, metrics), want) {
+		t.Errorf("metrics lack %q after the held request finished", want)
 	}
 	if rec := get("/api/v1/namespaces"); rec.Code != http.StatusOK {
 		t.Errorf("after the held request finished: code = %d, want 200", rec.Code)

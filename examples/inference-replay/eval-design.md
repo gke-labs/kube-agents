@@ -127,7 +127,10 @@ The rules that keep this safe:
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
-  swapped any number ending in `m`; this rule replaces that.)
+  swapped any number ending in `m`; this rule replaces that.) One exception: the age after the start
+  time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
+  becomes one token with no unit, since the start time's token already says how long ago in
+  equal or coarser steps, and an answer repeating it is not saved.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
@@ -291,9 +294,16 @@ The rules that keep this safe:
   and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
+  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
+  the hash (zones come from node labels, which stay literal, and group-to-pool links from
+  `instanceGroupUrls`). An answer that quotes a bound commit
   anywhere is served with this run's commit. One that holds a longer or shorter form of it than
   the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  A container's runtime id (`containerd://<64 hex>`, or `docker://`, `cri-o://`), new at every
+  container start, is bound the same way, numbered by first appearance so whether two reads name the
+  same container stays in the key; a runtime version (`containerd://1.7.34`), an image
+  digest and the restart count stay literal.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
@@ -335,7 +345,8 @@ inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, and the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the

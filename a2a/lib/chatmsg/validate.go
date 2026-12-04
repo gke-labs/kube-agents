@@ -260,6 +260,26 @@ func validateFold(f Fold) error {
 	return nil
 }
 
+// ButtonText is s without its Unicode format characters (category Cf: the
+// zero-width marks, the bidirectional controls, the tag block). A button's
+// label shows what a click will send, and the click arrives as the clicker's
+// own words, so nothing in either may be invisible or reorder what shows.
+// Emitters pass a label (and a reply) through it; the validator refuses what
+// it would remove.
+func ButtonText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// hasFormat reports whether s holds a character ButtonText removes.
+func hasFormat(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) >= 0
+}
+
 // validateChoices holds the choice rules, the interactive-command one
 // included: a click posts the choice's reply (or text) as the clicker's own
 // message, so one the gateway would act on as a command, on any route and
@@ -273,6 +293,9 @@ func validateChoices(choices []Choice) error {
 		if err := between(field+".text", ch.Text, buttonTextMax); err != nil {
 			return err
 		}
+		if hasFormat(ch.Text) {
+			return broke(field+".text", "holds a format character (zero-width or bidirectional control)")
+		}
 		if chattext.IsCommand(ch.Text) {
 			return broke(field+".text", "%q is a gateway command", ch.Text)
 		}
@@ -281,6 +304,9 @@ func validateChoices(choices []Choice) error {
 		}
 		if err := capped(field+".reply", ch.Reply, replyMax); err != nil {
 			return err
+		}
+		if hasFormat(ch.Reply) {
+			return broke(field+".reply", "holds a format character (zero-width or bidirectional control)")
 		}
 		if !strings.Contains(ch.Reply, ch.Text) {
 			return broke(field+".reply", "does not contain the choice's text %q", ch.Text)
@@ -300,6 +326,9 @@ func validateLinks(links []Link) error {
 		field := fmt.Sprintf("links[%d]", i)
 		if err := between(field+".text", link.Text, buttonTextMax); err != nil {
 			return err
+		}
+		if hasFormat(link.Text) {
+			return broke(field+".text", "holds a format character (zero-width or bidirectional control)")
 		}
 		host, err := urlHost(link.URL)
 		if err != nil {

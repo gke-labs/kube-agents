@@ -96,7 +96,9 @@ gcloud beta compute advice capacity-history --project=<project> --region=<region
 # `--instance-selection-machine-types` and `--size`:
 gcloud beta compute advice capacity --project=<project> --region=<region> --provisioning-model=SPOT --size=1 --instance-selection-machine-types="g2-standard-4,n4-standard-4,c3-standard-4" --target-distribution-shape=any --format=json
 
-# 5. Autoscaler Visibility Logs (Stage 1 Triage Query)
+# 5. Autoscaler Visibility Logs (Stage 1 Triage Query). For a cluster whose name holds the
+# word timestamp, put timestamp>="<now less 24 hours>" AND (...) around the filter: gcloud adds
+# no --freshness bound to a filter that holds the word.
 gcloud logging read 'log_id("container.googleapis.com/cluster-autoscaler-visibility") AND resource.labels.cluster_name="<cluster>" AND resource.labels.location="<location>" AND (jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg:*)' --project=<project> --freshness=24h --limit=1000 --format=json  # both schemas; see §3.11
 ```
 
@@ -262,7 +264,7 @@ Each `project/<project-id>` entry is covered on the same terms. `gcloud compute 
 #### 3.11 Autoscaler out-of-resources leading indicators (`autoscaler-out-of-resources`)
 
 - **Reference:** `/opt/data/profiles/platform/skills/gke-compute-classes/references/compute-class-debug.md`
-- **Command:** run by the §3 collector — `gcloud logging read 'log_id("container.googleapis.com/cluster-autoscaler-visibility") AND resource.labels.cluster_name="<cluster>" AND resource.labels.location="<location>" AND (jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg:*)' --project=<project> --freshness=24h --limit=1000 --format=json`. JSON rather than the `value(...)` projection: a stockout is written under **two** schemas, and that projection reads only one of them. `jsonPayload.resultInfo.results[].errorMsg` is a scale-up that was attempted and failed, carrying the affected instance group in `parameters[0]`; `jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups[].napFailureReasons[]` is the node-auto-provisioning side, which never gets as far as an attempt.
+- **Command:** run by the §3 collector — `gcloud logging read 'log_id("container.googleapis.com/cluster-autoscaler-visibility") AND resource.labels.cluster_name="<cluster>" AND resource.labels.location="<location>" AND (jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg:*)' --project=<project> --freshness=24h --limit=1000 --format=json`. JSON rather than the `value(...)` projection: a stockout is written under **two** schemas, and that projection reads only one of them. `jsonPayload.resultInfo.results[].errorMsg` is a scale-up that was attempted and failed, carrying the affected instance group in `parameters[0]`; `jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups[].napFailureReasons[]` is the node-auto-provisioning side, which never gets as far as an attempt. When the cluster's name holds the word `timestamp`, the collector writes the 24-hour bound into the filter itself, `timestamp>="<now less 24 hours>" AND (<filter>)`, because `gcloud` adds no `--freshness` bound to a filter that holds the word.
 - **Flag when:** Cluster autoscaler visibility logs emit `scale.up.error.out.of.resources`, `scale.up.error.quota.exceeded`, or `scale.up.error.ip.space.exhausted` within the past 24 hours, indicating that scale-up attempts failed before fallback recovery. One finding per distinct message id, not per log entry: a wedged cluster emits the same id every autoscaler tick and the remediation below branches on the id.
 - **Do NOT flag:** Clusters with clean autoscaler visibility logs over 24h.
 - **Severity:** `critical`.

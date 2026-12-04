@@ -600,7 +600,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.6
+    tag: v1.108.18
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -913,7 +913,7 @@ hindsight:
     # this tag — the pg15 line among them. Read them there before changing it.
     image:
       repository: docker.io/pgvector/pgvector
-      tag: "0.8.7-pg15@sha256:88164492558c9773a1e17a8305abaca7863e05b3d8bbcdb792774890a2047e06"
+      tag: "0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638"
       pullPolicy: IfNotPresent
     # Ephemeral storage is the run and tmp emptyDirs' sizeLimits (64Mi and 1Gi,
     # templates/hindsight.yaml) plus 64Mi for the container's logs; the limit
@@ -1942,12 +1942,13 @@ platformAgent:
       serviceAccountEmail: ""
     # Omit core `secrets` (`get`, `list`, `watch`) from the reader ClusterRole
     # (`kubeagents:minimal:<ns>:<name>`).
-    # - `null` (unset): new installs grant `secrets` read access (`<name>-kube-proxy`
-    #   strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-    #   Existing installs keep the `secrets` permission their ClusterRole already holds.
+    # - `null` (unset): new installs omit `secrets`. Existing installs keep the
+    #   `secrets` permission their ClusterRole already holds; one whose ClusterRole
+    #   was deleted or renamed is treated as new.
     # - `true`: omit `secrets` from the reader ClusterRole.
-    # - `false`: grant `secrets` on the reader ClusterRole, including on upgraded
-    #   existing installs.
+    # - `false`: grant `secrets` on the reader ClusterRole, on new and existing
+    #   installs (`<name>-kube-proxy` strips secret payloads from every response
+    #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly
@@ -2290,8 +2291,11 @@ platformAgent:
       # When empty and allowAllUsers is false, interactions are rejected.
       allowedUsers: []
       # Set to true to allow every sender in a conversation of the tenant to interact with the bot.
-      # The check is on the conversation's tenant, not each sender's: in a shared channel or a
-      # group chat a member of another organization is admitted too.
+      # Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+      # channel or a group chat is refused. A guest account of the install's tenant is served, and an
+      # Entra object ID listed in allowedUsers admits one outside person.
+      # On the hermes backend the check is on the conversation's tenant, not each sender's: there
+      # a member of another organization is admitted too.
       allowAllUsers: false
       # Default conversation ID / channel for asynchronous alerts and reports.
       homeChannel: ""
@@ -2574,3 +2578,42 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # Profiles of your own, one AgentProfile per entry. name is the profile's
+  # name, its address on the bus. An entry sets what the cluster profile above
+  # lets you set, plus parameters; only name, description and persona.image
+  # are required, and the rest defaults as shown. persona.image is your
+  # image's full reference, with a tag or a digest (a bare repository is
+  # refused), used as written: global.imageRegistry does not rewrite it.
+  # parameters repeats the list the persona image declares, in its order:
+  # the design has the worker refuse a task when the profile's list and the
+  # persona's differ, and nothing checks a custom profile's list for you.
+  # A name is a lowercase DNS label of at most 44 characters, and not one of
+  # tse, cluster, fleet-audit, platform or session. Off unless
+  # platformAgent.enabled, like the built-ins.
+  #
+  #   custom:
+  #     - name: finops
+  #       description: Answers cost questions from billing and usage data.
+  #       persona:
+  #         image: registry.example/personas/finops:1.0
+  #       harness:
+  #         image:
+  #           repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+  #           tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+  #         model: model-default
+  #         maxTurns: 90
+  #       allowedTiers:
+  #         - read
+  #       parameters: []
+  #       lifecycle:
+  #         activeDeadlineSeconds: 1800
+  #         ttlSecondsAfterFinished: 600
+  #       concurrency: 1
+  #       resources:
+  #         requests:
+  #           cpu: 250m
+  #           memory: 512Mi
+  #         limits:
+  #           cpu: "1"
+  #           memory: 2Gi
+  custom: []
