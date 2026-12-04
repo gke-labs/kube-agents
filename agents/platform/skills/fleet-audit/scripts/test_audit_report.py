@@ -36956,7 +36956,7 @@ class TestShadowRun(BaseTestCase):
         self.assertTrue(record[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
         audit_report.release_in_flight(AUDIT)
         self.start(audit_report.STORE_ONLY_FLAG)
-        self.assertFalse(audit_report.read_run_record(AUDIT)[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, audit_report.read_run_record(AUDIT))
 
     def test_a_live_start_refuses_a_delegated_search(self):
         # A live run's search is the harness's own; skipping it would withhold

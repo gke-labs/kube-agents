@@ -21090,8 +21090,9 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             else []
         ),
         # `start --search-delegated` (#7950): the search is another task's,
-        # and its result is joined from the report store.
-        RUN_RECORD_SEARCH_DELEGATED_KEY: data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True,
+        # and its result is joined from the report store. Present only then,
+        # so every other run's record reads as it did.
+        **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True else {}),
     }
 
 
