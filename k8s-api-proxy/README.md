@@ -13,7 +13,7 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 flags, environment variables and lifecycle.
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
-that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, or `AudienceCallers`), from a username in that audience's allowlist, and caches each acceptance or refusal for ten seconds by default. The audiences should
+that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each acceptance or refusal for ten seconds by default. The audiences should
 be ones the API server does not accept, so a token sent to the proxy cannot be used against the API
 server directly; the operator picks them. A review that fails is a 503 rather than a 401. It also
 holds each request to the pod its token was issued to (`podbinding.go`): the TokenReview names the pod
@@ -395,6 +395,19 @@ caller that another audience already admits; and a non-empty map when `--auth-mo
 `token-review`. Each is an `*AudienceCallersError`, so an embedder that fills the map from settings
 of its own can find it with `errors.As` and name those settings. An empty map changes nothing.
 
+`Options.ReloadableAudienceCallers` maps a TokenReview audience to a `tokenreview.CallerSet` whose
+members may change while the server runs, such as a `tokenreview.CallerList` an embedder refills
+from a file it watches. Every request is checked against the set as it is at that moment, so a
+caller added to the set is admitted from its next request and a caller taken off it is refused from
+its next request, with no restart. The token review cache keeps reviews, not admissions, so it
+doesn't delay either change. The audiences themselves are fixed at startup and follow the
+`Options.AudienceCallers` rules: one audience name per key, none the server or
+`Options.AudienceCallers` already accepts, a non-nil set, and `token-review` in `--auth-mode`.
+Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
+that a caller is admitted for one audience is checked on every request instead of at startup: a
+caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
+reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
 program that serves the handler itself and for an embedder's tests of its `Options`. With `mtls`
@@ -720,6 +733,6 @@ go get github.com/gke-labs/kube-agents/k8s-api-proxy@latest  # or @vX.Y.Z
 
 The module is v0: `Config`, `Policy` and its modes, `CallerAuthenticator`, `CallerIdentity`,
 `AuthorizeAttributes`, `AuthorizeError`, `CallerLimits`, `UpstreamTransport`, `AuditSink`, `CacheStore`,
-`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError` and `pkg/mtlsauth` may change in any release. The version moves with every
+`AuditEvent`, `ValidateCallerHeaderNames`, `proxyserver.Run`, `proxyserver.NewHandler`, `proxyserver.Options`, `proxyserver.AudienceCallersError`, `tokenreview.CallerSet`, `tokenreview.CallerList` and `pkg/mtlsauth` may change in any release. The version moves with every
 kube-agents release, whether or not this module changed; a release at `1.0.0` or later tags no
 module until the module's own versioning is decided.

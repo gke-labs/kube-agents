@@ -166,6 +166,9 @@ func validateAuthFlags(cfg proxyConfig, modes []string) error {
 	if len(cfg.embedder.AudienceCallers) > 0 {
 		return audienceCallersErrorf("Options.AudienceCallers requires %q in --%s", authModeTokenReview, authModeFlag)
 	}
+	if len(cfg.embedder.ReloadableAudienceCallers) > 0 {
+		return audienceCallersErrorf("Options.ReloadableAudienceCallers requires %q in --%s", authModeTokenReview, authModeFlag)
+	}
 	return nil
 }
 
