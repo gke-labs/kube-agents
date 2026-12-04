@@ -1041,8 +1041,9 @@ and the conversation's later turns go to it (Stream, below). The gateway spawns 
 no pod can take the turn: none is live (the first turn, after a reap or an eviction, after the pod
 died), the pod was spawned without the flag (an older gateway's, which exits after one task, or a
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
-never started, its lifetime has no room left for a whole task, or the read that checks all this
-fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+never started, its lifetime has no room left for a whole task, it runs another harness than the
+gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
+`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
