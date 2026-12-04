@@ -214,17 +214,22 @@ type AgentScheduleSpec struct {
 	// +optional
 	StartingDeadlineSeconds *int64 `json:"startingDeadlineSeconds,omitempty"`
 
-	// ActiveDeadlineSeconds bounds a run. Past it, plus a grace, a run that
-	// never reported a terminal is recorded Lost and the schedule moves on.
-	// Unset, it is the profile's lifecycle.activeDeadlineSeconds, the
-	// ceiling its Job runs under.
+	// ActiveDeadlineSeconds is a deadline for each run that isn't applied
+	// yet: the gateway validates it and doesn't pass it to the run, so a run
+	// is bounded by the profile's lifecycle.activeDeadlineSeconds, the
+	// ceiling its Job runs under, and a run that reported no terminal past
+	// that, plus a grace, is recorded Lost. A value other than the profile's
+	// is noted on the Accepted condition. Set a helper script's own bound
+	// with the profile's spec.scripts[].timeoutSeconds.
 	// +kubebuilder:validation:Minimum=60
 	// +kubebuilder:validation:Maximum=86400
 	// +optional
 	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 
-	// MaxTurns caps the run's model turns. A script run takes none: set it
-	// only with prompt.
+	// MaxTurns is a cap on the run's model turns that isn't applied yet: the
+	// gateway validates it and doesn't pass it to the run, so a run has the
+	// profile's, and a set value is noted on the Accepted condition. A
+	// script run takes none: set it only with prompt.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional

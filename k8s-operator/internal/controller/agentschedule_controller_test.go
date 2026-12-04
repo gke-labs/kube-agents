@@ -132,6 +132,9 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	}
 	profile := testAgentProfile("kubeagents-system", "fleet-audit", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.AllowedTiers = profileTiers
+		// The run deadline the dispatcher applies, equal to the fixture
+		// schedule's own, so the deadline tests read either way (#8276).
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 3600
 	})
 	sched := &agentv1alpha1.AgentSchedule{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1179,6 +1182,101 @@ func TestAgentScheduleTheRunDeadlineDefaultsToTheProfiles(t *testing.T) {
 	f.at(t, hourAt(8, 6))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
+	}
+}
+
+// setProfileDeadline sets the fixture profile's lifecycle.activeDeadlineSeconds.
+func (f *scheduleFixture) setProfileDeadline(t *testing.T, seconds int64) {
+	t.Helper()
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Lifecycle.ActiveDeadlineSeconds = seconds
+	if err := f.c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A schedule's own deadline shorter than its profile's doesn't end the run
+// (the dispatcher applies the profile's, #8276), so the run isn't recorded
+// Lost while it can still be running: Forbid holds.
+func TestAgentScheduleAShorterScheduleDeadlineDoesNotLoseARunTheProfileStillAllows(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = ptr.To[int64](600)
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(7, 10))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost at 70 minutes under a profile that allows two hours")
+	}
+	f.at(t, hourAt(8, 6))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
+	}
+}
+
+// A schedule's own deadline longer than its profile's doesn't keep the run
+// alive: the run is recorded Lost past the profile's deadline, when the
+// dispatcher has ended it.
+func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = ptr.To[int64](7200)
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 30))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the profile's deadline")
+	}
+	f.at(t, hourAt(6, 36))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's 30 minutes plus grace", s.Status)
+	}
+}
+
+// The Accepted condition says when a schedule's deadline or turn cap isn't
+// what its runs get, and says nothing when it is.
+func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) {
+	cases := []struct {
+		name     string
+		deadline *int64
+		turns    *int32
+		want     []string
+		notWant  []string
+	}{
+		{name: "equal", deadline: ptr.To[int64](3600), notWant: []string{"not applied"}},
+		{name: "unset", notWant: []string{"not applied"}},
+		{name: "differs", deadline: ptr.To[int64](900), want: []string{"spec.activeDeadlineSeconds 900 is not applied", "profile's 3600"}},
+		{name: "turns", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), want: []string{"spec.maxTurns 50 is not applied"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				s.Spec.ActiveDeadlineSeconds = tc.deadline
+				s.Spec.MaxTurns = tc.turns
+			})
+			f.at(t, hourAt(0, 45))
+			cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if cond == nil || cond.Status != metav1.ConditionTrue {
+				t.Fatalf("Accepted = %+v; want True (a note, not a refusal)", cond)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(cond.Message, w) {
+					t.Errorf("message %q lacks %q", cond.Message, w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(cond.Message, w) {
+					t.Errorf("message %q has %q", cond.Message, w)
+				}
+			}
+		})
 	}
 }
 

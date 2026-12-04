@@ -535,11 +535,36 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	default:
 		cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 		cond.Message = "the schedule parses and its profile allows the unattended tier"
-		pass.activeDeadline = durationOr(sched.Spec.ActiveDeadlineSeconds,
-			durationOr(&profile.Spec.Lifecycle.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline))
+		// The run is bounded by the profile's deadline: the dispatcher sizes
+		// the Job and the task's deadline from it and never sees the
+		// schedule's own (#8276). A script run's spec.scripts[].timeoutSeconds
+		// ends the script sooner, but the task still has the profile's
+		// deadline, so a run is recorded Lost only past that.
+		pass.activeDeadline = durationOr(&profile.Spec.Lifecycle.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline)
+		cond.Message += unappliedRunLimits(sched, pass.activeDeadline)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
+}
+
+// unappliedRunLimits is the note an accepted schedule's condition carries for
+// a run limit it sets that its runs don't get: spec.activeDeadlineSeconds
+// other than the profile's applied deadline, and spec.maxTurns. The gateway
+// validates both and passes neither to the run (#8276), so the run has the
+// profile's. Said, not refused: refusing would stop a schedule that runs
+// today, and the run is the same either way.
+func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration) string {
+	var notes []string
+	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
+		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
+	}
+	if t := sched.Spec.MaxTurns; t != nil {
+		notes = append(notes, fmt.Sprintf("spec.maxTurns %d is not applied: runs have the profile's", *t))
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(notes, "; ")
 }
 
 // fire is the slot logic. Each claim is written to status before its
@@ -677,7 +702,11 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	}
 	deadline := pass.activeDeadline
 	if deadline <= 0 {
-		deadline = durationOr(sched.Spec.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline)
+		// accept sets the profile's deadline on every schedule it accepts,
+		// and only an accepted schedule's run is tracked, so this is a
+		// floor, not a path: the default, never the schedule's own, which
+		// the run doesn't get (#8276).
+		deadline = agentScheduleDefaultActiveDeadline
 	}
 	switch {
 	case state.Found && state.Terminal:
