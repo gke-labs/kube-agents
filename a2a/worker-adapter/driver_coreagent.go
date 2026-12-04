@@ -12,6 +12,14 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
+const (
+	// coreAgentSkillTool is the tool core-agent loads a skill with (ADK's
+	// skilltoolset, one of toolgrant.CoreAgentSkillTools), and
+	// coreAgentSkillInputKey the key of its input that names the skill.
+	coreAgentSkillTool     = "load_skill"
+	coreAgentSkillInputKey = "name"
+)
+
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
 // the worker's core-agent runner, one process per turn. The turn's input is
 // one coreagentwire.Envelope on stdin, which carries the tool policy and MCP
@@ -56,6 +64,17 @@ func newCoreAgentDriver() coreAgentDriver {
 
 // coreAgentErrorToken is a failed turn's reason token.
 const coreAgentErrorToken = "error_during_execution" // #nosec G101 -- a failure reason token, not a credential
+
+// coreAgentSkillName is the skill a load_skill call's input names, or ""
+// when the input names none as a string.
+func coreAgentSkillName(input json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	var name string
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[coreAgentSkillInputKey], &name) != nil {
+		return ""
+	}
+	return name
+}
 
 func (coreAgentDriver) Harness() persona.Harness { return persona.CoreAgent }
 
@@ -239,9 +258,13 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 	case coreagentwire.TypeText:
 		return []Event{{Kind: EventProgress, Text: ln.Text}}, nil
 	case coreagentwire.TypeToolCall:
-		return []Event{{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}}, nil
+		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
+		if ln.Tool == coreAgentSkillTool {
+			ev.SkillCall, ev.Skill = true, coreAgentSkillName(ln.Input)
+		}
+		return []Event{ev}, nil
 	case coreagentwire.TypeToolResult:
-		ev := Event{Kind: EventToolResult, Tool: ln.Tool, Text: ln.Text, Failed: ln.Failed}
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed}
 		if ln.Text != "" {
 			// The tool's function response for the answer's scrub, never
 			// published. As core-agent returns it, a JSON object, it goes in
