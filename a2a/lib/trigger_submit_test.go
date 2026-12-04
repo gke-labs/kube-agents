@@ -205,6 +205,18 @@ func TestTheOperatorsTriggerSubmissionIsALibTriggerSubmit(t *testing.T) {
 	}
 }
 
+// The operator's user-schedule submission (#5624) passes the gateway's
+// check as a user schedule's, creator and all.
+func TestTheOperatorsUserScheduleSubmissionIsALibTriggerSubmit(t *testing.T) {
+	s := readOperatorTriggerSubmit(t, "testdata/rendered-trigger-submit-user.json")
+	if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err != nil {
+		t.Fatalf("the operator's user-schedule submission fails the gateway's check: %v", err)
+	}
+	if s.Trigger.Origin != TriggerOriginUser || s.Creator == nil || s.Creator.Backend != "gchat" {
+		t.Fatalf("trigger %+v creator %+v", s.Trigger, s.Creator)
+	}
+}
+
 // An operator rolled back past spec.script reads a script schedule with no
 // prompt and no script (its types have no such field), and sends an empty
 // prompt with no script: the gateway refuses that, so the rollback never runs

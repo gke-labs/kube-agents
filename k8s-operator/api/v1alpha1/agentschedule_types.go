@@ -260,6 +260,10 @@ type AgentScheduleSkipCounts struct {
 	GatewayUnavailable int64 `json:"gatewayUnavailable"`
 	// RateLimited: the gateway refused the run under the trigger's cap.
 	RateLimited int64 `json:"rateLimited"`
+	// CreatorUnauthorized: the gateway refused a user schedule's run because
+	// its creator no longer has an identity the install accepts.
+	// +optional
+	CreatorUnauthorized int64 `json:"creatorUnauthorized,omitempty"`
 }
 
 // AgentScheduleRun is one run in the recent-runs ring.

@@ -423,6 +423,12 @@ spec:
                       description: "AlreadyRunning: the last run was still going (Forbid)."
                       format: int64
                       type: integer
+                    creatorUnauthorized:
+                      description: |-
+                        CreatorUnauthorized: the gateway refused a user schedule's run because
+                        its creator no longer has an identity the install accepts.
+                      format: int64
+                      type: integer
                     gatewayUnavailable:
                       description: |-
                         GatewayUnavailable: the gateway did not accept the run within the

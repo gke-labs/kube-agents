@@ -654,6 +654,27 @@ func TestAgentScheduleARateLimitedSlotIsCountedNotRetried(t *testing.T) {
 	}
 }
 
+// A creator the install no longer accepts (#5624) is counted on its own and
+// shown on the Submitted condition, and the slot is dropped, not retried; no
+// other counter moves.
+func TestAgentScheduleACreatorUnauthorizedSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the schedule's creator no longer has an identity this install accepts", ErrScheduleCreatorUnauthorized)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.CreatorUnauthorized != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	if c := s.Status.SkipCounts; c.RateLimited != 0 || c.GatewayUnavailable != 0 || c.MissedWindow != 0 {
+		t.Errorf("another counter moved: %+v", c)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "creator") {
+		t.Errorf("Submitted = %+v, want False naming the creator", cond)
+	}
+}
+
 // A run that ends with no final delivery yet is asked about once on the pass
 // that settles it, not a second time for its delivery on the same pass: that
 // answer was just read. The next pass asks for the delivery.

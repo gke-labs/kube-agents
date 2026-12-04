@@ -29,6 +29,62 @@ const triggerSubmitFixturePath = "../../../a2a/lib/testdata/rendered-trigger-sub
 // script run.
 const triggerSubmitScriptFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-script.json"
 
+// triggerSubmitUserFixturePath is the same for a user schedule's run
+// (#5624), which names its creator.
+const triggerSubmitUserFixturePath = "../../../a2a/lib/testdata/rendered-trigger-submit-user.json"
+
+// userSubmission is a user schedule's run: no builtin origin, the operator's
+// trigger name, and a creator in the gateway's form.
+func userSubmission() ScheduleSubmission {
+	sched := submitterSchedule()
+	sched.Name = "morning-check"
+	sched.Annotations = map[string]string{
+		agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "gchat",
+		agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: "hmac:0123456789abcdef0123456789abcdef",
+	}
+	return ScheduleSubmission{
+		IdempotencyKey: "schedule/kubeagents-system/morning-check/1763100000",
+		TriggerName:    "schedule/morning-check",
+		Origin:         agentv1alpha1.AgentScheduleOriginUser,
+		SlotTime:       time.Unix(1763100000, 0),
+		Schedule:       sched,
+	}
+}
+
+// TestTheUserTriggerSubmitFixtureIsWhatTheOperatorSends writes the bytes the
+// operator sends for a user schedule's run, for a2a/lib to decode strictly
+// and validate as a user schedule's submission.
+func TestTheUserTriggerSubmitFixtureIsWhatTheOperatorSends(t *testing.T) {
+	body, err := json.MarshalIndent(triggerSubmitFor(userSubmission()), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkFixture(t, triggerSubmitUserFixturePath, string(body)+"\n")
+}
+
+// A user schedule's submission names its creator from the annotations, and a
+// built-in one's names none; nor does a user schedule with no creator in the
+// gateway's form, which the reconciler never submits.
+func TestOnlyAUserSchedulesSubmissionNamesItsCreator(t *testing.T) {
+	w := triggerSubmitFor(userSubmission())
+	if w.Creator == nil || *w.Creator != (triggerCreatorWire{Backend: "gchat", Subject: "hmac:0123456789abcdef0123456789abcdef"}) {
+		t.Fatalf("a user schedule's creator = %+v", w.Creator)
+	}
+	if w.Trigger.Origin != agentv1alpha1.AgentScheduleOriginUser || w.Trigger.Stream != "" {
+		t.Errorf("a user schedule's trigger = %+v", w.Trigger)
+	}
+	builtin := userSubmission()
+	builtin.Origin = agentv1alpha1.AgentScheduleOriginBuiltin
+	if got := triggerSubmitFor(builtin).Creator; got != nil {
+		t.Errorf("a built-in schedule's submission names creator %+v", got)
+	}
+	bad := userSubmission()
+	bad.Schedule.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U012ABC"
+	if got := triggerSubmitFor(bad).Creator; got != nil {
+		t.Errorf("a malformed creator was sent: %+v", got)
+	}
+}
+
 // scriptSubmission is submitterSubmission's schedule turned into a script
 // run: a script in place of its prompt, and no skills or maxTurns, which
 // shape a model run (the CRD refuses them beside a script).
@@ -206,6 +262,7 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 		{"rate limited", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "rate_limited"}}, ErrScheduleRateLimited, ""},
 		{"unavailable", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "unavailable"}}, ErrScheduleGatewayUnavailable, ""},
 		{"invalid", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "invalid"}}, errTriggerRefused, ""},
+		{"creator unauthorized", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "creator_unauthorized"}}, ErrScheduleCreatorUnauthorized, ""},
 		{"no task id", triggerSubmitReplyWire{}, ErrScheduleGatewayUnavailable, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -138,6 +138,12 @@ var ErrScheduleGatewayUnavailable = errors.New("the gateway did not accept the s
 // cap: the slot is counted and dropped, never retried.
 var ErrScheduleRateLimited = errors.New("the gateway refused the submission under the trigger's rate cap")
 
+// ErrScheduleCreatorUnauthorized is the gateway refusing a user schedule's
+// run because its creator no longer has an identity the install accepts
+// (#5624): the slot is counted and dropped, never retried, and nothing falls
+// back to another tier.
+var ErrScheduleCreatorUnauthorized = errors.New("the gateway refused the run: its creator no longer has an identity this install accepts")
+
 // runReasonShape is the CRD's pattern for a run's Reason, the gateway's own
 // token alphabet (reasonToken: letters, digits, '.', '_', '-'). The gateway sends
 // only tokens from its reason tables, all of this shape
@@ -193,13 +199,14 @@ type ScheduleTaskStopper interface {
 
 // The skip reasons and run outcomes the metrics carry.
 const (
-	agentScheduleSkipSuspended          = "suspended"
-	agentScheduleSkipAlreadyRunning     = "already_running"
-	agentScheduleSkipMissedWindow       = "missed_window"
-	agentScheduleSkipGatewayUnavailable = "gateway_unavailable"
-	agentScheduleSkipRateLimited        = "rate_limited"
-	agentScheduleSkipRefused            = "refused"
-	agentScheduleRunSubmitted           = "submitted"
+	agentScheduleSkipSuspended           = "suspended"
+	agentScheduleSkipAlreadyRunning      = "already_running"
+	agentScheduleSkipMissedWindow        = "missed_window"
+	agentScheduleSkipGatewayUnavailable  = "gateway_unavailable"
+	agentScheduleSkipRateLimited         = "rate_limited"
+	agentScheduleSkipRefused             = "refused"
+	agentScheduleSkipCreatorUnauthorized = "creator_unauthorized"
+	agentScheduleRunSubmitted            = "submitted"
 )
 
 var (
@@ -876,6 +883,17 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		return false, nil
 	case errors.Is(err, ErrScheduleRateLimited):
 		r.skip(pass, sched, agentScheduleSkipRateLimited, &st.SkipCounts.RateLimited)
+		r.dropPending(sched, cronSched, now)
+		return false, nil
+	case errors.Is(err, ErrScheduleCreatorUnauthorized):
+		// Counted apart from the other refusals, and shown on the
+		// condition: the schedule stays as it is, and its next slot asks
+		// again, since an administrator can list the creator again.
+		r.skip(pass, sched, agentScheduleSkipCreatorUnauthorized, &st.SkipCounts.CreatorUnauthorized)
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
+			Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
+			Reason: agentScheduleReasonGatewayRefused, Message: agentScheduleRefusalMessage(err), ObservedGeneration: sched.Generation,
+		})
 		r.dropPending(sched, cronSched, now)
 		return false, nil
 	case errors.Is(err, errTriggerRefused):
