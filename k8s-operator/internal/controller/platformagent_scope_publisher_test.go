@@ -728,31 +728,66 @@ func TestTheFirstPublisherJobWaitsForTheBrokerToConferTheRole(t *testing.T) {
 	}
 }
 
-// A current document keeps its reading while the broker rolls; only a missing
-// or stale one reads ScopeBrokerNotReady, and a ready broker changes nothing.
+// A current document keeps its reading while the broker rolls; a stale one,
+// one for an earlier membership, or none at all reads ScopeBrokerNotReady; a
+// document that's there but unreadable keeps its Missing reading; a ready
+// broker (or a running Job) changes nothing.
 func TestScopeBrokerWaitConditionOnlyReplacesAnAbsentDocument(t *testing.T) {
 	agent := scopePublisherAgent()
 	for _, tc := range []struct {
-		reason string
-		ready  bool
-		want   string
+		reason      string
+		ready       bool
+		hasDocument bool
+		want        string
 	}{
-		{"Resolved", false, "Resolved"},
-		{"HashMismatch", false, "HashMismatch"},
-		{"Error", false, "Error"},
-		{"Missing", false, "ScopeBrokerNotReady"},
-		{"Stale", false, "ScopeBrokerNotReady"},
-		{"Missing", true, "Missing"},
-		{"Stale", true, "Stale"},
+		{"Resolved", false, true, "Resolved"},
+		{"Error", false, true, "Error"},
+		{"TooLarge", false, true, "TooLarge"},
+		{"HashMismatch", false, true, "ScopeBrokerNotReady"},
+		{"Stale", false, true, "ScopeBrokerNotReady"},
+		{"Missing", false, false, "ScopeBrokerNotReady"},
+		{"Missing", false, true, "Missing"},
+		{"Missing", true, false, "Missing"},
+		{"Stale", true, true, "Stale"},
 	} {
 		in := metav1.Condition{Type: scopeResolvedConditionType, Status: metav1.ConditionFalse, Reason: tc.reason}
-		got := scopeBrokerWaitCondition(agent, in, tc.ready, "1 of 2 replicas updated")
+		got := scopeBrokerWaitCondition(agent, in, tc.ready, tc.hasDocument, "1 of 2 replicas updated")
 		if got.Reason != tc.want {
-			t.Errorf("%s, broker ready %v: reason %s, want %s", tc.reason, tc.ready, got.Reason, tc.want)
+			t.Errorf("%s, broker ready %v, document %v: reason %s, want %s", tc.reason, tc.ready, tc.hasDocument, got.Reason, tc.want)
 		}
 		if got.Reason == "ScopeBrokerNotReady" && (got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "1 of 2 replicas updated")) {
 			t.Errorf("%s: %+v, want False naming the replica counts", tc.reason, got)
 		}
+	}
+}
+
+// A due Job waits for the broker only while there's no current document: a
+// broker rollout (a stuck surge pod included) holds no Job once the role is
+// served, which a current document shows.
+func TestScopeBrokerHoldsAJobOnlyWithoutACurrentDocument(t *testing.T) {
+	for _, tc := range []struct {
+		ready, current, holds bool
+	}{
+		{false, false, true},
+		{false, true, false},
+		{true, false, false},
+		{true, true, false},
+	} {
+		if got := scopeBrokerHoldsJob(tc.ready, tc.current); got != tc.holds {
+			t.Errorf("broker ready %v, document current %v: holds %v, want %v", tc.ready, tc.current, got, tc.holds)
+		}
+	}
+}
+
+// The caller match tolerates spaces around the list's entries.
+func TestScopeBrokerServesPublisherTrimsTheCallerList(t *testing.T) {
+	agent := scopePublisherAgent()
+	dep := scopeBrokerDeployment(agent, true, false)
+	dep.Spec.Template.Spec.Containers[0].Env = append(dep.Spec.Template.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: credentialProxyScopeCallersEnvVar, Value: "system:serviceaccount:x:y, " + scopePublisherBrokerCaller(agent)})
+	r, _ := scopePublisherReconcilerWithout(t, agent, dep)
+	if ready, why := r.scopeBrokerServesPublisher(context.Background(), agent); !ready {
+		t.Errorf("not serving: %s", why)
 	}
 }
 
