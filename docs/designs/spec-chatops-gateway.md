@@ -1622,7 +1622,8 @@ not be silent about it.
   `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
   child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
   when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
-  the executor's as published, which is what the room was posted, and are bounded like an entry;
+  the executor's as published, so what a child returned rather than what the room was shown, and
+  are bounded like an entry;
   the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes

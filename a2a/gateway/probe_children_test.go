@@ -64,6 +64,23 @@ func TestChainUsageListsAnUnreadableChildAsUnread(t *testing.T) {
 	if !partial || !slices.Equal(kids, want) {
 		t.Fatalf("chainUsage on unreachable streams: partial %v, children %+v; want partial and %+v", partial, kids, want)
 	}
+	// A root that delegated nothing lists [] (the field present, empty),
+	// not nil, which a harness would read as a door older than the field.
+	alone := &SessionRecord{Key: "inject:eval/alone", Tasks: []TaskRef{{ID: "root", Addressee: "pod-a"}}}
+	if _, _, _, kids := r.g.chainUsage(ctx, alone, "root", "root", nil); kids == nil || len(kids) != 0 {
+		t.Errorf("chainUsage of a root with no children lists %#v; want an empty, non-nil list", kids)
+	}
+	// The link the probe already folded (read) is not read again: its fold
+	// is the child's, so a chain read that follows to a child (the active
+	// task, or a chain that ended on one) lists it from that fold, though
+	// every other stream is out of reach here.
+	childFold := &lib.Task{State: lib.StateCompleted, Final: true,
+		Artifacts: []lib.Artifact{{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "fleet is green"}}}}}
+	_, _, _, kids = r.g.chainUsage(ctx, rec, "root", "kid-1", childFold)
+	wantRead := []ChildState{{TaskID: "kid-1", Addressee: "platform", State: lib.StateCompleted, Final: true, Result: "fleet is green"}}
+	if !slices.Equal(kids, wantRead) {
+		t.Errorf("chainUsage reading the child as the probe's own fold lists %+v; want %+v", kids, wantRead)
+	}
 	for _, id := range []string{"kid-1", "wake-1"} {
 		if _, _, _, kids := r.g.chainUsage(ctx, rec, id, id, nil); kids != nil {
 			t.Errorf("chainUsage read as %s lists children %+v; want none", id, kids)

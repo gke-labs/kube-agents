@@ -119,10 +119,11 @@ const (
 	// costs, so it gets a turn's bound.
 	probeParam   = "probe"
 	probeTimeout = turnTimeout
-	// usageParam=usageChain asks a probed read for the front door's usage
-	// (ConversationState.Usage). The per-poll probe leaves it out because
-	// summing a delegation chain reads one stream per link; a caller asks
-	// once, after the terminal.
+	// usageParam=usageChain asks a probed read for the chain read: the front
+	// door's usage (ConversationState.Usage) and, from the same stream
+	// reads, each child's state and text (ConversationState.Children). The
+	// per-poll probe leaves it out because the chain read reads one stream
+	// per link; a caller asks once, after the terminal.
 	usageParam = "usage"
 	usageChain = "chain"
 

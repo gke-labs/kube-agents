@@ -889,10 +889,11 @@ type ConversationState struct {
 	// only on a read that asked for the chain's usage, which already reads
 	// every link's stream once, so the per-poll probe costs nothing more;
 	// nil otherwise, and empty when the chain delegated nothing. The text
-	// is the executor's as published, which is what the room was posted:
-	// the executors scrub before they publish, and the gateway posts it
-	// unchanged. Carried only by the inject door's read route, like
-	// ChildAddressees, for a harness grading what a session delegated.
+	// is the executor's as published (the executors scrub before they
+	// publish): what the child returned, not what anyone saw, since the
+	// relay may cut, lay out or withhold it (a fan-out child's question goes
+	// to the session alone). Carried only by the inject door's read route,
+	// like ChildAddressees, for a harness grading what a session delegated.
 	Children []ChildState
 }
 
@@ -913,16 +914,17 @@ type ChildState struct {
 	Question  string
 }
 
-// chainUsageKey marks a probe's context as asking for
-// ConversationState.Usage (withChainUsage).
+// chainUsageKey marks a probe's context as asking for the chain read:
+// ConversationState.Usage, ChildUsage and Children (withChainUsage).
 type chainUsageKey struct{}
 
-// withChainUsage asks the probe run under ctx to sum the front door's usage.
+// withChainUsage asks the probe run under ctx for the chain read: the usage
+// sums and the children.
 func withChainUsage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, chainUsageKey{}, true)
 }
 
-// chainUsageAsked reports whether ctx asks the probe for usage.
+// chainUsageAsked reports whether ctx asks the probe for the chain read.
 func chainUsageAsked(ctx context.Context) bool {
 	asked, _ := ctx.Value(chainUsageKey{}).(bool)
 	return asked
