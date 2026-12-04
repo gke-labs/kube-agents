@@ -128,7 +128,7 @@ overrides the limit. The default follows the tier alone, with or without the ses
 view, and the quota preflight counts 6 GiB of limits for each session Pod at the cap, on Autopilot
 too. On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
 takes effect there only with `sessionResources.requests.memory: 6Gi`, which Autopilot bills for
-every session Pod. The operator never raises the request itself. A `LimitRange` whose memory
+every session Pod. Where Pod bursting is on, the 6 GiB limit applies as it does on Standard. The operator never raises the request itself. A `LimitRange` whose memory
 `maxLimitRequestRatio` is below 19.2 (6 GiB over 320 MiB) refuses fleet-tier session Pods; set
 `sessionResources` to fit it.
 
