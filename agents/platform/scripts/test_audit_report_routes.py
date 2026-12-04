@@ -1802,6 +1802,11 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual(1, len(self.search.calls))
         self.assertEqual(["GET", "PUT", "GET"], [seen["method"] for seen in self.store.seen])
         self.assertEqual([200, 200], sorted(status for status, _ in answers))
+        # The answer is written inside the lock, so the handler threads may
+        # still be leaving it when the clients have read theirs.
+        deadline = time.monotonic() + 10
+        while credential_proxy._declared_record_locks and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual({}, credential_proxy._declared_record_locks)
 
     def test_the_searchs_log_lines_reach_the_broker_log_sanitised(self):
