@@ -775,10 +775,11 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
         self.assertEqual(
             self._code(source, "takesProjectTarget"),
-            "func takesProjectTarget(prof lib.DispatchProfile) bool { var project, other bool "
+            "func takesProjectTarget(prof lib.DispatchProfile) bool { if prof.Pinned { return false } "
+            "var project, other bool "
             "for _, p := range prof.Parameters { switch p.Name { case paramProject: project = true "
             "case paramLocation, paramCluster: other = true } } return project && !other }",
-            "takesProjectTarget no longer means: declares project and neither location nor cluster",
+            "takesProjectTarget no longer means: unpinned, and declares project and neither location nor cluster",
         )
 
     def test_A3_a_project_task_runs_no_child(self) -> None:

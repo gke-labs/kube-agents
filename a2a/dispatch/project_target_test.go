@@ -13,12 +13,15 @@ import (
 // project target (#6667, docs/designs/profile-reads-with-no-cluster.md row
 // 3): a submission naming a location or a cluster for it is refused, so the
 // verifier is never asked about a cluster for it. Every other profile's
-// target shape is the submission's, as before.
+// target shape is the submission's, as before, and so is a pinned
+// profile's.
 func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 	projectOnly := testProfile("gce", 2)
 	projectOnly.Parameters = []lib.ProfileParameter{{Name: paramProject, Required: true}}
 	clusterShaped := testProfile("tse", 2)
 	clusterShaped.Parameters = []lib.ProfileParameter{{Name: paramProject}, {Name: paramLocation}, {Name: paramCluster}}
+	pinned := projectOnly
+	pinned.Name, pinned.Pinned = "prod-agent", true
 	full := map[string]string{paramProject: "p1", paramLocation: "us-east1", paramCluster: "prod"}
 	for _, tc := range []struct {
 		name   string
@@ -34,6 +37,9 @@ func TestAProjectShapedProfileTakesNoClusterFromTheSubmission(t *testing.T) {
 		// that names a project alone is refused as before.
 		{"a project alone, not yet minted", projectOnly, map[string]string{paramProject: "p1"}, "", "needs all of project, location and cluster"},
 		{"a full cluster for a cluster-shaped profile", clusterShaped, full, "project/p1/location/us-east1/cluster/prod", ""},
+		// A pinned profile keeps its cluster target (row 4): the gateway
+		// sets the three parameters from its pin whatever its card declares.
+		{"a pinned profile that declares project alone", pinned, full, "project/p1/location/us-east1/cluster/prod", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target, cluster, _, bad := taskTarget(submissionEnv(t, tc.prof.Name, "task-1", "cap-ok", tc.params), tc.prof, recheckNS)

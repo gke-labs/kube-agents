@@ -429,9 +429,14 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 }
 
 // takesProjectTarget reports whether prof declares the project parameter and
-// neither location nor cluster: the shape of a profile whose tasks read a
-// project and no cluster (#6667, row 3).
+// neither location nor cluster, and isn't pinned: the shape of a profile
+// whose tasks read a project and no cluster (#6667, row 3). A pinned profile
+// keeps its cluster target (row 4): the gateway sets its three target
+// parameters from the pin whatever its card declares.
 func takesProjectTarget(prof lib.DispatchProfile) bool {
+	if prof.Pinned {
+		return false
+	}
 	var project, other bool
 	for _, p := range prof.Parameters {
 		switch p.Name {
