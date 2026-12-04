@@ -62,7 +62,18 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # image only to add Google's apt repository in the credential-proxy stage, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
+#
+# `apt-get upgrade` because `install` leaves a package the python base already
+# holds at the base's version, even when Debian has published a security
+# update for it. It runs on the same `apt-get update` as the install, so both
+# take the newest version the base's sources (trixie, trixie-updates and
+# trixie-security) offer when the layer is built. A build that reuses this
+# layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
+# the versions of the day the layer was first built, until the base tag or
+# these lines change; the release build and the pull request build use no
+# cache.
 RUN apt-get update && \
+    apt-get upgrade -y && \
     apt-get install -y --no-install-recommends \
       bsdextrautils \
       curl \
@@ -76,8 +87,8 @@ RUN apt-get update && \
       wget && \
     rm -rf /var/lib/apt/lists/*
 
-# The credential-free utility CLIs: yq and helm (at the versions the agent
-# image carried before #737 moved them here) plus leeway, below. This is their
+# The credential-free utility CLIs: yq and helm (which the agent image carried
+# before #737 moved them here) plus leeway, below. This is their
 # only home — deploy/docker's step 2 says so and its guard enforces it — so a
 # version bump has one place to happen.
 # k9s did not come across: it is a full-screen terminal UI, and every command
@@ -99,6 +110,21 @@ RUN apt-get update && \
 ARG KUBECTL_VERSION=1.35.10
 ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
 ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+# yq and helm are pinned and checked per architecture like kubectl above. yq
+# publishes the bare binary, so its hash is the SHA-256 column of the release's
+# `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
+# it on get.helm.sh. A version bump moves both hashes with it.
+#
+# helm stays on the 3.x line. No skill renders or installs with it; the
+# governance SOPs read a chart's defaults with `helm show values`, which Helm 4
+# keeps, but a major bump changes more than this image's CVE count and is its
+# own change. 3.22 is the last Helm 3 minor.
+ARG YQ_VERSION=4.54.3
+ARG YQ_SHA256_AMD64=129534601871538efe0ba4c5e62a34fb1d5f469bcb975c4fddeb467d82974973
+ARG YQ_SHA256_ARM64=89f69310b61b68d1245065a1241d1fc843f7a36cd6103ffd77ad987613bd1b67
+ARG HELM_VERSION=3.22.1
+ARG HELM_SHA256_AMD64=896cf63684a42a723d61c980369d6e588330927deb13676ca0d85006dd6da0ea
+ARG HELM_SHA256_ARM64=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
@@ -106,11 +132,12 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
-      *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; YQ_SHA256="${YQ_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; YQ_SHA256="${YQ_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
+      *) echo "no kubectl, yq and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.53.3/yq_linux_${ARCH}" && \
+    curl -sSLf --retry 8 --retry-all-errors -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${ARCH}" && \
+    echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - && \
     chmod +x /usr/local/bin/yq && \
     install -d -m 0755 /usr/local/libexec && \
     curl -sSLf --retry 5 --retry-all-errors -o /usr/local/libexec/kubectl "https://dl.k8s.io/release/v${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
@@ -131,10 +158,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
-    curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v3.15.2-linux-${ARCH}.tar.gz" && \
+    curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz" && \
+    echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/helm.tar.gz --no-same-owner -C /tmp && \
     mv /tmp/linux-${ARCH}/helm /usr/local/bin/helm && \
-    rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH}
+    rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH} && \
+    yq --version && \
+    helm version --short
 
 # leeway, for GKE capacity, spot, and zonal topology-skew diagnostics. It holds
 # no credentials of its own; inside the sandbox session `CREDENTIAL_PROXY_URL`
@@ -212,7 +242,41 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # needing one goes through the wrapped CLIs, or through the broker's read-only
 # Cloud API relay (`credential_proxy_client.ApiSession`, over `requests`)
 # for the REST reads no CLI exposes, which is the whole arrangement.
-RUN pip install --no-cache-dir pyyaml requests
+#
+# Every distribution is pinned, the two named above and the four `requests`
+# depends on, and `--no-deps` with `pip check` fails the build when a bump of
+# one needs another that the list does not carry.
+#
+# pip then removes itself. Nothing installs a package here at run time: no
+# skill or script calls pip, site-packages is root's and the agent's user site
+# is unwritable, and where the NetworkPolicy is enforced the pod reaches no
+# package index. What pip brought was its vendored copies of urllib3, msgpack
+# and setuptools, which scanners report and no upgrade of the packages above
+# reaches. The standard library's `ensurepip` wheel stays, so
+# `python3 -m venv` still builds a venv with a pip of its own. `hash -r`
+# before the guard: the shell remembers where it found `pip` a line earlier,
+# and `command -v` answers from that memory.
+ARG PYYAML_VERSION=6.0.4
+ARG REQUESTS_VERSION=2.34.2
+ARG URLLIB3_VERSION=2.8.0
+ARG CERTIFI_VERSION=2026.11.20
+ARG CHARSET_NORMALIZER_VERSION=3.5.3
+ARG IDNA_VERSION=3.20
+RUN pip install --no-cache-dir --no-deps \
+      "pyyaml==${PYYAML_VERSION}" \
+      "requests==${REQUESTS_VERSION}" \
+      "urllib3==${URLLIB3_VERSION}" \
+      "certifi==${CERTIFI_VERSION}" \
+      "charset-normalizer==${CHARSET_NORMALIZER_VERSION}" \
+      "idna==${IDNA_VERSION}" && \
+    pip check && \
+    pip uninstall -y pip && \
+    hash -r && \
+    if python3 -m pip --version >/dev/null 2>&1 || command -v pip >/dev/null 2>&1 || command -v pip3 >/dev/null 2>&1; then \
+        echo "pip is still in the sandbox image" >&2; \
+        exit 1; \
+    fi && \
+    python3 -c 'import yaml, requests'
 
 # Precompile the standard library to bytecode at build time (#4027).
 # python:3.14-slim ships no precompiled .pyc files in the standard library, and
