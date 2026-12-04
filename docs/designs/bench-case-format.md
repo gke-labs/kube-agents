@@ -759,9 +759,9 @@ and the pod when it admits a worker's request, and writes them only to its own
 (`NewSlogAuditSink` in `k8s-api-proxy/pkg/k8sapiproxy/audit.go` writes neither: `AuditEvent`
 has no task, and the pod's name is in `CallerIdentity.Extra`, which the sink leaves out).
 And the harness does not
-know its run's worker tasks: the inject door's read route reports `childAddressees` and
-`childCount` (`a2a/gateway/inject.go`), not the children's task IDs, and
-`TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
+know its run's worker tasks: the inject door's read route reports the children's task IDs
+only on a read that asks for the chain (`children`, `a2a/gateway/inject.go`), the harness
+does not keep them, and `TranscriptSnapshot` holds none. With the task IDs in the snapshot, the check could match
 the gate's line by task; with the task in the audit record as well, it could match the
 record itself.
 
