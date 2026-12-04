@@ -3343,9 +3343,12 @@ var (
 //     "context-length" (a refusal of an over-long request), "max-tokens",
 //     "empty-response" (llm.ErrEmptyResponse), "compaction" (ADK's
 //     compaction failing mid-turn), "panic" (core-agent's recovered panic)
-//     and "blocked" (a content finish reason); a failing connection gives
-//     "transport". Otherwise the next shape is tried, since Claude Code uses
-//     the token too.
+//     and "blocked" (a content finish reason, after the status code); a
+//     failing connection gives "transport". The adapter collapses the
+//     detail's whitespace and cuts it at 200 runes before it reaches the
+//     reason line, so a marker that comes late in a long chain of wrapped
+//     errors is cut off and reads "unknown". Otherwise the next shape is
+//     tried, since Claude Code uses the token too.
 //   - Claude Code (the worker adapter puts the result text after a
 //     "partial output:" heading): if the first non-blank line after the
 //     reason line starts "API Error", the cause is "api-error", then the
@@ -3375,9 +3378,10 @@ var (
 	// OpenAI- and Anthropic-shaped servers core-models also speaks to).
 	contextLengthWords = []string{"exceeds the maximum number of tokens", "input token count",
 		"context length", "context_length_exceeded", "prompt is too long", "too many tokens"}
-	// blockedFinishReasons are the Gemini finish reasons that stop an
-	// answer for its content, as core-models and core-agent name them.
-	blockedFinishReasons = []string{"SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"}
+	// blockedFinishReason matches a Gemini finish reason that stops an
+	// answer for its content, as core-models and core-agent name them, as a
+	// whole word.
+	blockedFinishReason = regexp.MustCompile(`\b(SAFETY|RECITATION|PROHIBITED_CONTENT|BLOCKLIST|SPII)\b`)
 	// transportErrorWords are a connection failing under a model call.
 	transportErrorWords = []string{"connection reset by peer", "unexpected EOF", "broken pipe",
 		"TLS handshake timeout", "no such host", "connection refused", "http2: ", "i/o timeout"}
@@ -3421,10 +3425,13 @@ func knownTerminalCause(message string) string {
 		// core-agent's recovered panic in a turn.
 		case strings.Contains(first, "panic in agent turn"):
 			return "panic"
-		case containsAny(first, blockedFinishReasons):
-			return "blocked"
 		case genaiErrorStatus.MatchString(first):
 			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		// After the status code: a 400's message may name a safety
+		// setting, and the status says more than "blocked" would. Whole
+		// words only, so a word that merely contains one doesn't count.
+		case blockedFinishReason.MatchString(first):
+			return "blocked"
 		case strings.Contains(first, "context deadline exceeded"),
 			strings.Contains(first, "no response headers within the header timeout"):
 			return "timeout"

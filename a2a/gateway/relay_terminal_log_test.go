@@ -274,10 +274,14 @@ func TestTerminalCause(t *testing.T) {
 		// core-agent writes.
 		"reason: error_during_execution - turn: gemini: model returned no usable content with no finish reason and no error — likely a silent safety filter (model returned no usable content)": "empty-response",
 		"reason: error_during_execution - turn: Error 400, Message: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)., Status: INVALID_ARGUMENT":          "context-length",
-		"reason: error_during_execution - turn: finish_reason=MAX_TOKENS":                                                             "max-tokens",
-		"reason: error_during_execution - turn: context compaction failed: summarize: Error 503, Message: busy":                       "compaction",
-		"reason: error_during_execution - panic in agent turn: runtime error: index out of range [3] with length 3":                   "panic",
-		"reason: error_during_execution - turn: error=SAFETY: blocked":                                                                "blocked",
+		"reason: error_during_execution - turn: finish_reason=MAX_TOKENS":                                           "max-tokens",
+		"reason: error_during_execution - turn: context compaction failed: summarize: Error 503, Message: busy":     "compaction",
+		"reason: error_during_execution - panic in agent turn: runtime error: index out of range [3] with length 3": "panic",
+		"reason: error_during_execution - turn: error=SAFETY: blocked":                                              "blocked",
+		// A status code wins over a safety word in its message, and a word
+		// that only contains one isn't one.
+		"reason: error_during_execution - turn: Error 400, Message: check the SAFETY settings, Status: INVALID_ARGUMENT":              "api-error-400",
+		"reason: error_during_execution - turn: UNSAFETY_MARGIN reached":                                                              "unknown",
 		"reason: error_during_execution - turn: Post \"https://example.invalid/v1\": read tcp 10.0.0.1:443: connection reset by peer": "transport",
 		"reason: error_during_execution - turn: unexpected EOF":                                                                       "transport",
 		// A bucket's words count only on the reason line, and never under
