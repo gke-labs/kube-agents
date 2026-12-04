@@ -337,6 +337,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the event is recorded before the panic carries on to the server.
 		p := recover()
 		switch {
+		case p == nil && ev.Outcome == OutcomeForwarded && errors.Is(ev.Err, ErrStreamClosed):
+			// The reverse proxy ends an upgraded session Streams.Close closed without the
+			// abort panic: canceled too, not a forwarded request that failed.
+			ev.Outcome = OutcomeCanceled
 		case p == nil:
 		case p == http.ErrAbortHandler && (r.Context().Err() != nil || errors.Is(ev.Err, ErrStreamClosed)):
 			// A stream Streams.Close ended aborts the copy too; it is canceled, not an

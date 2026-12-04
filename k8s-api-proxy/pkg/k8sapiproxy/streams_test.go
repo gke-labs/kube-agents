@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -118,10 +119,11 @@ func TestStreamsCloseEndsAnUpgradedConnection(t *testing.T) {
 		}, nil
 	})
 	streams := NewStreams()
+	sink := &recordingSink{}
 	h, _ := newTestHandler(t, Config{
 		Authenticator: headerAuthenticator{},
 		Upstream:      upstream,
-		Audit:         &recordingSink{},
+		Audit:         sink,
 		Policy:        Policy{Mode: ModeReadWrite, AllowUpgradeSubresources: true},
 		Streams:       streams,
 	})
@@ -153,6 +155,15 @@ func TestStreamsCloseEndsAnUpgradedConnection(t *testing.T) {
 	}
 	if got := streams.Len(); got != 0 {
 		t.Errorf("%d streams tracked after the session ended, want 0", got)
+	}
+	// The reverse proxy ends an upgraded session without the abort panic, so only the
+	// handler's own check can record it as canceled.
+	evs := eventsFor(sink, limitedCaller)
+	if len(evs) != 1 || evs[0].Outcome != OutcomeCanceled || !errors.Is(evs[0].Err, ErrStreamClosed) {
+		t.Errorf("audit events %+v, want one canceled with ErrStreamClosed", evs)
+	}
+	if len(evs) == 1 && auditLevel(evs[0]) != slog.LevelInfo {
+		t.Errorf("the closed session is logged at %v, want INFO", auditLevel(evs[0]))
 	}
 }
 
