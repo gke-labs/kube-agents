@@ -144,6 +144,14 @@ type Turn struct {
 	// AuthorsOverflow marks a turn whose steer authors outgrew the record,
 	// so the full set isn't known.
 	AuthorsOverflow bool
+	// EvalCaller marks a turn from one of the A2A door's named eval
+	// callers on an install whose operator turned eval memory callers on
+	// (the gateway's A2A_EVAL_MEMORY_CALLERS, rendered only on eval
+	// installs). Such a caller then counts as a distinct person, for memory
+	// only. It is honoured only on the door's static-token class (backend
+	// a2a, verifier a2a-bearer, an a2a: conversation) and is ignored on
+	// every other turn, so it can never lift a console or inject turn.
+	EvalCaller bool
 }
 
 // Scope is the classifier's answer for one turn.
@@ -173,7 +181,7 @@ func Classify(t Turn) Scope {
 	if audience == audienceGroup {
 		return Scope{State: StateSharedSpace, Reason: ReasonGroup}
 	}
-	if sharedCredential(t) {
+	if sharedCredential(t) && !evalCallerTurn(t) {
 		return Scope{State: StateUnattributable, Reason: ReasonSharedCredential}
 	}
 	principal := strings.TrimSpace(t.Principal)
@@ -278,4 +286,23 @@ func isPythonSpace(r rune) bool {
 		return true
 	}
 	return r == ' ' || (r >= '\t' && r <= '\r')
+}
+
+// The A2A door's static-token class, as its turns carry it: the only class
+// Turn.EvalCaller may lift.
+const (
+	evalDoorBackend      = "a2a"
+	evalDoorVerifier     = "a2a-bearer"
+	evalDoorConversation = "a2a:"
+)
+
+// evalCallerTurn reports whether t is a named eval caller's turn through
+// the door's static-token class on an eval install, and nothing else: the
+// flag, that backend, that verifier and a conversation of that class, all
+// at once.
+func evalCallerTurn(t Turn) bool {
+	return t.EvalCaller &&
+		strings.TrimSpace(t.Backend) == evalDoorBackend &&
+		strings.TrimSpace(t.VerifiedBy) == evalDoorVerifier &&
+		strings.HasPrefix(strings.TrimSpace(t.Conversation), evalDoorConversation)
 }

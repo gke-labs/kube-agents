@@ -75,6 +75,11 @@ const (
 	// both are present.
 	a2aCallerHeader      = "X-A2A-Caller"
 	a2aCallerMetadataKey = "caller"
+	// a2aEvalCallerMetadataKey is the task metadata key the door echoes a
+	// static-token task's caller under on an eval install
+	// (A2ADoorOptions.EvalCallerEcho): its own key, never the inbound
+	// caller key, so an echo can't be read as a request field.
+	a2aEvalCallerMetadataKey = "evalCaller"
 
 	// a2aMessageIDPrefix marks the message ids the door mints for what the
 	// gateway posts; a2aInboundIDPrefix the ids it mints for an inbound
@@ -302,6 +307,8 @@ type a2aOutcome struct {
 type A2ADoor struct {
 	listen string
 	token  string
+	// evalCallerEcho is A2ADoorOptions.EvalCallerEcho.
+	evalCallerEcho bool
 	// google verifies the developer class's Google access tokens; nil when
 	// the class is not configured, and then only the static token is
 	// accepted.
@@ -402,6 +409,11 @@ type A2ADoorOptions struct {
 	// admits nobody.
 	EntraAllowedUsers []string
 	Logger            *slog.Logger
+	// EvalCallerEcho puts each static-token task's caller on the task's
+	// metadata as evalCaller (Config.EvalMemoryCallers), so an eval harness
+	// can check every turn ran as the caller it asked for. Off everywhere
+	// else.
+	EvalCallerEcho bool
 }
 
 // NewA2ADoor builds the door. The token is required here as well as in
@@ -443,6 +455,7 @@ func NewA2ADoor(listen, token string, o A2ADoorOptions) (*A2ADoor, error) {
 		agentName:        name,
 		agentVersion:     version,
 		defaultAddressee: o.DefaultAddressee,
+		evalCallerEcho:   o.EvalCallerEcho,
 		taskDeadline:     deadline,
 		log:              log,
 		google:           googleVerifierFor(o.GoogleClientID),
@@ -1763,6 +1776,12 @@ func (d *A2ADoor) taskObjectLocked(task *a2aTask) a2aTaskObject {
 	}
 	if task.recovered {
 		metadata["recovered"] = true
+	}
+	// The caller the task ran as, on an eval install, for the door's
+	// static-token class only: a Google or Entra caller's id is a person's
+	// address and is never echoed.
+	if d.evalCallerEcho && a2aBackendForCaller(task.caller) == a2aBackend {
+		metadata[a2aEvalCallerMetadataKey] = task.caller
 	}
 	return a2aTaskObject{
 		ID: task.id, ContextID: task.contextID, Status: status,

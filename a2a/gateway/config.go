@@ -103,6 +103,9 @@ const defaultScopeFile = "/etc/kube-agents/scope.json"
 
 // defaultGchatTokenPath is where the operator projects the gateway's
 // relay-audience ServiceAccount token when the gchat backend is armed.
+// envEvalMemoryCallers is Config.EvalMemoryCallers's variable.
+const envEvalMemoryCallers = "A2A_EVAL_MEMORY_CALLERS"
+
 const defaultGchatTokenPath = "/var/run/secrets/a2a-chat-relay/token" // #nosec G101 -- a path, not a credential
 
 // envGchatHomeChannel carries the Chat home space the chat.notify route posts
@@ -830,6 +833,14 @@ type Config struct {
 	// window (72h at the dev default) after the split reaches the install.
 	StrictEventsWriter bool
 
+	// EvalMemoryCallers makes the A2A door's named eval callers count as
+	// distinct people for per-user memory, and echoes each task's caller on
+	// the door's read route (A2A_EVAL_MEMORY_CALLERS=true). Memory only:
+	// tiers, delegation and everything else treat them as before. The
+	// operator renders it only on an install deployed with the A2A door's
+	// eval flag; any other install never sets it.
+	EvalMemoryCallers bool
+
 	// AuthorityTier and AuthorityScope are what the gateway mints a task's
 	// root capability at: the ceiling for this agent, from which every hop
 	// can only narrow.
@@ -1177,6 +1188,7 @@ func FromEnv() (*Config, error) {
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
+		EvalMemoryCallers:      os.Getenv(envEvalMemoryCallers) == envTrue,
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),

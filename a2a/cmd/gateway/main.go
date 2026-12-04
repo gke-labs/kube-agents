@@ -112,6 +112,7 @@ func a2aDoorOptions(cfg *gateway.Config, log *slog.Logger) gateway.A2ADoorOption
 		EntraTenantID:      cfg.A2ADoorEntraTenantID,
 		EntraClientID:      cfg.A2ADoorEntraClientID,
 		EntraAllowedUsers:  cfg.A2ADoorEntraAllowedUsers,
+		EvalCallerEcho:     cfg.EvalMemoryCallers,
 		Logger:             log,
 	}
 }
