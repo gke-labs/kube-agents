@@ -1873,6 +1873,135 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertIn("nothing to export", said)
         self.assertEqual(1, len(said.strip().splitlines()), said)
 
+    def run_routed_get_credentials(self, kubeconfig_env, kubeconfig_dir, context=GKE_CONTEXT,
+                                   proxy_url="http://127.0.0.1:41234"):
+        """A get-credentials in a task on a worker routed through kube-proxy (#7965)."""
+        generated = write_kubeconfig(self.directory, context).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(kubeconfig_env),
+            KUBE_PROXY_URL=proxy_url,
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()), \
+                    patch.object(credential_proxy_client, "record_shell_context", Mock(return_value=True)):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT, ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"]
+                    )
+        self.assertEqual(0, exit_code)
+        return stderr.getvalue()
+
+    def test_a_routed_task_files_the_loopback_kubeconfig_in_the_kubeconfig_dir(self):
+        # A collector fetches into a per-cluster file and runs stock kubectl
+        # with KUBECONFIG naming it. Unwritten, kubectl asked localhost:8080,
+        # the worker's status port, and every read answered 404.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir)
+        import yaml
+
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        self.assertEqual(GKE_CONTEXT, doc["current-context"])
+        self.assertEqual("http://127.0.0.1:41234/clusters/" + GKE_CONTEXT, doc["clusters"][0]["cluster"]["server"])
+        self.assertEqual({}, doc["users"][0]["user"], "the loopback supplies the credential; the file holds none")
+        self.assertNotIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_task_lands_through_a_linked_kubeconfig_dir(self):
+        # The directory is compared resolved: KUBECONFIG may spell it by its
+        # real path while KUBE_AGENTS_KUBECONFIG_DIR names a link to it.
+        real = self.directory / "real-kubeconfigs"
+        real.mkdir()
+        link = self.directory / "kubeconfigs"
+        link.symlink_to(real, target_is_directory=True)
+        target = real / "kubeconfig_p_c_l.yaml"
+        self.run_routed_get_credentials(target, link)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_files_nothing_it_could_not_rewrite(self):
+        # A context the shim can't read leaves gcloud's own file, which names
+        # the real endpoint; only the loopback file lands.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
+        self.assertFalse(target.exists())
+        # Not silent: the next kubectl reading KUBECONFIG finds no file.
+        self.assertIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_tasks_own_kubeconfig_flag_is_not_the_landing(self):
+        # --kubeconfig is the caller's destination, written as before; the
+        # KUBECONFIG warning stays, since the variable decided nothing.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        generated = write_kubeconfig(self.directory).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(target), KUBE_PROXY_URL="http://127.0.0.1:41234",
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT,
+                        ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--kubeconfig", str(target)],
+                    )
+        self.assertEqual(0, exit_code)
+        said = stderr.getvalue()
+        self.assertIn("KUBECONFIG", said)
+        self.assertNotIn("through the kube-proxy loopback", said)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_writes_nothing_outside_the_kubeconfig_dir(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        elsewhere = self.directory / "elsewhere"
+        elsewhere.mkdir()
+        outside = elsewhere / "kubeconfig.yaml"
+        said = self.run_routed_get_credentials(outside, kubeconfig_dir)
+        self.assertFalse(outside.exists())
+        self.assertIn("KUBECONFIG", said)
+        # A directory link that leads out of the kubeconfig directory is
+        # outside it, however the path is spelt.
+        (kubeconfig_dir / "out").symlink_to(elsewhere, target_is_directory=True)
+        self.run_routed_get_credentials(kubeconfig_dir / "out" / "kubeconfig.yaml", kubeconfig_dir)
+        self.assertEqual([], list(elsewhere.iterdir()))
+
+    def test_a_routed_task_never_writes_through_or_over_a_link(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        victim = self.directory / "victim.yaml"
+        victim.write_text("untouched\n", encoding="utf-8")
+        link = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        link.symlink_to(victim)
+        self.run_routed_get_credentials(link, kubeconfig_dir)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual("untouched\n", victim.read_text(encoding="utf-8"))
+
+    def test_an_unrouted_task_still_files_nothing_at_kubeconfig(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, proxy_url="")
+        self.assertFalse(target.exists())
+        self.assertIn("KUBECONFIG", said)
+
     def test_cloudsdk_settings_do_not_redirect_a_task(self):
         redirecting = {
             "CLOUDSDK_CORE_PROJECT": "other-project",
