@@ -1200,6 +1200,20 @@ def task_trigger_is_schedule() -> bool:
     return RUN_ID_RE.match(name[len(TASK_TRIGGER_SCHEDULE_PREFIX):]) is not None
 
 
+def task_trigger_stream() -> str | None:
+    """The stream this pod's builtin schedule trigger names (`schedule/<stream>`), or None.
+
+    Read unverified, as `task_trigger_is_schedule` reads it. A run keeps its
+    state and report records (#5619) under this stream: a canary row's is its
+    own (`<audit>-canary`), so it never reads or moves the live job's baseline.
+    The broker verifies the trigger again on every write.
+    """
+    if not task_trigger_is_schedule():
+        return None
+    nats = _task_credential_nats_claims() or {}
+    return str(nats["trigger"]["name"])[len(TASK_TRIGGER_SCHEDULE_PREFIX):]
+
+
 def _audit_reports_path(path: str) -> bool:
     path = urllib.parse.urlsplit(path).path
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")

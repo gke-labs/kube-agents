@@ -41,6 +41,7 @@ os.environ.pop("KUBEAGENTS_SCOPE_DECLARED", None)  # module-level, on purpose
 os.environ.pop("CREDENTIAL_PROXY_URL", None)  # module-level, on purpose
 os.environ.pop("CREDENTIAL_PROXY_EXEC_URL", None)  # module-level, on purpose
 import upgrade_retrospective as ur  # noqa: E402
+import report_status  # noqa: E402
 import test_collector_run as _shared_run_tests  # noqa: E402
 import audit_report  # noqa: E402
 
@@ -2247,6 +2248,213 @@ print("held", flush=True)
 sys.stdin.readline()
 fcntl.flock(fd, fcntl.LOCK_UN)
 """
+
+
+class MemoryRecordStore:
+    """The audit-report store's state and report records (#5619), in memory, written once as the listener does."""
+
+    def __init__(self):
+        self.records: dict[tuple[str, str, str], bytes] = {}
+        self.writer: str | None = None
+        self.refuse_writes: Exception | None = None
+        self.refuse_reads: Exception | None = None
+
+    def latest_writer(self, audit_id, repo):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.writer
+
+    def read_run_record(self, prefix, audit_id, repo, run):
+        if self.refuse_reads:
+            raise self.refuse_reads
+        return self.records.get((prefix, audit_id, run))
+
+    def write_run_record(self, prefix, audit_id, repo, run, data):
+        if self.refuse_writes:
+            raise self.refuse_writes
+        key = (prefix, audit_id, run)
+        if key in self.records and self.records[key] != data:
+            raise report_status.ReportStoreError("written already", 409)
+        self.records[key] = data
+
+    def record(self, prefix, run, stream=ur.AUDIT_ID) -> dict:
+        return json.loads(self.records[(prefix, stream, run)])
+
+
+class BrokerStateTest(unittest.TestCase):
+    """Profile work (#5619): the state and report live in the audit-report store, and no file is written."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = MemoryRecordStore()
+        self.run_id = "task-1"
+
+    def state(self, run=None):
+        return ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", run or self.run_id)
+
+    def collect(self, fleet=None, now=NOW, **overrides):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), redirect_stderr(io.StringIO()):
+            return ur.collect(args(**overrides), run=fleet or FakeFleet(), now=now, session=FakeSession())
+
+    def finished(self, run):
+        # `finish` wrote the run's ring entry, and the broker stamped latest with its task.
+        self.store.writer = f"builtin-schedule:{ur.AUDIT_ID}:{run}"
+
+    def test_a_full_run_saves_its_state_and_report_as_records_and_writes_no_file(self):
+        result = self.collect(manifest_file=str(self.home / "manifest.json"))
+        self.assertTrue(result["baseline_saved"])
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "task-1")
+        self.assertEqual((ur.STATE_RECORD_VERSION, "task-1"), (state["version"], state["run_id"]))
+        self.assertEqual(ur.LEDGER_VERSION, state["ledger"]["version"])
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        self.assertEqual(ur.GUARDS_VERSION, state["guards"]["version"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "task-1")
+        self.assertEqual(result["report"], report["markdown"])
+        self.assertEqual([GEMMA, SEEDED], [r["cluster"] for r in report["index"]["reviews"]])
+        self.assertEqual({"cluster", "gate"}, set(report["index"]["reviews"][0]))
+        self.assertNotIn("what_failed", json.dumps(report["index"]))
+        # No state or report file on a volume the Job pod doesn't have (the
+        # per-run kubeconfigs are scratch, not state), and no limitation.
+        self.assertEqual(["manifest.json"], sorted(p.name for p in self.home.iterdir() if not p.name.startswith(".")))
+        self.assertNotIn("baseline not saved", json.dumps(result["manifest"]))
+
+    def test_the_next_run_starts_from_the_finished_runs_state(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        second = self.collect()
+        self.assertEqual([], second["reviews"])
+        self.assertEqual([GEMMA, SEEDED], [u["cluster"] for u in second["unchanged"]])
+
+    def test_a_run_that_died_before_finish_does_not_move_the_baseline(self):
+        self.collect()
+        self.finished("task-1")
+        self.run_id = "task-2"
+        later = datetime(2026, 10, 9, 18, 0, tzinfo=timezone.utc)
+        self.collect(FakeFleet(broken=["gemma-gpu-upgraded"]), now=later)
+        # task-2 saved its state, but latest is still task-1's: task-3 reads task-1's.
+        self.run_id = "task-3"
+        with mock.patch.object(ur, "load_broker_state", wraps=ur.load_broker_state) as load:
+            self.collect(now=later)
+        current = report_status.current_run_record(self.store, report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "acme/fleet")
+        self.assertEqual("task-1", current[0])
+        load.assert_called_once()
+
+    def test_a_first_profile_run_starts_from_the_seed(self):
+        seed_ledger = {**ur.empty_ledger(), "clusters": {"p/l/seeded-only": {"control_plane": "1.30.0", "last_run": "2026-10-01T00:00:00Z"}}}
+        self.store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": ur.STATE_RECORD_VERSION, "run_id": "seed", "ledger": seed_ledger, "guards": ur.empty_guards()}
+        )
+        ledger, guards = ur.load_broker_state(self.state())
+        self.assertEqual(seed_ledger, ledger)
+        self.assertEqual(ur.empty_guards(), guards)
+
+    def test_a_scoped_run_writes_no_record(self):
+        result = self.collect(cluster=[SEEDED])
+        self.assertTrue(result["scoped"])
+        self.assertEqual({}, self.store.records)
+        self.assertNotIn("baseline_saved", result)
+
+    def test_a_dry_run_writes_no_record(self):
+        self.collect(dry_run=True)
+        self.assertEqual({}, self.store.records)
+
+    def test_a_refused_or_oversized_record_is_a_limitation_never_a_clean_run(self):
+        for name, refuse, cap in (
+            ("an older broker", report_status.ReportStoreUnavailable("HTTP 404 not_found", 404), None),
+            ("an older listener", report_status.ReportStoreError("HTTP 400 no such run", 400), None),
+            ("over the cap", None, 64),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                self.store.refuse_writes = refuse
+                with mock.patch.object(report_status, "STATE_MAX_BYTES", cap or report_status.STATE_MAX_BYTES):
+                    result = self.collect(manifest_file=str(self.home / "manifest.json"))
+                self.assertFalse(result["baseline_saved"])
+                self.assertIn(ur.BASELINE_NOT_SAVED_TEXT.format(error="")[:-1], result["manifest"]["limitations"])
+                self.assertEqual({}, self.store.records)
+
+    def test_a_run_with_no_task_id_saves_nothing_and_says_so(self):
+        self.run_id = ""
+        with mock.patch.object(ur, "broker_state", return_value=ur.BrokerState(self.store, ur.AUDIT_ID, "acme/fleet", None)), \
+                redirect_stderr(io.StringIO()):
+            result = ur.collect(args(manifest_file=str(self.home / "m.json")), run=FakeFleet(), now=NOW, session=FakeSession())
+        self.assertIn("no task id", result["manifest"]["limitations"])
+        self.assertEqual({}, self.store.records)
+
+    def test_an_unreadable_store_or_record_stops_the_run_with_nothing_written(self):
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 503", 503)
+        with self.assertRaises(ur.StateUnreadable):
+            self.collect()
+        self.store = MemoryRecordStore()
+        self.finished("task-0")
+        for name, body in (
+            ("not JSON", b"{"),
+            ("another record version", ur._record_bytes({"version": 99, "run_id": "task-0"})),
+            ("no ledger", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "guards": ur.empty_guards()})),
+            ("old guards", ur._record_bytes({"version": ur.STATE_RECORD_VERSION, "run_id": "task-0", "ledger": ur.empty_ledger(), "guards": {"version": 0}})),
+        ):
+            with self.subTest(name):
+                self.store.records = {(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0"): body}
+                with self.assertRaises(ur.StateUnreadable):
+                    self.collect()
+                self.assertEqual([(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, "task-0")], list(self.store.records))
+
+    def test_main_takes_no_lock_on_profile_work(self):
+        with mock.patch.object(ur, "broker_state", return_value=self.state()), \
+                mock.patch.object(ur, "acquire_lock") as lock, \
+                mock.patch.object(ur, "discover_fleet", return_value=mock.Mock()), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", return_value={"report": ""}):
+            self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
+        lock.assert_not_called()
+
+    def seed_files(self):
+        ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        reports = self.home / ur.REPORTS_SUBDIR
+        reports.mkdir()
+        (reports / "20261122T180159Z.md").write_text("# report\n")
+        ur.write_json_atomically(reports / "20261122T180159Z.json", {"generated_at": "2026-11-22T18:01:59Z", "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": []}]})
+        (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
+
+    def export(self):
+        with mock.patch.object(report_status, "BrokerReportStore", return_value=self.store), \
+                mock.patch.object(ur, "_sibling_scripts"), \
+                mock.patch.dict(sys.modules, {"audit_report": mock.Mock(shadow_store_repo=lambda audit: "acme/fleet")}):
+            return ur.export_state(self.home)
+
+    def test_the_seed_is_exported_once_and_a_retry_leaves_it(self):
+        self.seed_files()
+        rc, line = self.export()
+        self.assertEqual(0, rc, line)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, "seed")
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+        report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+        self.assertEqual("# report\n", report["markdown"])
+        self.assertEqual([{"cluster": SEEDED, "gate": "clear"}], report["index"]["reviews"])
+        before = dict(self.store.records)
+        rc, line = self.export()
+        self.assertEqual(0, rc)
+        self.assertIn("already has a seed", line)
+        self.assertEqual(before, self.store.records)
+
+    def test_no_ledger_means_nothing_to_seed(self):
+        rc, line = self.export()
+        self.assertEqual((0, {}), (rc, self.store.records))
+        self.assertIn("nothing to seed", line)
+
+    def test_a_store_that_refuses_the_seed_exits_two(self):
+        self.seed_files()
+        self.store.refuse_reads = report_status.ReportStoreUnavailable("HTTP 404 not_found", 404)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertIn("could not take the seed", line)
 
 
 class LedgerAndGuardsTest(unittest.TestCase):

@@ -580,6 +580,23 @@ class TestRunRecords(BrokerTestCase):
         with self.assertRaises(report_status.ReportStoreUnavailable):
             report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
 
+    def test_the_trigger_stream_is_the_schedules_own(self):
+        token = self.tmp / "task-token"
+        cases = (
+            ("a canary's schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective-canary"}}, "upgrade-retrospective-canary"),
+            ("the live schedule", {"trigger": {"origin": "builtin", "name": "schedule/upgrade-retrospective"}}, "upgrade-retrospective"),
+            ("a user schedule", {"trigger": {"origin": "user", "name": "schedule/upgrade-retrospective"}}, None),
+            ("not a schedule", {"trigger": {"origin": "builtin", "name": "stall-watch/x"}}, None),
+            ("a malformed stream", {"trigger": {"origin": "builtin", "name": "schedule/Bad_Name"}}, None),
+            ("no trigger", {"profile": "fleet-audit"}, None),
+        )
+        for name, nats, stream in cases:
+            with self.subTest(name), patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: str(token)}):
+                token.write_text(_jwt({"nats": nats}))
+                self.assertEqual(stream, report_status.task_trigger_stream())
+        with patch.dict(os.environ, {report_status.TASK_TOKEN_FILE_ENV: ""}):
+            self.assertIsNone(report_status.task_trigger_stream())
+
     def test_the_copies_match_the_listener_and_the_broker(self):
         import ast
 
