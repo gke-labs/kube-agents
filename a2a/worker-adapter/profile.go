@@ -186,7 +186,11 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 			return err
 		}
 		logPersonaWarnings(cfg.Logger, w.persona)
-		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" {
+		// A harness that takes its delegate tool from the persona render
+		// (Claude Code) gets a second rendering with it. core-agent takes it
+		// from the per-turn delegate server instead (Config.DelegateMCP), so
+		// it needs none.
+		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" && pw.Harness != persona.CoreAgent {
 			if w.personaDelegate, _, err = renderPersona(pw, pw.Delegate, nil); err != nil {
 				return err
 			}
@@ -243,7 +247,8 @@ type profileWorker struct {
 	// the pod names none.
 	kubeProxy *KubeProxyLoopback
 	// personaDelegate is the same persona rendered with the delegate tool,
-	// for a profile that delegates; nil otherwise.
+	// for a profile that delegates on a harness whose render carries it; nil
+	// otherwise, and always on core-agent (Config.DelegateMCP carries it).
 	personaDelegate *persona.Output
 }
 

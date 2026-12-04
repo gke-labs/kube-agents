@@ -1849,9 +1849,10 @@ def within_window(entries: list, since: datetime.datetime) -> list:
     """The entries stamped at or after the start of the second that holds `since`.
 
     `gcloud` and the relay add a read's time bound only to a filter without
-    the word `timestamp`, and a clause that is added to the filter after this
-    collector wrote it (an excluded cluster's name) can hold that word. So the
-    collector holds the window itself too, on each entry's own time. An entry
+    the word `timestamp`. The broker's exclusion clause, added to the filter
+    after this collector wrote it, spells the word out of the names it writes,
+    and any other clause a later change adds might not. So the collector holds
+    the window itself too, on each entry's own time. An entry
     with no time that reads as one stays. A finding says that the time is
     unknown only when none of its lines carries a timestamp.
     """

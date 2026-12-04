@@ -795,6 +795,9 @@ const (
 	a2aNotifyPlatformEnvVar = "A2A_NOTIFY_PLATFORM"
 	a2aNotifyPlatformGchat  = "google_chat"
 	a2aNotifyPlatformSlack  = "slack"
+	// a2aNotifyPlatformInject is the inject door's (lib.NotifyPlatformInject),
+	// named in A2A_NOTIFY_CONVERSATIONS under the eval flag alone.
+	a2aNotifyPlatformInject = "inject"
 	// The agent reads A2A_NOTIFY_PLATFORM and A2A_NOTIFY_CONVERSATIONS as
 	// comma-separated lists of the platform names above.
 	a2aNotifyPlatformSeparator = ","
@@ -1703,6 +1706,42 @@ func a2aInjectBackendEnabled() bool {
 	return os.Getenv(a2aInjectBackendEnvVar) == "true"
 }
 
+// a2aInjectNotifyGrants is the inject door's chat.notify subject, exactly,
+// when the operator was deployed with the eval flag (A2A_INJECT_BACKEND), and
+// nothing otherwise: the agent's publish grant and the gateway's subscribe
+// grant both append it beside the console's, so the subject is reachable on
+// an eval install and on no other. One subject, no wildcard. Here rather
+// than in the identities file because tests/conformance resolves an appended
+// grant helper out of this file.
+func a2aInjectNotifyGrants() []string {
+	if !a2aInjectBackendEnabled() {
+		return nil
+	}
+	return []string{
+		a2aNotifySubjectInject,
+	}
+}
+
+// a2aInjectNotifyExportLines is APP's export of the inject door's notify
+// subject to TRUSTED, where the gateway reads it, and
+// a2aInjectNotifyImportLines is TRUSTED's import of it: the console's pair,
+// under the eval flag alone, "" otherwise.
+func a2aInjectNotifyExportLines() string {
+	var b strings.Builder
+	for _, subject := range a2aInjectNotifyGrants() {
+		fmt.Fprintf(&b, "      { stream: %q, accounts: [ TRUSTED ] }\n", subject)
+	}
+	return b.String()
+}
+
+func a2aInjectNotifyImportLines() string {
+	var b strings.Builder
+	for _, subject := range a2aInjectNotifyGrants() {
+		fmt.Fprintf(&b, "      { stream: { account: APP, subject: %q } }\n", subject)
+	}
+	return b.String()
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -1832,6 +1871,17 @@ func a2aNotifyPlatforms(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 	if a2aTeamsNotifyArmed(agent) {
 		platforms = append(platforms, a2aNotifyPlatformTeams)
+	}
+	// The inject door's route (chat.notify.inject), last and only on an eval
+	// install: the gateway serves it only with the door armed, and the
+	// operator grants it only under the same flag (a2aInjectNotifyGrants).
+	// Naming it here is what arms the agent side: the kanban notifier's
+	// conversation stand-in and Hermes's inject platform, and the bridge's
+	// recording of an inject conversation's route (the bridge inherits this
+	// variable). Conversations only: the agent's home-post fallback leaves
+	// it out (chat_notify.CONVERSATION_ONLY_PLATFORMS).
+	if a2aInjectBackendEnabled() {
+		platforms = append(platforms, a2aNotifyPlatformInject)
 	}
 	return platforms
 }
@@ -3011,7 +3061,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
@@ -3050,7 +3100,7 @@ accounts {
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
@@ -8021,7 +8071,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// The session worker's harness (spec.harness.sessionWorker.type), only
 	// when set: an install that leaves it out renders the gateway it had,
 	// so an operator upgrade doesn't roll the gateway for it. The gateway
-	// reads unset as Claude Code.
+	// reads unset as core-agent, the worker image's harness.
 	if t := a2aSessionHarness(agent); t != "" {
 		env = append(env, corev1.EnvVar{Name: a2aSessionHarnessEnvVar, Value: t})
 	}
@@ -10365,9 +10415,10 @@ func a2aSessionHarnessSpec(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // a2aSessionHarnessSupported is whether the operator renders a session
-// harness: claude-code. Antigravity joins when its worker isolation lands.
+// harness: core-agent, the harness the worker image carries. claude-code is
+// no longer in the image.
 func a2aSessionHarnessSupported(t string) bool {
-	return t == agentv1alpha1.AgentProfileHarnessClaudeCode
+	return t == agentv1alpha1.AgentProfileHarnessCoreAgent
 }
 
 // a2aSessionHarness is the session harness the gateway is given: the
@@ -10396,7 +10447,7 @@ func (r *PlatformAgentReconciler) syncSessionHarness(ctx context.Context, agent 
 		}
 		return nil
 	}
-	msg := fmt.Sprintf("spec.harness.sessionWorker.type %q is not a harness this operator renders (supported: %s); session pods run the default harness, %s", t, agentv1alpha1.AgentProfileHarnessClaudeCode, agentv1alpha1.AgentProfileHarnessClaudeCode)
+	msg := fmt.Sprintf("spec.harness.sessionWorker.type %q is not a harness this operator renders (supported: %s); session pods run the default harness, %s", t, agentv1alpha1.AgentProfileHarnessCoreAgent, agentv1alpha1.AgentProfileHarnessCoreAgent)
 	prior := meta.FindStatusCondition(agent.Status.Conditions, sessionHarnessCondition)
 	first := prior == nil || prior.Reason != sessionHarnessReasonNotSupported || prior.Message != msg
 	if !meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{

@@ -375,6 +375,20 @@ class TestSessionKvServerApi(unittest.TestCase):
             self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 200, bad)
             self.assertNotIn("task_id", self.client.get(f"/v1/sessions/{sid}/metadata").json()["conversation_route"], bad)
 
+    def test_an_inject_route_is_held_to_the_inject_doors_key(self):
+        # The eval inject door's conversations are a platform the gateway can
+        # hold (its chat.notify.inject route, armed on an eval install only):
+        # a route naming it is recorded for an inject: key and refused for
+        # any other backend's key, as every platform's is.
+        sid = "a2a-ctx-0123abcd"
+        body = {"platform": "inject", "conversation": "inject:eval/run-1", "context_id": "ctx-0123abcd"}
+        self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 200)
+        self.assertEqual(self.client.get(f"/v1/sessions/{sid}/metadata").json()["conversation_route"],
+                         {"platform": "inject", "conversation": "inject:eval/run-1", "context_id": "ctx-0123abcd"})
+        for conversation in ("console:tab-1", "slack:dm/D123", "inject:"):
+            body["conversation"] = conversation
+            self.assertEqual(self.client.put(f"/v1/sessions/{sid}/route", json=body).status_code, 400, conversation)
+
     def test_a_route_keeps_valid_user_id_and_chat_type(self):
         sid = "a2a-ctx-0123abcd"
         hmac_user = "hmac:0123456789abcdef0123456789abcdef"
@@ -12077,6 +12091,21 @@ class TestCardStop(unittest.TestCase):
         body = self.stop(conversation=conversation).json()
         self.assertEqual(self.stopped_ids(body), ["t_console", "t_console_bare"])
         self.assertEqual(self.status("t_other_tab"), "running")
+
+    def test_an_inject_card_whose_thread_names_its_turn_is_found(self):
+        # An eval install's inject card carries its turn's task the same way
+        # ("inject:<key>#<taskId>", or a bare "#" with none), so the seed
+        # matches it by the key before the separator too.
+        conversation = "inject:eval-1"
+        self.card("t_inject", "running", session=None)
+        self.subscribe("t_inject", thread_id=conversation + "#task-7")
+        self.card("t_inject_no_task", "running", session=None)
+        self.subscribe("t_inject_no_task", thread_id=conversation + "#")
+        self.card("t_other_case", "running", session=None)
+        self.subscribe("t_other_case", thread_id="inject:eval-10#task-8")
+        body = self.stop(conversation=conversation).json()
+        self.assertEqual(self.stopped_ids(body), ["t_inject", "t_inject_no_task"])
+        self.assertEqual(self.status("t_other_case"), "running")
 
     def test_link_children_that_inherited_our_subscription_are_left_alone(self):
         """Hermes copies our card's subscription onto every link child, from

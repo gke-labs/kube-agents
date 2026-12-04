@@ -301,8 +301,10 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		IncidentSlackHome:     os.Getenv(hermesbridge.IncidentSlackHomeEnv),
 		IncidentGchatHome:     os.Getenv(hermesbridge.IncidentGchatHomeEnv),
 		IncidentSlackHomeFile: os.Getenv(hermesbridge.IncidentSlackHomeFileEnv),
-		ActivitySecret:        os.Getenv(hermesbridge.ActivitySecretEnv),
-		Logger:                log,
+		// Inject door routes, on an eval install alone (route.go).
+		InjectRoute:    hermesbridge.InjectRouteFromEnv(),
+		ActivitySecret: os.Getenv(hermesbridge.ActivitySecretEnv),
+		Logger:         log,
 		// The card stop's request to the same session-kv server
 		// (a2a/hermes-bridge/cardstop.go).
 		CardStopTimeout: time.Duration(envInt(log, "BRIDGE_CARD_STOP_TIMEOUT_SECONDS", defaultCardStopTimeoutSeconds)) * time.Second,
