@@ -46,7 +46,7 @@ const (
 	noticeProfileTier        = "%s doesn't run at tier %s"
 	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
 	// scheduled scripts alone (spec.scriptsOnly, #5622).
-	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests"
+	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
 	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
 	noticeProfileAmbiguous   = "more than one agent profile is pinned to cluster %s"
 	noticeProfileNoGeneric   = "no agent profile serves cluster %s"
