@@ -1,6 +1,8 @@
 package coreagent_test
 
 import (
+	"io/fs"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -50,5 +52,35 @@ func grantsExactly(t *testing.T, out persona.Output, want ...string) {
 	t.Helper()
 	if !slices.Equal(out.Allowed, want) {
 		t.Errorf("granted %v, want exactly %v", out.Allowed, want)
+	}
+}
+
+// A shipped persona's skills reach the model on core-agent: the skills
+// toolset (list_skills, load_skill) serves what the rendering's snapshot
+// holds, so every skill must read back from it under its own name. This is
+// what the older check that the persona granted Claude Code's Skill tool
+// stood for.
+func TestAShippedPersonasSkillsAreLoadable(t *testing.T) {
+	for name, dir := range map[string]string{"cluster": clusterPersonaDir, "tse": tsePersonaDir} {
+		t.Run(name, func(t *testing.T) {
+			p := load(t, dir)
+			out := renderShipped(t, p)
+			root := filepath.Join(t.TempDir(), "agent-persona")
+			if err := render.WriteFiles(root, out.Files); err != nil {
+				t.Fatal(err)
+			}
+			r, err := coreagent.Snapshot(root)
+			if err != nil {
+				t.Fatalf("snapshot: %v", err)
+			}
+			if len(p.Skills) == 0 {
+				t.Fatal("the persona has no skills")
+			}
+			for _, s := range p.Skills {
+				if _, err := fs.ReadFile(r.Skills, s.Name+"/"+persona.SkillFile); err != nil {
+					t.Errorf("skill %s isn't loadable: %v", s.Name, err)
+				}
+			}
+		})
 	}
 }
