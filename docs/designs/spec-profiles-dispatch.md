@@ -433,9 +433,12 @@ leave open:
   whatever tier it was admitted at and of either kind (a confirmed chain's children and wakes
   inherit the flag, so each of them runs on a Job too): one whose tier has no Job runner is
   refused at admission (`change-needs-job`), and the permit is minted only for a task on a Job
-  (#5646). Under Job mode every profile has a Job template at each of its live tiers for
-  this, so the refusal is what an install without Job mode, or a profile without a
-  template, gets. Otherwise it carries no `permits` key at all, never an empty list, so its
+  (#5646). The flag follows the chain, not a profile: every profile task below a confirmed turn
+  inherits it, at any depth, and each one that names a cluster and runs on a Job is minted the
+  permit, whatever its profile or persona. Only a wake's children, and every task below them,
+  start without it (`childChangeRequested` in `a2a/gateway/delegation.go`). Under Job mode every
+  profile has a Job template at each of its live tiers for this, so the refusal is what an
+  install without Job mode, or a profile without a template, gets. Otherwise it carries no `permits` key at all, never an empty list, so its
   claims are those of a token minted before the claim existed. The `taskCredential` never
   carries one, and the callout refuses one that does. Both name the task, its profile and
   tier, the pod, and the pod's UID as the pool saw it at the offer. Both expire at the
