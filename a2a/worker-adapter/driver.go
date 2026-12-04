@@ -129,6 +129,11 @@ type Event struct {
 	ModelDropped bool
 
 	Text string
+	// Delta marks an EventProgress whose Text is a piece of a text block
+	// streamed in parts (agy's text deltas), not a whole block: a line may
+	// run on into the next one, so the adapter holds a step line still open
+	// at its end (chatanswer.HeldStepTail).
+	Delta bool
 
 	Tool  string
 	Input json.RawMessage
