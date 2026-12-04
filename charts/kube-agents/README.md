@@ -1497,6 +1497,21 @@ everyone but the operator's ServiceAccount from making or unmaking a built-in
 `kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
 
+Another, `kube-agents-agentschedule-creator`, is generated from
+`k8s-operator/config/admission/agentschedule-creator-policy.yaml`. A user
+`AgentSchedule` runs at its creator's tier, named by its
+`kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations,
+so the policy keeps everyone but the operator's ServiceAccount from setting or
+changing them, or the `kubeagents.x-k8s.io/created-under-policy` annotation that
+names the policy a creator was written under (the operator admits a creator only
+when it names the live policy's uid). Anyone else's change to a schedule's spec (except `spec.suspend`)
+must remove them. Where it is rendered, the chart also sets
+`A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
+policy and its binding each time it reconciles a user schedule, and admits none
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
+Kubernetes 1.29 every user schedule reads `Accepted=False`
+(`CreatorPolicyMissing`).
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's

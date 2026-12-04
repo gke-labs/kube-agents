@@ -126,6 +126,11 @@ LINE_BREAK = "\n"
 # A line that opens a JSON document, and an indented line continuing a warning.
 JSON_LINE_RE = re.compile(r"^[{\[]", re.M)
 CONTINUATION_PREFIXES = (" ", "\t")
+# gcloud's stderr progress line for get-server-config, which lands between or
+# after the JSON documents of a chained command run to run. Moved after them
+# (progress_lines_last) only when the rest is JSON documents and blank lines;
+# the location it names stays in the key.
+GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 # Hermes' skill_view result lists a skill's files per support directory as
 # glob/rglob returns them, in directory order, which differs from pod to pod:
 # `linked_files` (tools/skills_tool.py `_skill_linked_files`) and, when the
@@ -246,6 +251,14 @@ RFC1123_RE = re.compile(
 OPENSSL_TS_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})(?: GMT)?\b")
 # `Nov  2 04:13` and `Nov  2  2025` (ls -l).
 LS_DATE_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) {1,2}(?:(\d{2}):(\d{2})|(\d{4}))\b")
+# The `..` entry of `ls -la` shows the parent directory's mtime, which tracks
+# how long the install has been up, not anything a case asks about: its time
+# keys as one fixed token (Normalizer.ls_time), still noted for answers. The
+# line before the date (mode, links, owner, group, size, `-h`'s too) and the name after it
+# must be a directory's `..` entry exactly; `.` and every other entry bucket.
+LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+(?:[.,]\d+)?[KMGTP]?\s+$")
+LS_PARENT_ENTRY_TAIL = " .."
+TIME_LS_PARENT = f"{OPEN}{TIME_CLASS}_ls_parent{CLOSE}"
 # `Thursday, November 05, 2026 (UTC, UTC+00:00)`: the date Hermes writes into
 # the system prompt as "Conversation started". It has no time of day, so it
 # becomes how many calendar days it is from the request's own day (in the
@@ -388,10 +401,17 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
 # a miss, never a wrong answer. Decided over the whole request, like the CIDR
 # decision, so a later message can change how an earlier one keys.
-SHA_KEY = "sha"
+# The version-control verbs print the same commits under `revision`: `clone`'s
+# head of the install's GitOps repository, `publish`'s new commit,
+# `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
+# when the branch has not moved, so the guard above covers it). Every
+# `revision` in agents/ scripts is a commit or a git object id. Helm and
+# Deployment revisions are numbers; Argo CD's sync revision is a GitOps commit
+# and binding it is intended.
+SHA_KEYS = ("sha", "revision")
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
-SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
@@ -584,6 +604,32 @@ SIMILAR_FILES_KEY = "similar_files"
 # content is written `...\nINVENTORY.md`, with a word character before it.
 DROPPED_FILE_BEFORE = r"(?:(?<![\w.-])|(?<=\\[ntr]))"
 DROPPED_FILE_AFTER = r"(?![\w-]|\.\w)"
+# The fleet audit's `start` finds the stream's ledger by label (audit_report.py
+# `_open_ledgers_labelled`, logged `[FLEET-AUDIT] forge issue-list <repo>`) and,
+# when that listing comes back empty, reads the ledgers the report store
+# remembers, highest first, until one is open and labelled or a read fails
+# (`_ledger_the_listing_left_out`), logging
+# `[FLEET-AUDIT] forge issue-view <repo> #<n>` for each. The numbers, and how many
+# there are, come from the install's run history, so they differ between
+# otherwise identical runs. What the reads found stays in the key: the output's
+# `issue` field, the "left out #<n>" WARNING, a `FAILED:` line and "could not
+# read #<n>". So the run of `issue-view` log lines straight after an
+# `issue-list` log line for the same repository is dropped from the key (the
+# forwarded request is unchanged); any other `issue-view` line stays. A number
+# only those lines held is never served: an answer that holds it with no digit
+# beside it is not saved (Mapping.answer_repeats_bare_number). A number the
+# rest of the text keeps as a ledger (`#<n>`, or `"issue": <n>`: the found
+# ledger's) is keyed there and stays allowed.
+FLEET_AUDIT_LOG_PREFIX = r"(?:\[[^\]\n\\]*\] )?\[FLEET-AUDIT\] "
+FLEET_AUDIT_REPO = r"[\w.⟦⟧-]+/[\w.⟦⟧-]+"
+LEDGER_PROBE_RUN_RE = re.compile(
+    r"(?m)^(" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-list (" + FLEET_AUDIT_REPO + r"))"
+    r"((?:\n" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-view \2 #\d+)+)$")
+LEDGER_PROBE_NUMBER_RE = re.compile(r"#(\d+)$", re.M)
+LEDGER_PROBE_MARKER = "[FLEET-AUDIT] forge issue-view"
+# How the kept text names a ledger: `#<n>`, or the output's `issue` field
+# (its quotes may be backslash-escaped). The number follows.
+LEDGER_KEPT_BEFORE = r'(?:#|\bissue\\*"\s*:\s*)'
 # The front door's kanban_create result carries `"queued": true, "queue":
 # {"running": N, "limit": M}` when the new card's class has no free dispatcher
 # slot at that moment, and neither key otherwise; being queued doesn't change the
@@ -689,6 +735,31 @@ def warnings_last(text: str) -> str:
     return text
 
 
+def progress_lines_last(text: str) -> str:
+    """JSON documents with gcloud progress lines among them, as the documents and then those lines.
+
+    Any other line (an ERROR, plain output) keeps the whole text in its order.
+    """
+    lines = text.split(LINE_BREAK)
+    progress = [line for line in lines if GCLOUD_PROGRESS_LINE_RE.match(line)]
+    if not progress:
+        return text
+    rest = LINE_BREAK.join(line for line in lines if not GCLOUD_PROGRESS_LINE_RE.match(line)).strip()
+    decoder = json.JSONDecoder()
+    end = 0
+    while end < len(rest):
+        if rest[end] not in JSON_OPENERS:
+            return text
+        try:
+            _, end = decoder.raw_decode(rest, end)
+        except ValueError:
+            return text
+        end = len(rest) - len(rest[end:].lstrip())
+    if not rest:
+        return text
+    return LINE_BREAK.join([rest] + progress)
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -719,6 +790,15 @@ def sorted_skill_listings(text: str) -> str:
     if tail is not None:
         return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
     return json.dumps(parsed, ensure_ascii=False) if moved else text
+
+
+def ls_parent_entry(m: "re.Match[str]") -> bool:
+    """Whether an LS_DATE_RE match is the date of an `ls -l` line for `..` (LS_PARENT_ENTRY_HEAD_RE)."""
+    text = m.string
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -935,6 +1015,9 @@ class Mapping:
     # Whether a kanban_create result the key dropped `queued` from was queued
     # (without_queue_fields), which an answer must not talk about.
     create_queued: bool = False
+    # Ledger numbers only the dropped fleet-audit probe lines held
+    # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
+    dropped_ledger_numbers: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -963,7 +1046,8 @@ class Mapping:
         return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued)
+                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
+                       set(self.dropped_ledger_numbers))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1177,6 +1261,9 @@ class Mapping:
         for value in self.proposal_numbers:
             if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
                 return True
+        for value in self.dropped_ledger_numbers:
+            if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
+                return True
         return self.answer_repeats_dropped_count(text)
 
     def answer_repeats_dropped_count(self, text: str) -> bool:
@@ -1341,7 +1428,7 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` field kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
         return self.mapping.placeholder(cls, value)
@@ -1356,7 +1443,7 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
@@ -1404,6 +1491,7 @@ class Normalizer:
         self.mapping.dates |= other.dates
         self.mapping.today_dates |= other.today_dates
         self.mapping.proposal_numbers |= other.proposal_numbers
+        self.mapping.dropped_ledger_numbers |= other.dropped_ledger_numbers
 
     def note_counts(self, payload: Any, key: Optional[str] = None) -> None:
         """Every integer in a dropped event's payload, with the key it sat under (Mapping.answer_repeats_dropped_count)."""
@@ -1441,6 +1529,21 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+
+    def ledger_probes_dropped(self, text: str) -> str:
+        """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
+        if LEDGER_PROBE_MARKER not in text:
+            return text
+        numbers: Set[str] = set()
+
+        def drop(m: "re.Match[str]") -> str:
+            numbers.update(LEDGER_PROBE_NUMBER_RE.findall(m.group(3)))
+            return m.group(1)
+
+        kept = LEDGER_PROBE_RUN_RE.sub(drop, text)
+        self.mapping.dropped_ledger_numbers.update(
+            n for n in numbers if not re.search(LEDGER_KEPT_BEFORE + re.escape(n) + PROPOSAL_NUMBER_AFTER, kept))
+        return kept
 
     def beside(self, flag: bool, walk: Callable[[], Any]) -> Any:
         """Run `walk` with time_beside also set when `flag` is, then restore the enclosing value.
@@ -1547,13 +1650,14 @@ class Normalizer:
         positions. It binds nothing; a value it swaps is the placeholder the
         binding pass would have given it.
         """
-        text = warnings_last(text)
+        text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
         if nested is not None:
             return json.dumps(self.walk(nested), sort_keys=True, ensure_ascii=False)
         if strip:
             self.digest_guards(text)
             text = strip_recent_work(text)
+        text = self.ledger_probes_dropped(text)
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1764,7 +1868,8 @@ class Normalizer:
                 )
         except ValueError:
             return m.group(0)
-        return self.timestamp(m.group(0), when)
+        token = self.timestamp(m.group(0), when)
+        return TIME_LS_PARENT if ls_parent_entry(m) else token
 
     def age_columns(self, text: str) -> str:
         """Replace ages in a table's AGE / LAST SEEN / Age column, by column position."""

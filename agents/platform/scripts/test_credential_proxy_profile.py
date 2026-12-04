@@ -3310,13 +3310,16 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 ("GET", "{stream}/runs/{start}"),
                 ("PUT", "{stream}/runs/{run}"),
                 ("PUT", "{stream}/runs/{start}"),
+                ("GET", "{stream}/runs/{declared}"),
+                ("PUT", "{stream}/runs/{declared}"),
                 ("PUT", "{stream}/latest"),
                 ("DELETE", "{stream}/latest"),
             ],
             [
                 (method, pattern.pattern.replace(credential_proxy._REPORT_STREAM, "{stream}").replace(
                     credential_proxy._REPORT_RUN_STAMP, "{run}").replace(
-                    credential_proxy._REPORT_RUN_START, "{start}"))
+                    credential_proxy._REPORT_RUN_START, "{start}").replace(
+                    credential_proxy._REPORT_DECLARED, "{declared}"))
                 for method, pattern in credential_proxy.REPORT_CREDENTIAL_ROUTES
             ],
         )
