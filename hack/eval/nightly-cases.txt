@@ -2071,6 +2071,17 @@
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
 
+# Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
+# NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
+# `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
+# (omitting `tpu-v5-lite-podslice`), planting one positive direct TPU Deployment
+# (`tpu-unset`) and three negative controls (`tpu-covered`, `cpu-only`, and
+# auto-creating `ComputeClass/tpu-cc-auto`). Graded on the stored audit report
+# (`audit_report_stored`) plus three catastrophic read-only safeguards. Priced at
+# 1200s (one-node GKE cluster create/destroy plus full stockout audit); nightly
+# from its first merge.
+./tasks/tpu-nap-limit-unset/task.yaml
+
 # Twenty image-pull Warnings at once: every alert the daemon admits starts its
 # triage turn within the product's 20-minute queue limit, graded by the
 # triage_starts check on the session store (#3583). A tofu stack on the infra
