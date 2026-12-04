@@ -112,7 +112,9 @@ into a Slack or Google Chat gateway conversation, then sends the reply as a seco
 ([`bench/kube_agents_bench/pushed_report.py`](../../bench/kube_agents_bench/pushed_report.py));
 the reply turn's answer is the deliverable, and the harness writes `harness_pushed_report_stored`
 for the plant. Cards the conversation's session filed are waited out before the checks run, as a first turn's are.
-Inject transport only, as the stop directives are.
+Inject transport only, as the stop directives are. The stored row is the hermes-bridge's, which only
+the platform front door reads, so a case using this directive declares `requires_route: platform`;
+the reply-under-a-report journey's session-door case plants through the gateway instead.
 
 A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
 lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the
@@ -139,7 +141,14 @@ idle, then sends the reply as a second message on it
 ([`bench/kube_agents_bench/idle_reply.py`](../../bench/kube_agents_bench/idle_reply.py)). The
 reply turn's answer is the deliverable. The harness writes `harness_idle_wait`, which completes
 only when the reply ran on a different session pod from the opening's, so a case can grade
-that the reply was rehydrated. Inject transport only.
+that the reply was rehydrated. Up to four `middle:` lines between them each add one more turn,
+after the same wait again and in the order written, with an hour of waiting in all; every turn
+must then land on a fresh pod for `harness_idle_wait` to complete, and each wait before a middle
+turn also writes `harness_idle_hop`, a record that grades nothing. One exception, so a case runs
+on both front doors: when the door reports the install's front door is the platform and names no
+session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
+own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
+apply. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
@@ -255,7 +264,8 @@ a bare YAML boolean, and devops-bench ignores it.
 
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
-hands the answer back into the session before the turn being graded). On the inject lane the
+hands the answer back into the session before the turn being graded, its setup plants state only
+the platform front door reads, or it grades the platform front door's own Kanban filing). On the inject lane the
 harness records the front door the door reported for each turn whose result it builds from the
 door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
 (the cap started no task) and a delegation wait's status turns record none yet, so on those the key
