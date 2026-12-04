@@ -465,8 +465,8 @@ func TestTheCoreAgentEnvelopeCarriesTheTurnBudget(t *testing.T) {
 func TestATurnThatUsedItsBudgetFailsWithErrorMaxTurns(t *testing.T) {
 	for line, want := range map[string]string{
 		`{"type":"result","failed":true,"reason":"max_turns","error":"the turn used its model calls (20)"}`: coreAgentMaxTurnsToken,
-		`{"type":"result","failed":true,"error":"model: boom"}`:                                         coreAgentErrorToken,
-		`{"type":"result","failed":true,"reason":"something-newer","error":"x"}`:                         coreAgentErrorToken,
+		`{"type":"result","failed":true,"error":"model: boom"}`:                                             coreAgentErrorToken,
+		`{"type":"result","failed":true,"reason":"something-newer","error":"x"}`:                            coreAgentErrorToken,
 	} {
 		evs, err := coreAgentDriver{}.NewDecoder().Decode([]byte(line))
 		if err != nil || len(evs) != 1 || !evs[0].Failed {
