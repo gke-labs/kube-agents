@@ -312,6 +312,23 @@ func (d *profileDirectory) names() []string {
 	return out
 }
 
+// pinnedToForTurns is pinnedTo less the profiles whose card says
+// scriptsOnly (#5622): the profiles a task addressed to a yielding profile
+// may be handed to. A scriptsOnly profile pinned to a cluster runs its
+// scripts there and takes no model turn, so it neither takes the generic
+// agent's turns for that cluster nor makes them ambiguous. Its tiers still
+// bound the cluster's other profiles (checkPinnedTiers), as any pin's do.
+func (d *profileDirectory) pinnedToForTurns(t clusterTarget) []string {
+	var out []string
+	for _, name := range d.pinnedTo(t) {
+		if c, ok := d.lookup(name); ok && c.ScriptsOnly {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 // pinnedTo is every profile pinned to t, in name order.
 func (d *profileDirectory) pinnedTo(t clusterTarget) []string {
 	if d == nil {
@@ -404,7 +421,7 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 		if !card.YieldToPinned {
 			return addressee, &target, nil
 		}
-		switch pinned := dir.pinnedTo(target); len(pinned) {
+		switch pinned := dir.pinnedToForTurns(target); len(pinned) {
 		case 0:
 			return addressee, &target, nil
 		case 1:
