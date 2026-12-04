@@ -87,7 +87,7 @@ func publicHTTPSEgressRule() networkingv1.NetworkPolicyEgressRule {
 }
 
 // hindsightEgressRule is TCP 8888 to hindsight-api's pods in the agent's
-// namespace: the curator's edge (buildA2ACuratorEgressPolicy) and, on a
+// namespace: the curator's edge (buildA2ACuratorNetworkPolicy) and, on a
 // Hindsight install, the gateway's. One copy, so the two cannot drift apart.
 func hindsightEgressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.NetworkPolicyEgressRule {
 	return networkingv1.NetworkPolicyEgressRule{
