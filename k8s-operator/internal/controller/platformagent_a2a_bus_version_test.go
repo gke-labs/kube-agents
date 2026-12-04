@@ -425,3 +425,31 @@ func TestAnUnversionedImageMessageSaysHowToFixIt(t *testing.T) {
 		t.Errorf("message %q, want the tagged form of the same reference as the fix", msg)
 	}
 }
+
+// An install upgraded to the guard whose bus already runs the operator's own
+// version has no record and nothing newer to roll to: the live version is
+// recorded all the same, on the first reconcile. Found on a live run, where an
+// unchanged image left the record unwritten.
+func TestAnExistingBusIsRecordedWithoutARoll(t *testing.T) {
+	d := guardA2ABusImage(guardImage210, nil, nil, guardImage210)
+	if d.Image != guardImage210 || d.Refused != "" || d.Record == nil || d.Record.Version.String() != "2.10.29" {
+		t.Errorf("decision = %+v, want applied as is and 2.10.29 recorded", d)
+	}
+	g := newGuardRig(t, guardImage210, "", guardImage210)
+	if !g.stsApplied || g.stsRec == nil || g.stsRec.Version.String() != "2.10.29" {
+		t.Errorf("applied %v, record at the apply %+v; want 2.10.29 recorded before it", g.stsApplied, g.stsRec)
+	}
+}
+
+// The held message names one image when the kept and refused ones are the same,
+// and the unreadable record's message names the annotation once.
+func TestTheHeldMessageReadsCleanly(t *testing.T) {
+	d := guardA2ABusImage(guardImage211, nil, errors.New("invalid character"), guardImage211)
+	msg := a2aBusImageHeldMessage(guardImage211, d, nil, errors.New("invalid character"))
+	if strings.Count(msg, guardImage211) != 1 {
+		t.Errorf("message names the image %d times: %s", strings.Count(msg, guardImage211), msg)
+	}
+	if strings.Count(msg, a2aBusVersionAnnotation) > 2 {
+		t.Errorf("message repeats the annotation: %s", msg)
+	}
+}

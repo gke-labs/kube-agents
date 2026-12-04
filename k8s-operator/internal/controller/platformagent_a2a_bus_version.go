@@ -156,7 +156,7 @@ func a2aBusVersionRecordOf(agent *agentv1alpha1.PlatformAgent) (*a2aBusVersionRe
 	}
 	var rec a2aBusVersionRecord
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-		return nil, fmt.Errorf("the %s annotation: %w", a2aBusVersionAnnotation, err)
+		return nil, err
 	}
 	return &rec, nil
 }
@@ -211,10 +211,13 @@ func guardA2ABusImage(want string, rec *a2aBusVersionRecord, recErr error, live 
 		return refuse(a2aBusRecordUnreadable, nil, nil)
 	}
 	v, versioned := a2aBusImageVersion(want)
+	var seeded *a2aBusVersionRecord
 	if rec == nil && keepable(nil) {
-		// No record (a re-created PlatformAgent, or one stripped of it), but
-		// a bus running: it counts as the record.
+		// No record (an install from before the guard, a re-created
+		// PlatformAgent, or one stripped of it), but a bus running: it counts
+		// as the record, and is written as one.
 		rec = &a2aBusVersionRecord{Version: liveV}
+		seeded = rec
 		if !versioned || v.Less(liveV) {
 			why := a2aBusImageOlder
 			if !versioned {
@@ -235,7 +238,7 @@ func guardA2ABusImage(want string, rec *a2aBusVersionRecord, recErr error, live 
 	case rec.Version.Less(v):
 		return a2aBusImageDecision{Image: want, Record: &a2aBusVersionRecord{Version: v}}
 	default:
-		return a2aBusImageDecision{Image: want}
+		return a2aBusImageDecision{Image: want, Record: seeded}
 	}
 }
 
@@ -345,13 +348,16 @@ func setA2ABusServerImage(sts *appsv1.StatefulSet, image string) {
 // a2aBusImageHeldMessage says which image was refused, why, what runs
 // instead, and how to change it.
 func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersionRecord, recErr error) string {
-	kept := "The A2A bus keeps running " + d.Image
-	if d.Image == "" {
-		kept = "The A2A bus StatefulSet isn't applied"
+	kept := "The A2A bus keeps running " + d.Image + " instead of " + want
+	switch d.Image {
+	case "":
+		kept = "The A2A bus StatefulSet isn't applied instead of " + want
+	case want:
+		kept = "The A2A bus keeps running " + want
 	}
 	if d.Refused == a2aBusRecordUnreadable {
-		return fmt.Sprintf("%s instead of %s: the %s annotation can't be read (%v), so the image can't be checked against the newest NATS server version the bus has run. Fix the annotation to {\"version\": \"<major.minor.patch>\"}, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
-			kept, want, a2aBusVersionAnnotation, recErr)
+		return fmt.Sprintf("%s: the %s annotation can't be read (%v), so the image can't be checked against the newest NATS server version the bus has run. Fix the annotation to {\"version\": \"<major.minor.patch>\"}, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
+			kept, a2aBusVersionAnnotation, recErr)
 	}
 	why := "its tag doesn't start with a NATS server version, so it can't be checked against the newest version the bus has run"
 	fix := fmt.Sprintf("set a bus image whose tag starts with NATS server version %s or later", rec.Version)
@@ -367,8 +373,8 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 	if d.Image == "" {
 		kept += " (the image it runs isn't this operator's repository with a version at or above that)"
 	}
-	return fmt.Sprintf("%s instead of %s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
-		kept, want, why, fix, a2aBusVersionAnnotation)
+	return fmt.Sprintf("%s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
+		kept, why, fix, a2aBusVersionAnnotation)
 }
 
 func a2aBusImageHeldConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
