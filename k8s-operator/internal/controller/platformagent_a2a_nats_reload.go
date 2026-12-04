@@ -755,11 +755,14 @@ func (r *PlatformAgentReconciler) actOnA2ABusReload(ctx context.Context, agent *
 	return nil
 }
 
-// a2aBusVarz is what a reload reads from one server's /varz.
+// a2aBusVarz is what the operator reads from one server's /varz: a reload
+// its start and config_load_time, a version read (readA2ABusRunningVersions)
+// its version.
 type a2aBusVarz struct {
-	Name   string `json:"server_name"`
-	Start  string `json:"start"`
-	Loaded string `json:"config_load_time"`
+	Name    string `json:"server_name"`
+	Start   string `json:"start"`
+	Loaded  string `json:"config_load_time"`
+	Version string `json:"version"`
 }
 
 // a2aBusVarz reads one bus server's /varz by its pod IP: a Service answers
@@ -806,9 +809,15 @@ func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 	if pod.Status.PodIP == "" {
 		return a2aBusVarz{}, fmt.Errorf("A2A bus pod %s has no IP yet", pod.Name)
 	}
+	url := "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(a2aNATSMonitorPort)) + a2aBusVarzPath
+	return a2aBusReadVarzAt(ctx, url, pod.Name)
+}
+
+// a2aBusReadVarzAt reads and decodes one /varz at url, pod's: no proxy, no
+// redirect, at most a2aBusVarzMaxBytes, within a2aBusVarzTimeout.
+func a2aBusReadVarzAt(ctx context.Context, url, pod string) (a2aBusVarz, error) {
 	ctx, cancel := context.WithTimeout(ctx, a2aBusVarzTimeout)
 	defer cancel()
-	url := "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(a2aNATSMonitorPort)) + a2aBusVarzPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return a2aBusVarz{}, err
@@ -819,11 +828,11 @@ func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return a2aBusVarz{}, fmt.Errorf("%s (%s) answered %s", url, pod.Name, resp.Status)
+		return a2aBusVarz{}, fmt.Errorf("%s (%s) answered %s", url, pod, resp.Status)
 	}
 	var varz a2aBusVarz
 	if err := json.NewDecoder(io.LimitReader(resp.Body, a2aBusVarzMaxBytes)).Decode(&varz); err != nil {
-		return a2aBusVarz{}, fmt.Errorf("decoding %s (%s): %w", url, pod.Name, err)
+		return a2aBusVarz{}, fmt.Errorf("decoding %s (%s): %w", url, pod, err)
 	}
 	return varz, nil
 }
