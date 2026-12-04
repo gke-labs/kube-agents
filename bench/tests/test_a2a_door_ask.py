@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.server
 import json
 import threading
+from pathlib import Path
 
 import pytest
 from kube_agents_bench import a2a_door, harness
@@ -235,7 +236,6 @@ def test_the_harness_knows_the_directive():
 
 def _validator():
     import importlib.util
-    from pathlib import Path
 
     path = Path(__file__).resolve().parents[2] / "scripts" / "validate_bench_cases.py"
     spec = importlib.util.spec_from_file_location("validate_bench_cases_for_door_ask", path)
@@ -244,12 +244,30 @@ def _validator():
     return module
 
 
-def test_the_lints_copies_agree_with_the_bench():
-    from kube_agents_bench import cases
+def test_the_lint_reads_the_harnesss_own_parser_and_its_trace_types_agree():
+    from kube_agents_bench import cases, door_directive
 
     lint = _validator()
-    assert lint.DOOR_ASK_DIRECTIVE == a2a_door.DIRECTIVE
+    assert lint.DOOR_DIRECTIVE_FILE.resolve() == Path(door_directive.__file__).resolve()
+    assert a2a_door.parse is door_directive.parse and a2a_door.DIRECTIVE == door_directive.DIRECTIVE
     assert lint.DOOR_ASK_TRACE_CHECK_TYPES == cases.TRANSPORT_BLIND_CHECK_TYPES
+
+
+@pytest.mark.parametrize("first", [
+    f"{D}]",
+    f"{D} caller=a",
+    f"{D} caller=a caller=b]",
+    f"{D} caller=a deadline=3]",
+    f"{D} caller=:google:me@example.com]",
+    f"{D}caller=a]",
+])
+def test_the_lint_refuses_a_malformed_door_directive_before_the_lease(first):
+    assert any("prompt:" in p for p in _lint(f"{first}\nask", []))
+
+
+def test_the_lint_refuses_a_door_ask_with_nothing_to_ask_or_a_second_directive():
+    assert _lint(f"{D} caller=a]\n", [])
+    assert _lint(f"{D} caller=a]\n[bench:profile name=x] ask", [])
 
 
 def _lint(prompt, checks):

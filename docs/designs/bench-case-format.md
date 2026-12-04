@@ -100,7 +100,8 @@ started no task, and the ends the inject transport calls infrastructure (one the
 a rejected end, an executor's own failure) are infrastructure, as are a canceled end and a
 completed end with no result. The door shows no tool calls, so a door ask's trajectory carries
 none, and the validator refuses a trace check (`tool_called`, the `worker_*` checks,
-`report_times_in_window`) on one. Any case that drives the door builds on that module's client,
+`report_times_in_window`) on one. The validator also parses the directive with the harness's own
+parser (`bench/kube_agents_bench/door_directive.py`), so a malformed one fails before a lease. Any case that drives the door builds on that module's client,
 not a second one.
 
 A prompt that starts with `[bench:profile name=<profile> <key>=<value> ...]` sends its ask to that
