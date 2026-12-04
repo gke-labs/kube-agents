@@ -22,6 +22,38 @@ os.environ.pop("HERMES_EXEC_ASK", None)
 
 failures: list[str] = []
 
+#: Commands that ran a write, or wrote a file, while the gate read them as a
+#: read. Each is refused under risk 'high'.
+HIDDEN_WRITES = (
+    ("a verb behind an unknown flag", "kubectl --force -n delete get pod x -n prod"),
+    ("a subcommand behind an unknown flag", "kubectl rollout -R -n restart status deployment x -n prod"),
+    ("a helm verb behind an unknown flag", "helm --force -n upgrade list -n x chart"),
+    ("a dry run cancelled past --cascade", "kubectl delete pod y --dry-run=client --cascade --dry-run=none"),
+    ("a dry run taken as a flag's value", "kubectl set env deploy/x A=b -e --dry-run=client"),
+    ("a raw request beside a dry run", "kubectl delete --raw /api/v1/namespaces/default/pods/x --dry-run=client"),
+    ("a dry run inside a comment", "kubectl delete ns foo # --dry-run=client"),
+    ("a dry run cancelled by a parameter default", "kubectl delete ns foo --dry-run=client ${Z:---dry-run=none}"),
+    ("dump by brace expansion", "kubectl cluster-info {dump,}"),
+    ("dump by a line continuation", "kubectl cluster-info du\\\nmp"),
+    ("a quoted operator read as a break", "kubectl delete pod x --dry-run=client ';' echo --dry-run=none"),
+    ("a number read as a redirect's descriptor", "kubectl --request-timeout 5 >/dev/null run get --image=x"),
+    ("a profile written to a chosen path", "kubectl version --client --profile=cpu --profile-output=/opt/data/jobs.json"),
+    ("a cache written to a chosen path", "kubectl get pods --cache-dir=/opt/data/x"),
+    ("impersonation", "kubectl get pods --as system:admin"),
+    ("a preferences file", "kubectl get pods --kuberc /tmp/k"),
+    ("a chosen server", "kubectl get pods -As https://127.0.0.1:8443"),
+)
+#: Reads beside them that must keep running.
+PLAIN_READS = (
+    ("a read with a trailing comment", "kubectl get pods -n prod # --dry-run=client"),
+    ("a read with a plain variable", "kubectl get pods -n $NAMESPACE"),
+    ("rollout status past a namespace", "kubectl rollout -n prod status deployment/x"),
+    ("helm list past a namespace", "helm -n prod list"),
+    ("gh pr list in a named repository", "gh pr list -R o/r --state open"),
+    ("a server dry run", "kubectl delete pod y --dry-run=server -n prod"),
+    ("an unquoted jsonpath", "kubectl get pods -o jsonpath={.items[*].metadata.name}"),
+)
+
 
 def check(label: str, actual: object, expected: object) -> None:
     if actual != expected:
@@ -42,6 +74,11 @@ def main() -> int:
             failures.append(f"tools.cron_risk_gate.{func_name} is missing")
             print("\nVERIFY FAILED:\n  " + failures[-1])
             return 1
+
+    if not getattr(crg, "_BROKER_KUBECTL_READING", False):
+        failures.append("tools.cron_risk_gate could not import the broker's kubectl reading; every kubectl command would be refused")
+        print("\nVERIFY FAILED:\n  " + failures[-1])
+        return 1
 
     if not getattr(crg, "GCLOUD_READ_COMMANDS", None):
         failures.append("tools.cron_risk_gate.GCLOUD_READ_COMMANDS is empty or failed to import")
@@ -208,7 +245,17 @@ def main() -> int:
         check("high refuses smuggled dry-run in namespace",
               ap.check_all_command_guards("kubectl delete ns prod -n --dry-run=client", "local").get("approved"), False)
         check("high allows legitimate dry-run with value flag",
-              ap.check_all_command_guards("kubectl delete ns prod --cache-dir /tmp --dry-run=client", "local").get("approved"), True)
+              ap.check_all_command_guards("kubectl delete ns prod --request-timeout 5s --dry-run=client", "local").get("approved"), True)
+        # The four ways a write used to read as a read: a verb behind a flag
+        # kubectl gives the next word to, a dry run that another reading
+        # cancels, a word the shell rewrites, and a flag that writes a file
+        # or changes the identity.
+        for label, hidden_write in HIDDEN_WRITES:
+            check("high refuses " + label,
+                  ap.check_all_command_guards(hidden_write, "local").get("approved"), False)
+        for label, plain_read in PLAIN_READS:
+            check("high allows " + label,
+                  ap.check_all_command_guards(plain_read, "local").get("approved"), True)
         check("high refuses unknown flag swallowing dry-run",
               ap.check_all_command_guards("kubectl annotate ns prod audit=ok --field-manager --dry-run=client", "local").get("approved"), False)
         check("high refuses raw swallowing dry-run",
@@ -223,8 +270,10 @@ def main() -> int:
               ap.check_all_command_guards("kubectl --profile-output get delete ns prod", "local").get("approved"), False)
         check("high refuses oc profile-output shift",
               ap.check_all_command_guards("oc --profile-output get delete project prod", "local").get("approved"), False)
-        check("high allows profile-output with value",
-              ap.check_all_command_guards("kubectl --profile-output /tmp/prof get pods", "local").get("approved"), True)
+        check("high refuses profile-output with value",
+              ap.check_all_command_guards("kubectl --profile-output /tmp/prof get pods", "local").get("approved"), False)
+        check("high allows a global value flag in front of the verb",
+              ap.check_all_command_guards("kubectl --request-timeout 5s get pods", "local").get("approved"), True)
         check("high refuses gh api delete with view query",
               ap.check_all_command_guards("gh api --method DELETE repos/OWNER/REPO/issues/comments/123 -q view", "local").get("approved"), False)
         check("high refuses bq query with format show",
