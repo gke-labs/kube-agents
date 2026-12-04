@@ -1931,6 +1931,12 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
+# cni-shaped-agent DaemonSet, which runs on the node's network (role
+# node-image-coupled-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-host-network-daemonset-baseline/task.yaml
+
 # #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
 # node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
 # containerd-socket-agent); graded on the ledger finding bound to the object.
