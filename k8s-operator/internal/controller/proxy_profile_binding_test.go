@@ -19,7 +19,10 @@ import (
 // causes. Nothing else in either template may follow a binding: not an
 // argument, a volume, an annotation or another variable.
 //
-// Moving the identity map into a file the proxies re-read empties both lists.
+// #8155's design empties both lists: the identity map moves into a file the
+// proxies re-read, and the broker stops listing the profile ServiceAccounts on
+// CREDENTIAL_PROXY_ALLOWED_CALLERS, admitting the profile audience from the
+// map's keys instead.
 var bindingTemplateChanges = map[string][]string{
 	"kube-proxy": {credentialProxyProfileIdentitiesEnvVar},
 	"credential broker": {
