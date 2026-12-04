@@ -4913,14 +4913,17 @@ _TRAILING_OFF = ("...", "\u2026")
 # ending on a colon that the soft wrap joins onto the sentence ("Summary:" over
 # "A PDB limits drains."). A colon in running prose ("PDBs protect against
 # drains: they …") is neither, so it is not read as one.
-# A bold label: ``**...:**``, ``**...**:`` or the ``__`` forms. Only the
-# delimiter in use is barred inside it, so a label holding the other one's
-# character (a snake_case name, a code span) is still a label.
-_BOLD_LABEL = re.compile(r"^\s*(?:\*\*([^*\n]{1,80}?)(?::\*\*|\*\*:)|__([^_\n]{1,80}?)(?::__|__:))(?=\s)")
+# A bold label: ``**...:**``, ``**...**:`` or the ``__`` forms. As in the
+# presenter's own bold (``slack_presenter.STAR_BOLD``), only the closing marker
+# ends the run, so a label holding a single ``*`` or ``_`` (a glob in a code
+# span, an emphasis, a snake_case name) is still a label.
+_BOLD_LABEL = re.compile(
+    r"^\s*(?:\*\*((?:(?!\*\*)[^\n]){1,80}?)(?::\*\*|\*\*:)|__((?:(?!__)[^\n]){1,80}?)(?::__|__:))(?=\s)"
+)
 _LABEL_LINE_WORDS = 5
 
 
-def _lead_label(lead: str, text: str) -> str:
+def _lead_label(lead: str, text: str, list_marker: re.Pattern[str]) -> str:
     """The label ``lead`` (the first sentence as written) opens on, or ``""``."""
     bold = _BOLD_LABEL.match(lead)
     if bold:
@@ -4928,7 +4931,9 @@ def _lead_label(lead: str, text: str) -> str:
     # An own-line label is one the lead runs past: the presenter joined it to
     # the sentence below. A first line longer than the lead holds the lead,
     # a sentence ended inside it, and its closing colon is no label.
-    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    # The presenter drops a list item's marker before it joins (``list_marker``,
+    # its own ``LIST_MARKER``), so the first line is read without it too.
+    first = next((list_marker.sub("", line).strip() for line in text.splitlines() if line.strip()), "")
     joined = lead.strip()
     if (
         first.endswith(":")
@@ -4988,7 +4993,7 @@ def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
     stem = end[:-1] + "." if end.endswith(".") else ""
     if stem and slack_presenter.ABBREVIATION_END.search(stem, max(0, len(stem) - slack_presenter.ABBREVIATION_TAIL)):
         return f"the answer's first sentence ends on an abbreviation, not a stop ({echo!r})", ""
-    label = _lead_label(lead, text)
+    label = _lead_label(lead, text, slack_presenter.LIST_MARKER)
     if label:
         return (
             f"the answer's first sentence opens on a label ({label!r}) rather than answering in a sentence ({echo!r})"

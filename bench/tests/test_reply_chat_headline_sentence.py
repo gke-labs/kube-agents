@@ -154,6 +154,14 @@ def test_the_repository_presenter_is_the_default():
         "**pod_disruption_budget:** voluntary disruptions such as drains are limited.",
         "**What `max_unavailable` covers:** voluntary disruptions such as drains.",
         "__What it protects against:__ voluntary disruptions such as drains and evictions.",
+        # Only the closing marker ends a bold run, as in the presenter: a `*`
+        # in a code span or a single-asterisk emphasis stays inside it.
+        "**What `app=web-*` selects:** every web pod in the namespace.",
+        "**What *really* matters:** drains are limited by the PDB.",
+        "__What pod_name_prefix sets:__ the prefix of every pod the job creates.",
+        # An own-line label on a list item: the presenter drops the marker.
+        "- Summary:\nA PodDisruptionBudget limits voluntary disruptions.",
+        "1. Summary:\nA PodDisruptionBudget limits voluntary disruptions.",
     ],
 )
 def test_a_sentence_that_opens_on_a_label_fails(answer):
