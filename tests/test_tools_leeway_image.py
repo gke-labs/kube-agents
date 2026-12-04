@@ -1,4 +1,4 @@
-"""The helpers profile's leeway tools image (a2a/Dockerfile.tools-leeway, #5622).
+"""The helper scripts' leeway tools image (a2a/Dockerfile.tools-leeway, #5622).
 
 It ships a binary built elsewhere, so what the Dockerfile checks before the
 binary reaches /files is the whole of its supply-chain story: the release's

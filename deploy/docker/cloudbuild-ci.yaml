@@ -292,7 +292,7 @@ steps:
         build_and_push persona-fleet-audit "$_PERSONA_FLEET_AUDIT_URI" agents/fleet-audit/persona
         # The helpers profile's persona, the same shape (#5622).
         build_and_push persona-helpers "$_PERSONA_HELPERS_URI" agents/helpers/persona
-        # The helpers profile's leeway tools image (#5622): a Debian runtime
+        # The helper scripts' leeway tools image (#5622): a Debian runtime
         # holding the verified leeway release binary under /files/bin.
         build_and_push tools-leeway "$_TOOLS_LEEWAY_URI" agents/helpers/tools/leeway \
           --build-arg DEBIAN_IMAGE="$_DOCKER_HUB_MIRROR/library/debian"

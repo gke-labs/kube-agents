@@ -1,7 +1,7 @@
 # tools-leeway: the leeway CLI (go-steer/leeway) as a tools image for the
-# helpers AgentProfile's spec.tools (#5622), so leeway-watch's script finds
-# `leeway` on PATH. Only the helpers profile mounts it; it is never in the
-# worker image.
+# helper scripts (#5622), so leeway-watch's script finds `leeway` on PATH
+# where a profile's spec.tools names this image. It is never in the worker
+# image.
 #
 # The operator mounts an image's /files at /opt/tools/<name> and puts its
 # bin/ on PATH (k8s-operator/internal/profilepod). Where the cluster can't

@@ -230,7 +230,7 @@ check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE D
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-# The helpers profile's leeway tools image (#5622): both its stages are the
+# The helper scripts' leeway tools image (#5622): both its stages are the
 # Debian pin the persona images use, through one ARG pair.
 check_base_image debian a2a/Dockerfile.tools-leeway DEBIAN_IMAGE DEBIAN_VERSION
 

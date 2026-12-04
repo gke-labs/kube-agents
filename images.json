@@ -117,7 +117,7 @@
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers",
       "tagPolicy": "release",
-      "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "pulledBy": "No AgentProfile the chart renders mounts it yet. A profile that names it in spec.tools mounts it at /opt/tools/leeway with its bin/ on PATH, or copies it there with a staging init container where image volumes are not supported.",
       "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
     },
     {

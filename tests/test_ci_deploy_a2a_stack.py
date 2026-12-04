@@ -421,7 +421,6 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.fleetAudit.harness", "a2a-worker"),
             ("profiles.helpers.persona", "persona-helpers"),
             ("profiles.helpers.harness", "a2a-worker"),
-            ("profiles.helpers.tools.leeway", "tools-leeway"),
         ):
             expected += [
                 "--set-string",
@@ -1963,7 +1962,7 @@ class BridgeImageBuildTest(unittest.TestCase):
         uri = f"{_AR_REPO}/persona-helpers:{_TAG}"
         expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node agents/helpers/persona")
         expected.append(f"docker push {uri}")
-        # The helpers profile's leeway tools image (#5622), its Debian base
+        # The helper scripts' leeway tools image (#5622), its Debian base
         # from the mirror too.
         uri = f"{_AR_REPO}/tools-leeway:{_TAG}"
         expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.tools-leeway --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/tools/leeway")

@@ -414,9 +414,9 @@ jobs:
             ghcr.io/${{ env.IMAGE_REPOSITORY }}/persona-helpers:${{ github.sha }}
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers:${{ github.sha }}
 
-      # The helpers profile's leeway tools image (#5622): the leeway release
+      # The helper scripts' leeway tools image (#5622): the leeway release
       # binary, its checksums verified against the release's sigstore bundle
-      # in the build, mounted only on the helpers profile's pods.
+      # in the build. No chart profile mounts it yet.
       - name: Build and Push Leeway Tools Image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-tools-leeway
