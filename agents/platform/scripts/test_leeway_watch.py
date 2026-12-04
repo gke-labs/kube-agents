@@ -3940,7 +3940,8 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
             "An admin needs to fix this before it can run; the details are in the agent's log.",
         )
         self.assertEqual(code2, 0)
-        self.assertEqual(buf2.getvalue(), "")
+        # A suppressed repeat says nothing, so it says the silence marker.
+        self.assertEqual(buf2.getvalue(), watch.SILENT_MARKER + "\n")
         self.assertIn("leeway watch: writing the ledger or the report failed: cannot write ledger: disk full", self.log_text())
 
     def test_non_daily_schedule_uses_next_scheduled_run_sentence(self) -> None:
@@ -4242,6 +4243,96 @@ class PlainStatusAndDryRunTests(unittest.TestCase):
                 "The topology skew check read every project cleanly again.",
             ],
         )
+
+
+class ScriptRunParameterTests(unittest.TestCase):
+    """A script run on the helpers profile (#5622) gets a cleared environment
+    and its schedule's parameters as KA_PARAM_<NAME>; the roster's run keeps
+    the container's environment."""
+
+    SETTINGS = (
+        ("REFRESH_DAYS", watch.refresh_days, "3", 3, "5", 5),
+        ("MIN_SEVERITY", watch.min_severity_rank, "critical", watch.SEVERITY_RANKS["critical"], "info", watch.SEVERITY_RANKS["info"]),
+        ("MIN_DRIFT", watch.min_drift, "0.5", 0.5, "0.25", 0.25),
+        ("MIN_MAX_DOMAIN_SHARE", watch.min_max_domain_share, "0.9", 0.9, "0.75", 0.75),
+        ("MIN_EXCESS_OVER_FLOOR", watch.min_excess_over_floor, "4", 4, "2", 2),
+    )
+
+    def setUp(self) -> None:
+        names = [f"{p}{n}" for n, *_ in self.SETTINGS for p in ("KA_PARAM_", "LEEWAY_WATCH_")]
+        names += ["KA_PARAM_PROJECT", "GCP_PROJECT_ID"]
+        env = mock.patch.dict(os.environ, {})
+        env.start()
+        self.addCleanup(env.stop)
+        for name in names:
+            os.environ.pop(name, None)
+
+    def test_each_setting_reads_its_parameter_before_the_container_variable(self) -> None:
+        for name, read, param, want_param, env, want_env in self.SETTINGS:
+            with self.subTest(setting=name):
+                with mock.patch.dict(os.environ, {f"LEEWAY_WATCH_{name}": env}):
+                    self.assertEqual(want_env, read())
+                    with mock.patch.dict(os.environ, {f"KA_PARAM_{name}": param}):
+                        self.assertEqual(want_param, read())
+
+    def test_a_parameter_out_of_range_falls_back_to_the_default_as_the_variable_does(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_REFRESH_DAYS": "-1", "KA_PARAM_MIN_DRIFT": "nan"}):
+            self.assertEqual(watch.REFRESH_DAYS_DEFAULT, watch.refresh_days())
+            self.assertEqual(watch.MIN_DRIFT_DEFAULT, watch.min_drift())
+
+    def test_every_parameter_name_fits_a_script_parameter(self) -> None:
+        # a2a/worker-adapter/script.go: upper case, at most 32 characters after KA_PARAM_.
+        for name, *_ in self.SETTINGS:
+            self.assertRegex(name, r"^[A-Z][A-Z0-9_]{0,31}$")
+
+    def test_the_management_project_reads_its_parameter_first(self) -> None:
+        self.assertEqual("", watch.management_project())
+        with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "env-proj"}):
+            self.assertEqual("env-proj", watch.management_project())
+            with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "param-proj"}):
+                self.assertEqual("param-proj", watch.management_project())
+
+    def test_a_project_that_would_read_as_a_flag_is_refused_naming_the_variable(self) -> None:
+        for name, value in (("KA_PARAM_PROJECT", "--impersonate-service-account=x"), ("GCP_PROJECT_ID", "a b")):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                with self.assertRaises(watch.NoProject) as caught:
+                    watch.management_project()
+                self.assertIn(name, str(caught.exception))
+                self.assertNotIn(value, str(caught.exception))
+
+    def test_the_sweep_uses_the_parameter_project_with_no_scope_and_no_profiles(self) -> None:
+        with mock.patch.dict(os.environ, {"KA_PARAM_PROJECT": "param-proj"}), mock.patch.object(
+            watch, "roster_projects", return_value=set()
+        ), mock.patch.object(watch.sandbox_exec, "run", side_effect=AssertionError("no gcloud config read")):
+            self.assertEqual(["param-proj"], watch.projects(scope=None))
+
+
+class SilenceMarkerTests(unittest.TestCase):
+    """On the helpers profile only the exact marker is silent; an empty result
+    is posted (a2a/gateway/scheduled_reports.go)."""
+
+    def run_main(self, side_effect) -> str:
+        out = io.StringIO()
+        with mock.patch.object(watch, "tick", side_effect=side_effect), redirect_stdout(out):
+            self.assertEqual(0, watch.main([]))
+        return out.getvalue()
+
+    def test_a_quiet_tick_prints_exactly_the_marker(self) -> None:
+        self.assertEqual("[SILENT]\n", self.run_main(lambda dry_run: 0))
+
+    def test_a_tick_that_says_something_prints_it_and_no_marker(self) -> None:
+        def says(dry_run):
+            print("one")
+            print("two")
+            return 0
+
+        self.assertEqual("one\ntwo\n", self.run_main(says))
+
+    def test_a_failed_tick_still_prints_its_failure_line(self) -> None:
+        with mock.patch.object(watch, "record_tick_failure", return_value=["it failed"]), mock.patch.object(
+            watch, "watch_home", return_value=Path("/nonexistent")
+        ):
+            self.assertEqual("it failed\n", self.run_main(RuntimeError("boom")))
 
 
 if __name__ == "__main__":
