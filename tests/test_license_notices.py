@@ -1,66 +1,81 @@
-"""The license notices the images ship stay on one go-licenses and one LICENSE.
+"""The license notices the images ship stay on one go-licenses, one allowlist and one LICENSE.
 
 Images built from the repository root run hack/licenses/notices.sh, which
-builds go-licenses from hack/licenses/go.mod. Images built from the a2a/
-module root cannot reach that directory, so each installs go-licenses at
-`ARG GO_LICENSES_VERSION` in its own build stage and copies a2a/LICENSE into
-the image. Held here: every such ARG default is the version hack/licenses/go.mod
-pins, each image built from a2a/ still has the step, and a2a/LICENSE is the
-root LICENSE byte for byte.
+builds go-licenses from hack/licenses/go.mod and reads
+hack/licenses/allowed-licenses.txt. Images built from a module root cannot
+reach that directory, so each installs go-licenses at `ARG GO_LICENSES_VERSION`
+in its own build stage, checks its binaries against `ARG GO_LICENSES_ALLOWED`,
+and copies its module's LICENSE into the image. Held here: every such ARG
+default is what hack/licenses holds, each of those images still runs the step
+(found by glob, so a new one is covered), installs go-licenses only through the
+ARG, and each module's LICENSE is the root LICENSE byte for byte.
 """
 import pathlib
 import re
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-_TOOL_MOD = REPO_ROOT / "hack" / "licenses" / "go.mod"
+_TOOL_DIR = REPO_ROOT / "hack" / "licenses"
 _PIN = re.compile(r"^\s*github\.com/google/go-licenses/v2\s+(v\S+)", re.MULTILINE)
-_ARG = re.compile(r"^ARG GO_LICENSES_VERSION=(\S+)\s*$", re.MULTILINE)
-#: The images built from the a2a/ module root, each of which ships notices.
-_A2A_CONTEXT_DOCKERFILES = tuple(
-    f"a2a/Dockerfile.{name}"
-    for name in (
-        "authcallout",
-        "console",
-        "dispatcher",
-        "gateway",
-        "hermes-bridge",
-        "teams-inbound",
-        "verifier",
-        "web-console",
-    )
-)
+_ARG_VERSION = re.compile(r"^ARG GO_LICENSES_VERSION=(\S+)\s*$", re.MULTILINE)
+_ARG_ALLOWED = re.compile(r"^ARG GO_LICENSES_ALLOWED=(\S+)\s*$", re.MULTILINE)
+_INSTALL = "go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+_ANY_INSTALL = re.compile(r"github\.com/google/go-licenses/v2@\S+")
+_LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
+_GO_BUILDER = "FROM ${GOLANG_IMAGE}"
+#: Built from the repository root, so it runs hack/licenses/notices.sh instead.
+_ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 #: Copies of the root LICENSE that a build context without the root needs.
 _LICENSE_COPIES = ("a2a/LICENSE",)
 
 
+def _module_context_dockerfiles() -> list[str]:
+    """Every a2a/ image with a Go build stage, but the one built from the repository root."""
+    found = []
+    for path in sorted((REPO_ROOT / "a2a").glob("Dockerfile.*")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in _ROOT_CONTEXT or not path.is_file() or _GO_BUILDER not in path.read_text():
+            continue
+        found.append(rel)
+    return found
+
+
 def _pinned_version() -> str:
-    match = _PIN.search(_TOOL_MOD.read_text())
+    match = _PIN.search((_TOOL_DIR / "go.mod").read_text())
     if not match:
-        raise AssertionError(f"{_TOOL_MOD.relative_to(REPO_ROOT)} pins no github.com/google/go-licenses/v2")
+        raise AssertionError("hack/licenses/go.mod pins no github.com/google/go-licenses/v2")
     return match.group(1)
 
 
-class LicenseNoticesTest(unittest.TestCase):
-    def test_every_go_licenses_arg_is_the_pinned_version(self):
-        pinned = _pinned_version()
-        found = 0
-        for path in REPO_ROOT.rglob("Dockerfile*"):
-            if any(part in ("node_modules", ".claude", ".git") for part in path.parts) or not path.is_file():
-                continue
-            for value in _ARG.findall(path.read_text(errors="replace")):
-                found += 1
-                with self.subTest(dockerfile=str(path.relative_to(REPO_ROOT))):
-                    self.assertEqual(value, pinned, "ARG GO_LICENSES_VERSION is not hack/licenses/go.mod's go-licenses version")
-        self.assertGreater(found, 0, "no Dockerfile declares ARG GO_LICENSES_VERSION")
+def _allowed() -> str:
+    lines = (_TOOL_DIR / "allowed-licenses.txt").read_text().splitlines()
+    return ",".join(line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#"))
 
-    def test_each_image_built_from_a2a_ships_notices(self):
-        for rel in _A2A_CONTEXT_DOCKERFILES:
+
+class LicenseNoticesTest(unittest.TestCase):
+    def test_the_glob_finds_the_images_built_from_a2a(self):
+        found = _module_context_dockerfiles()
+        for name in ("gateway", "console", "hermes-bridge"):
+            self.assertIn(f"a2a/Dockerfile.{name}", found)
+        self.assertNotIn("a2a/Dockerfile.persona-cluster", found)
+
+    def test_each_image_built_from_a_module_root_ships_checked_notices(self):
+        pinned, allowed = _pinned_version(), _allowed()
+        for rel in _module_context_dockerfiles():
             with self.subTest(dockerfile=rel):
                 text = (REPO_ROOT / rel).read_text()
-                self.assertRegex(text, _ARG, "no ARG GO_LICENSES_VERSION")
+                self.assertEqual(_ARG_VERSION.findall(text), [pinned], "ARG GO_LICENSES_VERSION is not hack/licenses/go.mod's version")
+                self.assertEqual(_ARG_ALLOWED.findall(text), [allowed], "ARG GO_LICENSES_ALLOWED is not hack/licenses/allowed-licenses.txt")
+                self.assertIn(_INSTALL, text)
+                self.assertEqual(
+                    _ANY_INSTALL.findall(text),
+                    ["github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"],
+                    "go-licenses installed other than through ARG GO_LICENSES_VERSION",
+                )
+                self.assertIn("go-licenses check", text)
+                self.assertIn('--allowed_licenses="$GO_LICENSES_ALLOWED"', text)
                 self.assertIn("go-licenses save", text)
-                self.assertIn("COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/", text)
+                self.assertRegex(text, _LICENSES_COPY)
 
     def test_license_copies_match_the_root_license(self):
         root = (REPO_ROOT / "LICENSE").read_bytes()
