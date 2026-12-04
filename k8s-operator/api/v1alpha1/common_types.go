@@ -2183,8 +2183,9 @@ type SecuritySpec struct {
 	// agent container reaches on its own would go away:
 	//
 	//   - DuckDuckGo web search, which the shared default config turns on for
-	//     every profile, and the "browser" toolset, which only the Chat Agent
-	//     disables;
+	//     every profile, and the "browser" toolset on an image built with a
+	//     browser (the agent image ships none, and every profile disables the
+	//     toolset);
 	//   - github.com reached directly from the sandbox, though not the gh and
 	//     git wrappers, which go through the broker;
 	//   - nothing in cluster_agent_reconcile.py, which reads its management
