@@ -872,9 +872,9 @@ test-bench-deps: ## Install what `make test-bench` needs: bench/ editable plus p
 	done
 
 # How many pytest-xdist workers `test-bench` runs, each a `python3` of its own
-# that takes the next test when it is free. In one process the suite's 13,000
-# tests took 14 minutes of the required check, on one of the runner's four
-# cores. The default is the count the sweep above uses, not xdist's `auto`,
+# that takes the next test when it is free. In one process the suite took 12
+# to 15 minutes of the required check, on one of the runner's four cores.
+# tests/test_bench_test_workers.py holds the recipe's `-n`. The default is the count the sweep above uses, not xdist's `auto`,
 # which counts physical cores where psutil is installed. Set it to 0 to run in
 # one process, in file order, to reproduce a failure you suspect the workers
 # or the order of:
