@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,7 @@ type fakeHindsight struct {
 	topical  []memory.HindsightRecallResult
 	delay    time.Duration
 	status   int
+	errBody  string
 }
 
 type hindsightRecallBody struct {
@@ -50,7 +52,7 @@ func newFakeHindsight(t *testing.T) *fakeHindsight {
 		body.Path = req.URL.Path
 		f.mu.Lock()
 		f.recalls = append(f.recalls, body)
-		delay, status := f.delay, f.status
+		delay, status, errBody := f.delay, f.status, f.errBody
 		res := f.topical
 		if body.Query == userMemoryStandingQuery {
 			res = f.standing
@@ -65,6 +67,7 @@ func newFakeHindsight(t *testing.T) *fakeHindsight {
 		}
 		if status != 0 {
 			w.WriteHeader(status)
+			_, _ = io.WriteString(w, errBody)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": res})
@@ -233,6 +236,33 @@ func TestAnEmptyRecallSaysNoMatch(t *testing.T) {
 	um, found := userMemoryOf(t, sessionSubmission(t, r, spawn, 1))
 	if !found || um.Status != lib.UserMemoryNoMatch {
 		t.Fatalf("part = %+v found %v, want no_match", um, found)
+	}
+}
+
+// An install that has never retained has no bank yet, and Hindsight answers
+// a recall on a missing bank 404 with the bank's name. That is "nothing
+// saved", not an outage: the part says no_match and the metric counts it so.
+// A 404 that doesn't name a missing bank (a wrong URL) stays unreachable.
+func TestARecallBeforeTheBankExistsSaysNoMatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, body string
+		want       string
+	}{
+		{"missing bank", `{"detail":"Bank 'kube-agents-memory' not found"}`, lib.UserMemoryNoMatch},
+		{"wrong path", `{"detail":"Not Found"}`, lib.UserMemoryUnreachable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFakeHindsight(t)
+			f.status, f.errBody = http.StatusNotFound, tc.body
+			r, spawn := memoryRig(t, f, 2*time.Second, nil)
+			r.adapter.inbox <- InboundMessage{Conversation: "discord:dm-nobank", Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "how is prod?"}
+			um, found := userMemoryOf(t, sessionSubmission(t, r, spawn, 1))
+			if !found || um.Status != tc.want {
+				t.Fatalf("part = %+v found %v, want %s", um, found, tc.want)
+			}
+		})
 	}
 }
 

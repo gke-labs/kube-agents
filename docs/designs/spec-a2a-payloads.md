@@ -1105,6 +1105,9 @@ behind `A2A_USER_MEMORY_RECALL`, off by default).
   - `found` comes with one or more items.
   - `no_match` and `unreachable` come with none. `unreachable` covers a recall that failed or missed
     its deadline, which never holds the turn.
+  - A bank that doesn't exist yet is `no_match`, not `unreachable`. The bank is created by its first
+    retain, so an install that has never saved a note gets Hindsight's missing-bank 404 on every
+    recall. Only a 404 naming that bank counts; any other 404 (a wrong URL) is `unreachable`.
 - **Each item:**
   - a short `id`, unique in the part: at most 16 letters, digits, `-` or `_`, so a reader may write it
     as it is;

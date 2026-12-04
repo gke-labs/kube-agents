@@ -172,6 +172,11 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		run := func(q memory.RecallQuery, into *[]memory.HindsightRecallResult, ok *bool) {
 			defer wg.Done()
 			res, err := g.userMemory.RecallScoped(rctx, userMemoryBank, q)
+			if errors.Is(err, memory.ErrBankNotFound) {
+				// Nothing has been saved on this install yet: an empty bank,
+				// not an outage.
+				res, err = nil, nil
+			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if err != nil {

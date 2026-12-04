@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -296,5 +297,35 @@ func TestRetainItemsCarriesMetadataAndTimestamp(t *testing.T) {
 	item := body["items"].([]any)[0].(map[string]any)
 	if !reflect.DeepEqual(item["metadata"], map[string]any{"source": "gateway"}) || item["timestamp"] != "2026-12-03T00:00:00Z" || body["async"] != false {
 		t.Errorf("item = %v, async = %v", item, body["async"])
+	}
+}
+
+// Hindsight answers a call on a bank that doesn't exist 404 with the bank's
+// name in the detail; only that answer is ErrBankNotFound. A route 404 isn't.
+func TestAMissingBankIsTold(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"missing bank", `{"detail":"Bank '` + testUserBank + `' not found"}`, true},
+		{"another bank named", `{"detail":"Bank 'other-bank' not found"}`, false},
+		{"route", `{"detail":"Not Found"}`, false},
+		{"not json", `not found`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			h := NewHindsightClient(srv.URL, "unused")
+			_, err := h.RecallScoped(context.Background(), testUserBank, RecallQuery{Query: "q", Tags: []string{SharedTag}})
+			if err == nil {
+				t.Fatal("a 404 returned no error")
+			}
+			if got := errors.Is(err, ErrBankNotFound); got != tc.want {
+				t.Errorf("errors.Is(ErrBankNotFound) = %v, want %v (err %v)", got, tc.want, err)
+			}
+		})
 	}
 }
