@@ -84,10 +84,12 @@ func runScriptParentCase(t *testing.T, script string, tc scriptParentCase) scrip
 			out.end = rec.delegationEndFor(origin.TaskID)
 		}
 		if tc.wantChildren == 0 {
-			return out.end != ""
+			// The record's end is written before the refusal reaches the
+			// parent's .in: wait for both.
+			return out.end != "" && len(refusalsOn(t, tr.rig, "fleet-audit", origin.TaskID)) > 0
 		}
 		if tc.wantEnd {
-			return len(parentRefusals(t, tr, origin.TaskID)) > 0 && len(out.children) == tc.wantChildren
+			return len(refusalsOn(t, tr.rig, "fleet-audit", origin.TaskID)) > 0 && len(out.children) == tc.wantChildren
 		}
 		return len(out.children) == tc.wantChildren
 	})
@@ -99,7 +101,9 @@ func runScriptParentCase(t *testing.T, script string, tc scriptParentCase) scrip
 	})
 	time.Sleep(200 * time.Millisecond)
 	out.children = childSubmissions(t, tr)
-	out.refusals = parentRefusals(t, tr, origin.TaskID)
+	for _, r := range refusalsOn(t, tr.rig, "fleet-audit", origin.TaskID) {
+		out.refusals = append(out.refusals, r.Text)
+	}
 	rec, err := tr.g.reg.Get(ctx, key)
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
@@ -110,18 +114,6 @@ func runScriptParentCase(t *testing.T, script string, tc scriptParentCase) scrip
 			c.Addressee, c.Tier, c.Scope, c.Scheduled, strings.Join(c.ProfileChain, ">"), c.Depth))
 	}
 	sort.Strings(out.records)
-	return out
-}
-
-// parentRefusals is each refusal the gateway sent to the parent's .in.
-func parentRefusals(t *testing.T, tr *triggerRig, taskID string) []string {
-	t.Helper()
-	var out []string
-	for _, e := range streamEnvelopes(t, tr.url, lib.TaskInSubject("fleet-audit", taskID)) {
-		if r, ok := lib.DelegationRefusalOf(messageParts(t, e.env)); ok {
-			out = append(out, r.Text)
-		}
-	}
 	return out
 }
 
@@ -234,8 +226,8 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 			if tc.wantChildren == 0 && !strings.Contains(script.end, tc.wantNotice) {
 				t.Errorf("the delegation ended %q, want a refusal naming %q", script.end, tc.wantNotice)
 			}
-			if tc.wantEnd && !strings.Contains(strings.Join(script.refusals, "\n"), tc.wantNotice) {
-				t.Errorf("the later round's refusals %q, want one naming %q", script.refusals, tc.wantNotice)
+			if (tc.wantChildren == 0 || tc.wantEnd) && !strings.Contains(strings.Join(script.refusals, "\n"), tc.wantNotice) {
+				t.Errorf("the refusals to the parent %q, want one naming %q", script.refusals, tc.wantNotice)
 			}
 			for _, r := range script.records {
 				if !strings.Contains(r, "/scheduled=true/") {
