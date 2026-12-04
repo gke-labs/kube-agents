@@ -156,6 +156,20 @@ _HELP_FLAGS = frozenset({"-h", "--help"})
 _BOOLEAN_TRUE_SPELLINGS = frozenset({"", "true", "t", "1"})
 _LOCAL_RENDER_SUBCOMMAND = "view-last-applied"
 
+# How kubectl spells a long flag, and the one alias it reads in a flag's name.
+# kubectl installs `WordSepNormalizeFunc` (k8s.io/component-base/cli/flag) on
+# the flag set of every command (`SetGlobalNormalizationFunc`, in
+# k8s.io/component-base/cli/run.go and k8s.io/kubectl/pkg/cmd), and pflag puts
+# each long name through it before it looks the flag up, so `--cache_dir` is
+# `--cache-dir` to kubectl: global flags and a command's own, before the verb
+# and after it, with the value attached or in the next element. A shorthand is
+# one character and has no alias. gcloud has no such alias (argparse answers
+# `unrecognized arguments`), so its names are read as written.
+_LONG_FLAG_PREFIX = "--"
+_FLAG_VALUE_SEPARATOR = "="
+_FLAG_WORD_SEPARATOR = "-"
+_FLAG_WORD_SEPARATOR_ALIAS = "_"
+
 # Verb sequences that only read. Tuples rather than bare strings so a verb whose
 # effect depends on its subcommand can say which subcommand it meant: `rollout
 # status` reports on a rollout, `rollout restart` reschedules every pod behind
@@ -1284,7 +1298,53 @@ def _misspelling_score(typed: list[str], command: list[str]) -> float | None:
     return best
 
 
+def kubectl_canonical_flag_names(argv: list[str]) -> list[str]:
+    """A kubectl argv with every long flag's name in the spelling kubectl looks up.
+
+    kubectl reads `_` in a long flag's name as `-` (see _LONG_FLAG_PREFIX), so
+    a table of hyphenated names matched against the argv as written reads
+    another command than the one kubectl runs: `get pods --cache_dir=/x` named
+    no refused flag. `_evaluate` judges the argv this returns, and then the
+    argv as written, so each table holds one spelling and sees both.
+
+    Only the name changes: the part of a `--` token before its first `=`. A
+    value, a bare word and a single-dash token are returned as they came, and
+    the result has the same length and order as the argv, so a caller's
+    indexes hold.
+
+    Every `--` token is read, a bare `--` does not end it, as the scans
+    below read every token: pflag takes the element after a value-taking flag
+    as its value even when that is `--`, so in `get -n -- --cache_dir=/x` the
+    flag after it is still a flag. A token that kubectl reads as a value (the
+    element after `-n`) and that starts with `--` gets its name part rewritten
+    here as well, which costs nothing: the scans already judge such a token as
+    the flag it may be, and this only makes them judge both spellings alike.
+
+    This is the policy's reading, not a rewrite of the command. The broker
+    runs the argv the caller sent, and kubectl applies the same mapping to it,
+    so the two agree on which flag each token names.
+    """
+    canonical = list(argv[:1])
+    for token in argv[1:]:
+        if token.startswith(_LONG_FLAG_PREFIX) and _FLAG_WORD_SEPARATOR_ALIAS in token:
+            name, separator, value = token.partition(_FLAG_VALUE_SEPARATOR)
+            token = name.replace(_FLAG_WORD_SEPARATOR_ALIAS, _FLAG_WORD_SEPARATOR) + separator + value
+        canonical.append(token)
+    return canonical
+
+
 def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
+    """The kubectl verb sequence as kubectl reads the argv, and the offending unknown flag if any.
+
+    `_kubectl_verb_and_flag_as_written` over the canonical flag names, so
+    `--request_timeout 5s delete pod x` reads as `delete`, the verb kubectl
+    runs. The broker and the runtime's refusal stop classify an argv with
+    this. `_evaluate` asks for both readings and takes a refusal from either.
+    """
+    return _kubectl_verb_and_flag_as_written(kubectl_canonical_flag_names(argv))
+
+
+def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
     """The kubectl verb sequence, and the offending unknown flag if any.
 
     Returns (verb, None) on success, or (None, flag_name) if the verb cannot be
@@ -1699,6 +1759,7 @@ def local_render(argv: list[str]) -> bool:
     here; the policy refuses the write either way, the runtime appends
     guidance instead of halting.
     """
+    argv = kubectl_canonical_flag_names(argv)
     own = argv[: argv.index("--")] if "--" in argv else argv
     dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
     if dry_runs and dry_runs[-1].partition("=")[2].lower() not in _DRY_RUN_WRITE_VALUES:
@@ -1812,6 +1873,7 @@ def kubectl_write_attempt(argv: list[str], proxy_mode: str) -> tuple[str, ...] |
     if verb is None:
         return None
     if proxy_mode == KUBE_PROXY_MODE_READ_ONLY_DRY_RUN:
+        argv = kubectl_canonical_flag_names(argv)
         own = argv[: argv.index("--")] if "--" in argv else argv
         dry_runs = [t for t in own if t == "--dry-run" or t.startswith("--dry-run=")]
         if (
@@ -2020,13 +2082,30 @@ def evaluate(argv: list[str]) -> Decision:
     return _evaluate(argv)
 
 
-def _evaluate(argv: list[str], readings: bool = True) -> Decision:
+def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) -> Decision:
     """Allow or refuse a command on read-only grounds.
 
-    Never raises. Anything unrecognised is refused.
+    Never raises. Anything unrecognised is refused. `as_written` judges a
+    kubectl argv's flag names as they are spelled, with no second reading;
+    only this function passes it, for the two readings it compares.
     """
     if not argv or argv[0] not in _GOVERNED_TOOLS:
         return _ALLOWED
+
+    if argv[0] == "kubectl" and not as_written:
+        # Before the first check that reads a flag name, the impersonation
+        # one included. The checks below match names as they find them, so
+        # they are run on kubectl's reading of the argv first (`--as_group`
+        # is `--as-group`), and then, only if that is allowed, on the argv as
+        # written. A refusal of either refuses the command: nothing is allowed
+        # in an underscore spelling that is refused in the hyphenated one, and
+        # nothing refused as written (`--request_timeout` ahead of the verb,
+        # a flag the verb walk cannot size) is allowed by the other reading.
+        canonical = kubectl_canonical_flag_names(argv)
+        decision = _evaluate(canonical, readings, as_written=True)
+        if decision.allowed and canonical != argv:
+            return _evaluate(argv, readings, as_written=True)
+        return decision
 
     impersonation_flag = _refuses_impersonation(argv)
     if impersonation_flag:
@@ -2080,7 +2159,7 @@ def _evaluate(argv: list[str], readings: bool = True) -> Decision:
                 file_write_flag,
             )
 
-        verb, unknown_flag = _kubectl_verb_and_flag(argv)
+        verb, unknown_flag = _kubectl_verb_and_flag_as_written(argv)
         if verb is None:
             return Decision(
                 allowed=False,

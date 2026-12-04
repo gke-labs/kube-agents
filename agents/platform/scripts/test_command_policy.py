@@ -960,6 +960,336 @@ class KubectlFileWriteFlagTest(unittest.TestCase):
         self.assertEqual("kubernetes.file-write-forbidden", decision.rule_id)
 
 
+class KubectlFlagNameSpellingTest(unittest.TestCase):
+    """kubectl reads `_` in a long flag's name as `-`, so the policy judges both spellings.
+
+    kubectl installs `WordSepNormalizeFunc` on every command's flag set, so
+    `--cache_dir=/x` is `--cache-dir=/x` to it (confirmed on v1.35.10 and
+    v1.36.7). A refused flag is refused in either spelling, and nothing the
+    argv as written is refused for is allowed by the other reading.
+    """
+
+    # Every multi-word flag the policy refuses by name, by the rule that
+    # refuses it. Written out, not read from the tables, so an entry dropped
+    # from a table is a red test.
+    REFUSED = {
+        "--as-group": "identity.caller-supplied-impersonation",
+        "--as-uid": "identity.caller-supplied-impersonation",
+        "--as-user-extra": "identity.caller-supplied-impersonation",
+        "--impersonate-service-account": "identity.caller-supplied-impersonation",
+        "--client-certificate": "kubernetes.identity-change-forbidden",
+        "--client-key": "kubernetes.identity-change-forbidden",
+        "--certificate-authority": "kubernetes.identity-change-forbidden",
+        "--tls-server-name": "kubernetes.identity-change-forbidden",
+        "--insecure-skip-tls-verify": "kubernetes.identity-change-forbidden",
+        "--profile-output": "kubernetes.file-write-forbidden",
+        "--cache-dir": "kubernetes.file-write-forbidden",
+        "--output-directory": "kubernetes.file-write-forbidden",
+    }
+
+    @staticmethod
+    def _spellings(flag):
+        """Every way to write `flag` with some of its hyphens as underscores, the flag itself excluded."""
+        words = flag[2:].split("-")
+        spellings = set()
+        for mask in range(1, 2 ** (len(words) - 1)):
+            name = words[0]
+            for position, word in enumerate(words[1:]):
+                name += ("_" if mask >> position & 1 else "-") + word
+            spellings.add("--" + name)
+        return sorted(spellings)
+
+    @staticmethod
+    def _positions(flag, value):
+        """One flag in each place kubectl reads it: both value forms, around the verb, past `--`."""
+        return (
+            (["kubectl", f"{flag}={value}", "get", "pods"], "=value before the verb"),
+            (["kubectl", flag, value, "get", "pods"], "detached value before the verb"),
+            (["kubectl", "get", f"{flag}={value}", "pods"], "=value between the words"),
+            (["kubectl", "get", "pods", f"{flag}={value}"], "=value after the verb"),
+            (["kubectl", "get", "pods", flag, value], "detached value after the verb"),
+            (["kubectl", "get", "pods", "-n", "prod", flag, value], "after another flag"),
+            (["kubectl", "get", "pods", "--", f"{flag}={value}"], "after --"),
+            # pflag takes `--` as the namespace here, so the flag after it is a flag.
+            (["kubectl", "get", "pods", "-n", "--", f"{flag}={value}"], "after a -- that is a value"),
+        )
+
+    def test_the_spelling_table_covers_every_multi_word_refused_flag(self):
+        refused = (
+            command_policy._IMPERSONATION_FLAGS
+            | command_policy._KUBECTL_IDENTITY_FLAGS
+            | command_policy._KUBECTL_FILE_WRITE_FLAGS
+        )
+        self.assertEqual({flag for flag in refused if "-" in flag[2:]}, set(self.REFUSED))
+
+    def test_spellings_helper_writes_every_mix(self):
+        self.assertEqual(["--cache_dir"], self._spellings("--cache-dir"))
+        self.assertEqual(
+            ["--as-user_extra", "--as_user-extra", "--as_user_extra"], self._spellings("--as-user-extra")
+        )
+        self.assertEqual(7, len(self._spellings("--insecure-skip-tls-verify")))
+
+    def test_a_refused_flag_is_refused_in_every_spelling_and_position(self):
+        for flag, rule in self.REFUSED.items():
+            for spelling in [flag] + self._spellings(flag):
+                for argv, desc in self._positions(spelling, "x"):
+                    with self.subTest(spelling=spelling, desc=desc):
+                        decision = evaluate(argv)
+                        self.assertFalse(decision.allowed, argv)
+                        self.assertEqual(rule, decision.rule_id, argv)
+                        # The name the tables hold, never the caller's spelling.
+                        self.assertEqual(flag, decision.offending_flag, argv)
+
+    def test_the_four_observed_argv_are_refused(self):
+        for argv, rule in (
+            ("kubectl get pods --cache_dir=/x", "kubernetes.file-write-forbidden"),
+            ("kubectl cluster-info --output_directory=/x dump", "kubernetes.file-write-forbidden"),
+            ("kubectl get pods --tls_server_name=h", "kubernetes.identity-change-forbidden"),
+            ("kubectl get pods --profile=cpu --profile_output=/x", "kubernetes.file-write-forbidden"),
+            ("kubectl get pods --profile_output=/x", "kubernetes.file-write-forbidden"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_a_refused_flag_given_in_both_spellings_is_refused_in_either_order(self):
+        # kubectl resolves a repeated flag last-wins, and both spellings are one flag.
+        for argv in (
+            "kubectl get pods --cache-dir=/a --cache_dir=/b",
+            "kubectl get pods --cache_dir=/a --cache-dir=/b",
+            "kubectl get pods --request-timeout=5s --cache_dir=/b --request-timeout=6s",
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual("kubernetes.file-write-forbidden", evaluate(shlex.split(argv)).rule_id)
+
+    def test_a_write_is_refused_whatever_spelling_a_flag_beside_it_has(self):
+        for argv in (
+            "kubectl --request_timeout 5s delete pod x",
+            "kubectl --request_timeout=5s delete pod x",
+            "kubectl --log_flush_frequency 5s delete pod x",
+            "kubectl --match_server_version delete pod x",
+            "kubectl delete pod x --grace_period=0",
+            "kubectl rollout --request_timeout 5s restart deploy/x",
+            "kubectl rollout --request_timeout=5s restart deploy/x",
+            "kubectl apply -f m.yaml --dry_run=client",
+            "kubectl apply -f m.yaml --server_side",
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_second_word_is_read_past_an_underscore_spelling(self):
+        # As written the walk stops at `--request_timeout` and reads a bare
+        # `cluster-info`; kubectl skips the flag and runs `dump`.
+        for argv in (
+            "kubectl cluster-info --request_timeout=5s dump",
+            "kubectl cluster-info --request_timeout 5s dump",
+            "kubectl cluster-info --match_server_version dump",
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+                self.assertEqual(("cluster-info", "dump"), decision.verb_tuple)
+
+    def test_nothing_refused_as_written_is_allowed_by_the_other_reading(self):
+        # Each is refused with the names as written: the verb walk cannot
+        # size the flag. The hyphenated command is an allowed read, and the
+        # underscore one stays refused, under the rule it had.
+        for argv, rule in (
+            ("kubectl --request_timeout=5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl --request_timeout 5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl --match_server_version get pods", "kubernetes.unreadable-command"),
+            ("kubectl --disable_compression get pods", "kubernetes.unreadable-command"),
+            ("kubectl --warnings_as_errors get pods", "kubernetes.unreadable-command"),
+            ("kubectl --log_flush_frequency=5s get pods", "kubernetes.unreadable-command"),
+            ("kubectl rollout --request_timeout 5s status deploy/x", "kubernetes.read-only"),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertTrue(evaluate([word.replace("_", "-") for word in words]).allowed)
+                decision = evaluate(words)
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_an_underscore_spelling_is_never_allowed_where_either_reading_is_refused(self):
+        # Every flag whose name the policy holds, in every spelling and
+        # position, over a read, a two-word read and a write.
+        names = sorted(
+            flag
+            for flag in (
+                command_policy._KUBECTL_FLAGS_WITH_VALUE
+                | command_policy._KUBECTL_BOOLEAN_FLAGS
+                | command_policy._IMPERSONATION_FLAGS
+                | command_policy._KUBECTL_IDENTITY_FLAGS
+                | command_policy._KUBECTL_FILE_WRITE_FLAGS
+            )
+            if flag.startswith("--") and "-" in flag[2:]
+        )
+        self.assertIn("--request-timeout", names)
+        checked = allowed = 0
+        for flag in names:
+            for spelling in self._spellings(flag):
+                for tail in (["get", "pods"], ["rollout", "status", "deploy/x"], ["delete", "pod", "x"]):
+                    for argv in (
+                        ["kubectl", f"{spelling}=x", *tail],
+                        ["kubectl", spelling, "x", *tail],
+                        ["kubectl", spelling, *tail],
+                        ["kubectl", tail[0], f"{spelling}=x", *tail[1:]],
+                        ["kubectl", tail[0], spelling, "x", *tail[1:]],
+                        ["kubectl", tail[0], spelling, *tail[1:]],
+                        ["kubectl", *tail, f"{spelling}=x"],
+                        ["kubectl", *tail, spelling, "x"],
+                    ):
+                        hyphenated = [
+                            flag + token[len(spelling):] if token.startswith(spelling) else token for token in argv
+                        ]
+                        as_written = command_policy._evaluate(argv, as_written=True)
+                        as_kubectl_reads = evaluate(hyphenated)
+                        decision = evaluate(argv)
+                        checked += 1
+                        allowed += decision.allowed
+                        with self.subTest(argv=argv):
+                            self.assertEqual(
+                                as_written.allowed and as_kubectl_reads.allowed, decision.allowed, argv
+                            )
+        # Both outcomes occur, so the comparison is not of refusals alone.
+        self.assertGreater(checked, 500)
+        self.assertGreater(allowed, 0)
+        self.assertLess(allowed, checked)
+
+    def test_only_the_name_of_a_long_flag_is_rewritten(self):
+        canonical = command_policy.kubectl_canonical_flag_names
+        for argv, expected in (
+            (["kubectl", "get", "pods"], ["kubectl", "get", "pods"]),
+            (["kubectl", "--cache_dir=/a_b"], ["kubectl", "--cache-dir=/a_b"]),
+            (["kubectl", "--cache_dir", "/a_b"], ["kubectl", "--cache-dir", "/a_b"]),
+            (["kubectl", "--as_user_extra=k_1=v_1"], ["kubectl", "--as-user-extra=k_1=v_1"]),
+            (["kubectl", "--insecure_skip-tls_verify"], ["kubectl", "--insecure-skip-tls-verify"]),
+            # A value, a bare word and a single-dash token are not names.
+            (["kubectl", "get", "my_pod", "-l", "app_name=x_y"], ["kubectl", "get", "my_pod", "-l", "app_name=x_y"]),
+            (["kubectl", "get", "pods", "-lapp_name=x"], ["kubectl", "get", "pods", "-lapp_name=x"]),
+            (["kubectl", "get", "pods", "-n=kube_system"], ["kubectl", "get", "pods", "-n=kube_system"]),
+            (["kubectl", "get", "pods", "--selector=app_name=x"], ["kubectl", "get", "pods", "--selector=app_name=x"]),
+            (["kubectl", "get", "pods", "-_"], ["kubectl", "get", "pods", "-_"]),
+            # A bare `--` is kept, and a `--` token after it is still read.
+            (["kubectl", "get", "--", "--cache_dir=/x"], ["kubectl", "get", "--", "--cache-dir=/x"]),
+            # argv[0] is never a flag.
+            (["--cache_dir"], ["--cache_dir"]),
+            ([], []),
+        ):
+            with self.subTest(argv=argv):
+                before = list(argv)
+                result = canonical(argv)
+                self.assertEqual(expected, result)
+                self.assertEqual(before, argv, "the caller's argv is not changed")
+                self.assertEqual(result, canonical(result), "a second pass changes nothing")
+                self.assertEqual(len(argv), len(result))
+
+    def test_ordinary_commands_pass_through_unchanged(self):
+        for argv in (
+            "kubectl get pods",
+            "kubectl get pods -A -o wide",
+            "kubectl get pods -n kube_system",
+            "kubectl get pods -l app_name=x_y",
+            "kubectl get pods --selector=app.kubernetes.io/name=my_app",
+            "kubectl get pod my_pod -o jsonpath={.metadata.labels.app_name}",
+            "kubectl logs my_pod -c side_car --tail=5",
+            "kubectl --request-timeout=5s get pods",
+            "kubectl rollout --request-timeout 5s status deploy/x",
+            "kubectl get --raw /api/v1/pods?limit=5&labelSelector=app_name%3Dx",
+            "kubectl describe node gke_node_1",
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual(words, command_policy.kubectl_canonical_flag_names(words))
+                self.assertTrue(evaluate(words).allowed)
+
+    def test_an_underscore_spelling_of_a_command_flag_on_a_read_is_still_allowed(self):
+        # After the verb the walk sizes no flag, so these were allowed as
+        # written, and kubectl reads each as the hyphenated flag of a read.
+        for argv in (
+            "kubectl get pods --all_namespaces",
+            "kubectl get pods --field_selector=status.phase=Running",
+            "kubectl get pods --sort_by=.metadata.name",
+            "kubectl get pods --request_timeout=5s",
+            "kubectl get --request_timeout 5s pods",
+            "kubectl logs x --since_time=2026-01-01T00:00:00Z",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_value_rules_hold_beside_an_underscore_spelling(self):
+        for argv, rule in (
+            ("kubectl get secrets --all_namespaces", "kubernetes.secret-read-forbidden"),
+            ("kubectl get --raw /api/v1/secrets --all_namespaces", "kubernetes.raw-path"),
+            ("kubectl logs x --all_namespaces --raw /api/v1/pods", "kubernetes.raw-path"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual(rule, decision.rule_id)
+
+    def test_the_verb_reader_reads_past_an_underscore_spelling(self):
+        read = command_policy._kubectl_verb_and_flag
+        written = command_policy._kubectl_verb_and_flag_as_written
+        for argv, verb in (
+            ("kubectl --request_timeout 5s delete pod x", ("delete", "pod")),
+            ("kubectl --request_timeout=5s delete pod x", ("delete", "pod")),
+            ("kubectl --match_server_version rollout restart deploy/x", ("rollout", "restart")),
+            ("kubectl rollout --log_flush_frequency 5s restart deploy/x", ("rollout", "restart")),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual((verb, None), read(words))
+                self.assertEqual(read([word.replace("_", "-") for word in words]), read(words))
+                self.assertNotEqual(verb, written(words)[0])
+        self.assertEqual((None, "--no-such-flag"), read(shlex.split("kubectl --no_such_flag get pods")))
+
+    def test_a_dry_run_is_read_in_either_spelling(self):
+        apply = ["kubectl", "apply", "-f", "m.yaml"]
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run=client"]))
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run"]))
+        self.assertFalse(command_policy.local_render(apply + ["--dry_run=server"]))
+        # Last one wins across the two spellings.
+        self.assertFalse(command_policy.local_render(apply + ["--dry-run=client", "--dry_run=none"]))
+        self.assertTrue(command_policy.local_render(apply + ["--dry_run=none", "--dry-run=client"]))
+        # Past `--` it is no flag.
+        self.assertFalse(command_policy.local_render(["kubectl", "exec", "x", "--", "--dry_run=client"]))
+
+    def test_a_write_is_marked_in_either_spelling(self):
+        definitive = command_policy.kubectl_definitive_write
+        self.assertEqual(("delete",), definitive(shlex.split("kubectl --request_timeout 5s delete pod x")))
+        self.assertEqual(("delete",), definitive(shlex.split("kubectl --request-timeout 5s delete pod x")))
+        self.assertIsNone(definitive(shlex.split("kubectl apply -f m.yaml --dry_run=client")))
+        self.assertIsNone(definitive(shlex.split("kubectl --request_timeout 5s get pods")))
+        attempt = command_policy.kubectl_write_attempt
+        dry_run_mode = command_policy.KUBE_PROXY_MODE_READ_ONLY_DRY_RUN
+        self.assertIsNone(attempt(shlex.split("kubectl apply -f m.yaml --dry_run=server"), dry_run_mode))
+        self.assertEqual(("delete",), attempt(shlex.split("kubectl delete pod x --dry_run=server"), dry_run_mode))
+        self.assertEqual(
+            ("apply",),
+            attempt(shlex.split("kubectl apply -f m.yaml --dry_run=server"), command_policy.KUBE_PROXY_MODE_READ_ONLY),
+        )
+
+    def test_gcloud_names_are_read_as_written(self):
+        # gcloud has no such alias: argparse answers `unrecognized arguments`
+        # for `--flags_file`. The policy refuses each as a flag it does not
+        # know, and names it as the caller wrote it.
+        for argv, flag in (
+            ("gcloud container clusters list --flags_file=/x", "--flags_file"),
+            ("gcloud container clusters list --access_token_file=/x", "--access_token_file"),
+            ("gcloud container clusters list --impersonate_service_account=x", "--impersonate_service_account"),
+            ("gcloud container clusters list --log_http_log_file=/x", "--log_http_log_file"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("gcp.unreadable-command", decision.rule_id)
+                self.assertEqual(flag, decision.offending_flag)
+        self.assertTrue(evaluate(shlex.split("gcloud container clusters list --filter=name:my_cluster")).allowed)
+
+
 class KubectlConfigViewTest(unittest.TestCase):
     """`config view --flatten` prints what `config view` redacts."""
 

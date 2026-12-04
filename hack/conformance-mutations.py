@@ -2944,6 +2944,30 @@ Mutation(
         "the verdict now depends on where the flag sits",
     ),
     Mutation(
+        "D15-flag-names-read-as-written",
+        "agents/platform/scripts/command_policy.py",
+        ("        canonical = kubectl_canonical_flag_names(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n",
+         "        canonical = list(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "match each flag name as the caller wrote it, since the tables hold "
+        "kubectl's own names. kubectl reads `_` in a name as `-`, so "
+        "`--cache_dir=/x` names no refused flag and runs as `--cache-dir=/x`",
+    ),
+    Mutation(
+        "D15-flag-names-read-kubectls-way-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("        if decision.allowed and canonical != argv:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n",
+         "        if False:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "judge kubectl's reading alone, as the simpler rule. An argv that was "
+        "refused as written, for a flag ahead of the verb that the walk could "
+        "not size, is then allowed: a fix for one spelling that loosens another",
+    ),
+    Mutation(
         "D15-help-flag-read-by-name",
         "agents/platform/scripts/cluster_metadata_scope.py",
         ("    return command_policy._gcloud_asks_for_help(argv)\n",

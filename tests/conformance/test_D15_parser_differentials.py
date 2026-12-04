@@ -170,6 +170,50 @@ class TheCheckerAndTheExecutorSeeTheSameArgv(unittest.TestCase):
                 )
                 self.assertNotIn("", set(verdicts.values()))
 
+    def test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag(self) -> None:
+        """kubectl reads `_` in a long flag's name as `-`; the policy has to.
+
+        kubectl installs `WordSepNormalizeFunc` on every command's flag set, so
+        `--cache_dir=/x` is `--cache-dir=/x` to it. A policy that matches the
+        name as written saw no refused flag in the four argv below. Each is
+        asserted against the policy itself: the profile role's flag allowlist
+        refuses the same spellings ahead of it, and this test does not lean on
+        that.
+        """
+        observed = (
+            (["kubectl", "get", "pods", "--cache_dir=/x"], "kubernetes.file-write-forbidden"),
+            (
+                ["kubectl", "cluster-info", "--output_directory=/x", "dump"],
+                "kubernetes.file-write-forbidden",
+            ),
+            (
+                ["kubectl", "get", "pods", "--tls_server_name=h"],
+                "kubernetes.identity-change-forbidden",
+            ),
+            (
+                ["kubectl", "get", "pods", "--profile_output=/x"],
+                "kubernetes.file-write-forbidden",
+            ),
+        )
+        for argv, rule in observed:
+            hyphenated = [token.replace("_", "-") for token in argv]
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(rule, decision.rule_id)
+                self.assertEqual(
+                    command_policy.evaluate(hyphenated).rule_id,
+                    decision.rule_id,
+                    "the two spellings of one flag earn different verdicts",
+                )
+        # The other direction: reading the name kubectl's way allows nothing
+        # the argv as written is refused for.
+        as_written = ["kubectl", "--request_timeout=5s", "get", "pods"]
+        self.assertTrue(
+            command_policy.evaluate([t.replace("_", "-") for t in as_written]).allowed
+        )
+        self.assertFalse(command_policy.evaluate(as_written).allowed)
+
 
 class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
     """The exclusion checks and the policy gate both decide if an argv is a help query.
