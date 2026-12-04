@@ -21,11 +21,6 @@ import (
 // a userMemory data part, never the user's text. A recall that misses its
 // deadline or fails never holds or fails the turn.
 
-// userMemoryRecaller is the slice of the Hindsight client recall needs.
-type userMemoryRecaller interface {
-	RecallScoped(ctx context.Context, bankID string, q memory.RecallQuery) ([]memory.HindsightRecallResult, error)
-}
-
 const (
 	// userMemoryBank is the conversational bank: the Hermes provider's
 	// DEFAULT_BANK_ID (agents/chat/plugins/memory/kube_agents_memory/
@@ -69,8 +64,8 @@ type memoryRecall struct {
 	standingRan bool
 
 	mu       sync.Mutex
-	standing []memory.HindsightRecallResult
-	topical  []memory.HindsightRecallResult
+	standing []usermemory.Note
+	topical  []usermemory.Note
 	errs     []error
 	// standingOK says the standing query answered (with notes or none).
 	standingOK bool
@@ -169,14 +164,9 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		defer close(r.done)
 		defer cancel()
 		var wg sync.WaitGroup
-		run := func(q memory.RecallQuery, into *[]memory.HindsightRecallResult, ok *bool) {
+		run := func(q string, maxTokens int, into *[]usermemory.Note, ok *bool) {
 			defer wg.Done()
-			res, err := g.userMemory.RecallScoped(rctx, userMemoryBank, q)
-			if errors.Is(err, memory.ErrBankNotFound) {
-				// Nothing has been saved on this install yet: an empty bank,
-				// not an outage.
-				res, err = nil, nil
-			}
+			res, err := g.userMemory.Recall(rctx, scope, q, maxTokens)
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			if err != nil {
@@ -190,11 +180,11 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		}
 		if query != "" {
 			wg.Add(1)
-			go run(memory.RecallQuery{Query: query, Tags: tags, MaxTokens: userMemoryTopicalTokens}, &r.topical, nil)
+			go run(query, userMemoryTopicalTokens, &r.topical, nil)
 		}
 		if r.standingRan {
 			wg.Add(1)
-			go run(memory.RecallQuery{Query: userMemoryStandingQuery, Tags: tags, MaxTokens: userMemoryStandingTokens}, &r.standing, &r.standingOK)
+			go run(userMemoryStandingQuery, userMemoryStandingTokens, &r.standing, &r.standingOK)
 		}
 		wg.Wait()
 	}()
@@ -277,11 +267,11 @@ func (g *Gateway) abandonUserMemoryRecall(r *memoryRecall) {
 	g.metrics.userMemoryRecalled(recallOutcomeAbandoned)
 }
 
-// buildUserMemory turns the two queries' results into the part. Items are
-// standing first, then topical, deduplicated by Hindsight id, and cut to the
-// part's caps whole: an item never goes in truncated, and a note over the
-// per-item cap is left out.
-func buildUserMemory(scope usermemory.Scope, standing, topical []memory.HindsightRecallResult, errs []error, timedOut bool) (lib.UserMemory, string) {
+// buildUserMemory turns the two queries' notes into the part. Items are
+// standing first, then topical, deduplicated by the store's id, and cut to
+// the part's caps whole: an item never goes in truncated, and a note over
+// the per-item cap is left out.
+func buildUserMemory(scope usermemory.Scope, standing, topical []usermemory.Note, errs []error, timedOut bool) (lib.UserMemory, string) {
 	um := lib.UserMemory{Version: lib.UserMemoryVersion, Scope: lib.UserMemoryScopeShared}
 	if scope.Personal() {
 		um.Scope = lib.UserMemoryScopePersonal
@@ -289,26 +279,36 @@ func buildUserMemory(scope usermemory.Scope, standing, topical []memory.Hindsigh
 	seen := map[string]bool{}
 	ids := map[string]bool{}
 	total := 0
-	add := func(res []memory.HindsightRecallResult, standing bool) {
-		for _, h := range res {
-			text := strings.TrimSpace(h.Text)
-			key := h.ID
+	add := func(notes []usermemory.Note, standing bool) {
+		for _, n := range notes {
+			text := strings.TrimSpace(n.Text)
+			key := n.ID
 			if key == "" {
 				key = text
 			}
 			if text == "" || len(text) > lib.UserMemoryItemTextCap || seen[key] || len(um.Items) >= lib.UserMemoryMaxItems || total+len(text) > lib.UserMemoryTextCap {
 				continue
 			}
-			itemScope, ok := userMemoryItemScope(scope, h.Tags)
-			if !ok {
-				continue
+			itemScope := lib.UserMemoryItemTeam
+			if !n.Shared {
+				if !scope.Personal() {
+					// A person's note on a turn that may read only the
+					// team's: the store should never have returned it, so
+					// it is dropped, not trusted.
+					continue
+				}
+				itemScope = lib.UserMemoryItemYou
 			}
 			seen[key] = true
 			total += len(text)
+			saved := ""
+			if !n.Saved.IsZero() {
+				saved = n.Saved.UTC().Format(time.DateOnly)
+			}
 			um.Items = append(um.Items, lib.UserMemoryItem{
-				ID:       userMemoryItemID(h, len(um.Items), ids),
+				ID:       userMemoryItemID(n.ID, len(um.Items), ids),
 				Scope:    itemScope,
-				Saved:    userMemorySavedDate(h.MentionedAt),
+				Saved:    saved,
 				Standing: standing,
 				Text:     text,
 			})
@@ -335,33 +335,10 @@ func buildUserMemory(scope usermemory.Scope, standing, topical []memory.Hindsigh
 	}
 }
 
-// userMemoryItemScope says whose a recalled note is, and refuses one this
-// turn's scope must not carry: a note the scoped recall should never have
-// returned (no tag this turn may read) is dropped, not trusted.
-func userMemoryItemScope(scope usermemory.Scope, tags []string) (string, bool) {
-	personal, shared := false, false
-	for _, t := range tags {
-		switch {
-		case scope.UserTag != "" && t == scope.UserTag:
-			personal = true
-		case t == usermemory.SharedTag:
-			shared = true
-		}
-	}
-	switch {
-	case personal && scope.Personal():
-		return lib.UserMemoryItemYou, true
-	case shared:
-		return lib.UserMemoryItemTeam, true
-	default:
-		return "", false
-	}
-}
-
-// userMemoryItemID is a short id for the note: a prefix of its Hindsight
-// id, or its position when that is missing or collides.
-func userMemoryItemID(h memory.HindsightRecallResult, n int, used map[string]bool) string {
-	id := h.ID
+// userMemoryItemID is a short id for the note: a prefix of the store's id,
+// or its position when that is missing or collides.
+func userMemoryItemID(storeID string, n int, used map[string]bool) string {
+	id := storeID
 	if len(id) > userMemoryItemIDLen {
 		id = id[:userMemoryItemIDLen]
 	}
@@ -372,24 +349,11 @@ func userMemoryItemID(h memory.HindsightRecallResult, n int, used map[string]boo
 	return id
 }
 
-// userMemorySavedDate is the YYYY-MM-DD part of a Hindsight timestamp, or
-// "" when it doesn't start with one.
-func userMemorySavedDate(ts string) string {
-	if len(ts) < len(time.DateOnly) {
-		return ""
-	}
-	d := ts[:len(time.DateOnly)]
-	if _, err := time.Parse(time.DateOnly, d); err != nil {
-		return ""
-	}
-	return d
-}
-
 // newUserMemoryRecaller builds the gateway's Hindsight client when recall
 // is on and the install runs Hindsight, and nil otherwise.
-func newUserMemoryRecaller(cfg *Config) userMemoryRecaller {
+func newUserMemoryRecaller(cfg *Config) usermemory.Recaller {
 	if !cfg.UserMemoryRecall || cfg.HindsightAPIURL == "" {
 		return nil
 	}
-	return memory.NewHindsightClient(cfg.HindsightAPIURL, userMemoryBank)
+	return hindsightUserMemory{c: memory.NewHindsightClient(cfg.HindsightAPIURL, userMemoryBank)}
 }

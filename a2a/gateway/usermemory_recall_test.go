@@ -415,7 +415,7 @@ func TestTheStandingMarkIsPerScope(t *testing.T) {
 	}
 	shared := usermemory.Scope{State: usermemory.StateUnattributable, Reason: usermemory.ReasonNoPerson}
 	g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.DiscardHandler),
-		userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}
+		userMemory: hindsightUserMemory{c: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}}
 	for _, tc := range []struct {
 		name        string
 		standingFor string
@@ -442,12 +442,12 @@ func TestAFailedStandingQueryIsNotMarkedSent(t *testing.T) {
 	authority, requester := dmAuthority()
 	tag := usermemory.Classify(userMemoryTurn(authority, requester)).UserTag
 	g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.DiscardHandler),
-		userMemory: fnRecaller(func(q memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+		userMemory: hindsightUserMemory{c: fnRecaller(func(q memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
 			if q.Query == userMemoryStandingQuery {
 				return nil, errors.New("boom")
 			}
 			return []memory.HindsightRecallResult{{ID: "t1", Text: "Prod is in us-east4.", Tags: []string{tag}}}, nil
-		})}
+		})}}
 	r := g.startUserMemoryRecall(context.Background(), &SessionRecord{}, authority, requester, "how is prod?")
 	part, standingSent, ok := g.joinUserMemoryRecall(r)
 	if !ok || standingSent {
@@ -482,9 +482,9 @@ func TestBuildUserMemoryCutsWholeItemsAtTheCaps(t *testing.T) {
 	scope := usermemory.Scope{State: usermemory.StateAttributed, UserTag: "user:x"}
 	// One note over the per-item cap, left out whole; then notes just under
 	// it until the part's text cap.
-	res := []memory.HindsightRecallResult{{ID: "big-id", Text: strings.Repeat("y", lib.UserMemoryItemTextCap+1), Tags: []string{"user:x"}}}
+	res := []usermemory.Note{{ID: "big-id", Text: strings.Repeat("y", lib.UserMemoryItemTextCap+1)}}
 	for i := 0; i < 12; i++ {
-		res = append(res, memory.HindsightRecallResult{ID: fmt.Sprintf("n%02d-id", i), Text: strings.Repeat("x", lib.UserMemoryItemTextCap), Tags: []string{"user:x"}})
+		res = append(res, usermemory.Note{ID: fmt.Sprintf("n%02d-id", i), Text: strings.Repeat("x", lib.UserMemoryItemTextCap)})
 	}
 	um, outcome := buildUserMemory(scope, nil, res, nil, false)
 	if want := lib.UserMemoryTextCap / lib.UserMemoryItemTextCap; outcome != recallOutcomeFound || len(um.Items) != want {
@@ -500,7 +500,7 @@ func TestBuildUserMemoryCutsWholeItemsAtTheCaps(t *testing.T) {
 	}
 }
 
-// A Hindsight id a reader couldn't write as it is gives way to the note's
+// A store id a reader couldn't write as it is gives way to the note's
 // position.
 func TestUserMemoryItemIDsAreSafeToWrite(t *testing.T) {
 	used := map[string]bool{}
@@ -511,7 +511,7 @@ func TestUserMemoryItemIDsAreSafeToWrite(t *testing.T) {
 		{"0f3a9c1e-other", "n4"},
 	} {
 		n := len(used)
-		if got := userMemoryItemID(memory.HindsightRecallResult{ID: tc.in}, n, used); got != tc.want {
+		if got := userMemoryItemID(tc.in, n, used); got != tc.want {
 			t.Errorf("userMemoryItemID(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
@@ -519,10 +519,10 @@ func TestUserMemoryItemIDsAreSafeToWrite(t *testing.T) {
 
 func TestBuildUserMemoryOutcomes(t *testing.T) {
 	scope := usermemory.Scope{State: usermemory.StateSharedSpace}
-	shared := []memory.HindsightRecallResult{{ID: "s", Text: "t", Tags: []string{usermemory.SharedTag}}}
+	shared := []usermemory.Note{{ID: "s", Shared: true, Text: "t"}}
 	for _, tc := range []struct {
 		name     string
-		topical  []memory.HindsightRecallResult
+		topical  []usermemory.Note
 		errs     []error
 		timedOut bool
 		status   string
@@ -534,7 +534,7 @@ func TestBuildUserMemoryOutcomes(t *testing.T) {
 		{"an error", nil, []error{errors.New("boom")}, false, lib.UserMemoryUnreachable, recallOutcomeError},
 		{"a deadline error", nil, []error{context.DeadlineExceeded}, false, lib.UserMemoryUnreachable, recallOutcomeTimeout},
 		{"timed out", nil, nil, true, lib.UserMemoryUnreachable, recallOutcomeTimeout},
-		{"an untagged note only", []memory.HindsightRecallResult{{ID: "u", Text: "t"}}, nil, false, lib.UserMemoryNoMatch, recallOutcomeNoMatch},
+		{"a person's note on a team-only turn", []usermemory.Note{{ID: "u", Text: "t"}}, nil, false, lib.UserMemoryNoMatch, recallOutcomeNoMatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			um, outcome := buildUserMemory(scope, nil, tc.topical, tc.errs, tc.timedOut)
@@ -585,7 +585,7 @@ func TestAFailedRecallLogsNoErrorText(t *testing.T) {
 		cfg:        &Config{UserMemoryRecallTimeout: time.Second},
 		log:        slog.New(slog.NewTextHandler(logs, nil)),
 		ps:         NewPseudonymizer([]byte("test-salt")),
-		userMemory: errRecaller{errors.New("hindsight POST /memories/recall returned 500: canary-note-text")},
+		userMemory: hindsightUserMemory{c: errRecaller{errors.New("hindsight POST /memories/recall returned 500: canary-note-text")}},
 	}
 	authority := Authority{
 		Requester: AuthorityRequester{Principal: "hmac:0123456789abcdef0123456789abcdef", Backend: "discord", VerifiedBy: "discord-principal-map"},
@@ -639,9 +639,9 @@ func TestARecallForARefusedTurnIsCountedAbandoned(t *testing.T) {
 func TestAZeroRecallTimeoutMeansTheDefault(t *testing.T) {
 	authority, requester := dmAuthority()
 	g := &Gateway{cfg: &Config{}, log: slog.New(slog.DiscardHandler),
-		userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+		userMemory: hindsightUserMemory{c: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
 			return []memory.HindsightRecallResult{{ID: "t1", Text: "Prod is in us-east4.", Tags: []string{usermemory.SharedTag}}}, nil
-		})}
+		})}}
 	r := g.startUserMemoryRecall(context.Background(), &SessionRecord{}, authority, requester, "how is prod?")
 	if r.timeout != defaultUserMemoryRecallTimeout {
 		t.Fatalf("timeout = %v, want the default %v", r.timeout, defaultUserMemoryRecallTimeout)
@@ -670,7 +670,7 @@ func TestARecallLogsItsTagKindsNeverTheTag(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logs := &lockedBuffer{}
 			g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.NewTextHandler(logs, nil)),
-				userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}
+				userMemory: hindsightUserMemory{c: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}}
 			r := g.startUserMemoryRecall(context.Background(), &SessionRecord{Key: tc.authority.Audience.Conversation}, tc.authority, requester, "q")
 			g.joinUserMemoryRecall(r)
 			out := logs.String()

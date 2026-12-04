@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -295,7 +296,7 @@ type Gateway struct {
 	// userMemory is the Hindsight client per-user memory recall uses
 	// (usermemory_recall.go); nil when recall is off or the install runs
 	// no Hindsight, and turns then carry no userMemory part.
-	userMemory userMemoryRecaller
+	userMemory usermemory.Recaller
 	// feedback is the answer-feedback recorder, set by Run once the
 	// feedback bucket is found (startFeedback); nil leaves answers unmarked.
 	feedback atomic.Pointer[feedbackDesk]

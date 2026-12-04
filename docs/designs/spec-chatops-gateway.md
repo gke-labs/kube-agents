@@ -1053,6 +1053,14 @@ authority, and session pods get no path to Hindsight (#6538).
 - **The part:** whatever was recalled rides the submission as a `userMemory` data part
   (`spec-a2a-payloads.md`), never the user's text. So the notes stay out of `TaskRef.Request`, the
   rehydration primer and status cards.
+- **The store behind it:** the gateway reads through `a2a/usermemory.Recaller`, part of the store
+  contract in `a2a/usermemory/store.go` (`Recaller`, `Writer`, `Editor`, together `Store`). A store
+  returns store-neutral notes (its own id, whether the note is the team's, the date, the text). The
+  gateway keeps the part's ids, caps, standing flag and dedupe, the deadline, the metric and this
+  log. A store with nothing yet answers empty, never an error, and its errors never carry a note,
+  a tag or a response body. Today's store is Hindsight's conversational bank, where a missing
+  bank reads as empty. File-mode installs get the gateway's own KV store behind the same contract
+  (#8075).
 - **The audit line:** each recall logs `user memory recall` with the conversation, the scope state
   and the tags it reads by kind (`personal`, `shared`), never a tag itself, so the log shows a group
   turn reading the team's notes alone.
