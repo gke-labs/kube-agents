@@ -467,6 +467,9 @@ type Gateway struct {
 	// targetAllowed is Config.TargetAllowedUsers compiled for lookup: the
 	// platform agent's own lists, checked when a session asks to delegate.
 	targetAllowed targetAllowed
+	// doorDelegators is Config.DoorDelegateAllowedUsers compiled for lookup:
+	// the A2A door's own delegation lists (doorRefusal).
+	doorDelegators doorDelegators
 	// tierMembers is the tier each listed person's AgentProfile tasks run
 	// at, by requester (tier_membership.go, #3659 Tier 2c).
 	tierMembers map[TaskRequester]capability.Tier
@@ -665,6 +668,10 @@ func New(o Options) (*Gateway, error) {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
 	targetAllowed := buildTargetAllowed(o.Config, ps)
+	doorDelegators := buildDoorDelegators(o.Config, ps)
+	for b, set := range doorDelegators {
+		log.Info("A2A door delegation list loaded", "backend", b, "entries", len(set))
+	}
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
@@ -760,6 +767,7 @@ func New(o Options) (*Gateway, error) {
 		gchatAllowed:     gchatAllowed,
 		gchatAllowAll:    o.Config.GchatAllowAllUsers,
 		targetAllowed:    targetAllowed,
+		doorDelegators:   doorDelegators,
 		tierMembers:      tierMembers,
 		slackAllowed:     slackAllowed,
 		slackAllowAll:    o.Config.SlackAllowAllUsers,
