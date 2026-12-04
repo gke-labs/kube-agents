@@ -249,13 +249,14 @@ func (c Config) lookup(username string) (Identity, bool, bool) {
 }
 
 // LoadFileConfig is LoadConfig for a proxy whose identity map comes from IdentitiesFileEnv's
-// file, through live: IdentitiesEnv is not read. The gate is on when ProfileAudienceEnv is
-// set, whatever the file holds, and off (nil) when it is not. The keys, the lifetime and the
+// file, through live: IdentitiesEnv is not read. The gate is on, whatever the file holds, and
+// ProfileAudienceEnv is required: a file with no audience is an error, not a gate that is
+// silently off, since a proxy given the file is meant to gate. The keys, the lifetime and the
 // worker limits are read as LoadConfig reads them.
 func LoadFileConfig(getenv func(string) string, live *LiveIdentities) (*Config, error) {
 	audience := strings.TrimSpace(getenv(ProfileAudienceEnv))
 	if audience == "" {
-		return nil, nil
+		return nil, fmt.Errorf("%s is set and %s is not: the proxy would gate no worker", IdentitiesFileEnv, ProfileAudienceEnv)
 	}
 	cfg, err := loadGateSettings(getenv)
 	if err != nil {

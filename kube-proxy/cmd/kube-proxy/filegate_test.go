@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -212,5 +213,120 @@ func TestFileGateStartsWithAMissingFile(t *testing.T) {
 	}
 	if opts.Authorize == nil {
 		t.Error("the gate is off with the file set and the audience on")
+	}
+}
+
+// staleAuthenticator admits the worker whatever the caller set says, standing in for a
+// request that authenticated against the map before a reload took the worker out.
+type staleAuthenticator struct{ pod, podUID string }
+
+func (a staleAuthenticator) AuthenticateRequest(*http.Request) (*k8sapiproxy.CallerIdentity, error) {
+	return &k8sapiproxy.CallerIdentity{Username: testWorker, Extra: map[string][]string{
+		"authentication.kubernetes.io/pod-name": {a.pod},
+		"authentication.kubernetes.io/pod-uid":  {a.podUID},
+	}}, nil
+}
+
+type reasonSink struct {
+	mu      sync.Mutex
+	reasons []k8sapiproxy.RejectionReason
+}
+
+func (s *reasonSink) Record(_ context.Context, ev k8sapiproxy.AuditEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reasons = append(s.reasons, ev.Reason)
+}
+
+func (s *reasonSink) last() k8sapiproxy.RejectionReason {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.reasons) == 0 {
+		return ""
+	}
+	return s.reasons[len(s.reasons)-1]
+}
+
+// A worker that got past authentication before a reload dropped it is refused by the gate
+// with its task's own valid credential, not passed as a caller outside the map.
+func TestFileGateRefusesAWorkerAuthenticatedBeforeTheReload(t *testing.T) {
+	const (
+		workerPod    = "auditor-read-x7k2p"
+		workerPodUID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
+	)
+	clearServerEnv(t)
+	logger := slog.New(slog.DiscardHandler)
+	kp, err := taskcred.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := kp.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "identities.json")
+	writeFileLater(t, path, testIdentityMap)
+	opts, run, err := options(nil, envOf(map[string]string{
+		taskgate.IdentitiesFileEnv:  path,
+		taskgate.SigningKeysEnv:     pub,
+		taskgate.ProfileAudienceEnv: testAudience,
+	}), logger)
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go run(ctx)
+
+	audit := &reasonSink{}
+	h, err := k8sapiproxy.NewHandler(k8sapiproxy.Config{
+		Authenticator:      staleAuthenticator{workerPod, workerPodUID},
+		Authorize:          opts.Authorize,
+		ExtraCallerHeaders: opts.ExtraCallerHeaders,
+		Streams:            opts.Streams,
+		Upstream:           &watchClusters{opened: make(chan struct{}, 1)},
+		Policy:             k8sapiproxy.Policy{Mode: k8sapiproxy.ModeReadOnlyWithDryRun, RedactSecrets: true},
+		Logger:             logger,
+		Audit:              audit,
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	credential, err := taskcred.Mint(kp, taskcred.Claims{
+		Task:     "task-1",
+		Profile:  "auditor",
+		Tier:     "read",
+		Pod:      workerPod,
+		PodUID:   workerPodUID,
+		Audience: taskcred.AudienceCredentialProxy,
+		Expires:  time.Now().Add(testTTL),
+		Target:   &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"},
+	})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	get := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/clusters/"+testClusterID+testPodsPath, nil)
+		req.Header.Set(taskgate.CredentialHeader, credential)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if got := get(); got != http.StatusOK {
+		t.Fatalf("before the reload: code = %d, want 200", got)
+	}
+	writeFileLater(t, path, `{"`+testUnmapped+`": {"profile": "auditor", "tier": "read"}}`)
+	deadline := time.Now().Add(10 * time.Second)
+	for opts.ReloadableAudienceCallers[testAudience].Has(testWorker) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload never happened")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := get(); got != http.StatusForbidden {
+		t.Errorf("after the reload: code = %d, want 403 from the gate", got)
+	}
+	if got := audit.last(); got != taskgate.ReasonTaskCredential {
+		t.Errorf("audit reason = %q, want %q", got, taskgate.ReasonTaskCredential)
 	}
 }

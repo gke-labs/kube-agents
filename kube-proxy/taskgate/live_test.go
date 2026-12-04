@@ -313,7 +313,91 @@ func TestLoadFileConfig(t *testing.T) {
 	if cfg == nil || cfg.Live != live || cfg.ProfileAudience != testAudience || cfg.Identities != nil {
 		t.Fatalf("cfg = %+v, want the gate on with live and no env map", cfg)
 	}
-	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || err != nil {
-		t.Errorf("no audience: cfg %+v err %v, want the gate off", cfg, err)
+	// A file with no audience would gate nobody: an error, never a gate that is quietly off.
+	if cfg, err := LoadFileConfig(envOf(map[string]string{IdentitiesEnv: testIdentityMap}), live); cfg != nil || err == nil || !strings.Contains(err.Error(), IdentitiesFileEnv) {
+		t.Errorf("no audience: cfg %+v err %v, want an error naming %s", cfg, err, IdentitiesFileEnv)
+	}
+}
+
+// A blank file is a failed load, not a map with no workers: a truncated write or an empty
+// Secret key must not revoke every worker. "{}" is how no workers is written.
+func TestFileIdentitiesBlankFileIsAFailure(t *testing.T) {
+	good := entryFor(testWorker)
+	path := identityFile(t, good)
+	f := NewFileIdentities(path, time.Hour, slog.New(slog.DiscardHandler))
+	for _, blank := range []string{"", " \n\t"} {
+		writeIdentityFile(t, path, blank)
+		f.check()
+		if _, worker, _ := f.Live().lookup(testWorker); !worker {
+			t.Errorf("a blank file %q took the last good map's worker away", blank)
+		}
+		if got := f.Live().Generation(); got != generationOf(good) {
+			t.Errorf("a blank file %q moved the generation to %q", blank, got)
+		}
+	}
+	writeIdentityFile(t, path, "{}")
+	f.check()
+	if _, worker, revoked := f.Live().lookup(testWorker); worker || !revoked {
+		t.Errorf("after {}: worker=%v revoked=%v, want the worker revoked", worker, revoked)
+	}
+	if got := f.Live().Generation(); got != generationOf("{}") {
+		t.Errorf("generation = %q, want {}'s", got)
+	}
+}
+
+// A file that goes back to the bytes the gate runs with clears the failure, so the next
+// outage is logged and counted again.
+func TestFileIdentitiesRecoveryToTheSameBytesRearmsTheFailureCount(t *testing.T) {
+	good := entryFor(testWorker)
+	path := identityFile(t, good)
+	f := NewFileIdentities(path, time.Hour, slog.New(slog.DiscardHandler))
+	for round := 1; round <= 2; round++ {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		f.check()
+		if _, failures := gateMetrics(t, f); failures != float64(round) {
+			t.Fatalf("outage %d: failures = %v, want %d", round, failures, round)
+		}
+		writeIdentityFile(t, path, good)
+		f.check()
+	}
+}
+
+// A Secret or ConfigMap volume updates by swapping a symlink to a new directory (the
+// kubelet's atomic writer); the reload sees it.
+func TestFileIdentitiesFollowAVolumeSymlinkSwap(t *testing.T) {
+	dir := t.TempDir()
+	writeVersion := func(name, content string) {
+		t.Helper()
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name, "identities.json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(dir, "..data_tmp")
+		if err := os.Symlink(name, tmp); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(dir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Same length, so only the swap tells them apart.
+	writeVersion("..v1", entryFor(testWorker))
+	path := filepath.Join(dir, "identities.json")
+	if err := os.Symlink(filepath.Join("..data", "identities.json"), path); err != nil {
+		t.Fatal(err)
+	}
+	f := NewFileIdentities(path, time.Hour, slog.New(slog.DiscardHandler))
+	if _, worker, _ := f.Live().lookup(testWorker); !worker {
+		t.Fatal("the first version did not load")
+	}
+	second := strings.Replace(entryFor(testWorker), testWorker, testThirdUser+strings.Repeat("x", len(testWorker)-len(testThirdUser)), 1)
+	writeVersion("..v2", second)
+	f.check()
+	if got := f.Live().Generation(); got != generationOf(second) {
+		t.Errorf("generation = %q after the swap, want the second version's", got)
 	}
 }

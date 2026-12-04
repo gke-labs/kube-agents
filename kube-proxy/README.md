@@ -175,16 +175,19 @@ above. It lets the map change without restarting the proxy (#8155). When it is s
 
 - The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
   it is set.
-- The gate is on whenever `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is set, whatever the file holds. The
-  keys, the lifetime and the worker limits are read as above.
+- The gate is on, whatever the file holds. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required: the
+  file without it stops the binary at startup. The keys, the lifetime and the worker limits are read
+  as above.
 - The file is checked every second and reloaded when it changes. The profile audience's callers
   follow it, so a ServiceAccount the reload adds is admitted on its next request, and one the reload
-  drops is refused at authentication.
+  drops is refused at authentication. Mount the file as a whole volume or directory, not with
+  `subPath`: a `subPath` mount is never updated, so the proxy would keep the map it started with.
 - A reload that drops a worker, or gives it another profile or tier, closes that worker's open
   long-running requests: watches, log follows, and `exec`, `attach`, `port-forward` and `proxy`
   sessions. A request from a dropped worker that was already past authentication is refused by the
   gate (`caller.task-credential`). It is never passed as a caller outside the map.
-- A file that can't be read or parsed keeps the map last loaded. The failure is logged and counted
+- A file that can't be read or parsed keeps the map last loaded, and so does a blank one: a map with
+  no workers is written `{}`. The failure is logged and counted
   in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
   that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
   the file.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -49,6 +50,9 @@ const (
 	logKeyRevoked       = "revoked"
 )
 
+// errEmptyIdentitiesFile is the load failure of a blank identity map file.
+var errEmptyIdentitiesFile = errors.New("the identity map file is empty; a map with no workers is written {}")
+
 // identitySnapshot is one loaded map: the workers, the usernames a reload took out or gave
 // another profile or tier since the gate started (revoked), and the generation it was
 // loaded from. Never changed once published.
@@ -62,7 +66,9 @@ type identitySnapshot struct {
 // every request. A username a reload removed stays refused, not passed as a non-worker:
 // its request may have been authenticated against the map before the reload, and only a
 // worker is ever asked for a credential, so passing it would admit it ungated. It is
-// admitted again only if a later map names it.
+// admitted again only if a later map names it. The set is in memory only: it grows by one
+// username per worker ever unbound and is empty again after a restart, when a former worker
+// is a caller like any other, as with the map in the environment.
 type LiveIdentities struct {
 	cur atomic.Pointer[identitySnapshot]
 }
@@ -157,7 +163,9 @@ type FileIdentities struct {
 }
 
 // fileStat is what a change is noticed by: size, modification time, device and inode.
-// os.Stat follows the symlink a volume swaps on update, so the swap is seen.
+// os.Stat follows the symlink a volume swaps on update, so the swap is seen. The file must be
+// mounted as a whole volume or directory, not with subPath: a subPath mount is never
+// updated, so the proxy would keep the map it started with.
 type fileStat struct {
 	size  int64
 	mtime time.Time
@@ -254,6 +262,14 @@ func (f *FileIdentities) check() {
 	}
 	f.lastStat = st
 	if f.loaded && bytes.Equal(raw, f.lastBytes) {
+		// Back to the map the gate runs with: a later failure is news again.
+		f.lastFailure = ""
+		return
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		// ParseIdentityMap takes blank as no map; here it is more likely a truncated write or
+		// an empty Secret key than an intent to revoke every worker. No workers is "{}".
+		f.fail(errEmptyIdentitiesFile)
 		return
 	}
 	workers, err := ParseIdentityMap(string(raw))
