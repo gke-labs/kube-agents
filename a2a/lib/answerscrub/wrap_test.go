@@ -310,3 +310,37 @@ func TestScrubTakesNoRestClosedByAQuoteOrABacktick(t *testing.T) {
 		}
 	}
 }
+
+// A secret noun on the line after a token that ends in a joiner is a label
+// for the line below it, not the token's rest: the prose rule still reads
+// the noun and redacts the value after it.
+func TestScrubLeavesASecretNounOnTheLineAfterATokenToTheProseRule(t *testing.T) {
+	const lead = "Use sk-SYNTHETIC0123456789abcdef-\n"
+	for _, tail := range []string{
+		"password\nis hunter2-synthetic",
+		"password\n= hunter2-synthetic",
+		"token\nis hunter2-synthetic",
+		"api_key\nwas hunter2-synthetic",
+		"credential\nshould be hunter2-synthetic",
+		"Secret\r\n= hunter2-synthetic",
+	} {
+		in := lead + tail
+		got := Scrub(in, nil)
+		if strings.Contains(got, "hunter2-synthetic") {
+			t.Errorf("Scrub(%q) = %q: the value after the noun leaked", in, got)
+		}
+		if strings.Contains(got, "SYNTHETIC0123456789abcdef") {
+			t.Errorf("Scrub(%q) = %q: the token leaked", in, got)
+		}
+	}
+}
+
+// A run that is the token's rest stays taken when the line after it starts
+// a prose secret: the prose rule reads that line on its own.
+func TestScrubTakesTheRestBeforeAProseSecretOnTheNextLine(t *testing.T) {
+	in := "Use xoxb-SYNTHETIC-WRAPPED-\n00NOTATOKEN\npassword is hunter2-synthetic"
+	got := Scrub(in, nil)
+	if want := "Use [redacted]\npassword is [redacted]"; got != want {
+		t.Errorf("Scrub(%q)\n     got %q\n    want %q", in, got, want)
+	}
+}
