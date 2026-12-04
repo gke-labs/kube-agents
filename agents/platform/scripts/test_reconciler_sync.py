@@ -82,7 +82,7 @@ def git_repo(revision=f"main@sha1:{MERGE}", updated=T_ARTIFACT, conditions=(), s
 
 def helmrelease(
     conditions=({"type": "Ready", "status": "True", "reason": "UpgradeSucceeded", "lastTransitionTime": T_DEPLOYED},),
-    history=({"version": 2, "chartVersion": "1.2.3+a1b2c3d4e5f6", "status": "deployed", "lastDeployed": T_DEPLOYED},),
+    history=({"version": 2, "chartVersion": f"1.2.3+{MERGE[:12]}", "status": "deployed", "lastDeployed": T_DEPLOYED},),
     source_kind="GitRepository",
     suspend=False,
     api_version="helm.toolkit.fluxcd.io/v2",
@@ -560,7 +560,7 @@ class FluxTest(unittest.TestCase):
 
 
 class FluxHelmReleaseTest(unittest.TestCase):
-    def test_applied_when_git_repository_has_merge_and_release_reconciled_after_artifact(self):
+    def test_applied_when_git_repository_has_merge_and_release_matches_commit(self):
         reading = rs.read_sync(helmrelease(), MERGE, source=git_repo())
         self.assertEqual((reading.state, reading.reconciler, reading.revision), (rs.APPLIED, rs.FLUX, MERGE))
 
@@ -568,17 +568,21 @@ class FluxHelmReleaseTest(unittest.TestCase):
         hr = helmrelease(
             api_version="helm.toolkit.fluxcd.io/v2beta2",
             history=None,
-            last_applied="1.2.3+a1b2c3d4e5f6",
-            last_attempted="1.2.3+a1b2c3d4e5f6",
+            last_applied=f"1.2.3+{MERGE[:12]}",
+            last_attempted=f"1.2.3+{MERGE[:12]}",
         )
         reading = rs.read_sync(hr, MERGE, source=git_repo())
         self.assertEqual((reading.state, reading.revision), (rs.APPLIED, MERGE))
 
     def test_git_repository_ancestry_governs_later_and_older_commits(self):
         check = ancestry(True)
-        reading = rs.read_sync(helmrelease(), MERGE, check, source=git_repo(f"main@sha1:{LATER}"))
+        hr_later = helmrelease(
+            history=({"version": 3, "chartVersion": f"1.2.4+{LATER[:12]}", "status": "deployed", "lastDeployed": T_DEPLOYED},),
+        )
+        reading = rs.read_sync(hr_later, MERGE, check, source=git_repo(f"main@sha1:{LATER}"))
         self.assertEqual((reading.state, reading.revision), (rs.APPLIED, LATER))
-        check.assert_called_once_with(MERGE, LATER)
+        self.assertGreaterEqual(check.call_count, 1)
+        check.assert_called_with(MERGE, LATER)
         self.assertEqual(
             rs.read_sync(helmrelease(), MERGE, ancestry(False), source=git_repo(f"main@sha1:{BEFORE}")).state,
             rs.PENDING,
@@ -588,39 +592,85 @@ class FluxHelmReleaseTest(unittest.TestCase):
             rs.UNCONFIRMED,
         )
 
-    def test_stale_ready_before_artifact_update_stays_pending(self):
+    def test_earlier_commit_upgrade_finishing_after_artifact_update_is_not_applied(self):
+        # Defect 1a: upgrade of commit BEFORE starts at 10:00, GitRepository moves to MERGE
+        # at 10:02, upgrade finishes at 10:05 with Ready=True and chartVersion 1.0.0+<BEFORE>.
         hr = helmrelease(
-            conditions=({"type": "Ready", "status": "True", "reason": "UpgradeSucceeded", "lastTransitionTime": T_BEFORE},),
-            history=({"version": 1, "chartVersion": "1.2.2", "status": "deployed", "lastDeployed": T_BEFORE},),
+            conditions=({"type": "Ready", "status": "True", "reason": "UpgradeSucceeded", "lastTransitionTime": T_DEPLOYED},),
+            history=({"version": 1, "chartVersion": f"1.0.0+{BEFORE[:12]}", "status": "deployed", "lastDeployed": T_DEPLOYED},),
+        )
+        self.assertEqual(
+            rs.read_sync(hr, MERGE, ancestry(False), source=git_repo(updated=T_ARTIFACT)).state,
+            rs.PENDING,
+        )
+        self.assertEqual(
+            rs.read_sync(hr, MERGE, None, source=git_repo(updated=T_ARTIFACT)).state,
+            rs.UNCONFIRMED,
+        )
+
+    def test_ready_reason_change_without_new_release_is_not_applied(self):
+        # Defect 1b: Ready transitions to True after DependencyNotReady clears with no new
+        # release; history[0].chartVersion still points at BEFORE.
+        hr = helmrelease(
+            conditions=({"type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "lastTransitionTime": T_DEPLOYED},),
+            history=({"version": 1, "chartVersion": f"1.0.0+{BEFORE[:12]}", "status": "deployed", "lastDeployed": T_BEFORE},),
+        )
+        self.assertEqual(
+            rs.read_sync(hr, MERGE, ancestry(False), source=git_repo(updated=T_ARTIFACT)).state,
+            rs.PENDING,
+        )
+
+    def test_chart_version_without_commit_suffix_fails_closed_to_unknown(self):
+        # reconcileStrategy: ChartVersion carries no +<12 hex> suffix; cannot prove commit.
+        hr = helmrelease(
+            history=({"version": 2, "chartVersion": "1.2.3", "status": "deployed", "lastDeployed": T_DEPLOYED},),
         )
         reading = rs.read_sync(hr, MERGE, source=git_repo(updated=T_ARTIFACT))
-        self.assertEqual(reading.state, rs.PENDING)
-        self.assertIn("has not reconciled", reading.detail)
+        self.assertEqual(reading.state, rs.UNKNOWN)
+        self.assertIn("reconcileStrategy: Revision", reading.detail)
 
-    def test_missing_release_timestamps_or_artifact_update_time_is_pending(self):
-        hr = helmrelease(
-            conditions=({"type": "Ready", "status": "True", "reason": "UpgradeSucceeded"},),
-            history=({"version": 1, "chartVersion": "1.2.2", "status": "deployed"},),
+    def test_helm_chart_source_links_release_via_observed_source_revision_and_digest(self):
+        chart_digest = "sha256:0123456789abcdef"
+        helm_chart = {
+            "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "kind": "HelmChart",
+            "metadata": {"name": "apps-web", "namespace": "flux-system"},
+            "spec": {"reconcileStrategy": "ChartVersion"},
+            "status": {
+                "observedSourceArtifactRevision": f"main@sha1:{MERGE}",
+                "artifact": {"revision": "1.2.3", "digest": chart_digest},
+            },
+        }
+        hr_matching = helmrelease(
+            history=({"version": 2, "chartVersion": "1.2.3", "digest": chart_digest, "status": "deployed"},),
         )
-        self.assertEqual(rs.read_sync(hr, MERGE, source=git_repo(updated=T_ARTIFACT)).state, rs.PENDING)
-        for bad_updated in (None, "not-a-timestamp"):
-            with self.subTest(updated=bad_updated):
-                self.assertEqual(rs.read_sync(helmrelease(), MERGE, source=git_repo(updated=bad_updated)).state, rs.PENDING)
+        reading = rs.read_sync(hr_matching, MERGE, source=helm_chart)
+        self.assertEqual((reading.state, reading.revision), (rs.APPLIED, MERGE))
+        hr_mismatched = helmrelease(
+            history=({"version": 1, "chartVersion": "1.2.3", "digest": "sha256:stale", "status": "deployed"},),
+        )
+        self.assertEqual(rs.read_sync(hr_mismatched, MERGE, source=helm_chart).state, rs.UNKNOWN)
+
+    def test_empty_git_repository_status_returns_unknown(self):
+        empty_repo = git_repo()
+        empty_repo["status"] = {}
+        self.assertEqual(rs.read_sync(helmrelease(), MERGE, source=empty_repo).state, rs.UNKNOWN)
 
     def test_failed_history_without_ready_condition_is_error(self):
         hr = helmrelease(
             conditions=(),
-            history=({"version": 2, "chartVersion": "1.2.3", "status": "failed", "lastDeployed": T_DEPLOYED},),
+            history=({"version": 2, "chartVersion": f"1.2.3+{MERGE[:12]}", "status": "failed", "lastDeployed": T_DEPLOYED},),
         )
         self.assertEqual(rs.read_sync(hr, MERGE, source=git_repo()).state, rs.ERROR)
 
     def test_non_commit_git_repository_revision_is_unknown(self):
         self.assertEqual(rs.read_sync(helmrelease(), MERGE, source=git_repo(revision="1.2.3")).state, rs.UNKNOWN)
 
-    def test_ready_false_after_artifact_is_error_and_before_artifact_is_pending(self):
+    def test_ready_false_on_merge_is_error_and_on_older_commit_is_pending(self):
         failed_new = helmrelease(
             conditions=({"type": "Ready", "status": "False", "reason": "UpgradeFailed",
                          "message": "helm upgrade failed", "lastTransitionTime": T_DEPLOYED},),
+            last_attempted=f"1.2.3+{MERGE[:12]}",
         )
         reading = rs.read_sync(failed_new, MERGE, source=git_repo(updated=T_ARTIFACT))
         self.assertEqual(reading.state, rs.ERROR)
@@ -629,9 +679,10 @@ class FluxHelmReleaseTest(unittest.TestCase):
         failed_old = helmrelease(
             conditions=({"type": "Ready", "status": "False", "reason": "UpgradeFailed",
                          "message": "old failure", "lastTransitionTime": T_BEFORE},),
-            history=({"version": 1, "chartVersion": "1.2.2", "status": "failed", "lastDeployed": T_BEFORE},),
+            history=({"version": 1, "chartVersion": f"1.2.2+{BEFORE[:12]}", "status": "failed", "lastDeployed": T_BEFORE},),
+            last_attempted=f"1.2.2+{BEFORE[:12]}",
         )
-        self.assertEqual(rs.read_sync(failed_old, MERGE, source=git_repo(updated=T_ARTIFACT)).state, rs.PENDING)
+        self.assertEqual(rs.read_sync(failed_old, MERGE, ancestry(False), source=git_repo(updated=T_ARTIFACT)).state, rs.PENDING)
 
     def test_ready_false_while_progressing_is_pending(self):
         hr = helmrelease(
@@ -650,7 +701,7 @@ class FluxHelmReleaseTest(unittest.TestCase):
     def test_suspended_helmrelease_or_git_repository_is_pending(self):
         hr = helmrelease(
             conditions=({"type": "Ready", "status": "True", "lastTransitionTime": T_BEFORE},),
-            history=({"version": 1, "chartVersion": "1.2.2", "status": "deployed", "lastDeployed": T_BEFORE},),
+            history=({"version": 1, "chartVersion": f"1.2.2+{BEFORE[:12]}", "status": "deployed", "lastDeployed": T_BEFORE},),
             suspend=True,
         )
         reading = rs.read_sync(hr, MERGE, source=git_repo())
@@ -667,11 +718,15 @@ class FluxHelmReleaseTest(unittest.TestCase):
             rs.PENDING,
         )
         self.assertEqual(
-            rs.read_sync(helmrelease(last_applied="1.0.0", last_attempted="1.0.1"), MERGE, source=git_repo()).state,
+            rs.read_sync(
+                helmrelease(last_applied=f"1.0.0+{MERGE[:12]}", last_attempted=f"1.0.1+{LATER[:12]}"),
+                MERGE,
+                source=git_repo(),
+            ).state,
             rs.PENDING,
         )
         pending_hist = helmrelease(
-            history=({"version": 2, "chartVersion": "1.2.3", "status": "pending-upgrade", "lastDeployed": T_DEPLOYED},),
+            history=({"version": 2, "chartVersion": f"1.2.3+{MERGE[:12]}", "status": "pending-upgrade", "lastDeployed": T_DEPLOYED},),
         )
         self.assertEqual(rs.read_sync(pending_hist, MERGE, source=git_repo()).state, rs.PENDING)
 
@@ -700,8 +755,11 @@ class FluxHelmReleaseTest(unittest.TestCase):
         oci_source = {"apiVersion": "source.toolkit.fluxcd.io/v1beta2", "kind": "OCIRepository", "status": {}}
         self.assertEqual(rs.read_sync(helmrelease(), MERGE, source=oci_source).state, rs.UNKNOWN)
 
-    def test_missing_git_repository_source_or_empty_status_returns_unknown(self):
-        self.assertEqual(rs.read_sync(helmrelease(), MERGE).state, rs.UNKNOWN)
+    def test_missing_commit_and_empty_status_returns_unknown(self):
+        hr_no_commit = helmrelease(
+            history=({"version": 1, "chartVersion": "1.2.3", "status": "deployed", "lastDeployed": T_DEPLOYED},),
+        )
+        self.assertEqual(rs.read_sync(hr_no_commit, MERGE).state, rs.UNKNOWN)
         no_status = helmrelease()
         no_status["status"] = {}
         self.assertEqual(rs.read_sync(no_status, MERGE, source=git_repo()).state, rs.UNKNOWN)

@@ -835,7 +835,7 @@ class WatchHealthTest(unittest.TestCase):
                 },
                 "status": {
                     "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:10Z"}],
-                    "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T10:00:10Z"}],
+                    "history": [{"status": "deployed", "chartVersion": f"1.0.0+{MERGE[:12]}", "lastDeployed": "2026-12-01T10:00:10Z"}],
                 },
             }]},
         }
@@ -1161,7 +1161,7 @@ class ReconcilersForTest(unittest.TestCase):
             },
             "status": {
                 "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:10Z"}],
-                "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T10:00:10Z"}],
+                "history": [{"status": "deployed", "chartVersion": f"1.0.0+{MERGE[:12]}", "lastDeployed": "2026-12-01T10:00:10Z"}],
             },
         }
         hr_same_ns = {
@@ -1202,8 +1202,69 @@ class ReconcilersForTest(unittest.TestCase):
         self.assertEqual(found, [hr_shop])
         sources = post_merge_check._git_repositories(lists)
         self.assertEqual(post_merge_check.combined_sync([hr_shop], MERGE, sources=sources)[0], "applied")
-        self.assertEqual(post_merge_check.combined_sync([hr_shop], MERGE)[0], "unknown")
+        self.assertEqual(post_merge_check.combined_sync([hr_shop], MERGE)[0], "applied")
+        hr_no_commit = {
+            **hr_shop,
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:10Z"}],
+                "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-12-01T10:00:10Z"}],
+            },
+        }
+        self.assertEqual(post_merge_check.combined_sync([hr_no_commit], MERGE, sources=sources)[0], "unknown")
         self.assertEqual(post_merge_check.combined_sync(["not-a-dict"], MERGE, sources=sources)[0], "unknown")
+
+    def test_mixed_kustomization_and_unrelated_helmrelease_excludes_helmrelease(self):
+        # Defect 2: a ChartVersion HelmRelease in the same namespace whose chart did not
+        # change must not hold back a Kustomization that already applied MERGE when paths
+        # are unknown or reach a shared ../base directory.
+        git_repo = {
+            "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "kind": "GitRepository",
+            "metadata": {"name": "fleet", "namespace": "flux-system"},
+            "spec": {"url": REPO},
+            "status": {"artifact": {"revision": f"main@sha1:{MERGE}", "lastUpdateTime": "2026-12-01T10:00:00Z"}},
+        }
+        kustomization = {
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+            "kind": "Kustomization",
+            "metadata": {"name": "shop-apps", "namespace": "flux-system"},
+            "spec": {
+                "targetNamespace": "shop",
+                "path": "./clusters/prod/shop",
+                "sourceRef": {"kind": "GitRepository", "name": "fleet"},
+            },
+            "status": {"lastAppliedRevision": f"main@sha1:{MERGE}"},
+        }
+        hr_unrelated = {
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": {"name": "metrics", "namespace": "flux-system"},
+            "spec": {
+                "targetNamespace": "shop",
+                "chart": {"spec": {"chart": "./charts/metrics", "sourceRef": {"kind": "GitRepository", "name": "fleet"}}},
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-11-01T00:00:00Z"}],
+                "history": [{"status": "deployed", "chartVersion": "1.0.0", "lastDeployed": "2026-11-01T00:00:00Z"}],
+            },
+        }
+        lists = {
+            post_merge_check.FLUX_GIT_REPOSITORIES: {"items": [git_repo]},
+            post_merge_check.FLUX_KUSTOMIZATIONS: {"items": [kustomization]},
+            post_merge_check.FLUX_HELM_RELEASES: {"items": [hr_unrelated]},
+        }
+        sources = post_merge_check._git_repositories(lists)
+        # Unknown paths -> Kustomization only -> applied
+        found_no_paths = post_merge_check.reconcilers_for(REPO, "shop", lists, None)
+        self.assertEqual(found_no_paths, [kustomization])
+        self.assertEqual(post_merge_check.combined_sync(found_no_paths, MERGE, sources=sources)[0], "applied")
+        # Shared ../base path outside both dirs -> Kustomization only -> applied
+        found_base = post_merge_check.reconcilers_for(REPO, "shop", lists, ["base/shop/pdb.yaml"])
+        self.assertEqual(found_base, [kustomization])
+        self.assertEqual(post_merge_check.combined_sync(found_base, MERGE, sources=sources)[0], "applied")
+        # Path inside HelmRelease chart dir -> HelmRelease IS selected
+        found_chart = post_merge_check.reconcilers_for(REPO, "shop", lists, ["charts/metrics/templates/pdb.yaml"])
+        self.assertEqual(found_chart, [hr_unrelated])
 
     def test_list_reconciler_skips_helmreleases_when_rbac_is_forbidden(self):
         def denied(record, argv):

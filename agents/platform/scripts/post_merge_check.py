@@ -669,17 +669,6 @@ def _git_repositories(lists: dict[str, dict]) -> dict[tuple[object, object], dic
     }
 
 
-def _flux_helm_source_ref(release: dict) -> tuple[dict, object]:
-    spec = release.get("spec") if isinstance(release.get("spec"), dict) else {}
-    chart = spec.get("chart") if isinstance(spec.get("chart"), dict) else {}
-    chart_spec = chart.get("spec") if isinstance(chart.get("spec"), dict) else {}
-    ref = chart_spec.get("sourceRef") if isinstance(chart_spec.get("sourceRef"), dict) else {}
-    if ref:
-        return ref, chart_spec.get("chart")
-    chart_ref = spec.get("chartRef") if isinstance(spec.get("chartRef"), dict) else {}
-    return chart_ref, None
-
-
 def _argo_is_git_source(source: dict) -> bool:
     """Whether an Argo CD ApplicationSource is a Git repository (not a Helm chart or OCI source)."""
     repo_url = str(source.get("repoURL") or "").strip()
@@ -754,12 +743,14 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
     match), so a fix delivered by one Application costs no diff read.
     """
     import clean_merges
+    import reconciler_sync
 
     repo_key = clean_merges.repo_key
     key = repo_key(repo)
     if not key:
         return []
     scoped: list[tuple[dict, list[object]]] = []
+    helm_scoped: list[tuple[dict, list[object]]] = []
     for app in lists.get(ARGO_APPLICATIONS, {}).get("items", []):
         spec = app.get("spec") or {}
         destination = spec.get("destination") or {}
@@ -787,29 +778,39 @@ def reconcilers_for(repo: str, namespace: str, lists: dict[str, dict],
         spec = release.get("spec") or {}
         if spec.get("kubeConfig"):
             continue
-        ref, chart_path = _flux_helm_source_ref(release)
+        ref, chart_path = reconciler_sync.flux_helm_source_ref(release)
         source = repositories.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
         target_ns = spec.get("targetNamespace") or meta.get("namespace")
         if (ref.get("kind") == FLUX_GIT_SOURCE_KIND and source and target_ns == namespace
                 and repo_key((source.get("spec") or {}).get("url")) == key):
-            scoped.append((release, [chart_path]))
+            helm_scoped.append((release, [chart_path]))
     for sync in lists.get(CONFIGSYNC_REPOSYNCS, {}).get("items", []):
         git = (sync.get("spec") or {}).get("git") or {}
         if (sync.get("metadata") or {}).get("namespace") == namespace and repo_key(git.get("repo")) == key:
             scoped.append((sync, [git.get("dir")]))
-    found = [obj for obj, _ in scoped]
+    # When another reconciler (e.g. Flux Kustomization) already matches this
+    # namespace and repo, include a HelmRelease only when changed paths lie
+    # inside its chart directory — otherwise an unrelated ChartVersion
+    # HelmRelease would hold combined_sync pending/unknown.
     roots = [
         sync for sync in lists.get(CONFIGSYNC_ROOTSYNCS, {}).get("items", [])
         if str((sync.get("spec") or {}).get("sourceType") or "git") == "git"
         and repo_key(((sync.get("spec") or {}).get("git") or {}).get("repo")) == key
     ]
     if callable(paths):
-        paths = paths() if roots or len(scoped) > 1 else None
+        paths = paths() if roots or len(scoped) + len(helm_scoped) > 1 else None
     if paths:
-        within = [obj for obj, directories in scoped if any(_holds(d, paths) for d in directories)]
-        found = (within or found) + [
+        within_other = [obj for obj, directories in scoped if any(_holds(d, paths) for d in directories)]
+        within_helm = [obj for obj, directories in helm_scoped if any(_holds(d, paths) for d in directories)]
+        if within_other or within_helm:
+            found = within_other + within_helm
+        else:
+            found = [obj for obj, _ in scoped] if scoped else [obj for obj, _ in helm_scoped]
+        found = found + [
             sync for sync in roots if _holds(((sync.get("spec") or {}).get("git") or {}).get("dir"), paths)
         ]
+    else:
+        found = [obj for obj, _ in scoped] if scoped else [obj for obj, _ in helm_scoped]
     return found
 
 
@@ -830,7 +831,7 @@ def combined_sync(
         source = None
         if sources is not None and isinstance(obj, dict) and obj.get("kind") == FLUX_HELM_RELEASE_KIND:
             meta = obj.get("metadata") if isinstance(obj.get("metadata"), dict) else {}
-            ref, _ = _flux_helm_source_ref(obj)
+            ref, _ = reconciler_sync.flux_helm_source_ref(obj)
             if ref.get("kind") == FLUX_GIT_SOURCE_KIND:
                 source = sources.get((ref.get("namespace") or meta.get("namespace"), ref.get("name")))
         try:
