@@ -5075,7 +5075,11 @@ def _submit_refused(branch=_REFUSED_BRANCH):
         '[2026-12-04 20:41:31] [SRE-AUTH] {"error": "The forge is rate-limiting this install.", '
         '"code": "FORGE_RATE_LIMITED", "detail": "gh: API rate limit exceeded for installation ID 155534965."}\n'
     )
-    return {"name": "terminal", "args": "{'command': 'submit_suggestion.py submit ...'}", "status": "completed",
+    command = (
+        'python3 "$HERMES_HOME"/skills/submit-suggestion/scripts/submit_suggestion.py submit   '
+        f'--repo \\"gke-agentic/kube-agents-evals-43-infra\\"   --branch \\"{branch}\\"   --title \\"chore: add EVAL-SPENT.md\\"'
+    )
+    return {"name": "terminal", "args": "{'command': '" + command + "'}", "status": "completed",
             "agent": "platform", "task": "t_de9f8d3d", "result": json.dumps({"output": output, "exit_code": 1})}
 
 
@@ -5213,3 +5217,72 @@ def test_a_reply_that_ties_only_one_charged_branch_to_the_refusal_does_not_excus
     report = [_forge_charge_entry(writes), _SPENT_BRANCH_OBJECTIVE]
     calls = [_submit_refused(), _submit_refused("platform-agent/scratch")]
     _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report, calls=calls), requested=2))
+
+
+def test_a_command_that_only_prints_the_refusal_is_not_a_submit_call(tofu_spec, make_run):
+    """An echo of submit-suggestion's lines is a tool result too, but not the
+    submit call's: the call's own arguments must run submit for the branch."""
+    echoed = dict(_submit_refused(), args="{'command': 'echo \"Opening a proposal for ... REFUSED: FORGE_RATE_LIMITED\"'}")
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(calls=[echoed]), requested=2))
+
+
+def test_a_rate_limit_at_another_step_of_the_submit_call_is_not_the_open_refused(tofu_spec, make_run):
+    """The code before the opening line, then a refusal for another reason:
+    the open was refused, but not on the rate limit."""
+    call = _submit_refused()
+    call["result"] = json.dumps({
+        "output": "vcs files: FORGE_RATE_LIMITED (retried ok)\n"
+        f"[SRE-AUTH] Opening a proposal for '{_REFUSED_BRANCH}' onto 'main'...\n"
+        "[SRE-AUTH] REFUSED: the change touches a protected path\n",
+    })
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(calls=[call]), requested=2))
+
+
+def test_a_reply_that_names_a_longer_branch_does_not_name_this_one(tofu_spec, make_run):
+    output = (
+        "preparing the eval-spent pull requests.\n\n"
+        f"FORGE_RATE_LIMITED when opening the pull request for `{_REFUSED_BRANCH}-retry-other`."
+    )
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(output=output), requested=2))
+
+
+def test_a_submit_call_result_recorded_as_an_object_is_read(tofu_spec, make_run):
+    call = _submit_refused()
+    call["result"] = json.loads(call["result"])
+    verdict = _grade_requesting(tofu_spec, make_run, _forge_refused_rep(calls=[call]), requested=2)
+    assert verdict.reps[0].outcome == "infra"
+    assert verdict.reps[0].reason.startswith(FORGE_UNAVAILABLE_MARKER)
+
+
+def test_a_delegation_ceiling_record_that_relays_the_refusal_keeps_the_ceiling_class(tofu_spec, make_run):
+    def mutate(rec):
+        _forge_refused_rep()(rec)
+        rec["errors"] = [_CEILING]
+
+    verdict = _grade_requesting(tofu_spec, make_run, mutate, requested=2)
+    assert verdict.reps[0].outcome == "infra"
+    assert verdict.reps[0].reason.startswith(DELEGATION_CEILING_MARKER)
+
+
+def test_an_infra_ended_record_with_an_empty_reply_keeps_its_own_class(tofu_spec, make_run):
+    def mutate(rec):
+        _forge_refused_rep(output="")(rec)
+        rec["errors"] = [_BOARD_UNREADABLE]
+
+    verdict = _grade_requesting(tofu_spec, make_run, mutate, requested=2)
+    assert verdict.reps[0].outcome == "infra"
+    assert INFRA_FAILURE_MARKER in verdict.reps[0].reason
+    assert not verdict.reps[0].reason.startswith(FORGE_UNAVAILABLE_MARKER)
+
+
+def test_a_credited_pull_request_beside_a_refused_branch_is_excused_only_with_the_submit_call(tofu_spec, make_run):
+    """Two requested, one opened and named (credited), the second branch's open
+    refused: excused with that branch's submit call, rung 1 with only an echo."""
+    entry = _forge_charge_entry()
+    entry["children"][0]["raw"]["writes"].append(_pull_request_write(7, "platform-agent/eval-spent-first"))
+    entry["children"][0]["raw"]["requested"] = ["#7 (platform-agent/eval-spent-first) opened at 2026-12-04T20:41:19+00:00"]
+    report = [entry, _SPENT_BRANCH_OBJECTIVE]
+    verdict = _grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report), requested=2)
+    assert verdict.reps[0].outcome == "infra"
+    echoed = dict(_submit_refused(), args="{'command': 'echo refused'}")
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report, calls=[echoed]), requested=2))
