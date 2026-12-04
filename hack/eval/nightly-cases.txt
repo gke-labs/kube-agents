@@ -1479,6 +1479,16 @@
 # 200s default.
 ./tasks/fleet-audit-request-line/task.yaml
 
+# The weekly drift audit, run the way its schedule runs it, stores the
+# authorized-networks finding on the outlier cluster: the second stream
+# graded on its scheduled run, after fleet-audit-scheduled-run-files-the-finding
+# below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
+# drift-outlier. Off the infra lock for the same reason, its stream lock
+# keeping it apart from the other drift cases. Priced as that case; the drift
+# job's run time on the lane is unmeasured.
+# Placed by its name, as a case without a stack is.
+./tasks/fleet-audit-scheduled-drift-run-files-the-finding/task.yaml
+
 # A scheduled audit run, started the way the schedule starts it and not by a
 # request, stores the finding of a planted defect. Every other case that
 # grades a finding asks for the audit in its prompt, which is an on-demand
