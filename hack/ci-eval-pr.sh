@@ -4323,7 +4323,10 @@ infra_lock_exempt() { # <task-name>
     # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
     # that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
-    # and a run of every case on one install has no lock between them.
+    # and a run of every case on one install has no lock between them. The two
+    # audit-chat-report cases also share that stack's state file
+    # (.bench-audit-chat-report.json), which each apply cleans first: they too
+    # run in different shards, and on one install nothing keeps them apart.
     oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
   esac
   return 1
@@ -5072,7 +5075,8 @@ unit_cost_hint() {
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
-    # audit; the drift run is unmeasured on the lane, priced as the case above.
+    # audit; the scheduled drift run is unmeasured on the lane (the requested
+    # one is consistency-drift-outlier's), priced as the case above.
     fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.

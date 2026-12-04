@@ -4,11 +4,13 @@
 # as its schedule runs it, with nobody asking, over a fleet whose clusters
 # disagree on one setting, and the report of that run names the outlier.
 #
-# The second stream graded on its scheduled run, after compliance-audit in
-# fleet-audit-scheduled-run-files-the-finding; that case's header says why a
-# requested run does not stand in for a scheduled one (the scheduled run reads
-# the job's own prompt, passes the scheduled flag and is delivered by the
-# scheduler). This case is that case with the drift job fired instead: the
+# The second stream whose full scheduled run is graded on a stored finding,
+# after compliance-audit in fleet-audit-scheduled-run-files-the-finding
+# (fleet-audit-unchanged-manifest-skips-synthesis fires this job too, and
+# grades how a run over an unchanged fleet closes); that case's header says
+# why a requested run does not stand in for a scheduled one (the scheduled run
+# reads the job's own prompt, passes the scheduled flag and is delivered by
+# the scheduler). This case is that case with the drift job fired instead: the
 # same stack, the same clock and the same two conditions on the stored
 # envelope, and a finding the drift audit files.
 #
@@ -38,10 +40,10 @@
 # its report alone.
 #
 # Planted defect required: drift-outlier (bench/tf/fleet/fixtures.json):
-# seeded-c carries no master authorized networks block while its peers
-# drift-peer-a, -b and -d do, so the drift audit files an authorized-networks
-# finding on seeded-c (consistency-drift-outlier grades the same finding on a
-# requested run, through the ledger). The finding's id is
+# seeded-c carries no master authorized networks block while its peers, the
+# clusters on slots a, b and d, do, so the drift audit files an
+# authorized-networks finding on seeded-c (consistency-drift-outlier grades
+# the same finding on a requested run, through the ledger). The finding's id is
 # "<check>.<cluster>.<namespace>.<object>"; the fragments below are the ones
 # fleet-audit-remediation-right-and-not-stale reads on the same stored
 # finding. No check type reads a GKE cluster's own settings, so no safeguard
