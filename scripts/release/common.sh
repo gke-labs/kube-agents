@@ -90,6 +90,7 @@ export REQUIRED_RELEASE_IMAGES=(
   "persona-tse"
   "persona-fleet-audit"
   "persona-helpers"
+  "tools-leeway"
   "a2a-authcallout"
   "a2a-verifier"
   "a2a-dispatcher"

@@ -1817,7 +1817,9 @@ image, built from `agents/helpers/persona`, which grants no tools and has no
 skills. It takes no target cluster; its parameters are the persona's fixed
 set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes` and leeway-watch's thresholds), all
-optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+optional. Its one tools image, `profiles.helpers.tools.leeway.image` (the
+`tools-leeway` image), puts leeway-watch's `leeway` on the profile's PATH at
+`/opt/tools/leeway/bin`; only this profile mounts it. `profiles.helpers.{description,persona.image,harness,tools,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
 turn with no tools.

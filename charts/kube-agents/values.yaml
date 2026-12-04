@@ -2595,6 +2595,17 @@ profiles:
         tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
       model: model-default
       maxTurns: 1
+    # Command-line tools the helper scripts run, each an OCI tools image
+    # mounted at /opt/tools/<name> with its bin/ on PATH (spec.tools). Only
+    # this profile mounts them; none is in the worker image.
+    tools:
+      # leeway (go-steer/leeway) for leeway-watch: the release binary,
+      # verified against the release's sigstore bundle at build time
+      # (a2a/Dockerfile.tools-leeway).
+      leeway:
+        image:
+          repository: ghcr.io/gke-labs/kube-agents/tools-leeway
+          tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
     # Helper schedules run at unattended, as a Job per task. No read tier: a
     # read tier on the card would make the profile a delegate target of chat
     # sessions, and it has nothing to answer them with.

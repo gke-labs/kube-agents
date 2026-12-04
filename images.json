@@ -121,6 +121,14 @@
       "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "tools-leeway",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/tools-leeway",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: its spec.tools entry, mounted at /opt/tools/leeway with its bin/ on PATH, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The leeway CLI (go-steer/leeway, Apache-2.0) as a tools image (a2a/Dockerfile.tools-leeway): the release binary under /files/bin, its checksums verified against the release's sigstore bundle and its SHA256 pinned at build time, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",
@@ -373,7 +381,7 @@
       "origin": "build-time",
       "repository": "docker.io/library/debian",
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
-      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images.",
+      "pulledBy": "agentplugins/*/Dockerfile, a2a/Dockerfile.persona-* and a2a/Dockerfile.tools-leeway base images.",
       "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image."
     }
   ]
