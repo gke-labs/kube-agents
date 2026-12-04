@@ -317,6 +317,55 @@ class ChartThirdPartyImageRegistryTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(env[name], inventory[entry])
 
+    def _inventory_hops(self) -> list[dict]:
+        return [
+            entry for entry in json.loads(_INVENTORY.read_text())["images"]
+            if entry.get("override") == "A2A_NATS_HOP_IMAGES"
+        ]
+
+    def test_the_hop_images_default_to_the_inventory_pins(self):
+        """A2A_NATS_HOP_IMAGES lists each hop as version=image, the image at its
+        images.json pin, digest included, in the inventory's order."""
+        hops = self._inventory_hops()
+        self.assertEqual([h["name"] for h in hops], ["nats-hop-2.12.15", "nats-hop-2.14.10"])
+        want = ",".join(f"{h['tag'].split('-')[0]}={h['repository']}:{h['tag']}" for h in hops)
+        for args in ((), ("--set", "a2aBus=null")):
+            with self.subTest(args=args):
+                self.assertEqual(self._operator_env(_render_chart(*args))["A2A_NATS_HOP_IMAGES"], want)
+
+    def test_the_hop_images_follow_the_third_party_registry_by_entry_name(self):
+        """Mirrored, each hop renders as <prefix>/<images.json name>:<tag>, the
+        digest dropped: the copy `make mirror-images` writes, which isn't under
+        the repository's own trailing name (nats). Also from the template's
+        defaults, for a --reuse-values upgrade from before a2aBus."""
+        third_mirror = "registry.example.invalid/mirror"
+        want = (
+            f"2.12.15={third_mirror}/nats-hop-2.12.15:2.12.15-alpine,"
+            f"2.14.10={third_mirror}/nats-hop-2.14.10:2.14.10-alpine"
+        )
+        for args in ((), ("--set", "a2aBus=null")):
+            with self.subTest(args=args):
+                env = self._operator_env(_render_chart(*args, "--set", f"global.thirdPartyImageRegistry={third_mirror}"))
+                self.assertEqual(env["A2A_NATS_HOP_IMAGES"], want)
+
+    def test_image_registry_alone_leaves_the_hop_images_on_docker_hub(self):
+        """global.imageRegistry is the first-party prefix; the hops are
+        third-party, so it doesn't move them, as it doesn't move the bus."""
+        env = self._operator_env(_render_chart("--set", "global.imageRegistry=registry.example.invalid/first"))
+        for pair in env["A2A_NATS_HOP_IMAGES"].split(","):
+            with self.subTest(pair=pair):
+                self.assertIn("=docker.io/library/nats:", pair)
+
+    def test_a_values_hop_list_replaces_the_defaults(self):
+        """An install that lists its own hops renders exactly those."""
+        env = self._operator_env(_render_chart(
+            "--set", "a2aBus.hopImages[0].version=2.12.15",
+            "--set", "a2aBus.hopImages[0].name=nats-hop-2.12.15",
+            "--set", "a2aBus.hopImages[0].repository=registry.example.invalid/nats",
+            "--set-string", "a2aBus.hopImages[0].tag=2.12.15-alpine",
+        ))
+        self.assertEqual(env["A2A_NATS_HOP_IMAGES"], "2.12.15=registry.example.invalid/nats:2.12.15-alpine")
+
     def test_extra_env_for_a_bus_image_is_appended_after_the_chart_entry(self):
         """operator.extraEnv wins by coming later in the container's env, the
         rule Kubernetes applies to a repeated name."""

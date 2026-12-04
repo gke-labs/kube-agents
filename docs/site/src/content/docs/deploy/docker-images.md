@@ -44,9 +44,17 @@ so `make mirror-images` copies them. The chart sets their env vars (`A2A_NATS_IM
 the four with nothing more to do. Each, pinned by digest, renders under the prefix by tag alone,
 which is the copy `make mirror-images` pushes.
 
+The table also lists the NATS versions a bus upgrade steps through on its way to the `nats` pin,
+as `nats-hop-<version>`, so a mirrored install has every hop before an upgrade needs it. The chart
+passes them to the operator in one env var, `A2A_NATS_HOP_IMAGES`, as comma-separated
+`version=image` pairs from `a2aBus.hopImages`. Under `global.thirdPartyImageRegistry` each image
+renders as `<prefix>/nats-hop-<version>:<tag>`, the copy `make mirror-images` pushes. Nothing
+reads the variable yet.
+
 An upgrade with `helm upgrade --reuse-values` from a release before `a2aBus.images` existed
 renders without that key. The chart then takes the same pins from its own templates, so under
-`global.thirdPartyImageRegistry` the bus still pulls from the mirror.
+`global.thirdPartyImageRegistry` the bus still pulls from the mirror. The same goes for
+`a2aBus.hopImages`.
 
 A kustomize install (`make deploy`) renders the operator without the chart, so there the operator
 runs on its compiled defaults, the same pins on Docker Hub, until the four env vars are set by
@@ -112,6 +120,8 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
 | `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
 | `nats` | `docker.io/library/nats` | `2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. |
+| `nats-hop-2.12.15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. |
+| `nats-hop-2.14.10` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. |
 | `nats-box` | `docker.io/natsio/nats-box` | `0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
