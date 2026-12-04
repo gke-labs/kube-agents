@@ -4406,8 +4406,15 @@ func (r *PlatformAgentReconciler) reconcilePodDisruptionBudget(ctx context.Conte
 // when the live object already agrees, the switch falls through and nothing is
 // patched.
 func (r *PlatformAgentReconciler) clearForeignPDBBudgetField(ctx context.Context, desired *policyv1.PodDisruptionBudget) error {
+	return r.clearForeignPDBBudgetFieldFrom(ctx, r.Client, desired)
+}
+
+// clearForeignPDBBudgetFieldFrom is clearForeignPDBBudgetField reading the
+// live budget through reader: the profile namespace's budgets are read
+// uncached (a2aReader), as everything the operator writes there is.
+func (r *PlatformAgentReconciler) clearForeignPDBBudgetFieldFrom(ctx context.Context, reader client.Reader, desired *policyv1.PodDisruptionBudget) error {
 	var live policyv1.PodDisruptionBudget
-	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
 		if errors.IsNotFound(err) {
 			return nil
 		}
