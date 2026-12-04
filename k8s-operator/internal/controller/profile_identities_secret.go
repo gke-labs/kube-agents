@@ -80,8 +80,12 @@ func profileIdentitiesMount() corev1.VolumeMount {
 // pass the profile configuration was read: "{}" when no profile is bound.
 // Reserved like the variables were: a Secret by that name that the
 // PlatformAgent does not control is an error, and an edit to its data is
-// overwritten. Written before either proxy is applied, so a template that
-// names a new map's hash never runs ahead of the file.
+// overwritten on the next pass. Secrets are not watched, so that pass can be
+// as late as the resync: until then an edited map can only take workers away,
+// since both proxies refuse a map with another hash that adds or changes one,
+// and a deleted Secret leaves a proxy that starts in the meantime with no
+// workers. Written before either proxy is applied, so a template that names a
+// new map's hash never runs ahead of the file.
 func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent, c credentialProxyProfileConfig) error {
 	name := profileIdentitiesSecretName(agent)
 	data := map[string][]byte{profileIdentitiesKey: []byte(c.identitiesJSON())}

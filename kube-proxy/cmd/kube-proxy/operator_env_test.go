@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,10 +31,6 @@ const (
 	// operatorEnvUnusedURL stands in for the upstream and the API server, which
 	// building the handler does not dial.
 	operatorEnvUnusedURL = "http://127.0.0.1:18080"
-
-	// The fixed callers the operator renders, which tokenreview never admits for the
-	// profile audience.
-	testAllowedCallersEnv = "CREDENTIAL_PROXY_ALLOWED_CALLERS"
 )
 
 // operatorEnvFixture is the fixture's shape, as far as this test reads it.
@@ -81,7 +80,6 @@ func TestTheBinaryStartsOnExactlyWhatTheOperatorRenders(t *testing.T) {
 	}
 	args := []string{
 		"--upstream-url=" + operatorEnvUnusedURL,
-		"--kube-api-server=" + operatorEnvUnusedURL,
 		"--kube-ca-file=",
 		"--kube-token-file=",
 		"--listen-addr=127.0.0.1:18443",
@@ -102,11 +100,17 @@ func TestTheBinaryStartsOnExactlyWhatTheOperatorRenders(t *testing.T) {
 				}
 				t.Setenv(taskgate.IdentitiesFileEnv, path)
 			}
+			workers, tokens, api := operatorEnvWorkers(t, c.IdentitiesFile, c.Env[taskgate.ProfileAudienceEnv])
+			caseArgs := append(slices.Clone(args), "--kube-api-server="+api.URL)
 			opts, _, err := options(nil, os.Getenv, logger)
+			var h http.Handler
 			if err == nil {
-				_, err = proxyserver.NewHandler(context.Background(), testFlagSet(), args, opts)
+				h, err = proxyserver.NewHandler(context.Background(), testFlagSet(), caseArgs, opts)
 			}
-			workers, admitted := admittedWorkers(t, c.IdentitiesFile, c.Env, opts)
+			var admitted []string
+			if err == nil {
+				admitted = admittedWorkers(h, workers, tokens)
+			}
 			switch c.Outcome {
 			case operatorEnvStarts:
 				if err != nil {
@@ -131,33 +135,47 @@ func TestTheBinaryStartsOnExactlyWhatTheOperatorRenders(t *testing.T) {
 	}
 }
 
-// admittedWorkers returns the map's workers, sorted, and those of them the binary admits
-// for the profile audience: in the set it loaded from the file, and not a caller admitted
-// for another audience, which tokenreview refuses for a reloadable audience on every
-// request. The allowed and session callers are the fixed callers the operator renders.
-func admittedWorkers(t *testing.T, identitiesFile string, env map[string]string, opts proxyserver.Options) (workers, admitted []string) {
+// operatorEnvWorkers returns the map's workers, sorted, a token for each, and an API
+// server that reviews each token as that worker's for the profile audience; no workers
+// when the case renders no map.
+func operatorEnvWorkers(t *testing.T, identitiesFile, audience string) (workers []string, tokens map[string]string, api *httptest.Server) {
 	t.Helper()
-	if identitiesFile == "" {
-		return nil, nil
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(identitiesFile), &doc); err != nil {
-		t.Fatalf("identitiesFile: %v", err)
-	}
-	fixed := map[string]bool{}
-	for _, name := range []string{testAllowedCallersEnv, testSessionCallersEnv} {
-		for _, caller := range strings.Split(env[name], ",") {
-			fixed[strings.TrimSpace(caller)] = true
+	tokens = map[string]string{}
+	callers := map[string]testCaller{}
+	if identitiesFile != "" {
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(identitiesFile), &doc); err != nil {
+			t.Fatalf("identitiesFile: %v", err)
+		}
+		for worker := range doc {
+			workers = append(workers, worker)
+		}
+		slices.Sort(workers)
+		for i, worker := range workers {
+			token := fmt.Sprintf("worker-%d-token", i)
+			tokens[worker] = token
+			namespace := strings.Split(worker, ":")[2]
+			callers[token] = testCaller{worker, audience, namespace, fmt.Sprintf("worker-%d", i), fmt.Sprintf("worker-%d-uid", i)}
 		}
 	}
-	set := opts.ReloadableAudienceCallers[env[taskgate.ProfileAudienceEnv]]
-	for worker := range doc {
-		workers = append(workers, worker)
-		if set != nil && set.Has(worker) && !fixed[worker] {
+	return workers, tokens, newTestAPIServer(t, callers)
+}
+
+// admittedWorkers returns the workers the binary's handler admits for the profile
+// audience: those whose token gets a request past authentication (no 401). Past it the
+// gate refuses the request, which carries no task credential, so nothing is forwarded.
+// A worker that is also a caller of another audience is refused at authentication by
+// tokenreview, on every request.
+func admittedWorkers(h http.Handler, workers []string, tokens map[string]string) []string {
+	var admitted []string
+	for _, worker := range workers {
+		req := httptest.NewRequest(http.MethodGet, "/clusters/"+testClusterID+testPodsPath, nil)
+		req.Header.Set("Authorization", "Bearer "+tokens[worker])
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
 			admitted = append(admitted, worker)
 		}
 	}
-	slices.Sort(workers)
-	slices.Sort(admitted)
-	return workers, admitted
+	return admitted
 }

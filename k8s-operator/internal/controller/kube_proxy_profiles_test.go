@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -2089,4 +2090,19 @@ func TestKubeProxysProfileObjectsConvergeOnceTheProfileNamespaceExists(t *testin
 	if !appliedKubeProxyAdmitsProfiles(t, cl, agent) {
 		t.Error("kube-proxy does not admit the profile namespace once it is fenced")
 	}
+}
+
+// callers is the identity map's ServiceAccounts, sorted: the profile
+// audience's callers, which the operator renders on no caller list.
+func (c credentialProxyProfileConfig) callers() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range c.Identities {
+		if !seen[id.ServiceAccount] {
+			seen[id.ServiceAccount] = true
+			out = append(out, id.ServiceAccount)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

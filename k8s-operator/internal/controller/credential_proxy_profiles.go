@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -147,20 +146,6 @@ func (c credentialProxyProfileConfig) identitiesJSON() string {
 	// A map of string pairs, which json.Marshal cannot fail on.
 	document, _ := json.Marshal(m)
 	return string(document)
-}
-
-// callers is the identity map's ServiceAccounts, sorted.
-func (c credentialProxyProfileConfig) callers() []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, id := range c.Identities {
-		if !seen[id.ServiceAccount] {
-			seen[id.ServiceAccount] = true
-			out = append(out, id.ServiceAccount)
-		}
-	}
-	sort.Strings(out)
-	return out
 }
 
 // credentialProxyProfileEnv is the broker's profile-role environment, or

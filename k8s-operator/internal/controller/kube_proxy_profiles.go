@@ -439,9 +439,10 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 }
 
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
-// the broker's profile-role variables, unchanged. The binary reads those four
-// and no other for the gate, and takes the profile audience's callers from the
-// identity map's keys, so the workers go on no caller list here.
+// the broker's profile-role variables, unchanged. The binary reads those five
+// and the identity map's file they name, and no other, for the gate, and takes
+// the profile audience's callers from the map's keys, so the workers go on no
+// caller list here.
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 	return credentialProxyProfileEnv(gate)
 }
