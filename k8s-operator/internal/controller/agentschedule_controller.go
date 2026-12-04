@@ -54,6 +54,11 @@ import (
 // nothing fires.
 const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 
+// a2aScheduleCheckEnvVar arms the gateway's schedule check
+// (a2a/gateway Config.ScheduleCheck): set on the gateway, with its Role's
+// AgentSchedules read, whenever AgentSchedulesEnabled.
+const a2aScheduleCheckEnvVar = "A2A_SCHEDULE_CHECK"
+
 // AgentSchedulesEnabled reports whether the operator runs schedules.
 func AgentSchedulesEnabled() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "true")

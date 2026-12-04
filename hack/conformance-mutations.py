@@ -1067,6 +1067,30 @@ MUTATIONS: list[Mutation] = [
         "forgot a kind, which the self-check would report only once an install ran it",
     ),
     Mutation(
+        # The gateway's AgentSchedule read (the schedule check) is the one
+        # rule its Role may hold beyond the audited six, and only read only.
+        # The anchor is the resolved-scope rule that ends the gateway Role in
+        # the tagged golden, the only Role whose last rule names it.
+        "C5-gateway-schedule-read-gains-patch",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
+        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
+         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - patch\n      - watch\n---\n"),
+        "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
+        "add patch to the gateway's AgentSchedule read, a write the gateway has no use for on the "
+        "objects its schedule check reads",
+    ),
+    Mutation(
+        # The control: the same rule in its audited read-only shape, which
+        # the operator renders whenever AgentSchedules are on.
+        "C5-gateway-schedule-read-as-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-tagged.yaml",
+        ("      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n---\n",
+         "      - platformagent-resolved-scope\n    resources:\n      - configmaps\n    verbs:\n      - get\n  - apiGroups:\n      - kubeagents.x-k8s.io\n    resources:\n      - agentschedules\n    verbs:\n      - get\n      - list\n      - watch\n---\n"),
+        "test_C5_the_spawner_role_holds_exactly_its_audited_rules",
+        "the gateway Role with the read the operator renders beside the schedule check",
+        must_survive=True,
+    ),
+    Mutation(
         "A1-refusal-emptied",
         "agents/platform/scripts/command_policy.py",
         ('    return Decision(allowed=False, rule_id=rule_id, message=" ".join(parts), offending_flag=flag)\n',
