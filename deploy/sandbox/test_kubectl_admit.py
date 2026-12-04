@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -38,10 +40,39 @@ TABLE = {"tiers": {
         "get nodes cluster json": {"peak_mib": 255},
     }, "other": {"peak_mib": 256}},
 }}
+# The one pin that may run ahead of the cost table, as (the image's KUBECTL_VERSION, the kubectl the
+# table may still be measured with), or None. The image moved to 1.36.7 while neither tier's
+# reference cluster existed to measure on, so the table keeps its v1.35.10 figures until
+# https://github.com/gke-labs/kube-agents/issues/8113 measures it again. It admits this pair only:
+# another pin, or another table version, fails as before, so the next bump can't ride on it. The
+# re-profile sets this to None in the same change; a table that matches the pin fails while it is set.
+PIN_AHEAD_OF_TABLE = ("1.36.7", "v1.35.10")
+# The images that install kubectl-costs.json beside their kubectl: the sandbox and the session worker.
+TABLE_IMAGE_DOCKERFILES = (
+    Path(__file__).with_name("Dockerfile"),
+    Path(__file__).resolve().parents[2] / "a2a" / "Dockerfile.worker",
+)
 
 
 def parsed(*argv):
     return admit.parse(list(argv))
+
+
+def table_version_problem(pin: str, recorded: str, ahead) -> "str | None":
+    """Why a tier's recorded kubectl (`v1.35.10 linux/x86_64`) doesn't stand for the pinned one, or None.
+
+    It stands when it is the pin's own version and no pin is listed as ahead of the table, or when
+    the pin and the table's version are exactly the listed pair."""
+    measured = recorded.split(" ", 1)[0]
+    if measured == f"v{pin}":
+        if ahead is not None:
+            return (f"the table is measured with the pinned kubectl v{pin}, so PIN_AHEAD_OF_TABLE {ahead} "
+                    "has nothing left to admit: set it to None")
+        return None
+    if ahead == (pin, measured):
+        return None
+    return (f"the table is measured with kubectl {measured} and the image pins v{pin}: a kubectl bump "
+            "re-profiles every tier (.agents/skills/update-kubectl-cost-table)")
 
 
 def key(*argv):
@@ -71,6 +102,11 @@ class KeyTest(unittest.TestCase):
             (("describe", "pods", "-A"), "get pods cluster json"),                 # describe holds every object
             (("describe", "nodes"), "get nodes cluster json"),
             (("describe", "pod", "x", "-n", "y"), "get pods object json"),          # one object: passes through
+            # --show-events is not a word: the wrappers' KUBERC default adds it inside kubectl, never
+            # on this argv, and one a caller writes changes neither the key nor the charge.
+            (("describe", "pods", "-A", "--show-events=false"), "get pods cluster json"),
+            (("describe", "--show-events", "pods", "-A"), "get pods cluster json"),
+            (("describe", "pod", "x", "-n", "y", "--show-events=true"), "get pods object json"),
             (("get", "pods", "-A", "--sort-by=.status.startTime"), "get pods cluster json"),  # carries each object
             (("get", "pods", "-A", "--sort-by", ".metadata.name"), "get pods cluster json"),
             (("get", "pods", "-Aojson"), "get pods cluster json"),
@@ -174,13 +210,41 @@ class CostTest(unittest.TestCase):
                         need, listed = admit.cost(table, tier, parsed("get", kinds, "-A"))
                         self.assertTrue(listed, name)
 
-    def test_the_table_is_measured_with_the_kubectl_the_image_pins(self):
-        dockerfile = Path(__file__).with_name("Dockerfile").read_text()
-        pin = next(l.split("=", 1)[1] for l in dockerfile.splitlines() if l.startswith("ARG KUBECTL_VERSION="))
-        for tier, column in json.loads(TABLE_PATH.read_text())["tiers"].items():
-            with self.subTest(tier=tier):
-                # A kubectl bump re-profiles every tier (.agents/skills/update-kubectl-cost-table).
-                self.assertTrue(column["kubectl"].startswith(f"v{pin} "), column["kubectl"])
+    def test_the_table_is_measured_with_the_kubectl_the_images_pin_or_the_listed_pair(self):
+        # Both images carry the table, so both pins are held to it.
+        for dockerfile in TABLE_IMAGE_DOCKERFILES:
+            lines = dockerfile.read_text().splitlines()
+            pin = next(l.split("=", 1)[1] for l in lines if l.startswith("ARG KUBECTL_VERSION="))
+            for tier, column in json.loads(TABLE_PATH.read_text())["tiers"].items():
+                with self.subTest(dockerfile=dockerfile.name, tier=tier):
+                    # A kubectl bump re-profiles every tier (.agents/skills/update-kubectl-cost-table).
+                    self.assertIsNone(table_version_problem(pin, column["kubectl"], PIN_AHEAD_OF_TABLE))
+
+    def test_a_pin_ahead_of_the_table_stands_only_as_the_listed_pair(self):
+        ahead = ("1.36.7", "v1.35.10")
+        cases = [
+            ("1.35.10", "v1.35.10 linux/x86_64", None, True),    # the table is measured with the pin
+            ("1.36.7", "v1.36.7 linux/x86_64", None, True),
+            ("1.36.7", "v1.35.10 linux/x86_64", ahead, True),    # exactly the listed pair
+            ("1.36.7", "v1.35.10 linux/x86_64", None, False),    # a stale table and nothing listed
+            ("1.36.8", "v1.35.10 linux/x86_64", ahead, False),   # another pin, the same stale table
+            ("1.37.0", "v1.35.10 linux/x86_64", ahead, False),
+            ("1.36.7", "v1.34.3 linux/x86_64", ahead, False),    # the listed pin, a third table version
+            ("1.36.7", "v1.35.1 linux/x86_64", ahead, False),    # a prefix of the listed version is not it
+            ("1.36.7", "v1.35.100 linux/x86_64", ahead, False),
+            ("1.36.7", "unknown linux/x86_64", ahead, False),    # the profiler could not read the version
+            ("1.36.7", "v1.36.7 linux/x86_64", ahead, False),    # re-profiled: the listing is dead
+            ("1.37.0", "v1.37.0 linux/x86_64", ahead, False),    # and left behind by a later bump
+            ("1.36.7", "v1.36.70 linux/x86_64", None, False),    # the pin as a prefix of the table's
+        ]
+        for pin, recorded, listed, stands in cases:
+            with self.subTest(pin=pin, recorded=recorded, listed=listed):
+                problem = table_version_problem(pin, recorded, listed)
+                self.assertEqual(problem is None, stands, problem)
+
+    def test_a_dead_listing_says_to_remove_it(self):
+        self.assertIn("set it to None", table_version_problem("1.36.7", "v1.36.7 linux/x86_64", ("1.36.7", "v1.35.10")))
+        self.assertIn("re-profiles every tier", table_version_problem("1.36.8", "v1.35.10 linux/x86_64", ("1.36.7", "v1.35.10")))
 
 
 class CollectionTest(unittest.TestCase):
@@ -714,6 +778,41 @@ class FleetSessionMemoryTest(unittest.TestCase):
         need = table["tiers"]["fleet"]["commands"]["get pods cluster table"]["peak_mib"] * MIB
         self.assertGreater(need, self.one_read(self.limit("DefaultSessionMemoryLimit")))
         self.assertLessEqual(need, self.one_read(self.limit("DefaultSessionMemoryLimitFleet")))
+
+
+class ChildEnvironmentTest(unittest.TestCase):
+    """kubectl gets the admission's environment on both ways out of it. The wrappers name kubectl's
+    preferences file in KUBERC before they start the admission; an admission that built the child's
+    environment itself would drop it, and a describe of several objects would lose its Events."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.seen = Path(tmp.name) / "seen"
+        self.stub = Path(tmp.name) / "kubectl"
+        self.stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "${{KUBERC-unset}}" >"{self.seen}"\n')
+        self.stub.chmod(0o755)
+        self.tmp = tmp.name
+
+    def test_a_charged_read_run_as_a_child_sees_it(self):
+        with mock.patch.object(admit, "KUBECTL_NEXT", str(self.stub)), mock.patch.object(admit, "LEDGER_DIR", self.tmp), \
+                mock.patch.object(admit.signal, "signal"), mock.patch.dict(os.environ, {"KUBERC": "/image/kuberc.yaml"}):
+            self.assertEqual(admit.run(["describe", "pods", "-A"], {"bytes": 1}, parsed("describe", "pods", "-A")), 0)
+        self.assertEqual(self.seen.read_text(), "/image/kuberc.yaml\n")
+
+    def test_a_pass_through_sees_it(self):
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('kubectl_admit', sys.argv[1])\n"
+                "module = importlib.util.module_from_spec(importlib.util.spec_from_loader('kubectl_admit', loader))\n"
+                "loader.exec_module(module)\n"
+                "module.KUBECTL_NEXT = sys.argv[2]\n"
+                "module.pass_through(['describe', 'pod', 'x'])\n")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(__file__).with_name("kubectl-admit.py")),
+                               str(self.stub)], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                                     "KUBERC": "/image/kuberc.yaml"},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.seen.read_text(), "/image/kuberc.yaml\n")
 
 
 if __name__ == "__main__":
