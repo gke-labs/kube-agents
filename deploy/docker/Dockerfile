@@ -261,10 +261,34 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # venv, node or uv loads went with them. The last RUN of `platform` and of
 # `credential-proxy` looks for the programs and the browser directory again,
 # since a later `apt-get install` in those stages could bring one back.
+#
+# Last, three bumps for fixes that Hermes' pins do not have yet. uv and npm
+# are tools the image keeps (the build below uses both, and a configured MCP
+# server may start through uvx or npx), so each moves to a pinned release: uv
+# from its release archive, checked against the digest below, and npm to the
+# newest 11.x, which Hermes' package.json allows. The Python packages are the
+# ones in python-security-overrides.txt; that file says how it is read and
+# which of them Hermes pins. The imports after the install are Hermes' own
+# entry modules, so a bump that breaks one fails here.
+#
+# The copy then leaves out what only Hermes' build used: uv's cache under
+# /root/.cache, and the node_modules trees. The dashboard (web_dist) and the
+# TUI (ui-tui/dist/entry.js, one bundle that imports only Node's own modules)
+# are already built, so the workspace's node_modules, web's and ui-tui's are
+# build inputs; the Photon sidecar's belongs to an iMessage adapter no install
+# configures. The checks after the copy fail the build if a node_modules
+# directory survives under /opt/hermes or /root, or if either built file is
+# missing. mcp-remote's own tree is installed later, in agent-base.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 ARG DEBIAN_SNAPSHOT_URL
-RUN set -eu; \
+ARG TARGETARCH
+ARG UV_VERSION=0.13.13
+ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
+ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
+ARG NPM_VERSION=11.21.3
+RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    set -eu; \
     echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt_config=/tmp/apt-snapshot.conf; \
@@ -300,6 +324,31 @@ RUN set -eu; \
     test -z "${unresolved}" || { echo "a shared library is missing after the purge: ${unresolved}" >&2; exit 1; }; \
     node --version >/dev/null; \
     /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib, olm; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) uv_arch=x86_64; uv_sha="${UV_SHA256_AMD64}" ;; \
+      arm64) uv_arch=aarch64; uv_sha="${UV_SHA256_ARM64}" ;; \
+      *) echo "no uv build is pinned for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-musl.tar.gz"; \
+    printf '%s  %s\n' "${uv_sha}" /tmp/uv.tar.gz | sha256sum -c -; \
+    tar -C /usr/local/bin --strip-components=1 --no-same-owner -xzf /tmp/uv.tar.gz "uv-${uv_arch}-unknown-linux-musl/uv" "uv-${uv_arch}-unknown-linux-musl/uvx"; \
+    rm -f /tmp/uv.tar.gz; \
+    test "$(/usr/local/bin/uv --version | cut -d' ' -f2)" = "${UV_VERSION}"; \
+    npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"; \
+    test "$(npm --version)" = "${NPM_VERSION}"; \
+    npm cache clean --force; \
+    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python | sed 's/==.*//' > /tmp/python-installed.txt; \
+    grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
+      if grep -Fxq "${spec%%==*}" /tmp/python-installed.txt; then echo "${spec}"; fi; \
+    done > /tmp/python-present.txt; \
+    test -s /tmp/python-present.txt; \
+    /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt -r /tmp/python-present.txt; \
+    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
+    while read -r spec; do \
+      grep -Fxq "${spec}" /tmp/python-installed.txt || { echo "not at its override: ${spec}" >&2; exit 1; }; \
+    done < /tmp/python-present.txt; \
+    ( cd /opt/hermes && /opt/hermes/.venv/bin/python3 -c "import run_agent, model_tools, gateway.run, hermes_cli.main, tools.mcp_tool; import PIL.Image, aiohttp, jwt, mcp, httpx2, tornado.web, urllib3, anyio, certifi, multidict" ); \
+    rm -f /tmp/python-installed.txt /tmp/python-present.txt; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
 
 FROM hermes-upstream AS hermes-pruned
@@ -309,12 +358,15 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
     test ! -e /out/opt/hermes/.playwright && \
+    test -z "$(find /out/opt/hermes /out/root -type d -name node_modules -print -quit)" && \
+    test ! -e /out/root/.cache && \
+    test -f /out/opt/hermes/ui-tui/dist/entry.js && test -f /out/opt/hermes/hermes_cli/web_dist/index.html && \
     test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
     find /out -newermt "${snapshot_time}" -exec touch -h -d "${snapshot_time}" {} + && \
     test -z "$(find /out -newermt "${snapshot_time}" -print -quit)" && \
@@ -421,7 +473,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (spec.proxy) the broker's Chat API calls never reach the proxy. Measured in
 # this image: no CONNECT at the proxy without it, one with it. The check at
 # the end fails the build if httplib2 loses its proxy support again.
-RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
+RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
+    --override /tmp/python-security-overrides.txt \
     ddgs \
     google-api-python-client \
     google-auth \
@@ -433,6 +487,13 @@ RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
+    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
+    grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
+      if grep -q "^${spec%%==*}==" /tmp/python-installed.txt && ! grep -Fxq "${spec}" /tmp/python-installed.txt; then \
+        echo "not at its override after the install: ${spec}" >&2; exit 1; \
+      fi; \
+    done && \
+    rm -f /tmp/python-installed.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'"
