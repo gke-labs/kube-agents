@@ -141,3 +141,37 @@ def test_the_sentence_check_alone_satisfies_the_one_check_rule():
 def test_the_repository_presenter_is_the_default():
     assert presenter.REPO_DIR.joinpath("slack_presenter.py").is_file()
     assert presenter.REPO_DIR.joinpath("slack_moments.py").is_file()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "**What it protects against:** voluntary disruptions such as drains and evictions.",
+        "**What it protects against**: voluntary disruptions such as drains and evictions.",
+        "Summary:\nA PodDisruptionBudget limits voluntary disruptions such as drains.",
+    ],
+)
+def test_a_sentence_that_opens_on_a_label_fails(answer):
+    res = _run(answer)
+    assert not res.success and res.status != "error"
+    assert "opens on a label" in res.reason
+
+
+def test_a_colon_in_running_prose_is_not_a_label():
+    for answer in (
+        "PDBs protect against drains: they limit how many pods an eviction may take.",
+        "The pod failed at 14:02 because it hit its memory limit.",
+    ):
+        res = _run(answer)
+        assert res.success, (answer, res.reason)
+
+
+def test_an_abbreviation_or_a_trailing_off_is_no_stop():
+    for answer, reason in (
+        ("Here is what a PodDisruptionBudget covers, i.e.\n\nDrains and evictions.", "abbreviation"),
+        ("It limits voluntary disruptions such as drains...", "without a stop"),
+        ("It limits voluntary disruptions such as drains…", "without a stop"),
+    ):
+        res = _run(answer)
+        assert not res.success and res.status != "error", answer
+        assert reason in res.reason, (answer, res.reason)

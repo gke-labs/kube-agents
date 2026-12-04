@@ -504,7 +504,10 @@ has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least t
 choices; `max_option_words`, that no other choice runs past that many words; `headline_sentence`, that the
 headline is a whole sentence: the answer's first sentence as written, read with the Hermes Slack presenter's own split
 (`bench/kube_agents_bench/presenter.py`) and not cut, ends on `.`, `!` or `?` and holds at least four words, and the
-check errors when the recorded answer text does not give the chat message's headline, or when the presenter can't be loaded; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+check errors when the recorded answer text does not give the chat message's headline, or when the presenter can't be loaded (a
+change to the split rules themselves therefore reads as an error on it, since the grader's presenter is the merge target's); it also
+fails a first sentence that opens on a label, a bold run or a line of its own closed by a colon, or that ends on an
+abbreviation or trails off; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker

@@ -4905,6 +4905,27 @@ _NO_ANSWER_CHAT_REASON = (
 # The fewest words a sentence headline holds: "Checkout is down." has three, so
 # a headline under four is a label or a fragment more often than a sentence.
 _HEADLINE_SENTENCE_MIN_WORDS = 4
+# A sentence that trails off rather than ends.
+_TRAILING_OFF = ("...", "\u2026")
+# A label the first sentence opens on, in either of the two shapes a label
+# takes in markdown: a bold run closed by a colon inside or right after it
+# ("**What it protects against:** voluntary disruptions."), or a line of its own
+# ending on a colon that the soft wrap joins onto the sentence ("Summary:" over
+# "A PDB limits drains."). A colon in running prose ("PDBs protect against
+# drains: they …") is neither, so it is not read as one.
+_BOLD_LABEL = re.compile(r"^\s*(\*\*|__)([^*_\n]{1,80}?)(?::\1|\1:)(?=\s)")
+_LABEL_LINE_WORDS = 5
+
+
+def _lead_label(lead: str, text: str) -> str:
+    """The label ``lead`` (the first sentence as written) opens on, or ``""``."""
+    bold = _BOLD_LABEL.match(lead)
+    if bold:
+        return bold.group(2).strip() + ":"
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    if first.endswith(":") and first != lead.strip() and _word_count(first) <= _LABEL_LINE_WORDS:
+        return first
+    return ""
 # What may follow a sentence's stop: closing quotes, brackets and emphasis.
 _SENTENCE_CLOSERS = "\"'\u201d\u2019)]*_`"
 
@@ -4944,12 +4965,22 @@ def _headline_sentence(final_message: str, headline: str) -> tuple[str, str]:
             "bench would read a different message from the one chat showed; whether the headline "
             "is a sentence could not be evaluated"
         )
-    sentence = slack_presenter._plain(slack_presenter.split_lead(text, cut=False)[0]).strip()
+    lead = slack_presenter.split_lead(text, cut=False)[0]
+    sentence = slack_presenter._plain(lead).strip()
     words = _word_count(sentence)
     end = sentence.rstrip(_SENTENCE_CLOSERS)
     echo = sentence[:_REPLY_CHAT_HEADLINE_ECHO]
-    if not end.endswith((".", "!", "?")):
+    if not end.endswith((".", "!", "?")) or end.endswith(_TRAILING_OFF):
         return f"the answer's first sentence ends without a stop: a label or a fragment, not a sentence ({echo!r})", ""
+    # The presenter's own abbreviation rule: "…, i.e." or "… vs." has not ended.
+    stem = end[:-1] + "." if end.endswith(".") else ""
+    if stem and slack_presenter.ABBREVIATION_END.search(stem, max(0, len(stem) - slack_presenter.ABBREVIATION_TAIL)):
+        return f"the answer's first sentence ends on an abbreviation, not a stop ({echo!r})", ""
+    label = _lead_label(lead, text)
+    if label:
+        return (
+            f"the answer's first sentence opens on a label ({label!r}) rather than answering in a sentence ({echo!r})"
+        ), ""
     if words < _HEADLINE_SENTENCE_MIN_WORDS:
         return (
             f"the answer's first sentence is {words} word(s), fewer than {_HEADLINE_SENTENCE_MIN_WORDS}: "

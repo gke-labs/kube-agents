@@ -1251,7 +1251,9 @@ pin_grader() { # <repo root> <sha> <out>
 # reply_chat's headline_sentence reads the presenter's own split
 # (bench/kube_agents_bench/presenter.py), and the grader extracted above is
 # bench/ alone, so the files come from the same commit as the rest of the
-# grader rather than from the change. Prints the directory.
+# grader rather than from the change. Prints the directory. The paths and the
+# strip count are fixed: a change that moves the presenter fails here, closed,
+# until EVAL_GRADER_PRESENTER_FILES and the loader move with it.
 pin_grader_presenter() { # <repo root> <sha> <out>
   local repo="$1" sha="$2" out="$3/presenter"
   mkdir -p "${out}" || return 1

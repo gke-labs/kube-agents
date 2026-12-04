@@ -8,11 +8,9 @@
 # (a2a/lib/chatanswer). Before it, a session answered in plain text only.
 #
 # What it grades: the delivered answer's chat message has a headline
-# (`reply_chat`, read from the inject door's chat entry), the headline is a
-# whole sentence and not a label such as "PodDisruptionBudgets:" (the session
-# persona's answer rule; `headline_sentence`, read with the presenter's own
-# split), and the text a backend without layout shows still carries the
-# answer. The answer's words are the judge's.
+# (`reply_chat`, read from the inject door's chat entry), and the text a
+# backend without layout shows still carries the answer. It is the floor: any
+# answer with a first sentence has one. The answer's words are the judge's.
 #
 # TRANSPORT: inject only, against a `spec.mode: next` install, where the
 # gateway routes `/session ...` to a session pod; the api transport has no
@@ -48,15 +46,6 @@ verification_spec:
     check:
       type: reply_chat
       headline: true
-  # The persona's rule: the answer opens with one whole sentence that answers,
-  # not a label over a list. Errors, never passes, when the recorded text
-  # does not give the chat message's headline.
-  - name: the-headline-is-a-sentence
-    role: objective
-    mode: assert
-    check:
-      type: reply_chat
-      headline_sentence: true
   # The text fallback still answers: a backend without layout (the console,
   # MCP) shows only it.
   - name: the-text-still-carries-the-answer
