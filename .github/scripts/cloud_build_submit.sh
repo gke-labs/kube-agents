@@ -31,7 +31,10 @@ readonly FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
 # A base-image pull that a registry answered with "429 Too Many Requests" is a
 # rate limit, not the source (#7033, #7666): it earns the same one resubmit,
 # after a pause so the second build does not meet the same limit.
-readonly RATE_LIMIT_ERROR="429 Too Many Requests"
+# Matched only on an error line so informational output earlier in the build
+# (e.g. Dockerfile test steps verifying 429 error messages) is not mistaken for a
+# registry failure (#7666).
+readonly RATE_LIMIT_PATTERN='ERROR:.*429 Too Many Requests'
 readonly RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
 # Submits allowed in total: the first, plus one retry.
 readonly MAX_ATTEMPTS=2
@@ -62,8 +65,8 @@ while true; do
     attempt=$((attempt + 1))
     continue
   fi
-  if grep -qF "${RATE_LIMIT_ERROR}" "${build_log}"; then
-    echo "::warning title=Cloud Build retried (#7033)::gcloud builds submit died on a registry '${RATE_LIMIT_ERROR}' (#7033) (attempt ${attempt} of ${MAX_ATTEMPTS}); submitting it again in ${RATE_LIMIT_BACKOFF_SECONDS}s."
+  if grep -qE "${RATE_LIMIT_PATTERN}" "${build_log}"; then
+    echo "::warning title=Cloud Build retried (#7033)::gcloud builds submit died on a registry '429 Too Many Requests' (#7033) (attempt ${attempt} of ${MAX_ATTEMPTS}); submitting it again in ${RATE_LIMIT_BACKOFF_SECONDS}s."
     sleep "${RATE_LIMIT_BACKOFF_SECONDS}"
     attempt=$((attempt + 1))
     continue

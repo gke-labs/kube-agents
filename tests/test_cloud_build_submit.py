@@ -26,6 +26,9 @@ _RATE_LIMIT = (
     "429 Too Many Requests"
 )
 _OTHER_FAILURE = "Step #1: #12 ERROR: failed to solve: process did not complete successfully"
+_SCHEDULER_OK_LINE = (
+    "  ok   the scheduler's line for 'HTTP 429 Too Many Requests' still says 'failed: provider rate limit'"
+)
 _GCLOUD_FAIL_EXIT = 1
 _USAGE_EXIT = 2
 _RETRY_WARNING = "::warning title=Cloud Build retried (#3911)::"
@@ -41,7 +44,7 @@ _FAKE_GCLOUD = textwrap.dedent(
     line=$(sed -n "${n}p" "$FAKE_PLAN")
     code=${line%% *}
     msg=${line#* }
-    echo "$msg"
+    printf '%b\n' "$msg"
     exit "$code"
     """
 )
@@ -134,6 +137,24 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
         self.assertEqual(len(calls), 1)
         self.assertNotIn(_RATE_LIMIT_WARNING, result.stdout)
+
+    def test_an_informational_ok_line_mentioning_429_is_not_retried(self):
+        # verify_scheduler_failure_line.py prints this ok line during the build;
+        # a subsequent failure must not be treated as a registry rate limit (#7666).
+        result, calls = self.run_script(
+            [f"{_GCLOUD_FAIL_EXIT} {_SCHEDULER_OK_LINE}\\n{_OTHER_FAILURE}", "0 never reached"]
+        )
+        self.assertEqual(result.returncode, _GCLOUD_FAIL_EXIT)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn(_RATE_LIMIT_WARNING, result.stdout)
+
+    def test_an_informational_ok_line_does_not_prevent_resubmit_on_real_rate_limit(self):
+        result, calls = self.run_script(
+            [f"{_GCLOUD_FAIL_EXIT} {_SCHEDULER_OK_LINE}\\n{_RATE_LIMIT}", "0 build ok"]
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertIn(_RATE_LIMIT_WARNING, result.stdout)
 
     def test_a_second_flightcontrol_death_fails_without_a_third_submit(self):
         result, calls = self.run_script(
