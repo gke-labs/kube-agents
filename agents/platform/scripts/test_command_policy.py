@@ -1012,6 +1012,13 @@ class KubectlFlagNameSpellingTest(unittest.TestCase):
             (["kubectl", "get", "pods", "--", f"{flag}={value}"], "after --"),
             # pflag takes `--` as the namespace here, so the flag after it is a flag.
             (["kubectl", "get", "pods", "-n", "--", f"{flag}={value}"], "after a -- that is a value"),
+            # The token kubectl takes as another flag's value. The scans judge
+            # it as the flag it may be, in either spelling.
+            (["kubectl", "get", "pods", "-n", f"{flag}={value}"], "as the value of -n"),
+            (["kubectl", "get", "pods", "-l", f"{flag}={value}"], "as the value of -l"),
+            (["kubectl", "get", "pods", "-o", f"{flag}={value}"], "as the value of -o"),
+            (["kubectl", "get", "pods", "--field-manager", f"{flag}={value}"], "as the value of --field-manager"),
+            (["kubectl", "--namespace", f"{flag}={value}", "get", "pods"], "as the value of --namespace before the verb"),
         )
 
     def test_the_spelling_table_covers_every_multi_word_refused_flag(self):
