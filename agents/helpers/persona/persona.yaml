@@ -1,0 +1,6 @@
+apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
+name: helpers
+description: >-
+  Runner for the install's deterministic helper scripts: each task runs one
+  script the helpers AgentProfile allowlists in spec.scripts, with no model
+  turn. Grants no tools and has no skills.
