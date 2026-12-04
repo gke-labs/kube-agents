@@ -202,6 +202,14 @@ class TaskTarget:
     location: str
     cluster: str
 
+    @property
+    def is_cluster(self) -> bool:
+        """Whether it names a cluster: a location and a cluster beside its
+        project (taskcred.Target.IsCluster). Every target ``verify`` admits
+        today does; a consumer asks this rather than reading a target as a
+        cluster, so one that names a project alone (#6667) reaches none."""
+        return bool(self.location) and bool(self.cluster)
+
 
 @dataclass(frozen=True)
 class TaskTrigger:

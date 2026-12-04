@@ -284,6 +284,14 @@ type Target struct {
 	Cluster  string `json:"cluster"`
 }
 
+// IsCluster reports whether t names a cluster: a location and a cluster
+// beside its project. Every target Verify admits today does. A consumer that
+// routes to a cluster asks this rather than reading a non-nil Target as one,
+// so a target that names a project alone (#6667) reaches no cluster there.
+func (t Target) IsCluster() bool {
+	return t.Location != "" && t.Cluster != ""
+}
+
 // Trigger is the unattended trigger that started a task, as the grant the
 // verifier checked binds it (#4685): Name is "schedule/<name>" or a bare
 // source ("stall-watch"), Origin is "builtin", and Stream is the report

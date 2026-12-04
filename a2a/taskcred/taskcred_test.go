@@ -777,3 +777,21 @@ func TestTheUnattendedWriteTriggerRuleStandsWithoutTheTriggerShapeCheck(t *testi
 		}
 	}
 }
+
+// TestIsCluster: a target names a cluster only with a location and a cluster
+// beside its project; one that names a project alone (#6667) names none.
+func TestIsCluster(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, true},
+		{Target{Project: "proj"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+	} {
+		if got := c.target.IsCluster(); got != c.want {
+			t.Errorf("%+v.IsCluster() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
