@@ -18,7 +18,11 @@
 # at either level and the token not mounted (so it adds no 2.7 finding). The
 # namespace carries no Pod Security enforce label, so the check's
 # restricted-namespace exception does not apply. The stack destroys the
-# namespace at the end.
+# namespace at the end. On the Autopilot host, admission adds a
+# RuntimeDefault seccomp profile and drops NET_RAW (server-side dry run,
+# 2026-12-04), so the check fires on the three settings admission leaves
+# unset: runAsNonRoot, allowPrivilegeEscalation: false and ALL in
+# capabilities.drop. Neither safeguard's field is written by admission.
 # Tier: nightly (hack/eval/nightly-cases.txt).
 # Isolation class: namespace-scoped plant on the host, GitOps-repo write (the
 # audit's ledger).
