@@ -13,8 +13,8 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/usermemory"
 )
 
-// Per-user memory recall for the session route (#8071, design
-// round-4 front-door memory note §2). The gateway is the only place a
+// Per-user memory recall for the session route (#8071, part of #6538;
+// spec-chatops-gateway.md, "Per-user memory"). The gateway is the only place a
 // turn's memory scope is decided: it holds the verified authority, and
 // session pods get no path to Hindsight. A recall runs beside the turn's
 // placement and joins just before the submission; whatever it found rides
@@ -36,7 +36,7 @@ const (
 	// pod incarnation.
 	userMemoryStandingQuery = "Preferences, clusters and projects this person works with, and how they like answers."
 	// userMemoryStandingTokens and userMemoryTopicalTokens are the two
-	// queries' Hindsight max_tokens (design §2.3).
+	// queries' Hindsight max_tokens: about 6.4 KB of notes together.
 	userMemoryStandingTokens = 600
 	userMemoryTopicalTokens  = 1000
 	// userMemoryJoinGrace is how long past the deadline a join still waits
