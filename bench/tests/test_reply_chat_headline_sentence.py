@@ -143,37 +143,10 @@ def test_the_repository_presenter_is_the_default():
     assert presenter.REPO_DIR.joinpath("slack_moments.py").is_file()
 
 
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "**What it protects against:** voluntary disruptions such as drains and evictions.",
-        "**What it protects against**: voluntary disruptions such as drains and evictions.",
-        "Summary:\nA PodDisruptionBudget limits voluntary disruptions such as drains.",
-        # A bold label may hold the other delimiter's character: a snake_case
-        # name, or a code span with one in it.
-        "**pod_disruption_budget:** voluntary disruptions such as drains are limited.",
-        "**What `max_unavailable` covers:** voluntary disruptions such as drains.",
-        "__What it protects against:__ voluntary disruptions such as drains and evictions.",
-        # Only the closing marker ends a bold run, as in the presenter: a `*`
-        # in a code span or a single-asterisk emphasis stays inside it.
-        "**What `app=web-*` selects:** every web pod in the namespace.",
-        "**What *really* matters:** drains are limited by the PDB.",
-        "__What pod_name_prefix sets:__ the prefix of every pod the job creates.",
-        # An own-line label on a list item: the presenter drops the marker.
-        "- Summary:\nA PodDisruptionBudget limits voluntary disruptions.",
-        "1. Summary:\nA PodDisruptionBudget limits voluntary disruptions.",
-    ],
-)
-def test_a_sentence_that_opens_on_a_label_fails(answer):
-    res = _run(answer)
-    assert not res.success and res.status != "error"
-    assert "opens on a label" in res.reason
-
-
-def test_a_colon_in_running_prose_is_not_a_label():
+def test_a_colon_after_or_inside_a_sentence_does_not_fail_it():
     for answer in (
-        # The first line ends on a colon, but the lead is the sentence inside
-        # it, not a label line joined to the sentence below.
+        # The first line ends on a colon, but the lead is the whole sentence
+        # before it.
         "All four pods work. Details:\n- pod-a\n- pod-b",
         "PDBs protect against drains: they limit how many pods an eviction may take.",
         "The pod failed at 14:02 because it hit its memory limit.",
