@@ -4,11 +4,12 @@
 # `cpuCfsQuota: true` while the live GKE node pool runs with
 # `kubeletConfig.cpuCfsQuota: false` (#2599, #2799).
 #
-# Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) until #2799
-# plants the seeded-fleet fixture (`kcc-cfs-quota-drift-pool`: a Config
-# Connector `ContainerNodePool` whose `spec.nodeConfig.kubeletConfig` omits
-# `cpuCfsQuota` paired with a live GKE pool whose effective `cpuCfsQuota` is
-# `false`).
+# Fixture planted in bench/tf/fleet/main.tf and defects-a.tf (#2799,
+# `kcc-cfs-quota-drift-pool`: a Config Connector `ContainerNodePool` whose
+# `spec.nodeConfig.kubeletConfig` omits `cpuCfsQuota` paired with a live GKE
+# pool whose effective `cpuCfsQuota` is `false`); parked in FIXTURE_NOT_READY
+# (scripts/validate_bench_cases.py) until the postsubmit fleet reconcile
+# applies it across the pool projects.
 #
 # Isolation class: cluster-read-only, GitOps-repo write (the audit ledger).
 id: compliance-kcc-kubelet-cfs-quota-drift-audit

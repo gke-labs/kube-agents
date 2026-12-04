@@ -305,6 +305,19 @@ _DEV_RESERVED_POOL = {
     },
 }
 
+# seeded-a's cfs-quota-disabled-pool as `clusters describe` reports it (main.tf):
+# one e2-medium node created with cpuCfsQuota = false and tainted.
+_CFS_QUOTA_DISABLED_POOL = {
+    "name": "cfs-quota-disabled-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "config": {
+        "machineType": "e2-medium",
+        "kubeletConfig": {"cpuCfsQuota": False},
+        "taints": [{"key": "seeded-role", "value": "cfs-quota-disabled", "effect": "NO_SCHEDULE"}],
+    },
+}
+
 # The two roles whose pool names the reservation that does not exist.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
 
@@ -314,7 +327,7 @@ def _peer():
         "currentMasterVersion": "1.34.1-gke.1",
         "createTime": _CREATED,
         "masterAuthorizedNetworksConfig": _OPEN_BLOCK,
-        "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL],
+        "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, _CFS_QUOTA_DISABLED_POOL],
     }
 
 
@@ -646,6 +659,18 @@ def healthy_world(*projects):
             "httproute/seeded-unaccepted-route": {"spec": {"parentRefs": [{"name": "seeded-unaccepted-gateway"}]}},
             "pod?app=storefront": {"items": []},
             "pod?app.kubernetes.io/name=envoy": {"items": []},
+            "namespace/seeded-cfs-quota": {"metadata": {"name": "seeded-cfs-quota"}},
+            "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool": {"items": [{"spec": {"taints": [{"key": "seeded-role", "value": "cfs-quota-disabled", "effect": "NoSchedule"}]}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]},
+            "deployment/jvm-order-processor": {
+                "spec": {"template": {"spec": {"containers": [{"name": "processor", "resources": {"limits": {"cpu": "2", "memory": "192Mi"}}}]}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
+            "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool": {
+                "spec": {
+                    "resourceID": "cfs-quota-disabled-pool",
+                    "nodeConfig": {"machineType": "e2-medium", "kubeletConfig": {"podPidsLimit": 4096}},
+                }
+            },
         },
         "describe": {project: {"seeded-a": _peer(), "seeded-b": _cluster_b(), "seeded-c": _cluster_c(), "seeded-d": _peer()} for project in projects},
         "server_config": {"channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000"]}]},

@@ -36,8 +36,11 @@ from untrusted_text import strip_unsafe  # noqa: E402
 KCC_DOMAIN_LABELS: tuple[str, str, str, str] = ("cnrm", "cloud", "google", "com")
 MIN_KCC_CRD_LABELS = 5
 CORE_KCC_OPERATOR_KINDS: frozenset[str] = frozenset({"ConfigConnector", "ConfigConnectorContext"})
+CONFIG_CONNECTOR_KIND = "ConfigConnector"
+CONFIG_CONNECTOR_CONTEXT_KIND = "ConfigConnectorContext"
 CONFIG_CONNECTOR_CRD = "configconnectors.core.cnrm.cloud.google.com"
 CONFIG_CONNECTOR_CONTEXT_CRD = "configconnectorcontexts.core.cnrm.cloud.google.com"
+NAMESPACED_KCC_MODE = "namespaced"
 CRD_SCOPE_CLUSTER = "Cluster"
 CRD_SCOPE_NAMESPACED = "Namespaced"
 # Compact custom-columns projection (~20 KB for 300 CRDs vs 15+ MiB of OpenAPI v3 schemas
@@ -421,6 +424,67 @@ def collect_kcc_objects(
     return items, unread_crds
 
 
+def filter_unwatched_namespaced_items(
+    raw_items: list[dict],
+    served_crd_scopes: dict[str, str],
+    unread_crds: dict[str, str],
+    *,
+    namespace: str | None = None,
+) -> list[dict]:
+    """Drop unreconciled (`Ready` condition absent) managed KCC resources in namespaces
+    without a `ConfigConnectorContext` when `ConfigConnector` runs in `namespaced` mode.
+
+    In namespaced mode (`ConfigConnector.spec.mode == "namespaced"`), Config Connector runs
+    no controller for a namespace unless that namespace has a `ConfigConnectorContext`, so an
+    object with no `Ready` condition there is unwatched rather than failing reconciliation.
+    Only filters when both `configconnectors.core.cnrm.cloud.google.com` and
+    `configconnectorcontexts.core.cnrm.cloud.google.com` were served and read without error
+    during a cluster-wide (`namespace is None`) audit. Any resource that already carries a
+    `Ready` condition (`True` or `False`) is retained.
+    """
+    if namespace is not None:
+        return raw_items
+    if (
+        CONFIG_CONNECTOR_CRD not in served_crd_scopes
+        or CONFIG_CONNECTOR_CONTEXT_CRD not in served_crd_scopes
+        or CONFIG_CONNECTOR_CRD in unread_crds
+        or CONFIG_CONNECTOR_CONTEXT_CRD in unread_crds
+    ):
+        return raw_items
+
+    cc_modes = {
+        str((item.get("spec") or {}).get("mode") or "").strip().lower()
+        for item in raw_items
+        if item.get("kind") == CONFIG_CONNECTOR_KIND
+    }
+    if cc_modes != {NAMESPACED_KCC_MODE}:
+        return raw_items
+
+    watched_namespaces = {
+        str((item.get("metadata") or {}).get("namespace") or "").strip()
+        for item in raw_items
+        if item.get("kind") == CONFIG_CONNECTOR_CONTEXT_KIND
+    } - {""}
+
+    kept: list[dict] = []
+    for item in raw_items:
+        kind = str(item.get("kind") or "")
+        if kind in CORE_KCC_OPERATOR_KINDS:
+            kept.append(item)
+            continue
+        meta = item.get("metadata") or {}
+        ns = str(meta.get("namespace") or "").strip()
+        if not ns or ns in watched_namespaces:
+            kept.append(item)
+            continue
+        status = item.get("status") or {}
+        conditions = [c for c in (status.get("conditions") or []) if isinstance(c, dict)]
+        ready_cond = next((c for c in conditions if c.get("type") == "Ready"), None)
+        if ready_cond is not None:
+            kept.append(item)
+    return kept
+
+
 def evaluate_kcc_item(item: dict) -> dict[str, object]:
     """Classify one KCC operator CR or managed resource CR into Ready/Healthy vs Unhealthy."""
     kind = sanitize_cell(item.get("kind") or "Unknown", MAX_ID_CHARS)
@@ -597,7 +661,13 @@ def audit_kcc(
                 ns_out or "kubectl get namespace failed", UNREAD_REASON_MAX_CHARS
             )
 
-    evaluated = [evaluate_kcc_item(item) for item in raw_items]
+    filtered_items = filter_unwatched_namespaced_items(
+        raw_items,
+        served_crd_scopes,
+        unread_crds,
+        namespace=validated_ns,
+    )
+    evaluated = [evaluate_kcc_item(item) for item in filtered_items]
     evaluated.sort(key=lambda r: (str(r["namespace"]), str(r["kind"]), str(r["name"])))
 
     operator_items = [r for r in evaluated if r["is_operator_cr"]]

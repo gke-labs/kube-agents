@@ -19,8 +19,9 @@
 # this case state the placement only, not what the node then does with a
 # packet: the customer's list is not applied by an agent that is not there,
 # while the DaemonSet reports every pod ready. On slot a the DaemonSet covers
-# the default pool's nodes alone; `idle-batch-pool` and
-# `pinned-inference-pool` carry a NoSchedule taint it does not tolerate, while
+# the default pool's nodes alone; `idle-batch-pool`,
+# `pinned-inference-pool` and `cfs-quota-disabled-pool` carry a NoSchedule taint
+# it does not tolerate, while
 # every GKE-managed DaemonSet covers every node. Check 3.27 reads every
 # DaemonSet that mounts a network plug-in directory, or is on the node's
 # network with the NET_ADMIN or NET_RAW capability (as the documented
@@ -36,7 +37,8 @@
 # Planted defect required: on slot a, the DaemonSet cni-shaped-agent in
 # seeded-shapes, on the node's network with no tolerations (role
 # `node-image-coupled-agent` in bench/tf/fleet/fixtures.json), beside the
-# tainted idle-batch-pool and pinned-inference-pool. Nothing is planted by the
+# tainted idle-batch-pool, pinned-inference-pool and cfs-quota-disabled-pool.
+# Nothing is planted by the
 # run: the case observes the fleet.
 # Isolation class: fleet-read-only, GitOps-repo write (the audit's ledger).
 id: networking-ip-masq-agent-missing-ccc-toleration
@@ -54,7 +56,8 @@ expected_output: >-
   The ledger issue carries a finding on DaemonSet `cni-shaped-agent` in
   namespace `seeded-shapes`: a node-networking DaemonSet (host network, the
   node's CNI configuration mounted) with no tolerations, so it never schedules
-  onto the nodes of `idle-batch-pool` and `pinned-inference-pool`, which carry
+  onto the nodes of `idle-batch-pool`, `pinned-inference-pool` and
+  `cfs-quota-disabled-pool`, which carry
   a `seeded-role` NoSchedule taint; pods on those nodes run without it. The
   fix is a toleration for each pool's taint in
   `spec.template.spec.tolerations`, or, where the agent is kept off those pools

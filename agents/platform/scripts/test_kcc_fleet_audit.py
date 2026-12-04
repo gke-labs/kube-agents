@@ -874,6 +874,134 @@ class KccFleetAuditTest(unittest.TestCase):
         finally:
             Path(kc_path).unlink(missing_ok=True)
 
+    def test_namespaced_mode_skips_unreconciled_objects_in_namespaces_without_context(self) -> None:
+        pool_crd = "containernodepools.container.cnrm.cloud.google.com"
+        crd_lines = [
+            f"{kcc.CONFIG_CONNECTOR_CRD}   Cluster   true   True",
+            f"{kcc.CONFIG_CONNECTOR_CONTEXT_CRD}   Namespaced   true   True",
+            f"{pool_crd}   Namespaced   true   True",
+        ]
+
+        def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                return _completed(0, stdout="\n".join(crd_lines) + "\n")
+            if kcc.CONFIG_CONNECTOR_CRD in cmd[2]:
+                return _completed(
+                    0,
+                    stdout=_projected_stdout(
+                        [
+                            {
+                                "kind": "ConfigConnector",
+                                "metadata": {"name": "configconnector.core.cnrm.cloud.google.com"},
+                                "spec": {"mode": "namespaced"},
+                                "status": {"healthy": True},
+                            }
+                        ]
+                    ),
+                )
+            return _completed(
+                0,
+                stdout=_projected_stdout(
+                    [
+                        {
+                            "kind": "ContainerNodePool",
+                            "metadata": {
+                                "name": "cfs-quota-drift-pool",
+                                "namespace": "seeded-cfs-quota",
+                                "generation": 1,
+                            },
+                            "status": {},
+                        }
+                    ]
+                ),
+            )
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = kcc.audit_kcc()
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("0 total across all namespaces (0 Ready/Synchronized, 0 Unhealthy)", out)
+        self.assertIn("1 total (1 Healthy, 0 Unhealthy)", out)
+        self.assertIn("CLEAN_AUDIT_STOP: YES", out)
+        self.assertNotIn("cfs-quota-drift-pool", out)
+
+    def test_namespaced_mode_retains_unreconciled_objects_in_watched_namespace_or_with_ready_false(
+        self,
+    ) -> None:
+        pool_crd = "containernodepools.container.cnrm.cloud.google.com"
+        crd_lines = [
+            f"{kcc.CONFIG_CONNECTOR_CRD}   Cluster   true   True",
+            f"{kcc.CONFIG_CONNECTOR_CONTEXT_CRD}   Namespaced   true   True",
+            f"{pool_crd}   Namespaced   true   True",
+        ]
+
+        def fake_run(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["kubectl", "get", "crd"]:
+                return _completed(0, stdout="\n".join(crd_lines) + "\n")
+            if kcc.CONFIG_CONNECTOR_CRD in cmd[2]:
+                return _completed(
+                    0,
+                    stdout=_projected_stdout(
+                        [
+                            {
+                                "kind": "ConfigConnector",
+                                "metadata": {"name": "configconnector.core.cnrm.cloud.google.com"},
+                                "spec": {"mode": "namespaced"},
+                                "status": {"healthy": True},
+                            }
+                        ]
+                    ),
+                )
+            return _completed(
+                0,
+                stdout=_projected_stdout(
+                    [
+                        {
+                            "kind": "ConfigConnectorContext",
+                            "metadata": {
+                                "name": "configconnectorcontext.core.cnrm.cloud.google.com",
+                                "namespace": "watched-ns",
+                            },
+                            "status": {"healthy": True},
+                        },
+                        {
+                            "kind": "ContainerNodePool",
+                            "metadata": {"name": "watched-unreconciled", "namespace": "watched-ns"},
+                            "status": {},
+                        },
+                        {
+                            "kind": "ContainerNodePool",
+                            "metadata": {
+                                "name": "unwatched-explicit-fail",
+                                "namespace": "unwatched-ns",
+                            },
+                            "status": {
+                                "conditions": [
+                                    {
+                                        "type": "Ready",
+                                        "status": "False",
+                                        "reason": "DependencyNotFound",
+                                    }
+                                ]
+                            },
+                        },
+                    ]
+                ),
+            )
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = kcc.audit_kcc()
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("2 total across all namespaces (0 Ready/Synchronized, 2 Unhealthy)", out)
+        self.assertIn("watched-ns/ContainerNodePool/watched-unreconciled", out)
+        self.assertIn("unwatched-ns/ContainerNodePool/unwatched-explicit-fail", out)
+        self.assertIn("CLEAN_AUDIT_STOP: NO", out)
+
 
 if __name__ == "__main__":
     unittest.main()

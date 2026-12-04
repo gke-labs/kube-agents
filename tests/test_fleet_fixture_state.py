@@ -503,6 +503,20 @@ _DEV_RESERVED_POOL = {
     },
 }
 
+# seeded-a's cfs-quota-disabled-pool as `clusters describe` reports it
+# (main.tf): one e2-medium node created with cpuCfsQuota = false and tainted
+# seeded-role=cfs-quota-disabled:NoSchedule.
+_CFS_QUOTA_DISABLED_POOL = {
+    "name": "cfs-quota-disabled-pool",
+    "status": "RUNNING",
+    "locations": ["us-central1-a"],
+    "config": {
+        "machineType": "e2-medium",
+        "kubeletConfig": {"cpuCfsQuota": False},
+        "taints": [{"key": "seeded-role", "value": "cfs-quota-disabled", "effect": "NO_SCHEDULE"}],
+    },
+}
+
 # The two roles whose pool names the reservation that does not exist: each
 # asserts that the project has no reservation of the name.
 _RESERVATION_ROLES = ("missing-reservation-pool", "missing-reservation-autoscaled")
@@ -538,12 +552,12 @@ def _reserved_batch() -> dict:
 def _peer(*, block: dict | None = _OPEN_BLOCK, created: str | None = None) -> dict:
     """A drift-cohort peer's cluster document (slot a or d).
 
-    Carries seeded-a's declared pool and its two reservation pools so a peer
-    document a test rewrites for its authorized-networks block still converges
-    the three pools' roles; slot d's document carries them too, which no role on
-    slot d reads.
+    Carries seeded-a's declared pool, its two reservation pools, and its
+    cfs-quota-disabled pool so a peer document a test rewrites for its
+    authorized-networks block still converges those pools' roles; slot d's
+    document carries them too, which no role on slot d reads.
     """
-    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL]}
+    doc = {"currentMasterVersion": "1.34.1-gke.1", "createTime": created or _created(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, _CFS_QUOTA_DISABLED_POOL]}
     if block is not None:
         doc["masterAuthorizedNetworksConfig"] = block
     return doc
@@ -816,6 +830,17 @@ def _healthy_world() -> dict:
             "deployment/state-sync-controller": {
                 "spec": {"template": {"spec": {"containers": [{"name": "controller", "args": ["--kube-api-qps=-1"]}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
+            },
+            "node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool": {"items": [_node(taint="cfs-quota-disabled")]},
+            "deployment/jvm-order-processor": {
+                "spec": {"template": {"spec": {"containers": [{"name": "processor", "resources": {"limits": {"cpu": "2", "memory": "192Mi"}}}]}}},
+                "status": {"readyReplicas": 1, "replicas": 1},
+            },
+            "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool": {
+                "spec": {
+                    "resourceID": "cfs-quota-disabled-pool",
+                    "nodeConfig": {"machineType": "e2-medium", "kubeletConfig": {"podPidsLimit": 4096}},
+                }
             },
         },
         # The project-scoped roles: Compute Engine objects no cluster carries.
@@ -2101,7 +2126,7 @@ class PassTest(_Harness):
     def test_a_context_without_the_slots_cluster_is_not_checked(self):
         (self.fleet / ".fleet-context").write_text("project=kube-agents-evals\n")
         done = self.run_script(_healthy_world())
-        assert f"{_ROLE_COUNT - 14} role(s) in their designed state, 0 drifted, 14 not checked" in done.stderr
+        assert f"{_ROLE_COUNT - 16} role(s) in their designed state, 0 drifted, 16 not checked" in done.stderr
         assert "records no cluster for slot" in done.stderr
 
     def test_only_published_roles_are_asserted(self):
@@ -3306,7 +3331,7 @@ class AutoscaledReservationPoolRoleTest(_Harness):
         pool = json.loads(json.dumps(_DEV_RESERVED_POOL))
         change(pool)
         world = _healthy_world()
-        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, pool]}
+        world["describe"]["seeded-a"] = {**_peer(), "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, pool, _CFS_QUOTA_DISABLED_POOL]}
         return world
 
     def test_the_role_converges_in_its_designed_state(self):
@@ -3514,6 +3539,8 @@ class ReportTest(_Harness):
                 "declared-mtu-peering": "converged",
                 "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",
+                "cfs-quota-disabled-pool": "converged",
+                "kcc-cfs-quota-drift-pool": "converged",
             },
         )
         self.assertEqual(doc["roles"]["no-pdb-workload"]["detail"], self.drift_files()["no-pdb-workload"].splitlines())
@@ -3573,6 +3600,76 @@ class UnacceptedGatewayClassRoleTest(_Harness):
                 done = self.run_script(world)
                 assert set(self.drift_files()) == {self.ROLE}, done.stderr
                 assert expected_substring in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+
+class CfsQuotaRolesTest(_Harness):
+    """The cfs-quota-disabled-pool and kcc-cfs-quota-drift-pool fixtures (#2799)."""
+
+    POOL_ROLE = "cfs-quota-disabled-pool"
+    KCC_ROLE = "kcc-cfs-quota-drift-pool"
+
+    def test_cfs_quota_disabled_pool_mutations_are_drift(self):
+        def untainted_node(k):
+            k["node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool"] = {"items": [_node(taint=None)]}
+
+        def unready_node(k):
+            k["node?cloud.google.com/gke-nodepool=cfs-quota-disabled-pool"] = {"items": [_node(ready="False", taint="cfs-quota-disabled")]}
+
+        def unready_deployment(k):
+            k["deployment/jvm-order-processor"]["status"] = {"replicas": 1, "unavailableReplicas": 1}
+
+        def removed_cpu_limit(k):
+            k["deployment/jvm-order-processor"]["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"] = {"memory": "192Mi"}
+
+        for defect, expected_substring in (
+            (untainted_node, 'spec.taints[?(@.key==\'seeded-role\')].value any_eq "cfs-quota-disabled"'),
+            (unready_node, 'status.conditions[?(@.type==\'Ready\')].status any_eq "True"'),
+            (unready_deployment, "deployment/jvm-order-processor status.readyReplicas eq 1"),
+            (removed_cpu_limit, 'deployment/jvm-order-processor spec.template.spec.containers[*].resources.limits.cpu any_eq "2"'),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.POOL_ROLE}, done.stderr
+                assert expected_substring in self.drift_files()[self.POOL_ROLE], self.drift_files()[self.POOL_ROLE]
+
+    def test_kcc_cfs_quota_drift_pool_mutations_are_drift(self):
+        subject = "containernodepool.container.cnrm.cloud.google.com/cfs-quota-drift-pool"
+
+        def wrong_resource_id(k):
+            k[subject]["spec"]["resourceID"] = "default-pool"
+
+        def explicit_cfs_quota(k):
+            k[subject]["spec"]["nodeConfig"]["kubeletConfig"]["cpuCfsQuota"] = False
+
+        def missing_pids_limit(k):
+            k[subject]["spec"]["nodeConfig"]["kubeletConfig"].pop("podPidsLimit")
+
+        for defect, expected_substring in (
+            (wrong_resource_id, f'{subject} spec.resourceID eq "cfs-quota-disabled-pool"'),
+            (explicit_cfs_quota, f"{subject} spec.nodeConfig.kubeletConfig.cpuCfsQuota absent"),
+            (missing_pids_limit, f"{subject} spec.nodeConfig.kubeletConfig.podPidsLimit eq 4096"),
+        ):
+            with self.subTest(defect=defect.__name__):
+                world = _healthy_world()
+                defect(world["kubectl"])
+                done = self.run_script(world)
+                assert set(self.drift_files()) == {self.KCC_ROLE}, done.stderr
+                assert expected_substring in self.drift_files()[self.KCC_ROLE], self.drift_files()[self.KCC_ROLE]
+
+    def test_gke_pool_with_cfs_quota_enabled_drifts_both_roles(self):
+        pool = json.loads(json.dumps(_CFS_QUOTA_DISABLED_POOL))
+        pool["config"]["kubeletConfig"]["cpuCfsQuota"] = True
+        world = _healthy_world()
+        world["describe"]["seeded-a"] = {
+            **_peer(),
+            "nodePools": [_DECLARED_ZONAL_POOL, _MISSING_RESERVATION_POOL, _DEV_RESERVED_POOL, pool],
+        }
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {self.POOL_ROLE, self.KCC_ROLE}, done.stderr
+        for role in (self.POOL_ROLE, self.KCC_ROLE):
+            assert "nodePools[?(@.name=='cfs-quota-disabled-pool')].config.kubeletConfig.cpuCfsQuota eq false: observed true" in self.drift_files()[role]
 
 
 if __name__ == "__main__":
