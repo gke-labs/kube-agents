@@ -439,6 +439,7 @@ AUDITS: dict[str, AuditSpec] = {
             "capacity-buffer-not-ready",
             "gpu-pool-missing-taint",
             "nap-multifamily-node-affinity",
+            "tpu-nap-limit-unset",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -463,6 +464,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "capacity-buffer-not-ready",
                     "gpu-pool-missing-taint",
                     "nap-multifamily-node-affinity",
+                    "tpu-nap-limit-unset",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
@@ -475,7 +477,7 @@ AUDITS: dict[str, AuditSpec] = {
         # finding; the join tells the arms apart by the collector's excerpt
         # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
         # validator cannot, and the SOP's step carries that distinction. The
-        # other fifteen are capacity faults no
+        # other sixteen are capacity faults no
         # declaration excuses: a quota near its limit, a ComputeClass with no
         # fallback, a Spot shape that gets preempted, an autoscaler that
         # already failed to add a node.
@@ -1436,6 +1438,7 @@ CHECK_PHRASES = {
     "capacity-buffer-not-ready": "{object} capacity buffer cannot provision warm headroom",
     "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
     "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
+    "tpu-nap-limit-unset": "{object} cannot auto-provision TPUs because cluster NAP TPU resourceLimits are unset or too low",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",

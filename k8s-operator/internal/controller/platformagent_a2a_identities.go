@@ -588,6 +588,12 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
 	}
+	// The broker's session-credential revocation process
+	// (credential_proxy_session_revocations.go), unless the broker's
+	// ServiceAccount is another principal's.
+	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+		ids = append(ids, id)
+	}
 	// The operator, when the manager was deployed knowing its own
 	// ServiceAccount (agentprofile_identities.go). An install whose manager
 	// lacks the downward-API variables renders no entry and publishes no
@@ -699,6 +705,12 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// The gateway answers only on the asking source's own prefix
 		// (lib.ValidTriggerReplySubject).
 		a2aTriggerReplySubjects,
+		// A session turn's end (a2a/gateway/session_credential.go,
+		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
+		// broker's revocation process alone (sessionRevocationsIdentity).
+		// The gateway is its one writer, which is what makes an end on it
+		// the gateway's.
+		a2aSessionTurnEndSubject,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the

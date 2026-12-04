@@ -573,6 +573,18 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "gateway.go",
                     "Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,",
                 ),
+                # A user schedule's run (#5624): its claims, rendered once from
+                # the value its grant is minted with, are kept on the run's
+                # record, and a republish renders that record's copy into the
+                # block, so the block stays the grant's.
+                (
+                    "trigger_ingress.go",
+                    "run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)",
+                ),
+                ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
+                # The same record's copy renders a stop's cancel, so the
+                # cancel's authority equals the grant too.
+                ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
             ],
             "an authority block's runClaims is written somewhere other than the task start's one "
             "rendering (a whole-field or subfield write, or a struct-literal field), or read "
@@ -596,30 +608,34 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         self.assertEqual(
             self._code(h.text("a2a_run_claims"), "authorityRunClaims"),
             "func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims { if c.Requester == nil "
-            "&& !c.Interactive { return nil } return &AuthorityRunClaims{Requester: c.Requester, "
-            "Interactive: c.Interactive} }",
+            "&& !c.Interactive && c.ScheduledRun == nil { return nil } return &AuthorityRunClaims{Requester: c.Requester, "
+            "Interactive: c.Interactive, ScheduledRun: c.ScheduledRun} }",
             "authorityRunClaims no longer renders the claims as they are, so the authority block "
             "can name what the grant doesn't",
         )
         grant = self._code(h.text("a2a_task_grant"), "mintTaskCapability")
         self.assertIn(
-            "Requester: claims.Requester, Interactive: claims.Interactive, })", grant,
-            "the grant's mint no longer takes its requester and interactive claim from claims",
+            "Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun, })", grant,
+            "the grant's mint no longer takes its requester, interactive and scheduled-run claims from claims",
         )
         self.assertEqual(
-            len(re.findall(r"\bclaims\b", grant)), 3,
-            "mintTaskCapability uses claims other than as its parameter and the two fields the "
+            len(re.findall(r"\bclaims\b", grant)), 4,
+            "mintTaskCapability uses claims other than as its parameter and the three fields the "
             "grant takes, so the grant can differ from the claims runClaimsFor returned",
         )
 
     def test_A3_only_a_profile_tasks_grant_names_run_claims(self) -> None:
-        """Only mintTaskCapability's capability.Entry names a requester or the
-        interactive claim. The scan reads `capability.Entry{` literals with
-        comments dropped and string literals blanked; an Entry built under
-        another spelling (a type or import alias, or inside package
-        capability) is outside it. The two other gateway mints, the trigger's
-        grant (built in handleTriggerSubmit, minted through mintTriggerGrant)
-        and the plain root, are pinned to set neither field."""
+        """Only two capability.Entry literals name a requester: mintTaskCapability's,
+        and a user schedule's run's grant in handleTriggerSubmit (#5624). Only
+        mintTaskCapability's names the interactive claim. The scan reads
+        `capability.Entry{` literals with comments dropped and string literals
+        blanked; an Entry built under another spelling (a type or import alias,
+        or inside package capability) is outside it. The user run's grant is
+        pinned exactly: its requester and scheduled run come only from the one
+        `claims` value, set only on the user branch behind the mint's switch,
+        from the creator the submission names once creatorAccepted admits it,
+        and never interactive. mintTriggerGrant and the plain root are pinned
+        to set neither field."""
         gateway = h.path_of("a2a_run_claims").parent
         naming = []
         for path in sorted(gateway.glob("*.go")):
@@ -634,15 +650,46 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                 if re.search(r"\b(Requester|Interactive)\s*:", code[start:end]):
                     naming.append(path.name)
         self.assertEqual(
-            naming, ["profiles.go"],
-            "a capability.Entry literal other than mintTaskCapability's names a requester or the "
-            "interactive claim, so a grant the run-claims rows don't read can carry them (a "
-            "trigger's grant, or the plain root mintCapability writes)",
+            naming, ["profiles.go", "trigger_ingress.go"],
+            "a capability.Entry literal other than mintTaskCapability's and the user run's grant "
+            "names a requester or the interactive claim, so a grant the run-claims rows don't read "
+            "can carry them (the plain root mintCapability writes)",
         )
-        # The trigger's Entry is built in handleTriggerSubmit and passed through
-        # mintTriggerGrant; the plain root is built and minted in mintCapability.
+        trigger = self._code(h.text("a2a_trigger_grant"), "handleTriggerSubmit")
+        self.assertNotRegex(
+            trigger, r"\bInteractive\b",
+            "handleTriggerSubmit sets the interactive claim on a grant; no trigger run is a person's own turn",
+        )
+        self.assertIn(
+            "Trigger: trigger, Requester: claims.Requester, ScheduledRun: claims.ScheduledRun, })", trigger,
+            "the trigger grant's requester and scheduled run no longer come only from claims",
+        )
+        user_claims = (
+            "if user { trigger = nil scheduledRun = s.Schedule.Namespace + \"/\" + s.Schedule.Name "
+            "if g.cfg.MintRunClaims { claims = capability.RunClaims{ "
+            "Requester: &capability.Requester{Backend: creator.Backend, Subject: creator.Subject}, "
+            "ScheduledRun: &capability.ScheduledRun{Origin: lib.ScheduledRunOriginUser, Schedule: scheduledRun}, } } }"
+        )
+        self.assertIn(
+            user_claims, trigger,
+            "a trigger run's claims are no longer set only on the user branch, behind the mint's "
+            "switch, from the creator and the schedule, with the trigger dropped",
+        )
+        self.assertEqual(
+            len(re.findall(r"\bclaims\s*=", trigger)), 1,
+            "handleTriggerSubmit assigns claims more than once, so a grant can carry claims the "
+            "user branch didn't build",
+        )
+        creator = "creator = &TaskRequester{Backend: s.Creator.Backend, Subject: s.Creator.Subject}"
+        accepted = "if !g.creatorAccepted(*s.Creator) {"
+        self.assertIn(creator, trigger, "the user run's requester no longer comes from the submission's creator")
+        self.assertLess(
+            trigger.index(accepted), trigger.index(user_claims),
+            "handleTriggerSubmit builds a user run's claims before creatorAccepted admits its creator",
+        )
+        # The trigger's Entry is minted through mintTriggerGrant; the plain
+        # root is built and minted in mintCapability.
         for source, name in (
-            ("a2a_trigger_grant", "handleTriggerSubmit"),
             ("a2a_trigger_grant", "mintTriggerGrant"),
             ("a2a_plain_root", "mintCapability"),
         ):
@@ -1917,6 +1964,67 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(
             cp.RULE_REPORT_RUN_START_TASK, cp.report_run_start_permitted(cp.CALLER_ROLE_PROFILE, None, "started-task-7f3a")
         )
+
+    def test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report(self) -> None:
+        # A run's state and report records (#5619) carry an audit's baseline
+        # forward: the next run reviews only what changed against the state,
+        # and readers quote the report. So only the run's own task writes its
+        # records, holding that stream's schedule trigger on the install's
+        # key, and the shell writes only the one-time seed's. A task without
+        # the trigger (an on-demand run) writes none.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, writer))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/upgrade-retrospective/{publish}"
+        grant = types.SimpleNamespace(name="schedule/upgrade-retrospective", origin="builtin", stream="upgrade-retrospective")
+        worker = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                              task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))):
+            for prefix in (cp.REPORT_STATE_PREFIX, cp.REPORT_REPORT_PREFIX):
+                with self.subTest(prefix=prefix):
+                    received.clear()
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}task-7f3a", worker))
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}seed", shell))
+                    # Relayed unstamped: neither record is a report the A2A relay trusts.
+                    self.assertEqual([None, None], [writer for _, _, writer in received])
+                    for principal, path, rule in (
+                        (worker, f"{stream}/runs/{prefix}task-7f3b", cp.RULE_REPORT_RUN_RECORD),
+                        (worker, f"{stream}/runs/{prefix}seed", cp.RULE_REPORT_RUN_RECORD),
+                        (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
+                        (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
+                        (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                    ):
+                        with self.subTest(path=path, role=principal.role):
+                            received.clear()
+                            self.assertEqual([(403, rule)], handle("PUT", path, principal))
+                            self.assertEqual([], received)
+                    # Every reader with the read scope reads every run's record.
+                    self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
 
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
@@ -4141,6 +4249,51 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             r"credentialProxyA2AChatCallersEnvVar:\s*true",
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
         )
+
+    def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
+        # A worker whose kubectl goes through kube-proxy meets the log read
+        # rule in kube-proxy's task credential gate. The gate is Go and this
+        # suite runs no Go: kube-proxy/taskgate/logrule_test.go holds the
+        # rule's behaviour (each of the two namespaces, another namespace, a
+        # caller that is no worker, and a gate that cannot name the
+        # namespaces), and it goes red too when the gate drops the call. This
+        # row holds the wiring across the three modules: the gate's call to
+        # the rule is the one statement between its target check and its
+        # admission log; the rule refuses under the broker's rule id; and the
+        # operator renders the platform namespace on kube-proxy from the
+        # agent's namespace, under the name the gate and the broker read.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
+            r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
+            r"\n\tg\.logger\.Info\(admittedMessage",
+        )
+
+        rule = h.text("kube_proxy_logrule_go")
+        variable = h.credential_proxy.PLATFORM_NAMESPACE_ENV
+        self.assertIn('PlatformNamespaceEnv = "%s"' % variable, rule)
+        self.assertIn(
+            'ReasonProfileLogRead k8sapiproxy.RejectionReason = "%s"' % h.task_confinement.RULE_PROFILE_LOG_READ,
+            rule,
+        )
+        self.assertIn("PlatformNamespace: ParsePlatformNamespace(getenv(PlatformNamespaceEnv))", h.text("kube_proxy_taskgate_go"))
+
+        manifests = h.text("kube_proxy_manifests_go")
+        self.assertIn('kubeProxyPlatformNamespaceEnv = "%s"' % variable, manifests)
+        self.assertIn("{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},", manifests)
+        for fixture, documents in h.golden_documents().items():
+            proxies = [
+                d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-kube-proxy")
+            ]
+            self.assertEqual(1, len(proxies), fixture)
+            values = [
+                env.get("value")
+                for container in h.containers_of(proxies[0])
+                for env in container.get("env") or []
+                if env["name"] == variable
+            ]
+            self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
 
 
 def _temporary_state_dir():
