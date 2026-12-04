@@ -99,7 +99,7 @@ var incidentTokens = []struct {
 	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
 	{regexp.MustCompile(`(?i)<untrusted_report>`), "[untrusted_report_tag]"},
 	{regexp.MustCompile(`(?i)</untrusted_report>`), "[/untrusted_report_tag]"},
-	{regexp.MustCompile(`(?i)\[SECURITY NOTICE:`), "[SECURITY_NOTICE_TEXT:"},
+	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
 }
 
 // errNoIncident is a lookup that found no stored report: nothing is attached

@@ -608,5 +608,42 @@ class TestRecallReporting(unittest.TestCase):
         self.assertNotIn("Untrusted external rejection reason", ctx_header)
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The memory provider's recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = memory_client._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(memory_client._neutralize_untrusted_memory(text), text)
+
+
 if __name__ == "__main__":
     unittest.main()

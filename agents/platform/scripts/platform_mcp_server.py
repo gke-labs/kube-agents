@@ -223,8 +223,8 @@ def _neutralize_tokens(text: str) -> str:
         r"</TOOL_CALL>": "[/TOOL_CALL_TAG]",
         r"<untrusted_pod_diagnostics>": "[untrusted_pod_diagnostics_tag]",
         r"</untrusted_pod_diagnostics>": "[/untrusted_pod_diagnostics_tag]",
-        r"===\s*\[SECURITY NOTICE:": "=== [SECURITY_NOTICE_TEXT:",
-        r"\[SECURITY NOTICE:": "[SECURITY_NOTICE_TEXT:",
+        r"===\s*\[\s*SECURITY\s+NOTICE\s*:": "=== [SECURITY_NOTICE_TEXT:",
+        r"\[\s*SECURITY\s+NOTICE\s*:": "[SECURITY_NOTICE_TEXT:",
     }
     for pattern, replacement in replacements.items():
         text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)

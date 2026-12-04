@@ -53,7 +53,7 @@ Memory entries undergo best-effort sanitization before being rendered into promp
 - Neutralizes storage delimiter smuggling (`\n§\n` sequences).
 - Defuses common tag-based delimiter framing (`<system>`, `<prompt>`, `<admin>`, etc.), markdown heading injections, and LLM special tokens (`sanitize_for_prompt`).
 
-This sanitization is defense-in-depth against accidental or naive prompt framing; it is not an impermeable security boundary. Natural language instructions and multiline markup (such as newlines within brackets) intentionally pass through to prevent corrupting legacy multiline entries and inequality syntax (`CPU < system limit`); new volunteered operational runbooks and SOPs route to `platform` via `kanban_create` rather than conversational memory (`agents/chat/SOUL.md` §1.6, §3). Downstream prompt consumers should continue to treat memory entries as untrusted input.
+This sanitization is defense-in-depth against accidental or naive prompt framing; it is not an impermeable security boundary. Natural language instructions and multiline markup (such as newlines within the angle brackets of a tag) intentionally pass through to prevent corrupting legacy multiline entries and inequality syntax (`CPU < system limit`); new volunteered operational runbooks and SOPs route to `platform` via `kanban_create` rather than conversational memory (`agents/chat/SOUL.md` §1.6, §3). Downstream prompt consumers should continue to treat memory entries as untrusted input.
 
 ## Tests
 
