@@ -888,6 +888,10 @@ class SlowTolerantTest(unittest.TestCase):
         time.sleep({SLOW_FIXTURE_SECONDS})
         subprocess.run(["gcloud", "{GCLOUD_FIXTURE_COMMAND}", "slow"])
 """
+#: Two paths, as (folder, file), that the worker's `tr "/" "_"` turns into one
+#: stem, so the two files share one stand-in folder. The sweep's order holds a
+#: file one time, so the same path given two times no longer starts two workers.
+SAME_STEM_PATHS = (("a", "b_slow.py"), ("a_b", "slow.py"))
 GCLOUD_FIXTURES = {
     UNSTUBBED_FILE: UNSTUBBED_SOURCE,
     TOLERANT_FILE: TOLERANT_SOURCE,
@@ -983,14 +987,22 @@ class GcloudStandInTest(unittest.TestCase):
                 self.assertIn("\nOK", blocks[SIBLING_FILE])
                 self.assertNotIn(files[SIBLING_FILE], failed)
 
-    def test_a_second_entry_of_a_file_does_not_remove_the_stand_in_of_the_first(self):
-        # The same file two times and two workers: one worker makes the folder,
+    def test_a_second_file_with_the_same_stem_does_not_remove_the_stand_in_of_the_first(self):
+        # Two files with one stem and two workers: one worker makes the folder,
         # the other cannot and stops at once. The first one's test runs gcloud
         # after that, and must still get the stand-in.
-        failed, files, blocks = self._sweep([SLOW_TOLERANT_FILE, SLOW_TOLERANT_FILE], jobs=2)
-        self.assertIn(files[SLOW_TOLERANT_FILE], failed)
-        self.assertIn(GCLOUD_RECORD_HEADER, blocks[SLOW_TOLERANT_FILE])
-        self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", blocks[SLOW_TOLERANT_FILE])
+        with tempfile.TemporaryDirectory() as out:
+            files = []
+            for folder, name in SAME_STEM_PATHS:
+                os.mkdir(os.path.join(out, folder))
+                files.append(os.path.join(out, folder, name))
+                pathlib.Path(files[-1]).write_text(SLOW_TOLERANT_SOURCE)
+            self.assertEqual(1, len({file.replace("/", "_") for file in files}))
+            done, failed = sweep(files, 2, DISCOVER_MAKEFILE)
+            self.assertEqual(sorted(files), sorted((failed or "").split()), done.stdout + done.stderr)
+            block = _block(done.stdout, files[0])
+            self.assertIn(GCLOUD_RECORD_HEADER, block)
+            self.assertIn(f"gcloud {GCLOUD_FIXTURE_COMMAND} slow", block)
 
 
 if __name__ == "__main__":
