@@ -115,6 +115,12 @@ def grade_run(
         row["error"] = f"verification_status={v_status!r}"
         return row
 
+    parse_errors = record.get("verification_parse_errors") or []
+    if parse_errors:
+        detail = "; ".join(str(e) for e in parse_errors) if isinstance(parse_errors, list) else str(parse_errors)
+        row["error"] = f"verification_parse_errors: {detail}"
+        return row
+
     report = record.get("verification_report")
     if not isinstance(report, list) or not report:
         row["error"] = "empty verification_report"

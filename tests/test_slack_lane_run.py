@@ -157,6 +157,21 @@ class SlackLaneRunTest(unittest.TestCase):
                 },
                 [],
             ),
+            (
+                "verification-parse-errors",
+                {
+                    "folder": "case-a",
+                    "status": "success",
+                    "error": None,
+                    "errors": [],
+                    "verification_status": "evaluated",
+                    "verification_parse_errors": ["invalid mode: hold"],
+                    "verification_report": [
+                        {"name": "ok-check", "success": True, "status": "pass"},
+                    ],
+                },
+                [],
+            ),
         ]
         for label, rec, expected_failed in cases:
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
