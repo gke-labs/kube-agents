@@ -653,3 +653,25 @@ def test_question_marks_inside_choice_labels_still_split_all_options():
         "• Scale to 2 replicas?\n"
         "• Inspect https://x/logs?pod=web"
     )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            "*All pods (including *coredns*) are Running.* All 4 nodes report False.",
+            "**All pods (including *coredns*) are Running.** All 4 nodes report False.",
+        ),
+        (
+            "*Path /a/*b is healthy.* Checked now.",
+            "**Path /a/*b is healthy.** Checked now.",
+        ),
+        (
+            "*Use ``foo`bar`` here.* Done.",
+            "**Use ``foo`bar`` here.** Done.",
+        ),
+    ],
+)
+def test_slack_bold_lead_handles_inner_asterisks_and_double_backticks(text, expected):
+    post = {"ts": "1800000010.000100", "user": BOT, "text": text}
+    assert slack.card_post_text(post) == expected

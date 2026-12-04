@@ -79,9 +79,13 @@ _NON_CHOICE_ACTION_PREFIXES = ("kage.link.", "kage_board.", "kage.board.")
 # ignores any "?" appearing inside the choice labels themselves.
 _QUESTION_OPTION_BOUNDARY = re.compile(r"\?(?=[ \t]* • )")
 # A leading Slack mrkdwn bold span (*...*, single asterisks) on a delegated
-# card result, allowing inline code spans that may themselves contain "*":
+# card result, allowing single/double-backtick code spans and inner bare "*"
+# characters (such as *not* or /a/*b that toMrkdwn's mdBoldRE preserves):
 # Slack renders it bold, while Markdown verifiers (answer_first) expect **...**.
-_SLACK_BOLD_LEAD = re.compile(r"\A\*(?!\*|\s)((?:`[^`\n]+`|[^\n*`])+?(?<!\s))\*(?!\*)")
+_SLACK_BOLD_LEAD = re.compile(
+    r"\A\*(?!\*|\s)((?:``[^\n]+?``|`[^`\n]+`|\*(?![\s*\n])|[^\n*`])+?(?<!\s))"
+    r"\*(?=$|\n|\s|[.!?](?:\s|$)|[:\u2014\u2013]\s)"
+)
 # The trailing attribution appended to a question post's fallback text
 # (deploy/docker/patches/slack_ux_moments.py QUESTION_CARD_NOTE).
 _QUESTION_CARD_SUFFIX = re.compile(r"\s*\(Question from card [^)]+\.\)\s*$")

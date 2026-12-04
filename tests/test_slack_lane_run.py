@@ -345,6 +345,17 @@ class SlackLaneRunTest(unittest.TestCase):
                 "payments-api (OOMKilled • 64Mi). Which fix?\n• Scale to 2?\n• Inspect https://x/logs?pod=web",
             )
 
+            # Inner bare '*' (emphasis or glob) and double-backtick spans inside a Slack bold lead.
+            for raw_text, want in (
+                (
+                    "*All pods (including *coredns*) are Running.* Done.",
+                    "**All pods (including *coredns*) are Running.** Done.",
+                ),
+                ("*Path /a/*b is healthy.* Done.", "**Path /a/*b is healthy.** Done."),
+                ("*Use ``foo`bar`` here.* Done.", "**Use ``foo`bar`` here.** Done."),
+            ):
+                self.assertEqual(slack.card_post_text({"ts": "1.6", "user": "UBOT", "text": raw_text}), want)
+
 
 if __name__ == "__main__":
     unittest.main()
