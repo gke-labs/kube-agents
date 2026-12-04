@@ -2681,7 +2681,11 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask)
+		readSubject := terminalSubject
+		if terr != nil {
+			readSubject = ""
+		}
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, readSubject)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)
@@ -2719,12 +2723,13 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice. kids is each
+// readTask, and the subject its terminal arrived on, readSubject; nil and ""
+// when it found no events) is not read twice. kids is each
 // child link as its stream reads (ConversationState.Children), from the same
 // reads: empty when the chain minted no child, and nil only when taskID is
 // not a chain's root (a child or wake read as itself has no children of its
 // own here).
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool, kids []ChildState) {
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task, readSubject string) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
@@ -2739,12 +2744,12 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 	}
 	var frontTurns, childTurns []lib.Usage
 	for i, link := range links {
-		folded := readTask
+		folded, subject := readTask, readSubject
 		if link.ID != read {
-			t, _, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
+			t, s, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
 			switch {
 			case err == nil:
-				folded = t
+				folded, subject = t, s
 			case isTaskNotFound(err):
 				folded = nil
 			default:
@@ -2756,7 +2761,7 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 		if i > 0 && link.Role == taskRoleChild {
-			kids = append(kids, childStateOf(link, folded))
+			kids = append(kids, childStateOf(link, folded, subject))
 		}
 		if folded == nil {
 			continue
@@ -2777,13 +2782,21 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 }
 
 // childStateOf is a child link as its folded stream reads (ChildState):
-// folded nil is a stream with no events yet.
-func childStateOf(link TaskRef, folded *lib.Task) ChildState {
+// folded nil is a stream with no events yet. subject is the one its terminal
+// arrived on, which says whose word the end is, as the root's read says it
+// (TerminalSource).
+func childStateOf(link TaskRef, folded *lib.Task, subject string) ChildState {
 	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
 	if folded == nil {
 		return kid
 	}
 	kid.State, kid.Final = folded.State, folded.Final
+	if folded.Final {
+		kid.TerminalSource = TerminalFromExecutor
+		if lib.IsTaskSupervisorSubject(subject, link.Addressee, link.ID) {
+			kid.TerminalSource = TerminalFromSupervisor
+		}
+	}
 	if art := folded.Artifact(lib.ArtifactResult); art != nil {
 		kid.Result = joinTextParts(art.Parts)
 	}

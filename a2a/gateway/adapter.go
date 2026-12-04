@@ -902,7 +902,11 @@ type ConversationState struct {
 // and Unread reports that the stream could not be read, so nothing past
 // the record's TaskID and Addressee is known. Result is the result
 // artifact's text, Reason the terminal message's, and Question the ask of
-// a child paused input-required.
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject: an executor that died, a lease
+// that expired). A cancel the gateway sent writes neither, so a child stopped
+// by the gateway reads as ended only when its executor says so.
 type ChildState struct {
 	TaskID    string
 	Addressee string
@@ -912,6 +916,8 @@ type ChildState struct {
 	Result    string
 	Reason    string
 	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
 }
 
 // chainUsageKey marks a probe's context as asking for the chain read:
