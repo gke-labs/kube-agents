@@ -351,6 +351,7 @@ class SlackLaneRunTest(unittest.TestCase):
                     "*All pods (including *coredns*) are Running.* Done.",
                     "**All pods (including *coredns*) are Running.** Done.",
                 ),
+                ("*Note: *not* recommended.* More detail.", "**Note: *not* recommended.** More detail."),
                 ("*Path /a/*b is healthy.* Done.", "**Path /a/*b is healthy.** Done."),
                 ("*Use ``foo`bar`` here.* Done.", "**Use ``foo`bar`` here.** Done."),
             ):

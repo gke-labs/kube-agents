@@ -663,6 +663,10 @@ def test_question_marks_inside_choice_labels_still_split_all_options():
             "**All pods (including *coredns*) are Running.** All 4 nodes report False.",
         ),
         (
+            "*Note: *not* recommended.* More detail.",
+            "**Note: *not* recommended.** More detail.",
+        ),
+        (
             "*Path /a/*b is healthy.* Checked now.",
             "**Path /a/*b is healthy.** Checked now.",
         ),

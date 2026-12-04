@@ -83,7 +83,7 @@ _QUESTION_OPTION_BOUNDARY = re.compile(r"\?(?=[ \t]* • )")
 # characters (such as *not* or /a/*b that toMrkdwn's mdBoldRE preserves):
 # Slack renders it bold, while Markdown verifiers (answer_first) expect **...**.
 _SLACK_BOLD_LEAD = re.compile(
-    r"\A\*(?!\*|\s)((?:``[^\n]+?``|`[^`\n]+`|\*(?![\s*\n])|[^\n*`])+?(?<!\s))"
+    r"\A\*(?!\*|\s)((?:``[^\n]+?``|`[^`\n]+`|\*(?![\s*\n])[^\n*`]+?(?<!\s)\*|(?<=\S)\*(?![\s*\n])|[^\n*`])+?(?<!\s))"
     r"\*(?=$|\n|\s|[.!?](?:\s|$)|[:\u2014\u2013]\s)"
 )
 # The trailing attribution appended to a question post's fallback text
