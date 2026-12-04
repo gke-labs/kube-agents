@@ -738,6 +738,19 @@ class TestWriteSemantics(BrokerTestCase):
         self.err = err.getvalue()
         return result
 
+    def test_the_shells_audits_still_write_through_the_broker_and_only_the_retrospective_keeps_files(self):
+        # The shell sandbox: FLEET_AUDIT_REPORT_STORE=broker and no task
+        # credential (BrokerTestCase's environment). #7647 sends its audits'
+        # reports to the broker store; the retrospective's state records
+        # (#5619) are profile work's alone, so its state stays in its files.
+        import upgrade_retrospective
+
+        self.assertEqual("", os.environ[report_status.TASK_TOKEN_FILE_ENV])
+        self.assertTrue(self.write())
+        self.assertIn(("PUT", f"{PREFIX}/{AUDIT}/{KEY}/latest"), self.broker.calls("PUT"))
+        self.assertIsInstance(report_status.report_store(None), report_status.BrokerReportStore)
+        self.assertIsNone(upgrade_retrospective.broker_state())
+
     def test_the_ring_entry_then_latest_as_its_byte_copy(self):
         self.assertTrue(self.write())
         puts = [r for r in self.broker.requests if r["method"] == "PUT"]
