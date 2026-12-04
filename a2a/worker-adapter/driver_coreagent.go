@@ -46,6 +46,10 @@ type coreAgentDriver struct {
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
 	Instructions []string
+	// MaxTurns is the worker's turn budget, sent in each turn's envelope
+	// (WithMaxTurns): the harness refuses the model call past it. Zero is
+	// no cap.
+	MaxTurns int
 
 	conv *coreAgentConversations
 }
@@ -64,6 +68,11 @@ func newCoreAgentDriver() coreAgentDriver {
 
 // coreAgentErrorToken is a failed turn's reason token.
 const coreAgentErrorToken = "error_during_execution" // #nosec G101 -- a failure reason token, not a credential
+
+// coreAgentMaxTurnsToken is the reason token of a turn that used its turn
+// budget (coreagentwire.ReasonMaxTurns), the one the gateway words for the
+// person.
+const coreAgentMaxTurnsToken = "error_max_turns" // #nosec G101 -- a failure reason token, not a credential
 
 // coreAgentSkillName is the skill a load_skill call's input names, or ""
 // when the input names none as a string.
@@ -127,10 +136,20 @@ func WithInstructions(d Driver, lines []string) Driver {
 	return d
 }
 
+// WithMaxTurns is d carrying the worker's turn budget for every turn's
+// envelope, on a core-agent driver; any other driver is returned as it is.
+func WithMaxTurns(d Driver, n int) Driver {
+	if c, ok := d.(coreAgentDriver); ok {
+		c.MaxTurns = n
+		return c
+	}
+	return d
+}
+
 // EncodeUser is the turn's envelope: the message, the policy and MCP
 // servers, and the history of the conversation WithResume named.
 func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
-	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions}
+	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, MaxTurns: d.MaxTurns}
 	if d.conv != nil {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume
@@ -310,7 +329,11 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 			}
 		}
 		if ln.Failed {
-			ev.Failed, ev.Token = true, withDetail(coreAgentErrorToken, ln.Error)
+			token := coreAgentErrorToken
+			if ln.Reason == coreagentwire.ReasonMaxTurns {
+				token = coreAgentMaxTurnsToken
+			}
+			ev.Failed, ev.Token = true, withDetail(token, ln.Error)
 		}
 		return []Event{ev}, nil
 	}
