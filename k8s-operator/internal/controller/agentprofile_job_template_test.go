@@ -180,9 +180,9 @@ func TestTheJobTemplateInTheConfigIsThePolicysParam(t *testing.T) {
 	}
 	rendered := dispatchJobTemplates(agent, profiles, false, key.Public)
 	params := map[string]struct{ profile, tier string }{
-		dispatchJobTemplatePrefix + "tse":             {"tse", agentv1alpha1.AgentProfileTierUnattended},
-		dispatchJobTierTemplatePrefix + "tse.read":    {"tse", agentv1alpha1.AgentProfileTierRead},
-		dispatchJobTierTemplatePrefix + "reader.read": {"reader", agentv1alpha1.AgentProfileTierRead},
+		dispatchJobTemplatePrefix + "tse":                  {"tse", agentv1alpha1.AgentProfileTierUnattended},
+		dispatchJobTierTemplatePrefix + "tse.read":         {"tse", agentv1alpha1.AgentProfileTierRead},
+		dispatchJobTierTemplatePrefix + "reader.read":      {"reader", agentv1alpha1.AgentProfileTierRead},
 	}
 	var accounts []string
 	for name, want := range params {
@@ -854,12 +854,12 @@ func TestAProfileOutsideAutopilotsRatioIsFlagged(t *testing.T) {
 		p    agentv1alpha1.AgentProfile
 		flag bool
 	}{
-		"within (250m, 512Mi)":          {with("250m", "512Mi"), false},
-		"too much memory (250m, 4Gi)":   {with("250m", "4Gi"), true},
-		"too little memory (2, 1Gi)":    {with("2", "1Gi"), true},
-		"at the upper bound (1, 6.5Gi)": {with("1", "6656Mi"), false},
+		"within (250m, 512Mi)":           {with("250m", "512Mi"), false},
+		"too much memory (250m, 4Gi)":    {with("250m", "4Gi"), true},
+		"too little memory (2, 1Gi)":     {with("2", "1Gi"), true},
+		"at the upper bound (1, 6.5Gi)":  {with("1", "6656Mi"), false},
 		// Read only, its permit-carrying tasks still run as Jobs (#5646).
-		"read only (250m, 4Gi)":           {with("250m", "4Gi", agentv1alpha1.AgentProfileTierRead), true},
+		"read only (250m, 4Gi)": {with("250m", "4Gi", agentv1alpha1.AgentProfileTierRead), true},
 		"read only, within (250m, 512Mi)": {with("250m", "512Mi", agentv1alpha1.AgentProfileTierRead), false},
 	} {
 		if got := autopilotRatioProblem(&c.p) != ""; got != c.flag {
@@ -1384,23 +1384,5 @@ func TestTheJobTemplateCarriesTheTaskSigningKeyAndFollowsARotation(t *testing.T)
 	}
 	if rotatedHash == firstHash {
 		t.Errorf("the dispatch config's template hash stayed %s across the rotation, so the dispatcher keeps the old template", firstHash)
-	}
-}
-
-// A dispatch Job's pod runs one task, so the cluster autoscaler must not
-// evict it for a scale-down mid-task (#8135); a warm pool's long-lived pods
-// are left evictable (#4485).
-func TestAJobPodIsNotEvictedForScaleDownButAPoolPodIs(t *testing.T) {
-	agent := a2aTestAgent()
-	p := unattendedProfile(agent, "tse")
-	for _, tier := range []string{agentv1alpha1.AgentProfileTierUnattended, agentv1alpha1.AgentProfileTierRead} {
-		tmpl := buildProfileJobTemplateAt(agent, &p, tier, false, "")
-		if got := tmpl.Annotations[clusterAutoscalerSafeToEvictAnnotation]; got != "false" {
-			t.Errorf("the %s Job template's pod has %s=%q, want \"false\"", tier, clusterAutoscalerSafeToEvictAnnotation, got)
-		}
-	}
-	pool := buildProfilePool(agent, &p, agentv1alpha1.AgentProfileTierRead, agentProfileServiceAccountName(&p, agentv1alpha1.AgentProfileTierRead), false)
-	if _, has := pool.Spec.Template.Annotations[clusterAutoscalerSafeToEvictAnnotation]; has {
-		t.Errorf("the warm pool's pod carries %s; its pods are long-lived and would pin their nodes", clusterAutoscalerSafeToEvictAnnotation)
 	}
 }

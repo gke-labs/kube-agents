@@ -138,28 +138,14 @@ func buildProfileJobTemplateAt(agent *agentv1alpha1.PlatformAgent, p *agentv1alp
 	}
 	settleForPlatformMutation(&spec, p)
 	return &corev1.PodTemplateSpec{
-		ObjectMeta: metav1.ObjectMeta{
-			Labels: map[string]string{
-				a2aComponentLabel:     agentProfileWorkerComponent,
-				agentProfileNameLabel: p.Name,
-				agentProfileTierLabel: tier,
-			},
-			// A Job's pod runs one task and exits, so a node scale-down
-			// while it runs ends the task (worker-evicted) with nothing to
-			// retry it (#8135). The cluster autoscaler leaves the node be
-			// for the pod's life, which the Job's deadline bounds. The warm
-			// pools' pods are long-lived and don't carry it (#4485). The
-			// dispatcher copies the template as is, and the Job admission
-			// policy holds a Job to exactly its template's pod annotations.
-			Annotations: map[string]string{clusterAutoscalerSafeToEvictAnnotation: "false"},
-		},
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+			a2aComponentLabel:     agentProfileWorkerComponent,
+			agentProfileNameLabel: p.Name,
+			agentProfileTierLabel: tier,
+		}},
 		Spec: spec,
 	}
 }
-
-// clusterAutoscalerSafeToEvictAnnotation is the cluster autoscaler's
-// per-pod opt-out from scale-down eviction.
-const clusterAutoscalerSafeToEvictAnnotation = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 
 // Autopilot's defaults for a container's unset resources, which the Job
 // template sets itself to the same values.
