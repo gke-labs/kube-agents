@@ -678,7 +678,7 @@ REMOVE_RESULT_PREFIX = "remove-result: "
 
 
 def remove_profile_homes(ssh: list[str], remote_root: str, homes: list[str]) -> list[str]:
-    """Remove each deleted profile's home from the sandbox, in one remote call;
+    """Remove each deleted profile's home from the sandbox, in batches of HOMES_BATCH_SIZE;
     return the homes still there afterwards.
 
     Over the same SSH hop and account the skeleton push uses, so the sandbox
