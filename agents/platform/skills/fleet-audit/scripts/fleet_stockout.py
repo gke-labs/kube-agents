@@ -1099,6 +1099,7 @@ def is_non_production(name: str, labels: dict | None = None, namespace: str = ""
 Run = collector_run.Run
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
+LISTING_ARGV_KEY = collector_run.LISTING_ARGV_KEY
 run_and_gate = collector_run.run_and_gate
 region_of = collector_run.region_of
 region_quotas_argv = collector_run.region_quotas_argv
@@ -5495,7 +5496,7 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             not_applicable.append({"check": TPU_NAP_LIMIT_UNSET, "reason": TPU_NAP_NO_NAP_REASON})
         else:
             nap_limits = _nap_resource_limits_map(cluster.get("nap_resource_limits"))
-            listing_argv = cluster.get(collector_run.LISTING_ARGV_KEY)
+            listing_argv = cluster.get(LISTING_ARGV_KEY)
             cluster_limits_command = (
                 shlex.join(listing_argv)
                 if isinstance(listing_argv, list) and listing_argv
