@@ -1617,7 +1617,14 @@ not be silent about it.
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
   continued it, apart from the children; each absent when none of its turns published usage;
   each executor publishes a turn's before its terminal, so a read that shows the
-  root final carries all of it); plus the
+  root final carries all of it; and `children`, each child task the chain delegated, in the
+  order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
+  `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
+  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
+  the executor's as published, so what a child returned rather than what the room was shown, and
+  are bounded like an entry;
+  the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes
   session after it, which is how the harness finds the kanban cards a turn filed), the
@@ -3414,10 +3421,12 @@ up to five minutes old.
 shared channel or a group chat of the install's tenant can hold members of other tenants. An
 `allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
 nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
-personal chat, the adapter reads the sender's member record before it reads the activity as a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
 message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
 (Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
-for a thread and the activity's `from.id`. The broker returns the member's two ids and, when the
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
 record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
 to case; the tenant id stays in the broker, a record that names no tenant carries no flag
 (unknown is not another tenant), and an install with no tenant configured is refused the read. A

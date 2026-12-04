@@ -374,10 +374,11 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest packages (dispatch, worker-adapter)
-          # run 9-11+ minutes under -race on this runner. 20 minutes per package
-          # stays inside the job's 45-minute timeout (needed on cold Go cache)
-          # and leaves room for the suite to grow.
+          # told otherwise, and the slowest package, dispatch, runs close to that
+          # under -race on this runner: about 580 seconds on 2026-12-04, with
+          # gateway at about 370 and worker-adapter at about 320. 20 minutes
+          # per package stays inside the job's 45-minute timeout (needed on
+          # cold Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
 
       # The console page's own unit tests (a2a/web, vitest). They ran nowhere

@@ -80,7 +80,9 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   the core-agent driver carries the tool, the text, a failed flag and the call's id.
   Since row 2 was built, the event of the Claude Code driver carries the call's id and the error
   flag, and the adapter writes the log lines of [The per-tool record](#the-per-tool-record) for
-  the tool calls of a profile task. The adapter writes no file for a tool call.
+  the tool calls of a profile task. The adapter writes no audit log file for a tool call
+  (`core-agent-harness` writes only the per-task `active-skill` attribution file when a persona
+  skill loads).
 - The broker's records. An `/v1/exec` call leaves a start record and an outcome record, each
   with the task id and the credential's id in its principal and with no argument. An MCP relay
   call leaves two lines. A `/v1/vcs/` call that succeeds leaves a metric and the HTTP request

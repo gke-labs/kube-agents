@@ -78,6 +78,13 @@ type Task struct {
 	// detail]`), and a reader classifying a failed terminal needs it from
 	// the fold as much as from the live event.
 	FinalMessage *Message
+	// AskMessage is the question of the latest status-update, when that
+	// update left the task input-required and carried a message: the ask a
+	// paused task is waiting on. Nil once a later update moves the task on.
+	// input-required is not final, so FinalMessage never holds it, and a
+	// reader after the pause (the gateway's probe of a delegated child)
+	// would otherwise have the state without the question.
+	AskMessage *Message
 	// SubmittedMissing reports that the first event folded was not a
 	// `submitted` status-update — assertion 9's observation, the sibling of
 	// PostFinalDropped for assertion 10.
@@ -160,6 +167,10 @@ func FoldTask(taskID string, events []*Envelope) (*Task, error) {
 			task.StatusHistory = append(task.StatusHistory, s.Status.State)
 			if s.Final {
 				task.FinalMessage = s.Status.Message
+			}
+			task.AskMessage = nil
+			if s.Status.State == StateInputRequired {
+				task.AskMessage = s.Status.Message
 			}
 		case KindArtifactUpdate:
 			var a ArtifactUpdate

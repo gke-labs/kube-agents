@@ -155,6 +155,16 @@ type Options struct {
 	// as does a non-empty map without token-review in --auth-mode, each with an
 	// *AudienceCallersError. Empty leaves the server's audiences as the stock binary has them.
 	AudienceCallers map[string][]string
+	// ReloadableAudienceCallers adds TokenReview audiences whose admitted callers may change
+	// while the server runs: each request is checked against the set as it is then
+	// (tokenreview.CallerSet), so an embedder that reloads its callers from a file needs no
+	// restart. The audiences are fixed when the server starts, and are held to the same
+	// rules as AudienceCallers keys: one audience name each, none the server or
+	// AudienceCallers already accepts, and token-review in --auth-mode. A caller another
+	// audience admits is refused for a reloadable one on every request rather than at start,
+	// since the set can change. A nil set stops Run with an *AudienceCallersError; an empty
+	// one admits no one.
+	ReloadableAudienceCallers map[string]tokenreview.CallerSet
 	// CallerLimits is k8sapiproxy.Config.CallerLimits, for an embedder that limits some
 	// callers and not others; nil leaves the limits to --max-in-flight-per-caller and
 	// --max-long-running-per-caller, which the stock binary leaves off. The flags are the
@@ -421,9 +431,9 @@ func parseSessionAudienceCallers(sessionAud, sessionCallersRaw string) (map[stri
 }
 
 // AudienceCallersError is the error Run and NewHandler return when the server cannot apply
-// the embedder's Options.AudienceCallers: an entry is malformed, collides with an audience
-// or a caller the flags and the environment already configure, or --auth-mode has no
-// token-review. An embedder that fills the option from settings of its own finds it with
+// the embedder's Options.AudienceCallers or Options.ReloadableAudienceCallers: an entry is
+// malformed, collides with an audience or a caller the flags and the environment already
+// configure, or --auth-mode has no token-review. An embedder that fills the option from settings of its own finds it with
 // errors.As and names those settings to its operator.
 type AudienceCallersError struct {
 	// Reason is the error's text.
@@ -499,6 +509,34 @@ func mergeAudienceCallers(configured, embedder map[string][]string, ownAudience 
 	return merged, nil
 }
 
+// validateReloadableAudienceCallers checks the embedder's Options.ReloadableAudienceCallers
+// against configured, the audiences the environment and Options.AudienceCallers bind to
+// callers of their own, and ownAudience, --audience. Each key is one audience name the server
+// does not otherwise accept, with a set. Every error is an *AudienceCallersError.
+func validateReloadableAudienceCallers(reloadable map[string]tokenreview.CallerSet, configured map[string][]string, ownAudience string) error {
+	taken := make(map[string]string, len(configured)+1)
+	for _, aud := range splitList(ownAudience) {
+		taken[aud] = "--audience (or " + audienceEnv + ")"
+	}
+	for raw := range configured {
+		for _, aud := range splitList(raw) {
+			taken[aud] = "another audience's caller list"
+		}
+	}
+	for _, aud := range slices.Sorted(maps.Keys(reloadable)) {
+		if aud == "" || aud != strings.TrimSpace(aud) || strings.Contains(aud, listSeparator) {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is not one audience name: it is empty, padded with whitespace or holds a %q", aud, listSeparator)
+		}
+		if owner, ok := taken[aud]; ok {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is already configured by %s; an embedder's audience must be one the server does not otherwise accept", aud, owner)
+		}
+		if reloadable[aud] == nil {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q has no caller set", aud)
+		}
+	}
+	return nil
+}
+
 func buildHandler(
 	ctx context.Context,
 	cfg proxyConfig,
@@ -565,12 +603,16 @@ func buildHandler(
 			if err != nil {
 				return nil, err
 			}
+			if err := validateReloadableAudienceCallers(cfg.embedder.ReloadableAudienceCallers, audienceCallers, cfg.audience); err != nil {
+				return nil, err
+			}
 			reviewer, err := tokenreview.NewAuthenticator(tokenreview.Config{
-				Kubernetes:      inCluster,
-				Audience:        cfg.audience,
-				AllowedCallers:  callers,
-				AudienceCallers: audienceCallers,
-				Logger:          logger,
+				Kubernetes:                inCluster,
+				Audience:                  cfg.audience,
+				AllowedCallers:            callers,
+				AudienceCallers:           audienceCallers,
+				ReloadableAudienceCallers: cfg.embedder.ReloadableAudienceCallers,
+				Logger:                    logger,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize TokenReview authenticator: %w", err)
@@ -594,6 +636,9 @@ func buildHandler(
 			}
 			if len(cfg.embedder.AudienceCallers) > 0 {
 				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.AudienceCallers")
+			}
+			if len(cfg.embedder.ReloadableAudienceCallers) > 0 {
+				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.ReloadableAudienceCallers")
 			}
 			logger.Warn(
 				"caller authentication is disabled; isolate the listener at the network boundary",

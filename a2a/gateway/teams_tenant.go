@@ -86,14 +86,20 @@ type teamsSenderTenant struct {
 // checksSenderTenant reports whether a sender's own tenant is read: a tenant
 // is pinned, every user is allowed, the conversation is not a personal chat,
 // and the allowed-users list does not name the sender's Microsoft Entra
-// object id (aad). A personal chat is with one person of the activity's
-// tenant, which classify already holds to the install's; with a list and no
-// allow-all, the gateway refuses an unlisted sender; with no tenant pinned
-// there is nothing to compare with. A listed object id is the install's own
-// word for that person, of whatever tenant, as a "T…:U…" entry is on Slack
-// (admitGuest).
-func (a *TeamsAdapter) checksSenderTenant(kind, aad string) bool {
-	if a.tenantID == "" || kind == sessionKindDM {
+// object id (aad). A personal chat is one the activity types as personal
+// (kind) and whose id has the personal form too
+// (teamsPersonalConversationPrefix): a channel or a group chat's id typed
+// personal is read like any other. A personal chat is with one person of the
+// activity's tenant, which classify already holds to the install's; with a
+// list and no allow-all, the gateway refuses an unlisted sender; with no
+// tenant pinned there is nothing to compare with. A listed object id is the
+// install's own word for that person, of whatever tenant, as a "T…:U…" entry
+// is on Slack (admitGuest).
+func (a *TeamsAdapter) checksSenderTenant(conversation, kind, aad string) bool {
+	if a.tenantID == "" {
+		return false
+	}
+	if kind == sessionKindDM && strings.HasPrefix(conversation, teamsPersonalConversationPrefix) {
 		return false
 	}
 	a.mu.Lock()
@@ -117,12 +123,16 @@ func (a *TeamsAdapter) checksSenderTenant(kind, aad string) bool {
 // anything reads the activity as a turn, a press or a message action's click.
 func (a *TeamsAdapter) senderTenantRefused(act *teamsActivity, conversation, kind string, notify bool) string {
 	aad := strings.TrimSpace(act.From.AadObjectID)
-	if !a.checksSenderTenant(kind, aad) {
+	if !a.checksSenderTenant(conversation, kind, aad) {
 		return ""
 	}
 	// A channel thread has no members of its own: the channel is asked, and
-	// its threads share the answer (Roster).
-	convID, _, _ := strings.Cut(conversation, teamsThreadToken)
+	// its threads share the answer (Roster). The suffix is cut in any
+	// spelling, as teamsHasThreadToken reads it.
+	convID := conversation
+	if at := teamsThreadTokenIndex(conversation); at >= 0 {
+		convID = conversation[:at]
+	}
 	member := strings.TrimSpace(act.From.ID)
 	if member == "" {
 		member = strings.TrimSpace(act.From.AadObjectID)
