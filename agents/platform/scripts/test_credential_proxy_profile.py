@@ -973,6 +973,23 @@ class ProfileRouteTest(unittest.TestCase):
             status, body = self.post({"argv": ["git", "status"]})
         self.assert_refused(status, body, credential_proxy.RULE_CALLER_EXECUTABLE)
 
+    def test_a_task_does_not_reach_cluster_info_dump_past_an_empty_word_or_a_flag(self):
+        # kubectl drops an empty argument when it looks for the subcommand and
+        # reads past a flag it does not know, so each of these runs `dump`.
+        # The flag allowlist and the confinement pass an empty word, so for
+        # that one the read-only policy is the check that refuses.
+        for argv, rule_id in (
+            (["kubectl", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--output", "json"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "--output=json", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-o", "json", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "dump"], "kubernetes.read-only"),
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=VALID["token"])
+                self.assert_refused(status, body, rule_id)
+
 
 class ProfileRouteDenylistTest(ProfileRouteTest):
     """ProfileRouteTest with the shipped credential denylist installed.

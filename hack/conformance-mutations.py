@@ -2994,6 +2994,35 @@ Mutation(
         "refuses reads is one that gets switched off",
     ),
     Mutation(
+        "D15-empty-argument-read-as-the-second-word",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found a bare word (the subcommand).\n",
+         "        # Found a bare word (the subcommand).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "take any token that is not a flag as the second word, an empty "
+        "string included, as the walk did. cobra drops an empty argument "
+        "when it looks for the subcommand, so `cluster-info '' dump` reads "
+        "as a bare `cluster-info` with a positional and runs `dump`",
+    ),
+    Mutation(
+        "D15-empty-argument-read-as-the-verb",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found the first bare word (the verb).\n",
+         "        if not token:\n"
+         "            index += 1\n"
+         "            continue\n"
+         "        # Found the first bare word (the verb).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "skip an empty argument ahead of the verb, as cobra does, where the "
+        "walk refuses it. The reading is then cobra's, but the argv a "
+        "confinement or a log line rebuilds from it is not the one that was "
+        "judged: refuse the ambiguous form, do not normalise it",
+    ),
+    Mutation(
         "D15-help-flag-read-by-name",
         "agents/platform/scripts/cluster_metadata_scope.py",
         ("    return command_policy._gcloud_asks_for_help(argv)\n",

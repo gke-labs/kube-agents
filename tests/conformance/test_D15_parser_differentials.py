@@ -249,6 +249,39 @@ class TheCheckerAndTheExecutorSeeTheSameArgv(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(command_policy.evaluate(argv).allowed, argv)
 
+    def test_D15_an_empty_argument_is_not_a_verb_word(self) -> None:
+        """cobra drops an empty argument when it finds the command; a walk that keeps it reads another.
+
+        `kubectl cluster-info "" dump` ran `dump` on v1.36.7, and
+        `kubectl "" get pods` ran `get`: cobra's stripFlags does not count an
+        empty string as a word. The verb walk took it for one and read
+        `("cluster-info", "")`, a read with a positional. The broker accepts
+        an empty string in an argv, and a profile task's flag allowlist and
+        confinement pass one, so the policy is the check that has to refuse:
+        an empty element where a verb word could stand is unreadable.
+        """
+        for argv in (
+            ["kubectl", "cluster-info", "", "dump"],
+            ["kubectl", "cluster-info", "", "dump", "--all-namespaces"],
+            ["kubectl", "cluster-info", "", "dump", "--output", "json"],
+            ["kubectl", "", "cluster-info", "dump"],
+            ["kubectl", "cluster-info", "-n", "prod", "", "dump"],
+            ["kubectl", "get", "", "pods"],
+            ["kubectl", "", "get", "pods"],
+        ):
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id)
+        # An empty element that is a flag's value, or follows both words, is
+        # no verb word to kubectl either.
+        for argv in (
+            ["kubectl", "-n", "", "get", "pods"],
+            ["kubectl", "get", "pods", ""],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(command_policy.evaluate(argv).allowed, argv)
+
 
 class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
     """The exclusion checks and the policy gate both decide if an argv is a help query.

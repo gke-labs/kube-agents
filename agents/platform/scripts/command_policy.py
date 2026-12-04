@@ -1358,18 +1358,28 @@ def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] 
 def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None, int]:
     """The kubectl verb sequence, the offending unknown flag if any, and where the walk stopped.
 
-    Returns (verb, None) on success, or (None, flag_name) if the verb cannot be
-    read due to an unknown flag. None is a refusal rather than a shrug: an argv
-    whose verb cannot be found is an argv whose effect is unknown, and we deny it.
+    Returns (verb, None, stop) on success, or (None, flag_name, stop) if the
+    verb cannot be read due to an unknown flag. A None verb is a refusal rather
+    than a shrug: an argv whose verb cannot be found is an argv whose effect is
+    unknown, and we deny it.
+
+    An empty element where a verb word could stand also makes the verb
+    unreadable, (None, None, stop). cobra's stripFlags drops an empty argument
+    when it looks for the subcommand, so `cluster-info "" dump` ran `dump` and
+    `"" get pods` ran `get` on v1.36.7, while a walk that took the empty
+    string as a word read `("cluster-info", "")`. No command needs one there,
+    so it is refused, not skipped. An empty element that is a known flag's
+    value (`-n ""`) is that flag's value to both.
 
     This function applies the strict unknown-flag rule only to global flags
     (which come before the verb). Command-specific flags (which come after)
     cannot hide the verb, so we stop at the first one rather than skipping
     over it. This avoids false refusals for common commands like `kubectl logs -f`.
 
-    The third element is the index of the flag that stopped the search for a
-    second word, or len(argv) when nothing stopped it (a second word was read,
-    or the argv ended). A one-word verb with a stop inside the argv has a
+    The third element, stop, is the index of the flag that stopped the search
+    for a second word, or len(argv) when nothing stopped it (a second word was
+    read, or the argv ended); with a None verb it is the index of the token
+    that made it unreadable. A one-word verb with a stop inside the argv has a
     second word that is unknown, not absent: kubectl may still find one past
     the flag. `_kubectl_refused_subcommand` reads the rest for that reason.
     """
@@ -1389,6 +1399,8 @@ def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | N
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found the first bare word (the verb).
         word1 = token
         index += 1
@@ -1416,6 +1428,8 @@ def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | N
                 index += 1
             index += 1
             continue
+        if not token:
+            return None, None, index
         # Found a bare word (the subcommand).
         word2 = token
         return (word1, word2), None, len(argv)

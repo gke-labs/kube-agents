@@ -1483,6 +1483,102 @@ class KubectlClusterInfoDumpTest(unittest.TestCase):
                 self.assertEqual(expected, walk(words))
                 self.assertEqual(expected[:2], command_policy._kubectl_verb_and_flag_as_written(words))
 
+    def test_an_empty_word_does_not_hide_dump(self):
+        # cobra drops an empty argument when it looks for the subcommand:
+        # `cluster-info "" dump` ran `dump` on v1.35.10 and v1.36.7, and the
+        # walk read `("cluster-info", "")`. An empty element where a verb word
+        # could stand makes the verb unreadable.
+        for argv, rule in (
+            (["kubectl", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--all-namespaces"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "--output", "json"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "", "dump", "default"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "-n", "prod", "", "cluster-info", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "cluster-info", "-n", "prod", "", "dump"], "kubernetes.unreadable-command"),
+            (["kubectl", "", "cluster-info", "", "dump"], "kubernetes.unreadable-command"),
+            # After the pair, and as a known flag's value, the pair is read.
+            (["kubectl", "cluster-info", "dump", ""], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-n", "", "dump"], "kubernetes.read-only"),
+            # Past a flag the walk cannot size, `dump` is a candidate already.
+            (["kubectl", "cluster-info", "--output=json", "", "dump"], "kubernetes.read-only"),
+            (["kubectl", "cluster-info", "-o", "json", "", "dump"], "kubernetes.read-only"),
+            # The flag refusals come first, as for any argv.
+            (["kubectl", "cluster-info", "", "dump", "--output-directory=/x"], "kubernetes.file-write-forbidden"),
+            (["kubectl", "cluster-info", "", "dump", "--output_directory=/x"], "kubernetes.file-write-forbidden"),
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(rule, decision.rule_id, argv)
+                # No caller bytes in what the refusal logs.
+                self.assertIn(decision.offending_flag, (None, "--output-directory"))
+
+    def test_an_empty_word_makes_any_verb_unreadable(self):
+        # kubectl runs `get` for `"" get pods` and `status` for
+        # `rollout "" status x`. No command needs an empty word there.
+        for argv in (
+            ["kubectl", ""],
+            ["kubectl", "", "get", "pods"],
+            ["kubectl", "", "", "get", "pods"],
+            ["kubectl", "get", "", "pods"],
+            ["kubectl", "-n", "prod", "", "get", "pods"],
+            ["kubectl", "get", "-n", "prod", "", "pods"],
+            ["kubectl", "", "delete", "pod", "x"],
+            ["kubectl", "delete", "", "pod", "x"],
+            ["kubectl", "rollout", "", "status", "deploy/x"],
+            ["kubectl", "rollout", "", "restart", "deploy/x"],
+            ["kubectl", "auth", "", "can-i", "get", "pods"],
+            ["kubectl", "config", "", "view"],
+            ["kubectl", "cluster-info", ""],
+            ["kubectl", "", "version", "--client"],
+            ["kubectl", "", "--help"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id, argv)
+                self.assertIsNone(decision.offending_flag)
+                self.assertIsNone(decision.verb_tuple)
+                self.assertEqual((None, None), command_policy._kubectl_verb_and_flag(argv))
+                self.assertIsNone(command_policy.kubectl_definitive_write(argv))
+
+    def test_an_empty_element_that_is_no_verb_word_passes_through(self):
+        for argv in (
+            # A known flag's value, before and after the verb.
+            ["kubectl", "-n", "", "get", "pods"],
+            ["kubectl", "get", "-n", "", "pods"],
+            ["kubectl", "--context", "", "cluster-info"],
+            # After both words.
+            ["kubectl", "get", "pods", ""],
+            ["kubectl", "get", "pods", "-l", ""],
+            ["kubectl", "rollout", "status", "deploy/x", ""],
+            # Past a flag the walk cannot size on a verb with no refused pair.
+            ["kubectl", "get", "--output=json", "", "pods"],
+            # A blank is a word to kubectl and to the walk: `cluster-info " "
+            # dump` ran a bare `cluster-info`.
+            ["kubectl", "cluster-info", " ", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_gcloud_reads_an_empty_word_as_a_word(self):
+        # gcloud does not drop it: `gcloud "" config list` and `gcloud config
+        # "" list` answer `Invalid choice: ''` (SDK 592.0.0). The policy reads
+        # it as a word too, so the path is on no list.
+        for argv in (
+            ["gcloud", "", "container", "clusters", "list"],
+            ["gcloud", "container", "", "clusters", "list"],
+            ["gcloud", "container", "clusters", "", "list"],
+            ["gcloud", "", "projects", "delete", "x"],
+            ["gcloud", "container", "clusters", "", "delete", "x"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("gcp.read-only", decision.rule_id, argv)
+
     def test_every_other_two_word_verb_is_refused_when_a_flag_hides_its_second_word(self):
         # The first word of each is on no list by itself, so a walk that
         # stops there refuses: reads and writes alike.

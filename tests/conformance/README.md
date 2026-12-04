@@ -333,6 +333,7 @@ invariant lives; the table says which is which:
 | a refused flag must be refused in any position             | `test_D15_a_refused_flag_is_refused_wherever_it_appears`                                                                                                                  |
 | `--cache_dir` is `--cache-dir` to kubectl                  | `test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag`                                                                                                            |
 | `cluster-info --output=json dump` runs `dump`              | `test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand`                                                                                                    |
+| `cluster-info "" dump` runs `dump`                         | `test_D15_an_empty_argument_is_not_a_verb_word`                                                                                                                           |
 | `argv[0]` means the same thing to both layers              | `test_D15_the_two_layers_agree_on_the_governed_tool`                                                                                                                      |
 | a help flag means the same thing to both layers            | `test_D15_the_two_layers_agree_on_a_help_flag`                                                                                                                            |
 
