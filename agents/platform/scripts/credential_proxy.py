@@ -260,8 +260,10 @@ KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
 # kubectl's help flags. Ahead of the verb they make kubectl run its root
 # command, which does not know `--show-events`.
 KUBECTL_HELP_FLAGS = ("-h", "--help")
-# A describe that carries any of these before `--` runs as its caller wrote it.
-KUBECTL_DESCRIBE_AS_WRITTEN_FLAGS = (KUBECTL_SHOW_EVENTS_FLAG, *KUBECTL_HELP_FLAGS)
+# The values kubectl reads as true on a boolean flag (Go's strconv.ParseBool).
+# A help flag with any other value is not a help request: `--help=false` runs
+# the describe against the cluster.
+KUBECTL_TRUE_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True"})
 # After it every word is a name, whatever it looks like.
 KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
@@ -11301,8 +11303,9 @@ def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[s
       over a global flag and the value detached from it (`-n describe get
       pods` is a `get`). An argv whose verb cannot be read is returned as it
       came.
-    - Never when the caller asked for help (`-h`, `--help`) before a `--`
-      terminator. That parser reads `-h describe` as a describe, but kubectl
+    - Never when the caller asked for help (`-h`, `--help`, bare or with a
+      true value) before a `--` terminator. `--help=false` is not a help
+      request: kubectl runs the describe, so it gets the flag. That parser reads `-h describe` as a describe, but kubectl
       does not: its command lookup takes the word after a leading `-h` as the
       flag's value and runs the root command, where `--show-events` is an
       unknown flag and the help turns into an error. Help prints no Events
@@ -11331,7 +11334,10 @@ def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[s
     for argument in argv[1:]:
         if argument == KUBECTL_ARGS_TERMINATOR:
             break
-        if argument.partition("=")[0] in KUBECTL_DESCRIBE_AS_WRITTEN_FLAGS:
+        name, valued, value = argument.partition("=")
+        if name == KUBECTL_SHOW_EVENTS_FLAG:
+            return command
+        if name in KUBECTL_HELP_FLAGS and (not valued or value in KUBECTL_TRUE_VALUES):
             return command
     return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
 

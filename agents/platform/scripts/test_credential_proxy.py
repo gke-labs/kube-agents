@@ -8910,6 +8910,19 @@ class CommandExecutorTest(unittest.TestCase):
         argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "--", "-h"])
         self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
 
+    def test_a_help_flag_with_a_false_value_is_not_a_help_request(self):
+        # kubectl reads `--help=false` as help off and runs the describe against
+        # the cluster, so the describe still needs its Events.
+        executor = self.fake_kubectl(self.executor())
+        for flag in ("--help=false", "--help=0", "--help=f", "--help=False", "-h=false", "--help=no", "--help="):
+            with self.subTest(flag=flag):
+                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
+                self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
+        for flag in ("--help=true", "--help=1", "--help=t", "--help=T", "--help=TRUE", "--help=True"):
+            with self.subTest(flag=flag):
+                argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "-n", "demo", flag])
+                self.assertNotIn(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv)
+
     def describe_target(self):
         return credential_proxy_client.ClusterTarget(project="demo-project", location="us-central1", cluster="cluster-a")
 
