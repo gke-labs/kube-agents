@@ -520,7 +520,7 @@ policy therefore judges a kubectl argument vector twice: with each long flag's
 name in that spelling, and as written. A refusal of either reading refuses the
 command, so a refused flag is refused in both spellings, and an underscore
 spelling is allowed nowhere that it was refused before. Only the name before the
-first `=` is read this way; values and bare words are not. The command runs with
+first `=` is read this way; the value after the `=` and bare words are not. The command runs with
 the argument vector the caller sent. gcloud has no such alias and its flag names
 are read as written.
 

@@ -343,6 +343,12 @@ that enforces rather than parsing — the split broker verifying its caller with
 a TokenReview instead of comparing a secret is the model. Where we must parse,
 refuse the ambiguous form rather than normalising it.
 
+One differential is read both ways and not refused outright: kubectl reads an
+underscore in a long flag name as a hyphen, and refusing every underscore
+spelling would refuse spellings of allowed flags that kubectl accepts. The
+policy judges kubectl's reading and the argument vector as written, and a
+refusal of either refuses the command, so no reading is trusted alone.
+
 ## Mutation results
 
 Every assertion here is verified by deleting or weakening the control it tests
