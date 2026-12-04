@@ -4547,14 +4547,16 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
-// agentClusterRBACName reports whether name is one of agent's cluster-scoped
-// RBAC objects: every name the operator has given one, current or legacy, is
-// kubeagents:<role>:<namespace>:<name> (minimal, tokenreview, viewer,
-// explorer). The legacy sweeps select candidates by the instance label, which
-// cannot tell agents apart on its own: it is namespace + "-" + name, cut at 63
-// characters, so namespace team with agent a-x and namespace team-a with agent
-// x share one. A namespace or a name cannot hold a colon, so the suffix can.
-func agentClusterRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
+// agentRBACName reports whether name is one of agent's kubeagents-named RBAC
+// objects: every such name the operator has given one, current or legacy, is
+// kubeagents:<role>:<namespace>:<name> (cluster-scoped minimal, tokenreview,
+// viewer, explorer; namespaced local and leader). The sweeps select candidates
+// by something several agents can share: the instance label is namespace + "-"
+// + name, cut at 63 characters, so namespace team with agent a-x and namespace
+// team-a with agent x share one; and two agents in one namespace can bind the
+// same ServiceAccount. A namespace or a name cannot hold a colon, so the
+// suffix can tell them apart.
+func agentRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
 	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
 }
 
@@ -4597,7 +4599,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		}
 	}
 
-	// The instance label is not unique to an agent (agentClusterRBACName), so
+	// The instance label is not unique to an agent (agentRBACName), so
 	// what these two sweeps select by it is deleted only under this agent's name.
 	instLabel := instanceLabel(agent.Namespace, agent.Name)
 	var legacyLabeledCRBs rbacv1.ClusterRoleBindingList
@@ -4612,7 +4614,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (crb.Name == minimalBindingName || crb.Name == tokenReviewName) {
 			continue
 		}
-		if agentClusterRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
+		if agentRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, crb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy ClusterRoleBinding %s: %w", crb.Name, err)
 			}
@@ -4632,14 +4634,17 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (cr.Name == fmt.Sprintf("kubeagents:minimal:%s:%s", agent.Namespace, agent.Name) || cr.Name == tokenReviewName) {
 			continue
 		}
-		if agentClusterRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
+		if agentRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, cr)); err != nil {
 				return fmt.Errorf("failed to delete legacy ClusterRole %s: %w", cr.Name, err)
 			}
 		}
 	}
 
-	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection)
+	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection).
+	// The subject alone does not name one agent: two agents in a namespace can bind
+	// the same ServiceAccount (spec.security.serviceAccountName), so a binding is
+	// this agent's only under its name as well (agentRBACName).
 	var existingRoleBindings rbacv1.RoleBindingList
 	if err := r.List(ctx, &existingRoleBindings, client.InNamespace(agent.Namespace)); err != nil {
 		return fmt.Errorf("failed to list RoleBindings in namespace %s: %w", agent.Namespace, err)
@@ -4663,7 +4668,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 				break
 			}
 		}
-		if isTargetSA && (strings.HasPrefix(rb.Name, "kubeagents:") || strings.HasPrefix(rb.Name, "kubeagents-")) && rb.DeletionTimestamp.IsZero() {
+		if isTargetSA && agentRBACName(rb.Name, agent) && rb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, rb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy RoleBinding %s: %w", rb.Name, err)
 			}
