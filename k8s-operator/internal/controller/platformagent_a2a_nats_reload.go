@@ -152,7 +152,7 @@ var a2aBusVarzClient = &http.Client{
 }
 
 // a2aBusVarzMaxBytes caps one /varz read, as a2aBusJszMaxBytes does /jsz: the
-// fields the reload reads are a few hundred bytes.
+// whole answer is a few kilobytes.
 const a2aBusVarzMaxBytes = 1 << 20
 
 func a2aNATSReloaderImage() string {
@@ -804,7 +804,7 @@ func (r *PlatformAgentReconciler) a2aBusVarz(ctx context.Context, agent *agentv1
 	return varz, nil
 }
 
-// a2aBusReadVarz is the HTTP read behind a2aBusVarz.
+// a2aBusReadVarz is the HTTP read behind a2aBusVarz and a2aBusRunningVersionOf.
 func a2aBusReadVarz(ctx context.Context, pod *corev1.Pod) (a2aBusVarz, error) {
 	if pod.Status.PodIP == "" {
 		return a2aBusVarz{}, fmt.Errorf("A2A bus pod %s has no IP yet", pod.Name)

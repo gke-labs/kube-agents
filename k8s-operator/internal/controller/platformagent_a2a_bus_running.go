@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -83,10 +82,11 @@ func (r *PlatformAgentReconciler) a2aBusRunningVersionOf(ctx context.Context, ag
 		return out
 	}
 	out.Reported = varz.Version
-	// A pre-release or build suffix isn't the release it names: 2.12.0-RC.1
-	// is not 2.12.0, so it has no version here.
+	// Only the plain form a release reports counts. A pre-release or build
+	// suffix isn't the release it names (2.12.0-RC.1 is not 2.12.0), and a
+	// v prefix or a leading zero is no string nats-server sends.
 	v, ok := parseA2ABusServerVersion(varz.Version)
-	if !ok || strings.ContainsAny(varz.Version, "-+") {
+	if !ok || varz.Version != v.String() {
 		out.Err = fmt.Errorf("A2A bus pod %s reports version %q, not a full server version", pod.Name, varz.Version)
 		return out
 	}

@@ -790,8 +790,10 @@ type PlatformAgentReconciler struct {
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
-	// busVarz stands in for reading a bus server's /varz (a2aBusVarz), in
-	// tests; it wins over busConfigLoadTime, which answers a fixed start.
+	// busVarz stands in for reading a bus server's /varz, in tests: for a
+	// reload (a2aBusVarz), where it wins over busConfigLoadTime, which
+	// answers a fixed start, and for the version read
+	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client

@@ -26,6 +26,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -129,6 +131,34 @@ func TestTheRunningVersionReadAsksOnlyTheStatefulSetsPods(t *testing.T) {
 	}
 }
 
+// A pod at an ordinal's name that this StatefulSet doesn't control, with no
+// owner or another one, is no server of this bus: its ordinal is Down and it
+// is never asked.
+func TestTheRunningVersionReadSkipsAPodThisStatefulSetDoesNotControl(t *testing.T) {
+	for name, owners := range map[string][]metav1.OwnerReference{
+		"no owner":      nil,
+		"another owner": {{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "test-agent-a2a-nats", UID: "other-uid", Controller: ptr.To(true)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, asked := runningRig(t, map[string]string{metaN0: "2.11.17", metaN1: "2.11.17", metaN2: "9.9.9"}, func(objs []client.Object) []client.Object {
+				for _, o := range objs {
+					if pod, ok := o.(*corev1.Pod); ok && pod.Name == metaN2 {
+						pod.OwnerReferences = owners
+					}
+				}
+				return objs
+			})
+			got := m.runningVersions()
+			if len(got) != 3 || !got[2].Down || got[2].Version != (a2aBusServerVersion{}) {
+				t.Errorf("%s read as %+v; want Down with no version", metaN2, got[2])
+			}
+			if slices.Contains(*asked, metaN2) {
+				t.Errorf("asked %v; the uncontrolled pod must not be", *asked)
+			}
+		})
+	}
+}
+
 // An answer under another server's name is no answer: an address reused by
 // another pod mustn't speak for this one.
 func TestARunningVersionAnswerFromAnotherServerIsNoAnswer(t *testing.T) {
@@ -174,6 +204,9 @@ func TestARunningVersionMustBeAFullRelease(t *testing.T) {
 		"2.12.0-RC.1": "",
 		"2.12.0+abc":  "",
 		"2.x.1":       "",
+		"v2.12.0":     "",
+		"2.012.0":     "",
+		" 2.12.0":     "",
 	} {
 		t.Run(reported, func(t *testing.T) {
 			m, _ := runningRig(t, map[string]string{metaN0: reported}, nil)
@@ -212,7 +245,8 @@ func TestTheVarzReadAt(t *testing.T) {
 			http.Redirect(w, r, elsewhere.URL+"/varz", http.StatusFound)
 		}},
 		"not 200": {handler: func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "nope", http.StatusServiceUnavailable)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"server_name":"` + metaN0 + `","version":"2.11.17"}`))
 		}},
 		"over the cap": {handler: func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(`{"server_name":"` + metaN0 + `","version":"2.11.17","pad":"` + strings.Repeat("x", a2aBusVarzMaxBytes) + `"}`))
