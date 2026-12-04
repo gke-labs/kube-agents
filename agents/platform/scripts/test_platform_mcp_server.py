@@ -697,8 +697,13 @@ class TestAuditLogSearcher(unittest.TestCase):
         mock_response.stdout = "[]"
         mock_run.return_value = mock_response
         audit_log_searcher("my-project", "prod-timestamp-authority", "us-central1")
-        args, _ = mock_run.call_args
-        self.assertTrue(args[0][3].startswith('timestamp>="'), args[0][3])
+        issued = mock_run.call_args[0][0][3]
+        with patch('platform_mcp_server.with_time_bound', side_effect=lambda text, _window: text):
+            audit_log_searcher("my-project", "prod-timestamp-authority", "us-central1")
+        unbounded = mock_run.call_args[0][0][3]
+        bound, joined, rest = issued.partition('" AND ')
+        self.assertTrue(bound.startswith('timestamp>="'), issued)
+        self.assertEqual(joined + rest, f'" AND ({unbounded})')
 
     @patch('platform_mcp_server.get_project_id')
     @patch('platform_mcp_server.subprocess.run')
