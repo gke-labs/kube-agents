@@ -251,7 +251,9 @@ A dispatched profile worker renders with its own relay, not `mcp-remote`:
 each broker server becomes `worker-adapter mcp-relay <broker>/v1/mcp/<server>`
 (`a2a/worker-adapter/mcprelay.go`). It sends each message to the credential
 broker with the pod's projected ServiceAccount token and, when the task has
-one, its task credential, both read from their files on every request. It
+one, its task credential, both read from their files on every request, and
+reads `CREDENTIAL_PROXY_ACTIVE_SKILL_FILE` per request to append active-skill
+attribution tokens to `User-Agent`. It
 refuses any URL outside the broker's own `/v1/mcp/` route and follows no
 redirect. That is defence in depth: what keeps the credentials in the pod is
 the profile namespace's NetworkPolicy, which lets a worker reach only DNS, the
