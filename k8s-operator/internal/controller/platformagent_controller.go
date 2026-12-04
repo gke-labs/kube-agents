@@ -2029,10 +2029,10 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// It is cluster-scoped, so it carries no owner reference — the garbage
 		// collector treats a cluster-scoped object owned by a namespaced one as
 		// an orphan and deletes it immediately, which is worse than leaking it.
-		// cleanupAgentRBAC's two label sweeps do not reach it either: the first
+		// cleanupAgentRBAC's label sweeps do not reach it either: the first
 		// selects agent-name/agent-namespace labels that commonLabels does not
-		// set, the second selects part-of=kube-agents which a2aLabels overrides
-		// to a2a-next, and both then require a kubeagents-prefixed name.
+		// set, and the instance-label sweeps select part-of=kube-agents, which
+		// a2aLabels overrides to a2a-next.
 		//
 		// Left behind, it is a standing grant of tokenreviews/create and
 		// subjectaccessreviews/create to a ServiceAccount name in a namespace,
@@ -4547,9 +4547,6 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
-// cleanupAgentRBAC dynamically purges un-wanted or all RBAC resources for a PlatformAgent.
-// When deleteAll is true (called during finalization), all RBAC resources are deleted.
-// When deleteAll is false (called during reconcile), active canonical bindings (minimal, local, leader) are preserved.
 // agentClusterRBACName reports whether name is one of agent's cluster-scoped
 // RBAC objects: every name the operator has given one, current or legacy, is
 // kubeagents:<role>:<namespace>:<name> (minimal, tokenreview, viewer,
@@ -4561,6 +4558,9 @@ func agentClusterRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool 
 	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
 }
 
+// cleanupAgentRBAC dynamically purges un-wanted or all RBAC resources for a PlatformAgent.
+// When deleteAll is true (called during finalization), all RBAC resources are deleted.
+// When deleteAll is false (called during reconcile), active canonical bindings (minimal, local, leader) are preserved.
 func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *agentv1alpha1.PlatformAgent, deleteAll bool) error {
 	saName := agent.Name
 	if agent.Spec.Security != nil && agent.Spec.Security.ServiceAccountName != "" {
