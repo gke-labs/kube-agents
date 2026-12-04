@@ -8361,9 +8361,11 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
                 "config": {"machineType": "ct5lp-hightpu-4t", "labels": {fs.COMPUTE_CLASS_LABEL: "other"}},
             },
             {
-                "name": "dead-static-tpu",
-                "initialNodeCount": 0,
-                "config": {"machineType": "ct5lp-hightpu-4t"},
+                # Resized-to-zero static pool still carries creation-time initialNodeCount=1;
+                # without autoscaling or live nodes it must NOT suppress §3.17.
+                "name": "resized-to-zero-static-tpu",
+                "initialNodeCount": 1,
+                "config": {"machineType": "ct4p-hightpu-4t"},
             },
             {
                 "name": "v5e-single-host",
@@ -8383,6 +8385,14 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
             },
         ]
         pool_caps = fs._existing_tpu_pools(pools, [], {})
+        # Resized-to-zero static pool (initialNodeCount=1, 0 live nodes, autoscaling off) does NOT cover tpu-v4-podslice.
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("v4-direct", tpu_type="tpu-v4-podslice", topology="2x2x1", tpu_qty="4"),
+                {},
+                existing_tpu_pools=pool_caps,
+            )
+        )
         # Single-host ct5lp-hightpu-4t covers 2x2 and untopologied 4-chip requests, but NOT 2x4.
         self.assertIsNone(
             fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(topology="2x2"), {}, existing_tpu_pools=pool_caps)
@@ -8393,10 +8403,15 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertIsNotNone(
             fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(topology="2x4"), {}, existing_tpu_pools=pool_caps)
         )
-        # Multi-host v6e 2x4 pool covers 2x4, but NOT a single-host untopologied v6e request.
+        # Multi-host v6e 2x4 (4 chips/node) covers 4-chip 2x4, but NOT an 8-chip single-host 2x4 pod or untopologied pod.
         self.assertIsNone(
             fs.check_tpu_nap_limit_unset_workload(
-                self._tpu_workload(tpu_type="tpu-v6e-slice", topology="2x4"), {}, existing_tpu_pools=pool_caps
+                self._tpu_workload(tpu_type="tpu-v6e-slice", topology="2x4", tpu_qty="4"), {}, existing_tpu_pools=pool_caps
+            )
+        )
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload(tpu_type="tpu-v6e-slice", topology="2x4", tpu_qty="8"), {}, existing_tpu_pools=pool_caps
             )
         )
         self.assertIsNotNone(
@@ -8410,6 +8425,98 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
                 self._tpu_workload(tpu_type="tpu-v3-device", topology="2x2", tpu_qty="4"),
                 {},
                 existing_tpu_pools=pool_caps,
+            )
+        )
+
+    def test_existing_tpu_pools_respect_custom_taints_and_booting_multihost_nodes(self):
+        # GKE's default google.com/tpu=present:NoSchedule taint is auto-tolerated on TPU pods,
+        # while a custom NoSchedule taint blocks untolerating TPU workloads.
+        tainted_pools = [
+            {
+                "name": "team-a-tpu",
+                "autoscaling": {"enabled": True},
+                "config": {
+                    "machineType": "ct5lp-hightpu-4t",
+                    "taints": [
+                        {"key": "google.com/tpu", "value": "present", "effect": "NO_SCHEDULE"},
+                        {"key": "dedicated", "value": "team-a", "effect": "NO_SCHEDULE"},
+                        {"key": "soft", "value": "pref", "effect": "PREFER_NO_SCHEDULE"},
+                    ],
+                },
+            },
+            {
+                "name": "default-taint-only",
+                "autoscaling": {"enabled": True},
+                "config": {
+                    "machineType": "ct4p-hightpu-4t",
+                    "taints": [{"key": "google.com/tpu", "value": "present", "effect": "NO_SCHEDULE"}],
+                },
+            },
+        ]
+        caps = fs._existing_tpu_pools(tainted_pools, [], {})
+        # Untolerating workload is NOT covered by team-a-tpu.
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(), {}, existing_tpu_pools=caps)
+        )
+        # Tolerating workload IS covered by team-a-tpu.
+        tolerating = self._tpu_workload()
+        tolerating["spec"]["template"]["spec"]["tolerations"] = [
+            {"key": "dedicated", "operator": "Equal", "value": "team-a", "effect": "NoSchedule"}
+        ]
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(tolerating, {}, existing_tpu_pools=caps))
+        # Default google.com/tpu=present:NoSchedule alone still covers an untolerating TPU workload.
+        self.assertIsNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("v4", tpu_type="tpu-v4-podslice", topology="2x2x1", tpu_qty="4"),
+                {},
+                existing_tpu_pools=caps,
+            )
+        )
+
+        # Static live node carrying a manual custom taint + transient node condition taint:
+        # condition taint is ignored, manual custom taint blocks untolerating workloads even when pool config is untainted.
+        static_pool = [{"name": "static-tpu", "config": {"machineType": "ct5lp-hightpu-4t"}}]
+        tainted_node = {
+            "metadata": {
+                "name": "tpu-node-1",
+                "labels": {
+                    fs.NODEPOOL_LABEL: "static-tpu",
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v5-lite-podslice",
+                    fs.TPU_TOPOLOGY_LABEL: "2x2",
+                },
+            },
+            "spec": {
+                "taints": [
+                    "not-a-dict",
+                    {"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"},
+                    {"key": "dedicated", "value": "team-b", "effect": "NoSchedule"},
+                ]
+            },
+            "status": {"capacity": {"google.com/tpu": "4"}},
+        }
+        static_caps = fs._existing_tpu_pools(static_pool, [tainted_node], {"static-tpu": 1})
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(self._tpu_workload(), {}, existing_tpu_pools=static_caps)
+        )
+
+        # Booting live multi-host 4x4 TPU node without status.capacity["google.com/tpu"]
+        # must NOT match an untopologied single-host 4-chip workload.
+        booting_multihost_node = {
+            "metadata": {
+                "name": "booting-v6e",
+                "labels": {
+                    fs.TPU_ACCELERATOR_LABEL: "tpu-v6e-slice",
+                    fs.TPU_TOPOLOGY_LABEL: "4x4",
+                },
+            },
+            "status": {},
+        }
+        boot_caps = fs._existing_tpu_pools([], [booting_multihost_node], {})
+        self.assertIsNotNone(
+            fs.check_tpu_nap_limit_unset_workload(
+                self._tpu_workload("v6e-single", tpu_type="tpu-v6e-slice", topology="", tpu_qty="4"),
+                {},
+                existing_tpu_pools=boot_caps,
             )
         )
 
@@ -8553,7 +8660,11 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertNotIn(fs.TPU_NAP_LIMIT_UNSET, audit_report.UNNAMESPACED_CHECKS)
         sop = (Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md").read_text(encoding="utf-8")
         self.assertIn(f"(`{fs.TPU_NAP_LIMIT_UNSET}`)", sop)
-        self.assertIn(f'"{fs.IMPACT[fs.TPU_NAP_LIMIT_UNSET]}"', sop)
+        section = sop.split(f"(`{fs.TPU_NAP_LIMIT_UNSET}`)")[1].split("\n### ")[0]
+        self.assertIn(f'"{fs.IMPACT[fs.TPU_NAP_LIMIT_UNSET]}"', section)
+        self.assertIn(audit_report.CHECK_PHRASES[fs.TPU_NAP_LIMIT_UNSET].format(object="<object>"), section)
+        self.assertIn("--autoprovisioning-config-file", section)
+        self.assertNotIn("--autoprovisioning-resource-limits", section)
 
 
 if __name__ == "__main__":

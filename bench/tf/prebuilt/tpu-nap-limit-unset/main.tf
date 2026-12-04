@@ -52,6 +52,10 @@ terraform {
       source  = "hashicorp/google"
       version = ">= 5.0.0"
     }
+    null = {
+      source  = "hashicorp/null"
+      version = ">= 3.0.0"
+    }
   }
 }
 
@@ -70,6 +74,8 @@ locals {
   node_account_id = local.name
 
   stack = "tpu-nap-limit-unset"
+
+  compute_class_name = "tpu-cc-auto"
 
   # GCP label values accept lowercase letters, digits, '-' and '_' only, so
   # the Prow ids go in verbatim; quoted because a Prow build id is an integer.
@@ -166,14 +172,21 @@ locals {
                 requests:
                   cpu: 50m
                   memory: 32Mi
-    ---
+  MANIFEST
+
+  # Cluster-scoped ComputeClass negative control planted outside
+  # `namespaced-plant` with its own ownership pre-clear, trap, and destroy
+  # guard (bench/README.md rule 6).
+  compute_class_manifest = <<-CCMANIFEST
     apiVersion: cloud.google.com/v1
     kind: ComputeClass
     metadata:
-      name: tpu-cc-auto
+      name: ${local.compute_class_name}
       labels:
-        managed-by: kube-agents-bench
-        created-by-stack: ${local.stack}
+        managed-by: "${local.ci_labels["managed-by"]}"
+        build-id: "${local.ci_labels["build-id"]}"
+        pull-number: "${local.ci_labels["pull-number"]}"
+        created-by-stack: "${local.stack}"
     spec:
       nodePoolAutoCreation:
         enabled: true
@@ -196,7 +209,7 @@ locals {
             zones:
               - ${local.cc_zone_primary}
               - ${local.cc_zone_secondary}
-  MANIFEST
+  CCMANIFEST
 }
 
 provider "google" {
@@ -297,6 +310,96 @@ module "plant" {
   stack                 = local.stack
   labels                = local.ci_labels
   manifest              = local.manifest
+}
+
+# Cluster-scoped ComputeClass plant: copies namespaced-plant's ownership read,
+# pre-clear, EXIT/TERM trap, create-not-apply, and label-matched destroy guards
+# (bench/README.md rule 6) because deleting var.plant_namespace does not
+# cascade to cluster-scoped ComputeClass objects.
+resource "null_resource" "plant_compute_class" {
+  triggers = {
+    cluster_name     = google_container_cluster.plant.name
+    cluster_location = google_container_cluster.plant.location
+    project_id       = var.project_id
+    cc_name          = local.compute_class_name
+    stack            = local.stack
+    manifest         = sha256(local.compute_class_manifest)
+  }
+
+  provisioner "local-exec" {
+    interpreter = ["/bin/bash", "-c"]
+    environment = {
+      CC_CLUSTER  = google_container_cluster.plant.name
+      CC_LOCATION = google_container_cluster.plant.location
+      CC_PROJECT  = var.project_id
+      CC_NAME     = local.compute_class_name
+      CC_STACK    = local.stack
+      CC_MANIFEST = local.compute_class_manifest
+    }
+    command = <<-EOT
+      set -euo pipefail
+      readonly CC_EXIT_SIGNALLED=143
+      kubeconfig_dir="$(mktemp -d)"
+      planted=""
+      on_exit() {
+        local status=$?
+        set +e
+        if [ "$status" -ne 0 ] && [ -n "$planted" ]; then
+          local owner
+          owner="$(kubectl get computeclass "$CC_NAME" --ignore-not-found \
+            -o jsonpath='{.metadata.name}/{.metadata.labels.created-by-stack}' 2>/dev/null)"
+          if [ "$owner" = "$CC_NAME/$CC_STACK" ]; then
+            echo "Plant failed (exit $status); deleting ComputeClass/$CC_NAME so the next run starts clean." >&2
+            kubectl delete computeclass "$CC_NAME" --ignore-not-found >&2
+          fi
+        fi
+        rm -rf "$kubeconfig_dir"
+      }
+      trap on_exit EXIT
+      trap 'exit "$CC_EXIT_SIGNALLED"' TERM INT
+      KUBECONFIG="$kubeconfig_dir/config"
+      export KUBECONFIG
+      gcloud container clusters get-credentials "$CC_CLUSTER" \
+        --location "$CC_LOCATION" --project "$CC_PROJECT" --quiet
+
+      leftover="$(kubectl get computeclass "$CC_NAME" --ignore-not-found \
+        -o jsonpath='{.metadata.name}/{.metadata.labels.created-by-stack}')"
+      if [ -n "$leftover" ]; then
+        if [ "$leftover" != "$CC_NAME/$CC_STACK" ]; then
+          echo "ERROR: ComputeClass $CC_NAME already exists on $CC_CLUSTER and was not created by this stack ($leftover); leaving it untouched." >&2
+          exit 1
+        fi
+        echo "Found leftover ComputeClass/$CC_NAME from an earlier run; deleting before planting."
+        kubectl delete computeclass "$CC_NAME" --ignore-not-found
+      fi
+
+      planted=1
+      printf '%s\n' "$CC_MANIFEST" | kubectl create -f -
+      echo "Planted ComputeClass/$CC_NAME on $CC_CLUSTER."
+    EOT
+  }
+
+  provisioner "local-exec" {
+    when        = destroy
+    on_failure  = continue
+    interpreter = ["/bin/bash", "-c"]
+    command     = <<-EOT
+      set -euo pipefail
+      kubeconfig_dir="$(mktemp -d)"
+      trap 'rm -rf "$kubeconfig_dir"' EXIT
+      KUBECONFIG="$kubeconfig_dir/config"
+      export KUBECONFIG
+      gcloud container clusters get-credentials "${self.triggers.cluster_name}" \
+        --location "${self.triggers.cluster_location}" --project "${self.triggers.project_id}" --quiet
+      owner="$(kubectl get computeclass "${self.triggers.cc_name}" --ignore-not-found \
+        -o jsonpath='{.metadata.name}/{.metadata.labels.created-by-stack}')"
+      if [ "$owner" = "${self.triggers.cc_name}/${self.triggers.stack}" ]; then
+        kubectl delete computeclass "${self.triggers.cc_name}" --ignore-not-found
+      elif [ -n "$owner" ]; then
+        echo "WARNING: ComputeClass ${self.triggers.cc_name} on ${self.triggers.cluster_name} was not created by this stack ($owner); leaving it in place." >&2
+      fi
+    EOT
+  }
 }
 
 # devops-bench reads these outputs after up() and fetches credentials for

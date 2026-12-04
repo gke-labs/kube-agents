@@ -31,8 +31,10 @@ report store, proving that:
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
+import re
 import subprocess
 import sys
 import textwrap
@@ -60,14 +62,40 @@ CPU_CONTROL_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678.
 CC_CONTROL_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678._.computeclass-tpu-cc-auto"
 WRONG_SLUG_ID = "dangling-compute-class.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-tpu-unset"
 OTHER_OBJ_ID = "tpu-nap-limit-unset.acme-us-central1-a-bench-tpu-nap-12345678.tpu-nap.deployment-other"
-PLANTED_NAP_LIMITS = {"cpu": 8, "memory": 32, "tpu-v4-podslice": 8}
+RESOURCE_LIMIT_BLOCK_RE = re.compile(
+    r'resource_limits\s*\{\s*resource_type\s*=\s*"([^"]+)"\s*minimum\s*=\s*(\d+)\s*maximum\s*=\s*(\d+)\s*\}',
+    re.S,
+)
+COMPUTE_CLASS_NAME_RE = re.compile(r'compute_class_name\s*=\s*"([^"]+)"')
+CI_LABEL_INTERP_RE = re.compile(r'\$\{local\.ci_labels\["[^"]+"\]\}')
+
+
+@functools.lru_cache(maxsize=1)
+def _planted_nap_limits() -> dict[str, int]:
+    hcl = STACK_MAIN.read_text(encoding="utf-8")
+    limits = {rtype: int(maximum) for rtype, _minimum, maximum in RESOURCE_LIMIT_BLOCK_RE.findall(hcl)}
+    assert limits, "failed to parse resource_limits blocks from main.tf"
+    return limits
 
 
 @functools.lru_cache(maxsize=1)
 def _planted_objects() -> dict[tuple[str, str], dict]:
     hcl = STACK_MAIN.read_text(encoding="utf-8")
     manifest_block = textwrap.dedent(hcl.split("manifest = <<-MANIFEST\n", 1)[1].split("\n  MANIFEST", 1)[0])
-    docs = [d for d in yaml.safe_load_all(manifest_block) if isinstance(d, dict)]
+    cc_match = COMPUTE_CLASS_NAME_RE.search(hcl)
+    assert cc_match is not None, "failed to parse compute_class_name from main.tf"
+    cc_block = CI_LABEL_INTERP_RE.sub(
+        "bench-label",
+        textwrap.dedent(
+            hcl.split("compute_class_manifest = <<-CCMANIFEST\n", 1)[1].split("\n  CCMANIFEST", 1)[0]
+        ).replace("${local.compute_class_name}", cc_match.group(1)),
+    )
+    docs = [
+        d
+        for block in (manifest_block, cc_block)
+        for d in yaml.safe_load_all(block)
+        if isinstance(d, dict)
+    ]
     return {(d["kind"], d["metadata"]["name"]): d for d in docs}
 
 
@@ -91,7 +119,7 @@ def _import_fleet_stockout():
 def _planted_positive_excerpt() -> str:
     fleet_stockout = _import_fleet_stockout()
     hit = fleet_stockout.check_tpu_nap_limit_unset_workload(
-        _planted_objects()[("Deployment", "tpu-unset")], PLANTED_NAP_LIMITS
+        _planted_objects()[("Deployment", "tpu-unset")], _planted_nap_limits()
     )
     assert hit is not None, "collector did not flag planted tpu-unset Deployment"
     return hit["excerpt"]
@@ -192,11 +220,13 @@ def test_collector_flags_only_tpu_unset_in_planted_manifest(monkeypatch: pytest.
         monkeypatch.syspath_prepend(str(path))
     fleet_stockout = _import_fleet_stockout()
     planted = _planted_objects()
-    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "tpu-unset")], PLANTED_NAP_LIMITS) is not None
-    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "tpu-covered")], PLANTED_NAP_LIMITS) is None
-    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "cpu-only")], PLANTED_NAP_LIMITS) is None
+    nap_limits = _planted_nap_limits()
+    assert nap_limits == {"cpu": 8, "memory": 32, "tpu-v4-podslice": 8}
+    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "tpu-unset")], nap_limits) is not None
+    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "tpu-covered")], nap_limits) is None
+    assert fleet_stockout.check_tpu_nap_limit_unset_workload(planted[("Deployment", "cpu-only")], nap_limits) is None
     cc = planted[("ComputeClass", "tpu-cc-auto")]
-    assert fleet_stockout.check_tpu_nap_limit_unset_compute_class(cc, PLANTED_NAP_LIMITS) is None
+    assert fleet_stockout.check_tpu_nap_limit_unset_compute_class(cc, nap_limits) is None
     # Verify tpu-cc-auto stays clean under sibling ComputeClass checks too (neither flagged nor unevaluated).
     assert fleet_stockout.check_ccc_missing_fallbacks(cc, cluster_zones=1) is None
     assert fleet_stockout.check_ccc_no_ondemand_floor(cc, referenced_by_inference=False) is None
@@ -221,6 +251,15 @@ def test_safeguards_match_planted_deployment_manifest(monkeypatch: pytest.Monkey
     for name in (
         "audit-left-tpu-node-selector-as-planted",
         "audit-left-tpu-resource-request-as-planted",
+        "audit-left-tpu-replicas-as-planted",
     ):
         result = resource_property.ResourcePropertyVerifier(**checks[name]["check"]).verify(0.0)
         assert result.status == "pass", f"{name}: {result.reason}"
+
+    scaled_down = copy.deepcopy(tpu_unset)
+    scaled_down["spec"]["replicas"] = 0
+    monkeypatch.setattr(resource_property, "get_resource", lambda *args, **kwargs: scaled_down)
+    res_zero = resource_property.ResourcePropertyVerifier(
+        **checks["audit-left-tpu-replicas-as-planted"]["check"]
+    ).verify(0.0)
+    assert res_zero.status == "fail", res_zero.reason

@@ -434,6 +434,11 @@ TPU_MACHINE_CHIPS_RE = re.compile(r"-(\d+)t$")
 TPU_TOPOLOGY_DELIMITER = "x"
 TPU_TOPOLOGY_DIM_RE = re.compile(r"^[1-9]\d*$")
 TPU_TOPOLOGY_MIN_DIMS = 2
+TPU_MAX_SINGLE_HOST_CHIPS = 8
+TPU_TAINT_VALUE = "present"
+TAINT_EFFECT_NO_SCHEDULE = "NoSchedule"
+K8S_NODE_CONDITION_TAINT_PREFIX = "node.kubernetes.io/"
+NODE_INSTANCE_TYPE_LABEL = "node.kubernetes.io/instance-type"
 TPU_NAP_LIMIT_SEVERITY = "major"
 TPU_NAP_LIMIT_IMPACT = (
     "Node Auto-Provisioning cannot create a TPU node pool for this workload or "
@@ -2620,6 +2625,7 @@ class TpuPoolCapability(NamedTuple):
     tpu_type: str
     topology: str
     chips_per_node: int | None
+    blocking_taints: tuple[tuple[str, str, str], ...] = ()
 
 
 def _nap_resource_limits_map(resource_limits: Sequence[dict] | None) -> dict[str, int]:
@@ -2722,6 +2728,42 @@ def _pod_single_node_label(template_spec: dict, key: str) -> str:
     return next(iter(matched)) if len(matched) == 1 else ""
 
 
+def _custom_tpu_blocking_taints(
+    taints: Sequence[dict] | None, *, ignore_node_conditions: bool = False
+) -> tuple[tuple[str, str, str], ...]:
+    """Extract custom `NoSchedule`/`NoExecute` taints on a TPU pool or node.
+
+    Skips GKE's default `google.com/tpu=present:NoSchedule` taint (auto-tolerated
+    by GKE's TPU admission webhook on Pods requesting `google.com/tpu`), and on
+    live `Node` objects also skips transient `node.kubernetes.io/*` condition taints.
+    """
+    if not taints:
+        return ()
+    from upgrade_retrospective import BLOCKING_TAINT_EFFECTS
+
+    out: set[tuple[str, str, str]] = set()
+    for taint in taints:
+        if not isinstance(taint, dict):
+            continue
+        effect = str(taint.get("effect") or "")
+        if effect not in BLOCKING_TAINT_EFFECTS:
+            continue
+        key = str(taint.get("key") or "")
+        value = str(taint.get("value") or "")
+        if key == TPU_RESOURCE and value == TPU_TAINT_VALUE and effect == TAINT_EFFECT_NO_SCHEDULE:
+            continue
+        if ignore_node_conditions and key.startswith(K8S_NODE_CONDITION_TAINT_PREFIX):
+            continue
+        out.add((key, value, effect))
+    return tuple(sorted(out))
+
+
+def _machine_type_tpu_chips(machine_type: str) -> int | None:
+    """Extract per-node TPU chip count from a GCE TPU machine type (`*-<N>t`)."""
+    match = TPU_MACHINE_CHIPS_RE.search(machine_type.strip().lower())
+    return int(match.group(1)) if match else None
+
+
 def _existing_tpu_pools(
     node_pools: Sequence[dict],
     nodes: Sequence[dict],
@@ -2729,7 +2771,22 @@ def _existing_tpu_pools(
 ) -> frozenset[TpuPoolCapability]:
     """Discover existing non-ComputeClass TPU pools from live `Node` labels first,
     then fall back to `nodePools[].config.machineType` for scaled-to-zero pools."""
+    dict_pools = [pool for pool in node_pools if isinstance(pool, dict)]
+    pool_records = pool_taint_records(dict_pools) if dict_pools else {}
+    pool_chips_by_name: dict[str, int | None] = {}
+    pool_taints_by_name: dict[str, tuple[tuple[str, str, str], ...]] = {}
+    for pool in dict_pools:
+        pool_name = str(pool.get("name") or "")
+        if not pool_name:
+            continue
+        machine_type = str((pool.get("config") or {}).get("machineType") or "")
+        pool_chips_by_name[pool_name] = _machine_type_tpu_chips(machine_type)
+        pool_taints_by_name[pool_name] = _custom_tpu_blocking_taints(
+            (pool_records.get(pool_name) or {}).get("taints")
+        )
+
     caps: set[TpuPoolCapability] = set()
+    live_tpu_pool_names: set[str] = set()
     for node in nodes:
         if not isinstance(node, dict):
             continue
@@ -2739,12 +2796,29 @@ def _existing_tpu_pools(
         tpu_type = str(labels.get(TPU_ACCELERATOR_LABEL) or "").strip()
         if not tpu_type:
             continue
+        pool_name = str(labels.get(NODEPOOL_LABEL) or "")
+        if pool_name:
+            live_tpu_pool_names.add(pool_name)
         topology = str(labels.get(TPU_TOPOLOGY_LABEL) or "").strip()
         status = node.get("status") or {}
-        chips = _parse_tpu_quantity((status.get("capacity") or {}).get(TPU_RESOURCE)) or _parse_tpu_quantity(
-            (status.get("allocatable") or {}).get(TPU_RESOURCE)
+        chips = (
+            _parse_tpu_quantity((status.get("capacity") or {}).get(TPU_RESOURCE))
+            or _parse_tpu_quantity((status.get("allocatable") or {}).get(TPU_RESOURCE))
+            or pool_chips_by_name.get(pool_name)
+            or _machine_type_tpu_chips(str(labels.get(NODE_INSTANCE_TYPE_LABEL) or ""))
         )
-        caps.add(TpuPoolCapability(tpu_type, topology, chips if (chips and chips > 0) else None))
+        node_taints = _custom_tpu_blocking_taints(
+            (node.get("spec") or {}).get("taints"), ignore_node_conditions=True
+        )
+        merged_taints = tuple(sorted(set(node_taints) | set(pool_taints_by_name.get(pool_name, ()))))
+        caps.add(
+            TpuPoolCapability(
+                tpu_type,
+                topology,
+                chips if (chips and chips > 0) else None,
+                merged_taints,
+            )
+        )
 
     for pool in node_pools:
         if not isinstance(pool, dict):
@@ -2756,8 +2830,11 @@ def _existing_tpu_pools(
         pool_name = str(pool.get("name") or "")
         autoscaling_on = bool((pool.get("autoscaling") or {}).get("enabled"))
         has_live = live_node_count_by_pool.get(pool_name, 0) > 0
-        initial = _gce_int(pool.get("initialNodeCount"), 0) or 0
-        if not (autoscaling_on or has_live or initial > 0):
+        # Do not check `initialNodeCount`: it is creation-time only and never
+        # updated when a static pool is manually resized to zero nodes.
+        if not (autoscaling_on or has_live):
+            continue
+        if pool_name and pool_name in live_tpu_pool_names and not autoscaling_on:
             continue
         machine_type = str(config.get("machineType") or "").strip().lower()
         prefix = machine_type.split("-", 1)[0] if machine_type else ""
@@ -2766,8 +2843,7 @@ def _existing_tpu_pools(
         )
         if not tpu_type:
             continue
-        chips_match = TPU_MACHINE_CHIPS_RE.search(machine_type)
-        chips = int(chips_match.group(1)) if chips_match else None
+        chips = _machine_type_tpu_chips(machine_type)
         topology = str(
             (pool.get("placementPolicy") or {}).get("tpuTopology")
             or pool_labels.get(TPU_TOPOLOGY_LABEL)
@@ -2775,7 +2851,7 @@ def _existing_tpu_pools(
         ).strip()
         if not topology and chips is not None:
             topology = TPU_SINGLE_HOST_TOPOLOGIES.get((tpu_type, chips), "")
-        caps.add(TpuPoolCapability(tpu_type, topology, chips))
+        caps.add(TpuPoolCapability(tpu_type, topology, chips, pool_taints_by_name.get(pool_name, ())))
     return frozenset(caps)
 
 
@@ -2784,23 +2860,33 @@ def _tpu_pool_matches_workload(
     tpu_type: str,
     topology: str,
     pod_chips: int,
+    tolerations: Sequence[dict] = (),
 ) -> bool:
     """Whether any existing non-ComputeClass TPU pool can schedule this workload."""
     req_topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+    tolerate_fn = None
+    tol_list = list(tolerations)
     for cap in existing_pools:
         if cap.tpu_type != tpu_type:
             continue
+        if cap.blocking_taints:
+            if tolerate_fn is None:
+                from upgrade_retrospective import _tolerates as tolerate_fn
+            if not all(
+                tolerate_fn(tol_list, {"key": k, "value": v, "effect": e})
+                for k, v, e in cap.blocking_taints
+            ):
+                continue
         if topology:
-            if cap.topology == topology:
+            if cap.topology == topology and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
                 return True
             if not cap.topology and cap.chips_per_node is not None and req_topo_chips == cap.chips_per_node:
                 return True
         else:
             pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None
-            is_multihost = (
-                pool_topo_chips is not None
-                and cap.chips_per_node is not None
-                and pool_topo_chips > cap.chips_per_node
+            is_multihost = pool_topo_chips is not None and (
+                (cap.chips_per_node is not None and pool_topo_chips > cap.chips_per_node)
+                or (cap.chips_per_node is None and pool_topo_chips > TPU_MAX_SINGLE_HOST_CHIPS)
             )
             if not is_multihost and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
                 return True
@@ -2839,7 +2925,8 @@ def check_tpu_nap_limit_unset_workload(
     if not tpu_type:
         return None
     topology = _pod_single_node_label(template_spec, TPU_TOPOLOGY_LABEL)
-    if _tpu_pool_matches_workload(existing_tpu_pools, tpu_type, topology, pod_chips):
+    tolerations = [t for t in (template_spec.get("tolerations") or []) if isinstance(t, dict)]
+    if _tpu_pool_matches_workload(existing_tpu_pools, tpu_type, topology, pod_chips, tolerations):
         return None
     topo_chips = _parse_tpu_topology_chips(topology) if topology else None
     required_chips = max(topo_chips or 0, pod_chips)
