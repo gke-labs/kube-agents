@@ -144,3 +144,28 @@ func TestRecallTagsNeverReachAPersonOutsideAttributed(t *testing.T) {
 		}
 	}
 }
+
+// Only a verified person in a DM or a group conversation may write the
+// team's memory: a shared-credential or unidentified caller, or a schedule,
+// may read it but never write or remove it (one caller could otherwise fill
+// or empty every user's shared notes). Wakes and profile children touch no
+// memory at all.
+func TestOnlyAPersonOrAGroupMayWriteShared(t *testing.T) {
+	for _, tc := range []struct {
+		scope Scope
+		want  bool
+	}{
+		{Scope{State: StateAttributed, UserTag: "user:x"}, true},
+		{Scope{State: StateAttributed}, false},
+		{Scope{State: StateSharedSpace}, true},
+		{Scope{State: StateUnattributable}, false},
+		{Scope{State: StateUnattended}, false},
+		{Scope{State: StateWake}, false},
+		{Scope{State: StateProfileChild}, false},
+		{Scope{}, false},
+	} {
+		if got := tc.scope.MayWriteShared(); got != tc.want {
+			t.Errorf("%+v.MayWriteShared() = %v, want %v", tc.scope, got, tc.want)
+		}
+	}
+}

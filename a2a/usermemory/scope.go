@@ -203,6 +203,24 @@ func Classify(t Turn) Scope {
 // Personal reports whether the scope reads and writes a person's memory.
 func (s Scope) Personal() bool { return s.State == StateAttributed && s.UserTag != "" }
 
+// MayWriteShared reports whether the scope may write or remove the team's
+// memory (SharedTag): a verified person in a DM, or a group conversation.
+// An unattributable caller (a shared credential, no identity, several
+// authors) and a schedule may read the team's notes but never change them,
+// so that no one caller can fill or empty every user's shared memory. This
+// is the store's floor; the gateway additionally applies a shared write
+// only when the person asked for team memory.
+func (s Scope) MayWriteShared() bool {
+	switch s.State {
+	case StateAttributed:
+		return s.UserTag != ""
+	case StateSharedSpace:
+		return true
+	default:
+		return false
+	}
+}
+
 // RecallTags is what a recall for this scope may match (any of them, with
 // untagged memories excluded): the person's tag and the shared tag when
 // attributed, the shared tag in the other states a person or schedule can
