@@ -977,3 +977,25 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 		t.Error("the readiness probe failed while the endpoint was on its way")
 	}
 }
+
+// A session pod with a turn credential places its active-skill file beside
+// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
+// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
+// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
+	if got := sessionActiveSkillFile(""); got != "" {
+		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)
+	}
+	got := sessionActiveSkillFile("/var/run/kube-agents/task-token/session-token")
+	want := "/var/run/kube-agents/task-token/" + workeradapter.ActiveSkillFileName
+	if got != want {
+		t.Fatalf("sessionActiveSkillFile = %q, want %q", got, want)
+	}
+	cfg := profileModeConfig(workeradapter.Config{
+		TurnCredentialFile: "/var/run/kube-agents/task-token/session-token",
+		ActiveSkillFile:    want,
+	})
+	if cfg.ActiveSkillFile != "" {
+		t.Fatalf("profileModeConfig left ActiveSkillFile = %q, want empty", cfg.ActiveSkillFile)
+	}
+}

@@ -1348,6 +1348,61 @@ class ContainerIdTest(unittest.TestCase):
                 self.assertNotIn("CONTAINER", norm(text))
 
 
+def clone_result(revision):
+    """`vcs.py clone` of the install's GitOps repository, its JSON in a terminal result as the agent reads it."""
+    clone = {"repo": "gke-agentic/kube-agents-evals-3-infra", "branch": "main", "baseBranch": None,
+             "revision": revision, "path": "/opt/data/scratch/vcs/main"}
+    return json.dumps({"output": json.dumps(clone, indent=2), "exit_code": 0, "error": None})
+
+
+class RevisionShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_cloned_head_key_alike(self):
+        self.assertEqual(fp(tool_conversation("terminal", clone_result(RECORDED_SHA))),
+                         fp(tool_conversation("terminal", clone_result(REPLAYED_SHA))))
+        self.assertEqual(norm(json.dumps({"revision": RECORDED_SHA})), norm(json.dumps({"revision": REPLAYED_SHA})))
+        self.assertEqual(norm(json.dumps(f'x "revision": "{RECORDED_SHA}"')[1:-1]),
+                         'x \\"revision\\": \\"⟦COMMIT_1⟧\\"')
+
+    def test_a_revision_and_a_sha_of_one_commit_share_a_placeholder(self):
+        same = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": RECORDED_SHA})))
+        self.assertEqual(same, {"revision": "⟦COMMIT_1⟧", "sha": "⟦COMMIT_1⟧"})
+        other = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": CONTEXT_SHA})))
+        self.assertNotEqual(other["revision"], other["sha"])
+
+    def test_an_answer_naming_the_revision_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(tool_conversation("terminal", clone_result(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(tool_conversation("terminal", clone_result(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"python3 vcs.py show {RECORDED_SHA}:README.md")
+        self.assertEqual(stored, "python3 vcs.py show ⟦COMMIT_1⟧:README.md")
+        self.assertEqual(replayed.restore(stored), (f"python3 vcs.py show {REPLAYED_SHA}:README.md", []))
+
+    def spent_branch_view(self, revision, tip):
+        """submit_suggestion naming the spent revision, then `remote-branch view` reporting the branch's tip."""
+        spent = f"'fix' was the source of a closed proposal. That proposal's last revision, {revision}, is not in 'main'."
+        view = json.dumps({"branch": {"name": "fix", "exists": True, "revision": tip}})
+        return tool_conversation("terminal", json.dumps({"output": spent + "\n" + view, "exit_code": 0}))
+
+    def test_a_tip_still_at_the_spent_revision_keys_apart_from_a_moved_one(self):
+        unchanged = fp(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA))
+        moved = fp(self.spent_branch_view(REPLAYED_SHA[:12], CONTEXT_SHA))
+        self.assertNotEqual(unchanged, moved)
+        self.assertEqual(moved, fp(self.spent_branch_view(RECORDED_SHA[:12], CONTEXT_SHA)))
+        normalized = normalizer.normalize_request(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA), NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+        stored = normalized.mapping.apply_to_answer(f"python3 vcs.py remote-branch delete fix --revision {RECORDED_SHA}")
+        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+
+    def test_other_values_under_a_revision_key_stay(self):
+        for doc in ({"revision": 3}, {"revision": "3"}, {"revision": RECORDED_SHA[:12]}, {"revision": None},
+                    {"revision": RECORDED_SHA.upper()}, {"revision": "asm-managed-rapid"},
+                    {"revision": RECORDED_SHA + "\n"}, {"sourceRevision": RECORDED_SHA},
+                    {"deployment.kubernetes.io/revision": "1"}):
+            with self.subTest(doc=doc):
+                self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
+                text = "x " + json.dumps(doc)
+                self.assertEqual(norm(text), text)
+
+
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
     """A read_file result for a missing file as Hermes writes one (tools/file_operations.py), `similar_files` left out when empty."""
     result = {"content": "", "total_lines": 0, "file_size": 0, "truncated": False, "is_binary": False,

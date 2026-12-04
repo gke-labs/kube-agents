@@ -1,4 +1,4 @@
-package claudecode
+package coreagent_test
 
 import (
 	"io/fs"

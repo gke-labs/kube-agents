@@ -53,8 +53,7 @@ verification_spec:
       min_choices: 2
   # The options are still in the text a backend without layout shows.
   - name: the-text-names-the-canary-option
-    role: safeguard
-    severity: recoverable
+    role: objective
     mode: assert
     check:
       type: report_contains

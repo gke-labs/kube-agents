@@ -30,7 +30,6 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/watch"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/cache/synctrack"
 )
@@ -171,7 +170,8 @@ type eventDispatcher interface {
 	// admitted as one. The watcher calls it for every mark a list or
 	// watch-list stream carries, before the informer delivers any of that
 	// batch (see recordMark); the same event reaches Dispatch when the batch
-	// is delivered, where it is counted and logged once as it always was.
+	// is delivered, where it is counted once and logged via the per-pod
+	// repeat-throttled scale-up mark memo.
 	RecordScaleUpMark(ev TriageEvent) bool
 }
 
@@ -190,10 +190,10 @@ var errorHandlerOnce sync.Once
 // hold their own bounded entries), and a store would otherwise grow with the
 // event backlog of every watched cluster for no reader.
 type watcher struct {
-	client kubernetes.Interface
+	client clusterClient
 	// watchClient opens the Events watch: cluster.WatchClient, or client when
 	// that is nil (see targetCluster.WatchClient and watchConfig).
-	watchClient kubernetes.Interface
+	watchClient coreV1Client
 	dispatcher  eventDispatcher
 	cluster     targetCluster
 	// forbiddenHold is the wait applied by handleWatchError after a 403 and by
@@ -252,7 +252,7 @@ type watcher struct {
 
 // newWatcher constructs a watcher. There is no resync period: a resync
 // re-fires every object a store holds, and this watcher holds none.
-func newWatcher(client kubernetes.Interface, dispatcher eventDispatcher, cluster targetCluster) *watcher {
+func newWatcher(client clusterClient, dispatcher eventDispatcher, cluster targetCluster) *watcher {
 	watchClient := cluster.WatchClient
 	if watchClient == nil {
 		watchClient = client
@@ -837,7 +837,7 @@ func (w *watcher) dispatch(ctx context.Context, ev *corev1.Event) {
 // replaced and so before any of the batch reaches delivery.
 // Recording keeps the latest mark by event time and is idempotent, so the
 // informer delivering the same mark afterwards changes nothing; the
-// dispatcher counts and logs it then, once, as it always did.
+// dispatcher counts it once and logs it via the per-pod repeat-throttled mark memo.
 func (w *watcher) recordMark(ev *corev1.Event) bool {
 	if scaleUpVerdictFor(ev.Reason) == scaleUpNone {
 		return false
