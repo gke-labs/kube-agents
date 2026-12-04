@@ -2301,9 +2301,9 @@ class FixtureRefreshTest(unittest.TestCase):
         self.assertNotIn(secret, str(caught.exception))
 
 
-PLATFORM_MEMBER = reconcile.pool_checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=P7)
-CALENDAR_ROLE = reconcile.pool_checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=P7)
-CALENDAR_ROLE_ID = reconcile.pool_checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
+PLATFORM_MEMBER = reconcile.pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=P7)
+CALENDAR_ROLE = reconcile.pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=P7)
+CALENDAR_ROLE_ID = reconcile.pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
 SERVICES_LIST = ["gcloud", "services", "list", "--project=%s" % P7, "--enabled", "--format=value(config.name)"]
 POLICY_READ = ["gcloud", "projects", "get-iam-policy", P7, "--format=json"]
 
@@ -2324,7 +2324,7 @@ class _Project:
     word of its command line."""
 
     def __init__(self, apis=None, roles=None, custom=True, conditional=(), fail=(), services_rc=0, policy_rc=0, services=None, policy=None):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         held = set(checker.PLATFORM_GSA_ROLES if roles is None else roles) | ({CALENDAR_ROLE} if custom else set())
         self.services = "\n".join(sorted(checker.REQUIRED_APIS if apis is None else apis)) + "\n" if services is None else services
         self.policy = _policy(held, conditional) if policy is None else policy
@@ -2347,7 +2347,7 @@ class _Project:
 
 class RequirementsBackfillTest(unittest.TestCase):
     """Under the lease, after the plan, the run adds what the project lacks of
-    the verifier's lists: required APIs, the platform GSA's roles, and the
+    the pool's requirement lists: required APIs, the platform GSA's roles, and the
     calendar-mode advice role. It only adds, a failure is a warning, and a
     read that answers nothing is not acted on."""
 
@@ -2367,7 +2367,7 @@ class RequirementsBackfillTest(unittest.TestCase):
         self.assertEqual(outcomes[P7], (reconcile.OUTCOME_UNCHANGED, "nothing to apply"))
 
     def test_what_is_missing_is_added_and_nothing_else(self):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(
             apis=checker.REQUIRED_APIS - {"recommender.googleapis.com", "dns.googleapis.com"},
             roles=checker.PLATFORM_GSA_ROLES - {"roles/recommender.viewer"},
@@ -2393,8 +2393,10 @@ class RequirementsBackfillTest(unittest.TestCase):
         """The calendar-mode role's commands are the verifier's repair as argv:
         every word of every command the backfill runs is in the repair text a
         person would paste, so a changed title, stage or permission moves both."""
-        checker = reconcile.pool_checker
-        repair = checker.REPAIR_CALENDAR_MODE_ROLE.format(
+        import verify_ci_pool_project as verifier  # on sys.path: the reconcile adds scripts/
+
+        checker = reconcile.pool_requirements
+        repair = verifier.REPAIR_CALENDAR_MODE_ROLE.format(
             title=checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE, role_id=CALENDAR_ROLE_ID, project_id=P7,
             permission=checker.PLATFORM_GSA_CALENDAR_MODE_PERMISSION, member=PLATFORM_MEMBER, role=CALENDAR_ROLE,
         ).replace('"', "")
@@ -2428,7 +2430,7 @@ class RequirementsBackfillTest(unittest.TestCase):
         self.assertIn("(after gcloud iam roles create", detail, "the create's refusal is not hidden behind the update's")
 
     def test_a_failed_write_is_a_warning_that_names_what_is_left(self):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer", "roles/recommender.viewer"}, fail=("--role=roles/recommender.viewer",))
         outcomes, run = self._reconcile(project)
         field = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]
@@ -2442,7 +2444,7 @@ class RequirementsBackfillTest(unittest.TestCase):
     def test_one_requirement_that_fails_does_not_stop_the_others(self):
         """A reconciler that may not enable an API still binds the roles: each
         requirement is tried, and the report says which were added and which not."""
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(apis=checker.REQUIRED_APIS - {"dns.googleapis.com"}, roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}, custom=False, fail=("enable",))
         outcomes, run = self._reconcile(project)
         field = run.extras[P7][reconcile.REPORT_KEY_BACKFILL]
@@ -2462,7 +2464,7 @@ class RequirementsBackfillTest(unittest.TestCase):
     def test_every_gcloud_call_carries_the_ceiling(self):
         """A hung gcloud must end inside the drain: every read and write of the
         backfill is started with the per-command timeout."""
-        project = _Project(apis=reconcile.pool_checker.REQUIRED_APIS - {"dns.googleapis.com"}, custom=False)
+        project = _Project(apis=reconcile.pool_requirements.REQUIRED_APIS - {"dns.googleapis.com"}, custom=False)
         timeouts = []
 
         def gcloud(argv, **kw):
@@ -2493,7 +2495,7 @@ class RequirementsBackfillTest(unittest.TestCase):
     def test_a_role_another_member_holds_is_not_held(self):
         """Only the platform GSA's own bindings count: the same role bound to a
         runner or a person says nothing about the agent's account."""
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         held = checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}
         policy = json.loads(_policy(held | {CALENDAR_ROLE}))
         policy["bindings"].append({"role": "roles/gkehub.viewer", "members": ["user:someone@example.com"]})
@@ -2528,13 +2530,13 @@ class RequirementsBackfillTest(unittest.TestCase):
         self.assertEqual((field["result"], field["added"]), ("failed", []))
 
     def test_a_conditional_binding_is_not_held(self):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}, conditional=("roles/gkehub.viewer",))
         self._reconcile(project)
         self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
 
     def test_a_dry_run_names_what_is_missing_and_adds_nothing(self):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(apis=checker.REQUIRED_APIS - {"recommender.googleapis.com"}, custom=False)
         outcomes, run = self._reconcile(project, tofu=_Tofu({P7: UPDATE_ONLY}), dry_run=True)
         self.assertEqual(project.writes, [])
@@ -2544,7 +2546,7 @@ class RequirementsBackfillTest(unittest.TestCase):
         self.assertIn("requirements missing: %s" % ", ".join(missing), outcomes[P7][1])
 
     def test_it_runs_whatever_the_plan_outcome(self):
-        project = _Project(roles=reconcile.pool_checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+        project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
         outcomes, run = self._reconcile(project, tofu=_Tofu({P7: DELETE}))
         self.assertEqual(outcomes[P7][0], reconcile.OUTCOME_REFUSED)
         self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")])
@@ -2579,7 +2581,7 @@ class RequirementsBackfillTest(unittest.TestCase):
         for raised in (subprocess.TimeoutExpired(["gcloud"], 120), FileNotFoundError("gcloud")):
             for when in ("read", "write"):
                 with self.subTest(type(raised).__name__ + " on a " + when):
-                    project = _Project(roles=reconcile.pool_checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+                    project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
 
                     def gcloud(argv, raised=raised, when=when, project=project, **kw):
                         if (when == "read") == (list(argv) in (SERVICES_LIST, POLICY_READ)):
@@ -2593,7 +2595,7 @@ class RequirementsBackfillTest(unittest.TestCase):
                     self.assertEqual(reconcile.report(outcomes), [])
 
     def test_a_termination_between_commands_stops_before_the_next(self):
-        checker = reconcile.pool_checker
+        checker = reconcile.pool_requirements
         project = _Project(roles=checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer", "roles/recommender.viewer"})
         state = {"terminating": False}
 
@@ -2647,7 +2649,7 @@ class RequirementsBackfillTest(unittest.TestCase):
         """--all backfills unless told not to. A hand run on one project (a dev
         project, or a branch proved on a leased one) and a --drifted run never
         do: the lists are the pool's, read from main."""
-        missing = reconcile.pool_checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}
+        missing = reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"}
         scan = {"projects": {}}
         for argv, expected in (
             (["--all"], True),
@@ -2664,7 +2666,7 @@ class RequirementsBackfillTest(unittest.TestCase):
                 self.assertEqual(project.writes, [_bind("roles/gkehub.viewer")] if expected else [])
 
     def test_the_report_carries_the_field(self):
-        project = _Project(roles=reconcile.pool_checker.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
+        project = _Project(roles=reconcile.pool_requirements.PLATFORM_GSA_ROLES - {"roles/gkehub.viewer"})
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "fleet-reconcile.json")
             self._main(["--all", "--report", path], project)

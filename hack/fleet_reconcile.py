@@ -46,7 +46,7 @@ and a reset would put a fresh failure line on it.
 
 Last, on an `--all` run, under the same lease and whatever the plan outcome,
 the run adds what the project lacks of the requirement lists
-scripts/verify_ci_pool_project.py owns: a required API that is not enabled, a
+scripts/pool_requirements.py owns: a required API that is not enabled, a
 platform GSA role that is not bound, and the calendar-mode advice role when
 it is not bound, created and then bound. So a merge that grows one of those
 lists reaches the registered projects on the next pass, without a hand
@@ -79,7 +79,7 @@ import boskos_pool  # noqa: E402
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from eval_dashboard import fixture_state  # noqa: E402
-import verify_ci_pool_project as pool_checker  # noqa: E402
+import pool_requirements  # noqa: E402
 
 FLEET_DIR = REPO_ROOT / "bench" / "tf" / "fleet"
 # The convention every apply of the stack has used (bench/tf/fleet/README.md,
@@ -307,8 +307,8 @@ REASON_REFRESH_TERMINATED = "terminated during the reset"
 EXTRA_STARTUP_FAIL_INSTANCE = "startup_fail_instance"
 EXTRA_STARTUP_FAIL_LOOKUP_ERROR = "startup_fail_lookup_error"
 # The requirements backfill: after the plan, under the same lease, the run
-# adds what the project lacks of three lists scripts/verify_ci_pool_project.py
-# owns (REQUIRED_APIS, PLATFORM_GSA_ROLES and the calendar-mode advice role),
+# adds what the project lacks of the lists scripts/pool_requirements.py owns
+# (REQUIRED_APIS, PLATFORM_GSA_ROLES and the calendar-mode advice role),
 # so a merge that grows one reaches the registered projects without a hand
 # pass. It only adds: an extra API or role is the verifier's to report.
 REPORT_KEY_BACKFILL = "requirements_backfill"
@@ -329,8 +329,8 @@ BACKFILL_ROLE_LABEL = "role:%s"
 # way (checked before each read and each command), and one in flight ends
 # inside the drain like the reset above.
 BACKFILL_COMMAND_TIMEOUT_SECONDS = RESET_TIMEOUT_SECONDS
-BACKFILL_ROLE_TITLE = pool_checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE
-BACKFILL_ROLE_STAGE = pool_checker.ROLE_STAGE_LIVE
+BACKFILL_ROLE_TITLE = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE
+BACKFILL_ROLE_STAGE = pool_requirements.ROLE_STAGE_LIVE
 WARNING_BACKFILL = "requirements not backfilled: %s"
 NOTE_BACKFILL_ADDED = "requirements backfilled: %s"
 NOTE_BACKFILL_PLANNED = "requirements missing: %s"
@@ -970,7 +970,7 @@ class Run:
         # Reset the startup-fail VM after each project whose state it read
         # (reset_startup_fail).
         self.refresh_fixtures = refresh_fixtures
-        # Add what each held project lacks of the verifier's requirement
+        # Add what each held project lacks of the pool's requirement
         # lists (backfill_requirements).
         self.backfill = backfill
         self.extras = {}
@@ -1154,7 +1154,7 @@ def _gcloud_error(text):
 
 
 def missing_requirements(project):
-    """What the project lacks of the verifier's lists: ((apis, roles, custom
+    """What the project lacks of the requirement lists: ((apis, roles, custom
     role or None), None), or (None, why a read failed). Two reads, no write.
     A conditional binding is not counted as held, as in the verifier."""
     out, why = _gcloud(["gcloud", "services", "list", "--project=%s" % project, "--enabled", "--format=value(config.name)"])
@@ -1174,17 +1174,17 @@ def missing_requirements(project):
         return None, REASON_BACKFILL_READ % (BACKFILL_READ_POLICY, exc)
     if not bindings:
         return None, REASON_BACKFILL_NO_BINDINGS
-    member = pool_checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
     held = {b.get("role") for b in bindings if not b.get("condition") and member in (b.get("members") or [])}
-    custom = pool_checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project)
-    return (sorted(pool_checker.REQUIRED_APIS - enabled), sorted(pool_checker.PLATFORM_GSA_ROLES - held), None if custom in held else custom), None
+    custom = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project)
+    return (sorted(pool_requirements.REQUIRED_APIS - enabled), sorted(pool_requirements.PLATFORM_GSA_ROLES - held), None if custom in held else custom), None
 
 
 def _backfill_steps(project, apis, roles, custom):
     """The commands that add what is missing, in order, as (labels, commands):
     the labels are added once every command of the group has run, and a
     command is (name, argv, required), where one that is not required may fail."""
-    member = pool_checker.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
+    member = pool_requirements.PLATFORM_GSA_MEMBER_TEMPLATE.format(project_id=project)
     scope = "--project=%s" % project
 
     def bind(role):
@@ -1200,8 +1200,8 @@ def _backfill_steps(project, apis, roles, custom):
         # soft-deleted role is brought back (an error on a live or absent
         # one), an absent one created (an error on one that exists), and the
         # update sets what the role grants whichever of the two it was.
-        role_id = pool_checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
-        permissions = "--permissions=%s" % pool_checker.PLATFORM_GSA_CALENDAR_MODE_PERMISSION
+        role_id = pool_requirements.PLATFORM_GSA_CALENDAR_MODE_ROLE_ID
+        permissions = "--permissions=%s" % pool_requirements.PLATFORM_GSA_CALENDAR_MODE_PERMISSION
         stage = "--stage=%s" % BACKFILL_ROLE_STAGE
         steps.append((
             [BACKFILL_ROLE_LABEL % custom],
@@ -1234,7 +1234,7 @@ def _backfill_group(labels, commands):
 
 
 def backfill_requirements(project, dry_run=False):
-    """Add what the project lacks of the verifier's requirement lists. Returns
+    """Add what the project lacks of the pool's requirement lists. Returns
     (report field, note for the project's line or None, whether the note is a
     warning). A dry run reads and names what is missing, and adds nothing.
     One requirement that cannot be added does not stop the ones after it: an
@@ -1656,7 +1656,7 @@ def main(argv=None):
     parser.add_argument("--stop-when-moved", metavar="REMOTE/BRANCH", help="stop, with the rest not reached, once this ref's fleet tree (a hash of the stack's files under %s: %s, %s) differs from the checkout's (the jobs pass origin/main)" % (FLEET_SUBDIR, ", ".join("*" + s for s in FLEET_INPUT_SUFFIXES), ", ".join(FLEET_INPUT_NAMES)))
     parser.add_argument("--no-publish", action="store_true", help="do not write applied.json to the project's state bucket")
     parser.add_argument("--no-fixture-refresh", action="store_true", help="do not reset the startup-fail VM after each project whose state it read")
-    parser.add_argument("--no-requirements-backfill", action="store_true", help="with --all: do not add the required APIs and platform GSA roles a held project lacks (scripts/verify_ci_pool_project.py's lists); --project and --drifted never do")
+    parser.add_argument("--no-requirements-backfill", action="store_true", help="with --all: do not add the required APIs and platform GSA roles a held project lacks (scripts/pool_requirements.py's lists); --project and --drifted never do")
     parser.add_argument(
         "--report",
         default=os.path.join(os.environ[ARTIFACTS_ENV], REPORT_FILE) if os.environ.get(ARTIFACTS_ENV) else None,
