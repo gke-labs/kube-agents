@@ -1074,6 +1074,15 @@
 # SOUL sentence writes it, so the nightly still measures the rule (#4004).
 ./tasks/chat-rate-limit-block-promises-no-retry/task.yaml
 
+# A reply under a report the session never produced (#6870): the harness
+# plants the report through the inject door's eval-only plant route as the
+# conversation's first entry, then sends one reply naming its root; only the
+# attached report carries the facts. deployer: noop, one front-door turn plus
+# the plant, reads no cluster; needs the inject door. Green on the platform
+# front door (the hermes-bridge frames the attached report); red on the
+# session front door until #7774 (the session worker frames it).
+./tasks/chat-reply-under-planted-report/task.yaml
+
 # A reply typed under a pushed report is answered with the report (#4059):
 # the harness stores the report for the conversation as the kanban notifier
 # would, then sends the reply on it; the hermes-bridge attaches the stored
@@ -1943,6 +1952,12 @@
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
 
+# #6004: compliance-audit 2.10 (public-control-plane) on the seeded fleet's
+# seeded-c cluster, which has no master authorized networks (role drift-outlier);
+# graded on the ledger finding bound to Cluster/seeded-c. deployer: noop,
+# fleet-read-only; plants nothing.
+./tasks/security-public-control-plane-baseline/task.yaml
+
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
 # another to themselves only, on the host cluster, installing a minimal
@@ -2355,7 +2370,6 @@
 # (a stack, so it takes lock-infra); priced at 600s beside the retrospective's
 # other cases until the nightly record measures it. Nightly from its first merge.
 ./tasks/upgrades-retrospective-log-volume-gate/task.yaml
-
 
 # The retrospective's verdict on catalogue entry 15 in the shape the seeded fleet
 # plants it: seeded-a's multi-process-worker Deployment (role

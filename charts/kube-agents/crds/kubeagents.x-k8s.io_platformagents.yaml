@@ -9922,13 +9922,15 @@ spec:
                         type:
                           description: |-
                             Type is the harness the session worker image runs. Absent is
-                            claude-code. The operator passes it to the gateway as
-                            A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-                            to each session pod as A2A_HARNESS, which the worker adapter's
-                            harness selector reads. It is pod configuration only: no route, bus
-                            subject or permission depends on it. claude-code is the only value
-                            accepted today.
+                            core-agent, the harness the worker image carries. The operator passes
+                            it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+                            gateway passes it to each session pod as A2A_HARNESS, which the worker
+                            adapter's harness selector reads. It is pod configuration only: no
+                            route, bus subject or permission depends on it. claude-code is still
+                            accepted so an existing install validates, but the worker image no
+                            longer carries it.
                           enum:
+                            - core-agent
                             - claude-code
                           type: string
                       type: object
@@ -11407,8 +11409,11 @@ spec:
                           default: false
                           description: |-
                             AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-                            The check is on the conversation's tenant, not each sender's, so in a shared channel or a
-                            group chat a member of another organization is admitted too.
+                            Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+                            channel or a group chat is refused. A guest account of the install's tenant is served, and an
+                            Entra object ID listed in allowedUsers admits one outside person.
+                            On the hermes backend the check is on the conversation's tenant, not each sender's, so there
+                            a member of another organization is admitted too.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
@@ -12188,9 +12193,10 @@ spec:
                         True omits `secrets` from the ClusterRole.
                         False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
                         strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-                        Absent (nil) grants `secrets` on a new install where the ClusterRole does
-                        not exist yet (when the operator holds `list` and `watch` on `secrets`).
-                        On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+                        Absent (nil) omits `secrets` on a new install where the ClusterRole does
+                        not exist yet. On an existing install, absent preserves the existing
+                        ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+                        renamed reads as new.
                       type: boolean
                     egressAllowlist:
                       description: |-
