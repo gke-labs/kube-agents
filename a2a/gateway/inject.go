@@ -331,6 +331,19 @@ type InjectEntry struct {
 	// reads the token to tell the executor's own failure (bridge-shutdown,
 	// spawn-failed) from the persona's (hermes-exited-nonzero).
 	Reason string `json:"reason,omitempty"`
+	// ReplyTo and Report are set on a post or edit the chat.notify route
+	// made (PostNotifyFrame) only: the root of the task the post reports on,
+	// as the console's notify frame carries it, and Report on every such
+	// entry, a card's settled report and its progress lines alike. Report
+	// marks what was relayed onto the conversation, never a turn's own
+	// reply: a reader (the eval harness) sets these entries apart by it.
+	ReplyTo string `json:"replyTo,omitempty"`
+	Report  bool   `json:"report,omitempty"`
+	// Kept is set on the one relayed post the gateway keeps under its root
+	// for the next human turn (the card's settled report, the request's
+	// `report`), never on a progress line: a reader waiting for that report
+	// waits on it.
+	Kept bool `json:"kept,omitempty"`
 	// Recovered marks an entry the door rebuilt from the session record
 	// and the task's stream, for a conversation it didn't hold (#7456),
 	// rather than one it saw happen.
@@ -384,6 +397,19 @@ type injectRequest struct {
 	// location and cluster, and any the profile declares), checked where the
 	// turn is routed (resolveProfile). Only with Profile: platform takes none.
 	Parameters map[string]string `json:"parameters,omitempty"`
+	// ReplyTo, when set, names the task a relayed report was on (the
+	// transcript entry's ReplyTo, the root the gateway kept the report
+	// under): this turn answers that report, as the console frame's replyTo
+	// does (ConsoleInFrame.ReplyTo), and the gateway puts the task and the
+	// report it kept under that root on the submission. An inject
+	// conversation is not thread-keyed, so a turn naming no task carries no
+	// kept report. The report is looked up in this conversation's own kept
+	// reports alone (pushedReports.byRoot, keyed by the conversation), so a
+	// root kept under another conversation attaches nothing. Held to a task
+	// id's shape here, the one check the console's replyTo meets on its way
+	// out (lib.ReplyToPart); a malformed one is refused rather than dropped,
+	// as the door refuses a malformed profile.
+	ReplyTo string `json:"replyTo,omitempty"`
 }
 
 // injectResponse is the POST /inject reply.
@@ -640,6 +666,10 @@ type injectConversation struct {
 	// oldest entries have been dropped or the conversation was evicted and
 	// minted again under it.
 	nextSeq int
+	// relayed counts the entries the chat.notify route appended
+	// (PostNotifyFrame), so a turn's "answered without a task" reading
+	// counts only the turn's own entries.
+	relayed int
 	// terminals records the terminal state of every task that has ended on
 	// this conversation, so a reader that arrives after the event still
 	// learns the answer rather than waiting for one that has been and gone.
@@ -717,6 +747,9 @@ type InjectAdapter struct {
 	// allowConfirm is whether the door takes intent "confirm"
 	// (Config.InjectConfirm); set once by AllowConfirm before Start.
 	allowConfirm bool
+	// keeper arms the plant route (inject_plant.go): the gateway's report
+	// keeper, handed over by realMain for an armed door alone. Under mu.
+	keeper ReportKeeper
 	// firstEventGrace is the gateway's, reported to callers and never
 	// enforced here; see injectResponse.FirstEventGraceSeconds.
 	firstEventGrace time.Duration
@@ -954,6 +987,31 @@ func (a *InjectAdapter) Edit(conversation, messageID, text string) error {
 	conv := a.conversationLocked(conversation)
 	a.appendLocked(conv, InjectEntry{Kind: InjectEntryEdit, Text: text, MessageID: messageID})
 	return nil
+}
+
+// PostNotifyFrame records a chat.notify post aimed at the conversation (the
+// inject notifier's consoleFramePoster, NewInjectNotifier): a post entry, or
+// an edit entry naming messageID for a keyed post the route made before,
+// carrying the task the post reports on and its report mark, as the
+// console's notify frame does. An empty messageID mints a new one.
+func (a *InjectAdapter) PostNotifyFrame(conversation, messageID, text, replyTo string, report, edit bool) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	conv := a.conversationLocked(conversation)
+	if messageID == "" {
+		a.nextID = a.nextID + 1
+		messageID = injectMessageIDPrefix + strconv.Itoa(a.nextID)
+	}
+	kind := InjectEntryPost
+	if edit {
+		kind = InjectEntryEdit
+	}
+	// Every relayed entry is marked Report, the settled report or not: none
+	// is the turn's reply, and a turn's own reply carries no mark. Kept says
+	// which one is the settled report the gateway keeps (`report`).
+	a.appendLocked(conv, InjectEntry{Kind: kind, Text: text, MessageID: messageID, ReplyTo: replyTo, Report: true, Kept: report})
+	conv.relayed++
+	return messageID, nil
 }
 
 // PostMessage and EditMessage post text only: a chat message falls back to
@@ -1275,6 +1333,7 @@ func (a *InjectAdapter) conversationLocked(key string) *injectConversation {
 			a.rememberFloorLocked(oldest, injectFloor{
 				nextSeq:     evicted.nextSeq,
 				outstanding: max(0, evicted.handed-evicted.turns),
+				relayed:     evicted.relayed,
 				recovered:   evicted.recovered,
 			})
 		}
@@ -1282,7 +1341,7 @@ func (a *InjectAdapter) conversationLocked(key string) *injectConversation {
 	}
 	a.mints++
 	floor := a.floorLocked(key)
-	conv := &injectConversation{nextSeq: floor.nextSeq, handed: floor.outstanding, terminals: map[string]string{}, gen: a.mints, recovered: floor.recovered}
+	conv := &injectConversation{nextSeq: floor.nextSeq, handed: floor.outstanding, relayed: floor.relayed, terminals: map[string]string{}, gen: a.mints, recovered: floor.recovered}
 	a.conversations[key] = conv
 	a.order = append(a.order, key)
 	return conv
@@ -1296,6 +1355,8 @@ func (a *InjectAdapter) conversationLocked(key string) *injectConversation {
 type injectFloor struct {
 	nextSeq     int
 	outstanding int
+	// relayed is the relayed entries among the sequence's first nextSeq-1.
+	relayed int
 	// recovered carries injectConversation.recovered, so a re-mint isn't
 	// rebuilt again: its old tasks would replay above the floor.
 	recovered bool
@@ -1370,10 +1431,15 @@ type injectCounts struct {
 	starts        int
 	accepted      int
 	publishFailed int
-	// entries is the conversation's last sequence, not a count: numbering
-	// starts at the serving base (seqBase), and a wait compares it with a
-	// later reading.
-	entries          int
+	// entries counts the conversation's entries the turns made, the
+	// relayed ones (PostNotifyFrame) left out, so a wait comparing it with a
+	// later reading wakes on a turn's own entries alone. Numbering starts at
+	// the serving base (seqBase). It is not a cursor: see lastSeq.
+	entries int
+	// lastSeq is the conversation's last sequence, relayed entries
+	// included: the cursor a reply reads the entries after (snapshot), so
+	// a relayed entry before a POST doesn't pull earlier entries into it.
+	lastSeq          int
 	drops            int
 	turns            int
 	cancelsPublished int
@@ -1390,7 +1456,8 @@ func countsOf(conv *injectConversation) injectCounts {
 		starts:           conv.started.total,
 		accepted:         conv.accepted.total,
 		publishFailed:    conv.publishFailed.total,
-		entries:          conv.nextSeq - 1,
+		entries:          conv.nextSeq - 1 - conv.relayed,
+		lastSeq:          conv.nextSeq - 1,
 		drops:            conv.drops,
 		turns:            conv.turns,
 		cancelsPublished: conv.cancelsPublished,
@@ -1535,7 +1602,9 @@ func (a *InjectAdapter) waitCh() <-chan struct{} {
 	return a.notify
 }
 
-// handleInject is POST /inject: one inbound chat message.
+// handleInject is POST /inject: one inbound chat message. A turn answering a
+// report relayed onto its conversation names that report's task in replyTo
+// (injectRequest.ReplyTo); with none, it carries no kept report.
 func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	// First, before the method and before the body: an unauthenticated
 	// caller learns nothing from this door, not which methods it takes and
@@ -1593,6 +1662,10 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Profile == "" && len(req.Parameters) > 0 {
 		injectError(w, http.StatusBadRequest, "parameters go with a profile; platform takes none")
+		return
+	}
+	if req.ReplyTo != "" && !lib.ValidSubjectToken(req.ReplyTo) {
+		injectError(w, http.StatusBadRequest, "replyTo is not a task id")
 		return
 	}
 
@@ -1672,6 +1745,7 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 		Intent:       req.Intent,
 		Profile:      req.Profile,
 		Parameters:   req.Parameters,
+		ReplyTo:      req.ReplyTo,
 		// The durable dedupe's key, over the caller's own id only: a minted
 		// id can't repeat (injectSubmissionKey).
 		SubmissionKey: injectSubmissionKey(key, req.MessageID, req.Intent, req.Profile, req.Text),
@@ -1691,7 +1765,7 @@ func (a *InjectAdapter) handleInject(w http.ResponseWriter, r *http.Request) {
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
 	matched := note == injectMatchedNote
-	since := prior.entries
+	since := prior.lastSeq
 	if matched {
 		// The answer is an earlier attempt's, so the whole transcript, as an
 		// in-memory duplicate is answered (answerDuplicate).
@@ -1835,7 +1909,7 @@ func (a *InjectAdapter) handleCancel(w http.ResponseWriter, r *http.Request, key
 		a.log.Info("inject: the door published no cancel for a cancel request",
 			"conversation", key, "messageId", messageID, "refusal", refusal, "note", note)
 	}
-	entries, _, _ := a.snapshot(key, prior.entries, "")
+	entries, _, _ := a.snapshot(key, prior.lastSeq, "")
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		MessageID:              messageID,
@@ -2049,11 +2123,15 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	raw := strings.TrimPrefix(r.URL.Path, conversationsPath)
-	// The cancel route lives under the conversation it acts on, so one
-	// pattern serves both and the key is parsed once.
+	// The cancel and plant routes live under the conversation they act on,
+	// so one pattern serves all three and the key is parsed once.
 	cancel := strings.HasSuffix(raw, cancelSuffix)
 	if cancel {
 		raw = strings.TrimSuffix(raw, cancelSuffix)
+	}
+	plantReport := !cancel && strings.HasSuffix(raw, plantReportSuffix)
+	if plantReport {
+		raw = strings.TrimSuffix(raw, plantReportSuffix)
 	}
 	if raw == "" {
 		injectError(w, http.StatusBadRequest, "no conversation in the path")
@@ -2073,6 +2151,10 @@ func (a *InjectAdapter) handleConversation(w http.ResponseWriter, r *http.Reques
 	}
 	if cancel {
 		a.handleCancel(w, r, key)
+		return
+	}
+	if plantReport {
+		a.handlePlantReport(w, r, key)
 		return
 	}
 	if r.Method != http.MethodGet {

@@ -577,8 +577,8 @@ func DelegateTargetsOf(parts []Part) (DelegateTargets, bool, error) {
 // credential-proxy credential the gateway mints for one session turn, on the
 // turn's own submission rather than the pod, since one session pod can serve
 // several people in a thread. The session worker writes Token to its
-// CREDENTIAL_PROXY_TASK_TOKEN_FILE for that turn only and removes it when the
-// turn ends; a turn without the part runs with no file. The worker never
+// CREDENTIAL_PROXY_SESSION_TOKEN_FILE for that turn only and removes it when
+// the turn ends; a turn without the part runs with no file. The worker never
 // reads the claims: the broker verifies whatever is sent.
 type SessionTurnCredential struct {
 	Token string `json:"token"`

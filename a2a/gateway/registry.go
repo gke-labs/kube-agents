@@ -421,8 +421,12 @@ type TaskRef struct {
 	// False on entries written before it existed.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
 	// Interactive records that the task's grant carries the interactive run
-	// claim (runClaimsFor): it is a person's own turn, which may do what only
-	// that person's turn may (#6791's schedule writes). A steer from anyone
+	// claim (runClaimsFor), or that it is a session turn that qualifies for a
+	// session turn credential, which claims the same (credentialed:
+	// mintsSessionTurnCredential at a person's tier), whether or not the mint
+	// itself succeeded: it is a person's own turn, which may do what only that
+	// person's turn may
+	// (#6791's schedule writes). A steer from anyone
 	// but its requester is refused (steerTask), so no one else's text rides
 	// that grant. Never copied to a child or a wake. False on entries written
 	// before it existed, and on every task while the mint is off.
@@ -516,17 +520,19 @@ type TaskRef struct {
 	// existed.
 	// StatusMsgID is the rolling-line message of a turn that delegated:
 	// the child takes ActiveTask, and with it the only other copy, so the
-	// parent's line is kept here to close on the parent's terminal. A batch
-	// child, which never takes ActiveTask, keeps its own line here too.
+	// parent's line is kept here to close on the parent's terminal
+	// (relayTerminal) or return to the active task (deliverChildResult).
+	// A batch child, which never takes ActiveTask, keeps its own line here too.
 	StatusMsgID string `json:"statusMsgId,omitempty"`
 	// Lineless marks a task started with no rolling line at all: its
 	// backend shows task status itself (startTaskWith). A canceled one has
 	// no line to close at 🛑, so its terminal posts its one "🛑 canceled"
 	// (relayTerminal). Entries written before it read false, as before.
 	Lineless bool `json:"lineless,omitempty"`
-	// LineNote is a batch child's "(delegated to <addressee>)" note, kept
-	// with its line because the child never holds the active task, whose
-	// LineNote the single-child path reads.
+	// LineNote is the task's "(delegated to <addressee>)" note, kept on
+	// the entry so a batch child, an ending parent (relayTerminal), or a
+	// profile parent restored after its child ends (deliverChildResult)
+	// keeps its line note.
 	LineNote     string   `json:"lineNote,omitempty"`
 	Role         string   `json:"role,omitempty"`
 	ParentTaskID string   `json:"parentTaskId,omitempty"`
