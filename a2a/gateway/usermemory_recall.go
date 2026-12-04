@@ -49,12 +49,11 @@ const (
 
 // Recall outcomes, as the metric and the log name them.
 const (
-	recallOutcomeFound       = "found"
-	recallOutcomeNoMatch     = "no_match"
-	recallOutcomeError       = "error"
-	recallOutcomeTimeout     = "timeout"
-	recallOutcomeUnscoped    = "unscoped"
-	recallOutcomeNotRequired = "not_required"
+	recallOutcomeFound     = "found"
+	recallOutcomeNoMatch   = "no_match"
+	recallOutcomeError     = "error"
+	recallOutcomeTimeout   = "timeout"
+	recallOutcomeAbandoned = "abandoned"
 )
 
 // memoryRecall is one turn's recall in flight.
@@ -62,6 +61,10 @@ type memoryRecall struct {
 	scope   usermemory.Scope
 	done    chan struct{}
 	timeout time.Duration
+	cancel  context.CancelFunc
+	// joined says the turn joined or abandoned it; only the turn's own
+	// goroutine touches it.
+	joined bool
 	// standingRan says the standing-profile query ran.
 	standingRan bool
 
@@ -138,7 +141,8 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 	scope := usermemory.Classify(userMemoryTurn(authority, requester))
 	tags := scope.RecallTags()
 	if len(tags) == 0 {
-		g.metrics.userMemoryRecalled(recallOutcomeNotRequired)
+		// Never for a human turn, which always reads at least the shared
+		// tag; refused rather than recalled unscoped.
 		return nil
 	}
 	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: g.cfg.UserMemoryRecallTimeout}
@@ -150,6 +154,7 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 	r.standingRan = rec.PodName == "" || rec.MemoryStandingFor != memoryStandingKey(rec.BusSession, scope)
 	query := capAsk(strings.TrimSpace(text))
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.timeout)
+	r.cancel = cancel
 	go func() {
 		defer close(r.done)
 		defer cancel()
@@ -187,9 +192,10 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 // recall ran: unreachable when it failed or ran out of time, so the model
 // can tell "memory is down" from "nothing matched".
 func (g *Gateway) joinUserMemoryRecall(r *memoryRecall) (part lib.Part, standingSent bool, ok bool) {
-	if r == nil {
+	if r == nil || r.joined {
 		return lib.Part{}, false, false
 	}
+	r.joined = true
 	timer := time.NewTimer(r.timeout + userMemoryJoinGrace)
 	defer timer.Stop()
 	timedOut := false
@@ -225,6 +231,18 @@ func (g *Gateway) joinUserMemoryRecall(r *memoryRecall) (part lib.Part, standing
 	// The profile is the person's, not an incarnation's: whichever
 	// incarnation the turn lands on gets it when its query answered.
 	return part, r.standingRan && standingOK, true
+}
+
+// abandonUserMemoryRecall ends a recall its turn never joined: the turn was
+// refused after the recall started. Its calls are stopped and it is counted
+// as abandoned. A joined recall, or none, is left alone.
+func (g *Gateway) abandonUserMemoryRecall(r *memoryRecall) {
+	if r == nil || r.joined {
+		return
+	}
+	r.joined = true
+	r.cancel()
+	g.metrics.userMemoryRecalled(recallOutcomeAbandoned)
 }
 
 // buildUserMemory turns the two queries' results into the part. Items are

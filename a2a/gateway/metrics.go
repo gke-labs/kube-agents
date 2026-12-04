@@ -608,7 +608,7 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      userMemoryRecallsName,
-			Help:      "Per-user memory recalls on session-route turns, by outcome (found, no_match, error, timeout, not_required: the turn may read no memory); a recall that errors or times out never holds the turn.",
+			Help:      "Per-user memory recalls on session-route turns, by outcome (found, no_match, error, timeout, abandoned: the turn was refused before it used the recall); a recall that errors or times out never holds the turn.",
 		}, []string{labelOutcome}),
 		slackIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,

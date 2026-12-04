@@ -552,3 +552,29 @@ func TestAFailedRecallLogsNoErrorText(t *testing.T) {
 		t.Fatalf("log = %q: want the outcome and no error or message text", out)
 	}
 }
+
+// A turn refused after its recall started (here, at the session cap) never
+// joins it: the recall is counted as abandoned, not lost from the metric.
+func TestARecallForARefusedTurnIsCountedAbandoned(t *testing.T) {
+	t.Parallel()
+	f := newFakeHindsight(t)
+	r, spawn := memoryRig(t, f, 2*time.Second, func(c *Config) { c.MaxSessions = 1 })
+	// A session-routed conversation whose pod can't take the turn: the
+	// recall starts, then the fresh incarnation it needs is refused.
+	rec := &SessionRecord{Key: "discord:dm-capped", ContextID: "ctx-capped", Kind: "dm",
+		Addressee: "chat-old-mem", BusSession: "chat-old-mem", PodName: "chat-old-mem", SessionRouted: true, Profile: "chat"}
+	if err := r.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	spawn.setLive(2)
+	r.adapter.inbox <- InboundMessage{Conversation: rec.Key, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "how is prod?"}
+	waitFor(t, "the queued notice", postedContaining(r, sessionQueuedNext))
+	// At least once: the parked turn is tried again while it waits, and
+	// each try's recall is abandoned the same way.
+	waitFor(t, "the abandoned recall is counted", func() bool {
+		return counterValue(t, r.g.metrics.userMemoryRecalls.WithLabelValues(recallOutcomeAbandoned)) >= 1
+	})
+	if n := len(spawn.calls()); n != 0 {
+		t.Fatalf("spawned %d pods at the cap", n)
+	}
+}

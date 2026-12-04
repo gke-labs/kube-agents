@@ -1891,6 +1891,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			}
 		}
 		var recall *memoryRecall
+		// A turn refused after its recall started (the cap, placement, a
+		// capability) never joins it: counted, and its calls stopped.
+		defer func() { g.abandonUserMemoryRecall(recall) }()
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -3020,6 +3023,7 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 	}
 	msg = wordsAfter(msg, rest)
 	recall := g.startUserMemoryRecall(ctx, rec, authority, sessionTurnRequester(g.ps, backend, msg), agentText(msg))
+	defer g.abandonUserMemoryRecall(recall)
 	if !g.nextIncarnation(ctx, rec) {
 		return false
 	}
