@@ -22,8 +22,8 @@ parallel = True
 # `make` process tree: 867 with no coverage, 1895 under the C tracer, 1138
 # under this core. The cost of measuring is in the test processes' own Python;
 # what they shell out to is not measured and costs the same under each.
-# scripts/test_task_registration.py, the longest file of the sweep, spent 256,
-# 779 and 301 seconds of its own. The executed lines were the same but for
+# scripts/test_task_registration.py, one of the two longest files of the
+# sweep, spent 256, 779 and 301 seconds of its own. The executed lines were the same but for
 # two in agents/platform/scripts/credential_proxy.py: one a subprocess race
 # decides under either core, and one the C tracer missed on every run and this
 # core recorded on every run.
@@ -33,6 +33,7 @@ parallel = True
 # Python 3.11, which has no sys.monitoring, reads as before. The other case is
 # `branch = True` above on 3.12, where this core cannot measure branches:
 # the fallback is then silent too, and the cost above comes back with it.
+# tests/test_coverage_core.py fails when the core in use is not this one.
 # COVERAGE_CORE in the environment wins over this line: COVERAGE_CORE=ctrace
 # is the old behaviour for one run.
 core = sysmon
