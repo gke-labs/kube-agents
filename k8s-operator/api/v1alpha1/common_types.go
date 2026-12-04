@@ -2217,9 +2217,10 @@ type SecuritySpec struct {
 	// True omits `secrets` from the ClusterRole.
 	// False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
 	// strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-	// Absent (nil) grants `secrets` on a new install where the ClusterRole does
-	// not exist yet (when the operator holds `list` and `watch` on `secrets`).
-	// On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+	// Absent (nil) omits `secrets` on a new install where the ClusterRole does
+	// not exist yet. On an existing install, absent preserves the existing
+	// ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
 }
@@ -4252,13 +4253,14 @@ type ManagedRepoEntry struct {
 // SessionWorkerSpec configures the session pods the A2A gateway spawns.
 type SessionWorkerSpec struct {
 	// Type is the harness the session worker image runs. Absent is
-	// claude-code. The operator passes it to the gateway as
-	// A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-	// to each session pod as A2A_HARNESS, which the worker adapter's
-	// harness selector reads. It is pod configuration only: no route, bus
-	// subject or permission depends on it. claude-code is the only value
-	// accepted today.
-	// +kubebuilder:validation:Enum=claude-code
+	// core-agent, the harness the worker image carries. The operator passes
+	// it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+	// gateway passes it to each session pod as A2A_HARNESS, which the worker
+	// adapter's harness selector reads. It is pod configuration only: no
+	// route, bus subject or permission depends on it. claude-code is still
+	// accepted so an existing install validates, but the worker image no
+	// longer carries it.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
 }

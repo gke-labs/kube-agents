@@ -4884,9 +4884,16 @@ class DelegatedToVerifier(BaseVerifier):
         )
 
 
+def _word_count(text: str) -> int:
+    """The words in ``text``: tokens with a letter or digit, so an emoji is none."""
+    return sum(1 for w in text.split() if any(ch.isalnum() for ch in w))
+
+
 # How much of the answer's headline a reply_chat reason quotes, so a failure
 # names the message it read without echoing a long answer.
 _REPLY_CHAT_HEADLINE_ECHO = 80
+# And how much of the first over-long option label it quotes.
+_REPLY_CHAT_LABEL_ECHO = 60
 
 _NO_ANSWER_CHAT_REASON = (
     "the run did not report the chat message its answer was laid out with: the record came "
@@ -4940,6 +4947,9 @@ class ReplyChatVerifier(BaseVerifier):
     ``next_step``: exactly one choice is a next step (``next: true``).
     ``min_choices``: at least this many choices that are not a next step,
     the options an answer offers to choose between.
+    ``max_option_words``: every option (a choice that is not a next step) is
+    at most this many words: a short name for the button, not a sentence. It
+    reads no option as a pass, so pair it with ``min_choices``.
     ``any_of_patterns``: at least one regular expression matches the
     message's words. ``forbidden_patterns``: none does. The words are every
     text the message carries (``_reply_chat_words``), one per line,
@@ -4962,6 +4972,7 @@ class ReplyChatVerifier(BaseVerifier):
     headline: bool = False
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
+    max_option_words: int | None = Field(default=None, ge=1)
     any_of_patterns: list[str] = Field(default_factory=list)
     forbidden_patterns: list[str] = Field(default_factory=list)
 
@@ -4973,10 +4984,11 @@ class ReplyChatVerifier(BaseVerifier):
             and self.min_choices is None
             and not self.any_of_patterns
             and not self.forbidden_patterns
+            and self.max_option_words is None
         ):
             raise ValueError(
                 "reply_chat needs at least one of headline, next_step, min_choices, "
-                "any_of_patterns, forbidden_patterns"
+                "max_option_words, any_of_patterns, forbidden_patterns"
             )
         for pattern in self.any_of_patterns + self.forbidden_patterns:
             if not pattern.strip():
@@ -5016,6 +5028,10 @@ class ReplyChatVerifier(BaseVerifier):
             problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
         if self.min_choices is not None and len(options) < self.min_choices:
             problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        if self.max_option_words is not None:
+            long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
+            if long:
+                problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
         # The surface report_contains searches its patterns over: Markdown
         # emphasis dropped and whitespace collapsed, line by line.
         words = pattern_surface(_reply_chat_words(chat))

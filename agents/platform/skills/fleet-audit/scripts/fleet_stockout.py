@@ -142,6 +142,13 @@ AUTOSCALER_LOG_ID = "container.googleapis.com/cluster-autoscaler-visibility"
 AUTOSCALER_FRESHNESS_HOURS = 24
 AUTOSCALER_FRESHNESS = f"{AUTOSCALER_FRESHNESS_HOURS}h"
 AUTOSCALER_LOG_LIMIT = 1000
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and the
+# cluster name in the autoscaler filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 AUTOSCALER_OUT_OF_RESOURCES = "scale.up.error.out.of.resources"
 AUTOSCALER_STOCKOUT_MESSAGE_IDS = {
     AUTOSCALER_OUT_OF_RESOURCES,
@@ -1042,6 +1049,15 @@ def _record(argv_str: str, result: Run) -> dict:
         "duration_s": round(result.duration_s, 2),
         "output_sha256": output_digest(result.stdout),
     }
+
+
+def with_time_bound(filter_text: str, freshness: timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.now(timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
 
 
 def run_logging_read(
@@ -4996,6 +5012,7 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
         f'AND resource.labels.location="{location}" '
         f"AND (jsonPayload.noDecisionStatus.noScaleUp:* OR jsonPayload.resultInfo.results.errorMsg:*)"
     )
+    logging_filter = with_time_bound(logging_filter, timedelta(hours=AUTOSCALER_FRESHNESS_HOURS))
     logging_argv = [
         "gcloud", "logging", "read", logging_filter,
         "--project", project, "--freshness", AUTOSCALER_FRESHNESS,

@@ -120,7 +120,8 @@ way the notify route posts a scheduled report, then sends the reply as the conve
 with `replyTo` set to the report's root ([`bench/kube_agents_bench/planted_report.py`](../../bench/kube_agents_bench/planted_report.py)).
 The reply's answer is the deliverable. The harness writes `harness_report_planted` for the plant, and
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
-infrastructure. Inject transport only.
+infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
+holder; any other failure is not, as the report may already be kept. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -500,7 +501,7 @@ from the route's `childCount`, which counts a repeated addressee each time where
 inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; `any_of_patterns`, at least one regular expression matches the message's words (every text it carries, normalized as `report_contains` normalizes its patterns' text, searched without regard to case), and `forbidden_patterns`, none does; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+choices; `max_option_words`, that no other choice runs past that many words; `any_of_patterns`, at least one regular expression matches the message's words (every text it carries, normalized as `report_contains` normalizes its patterns' text, searched without regard to case), and `forbidden_patterns`, none does; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker

@@ -108,6 +108,15 @@ spec:
             - name: A2A_GATEWAY_POD_POLICY
               value: "true"
             {{- end }}
+            {{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}
+            # The chart rendered the AgentSchedule creator admission policy
+            # (templates/agentschedule-creator-admission-policy.yaml), from the same
+            # helper. Without it the operator admits no user schedule: a run's tier
+            # is its creator's, and only the policy keeps the creator honest. It
+            # says the policy was rendered; the operator reads it before trusting it.
+            - name: A2A_AGENTSCHEDULE_CREATOR_POLICY
+              value: "true"
+            {{- end }}
             {{- if include "kube-agents.a2aDispatcherJobPolicyEnabled" . }}
             # The chart rendered the A2A dispatcher's Job admission policy, from the
             # same helper. The operator runs the dispatcher's Job mode only under it.

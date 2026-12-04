@@ -44,8 +44,9 @@ writes each task's `settings.json` itself, as an empty object. The reason is
 the rule of this format: a persona is written once for every harness, so
 nothing in it can depend on a feature of one harness. A hook is a feature of
 Claude Code. This package renders a persona for `claude-code` and for
-`core-agent`, and an AgentProfile's `spec.harness.type` accepts `claude-code`
-only, so a hook could be rendered for one harness only today. Rows 1 and 15
+`core-agent`. An AgentProfile's `spec.harness.type` defaults to `core-agent`,
+and workers refuse `claude-code`, which the worker image no longer carries, so
+a hook would serve no harness the image runs. Rows 1 and 15
 of [the hooks design](../../../docs/designs/profile-worker-hooks.md) record
 the decision: no hook mechanism is built now, and a later design can open
 one.
@@ -104,10 +105,10 @@ leaves out a file of the manifest's name at any depth; here only the root
 manifest is left out, because a skill's files are rendered.
 
 `CheckTree(dir, scope)` runs the same check over the part of a directory
-that `scope` selects, for a tree that is not a persona directory. The
-session worker uses it on its Claude Code home, where only `CLAUDE.md` and
-`skills/` are the image's and the harness keeps its own state beside them.
-Another harness's worker runs it over that harness's persona directory.
+that `scope` selects, for a tree that is not a persona directory. A session
+worker runs it over its harness's persona directory. (The Claude Code home it
+was written for, where the harness kept its own state beside the image's
+files, is no longer in the image.)
 Paths outside the scope are not entered, and a manifest entry outside it is
 refused.
 
@@ -135,9 +136,10 @@ with: `A2A_HARNESS`, which the operator sets from the AgentProfile's
 PlatformAgent's `spec.harness.sessionWorker.type`), or on a profile worker
 `PROFILE_HARNESS` when that is unset (`claude-code`, `antigravity` or
 `core-agent`). A session pod refuses `antigravity` unless
-`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH` are set, and `core-agent`
-unless `A2A_HARNESS_UNISOLATED=allow` is set, until #6710 lands. A profile
-worker refuses `antigravity`, which has no persona adapter yet.
+`A2A_HARNESS_UNISOLATED=allow` and `A2A_HARNESS_PATH` are set, until #6710
+lands. `core-agent` needs no waiver: it runs one turn per process behind the
+worker's isolation checks. A profile worker refuses `antigravity`, which has no
+persona adapter yet.
 
 - **`claude-code`** (`claudecode`): the built-ins map to Claude Code's
   tools as `read_file` → `Read`, `Glob`, `Grep`, `LS`, `NotebookRead`;
@@ -234,15 +236,18 @@ Run these from `a2a/`:
 
 ```sh
 go run ./cmd/persona validate --in <dir>
-go run ./cmd/persona render --harness claude-code --in <dir> --out /tmp/out \
+go run ./cmd/persona render --harness core-agent --in <dir> --out /tmp/out \
   --relay-url http://credential-proxy:8765/v1/mcp \
   --relay-command 'node /opt/mcp-remote/dist/proxy.js {url} --transport http-only'
 ```
 
-`render` writes into an empty `--out` and prints `{args, model, warnings}`
-as JSON on stdout; the warnings also go to stderr. `--relay-command` is
+`render` writes into an empty `--out` and prints `{args, allowed,
+mcpServers, model, warnings}` as JSON on stdout; the warnings also go to
+stderr. A `core-agent` rendering carries its grants in `allowed` and its
+servers in `mcpServers`, and refuses what it can't take rather than warn. `--relay-command` is
 space-separated, and `{url}` becomes each server's relay URL; a relay with no `{url}` in its args is an error. Without the
-relay flags every broker server is dropped; the two go together, and either
+relay flags, `core-agent` refuses a persona with a broker server (`claude-code`
+drops each one); the two go together, and either
 one alone is a usage error.
 
 A dispatched profile worker renders with its own relay, not `mcp-remote`:

@@ -3201,6 +3201,26 @@ class CollectClusterTest(unittest.TestCase):
     def issued_advice_reads(self):
         return [a for a in self.issued if a[:5] == ["gcloud", "beta", "compute", "advice", "capacity-history"]]
 
+    def test_an_autoscaler_read_of_a_cluster_named_with_the_time_word_keeps_its_window(self):
+        """gcloud and the relay add no bound to a filter that holds the word
+        timestamp, and the cluster's name is in this filter: the read writes its
+        own bound."""
+        self.run_with(cluster=dict(self.CLUSTER, name="prod-timestamp-authority"))
+        (read,) = [argv for argv in self.issued if argv[1:3] == ["logging", "read"]]
+        self.assertTrue(read[3].startswith('timestamp>="'), read[3])
+        self.run_with()
+        (read,) = [argv for argv in self.issued if argv[1:3] == ["logging", "read"]]
+        self.assertFalse(read[3].startswith("timestamp"), read[3])
+
+    def test_with_time_bound_writes_a_bound_only_when_the_word_is_there(self):
+        window = fs.timedelta(hours=24)
+        self.assertEqual(fs.with_time_bound('resource.labels.cluster_name="prod"', window), 'resource.labels.cluster_name="prod"')
+        bounded = fs.with_time_bound('resource.labels.cluster_name="prod-timestamp"', window)
+        start = fs.datetime.strptime(bounded.split('"')[1], fs.FILTER_TIME_FORMAT).replace(tzinfo=fs.timezone.utc)
+        age = fs.datetime.now(fs.timezone.utc) - start
+        self.assertTrue(fs.timedelta(hours=23, minutes=59) <= age <= fs.timedelta(hours=24, minutes=1), age)
+        self.assertTrue(bounded.endswith(' AND (resource.labels.cluster_name="prod-timestamp")'), bounded)
+
     def test_a_clean_autoscaler_window_records_the_read_it_made(self):
         """"Nothing in 24h" is the answer this check exists to give. Recording
         nothing for it makes a healthy cluster look unaudited."""
