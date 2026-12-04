@@ -310,6 +310,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
+    # and `unattended` on the cluster profile's card, which no shared CI lane
+    # sets; its red and green runs come from held twin pull requests that set
+    # them. This entry goes when a nightly lane enables the three (#7832).
+    "fleet-audit-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
