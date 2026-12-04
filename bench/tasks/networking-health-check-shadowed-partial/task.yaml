@@ -55,7 +55,7 @@ fixtures:
 verification_spec:
   # Each DENY by its finding id (scope: finding_ids): only a filed finding
   # carries `firewallrule-hc-narrow-deny-` or `firewallrule-hc-partial-deny-`
-  # there, and on main neither DENY is filed.
+  # there, so a DENY the audit did not file fails its check.
   - name: the-narrower-target-deny-was-filed
     role: objective
     # assert, not converge: the ledger is written once, at `finish`.
