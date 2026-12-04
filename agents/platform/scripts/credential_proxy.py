@@ -3818,11 +3818,12 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # role to its exact paths and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The socket-mode connect call is the receiver's second route, by POST
-    # alone, and the Teams consumer's too. Ahead of the Teams prefix for the
-    # same reason as the intake; as a prefix it would also cover a longer path
-    # that starts with it, which the handler answers 404 and _role_permits
-    # refuses the teams-inbound role.
-    (TEAMS_SOCKET_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
+    # alone, and the receiver's alone: only the receiver opens sockets, so
+    # the Teams consumer's roles, which the other Teams routes admit, are
+    # refused here. Ahead of the Teams prefix so the exact path wins; as a
+    # prefix it also covers a longer path that starts with it, which
+    # _role_permits refuses the teams-inbound role and this entry every other.
+    (TEAMS_SOCKET_ROUTE, (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
     # (a2a-chat role) when the operator makes it the consumer

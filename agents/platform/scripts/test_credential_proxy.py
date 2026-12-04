@@ -7726,9 +7726,9 @@ class RequiredRoleTest(unittest.TestCase):
             credential_proxy.required_roles(credential_proxy.TEAMS_INBOUND_ROUTE),
         )
 
-    def test_the_teams_socket_route_admits_the_chat_role_and_the_inbound_receiver(self):
+    def test_the_teams_socket_route_admits_the_inbound_receiver_alone(self):
         self.assertEqual(
-            (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_TEAMS_INBOUND),
+            (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,),
             credential_proxy.required_roles(credential_proxy.TEAMS_SOCKET_ROUTE),
         )
         # The exact entries sit ahead of the Teams prefix, which would otherwise
@@ -7762,7 +7762,7 @@ class RequiredRoleTest(unittest.TestCase):
             "/v1/chat/teams/api",
             "/v1/chat/teams/socket",
         )
-        receiver_routes = (credential_proxy.TEAMS_INBOUND_ROUTE, credential_proxy.TEAMS_SOCKET_ROUTE)
+        receiver_alone = (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
         self.assertEqual((credential_proxy.CALLER_ROLE_CHAT,), credential_proxy._teams_route_roles(False))
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_A2A_CHAT),
@@ -7770,12 +7770,12 @@ class RequiredRoleTest(unittest.TestCase):
         )
         for armed in (False, True):
             consumer = credential_proxy._teams_route_roles(armed)
-            # The intake's and the socket connect's exact entries carry the
-            # consumer roles plus the inbound receiver's; the prefix entry
-            # carries the consumer roles.
+            # The intake's exact entry carries the consumer roles plus the
+            # inbound receiver's; the prefix entry carries the consumer roles;
+            # the socket connect's entry is the receiver's alone either way.
             table = tuple(
-                (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
-                if prefix in receiver_routes
+                (prefix, consumer + receiver_alone)
+                if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
                 else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
                 for prefix, roles in credential_proxy.ROUTE_ROLES
             )
@@ -7786,8 +7786,10 @@ class RequiredRoleTest(unittest.TestCase):
                     # the pull and its receipts resolve to it too; _role_permits,
                     # not this table, holds the receiver to POST on the exact path.
                     want = consumer
-                    if path.startswith(receiver_routes):
-                        want = consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
+                    if path.startswith(credential_proxy.TEAMS_INBOUND_ROUTE):
+                        want = consumer + receiver_alone
+                    if path.startswith(credential_proxy.TEAMS_SOCKET_ROUTE):
+                        want = receiver_alone
                     self.assertEqual(want, credential_proxy.required_roles(path), (armed, path))
                 self.assertEqual(
                     (credential_proxy.CALLER_ROLE_CHAT,),
@@ -8001,27 +8003,61 @@ class RolePermitsTest(unittest.TestCase):
                 status, payload = handler.replies[0]
                 self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
 
-    def test_the_socket_connect_admits_the_teams_roles_and_refuses_every_other_role(self):
+    def test_the_socket_connect_admits_the_inbound_receiver_alone(self):
+        """Only the receiver opens sockets: every other role is refused the
+        connect call, the Teams consumer's roles included, which the intake,
+        the pull and the outbound API admit."""
         connect = credential_proxy.TEAMS_SOCKET_ROUTE
-        admitted = credential_proxy.TEAMS_ROUTE_ROLES + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
-        self.assertIn(credential_proxy.CALLER_ROLE_CHAT, admitted)
-        for role in admitted:
-            with self.subTest(admitted=role):
-                handler, principal = self._handler(connect, role)
-                handler.command = "POST"
-                self.assertTrue(handler._role_permits(principal))
-                self.assertEqual([], handler.replies)
-        refused = [role for role in credential_proxy.CALLER_ROLES if role not in admitted]
-        self.assertIn(credential_proxy.CALLER_ROLE_SHELL, refused)
-        self.assertIn(credential_proxy.CALLER_ROLE_PROFILE, refused)
+        receiver = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        handler, principal = self._handler(connect, receiver)
+        handler.command = "POST"
+        self.assertTrue(handler._role_permits(principal))
+        self.assertEqual([], handler.replies)
+        refused = [role for role in credential_proxy.CALLER_ROLES if role != receiver]
+        for role in (
+            credential_proxy.CALLER_ROLE_CHAT,
+            credential_proxy.CALLER_ROLE_A2A_CHAT,
+            credential_proxy.CALLER_ROLE_SHELL,
+            credential_proxy.CALLER_ROLE_PROFILE,
+        ):
+            self.assertIn(role, refused)
         for role in refused:
-            with self.subTest(refused=role):
-                handler, principal = self._handler(connect, role)
-                handler.command = "POST"
-                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-                    self.assertFalse(handler._role_permits(principal))
-                status, payload = handler.replies[0]
-                self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+            for path in (connect, connect + "/amer"):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_stays_the_receivers_alone_where_the_a2a_gateway_serves_teams(self):
+        """With the A2A gateway armed as the Teams consumer the other Teams
+        routes admit the a2a-chat role as well; the connect call still admits
+        neither consumer."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        consumer = credential_proxy._teams_route_roles(True)
+        table = tuple(
+            (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+            if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
+            else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
+            for prefix, roles in credential_proxy.ROUTE_ROLES
+        )
+        with mock.patch.object(credential_proxy, "ROUTE_ROLES", table):
+            for role in consumer:
+                with self.subTest(refused=role):
+                    # The consumer reaches its own routes and not this one.
+                    handler, principal = self._handler("/v1/chat/teams/api", role)
+                    handler.command = "POST"
+                    self.assertTrue(handler._role_permits(principal))
+                    handler, principal = self._handler(connect, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+            handler, principal = self._handler(connect, credential_proxy.CALLER_ROLE_TEAMS_INBOUND)
+            handler.command = "POST"
+            self.assertTrue(handler._role_permits(principal))
 
     def test_the_shell_cannot_reach_a_chat_route(self):
         handler, principal = self._handler(
