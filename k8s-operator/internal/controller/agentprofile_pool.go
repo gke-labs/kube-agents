@@ -94,9 +94,9 @@ const (
 	profileWorkerTmpPath          = "/tmp"
 	profileWorkerHomeTmpSizeLimit = "1Gi"
 
-	// An emptyDir once used for the harness's per-task config directories
-	// (lib.ProfileConfigRoot). The worker writes none now: core-agent reads
-	// its sealed persona. The mount goes in a later cleanup (#7795).
+	// The harness's per-task config directories (its CLAUDE_CONFIG_DIR):
+	// an emptyDir of their own, apart from the working directory, which the
+	// worker renders the persona into read-only (lib.ProfileConfigRoot).
 	profileWorkerConfigVolume = "harness-config"
 	profileWorkerConfigPath   = "/var/run/kube-agents/harness-config"
 
