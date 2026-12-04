@@ -23,7 +23,8 @@ jobs:
     # nobody reads its summary.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
-    # A backstop for a registry that hangs, far above the minutes that a run takes.
+    # A backstop. A read that fails shows as "not checked" in the report. A
+    # registry that hangs on many reads ends the job here, and that run is red.
     timeout-minutes: 60
     permissions:
       contents: read # check out images.json and its history
@@ -36,9 +37,27 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # The script needs the standard library only, so the Python of the runner
-      # is enough. The registry reads are tag lists and manifest HEAD requests
-      # with no login, and no image is pulled. They go to each registry itself:
-      # mirror.gcr.io can trail a registry by days.
+      # The script reads the registries through `crane`, the tool that
+      # `scripts/mirror_images.sh` takes for its copies: `crane ls` for a tag
+      # list and `crane digest` for the digest of a tag. This job has no login
+      # step, so the reads are anonymous. The release is pinned by version and
+      # by the sha256 of its archive. If the install fails, the run is red: a
+      # green run that read no registry would tell nobody.
+      - name: Install crane
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${archive}"
+          echo "${CRANE_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" crane
+          sudo install -m 0755 "$RUNNER_TEMP/crane" /usr/local/bin/crane
+          crane version
+
+      # The script needs the standard library and `crane` only, so the Python
+      # of the runner is enough. No image is pulled. The reads go to each
+      # registry itself: mirror.gcr.io can trail a registry by days.
       - name: Write the report to the job summary
         run: python3 scripts/image_pin_report.py

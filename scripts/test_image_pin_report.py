@@ -3,25 +3,25 @@
 
 Run: cd scripts && python3 -m unittest test_image_pin_report
 
-Nothing reaches the network: the report gets a registry that answers from a
-dict, and the registry client gets an opener that answers from a list. The age
-of a pin is read with git from a small repository that each test builds. The
-workflow file is read as YAML, because a wrong trigger or permission shows only
-on a runner.
+Nothing reaches the network and nothing starts `crane`: the report gets a
+registry that answers from a dict, and the `crane` wrapper gets a command
+runner that answers from a list. The age of a pin is read with git from a small
+repository that each test builds. The workflow file is read as YAML, because a
+wrong trigger, permission or tool pin shows only on a runner.
 """
 
 import contextlib
 import datetime
-import email.message
-import http.client
+import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -44,6 +44,23 @@ DIGEST_B = "sha256:" + "b" * 64
 # The identity and the signing switch go on the command line, so that the test
 # commits need no git configuration of the host and change none.
 GIT_IDENTITY = ("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false")
+# The tools of the host that the run text of the install step needs.
+STEP_TOOLS = ("bash", "tar", "sha256sum")
+# Stands in for curl: it writes the archive of the test to the file after `-o`.
+CURL_STAND_IN = """#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then cp "{archive}" "$2"; exit 0; fi
+  shift
+done
+exit 2
+"""
+# Stands in for sudo: it records its command and does the `install` into a folder of the test.
+SUDO_STAND_IN = """#!/bin/sh
+echo "$@" > "{calls}"
+[ "$1" = "install" ] || exit 2
+cp "$4" "{bin}/crane"
+chmod 0755 "{bin}/crane"
+"""
 
 
 def inventory(*entries):
@@ -263,7 +280,10 @@ class ReportTest(GitRepoCase):
                 "reg.example/old-behind": ["1.0.0", "1.0.4", "1.1.0"],
                 "reg.example/old-current": ["2.0.0", "1.9.0"],
                 "reg.example/old-moved": ["3.0.0"],
-                "reg.example/unreachable": urllib.error.URLError("timed out"),
+                "reg.example/unreachable": RuntimeError(
+                    "`crane ls reg.example/unreachable` failed with exit code 1: "
+                    "unexpected status code 503: <html>busy</html>"
+                ),
                 "reg.example/young-behind": ["4.0.0", "4.0.1"],
             },
             digests={
@@ -306,35 +326,54 @@ class ReportTest(GitRepoCase):
         row = self.rows(text)["`unreachable`"]
         # The tag list failed; the digest of the same pin was still read.
         self.assertEqual(row[:5], ["`5.0.0`", "**100** (more than 30)", "—", "—", "same"])
-        # The text of a URLError has angle brackets; as markup the page would drop the reason.
-        self.assertEqual(row[5], "tags: URLError: &lt;urlopen error timed out&gt;")
+        # The error text of a registry can have angle brackets; as markup the page would drop it.
+        self.assertEqual(
+            row[5],
+            "tags: RuntimeError: `crane ls reg.example/unreachable` failed with exit code 1: "
+            "unexpected status code 503: &lt;html&gt;busy&lt;/html&gt;",
+        )
 
     def test_a_pin_with_no_version_in_its_tag_gets_the_digest_read_and_no_tag_list(self):
         _, text = self.run_report()
         self.assertEqual(self.rows(text)["`no-version`"], ["`stable`", "**100** (more than 30)", "—", "—", "same", "—"])
         self.assertNotIn(("tags", "reg.example/no-version"), self.registry.calls)
 
-    def test_no_answer_of_a_registry_ends_the_run(self):
-        # Faults that are no OSError, and bodies of another form than the API.
+    def test_no_read_that_fails_ends_the_run(self):
+        # A time limit, a missing command, a failed command and a network fault.
         faults = {
-            "reg.example/old-behind": http.client.IncompleteRead(b"{"),
-            "reg.example/old-current": http.client.BadStatusLine("x"),
-            "reg.example/young-behind": AttributeError("'list' object has no attribute 'get'"),
+            "reg.example/old-behind": subprocess.TimeoutExpired(["crane", "ls", "reg.example/old-behind"], 300),
+            "reg.example/old-current": FileNotFoundError(2, "No such file or directory", "crane"),
+            "reg.example/young-behind": RuntimeError("`crane ls reg.example/young-behind` failed with exit code 1: denied"),
+            "reg.example/old-moved": OSError("Network is unreachable"),
         }
         self.registry._tags.update(faults)
-        self.registry._tags["reg.example/old-moved"] = ["3.0.0", None, 7]
-        self.registry._digests[("reg.example/no-version", "stable")] = ValueError("the answer has no header")
+        self.registry._digests[("reg.example/no-version", "stable")] = ValueError("`crane digest` gave no digest")
         code, text = self.run_report()
         self.assertEqual(code, 0)
         rows = self.rows(text)
-        self.assertTrue(rows["`old-behind`"][5].startswith("tags: IncompleteRead"))
-        self.assertTrue(rows["`old-current`"][5].startswith("tags: BadStatusLine"))
-        self.assertTrue(rows["`young-behind`"][5].startswith("tags: AttributeError"))
-        self.assertTrue(rows["`old-moved`"][5].startswith("tags: TypeError"))
+        self.assertTrue(rows["`old-behind`"][5].startswith("tags: TimeoutExpired"))
+        self.assertTrue(rows["`old-current`"][5].startswith("tags: FileNotFoundError"))
+        self.assertTrue(rows["`young-behind`"][5].startswith("tags: RuntimeError"))
+        self.assertTrue(rows["`old-moved`"][5].startswith("tags: OSError"))
         # A digest that could not be read is not a new digest, and the pin is not due for it.
-        self.assertEqual(rows["`no-version`"][4:], ["—", "digest: ValueError: the answer has no header"])
+        self.assertEqual(rows["`no-version`"][4:], ["—", "digest: ValueError: `crane digest` gave no digest"])
         self.assertIn("6 not checked", text)
         self.assertIn("upstream): `old-moved`.", text)
+
+    def test_a_run_with_no_crane_shows_each_read_as_not_checked_and_does_not_fail(self):
+        def no_crane(argv, **kwargs):
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+        self.registry = report.Crane(run=no_crane)
+        code, text = self.run_report()
+        self.assertEqual(code, 0)
+        rows = self.rows(text)
+        self.assertEqual(len(rows), 6)
+        for name, row in rows.items():
+            self.assertIn("FileNotFoundError", row[5], name)
+            self.assertIn("crane", row[5], name)
+        self.assertIn("6 not checked", text)
+        self.assertIn("upstream): none.", text)
 
     def test_the_counts_and_the_due_line(self):
         _, text = self.run_report()
@@ -378,123 +417,98 @@ class ReportTest(GitRepoCase):
         self.assertEqual(status.stdout, "")
 
 
-class FakeResponse:
-    def __init__(self, body=None, headers=None):
-        self._body = json.dumps(body or {}).encode()
-        self.headers = email.message.Message()
-        for key, value in (headers or {}).items():
-            self.headers[key] = value
+class CraneTest(unittest.TestCase):
+    """The `crane` wrapper against a command runner that records each call and answers from a list."""
 
-    def read(self, *_):
-        return self._body
+    def runner(self, answers):
+        self.calls = []
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        return False
-
-
-class RegistryClientTest(unittest.TestCase):
-    """The client against an opener that records each request and answers from a list."""
-
-    CHALLENGE = 'Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:o/i:pull"'
-    NEXT = {"Link": '</v2/o/i/tags/list?n=1000&last=x>; rel="next"'}
-
-    def opener(self, answers):
-        self.requests = []
-
-        def open_(request, timeout=None):
-            self.requests.append((request.get_method(), request.full_url, dict(request.header_items())))
-            answer = answers(len(self.requests)) if callable(answers) else answers.pop(0)
+        def run(argv, **kwargs):
+            self.calls.append((argv, kwargs))
+            answer = answers.pop(0)
             if isinstance(answer, Exception):
                 raise answer
             return answer
 
-        return open_
+        return run
+
+    def crane(self, answers):
+        return report.Crane(self.runner(answers))
 
     @staticmethod
-    def unauthorized(challenge):
-        headers = email.message.Message()
-        headers["WWW-Authenticate"] = challenge
-        return urllib.error.HTTPError("u", 401, "Unauthorized", headers, None)
+    def done(stdout="", returncode=0, stderr=""):
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
 
-    def test_a_tag_list_follows_the_next_page_and_docker_hub_gets_its_api_host(self):
-        first = FakeResponse({"tags": ["1.0.0"]}, {"Link": '</v2/library/nats/tags/list?n=1000&last=1.0.0>; rel="next"'})
-        registry = report.Registry(self.opener([first, FakeResponse({"tags": ["1.0.1"]})]))
-        self.assertEqual(registry.tags("docker.io/library/nats"), ["1.0.0", "1.0.1"])
-        self.assertEqual(
-            [url for _, url, _ in self.requests],
-            [
-                "https://registry-1.docker.io/v2/library/nats/tags/list?n=1000",
-                "https://registry-1.docker.io/v2/library/nats/tags/list?n=1000&last=1.0.0",
-            ],
+    def test_the_tag_list_is_one_crane_ls_with_no_shell_and_a_time_limit(self):
+        crane = self.crane([self.done("1.0.0\n1.0.1\nlatest\n")])
+        self.assertEqual(crane.tags("docker.io/library/nats"), ["1.0.0", "1.0.1", "latest"])
+        argv, kwargs = self.calls[0]
+        # `--` ends the options, so a name that starts with `-` stays a name.
+        self.assertEqual(argv, ["crane", "ls", "--", "docker.io/library/nats"])
+        self.assertFalse(kwargs.get("shell", False))
+        # The output comes back as text: the tags are compared as text.
+        self.assertTrue(kwargs["capture_output"])
+        self.assertTrue(kwargs["text"])
+        self.assertEqual(kwargs["timeout"], report.CRANE_TIMEOUT_SECONDS)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_repository_with_no_tag_gives_an_empty_list(self):
+        crane = self.crane([self.done("")])
+        self.assertEqual(crane.tags("quay.io/o/i"), [])
+
+    def test_the_digest_is_one_crane_digest_of_the_tag(self):
+        crane = self.crane([self.done(DIGEST_A + "\n")])
+        self.assertEqual(crane.digest("quay.io/o/i", "v1"), DIGEST_A)
+        self.assertEqual(self.calls[0][0], ["crane", "digest", "--", "quay.io/o/i:v1"])
+
+    def test_a_command_that_fails_raises_with_its_exit_code_and_the_end_of_its_error_text(self):
+        long_text = "x" * 500 + " GET https://quay.io/v2/: unexpected status code 503\n"
+        crane = self.crane([self.done(returncode=1, stderr=long_text)])
+        with self.assertRaises(RuntimeError) as raised:
+            crane.tags("quay.io/o/i")
+        text = str(raised.exception)
+        self.assertTrue(text.startswith("`crane ls -- quay.io/o/i` failed with exit code 1: "))
+        self.assertTrue(text.endswith("unexpected status code 503"))
+        self.assertLess(len(text), 400)
+
+    def test_a_tag_that_the_registry_does_not_have_is_a_fault_and_not_a_new_digest(self):
+        # What `crane digest` prints for an absent tag: two lines on stderr, exit code 1.
+        absent = (
+            "HEAD request failed, falling back on GET: HEAD https://quay.io/v2/o/i/manifests/v9: "
+            "unexpected status code 404 Not Found (HEAD responses have no body, use GET for details)\n"
+            "Error: GET https://quay.io/v2/o/i/manifests/v9: MANIFEST_UNKNOWN: manifest unknown; unknown tag=v9\n"
         )
+        crane = self.crane([self.done(returncode=1, stderr=absent)])
+        with self.assertRaisesRegex(RuntimeError, r"exit code 1: .*MANIFEST_UNKNOWN: manifest unknown; unknown tag=v9$"):
+            crane.digest("quay.io/o/i", "v9")
+        # Through the report: the pin is "not checked" with that reason, and it is not due for it.
+        pin = {"name": "p", "repository": "quay.io/o/i", "tag": "v9", "digest": DIGEST_A}
+        answers = [self.done("v9\n"), self.done(returncode=1, stderr=absent)]
+        row = report.assess(pin, 100, self.crane(answers), report.MAX_AGE_DAYS)
+        self.assertIsNone(row["digest_moved"])
+        self.assertEqual(len(row["not_checked"]), 1)
+        self.assertIn("digest: RuntimeError", row["not_checked"][0])
+        self.assertIn("unknown tag=v9", row["not_checked"][0])
 
-    def test_a_token_challenge_is_answered_with_one_anonymous_token_for_each_page(self):
-        registry = report.Registry(
-            self.opener(
-                [
-                    self.unauthorized(self.CHALLENGE),
-                    FakeResponse({"token": "t0"}),
-                    FakeResponse({"tags": ["a"]}, self.NEXT),
-                    FakeResponse({"tags": ["b"]}, self.NEXT),
-                    FakeResponse({"tags": None}),
-                ]
-            )
-        )
-        self.assertEqual(registry.tags("ghcr.io/o/i"), ["a", "b"])
-        urls = [url for _, url, _ in self.requests]
-        self.assertEqual(urls[1], "https://ghcr.io/token?service=ghcr.io&scope=repository%3Ao%2Fi%3Apull")
-        self.assertEqual(urls[2], "https://ghcr.io/v2/o/i/tags/list?n=1000")
-        # Three pages: one challenge, one token request, and the token on each page after it.
-        self.assertEqual(len(self.requests), 5)
-        self.assertEqual([h.get("Authorization") for _, _, h in self.requests[2:]], ["Bearer t0"] * 3)
+    def test_an_answer_that_is_no_digest_is_a_fault_and_not_a_new_digest(self):
+        # Empty, a line beside the digest, and a digest that is too short.
+        for answer in ("\n", f"warning: x\n{DIGEST_A}\n", "sha256:abc\n"):
+            crane = self.crane([self.done(answer)])
+            with self.assertRaisesRegex(ValueError, "gave no digest", msg=repr(answer)):
+                crane.digest("quay.io/o/i", "v1")
 
-    def test_a_token_that_became_too_old_is_asked_for_again(self):
-        registry = report.Registry(
-            self.opener(
-                [
-                    self.unauthorized(self.CHALLENGE),
-                    FakeResponse({"token": "t0"}),
-                    FakeResponse({"tags": ["a"]}, self.NEXT),
-                    self.unauthorized(self.CHALLENGE),
-                    FakeResponse({"access_token": "t1"}),
-                    FakeResponse({"tags": ["b"]}),
-                ]
-            )
-        )
-        self.assertEqual(registry.tags("ghcr.io/o/i"), ["a", "b"])
-        self.assertEqual(self.requests[-1][2].get("Authorization"), "Bearer t1")
-
-    def test_another_http_fault_is_not_retried(self):
-        fault = urllib.error.HTTPError("u", 404, "Not Found", email.message.Message(), None)
-        registry = report.Registry(self.opener([fault]))
-        with self.assertRaises(urllib.error.HTTPError):
-            registry.tags("quay.io/o/i")
-        self.assertEqual(len(self.requests), 1)
-
-    def test_a_tag_list_that_names_a_next_page_with_no_end_stops(self):
-        # The fault is a count of requests, not a time: the loop ends by itself.
-        registry = report.Registry(self.opener(lambda _: FakeResponse({"tags": ["a"]}, self.NEXT)))
-        with self.assertRaisesRegex(ValueError, "more than 200 pages"):
-            registry.tags("quay.io/o/i")
-        self.assertEqual(len(self.requests), report.MAX_TAG_PAGES)
-
-    def test_the_digest_is_a_head_request_and_reads_no_image(self):
-        registry = report.Registry(self.opener([FakeResponse(headers={"Docker-Content-Digest": DIGEST_A})]))
-        self.assertEqual(registry.digest("quay.io/o/i", "v1"), DIGEST_A)
-        method, url, headers = self.requests[0]
-        self.assertEqual((method, url), ("HEAD", "https://quay.io/v2/o/i/manifests/v1"))
-        self.assertIn("application/vnd.oci.image.index.v1+json", headers["Accept"])
-
-    def test_an_answer_with_no_digest_header_is_a_fault_and_not_a_new_digest(self):
-        registry = report.Registry(self.opener([FakeResponse()]))
-        with self.assertRaisesRegex(ValueError, "no Docker-Content-Digest header"):
-            registry.digest("quay.io/o/i", "v1")
+    def test_a_time_limit_and_a_missing_crane_go_to_the_caller(self):
+        # `assess` turns each into a "not checked" row; the wrapper hides neither.
+        expired = subprocess.TimeoutExpired(["crane", "ls", "quay.io/o/i"], report.CRANE_TIMEOUT_SECONDS)
+        missing = FileNotFoundError(2, "No such file or directory", "crane")
+        crane = self.crane([expired, missing])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            crane.tags("quay.io/o/i")
+        with self.assertRaises(FileNotFoundError):
+            crane.digest("quay.io/o/i", "v1")
 
 
-class WorkflowAndDocsTest(unittest.TestCase):
+class WorkflowTest(unittest.TestCase):
     def setUp(self):
         self.workflow = yaml.safe_load(WORKFLOW_FILE.read_text(encoding="utf-8"))
 
@@ -517,6 +531,98 @@ class WorkflowAndDocsTest(unittest.TestCase):
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
         self.assertTrue(any("scripts/image_pin_report.py" in s.get("run", "") for s in steps))
 
+    def test_crane_comes_in_by_version_and_checksum_before_the_report_runs(self):
+        # A tool with no pin would change what the weekly run does with no commit.
+        steps = [s for job in self.workflow["jobs"].values() for s in job["steps"]]
+        names = [s.get("name") for s in steps]
+        install = next(s for s in steps if s.get("name") == "Install crane")
+        self.assertRegex(install["env"]["CRANE_VERSION"], r"^v\d+\.\d+\.\d+$")
+        self.assertRegex(install["env"]["CRANE_SHA256"], r"^[0-9a-f]{64}$")
+        # The download and the check use the two pins.
+        self.assertIn("releases/download/${CRANE_VERSION}/", install["run"])
+        self.assertIn('echo "${CRANE_SHA256}  ', install["run"])
+        self.assertIn("| sha256sum -c -", install["run"])
+        self.assertLess(names.index("Install crane"), names.index("Write the report to the job summary"))
+        # An install that fails makes the run red: a green run with no read would tell nobody.
+        self.assertNotIn("|| true", install["run"])
+        self.assertNotIn("continue-on-error", install)
+        self.assertNotIn("if", install)
+        for job in self.workflow["jobs"].values():
+            self.assertNotIn("continue-on-error", job)
+
+
+@unittest.skipUnless(all(shutil.which(tool) for tool in STEP_TOOLS), "the install step needs bash, tar and sha256sum")
+class InstallStepTest(unittest.TestCase):
+    """The run text of the step "Install crane" against stand-in tools: no download and no root.
+
+    A stand-in `curl` gives an archive that the test made, with a `crane` that prints a
+    version. A stand-in `sudo` records its command and does the `install` into a folder of
+    the test. What only a run on a runner shows stays out: the real download, the real
+    archive, and `sudo` on the runner.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.runner_temp = self.tmp / "runner-temp"
+        self.runner_temp.mkdir()
+        workflow = yaml.safe_load(WORKFLOW_FILE.read_text(encoding="utf-8"))
+        steps = [s for job in workflow["jobs"].values() for s in job["steps"]]
+        self.step = next(s for s in steps if s.get("name") == "Install crane")
+
+        # The archive of the test: one member `crane`, a script that prints a version.
+        member = self.tmp / "crane"
+        member.write_text("#!/bin/sh\necho 0.0.0-of-the-test\n", encoding="utf-8")
+        member.chmod(0o755)
+        self.archive = self.tmp / "archive.tar.gz"
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.add(member, arcname="crane")
+        self.archive_sha256 = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+
+        self.sudo_calls = self.tmp / "sudo-calls.txt"
+        self._tool("curl", CURL_STAND_IN.format(archive=self.archive))
+        self._tool("sudo", SUDO_STAND_IN.format(calls=self.sudo_calls, bin=self.bin))
+
+    def _tool(self, name, text):
+        path = self.bin / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+
+    def run_step(self, sha256):
+        env = dict(os.environ)
+        env.update(self.step["env"])
+        env.update(CRANE_SHA256=sha256, RUNNER_TEMP=str(self.runner_temp), PATH=f"{self.bin}{os.pathsep}{env['PATH']}")
+        # The shell line of a `run:` text on a runner: bash stops at the first command that fails.
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", self.step["run"]],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_with_the_right_checksum_the_step_unpacks_installs_and_runs_crane(self):
+        result = self.run_step(self.archive_sha256)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.sudo_calls.read_text(encoding="utf-8").split(),
+            ["install", "-m", "0755", f"{self.runner_temp}/crane", "/usr/local/bin/crane"],
+        )
+        # The last line of the step runs the installed command.
+        self.assertIn("0.0.0-of-the-test", result.stdout)
+
+    def test_with_a_wrong_checksum_the_step_fails_and_installs_nothing(self):
+        # The pin of the workflow is not the sum of the archive of the test.
+        result = self.run_step(self.step["env"]["CRANE_SHA256"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.sudo_calls.exists())
+        self.assertFalse((self.runner_temp / "crane").exists())
+
+
+class DocsTest(unittest.TestCase):
     def test_the_docs_state_the_cadence_of_the_script(self):
         text = " ".join(CADENCE_DOC.read_text(encoding="utf-8").split())
         self.assertIn(f"The cadence is {report.MAX_AGE_DAYS} days as a first value", text)

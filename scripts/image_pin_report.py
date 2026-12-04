@@ -10,15 +10,16 @@ For each `third-party` and `build-time` entry, the report shows:
 - for a pin by digest, whether the tag has another digest now.
 
 It is a report and not a gate. It changes no file, and an old pin does not
-make it fail. A registry that does not answer, or that answers with something
-else than the registry API, does not make it fail either: that pin shows as
-"not checked" with the reason. The exit code is 0 unless the script cannot
-read the inventory itself. The `first-party` entries are not in the report:
-each release builds those images again.
+make it fail. A registry read that fails does not make it fail either: that
+pin shows as "not checked" with the reason. The exit code is 0 unless the
+script cannot read the inventory itself. The `first-party` entries are not in
+the report: each release builds those images again.
 
-The registry reads are a tag list (GET) and a manifest HEAD, with no login.
-They go to the registry itself and not to mirror.gcr.io: the mirror can trail
-the registry by days, so it cannot say what is new.
+The registry reads go through `crane`: `crane ls` for the tag list and
+`crane digest` for the digest of a tag. The workflow has no login step, so the
+reads are anonymous there. They go to the registry itself and not to
+mirror.gcr.io: the mirror can trail the registry by days, so it cannot say what
+is new.
 
 Run: python3 scripts/image_pin_report.py [--root DIR] [--max-age-days N]
 """
@@ -33,9 +34,6 @@ import os
 import re
 import subprocess
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 INVENTORY = "images.json"
@@ -45,100 +43,52 @@ INVENTORY = "images.json"
 MAX_AGE_DAYS = 30
 REPORTED_ORIGINS = ("third-party", "build-time")
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
-TIMEOUT_SECONDS = 30
 SECONDS_PER_DAY = 86400
 # A version tag names a patch release when it has this many numbers or more.
 PATCH_NUMBER_COUNT = 3
-# The page size of a tag list; the registry names the next page in a `Link` header.
-TAG_PAGE_SIZE = 1000
-# A tag list of more pages than this is a registry that names the same page
-# again and again.
-MAX_TAG_PAGES = 200
-# Docker Hub serves the registry API on another host than the one in a reference.
-REGISTRY_HOSTS = {"docker.io": "registry-1.docker.io"}
-TAGS_URL = "https://{host}/v2/{path}/tags/list?n={size}"
-MANIFEST_URL = "https://{host}/v2/{path}/manifests/{tag}"
-MANIFEST_TYPES = ", ".join(
-    [
-        "application/vnd.oci.image.index.v1+json",
-        "application/vnd.docker.distribution.manifest.list.v2+json",
-        "application/vnd.oci.image.manifest.v1+json",
-        "application/vnd.docker.distribution.manifest.v2+json",
-    ]
-)
-HEAD = "HEAD"
-HTTP_UNAUTHORIZED = 401
-AUTH_SCHEME = "Bearer"
-CHALLENGE_HEADER = "WWW-Authenticate"
-AUTH_HEADER = "Authorization"
-ACCEPT_HEADER = "Accept"
-LINK_HEADER = "Link"
-DIGEST_HEADER = "Docker-Content-Digest"
-# The fields of a token challenge that go to the token endpoint.
-TOKEN_QUERY_FIELDS = ("service", "scope")
+# The command that reads the registries; image-pin-report.yml installs it.
+CRANE = "crane"
+# The time limit of one `crane` call. Most reads take seconds; the tag list of
+# a repository with very many tags takes some minutes.
+CRANE_TIMEOUT_SECONDS = 300
+# What `crane digest` prints for a tag.
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+# How much of the error text of a failed `crane` command goes into the report.
+CRANE_ERROR_CHARS = 300
 # A version tag: an optional `v`, numbers with dots, and suffixes that start
 # with a letter (`-alpine`, `-pg15`). A tag of another form (`nonroot`, `musl`,
 # `1.2.3-rc1` beside a pin with no suffix) is not compared.
 VERSION_RE = re.compile(r"^(?P<prefix>v?)(?P<numbers>\d+(?:\.\d+)*)(?P<suffix>(?:-[A-Za-z][A-Za-z0-9.]*)*)$")
-NEXT_LINK_RE = re.compile(r'<([^>]+)>;\s*rel="next"')
-CHALLENGE_FIELD_RE = re.compile(r'(\w+)="([^"]*)"')
 # The line of `git blame --porcelain` that holds the time of the commit.
 BLAME_TIME_PREFIX = "committer-time "
 NO_VALUE = "—"
 
 
-class Registry:
-    """Anonymous reads of the registry HTTP API. `opener` is the test seam."""
+class Crane:
+    """Registry reads through the `crane` command. `run` is the test seam."""
 
-    def __init__(self, opener=urllib.request.urlopen):
-        self._open = opener
-        # One anonymous token for each repository, used again for each page.
-        self._tokens = {}
+    def __init__(self, run=subprocess.run):
+        self._run = run
 
-    def _request(self, repository, url, method="GET", headers=None):
-        headers = dict(headers or {})
-        if repository in self._tokens:
-            headers[AUTH_HEADER] = self._tokens[repository]
-        try:
-            return self._open(urllib.request.Request(url, method=method, headers=headers), timeout=TIMEOUT_SECONDS)
-        except urllib.error.HTTPError as err:
-            challenge = err.headers.get(CHALLENGE_HEADER, "")
-            if err.code != HTTP_UNAUTHORIZED or not challenge.lower().startswith(AUTH_SCHEME.lower() + " "):
-                raise
-        # A public repository still asks for a token; the token needs no login.
-        # A token that became too old gives the same challenge, and a new one.
-        fields = dict(CHALLENGE_FIELD_RE.findall(challenge))
-        query = urllib.parse.urlencode({k: fields[k] for k in TOKEN_QUERY_FIELDS if k in fields})
-        with self._open(urllib.request.Request(f"{fields['realm']}?{query}"), timeout=TIMEOUT_SECONDS) as resp:
-            body = json.load(resp)
-        self._tokens[repository] = headers[AUTH_HEADER] = f"{AUTH_SCHEME} {body.get('token') or body.get('access_token')}"
-        return self._open(urllib.request.Request(url, method=method, headers=headers), timeout=TIMEOUT_SECONDS)
+    def _read(self, *args):
+        # An argument list and no shell. A missing `crane` and a time limit raise
+        # by themselves; a command that fails raises here with its error text.
+        result = self._run(
+            [CRANE, *args], capture_output=True, text=True, check=False, timeout=CRANE_TIMEOUT_SECONDS
+        )
+        if result.returncode != 0:
+            error = " ".join(result.stderr.split())[-CRANE_ERROR_CHARS:]
+            raise RuntimeError(f"`{CRANE} {' '.join(args)}` failed with exit code {result.returncode}: {error}")
+        return result.stdout
 
-    @staticmethod
-    def _split(repository):
-        host, _, path = repository.partition("/")
-        return REGISTRY_HOSTS.get(host, host), path
-
+    # `--` ends the options of `crane`, so a name is never read as an option.
     def tags(self, repository):
-        host, path = self._split(repository)
-        url = TAGS_URL.format(host=host, path=path, size=TAG_PAGE_SIZE)
-        tags = []
-        for _ in range(MAX_TAG_PAGES):
-            with self._request(repository, url) as resp:
-                tags += json.load(resp).get("tags") or []
-                match = NEXT_LINK_RE.search(resp.headers.get(LINK_HEADER, ""))
-            if not match:
-                return tags
-            url = urllib.parse.urljoin(url, match.group(1))
-        raise ValueError(f"the tag list has more than {MAX_TAG_PAGES} pages")
+        return self._read("ls", "--", repository).split()
 
     def digest(self, repository, tag):
-        host, path = self._split(repository)
-        url = MANIFEST_URL.format(host=host, path=path, tag=tag)
-        with self._request(repository, url, method=HEAD, headers={ACCEPT_HEADER: MANIFEST_TYPES}) as resp:
-            digest = resp.headers.get(DIGEST_HEADER)
-        if not digest:
-            raise ValueError(f"the answer has no {DIGEST_HEADER} header")
+        digest = self._read("digest", "--", f"{repository}:{tag}").strip()
+        if not DIGEST_RE.match(digest):
+            raise ValueError(f"`{CRANE} digest` gave no digest")
         return digest
 
 
@@ -234,9 +184,9 @@ def assess(pin, age_days, registry, max_age_days):
         "digest_moved": None,
         "not_checked": [],
     }
-    # Each read has its own guard, and it is wide on purpose: the answer of
-    # another system (a closed connection, a body of another form, a tag that is
-    # no text) must not end the run or hide the other read of this pin.
+    # Each read has its own guard, and it is wide on purpose: a read that fails
+    # (a registry that does not answer, a time limit, a missing `crane`) must not
+    # end the run or hide the other read of this pin.
     if VERSION_RE.match(pin["tag"]):
         try:
             row["newer_patch"], row["newer_line"] = newer_tags(pin["tag"], registry.tags(pin["repository"]))
@@ -312,7 +262,7 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--max-age-days", type=int, default=MAX_AGE_DAYS)
     args = parser.parse_args(argv)
-    registry = registry or Registry()
+    registry = registry or Crane()
     now = now or datetime.datetime.now(datetime.timezone.utc)
 
     rows = [
