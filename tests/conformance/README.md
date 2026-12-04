@@ -84,7 +84,7 @@ reads with an anchor string that `test_harness_selfcheck.py` verifies. Rename
 a symbol and the self-check goes red before anything gets a chance to pass
 quietly.
 
-Four sets of inputs are not registered. The group-B workflow tests glob
+Some sets of inputs are not registered. The group-B workflow tests glob
 `.github/workflows/*.y*ml` (both extensions, so a `.yaml` workflow cannot
 slip past an allowlist) rather than naming each file, because the assertion
 is about the set and a registry would have to be edited every time a workflow
@@ -115,6 +115,11 @@ required to be in the set, so the self-check names the tree when it moves.
 The fourth is `scripts/`, which B2 globs for merge calls a workflow scan cannot
 see. The test requires the one allowed call to be found, so an empty or moved
 set goes red, and `scripts/merge_gate.py`, which holds that call, is registered.
+
+The last is what the profile kubectl fixture names: the files of each
+counterpart and exemption, and the broker's sibling modules the row finds from
+the exec route's imports. The row raises when one of them is missing, and the
+fixture, the broker and the gate are registered.
 
 ## Invariant → test → bucket → historical attack
 
@@ -206,6 +211,8 @@ currently fails.
 | A3  | the chat.notify subject has one writer, its reply namespace one                                   | 1        | `test_A3_a_notify_has_one_writer_and_its_answer_has_one`                                            | a second principal able to make the install's bot speak in the home channel, or anyone, the agent included, forging the gateway's answer on where a post landed                                                                                          |
 | A3  | the chat.board subject has one writer, its reply namespace one                                    | 1        | `test_A3_a_board_request_has_one_writer_and_its_answer_has_one`                                     | a second principal putting words on an admitted member's Home tab, or making the bridge read session-kv, or act on the board, for it                                                                                                                     |
 | A3  | kube-proxy's gate calls the log read rule for a profile worker's request (the wiring)             | 1        | `test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule`                          | a gate that does not call the rule, or reads the platform namespace under another name than the operator renders; this suite runs no Go, and `kube-proxy/taskgate/logrule_test.go` holds the rule's behaviour                                            |
+| A3  | each broker rule on a profile caller's kubectl is in the fixture, with its kube-proxy counterpart | 1        | `test_A3_each_profile_kubectl_rule_of_the_broker_names_its_kube_proxy_counterpart`                  | a rule for the profile role's kubectl added on the broker alone, which no routed worker meets. Not seen: a clause reusing a rule id that raises no new refusal, an executor-side limit, a widened condition; the fixture marks entries no site guards    |
+| A3  | the profile kubectl rules with no kube-proxy counterpart are the listed gaps                      | 1        | `test_A3_the_profile_kubectl_rules_with_no_kube_proxy_counterpart_are_the_listed_gaps`              | a counterpart that went away recorded as a gap in the fixture, with no reviewer asked whether the rule ships open                                                                                                                                        |
 | A4  | the operator cannot escalate its own grants                                                       | 1        | `test_A4_the_operator_cannot_escalate_its_own_grants`                                               | a controller with RBAC CRUD and `escalate` makes every ceiling advisory                                                                                                                                                                                  |
 | A4  | the chart grants the same ceiling as the kustomize role                                           | 1        | `test_A4_the_chart_grants_the_same_ceiling_as_the_kustomize_role`                                   | a ceiling asserted on one install path only                                                                                                                                                                                                              |
 | A4  | only cluster administrators write tiers                                                           | 1        | `test_A4_only_cluster_administrators_write_tiers`                                                   | a product role, today or next (the A2A gateway's, the auth callout's, the dispatcher's), reaching `tiers` by name or wildcard, so whoever holds it sets what tasks at a tier may do                                                                      |
