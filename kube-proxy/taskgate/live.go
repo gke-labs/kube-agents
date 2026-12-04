@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -29,6 +30,12 @@ const (
 	// so a binding reaches the proxy without a restart. With it set the gate is on, with or
 	// without workers in the file, and ProfileAudienceEnv is required (ErrNoProfileAudience).
 	IdentitiesFileEnv = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE" // #nosec G101 -- an environment variable name
+
+	// IdentitiesSHA256Env, when set beside IdentitiesFileEnv, is the hex SHA-256 the file
+	// must have to be loaded. The operator renders it from the map it wrote, so a file
+	// edited in place of the operator's fails the check and the gate keeps the map it runs
+	// with, as for any bad file, until the operator writes its own back.
+	IdentitiesSHA256Env = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256" // #nosec G101 -- an environment variable name
 
 	// DefaultIdentitiesCheckInterval is how often the file is checked for a change.
 	DefaultIdentitiesCheckInterval = time.Second
@@ -178,6 +185,7 @@ func (l *LiveIdentities) publish(workers map[string]Identity, generation string)
 // stops takes every agent's kubectl with it.
 type FileIdentities struct {
 	path     string
+	pin      string
 	interval time.Duration
 	live     *LiveIdentities
 	callers  *tokenreview.CallerList
@@ -221,6 +229,13 @@ func statFile(path string) (fileStat, error) {
 // NewFileIdentities loads path once and returns the reloader. It never fails on the file:
 // a missing or bad one is logged and counted, and the gate starts with no workers.
 func NewFileIdentities(path string, interval time.Duration, logger *slog.Logger) *FileIdentities {
+	return NewPinnedFileIdentities(path, "", interval, logger)
+}
+
+// NewPinnedFileIdentities is NewFileIdentities for a file that must have the hex SHA-256
+// pin to be loaded (IdentitiesSHA256Env); a blank pin checks nothing. A file with another
+// hash is a bad file.
+func NewPinnedFileIdentities(path, pin string, interval time.Duration, logger *slog.Logger) *FileIdentities {
 	if interval <= 0 {
 		interval = DefaultIdentitiesCheckInterval
 	}
@@ -229,6 +244,7 @@ func NewFileIdentities(path string, interval time.Duration, logger *slog.Logger)
 	}
 	f := &FileIdentities{
 		path:     path,
+		pin:      strings.ToLower(strings.TrimSpace(pin)),
 		interval: interval,
 		live:     &LiveIdentities{},
 		callers:  &tokenreview.CallerList{},
@@ -299,17 +315,26 @@ func (f *FileIdentities) check() {
 		f.fail(errEmptyIdentitiesFile)
 		return
 	}
+	sum := sha256.Sum256(raw)
+	generation := hex.EncodeToString(sum[:])
 	workers, err := ParseIdentityMap(string(raw))
 	if err != nil {
 		// lastStat is kept, so an unchanged bad file is counted once, not every interval.
 		f.fail(err)
 		return
 	}
+	// Pinned, a map other than the operator's loads only if it narrows the one the gate
+	// runs with (every worker it names is already one, with the same profile and tier):
+	// an unbind then takes effect on the reload rather than waiting for the roll that
+	// brings the new pin, and an edited file can take workers away, which any edit could,
+	// but never add one or change one's profile or tier.
+	if f.pin != "" && generation != f.pin && !f.narrows(workers) {
+		f.fail(fmt.Errorf("the file's SHA-256 %s is not the %s the proxy was rendered with (%s), and it adds or changes a worker: it is not the map the operator wrote", generation, IdentitiesSHA256Env, f.pin))
+		return
+	}
 	if workers == nil {
 		workers = map[string]Identity{}
 	}
-	sum := sha256.Sum256(raw)
-	generation := hex.EncodeToString(sum[:])
 	previous := f.live.Generation()
 	changed := f.live.publish(workers, generation)
 	f.callers.Store(slices.Sorted(maps.Keys(workers)))
@@ -326,6 +351,18 @@ func (f *FileIdentities) check() {
 	f.lastBytes, f.loaded, f.lastFailure = raw, true, ""
 	f.logger.Info(reloadedMessage, logKeyPath, f.path, logKeyGeneration, generation,
 		logKeyWorkers, len(workers), logKeyRevoked, len(changed), logKeyClosed, closed)
+}
+
+// narrows reports whether every worker in workers is a worker of the map the gate runs
+// with, under the same identity.
+func (f *FileIdentities) narrows(workers map[string]Identity) bool {
+	snap := f.live.cur.Load()
+	for user, id := range workers {
+		if was, ok := snap.workers[user]; !ok || was != id {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *FileIdentities) fail(err error) {

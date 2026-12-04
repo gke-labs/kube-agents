@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
 	"net/http"
@@ -375,5 +377,35 @@ func TestFileGateWithoutTheAudienceServesUnconfigured(t *testing.T) {
 	}
 	if want := []string{"kubeagents_kube_proxy_profile_gate_info=" + taskgate.UnconfiguredGeneration}; !slices.Equal(got, want) {
 		t.Errorf("labels = %v, want %v", got, want)
+	}
+}
+
+// The binary pins the file to IdentitiesSHA256Env: a file whose hash differs loads nothing.
+func TestFileGatePinsTheFileToTheRenderedHash(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "identities.json")
+	writeFileLater(t, path, testIdentityMap)
+	sum := sha256.Sum256([]byte(`{"other": 1}`))
+	opts, _, err := options(nil, envOf(map[string]string{
+		taskgate.IdentitiesFileEnv:   path,
+		taskgate.IdentitiesSHA256Env: hex.EncodeToString(sum[:]),
+		taskgate.ProfileAudienceEnv:  testAudience,
+	}), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if opts.ReloadableAudienceCallers[testAudience].Has(testWorker) {
+		t.Error("a file whose hash is not the rendered one was loaded")
+	}
+	sum = sha256.Sum256([]byte(testIdentityMap))
+	opts, _, err = options(nil, envOf(map[string]string{
+		taskgate.IdentitiesFileEnv:   path,
+		taskgate.IdentitiesSHA256Env: hex.EncodeToString(sum[:]),
+		taskgate.ProfileAudienceEnv:  testAudience,
+	}), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("options: %v", err)
+	}
+	if !opts.ReloadableAudienceCallers[testAudience].Has(testWorker) {
+		t.Error("the file with the rendered hash was not loaded")
 	}
 }

@@ -402,3 +402,48 @@ func TestFileIdentitiesFollowAVolumeSymlinkSwap(t *testing.T) {
 		t.Errorf("generation = %q after the swap, want the second version's", got)
 	}
 }
+
+// With a pin, only a file with that SHA-256 loads: one edited in place of the operator's is
+// a bad file, which keeps the map the gate runs with and is counted, and the operator's own
+// map loads when it is written back.
+func TestPinnedFileIdentitiesLoadOnlyThePinnedMap(t *testing.T) {
+	operators := entryFor(testWorker)
+	path := identityFile(t, operators)
+	f := NewPinnedFileIdentities(path, strings.ToUpper(generationOf(operators)), time.Hour, slog.New(slog.DiscardHandler))
+	if got := f.Live().Generation(); got != generationOf(operators) {
+		t.Fatalf("generation = %q, want the pinned map's", got)
+	}
+	writeIdentityFile(t, path, entryFor(testWorker, testSecondUser))
+	f.check()
+	if f.Callers().Has(testSecondUser) {
+		t.Error("an edited file's worker was loaded past the pin")
+	}
+	if gens, failures := gateMetrics(t, f); !slices.Equal(gens, []string{generationOf(operators)}) || failures != 1 {
+		t.Errorf("metrics: generations %v failures %v, want the pinned map's and 1", gens, failures)
+	}
+	writeIdentityFile(t, path, operators)
+	f.check()
+	if _, worker, _ := f.Live().lookup(testWorker); !worker {
+		t.Error("the operator's map, written back, is not loaded")
+	}
+
+	// A map that only takes a worker away loads past the pin, so an unbind is not held
+	// to the roll; one that changes a worker's tier does not.
+	writeIdentityFile(t, path, `{"`+testWorker+`": {"profile": "a", "tier": "c"}}`)
+	f.check()
+	if id, _, _ := f.Live().lookup(testWorker); id.Tier == "c" {
+		t.Error("a file that re-scopes a worker was loaded past the pin")
+	}
+	writeIdentityFile(t, path, "{}")
+	f.check()
+	if _, worker, revoked := f.Live().lookup(testWorker); worker || !revoked {
+		t.Errorf("a narrowing file: worker=%v revoked=%v, want the worker revoked past the pin", worker, revoked)
+	}
+
+	// A pinned file that is wrong at startup leaves no workers.
+	other := identityFile(t, entryFor(testSecondUser))
+	g := NewPinnedFileIdentities(other, generationOf(operators), time.Hour, slog.New(slog.DiscardHandler))
+	if got := g.Live().workers(); len(got) != 0 {
+		t.Errorf("workers = %v, want none from a file the pin refuses", got)
+	}
+}
