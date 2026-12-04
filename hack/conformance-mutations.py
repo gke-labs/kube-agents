@@ -3199,6 +3199,24 @@ Mutation(
         "than in its literal",
     ),
     Mutation(
+        "A3-run-claims-user-run-claims-without-the-switch",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif g.cfg.MintRunClaims {\n\t\t\tclaims = capability.RunClaims{\n",
+         "\t\tif true {\n\t\t\tclaims = capability.RunClaims{\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "build a user schedule's run claims whatever A2A_MINT_RUN_CLAIMS says, "
+        "so its grant names a requester the switch hasn't turned on",
+    ),
+    Mutation(
+        "A3-run-claims-user-run-claims-before-the-creator-is-accepted",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif !g.creatorAccepted(*s.Creator) {\n",
+         "\t\tif false && !g.creatorAccepted(*s.Creator) {\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "skip the check that the creator still has an identity the install "
+        "accepts before minting a grant that names them",
+    ),
+    Mutation(
         "A3-run-claims-comment-on-the-case-line",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:\n",
