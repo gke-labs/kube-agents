@@ -987,6 +987,7 @@ class ProfileRouteTest(unittest.TestCase):
             (["kubectl", "cluster-info", "dump"], "kubernetes.read-only"),
         ):
             with self.subTest(argv=argv):
+                self.executor.calls.clear()
                 status, body = self.post({"argv": argv}, token=VALID["token"])
                 self.assert_refused(status, body, rule_id)
 
