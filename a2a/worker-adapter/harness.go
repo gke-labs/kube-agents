@@ -553,15 +553,21 @@ func (p *harnessProc) kill(grace time.Duration) {
 // anything is left in the group this reaches only that; with nothing left it
 // finds nothing (ESRCH).
 //
-// The group is not enough for the real harness: its Bash tool spawns every
-// command detached (its own session and process group), so a background
-// command leaves the group at birth. In a worker container the adapter is
+// The group is not enough for the real harness: its Bash tool gives every
+// command a process group of its own, so a background command leaves the
+// group at birth. In a worker container the adapter is
 // pid 1, the namespace's init, so it also SIGKILLs every other process in the
 // namespace (kill(-1) skips the caller) and reaps them: between turns
 // nothing but the adapter should be running there. That includes a debug
 // container attached with --target, which shares the namespace. Outside a
 // container (a local run, a test) only the group is signalled: kill(-1)
 // there would reach every process the user owns.
+//
+// core-agent's own cleanup (go-steer/core-agent#1599) ends the process group
+// of a bash call the harness cancels, as it does when the adapter's SIGTERM
+// cancels its turn. That covers a cancelled command's group only: a command that finished
+// and left a background child, a child that started a session of its own, and
+// the harness's other children (an MCP server) still need this.
 func (p *harnessProc) killLeftovers() {
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	if adapterPID() == containerInitPID {

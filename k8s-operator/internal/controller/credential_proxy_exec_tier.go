@@ -195,6 +195,12 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// refuses anyway; moving Teams between the gateway and Hermes must not roll
 	// every exec replica.
 	credentialProxyTeamsA2ACallerEnvVar: true,
+	// The broker's revocation process (credential_proxy_session_revocations.go):
+	// start-services.sh runs it in the broker role only, and an exec pod
+	// carries no bus token for it.
+	credentialProxySessionRevocationsEnvVar: true,
+	credentialProxyNATSURLEnvVar:            true,
+	a2aNATSCAFileEnv:                        true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -353,7 +359,10 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// The audit-report store's token goes too: a projected ServiceAccount
 	// token, which the by-source filter keeps, and an exec pod runs brokered
 	// commands and never calls the store.
-	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true}
+	// So do the bus token and CA of the broker's revocation process
+	// (credential_proxy_session_revocations.go): an exec pod runs none.
+	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true,
+		a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
 	for _, v := range dep.Spec.Template.Spec.Volumes {
 		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName {
 			dropped[v.Name] = true

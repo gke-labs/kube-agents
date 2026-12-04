@@ -247,6 +247,25 @@ KUBECTL_WATCH_FLAGS = ("-w", "--watch", "--watch-only")
 # A caller who named their own bound has already answered the question; honour
 # it rather than overriding it with a shorter one.
 KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
+# kubectl 1.36 prints no Events for a `describe` that matches more than one
+# object (a kind in a namespace, a name prefix, several names) unless
+# `--show-events` is on the command line; 1.35 printed them. The sandbox and
+# worker images restore the default with a preferences file, which cannot help
+# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# So the executor adds the flag to a `describe` whose caller gave no form of
+# it. See `_kubectl_with_describe_events`.
+KUBECTL_DESCRIBE_VERB = "describe"
+KUBECTL_SHOW_EVENTS_FLAG = "--show-events"
+KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
+# kubectl's help flags. Ahead of the verb they make kubectl run its root
+# command, which does not know `--show-events`.
+KUBECTL_HELP_FLAGS = ("-h", "--help")
+# The values kubectl reads as true on a boolean flag (Go's strconv.ParseBool).
+# A help flag with any other value is not a help request: `--help=false` runs
+# the describe against the cluster.
+KUBECTL_TRUE_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+# After it every word is a name, whatever it looks like.
+KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
 # neither, the broker splices in gke_endpoint's decision (see
 # `_decision_for_callers_fetch`).
@@ -7873,6 +7892,71 @@ SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
 # The AgentProfile every session turn runs as: the gateway's sessionProfile
 # (a2a/gateway/gateway.go).
 SESSION_TURN_PROFILE = "chat"
+# The revocation process's check API (`a2a session-revocations`,
+# a2a/sessionrevoke): a unix socket in this container's own runtime
+# directory, created 0600, which start-services.sh starts beside this process
+# when the broker verifies session credentials. sessionrevoke.DefaultSocketPath
+# spells the same path. A session credential that verifies is honoured only
+# when this answers ok for its jti and iat: its turn has not ended, and the
+# process has been subscribed to turn ends since before it was issued.
+SESSION_REVOCATIONS_SOCKET = "/var/run/credential-proxy/session-revocations.sock"
+SESSION_REVOCATIONS_TIMEOUT_SECONDS = 1.0
+# The most of an answer read; the real one is a few dozen bytes.
+SESSION_REVOCATIONS_MAX_ANSWER_BYTES = 4096
+# The longest refusal reason taken from the revocation check's answer into
+# the broker's own refusal.
+SESSION_REVOCATIONS_MAX_REASON_CHARS = 200
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """An HTTP connection to a unix socket path, with one timeout on each operation."""
+
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._unix_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float) -> None:
+    """Return if the revocation process honours this credential; raise TaskCredentialRefused otherwise.
+
+    Every way the answer is not a 200 carrying ``{"ok": true}`` refuses: no
+    socket, a timeout, any other status, a body that is not that JSON. The
+    process is the only thing that knows whether the turn has ended, so not
+    hearing from it is not hearing "no".
+    """
+    query = urllib.parse.urlencode({"jti": jti, "iat": str(int(issued_at))})
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("GET", "/check?" + query)
+        response = connection.getresponse()
+        status = response.status
+        body = response.read(SESSION_REVOCATIONS_MAX_ANSWER_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001 - any failure refuses the credential
+        raise TaskCredentialRefused(
+            f"the session revocation check did not answer ({type(exc).__name__}) (jti {jti})"
+        ) from exc
+    finally:
+        connection.close()
+    reason = ""
+    try:
+        answer = json.loads(body) if len(body) <= SESSION_REVOCATIONS_MAX_ANSWER_BYTES else None
+    except ValueError:
+        answer = None
+    if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
+        reason = answer["reason"][:SESSION_REVOCATIONS_MAX_REASON_CHARS]
+    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
+        detail = f": {reason}" if reason else f" (status {status})"
+        raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
 
 
 class SessionTurnGate:
@@ -7891,12 +7975,18 @@ class SessionTurnGate:
         trusted: Any,
         max_lifetime_raw: str | None,
         clock: Callable[[], float] = time.time,
+        revocation_socket: str = SESSION_REVOCATIONS_SOCKET,
+        revocation_timeout: float = SESSION_REVOCATIONS_TIMEOUT_SECONDS,
     ) -> None:
         # trusted is a task_credential.SessionKeys, or None when the broker
         # has no session-signing key, which refuses every credential without
         # loading task_credential (it needs `cryptography`).
         self.trusted = trusted
         self.clock = clock
+        # The revocation check (check_session_revocation), asked after a
+        # credential verifies and binds.
+        self.revocation_socket = revocation_socket
+        self.revocation_timeout = revocation_timeout
         self.max_lifetime: float | None = None
         self.lifetime_problem: str | None = None
         self._verifier: Any = None
@@ -7915,8 +8005,9 @@ class SessionTurnGate:
 
         No credential, or a blank one, is the session role as it was. A
         present one must verify under the session-signing key alone, be
-        claims-only, and name the TokenReview's pod and UID and the session
-        profile; anything else refuses the request.
+        claims-only, name the TokenReview's pod and UID and the session
+        profile, and be one the revocation process still honours (its turn
+        has not ended); anything else refuses the request.
         """
         if token is None or not token.strip():
             return principal
@@ -7933,6 +8024,7 @@ class SessionTurnGate:
             verifier.bind_session(claims, pod=principal.pod, pod_uid=principal.pod_uid, profile=SESSION_TURN_PROFILE)
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        check_session_revocation(self.revocation_socket, claims.jti, claims.issued_at, self.revocation_timeout)
         return principal
 
 
@@ -11273,6 +11365,56 @@ def _kubectl_output_is_empty(argv: list[str], stdout: str) -> bool:
     )
 
 
+def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[str]:
+    """`command`, with `--show-events=true` added when the caller's `argv` is a describe that names no form of it.
+
+    The decision is read off `argv`, the caller's own words, which command
+    policy has already admitted; `command` is what will run, and may already
+    carry the request timeout this executor added. Four rules:
+
+    - Only `describe`, read through command_policy's verb parser, which steps
+      over a global flag and the value detached from it (`-n describe get
+      pods` is a `get`). An argv whose verb cannot be read is returned as it
+      came.
+    - Never when the caller asked for help (`-h`, `--help`, bare or with a
+      true value) before a `--` terminator. `--help=false` is not a help
+      request: kubectl runs the describe, so it gets the flag. That parser reads `-h describe` as a describe, but kubectl
+      does not: its command lookup takes the word after a leading `-h` as the
+      flag's value and runs the root command, where `--show-events` is an
+      unknown flag and the help turns into an error. Help prints no Events
+      wherever the flag sits, so every help request is left as written.
+    - Never when the caller wrote the flag, in any spelling, before a `--`
+      terminator: `--show-events=false`, `--show-events=true` and the bare
+      `--show-events` stay as written. A `--show-events` after `--` is a name,
+      not the flag, so it does not count. This is defence in depth: the one
+      role that may run kubectl here is the profile role, and its flag
+      allowlist and its task confinement both refuse `--show-events` before
+      this is reached, so today no request arrives with it.
+    - The flag goes directly after the executable, where the request timeout
+      goes. From there no `--` and no trailing word of the caller's can turn it
+      into a name, and kubectl takes the last value of a repeated flag, so a
+      form of it this scan somehow missed would still win over this one.
+
+    Policy and the memory charge are computed from the caller's argv before
+    `execute` is called; nothing evaluates the rewritten command. If something
+    did, command_policy would refuse it (a describe-only flag ahead of the verb
+    is an unknown global flag there), so a later change that re-evaluated it
+    would fail closed.
+    """
+    verb, _ = command_policy._kubectl_verb_and_flag(argv)
+    if not verb or verb[0] != KUBECTL_DESCRIBE_VERB:
+        return command
+    for argument in argv[1:]:
+        if argument == KUBECTL_ARGS_TERMINATOR:
+            break
+        name, valued, value = argument.partition("=")
+        if name == KUBECTL_SHOW_EVENTS_FLAG:
+            return command
+        if name in KUBECTL_HELP_FLAGS and (not valued or value in KUBECTL_TRUE_VALUES):
+            return command
+    return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
+
+
 def _kubectl_runs_long(argv: list[str]) -> bool:
     """Is this a kubectl that is meant to block, rather than a one-shot read?
 
@@ -14604,6 +14746,8 @@ class CommandExecutor:
                 f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
                 *command[1:],
             ]
+        if executable == "kubectl":
+            command = _kubectl_with_describe_events(command, argv)
         command, flag_kubeconfig = self._reroute_kubeconfig_flags(command, scoped=scoped)
         if flag_kubeconfig is not None:
             # The flag beats the environment, because that is the precedence
@@ -14736,6 +14880,7 @@ class CommandExecutor:
             if not _kubectl_runs_long(command):
                 kubectl_deadline = self.kubectl_timeout_seconds
                 command = [command[0], f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *command[1:]]
+            command = _kubectl_with_describe_events(command, argv)
             return self._execute(
                 command,
                 stdin=stdin,
