@@ -136,8 +136,8 @@ type Event struct {
 	// on the call (EventActivity), where the activity entry carries it and a
 	// refused-call log record names it, and the same value on the call's
 	// result (EventToolResult), which is how the per-tool log line joins the
-	// two (toollog.go). The Claude Code driver reads it on both events; the
-	// core-agent driver reads it on the call.
+	// two (toollog.go). The Claude Code driver and the core-agent driver read
+	// it on both events.
 	CallID string
 	// SkillCall marks a call of the harness's skill tool, and Skill is the
 	// name its input asks for, or "" when the input names none the driver
