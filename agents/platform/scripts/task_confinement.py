@@ -915,8 +915,15 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Tar
     for name, value in flags:
         if project_task:
             # No location and no cluster are pinned: a project task names each
-            # location and each cluster of its project (row 5).
-            break
+            # location and each cluster of its project (row 5). It names a
+            # real one: gcloud reads an empty --location (or --cluster) as
+            # absent and falls back to a stored default, which row 5 rules out.
+            if name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():
+                raise ConfinementRefusal(
+                    f"{name} for a project task names a location or cluster; an empty value lets gcloud "
+                    "fall back to a stored default"
+                )
+            continue
         if name in GCLOUD_LOCATION_FLAGS and value != target.location:
             raise ConfinementRefusal(f"{name} must be this task's location, {target.location}")
         if name == GCLOUD_CLUSTER_FLAG and value != target.cluster:

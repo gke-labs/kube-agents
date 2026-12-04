@@ -4360,6 +4360,17 @@ class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
         confined = h.task_confinement.confine(["gcloud", "container", "clusters", "list"], None, self.PROJECT)
         self.assertEqual(["gcloud", "container", "clusters", "list", "--project=proj-a"], confined.argv)
 
+    def test_A3_a_project_task_names_no_empty_location_or_cluster(self) -> None:
+        # gcloud reads an empty --location or --cluster as absent and falls
+        # back to a stored default.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c", "--location="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "list", "--zone="],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
     def test_A3_a_project_task_makes_no_member_lookup(self) -> None:
         for argv in (
             ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],

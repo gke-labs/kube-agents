@@ -188,6 +188,14 @@ MUTATIONS: list[Mutation] = [
         'let a describe or node-pool read with no location run, gcloud filling it from a stored default the broker never sees',
     ),
     Mutation(
+        'A3-project-task-empty-location',
+        'agents/platform/scripts/task_confinement.py',
+        ('            if name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():',
+         '            if False and name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():'),
+        'test_A3_a_project_task_names_no_empty_location_or_cluster',
+        'let an empty --location or --cluster through, gcloud filling it from a stored default the broker never sees',
+    ),
+    Mutation(
         'A3-project-task-member-lookup',
         'agents/platform/scripts/task_confinement.py',
         ('        if command in GCLOUD_PROJECT_TASK_REFUSED_COMMANDS:',

@@ -19950,6 +19950,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if principal.task_target is not None:
                 try:
                     target = principal.task_target
+                    if isinstance(target, task_confinement.ProjectTarget) and wants_kubeconfig:
+                        # Row 5: a project task names no cluster, so it is
+                        # given no kubeconfig, and asking for one is refused
+                        # rather than ignored.
+                        LOGGER.warning(
+                            "command outside the task's target request_id=%s principal=%s rule=%s",
+                            request_id, principal_label, "project-task-kubeconfig",
+                            extra=audit(AUDIT_STATUS_BLOCKED, rule="project-task-kubeconfig"),
+                        )
+                        count(TOOL_STATUS_BLOCKED)
+                        self._json(HTTPStatus.FORBIDDEN, {
+                            "status": "blocked",
+                            "code": "SECURITY_POLICY_BLOCKED",
+                            "rule": "project-task-kubeconfig",
+                            "message": (
+                                f"this profile task's target is project {target.project} and no cluster, "
+                                "so it gets no kubeconfig."
+                            ),
+                        })
+                        return
                     if isinstance(target, task_confinement.ProjectTarget):
                         # Row 8 of profile-reads-with-no-cluster.md: an excluded
                         # project, a number entry, or a hold on every cluster

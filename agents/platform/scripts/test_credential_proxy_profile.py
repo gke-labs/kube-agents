@@ -385,6 +385,20 @@ class ProjectTargetConfinementTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertIn(message, self.refused(argv))
 
+    def test_an_empty_location_or_cluster_value_is_refused(self):
+        # gcloud reads an empty --location (or --cluster) as absent and falls
+        # back to a stored default, which row 5 rules out.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "--location="],
+            ["gcloud", "container", "clusters", "describe", "cluster-b", "--location", ""],
+            ["gcloud", "container", "get-server-config", "--region="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=cluster-b", "--zone="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-central1"],
+            ["gcloud", "container", "clusters", "list", "--location="],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIn("empty value", self.refused(argv))
+
     def test_the_member_lookups_are_refused(self):
         for argv in (
             ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],
@@ -1069,6 +1083,12 @@ class ProfileRouteTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 status, body = self.post(payload, token=project)
                 self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
+        # Asking for a kubeconfig is refused, not ignored: a project task
+        # names no cluster to build one for.
+        status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"], "wantsKubeconfig": True}, token=project)
+        self.assertEqual(403, status, body)
+        self.assertEqual("project-task-kubeconfig", body["rule"])
+        self.assertEqual([], self.executor.calls)
 
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
         # A presented credential that fails is loud, not a quiet downgrade to
