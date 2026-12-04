@@ -48,15 +48,18 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// AgentSchedulesEnvVar turns the AgentSchedule reconciler on. Off by default
-// until the profile dispatcher runs by default and the trigger ingress lands
-// (gke-labs/kube-agents#5617): with it off, an AgentSchedule is stored and
-// nothing fires.
+// AgentSchedulesEnvVar turns the AgentSchedule reconciler off. On by default
+// (gke-labs/kube-agents#5617): the profile dispatcher runs by default and the
+// trigger ingress has landed. "false" turns it off (the chart's
+// operator.agentSchedules.enabled=false): an AgentSchedule is then stored and
+// nothing fires, and the operator holds no trigger grant.
 const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 
-// AgentSchedulesEnabled reports whether the operator runs schedules.
+// AgentSchedulesEnabled reports whether the operator runs schedules: unless
+// A2A_AGENT_SCHEDULES is "false" (any case). Any other value, unset included,
+// is on.
 func AgentSchedulesEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "true")
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "false")
 }
 
 // The Accepted condition's reasons.

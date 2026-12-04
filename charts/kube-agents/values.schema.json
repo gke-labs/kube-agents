@@ -119,6 +119,15 @@
             }
           }
         },
+        "agentSchedules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "cardStop": {
           "type": "object",
           "additionalProperties": false,
