@@ -397,6 +397,10 @@ class TablePaddingTest(unittest.TestCase):
         out = norm("NAME".ljust(len(first) + 3) + "B\n" + first + "   " + second)
         self.assertIn("just now)", out)
 
+    def test_an_ls_parent_entry_in_a_table_keeps_its_fixed_token(self):
+        out = norm("MODE         REST\ndrwxr-xr-x   2 root root 4096 Nov  2 10:42 ..")
+        self.assertEqual(out, "⟦⟧ MODE         REST\ndrwxr-xr-x   2 root root 4096 ⟦TIME_ls_parent⟧ ..")
+
     def test_a_header_a_rule_shortened_leaves_the_table_as_written(self):
         # No rule changes an all-caps header today; the check keeps a future one from splitting it wrong.
         regions = [(0, 2, [0, 7])]
