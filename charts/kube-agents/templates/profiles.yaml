@@ -217,7 +217,7 @@ harness:
 allowedTiers:
   - unattended
 lifecycle:
-  activeDeadlineSeconds: 900
+  activeDeadlineSeconds: 3000
   ttlSecondsAfterFinished: 600
 concurrency: 1
 resources:

@@ -2600,8 +2600,11 @@ profiles:
     # sessions, and it has nothing to answer them with.
     allowedTiers:
       - unattended
+    # The task deadline is the longest helper script's: each script's own
+    # spec.scripts[].timeoutSeconds bounds its run below this, and may not
+    # exceed it (leeway-watch, the longest, needs 3000 s).
     lifecycle:
-      activeDeadlineSeconds: 900
+      activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
     concurrency: 1
     resources:
