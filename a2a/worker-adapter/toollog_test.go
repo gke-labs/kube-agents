@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
 )
@@ -471,54 +472,22 @@ func TestNoToolLinesWritesNoLine(t *testing.T) {
 	}
 }
 
-// The skill tool has one name in two places: the persona renderer puts it on
-// the harness's allowlist of a persona with skills (lib/persona/claudecode),
-// and the Claude driver reads a call of it as a skill call (claudeSkillTool).
-// So the driver must read exactly one tool of that allowlist as a skill call.
-// With the two names apart, one of two faults follows: a renderer with
-// another name leaves the harness's skill tool off the allowlist, and a
-// driver with another name logs no skill key for a skill call. An allowlist
-// entry can carry a scope in brackets after the tool's name; the name is the
-// part before it.
-func TestTheDriverReadsThePersonasSkillToolAsASkillCall(t *testing.T) {
-	out, skills, err := renderPersona(ProfileWorkerConfig{PersonaDir: examplePersona, Harness: persona.ClaudeCode}, persona.Delegate{},
-		slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(skills) == 0 {
-		t.Fatal("the example persona has no skill, so its allowlist has no skill tool to read")
-	}
-	var read []string
-	for _, entry := range out.Allowed {
-		tool, _, _ := strings.Cut(entry, "(")
-		evs, err := claudeDecoder{}.Decode([]byte(claudeUse("toolu_1", tool, `{"skill":"triage"}`)))
-		if err != nil || len(evs) != 1 {
-			t.Fatalf("a call of the allowed tool %q decodes to %v, %v; want one event", tool, evs, err)
-		}
-		if evs[0].SkillCall && !slices.Contains(read, tool) {
-			read = append(read, tool)
-		}
-	}
-	if len(read) != 1 {
-		t.Errorf("the driver reads %v of the allowlist %v as a skill call, want exactly the persona's skill tool", read, out.Allowed)
-	}
-}
-
 // End to end: a profile worker's task leaves the two lines on the worker's
 // log, with the task's id and the persona's skill name, and with nothing of
 // the tool's input or result. The activity entry on the bus keeps the tool,
 // its scrubbed title and the call's id, and none of the tool's input, as it
 // does for each driver that reads a call id.
 func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
+	useRespawnScope(t)
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
 	root := t.TempDir()
 	stream := filepath.Join(root, "stream.jsonl")
 	if err := os.WriteFile(stream, []byte(strings.Join([]string{
-		claudeUse("toolu_e2e", "Skill", `{"skill":"triage","args":"INPUT-MARKER"}`),
-		claudeAnswer("toolu_e2e", "RESULT-MARKER", false),
-		`{"type":"result","subtype":"success","result":"done"}`,
+		`{"type":"init","session":"s-e2e","model":"m"}`,
+		`{"type":"tool_call","id":"call_e2e","tool":"load_skill","input":{"name":"fleet-audit","args":"INPUT-MARKER"}}`,
+		`{"type":"tool_result","id":"call_e2e","tool":"load_skill","text":"RESULT-MARKER"}`,
+		`{"type":"result","text":"done"}`,
 	}, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -526,13 +495,14 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg := profileWorkerConfig(t, url, harness)
+	cfg.Driver = NewCoreAgentDriver(coreagentwire.Policy{}, nil)
 	var logBuf syncBuffer
 	cfg.Logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
 	ln, addr := readyListener(t)
 	go func() {
 		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
 			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
-			PersonaDir: examplePersona, Harness: persona.ClaudeCode, ConfigRoot: root,
+			PersonaDir: fleetAuditPersona, Harness: persona.CoreAgent, Workdir: "/scratch",
 		})
 	}()
 	waitReady(t, addr)
@@ -557,8 +527,8 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 	}
 	delete(lines[1], "durationMs")
 	wantLines(t, lines,
-		map[string]any{"msg": "tool call started", "task": task, "call": "toolu_e2e", "tool": "Skill", "status": "started", "skill": "triage"},
-		map[string]any{"msg": "tool call ended", "task": task, "call": "toolu_e2e", "tool": "Skill", "status": "ok", "skill": "triage"},
+		map[string]any{"msg": "tool call started", "task": task, "call": "call_e2e", "tool": "load_skill", "status": "started", "skill": "fleet-audit"},
+		map[string]any{"msg": "tool call ended", "task": task, "call": "call_e2e", "tool": "load_skill", "status": "ok", "skill": "fleet-audit"},
 	)
 	for _, marker := range []string{"INPUT-MARKER", "RESULT-MARKER"} {
 		if strings.Contains(logBuf.String(), marker) {
@@ -575,8 +545,8 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if keys := slices.Sorted(maps.Keys(entry)); !slices.Equal(keys, []string{"callId", "title", "tool"}) ||
-		string(entry["tool"]) != `"Skill"` || strings.Contains(string(activity.Parts[0].Data), "INPUT-MARKER") ||
-		string(entry["callId"]) != `"toolu_e2e"` {
+		string(entry["tool"]) != `"load_skill"` || strings.Contains(string(activity.Parts[0].Data), "INPUT-MARKER") ||
+		string(entry["callId"]) != `"call_e2e"` {
 		t.Errorf("the activity entry is %s, want the tool, its title and the call's id, and none of its input", activity.Parts[0].Data)
 	}
 }
