@@ -12,6 +12,7 @@ task.yaml, through the verifier on the shapes each door leaves.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -139,8 +140,10 @@ _CARD_VERIFIERS = {"bootstrap_fanout", "bootstrap_handoff", "replay_card"}
 def _rostered() -> list[str]:
     ids = []
     for roster in ROSTERS:
-        for line in roster.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
+        for raw in roster.read_text(encoding="utf-8").splitlines():
+            # As scripts/eval_rosters.py reads a roster: "#" starts a comment,
+            # after an entry too.
+            line = raw.split("#", 1)[0].strip()
             if line.startswith("./tasks/") and line.endswith("/task.yaml"):
                 ids.append(line.removeprefix("./tasks/").removesuffix("/task.yaml"))
     return sorted(set(ids))
@@ -219,6 +222,18 @@ SET_ASIDE_FOR_CARDS = {
     "upgrades-api-deprecation-clean-repo",
     "upgrades-api-deprecation-large-repo",
 }
+
+
+def test_a_roster_entry_s_trailing_comment_is_not_part_of_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A roster line may carry a comment after its entry; the entry is read
+    without it, so the guard still checks that case."""
+    roster = tmp_path / "cases.txt"
+    roster.write_text(
+        "# header\n./tasks/a-case/task.yaml # a note\n./tasks/b-case/task.yaml # twin of ./tasks/c-case/task.yaml\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "ROSTERS", [roster])
+    assert _rostered() == ["a-case", "b-case"]
 
 
 @pytest.mark.parametrize("case", sorted(SET_ASIDE_FOR_CARDS))
