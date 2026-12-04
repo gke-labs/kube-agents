@@ -1876,16 +1876,8 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     import report_status  # noqa: PLC0415
 
     ledger_path, guards_path = store_dir / LEDGER_FILENAME, store_dir / GUARDS_FILENAME
-    for state_path in (ledger_path, guards_path):
-        crash_records = sorted(state_path.parent.glob(state_path.name + UNREADABLE_GLOB_SUFFIX))
-        if not state_path.exists() and crash_records:
-            return EXIT_USAGE, CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name)
-    if not ledger_path.exists():
+    if not ledger_path.exists() and not any(ledger_path.parent.glob(ledger_path.name + UNREADABLE_GLOB_SUFFIX)):
         return 0, EXPORT_NOTHING_TEXT.format(path=ledger_path)
-    if not guards_path.exists():
-        return EXIT_USAGE, GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR)
-    if (store_dir / RESET_MARKER_FILENAME).exists():
-        return EXIT_USAGE, EXPORT_RESET_PENDING_TEXT.format(path=store_dir / RESET_MARKER_FILENAME)
     lock_path = store_dir / LOCK_FILENAME
     try:
         lock = acquire_lock(lock_path)
@@ -1894,6 +1886,11 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     if lock is None:
         return 1, lock_held_line(lock_path, LOCK_WAIT)
     try:
+        # Checked once the lock is held: a reset or a run holding it may have
+        # moved the files while this waited, and a missing file reads as empty.
+        refusal = _export_refusal(store_dir, ledger_path, guards_path)
+        if refusal is not None:
+            return refusal
         ledger = load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, move_aside=False)
         guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False)
         link = store_dir / REPORTS_SUBDIR / LATEST_REPORT_LINK
@@ -1920,6 +1917,21 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     if not written:
         return 0, EXPORT_ALREADY_TEXT.format(stream=stream, kind="state and report", run=report_status.SEED_RUN)
     return 0, EXPORT_DONE_TEXT.format(stream=stream, run=report_status.SEED_RUN)
+
+
+def _export_refusal(store_dir: Path, ledger_path: Path, guards_path: Path) -> tuple[int, str] | None:
+    """Why the file store may not be seeded now, as (exit code, line), or None. Asked under the lock."""
+    for state_path in (ledger_path, guards_path):
+        crash_records = sorted(state_path.parent.glob(state_path.name + UNREADABLE_GLOB_SUFFIX))
+        if not state_path.exists() and crash_records:
+            return EXIT_USAGE, CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name)
+    if not ledger_path.exists():
+        return 0, EXPORT_NOTHING_TEXT.format(path=ledger_path)
+    if not guards_path.exists():
+        return EXIT_USAGE, GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR)
+    if (store_dir / RESET_MARKER_FILENAME).exists():
+        return EXIT_USAGE, EXPORT_RESET_PENDING_TEXT.format(path=store_dir / RESET_MARKER_FILENAME)
+    return None
 
 
 def run_records(run: str, ledger: dict, guards: dict, markdown: str, index: dict) -> list[tuple[str, bytes]]:
@@ -6318,6 +6330,10 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     going to proceed. `main` calls it before the lock; `collect` repeats it
     for callers that skip `main`."""
     forced = forced_clusters(args)
+    if getattr(args, "export_state", False) and (
+        getattr(args, "probe_lock", False) or any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE)
+    ):
+        raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
     if getattr(args, "probe_lock", False) and any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
         raise argparse.ArgumentTypeError(PROBE_LOCK_WITH_OTHERS_TEXT)
     if getattr(args, "reset_ledger", False) and any(getattr(args, flag, None) for flag in RESET_LEDGER_EXCLUSIVE):
@@ -6327,7 +6343,8 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     # readable, or the sandbox's scope guard with no flags is refused here.
     declared_scope.set(getattr(args, "scope_projects", None), getattr(args, "scope_unread", None), getattr(args, "scope_exclude_clusters", None))
     project = project_override(args)
-    if not (getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False)):
+    # None of these three sweeps the fleet, so none needs the declared scope.
+    if not (getattr(args, "probe_lock", False) or getattr(args, "reset_ledger", False) or getattr(args, "export_state", False)):
         if project is not None and not project:
             raise argparse.ArgumentTypeError(fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR)
         if project:
@@ -7032,6 +7049,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
                 # reaches `finish` as a skipped target, as the scope note's does.
                 line = BASELINE_NOT_SAVED_TEXT.format(error=not_saved)
                 previous = result["manifest"].get("limitations")
+                result["manifest"]["partial"] = True
                 result["manifest"]["limitations"] = f"{previous}; {line}" if previous else line
                 result["manifest"]["clusters"].append({
                     "name": BASELINE_NOT_SAVED_TARGET, "project": "", "location": UNENUMERATED_TARGET_LOCATION,
@@ -7323,9 +7341,6 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
     if args.export_state:
-        if args.probe_lock or any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
-            print(EXPORT_WITH_OTHERS_TEXT, file=sys.stderr)
-            return EXIT_USAGE
         rc, line = export_state(data_dir())
         print(line, file=sys.stderr if rc else sys.stdout)
         return rc

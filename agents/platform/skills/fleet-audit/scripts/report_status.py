@@ -1272,13 +1272,16 @@ def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, r
     def own_run(writer: str | None) -> str | None:
         return writer[len(stamp):] if writer and writer.startswith(stamp) else None
 
+    def candidates():
+        # Lazily: the ring is listed, and its entries read, only when
+        # `latest`'s run saved no record.
+        yield own_run(store.latest_writer(audit_id, repo))
+        for name in reversed(store.list_runs(audit_id, repo)):
+            yield own_run(store.run_writer(audit_id, repo, name))
+
     published = False
-    candidates = [own_run(store.latest_writer(audit_id, repo))]
-    names = store.list_runs(audit_id, repo)
-    for name in reversed(names):
-        candidates.append(own_run(store.run_writer(audit_id, repo, name)))
     seen: set[str] = set()
-    for run in candidates:
+    for run in candidates():
         if run is None or run in seen:
             continue
         seen.add(run)

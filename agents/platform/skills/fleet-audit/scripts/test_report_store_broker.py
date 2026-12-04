@@ -569,6 +569,16 @@ class TestRunRecords(BrokerTestCase):
         self.save("task-2")
         self.assertEqual(("task-1", self.record("task-1")), self.current())
 
+    def test_latests_record_answers_without_listing_or_reading_the_ring(self):
+        self.save("task-1")
+        self.publish(1, "task-1")
+        self.broker.requests.clear()
+        self.assertEqual(("task-1", self.record("task-1")), self.current())
+        self.assertEqual(
+            [("GET", f"{PREFIX}/{self.STREAM}/{KEY}/latest"), ("GET", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1")],
+            self.broker.calls(),
+        )
+
     def test_a_published_run_whose_save_failed_is_passed_over_for_the_one_before(self):
         self.save("task-1")
         self.publish(1, "task-1")

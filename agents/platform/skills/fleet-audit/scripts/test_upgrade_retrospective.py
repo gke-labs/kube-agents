@@ -300,7 +300,7 @@ class FakeFleet:
 def args(**overrides):
     """The scheduled run's arguments: `--full` unless the test narrows the run
     with --cluster or --since, or says otherwise."""
-    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "manifest_file": None, "after_upgrade": False}
+    base = {"project": None, "scope_projects": PROJECT, "scope_unread": None, "scope_exclude_clusters": None, "cluster": None, "since": None, "ledger": None, "guards": None, "output": None, "report": None, "no_report": False, "dry_run": False, "reset_ledger": False, "probe_lock": False, "export_state": False, "manifest_file": None, "after_upgrade": False}
     base.update(overrides)
     base.setdefault("full", base["cluster"] is None and base["since"] is None and bool(base["scope_projects"]))
     if "full" in overrides:
@@ -2386,6 +2386,7 @@ class BrokerStateTest(unittest.TestCase):
                 with mock.patch.object(report_status, "STATE_MAX_BYTES", cap or report_status.STATE_MAX_BYTES):
                     result = self.collect(manifest_file=str(self.home / "manifest.json"))
                 self.assertFalse(result["baseline_saved"])
+                self.assertTrue(result["manifest"]["partial"])
                 self.assertIn(ur.BASELINE_NOT_SAVED_TEXT.format(error="")[:-1], result["manifest"]["limitations"])
                 self.assertEqual({}, self.store.records)
                 # What `finish` reads: the drafted document's coverage gaps, so the run is partial.
@@ -2502,9 +2503,37 @@ class BrokerStateTest(unittest.TestCase):
         self.assertEqual({}, self.store.records)
 
     def test_export_takes_no_other_mode_flag(self):
-        with redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", "--dry-run"]))
-        self.assertIn("no other mode flag", err.getvalue())
+        for extra in (["--dry-run"], ["--cluster", "not-a-cluster-path"], ["--probe-lock"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", *extra]))
+                self.assertIn("no other mode flag", err.getvalue())
+
+    def test_export_runs_bare_on_an_install_that_declares_a_scope(self):
+        # The seed sweeps no fleet, so the declared scope's flags aren't asked for.
+        # main sets the module's declared scope; put it back for the tests after.
+        self.addCleanup(ur.declared_scope.set, None, None, None)
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "true"}), \
+                mock.patch.object(ur, "export_state", return_value=(0, "seeded")) as export, \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(0, ur.main(["--export-state"]))
+        export.assert_called_once()
+        self.assertIn("seeded", out.getvalue())
+
+    def test_the_store_is_checked_again_once_the_lock_is_held(self):
+        # A --reset-ledger held the lock while the export waited: it archived
+        # both files and left its marker. The export must not seed an empty state.
+        self.seed_files()
+
+        def reset_while_waiting(path):
+            (self.home / ur.LEDGER_FILENAME).unlink()
+            (self.home / ur.GUARDS_FILENAME).unlink()
+            (self.home / ur.RESET_MARKER_FILENAME).write_text("{}")
+            return mock.Mock()
+
+        with mock.patch.object(ur, "acquire_lock", side_effect=reset_while_waiting):
+            rc, line = self.export()
+        self.assertEqual({}, self.store.records)
+        self.assertNotEqual("seeded", line)
 
     def test_no_ledger_means_nothing_to_seed(self):
         rc, line = self.export()
