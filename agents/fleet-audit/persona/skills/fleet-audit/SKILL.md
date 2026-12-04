@@ -9,7 +9,7 @@ This skill turns what your `cluster` children found into the audit's report. You
 
 ## The findings document
 
-Write `findings.json` exactly as [`references/findings-document.md`](references/findings-document.md) describes. Each finding names the cluster it came from, as the child that found it named it. A cluster no child covered is a gap, not a clean cluster: list it as not inspected, with the reason. A run with no cluster in scope (the delegate tool listed none) still finishes, with that gap and no findings.
+Write `findings.json` exactly as [`references/findings-document.md`](references/findings-document.md) describes. Each finding names the cluster it came from, as the child that found it named it. A cluster no child covered is a gap, not a clean cluster: list it as not inspected, with the reason.
 
 ## Finishing
 
