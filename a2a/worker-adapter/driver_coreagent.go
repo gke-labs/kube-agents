@@ -38,6 +38,9 @@ type coreAgentDriver struct {
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
 	Instructions []string
+	// Memory is the turn's recalled per-user memory, from the submission's
+	// userMemory part (withTurnMemory); nil on a turn that carried none.
+	Memory *lib.UserMemory
 
 	conv *coreAgentConversations
 }
@@ -97,6 +100,16 @@ func withTurnInstructions(d Driver, lines []string) Driver {
 	return d
 }
 
+// withTurnMemory is d carrying the turn's recalled memory to core-agent, for
+// one turn, else d unchanged. Only a core-agent driver preloads it.
+func withTurnMemory(d Driver, um *lib.UserMemory) Driver {
+	if c, ok := d.(coreAgentDriver); ok && um != nil {
+		c.Memory = um
+		return c
+	}
+	return d
+}
+
 // WithInstructions is d with the worker's system-prompt lines for core-agent,
 // which reads them from each turn's envelope; any other driver is returned as
 // it is (Claude Code gets the same lines on its argv).
@@ -111,7 +124,7 @@ func WithInstructions(d Driver, lines []string) Driver {
 // EncodeUser is the turn's envelope: the message, the policy and MCP
 // servers, and the history of the conversation WithResume named.
 func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
-	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions}
+	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, Memory: d.Memory}
 	if d.conv != nil {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume

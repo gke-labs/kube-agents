@@ -15,7 +15,11 @@
 // turn's commands can write changes what the next turn sees.
 package coreagentwire
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
 
 // MaxEnvelopeBytes bounds one turn's Envelope, its trailing newline aside.
 // The harness refuses a larger one, failing the turn. The harness compacts
@@ -44,6 +48,11 @@ type Envelope struct {
 	// (a session pod's, as Claude Code gets them on --append-system-prompt),
 	// added to the agent's instruction, never to the conversation's history.
 	Instructions []string `json:"instructions,omitempty"`
+	// Memory is what the gateway recalled from the person's conversational
+	// memory for this turn (the submission's userMemory part), nil when the
+	// turn carried none. The harness preloads it onto the user message,
+	// never the system prompt.
+	Memory *lib.UserMemory `json:"memory,omitempty"`
 }
 
 // Policy is a turn's tool policy: the tools the model is offered and the
