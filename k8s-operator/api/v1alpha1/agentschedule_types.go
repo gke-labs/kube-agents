@@ -118,7 +118,7 @@ const (
 	// AgentScheduleReportReasonCredentialRefused: the chat platform refused
 	// the gateway's credential. Check the bot token or app credential: it is
 	// invalid, revoked, expired or lacks the scope to post.
-	AgentScheduleReportReasonCredentialRefused = "credential_refused"
+	AgentScheduleReportReasonCredentialRefused = "credential_refused" // #nosec G101 -- a reason token, not a credential
 	// AgentScheduleReportReasonRateLimited: the chat platform rate-limited
 	// the post.
 	AgentScheduleReportReasonRateLimited = "rate_limited"

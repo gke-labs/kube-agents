@@ -469,7 +469,7 @@ const (
 	// ScheduleReportCredentialRefused: the chat platform refused the
 	// gateway's credential (the bot token or app credential is invalid,
 	// revoked, expired or lacks the scope to post).
-	ScheduleReportCredentialRefused = "credential_refused"
+	ScheduleReportCredentialRefused = "credential_refused" // #nosec G101 -- a reason token, not a credential
 	// ScheduleReportRateLimited: the chat platform rate-limited the post.
 	ScheduleReportRateLimited = "rate_limited"
 	// ScheduleReportPlatformUnavailable: the chat platform could not be
