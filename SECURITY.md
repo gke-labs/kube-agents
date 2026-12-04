@@ -49,6 +49,10 @@ The project is at `0.y.z`. It commits to no response time and no fix time.
   update pull requests each week for the manifests that its configuration lists.
   [`images.json`](https://github.com/gke-labs/kube-agents/blob/main/images.json) lists each
   third-party and base image with its tag or digest.
+- Images:
+  [Image Vulnerability Scan](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/image-scan.yml)
+  scans the first-party and third-party images of `images.json` at the newest release for known
+  vulnerabilities. Its Critical and High findings go to the code scanning of the repository.
 - Releases: each release signs its images and its Helm chart with Cosign and publishes a software
   bill of materials for each image.
   [Release versioning](https://gke-labs.github.io/kube-agents/deploy/release-versioning/#offline-distribution-bundles-and-sboms)
