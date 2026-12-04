@@ -4391,8 +4391,9 @@ _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
     "This container declares a preStop hook that cannot finish inside the grace "
-    "period. The kubelet waits for the hook until the grace period runs out, then "
-    "sends SIGTERM and SIGKILL about two seconds later, so the process gets about "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
     "two seconds to drain. Requests, streams or long polls it is still serving at "
     "that point are cut off on every rollout, node drain and preemption -- and "
     "3.13 is silent on this workload because a preStop hook does exist."
@@ -4435,11 +4436,19 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     inside, hook included. When the hook's wait reaches that ceiling the
     kubelet stops waiting for the hook and stops the container inside its
     two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
-    kuberuntime): SIGTERM, then SIGKILL about two seconds later. The hook still
-    holds SIGTERM back for the whole grace period, so 3.13's endpoint race is
-    covered wherever the grace period outlasts propagation; what is lost is the process's own drain after SIGTERM, cut to
-    about two seconds -- and 3.13 is quiet, so the ledger says nothing about
-    it unless this check does.
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
