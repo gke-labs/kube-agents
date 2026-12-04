@@ -466,6 +466,28 @@ class DeadlineTest(CollectorTestCase):
                                 input=b"abc")
         self.assertEqual((proc.returncode, proc.stdout), (0, b"cba"))
 
+    def test_default_runner_feeds_all_input_to_a_command_that_reads_late(self):
+        # `gcloud storage cp -I` reads its paths only once it has started. On
+        # Python 3.13 and older, the communicate() retry after a slice's
+        # timeout wrote no more of a piped input and never closed it, so the
+        # command got the first pipe buffer and waited for EOF until killed.
+        lines = [f"/stage/{i:06d}-{'a' * 64}.json" for i in range(20000)]
+        data = ("\n".join(lines) + "\n").encode()
+        self.assertGreater(len(data), 1 << 20)
+        script = "import sys, time; time.sleep(0.5); print(sum(1 for _ in sys.stdin))"
+        started = time.monotonic()
+        with mock.patch.object(C, "SLEEP_SLICE_SECONDS", 0.1):
+            proc = C.default_runner([sys.executable, "-c", script], input=data,
+                                    remaining=lambda: 10 - (time.monotonic() - started))
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, str(len(lines)).encode()))
+
+    def test_default_runner_feeds_input_from_a_file_not_a_pipe(self):
+        # Pins the fix where the interpreter running the tests (3.14 and
+        # later) no longer loses a piped input on the retry.
+        script = "import os, stat, sys; sys.stdout.write(str(stat.S_ISFIFO(os.fstat(0).st_mode)) + sys.stdin.read())"
+        proc = C.default_runner([sys.executable, "-c", script], input=b"abc")
+        self.assertEqual((proc.returncode, proc.stdout), (0, b"Falseabc"))
+
 
 class RunLoopTest(CollectorTestCase):
     def test_a_pass_that_raises_is_counted_and_the_loop_goes_on(self):

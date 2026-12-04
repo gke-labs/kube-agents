@@ -168,7 +168,13 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	// controlled one runs as built-in.
 	builtin := sched.Name
 	f.r = &AgentScheduleReconciler{Client: c, Scheme: c.Scheme(), Submitter: f.gw, Tracker: f.tracker, Stopper: f.stopper, Now: func() time.Time { return f.clock },
-		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} }}
+		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} },
+		// The creator admission policy in place, as the chart ships it, so a
+		// user schedule that passes everything else is admitted.
+		CreatorPolicySignalled: func() bool { return true },
+		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
+	policy, binding := shippedCreatorPolicy(t)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
 	return f
 }
 
@@ -645,6 +651,46 @@ func TestAgentScheduleARateLimitedSlotIsCountedNotRetried(t *testing.T) {
 	s := f.get(t)
 	if s.Status.SkipCounts.RateLimited != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
 		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+}
+
+// A creator the install no longer accepts (#5624) is counted on its own and
+// shown on the Submitted condition, and the slot is dropped, not retried; no
+// other counter moves.
+func TestAgentScheduleACreatorUnauthorizedSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the schedule's creator no longer has an identity this install accepts", ErrScheduleCreatorUnauthorized)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.CreatorUnauthorized != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	if c := s.Status.SkipCounts; c.RateLimited != 0 || c.GatewayUnavailable != 0 || c.MissedWindow != 0 {
+		t.Errorf("another counter moved: %+v", c)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "creator") {
+		t.Errorf("Submitted = %+v, want False naming the creator", cond)
+	}
+}
+
+// A user run refused because the gateway mints no run claims is counted on
+// its own, and the Submitted condition says user schedules need run claims
+// on, so a creator whose schedule never fires can see why. The slot is
+// dropped, not retried.
+func TestAgentScheduleARunClaimsOffSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the gateway mints no run claims", ErrScheduleRunClaimsOff)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.RunClaimsOff != 1 || s.Status.SkipCounts.CreatorUnauthorized != 0 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "user schedules need run claims on") {
+		t.Errorf("Submitted = %+v, want False saying user schedules need run claims on", cond)
 	}
 }
 
@@ -1501,8 +1547,9 @@ func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
 		s.OwnerReferences = nil
 		if stamped {
 			s.Annotations = map[string]string{
-				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "slack",
-				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: testPolicyUID,
 			}
 		}
 	}
@@ -1708,6 +1755,9 @@ func TestTheCapCountsOnlyUserSchedulesThatWouldRun(t *testing.T) {
 		{"unadopted", func(s *agentv1alpha1.AgentSchedule) { s.Annotations = nil }},
 		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}},
+		{"a creator not written under the live policy", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-reinstalled-policy-uid"
 		}},
 		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"

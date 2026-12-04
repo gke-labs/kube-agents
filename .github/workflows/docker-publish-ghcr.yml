@@ -349,6 +349,8 @@ jobs:
             ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/a2a-worker:latest', env.IMAGE_REPOSITORY) || '' }}
             ghcr.io/${{ env.IMAGE_REPOSITORY }}/a2a-worker:${{ github.sha }}
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/a2a-worker:${{ github.sha }}
+          build-args: |
+            KUBE_AGENTS_VERSION=${{ github.sha }}
 
       # The cluster agent's persona image (#3658): the persona directory is
       # the build context, and the image's /files is what a profile worker

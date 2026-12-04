@@ -291,6 +291,21 @@ readonly EVAL_LITELLM_RETRY_AFTER_SECONDS="${EVAL_LITELLM_RETRY_AFTER_SECONDS:-2
 # admits at least the slot cap, and the chart rendering it onto the CR.
 readonly EVAL_CREDENTIAL_PROXY_MEMORY_LIMIT="2Gi"
 
+# EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS: IPv4 CIDRs separated by commas, with no
+# spaces and no leading zeros. The cap and the floor below mirror the chart's
+# copies of the operator's bounds (openaiCompatibleEgress and
+# openaiCompatibleCIDRRefusal in charts/kube-agents/templates/_helpers.tpl),
+# and tests/test_scripted_model_smoke.py holds them to the chart's. Checking
+# them here stops a bad list before the image build instead of at step 5c.
+# The chart still applies the rest of its rule (no overlap with link-local) at
+# the render.
+readonly OPENAI_COMPATIBLE_EGRESS_CIDR='(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}/[1-9][0-9]?'
+readonly OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM="^${OPENAI_COMPATIBLE_EGRESS_CIDR}(,${OPENAI_COMPATIBLE_EGRESS_CIDR})*\$"
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS=50
+readonly OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX=12
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_OCTET=255
+readonly OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX=32
+
 # The gateway's session-affinity hook (litellm.vertex.sessionAffinity) routes
 # each Gemini conversation to one of a few replicas per prompt, so a worker's
 # first turn can read the system prompt and tools another worker warmed. It
@@ -840,17 +855,23 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string earns one resubmit, as
-# does the registry rate limit below, and nothing else does;
+# builds on a second submit (#3911). That fixed string earns one resubmit;
 # .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
-# publish and says why. Submits allowed in total: the first, plus one retry.
+# publish and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
 # A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
-# is a registry rate limit, not the source (#7033): it earns the same one
-# resubmit, after a pause so the second build does not meet the same limit.
+# is a registry rate limit, not the source (#7033). It earns up to two
+# resubmits, each after a pause long enough to outlast the limit's window: a
+# 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
+# 429 and one to a flightcontrol flake on the resubmit. The two budgets are
+# counted apart, so a rate-limited build whose resubmit meets flightcontrol
+# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
+# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# backoffs; the Prow job's timeout ends a run that long before section 4 does.
 readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
-readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-120}"
-readonly BUILD_MAX_ATTEMPTS=2
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
+readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
 # Required on every eval provider: the judge reads it (JUDGE_API_KEY in
@@ -1222,6 +1243,39 @@ if [ "${MODEL_PROVIDER}" = "${MODEL_PROVIDER_OPENAI_COMPATIBLE}" ]; then
       exit 1
     fi
     OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.targetPort=${EVAL_OPENAI_COMPATIBLE_TARGET_PORT}")
+  fi
+  # The CIDRs the server is reached at: the chart's
+  # litellm.openaiCompatible.egressCIDRs. Its render refuses a server outside
+  # the cluster at a private address, or on a port the gateway's 443 rule does
+  # not reach, unless this names where it is. The FATAL lines here name the
+  # variable and not its value. The chart's own refusals at step 5c (an entry
+  # that overlaps link-local; a private address with this unset) quote the
+  # entry or the base URL.
+  if [ -n "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS:-}" ]; then
+    if [[ ! "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}" =~ ${OPENAI_COMPATIBLE_EGRESS_CIDRS_FORM} ]]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS must be IPv4 CIDRs separated by commas, with no spaces and no leading zeros, each with a prefix from /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+      exit 1
+    fi
+    IFS=',' read -r -a openai_compatible_egress_cidrs <<< "${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}"
+    if [ "${#openai_compatible_egress_cidrs[@]}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS}" ]; then
+      echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds more than ${OPENAI_COMPATIBLE_EGRESS_MAX_CIDRS} entries." >&2
+      exit 1
+    fi
+    for openai_compatible_egress_cidr in "${openai_compatible_egress_cidrs[@]}"; do
+      openai_compatible_egress_prefix="${openai_compatible_egress_cidr##*/}"
+      IFS='.' read -r -a openai_compatible_egress_octets <<< "${openai_compatible_egress_cidr%/*}"
+      for openai_compatible_egress_octet in "${openai_compatible_egress_octets[@]}"; do
+        if [ "${openai_compatible_egress_octet}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}" ]; then
+          echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry with an octet above ${OPENAI_COMPATIBLE_EGRESS_MAX_OCTET}." >&2
+          exit 1
+        fi
+      done
+      if [ "${openai_compatible_egress_prefix}" -lt "${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX}" ] || [ "${openai_compatible_egress_prefix}" -gt "${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}" ]; then
+        echo "FATAL: EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS holds an entry whose prefix is outside /${OPENAI_COMPATIBLE_EGRESS_MIN_PREFIX} to /${OPENAI_COMPATIBLE_EGRESS_MAX_PREFIX}." >&2
+        exit 1
+      fi
+    done
+    OPENAI_COMPATIBLE_HELM_ARGS+=(--set "litellm.openaiCompatible.egressCIDRs={${EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS}}")
   fi
 fi
 # --- openai_compatible endpoint: end
@@ -2190,8 +2244,9 @@ else
   # A retry gets its own BUILD_WAIT_CAP_SECONDS: the cap bounds one build
   # (cloudbuild-ci.yaml's timeout plus queueing), and a shared one could cut off
   # a healthy resubmit of a build that failed late. The job's own timeout still
-  # bounds the pair.
-  CLOUD_BUILD_ATTEMPT=1
+  # bounds them all (see BUILD_RATE_LIMIT_MAX_RESUBMITS for the worst case).
+  CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=0
+  CLOUD_BUILD_RATE_LIMIT_RESUBMITS=0
   while :; do
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
@@ -2265,24 +2320,27 @@ else
       # another reason even when the line is in its log.
       case "${CLOUD_BUILD_OUTCOME}" in
         "ended FAILURE")
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again" >&2
-            rm -f "${CLOUD_BUILD_LOG}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
-            continue
-          fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
+          # The 429 is asked first: a log carrying both lines (a rate-limited pull
+          # that BuildKit then reports as flightcontrol) gets the backoff, and a
+          # spent budget on one line still leaves the other's to try.
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
             sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
             continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, on the one resubmit it gets (#7033)" >&2
+          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
+          fi
+          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"

@@ -83,7 +83,6 @@ rules:
       - limitranges
       - configmaps
       - serviceaccounts
-      - secrets
     verbs:
       - get
       - list
@@ -950,6 +949,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: CREDENTIAL_PROXY_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: KUBE_DEFAULT_NAMESPACE
+              value: kubeagents-system
             - name: CREDENTIAL_PROXY_SESSION_AUDIENCE
               value: kubeagents-credential-proxy-session
             - name: CREDENTIAL_PROXY_SESSION_CALLERS
@@ -1676,6 +1677,12 @@ spec:
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-session
             - name: A2A_SESSION_SIGNING_PUBLIC_KEYS
               value: <GENERATED_FOR_TESTS>
+            - name: A2A_SESSION_REVOCATIONS
+              value: "1"
+            - name: NATS_URL
+              value: tls://platformagent-a2a-nats.kubeagents-system.svc:4222
+            - name: NATS_CA_FILE
+              value: /etc/a2a-nats-ca/ca.crt
             - name: A2A_TASK_CREDENTIAL_MAX_LIFETIME
               value: 6h0m0s
             - name: CREDENTIAL_PROXY_MCP_AUDIENCE
@@ -1793,6 +1800,12 @@ spec:
             - mountPath: /etc/a2a-tiers
               name: a2a-tiers
               readOnly: true
+            - mountPath: /var/run/secrets/a2a-bus
+              name: a2a-bus-token
+              readOnly: true
+            - mountPath: /etc/a2a-nats-ca
+              name: a2a-nats-ca
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1881,6 +1894,17 @@ spec:
             name: platformagent-a2a-tiers
             optional: true
           name: a2a-tiers
+        - name: a2a-bus-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: a2a-bus
+                  expirationSeconds: 3600
+                  path: token
+        - configMap:
+            name: platformagent-a2a-nats-ca-bundle
+            optional: true
+          name: a2a-nats-ca
 status: {}
 ---
 apiVersion: policy/v1
@@ -2309,7 +2333,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.1.5
+          image: fluent/fluent-bit:5.2.1
           name: fluent-bit
           resources:
             limits:
@@ -3278,7 +3302,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "6af9655c223e4909",
+      "version": "487e3e364199bdc5",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3308,6 +3332,7 @@ data:
               "$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
               "$JS.API.STREAM.CREATE.DISPATCH_STOPS",
               "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+              "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -3321,6 +3346,7 @@ data:
               "$JS.API.STREAM.INFO.PROFILE_SUBMITS",
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3409,6 +3435,22 @@ data:
           }
         },
         {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
+          "user": "session-revocations",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "_INBOX.session-revocations.>"
+            ],
+            "subscribe": [
+              "credential.session.turnend"
+            ],
+            "denyPublish": [
+              ">"
+            ]
+          }
+        },
+        {
           "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-gateway",
           "user": "gateway",
           "account": "TRUSTED",
@@ -3422,11 +3464,13 @@ data:
               "$KV.feedback.>",
               "$KV.people.>",
               "$KV.SCHEDULED_REPORTS.>",
+              "$KV.SCHEDULE_THREADS.>",
               "chat.console.*.out",
               "chat.notify.reply.agent.>",
               "$KV.cap.root.*",
               "chat.board",
               "a2a.trigger.reply.>",
+              "credential.session.turnend",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3446,6 +3490,8 @@ data:
               "$JS.API.CONSUMER.DELETE.KV_people.*",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+              "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
               "$JS.API.STREAM.INFO.DIRECTORY",
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
@@ -3524,7 +3570,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 6af9655c223e4909
+    kubeagents.x-k8s.io/a2a-authmap-version: 487e3e364199bdc5
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4138,7 +4184,8 @@ stringData:
           # TASKS, and INFO, DIRECT.GET and consumer create/delete on
           # KV_session-state, its own registry, on KV_feedback, the kept
           # answer ratings, and on KV_people, one hashed key per chat person;
-          # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs.
+          # INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,
+          # and on KV_SCHEDULE_THREADS, a schedule's thread for the day.
           # So no STREAM.DELETE, PURGE,
           # UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here
           # used to destroy every task's history and the five consumers on it -
@@ -4159,11 +4206,13 @@ stringData:
                   "$KV.feedback.>",
                   "$KV.people.>",
                   "$KV.SCHEDULED_REPORTS.>",
+                  "$KV.SCHEDULE_THREADS.>",
                   "chat.console.*.out",
                   "chat.notify.reply.agent.>",
                   "$KV.cap.root.*",
                   "chat.board",
                   "a2a.trigger.reply.>",
+                  "credential.session.turnend",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4183,6 +4232,8 @@ stringData:
                   "$JS.API.CONSUMER.DELETE.KV_people.*",
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
                   "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+                  "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
                   "$JS.API.STREAM.INFO.DIRECTORY",
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
@@ -4285,6 +4336,8 @@ stringData:
                   "$JS.API.STREAM.INFO.DISPATCH_STOPS",
                   "$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
                   "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+                  "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
+                  "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
                   "_INBOX.seed.>"
                 ]
               }
@@ -5225,6 +5278,10 @@ spec:
             matchLabels:
               app.kubernetes.io/component: a2a-session
               app.kubernetes.io/part-of: a2a-next
+        - podSelector:
+            matchLabels:
+              app: platformagent-credential-proxy
+              kubeagents.x-k8s.io/component: credential-proxy
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next

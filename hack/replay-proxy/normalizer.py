@@ -126,6 +126,11 @@ LINE_BREAK = "\n"
 # A line that opens a JSON document, and an indented line continuing a warning.
 JSON_LINE_RE = re.compile(r"^[{\[]", re.M)
 CONTINUATION_PREFIXES = (" ", "\t")
+# gcloud's stderr progress line for get-server-config, which lands between or
+# after the JSON documents of a chained command run to run. Moved after them
+# (progress_lines_last) only when the rest is JSON documents and blank lines;
+# the location it names stays in the key.
+GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 # Hermes' skill_view result lists a skill's files per support directory as
 # glob/rglob returns them, in directory order, which differs from pod to pod:
 # `linked_files` (tools/skills_tool.py `_skill_linked_files`) and, when the
@@ -189,7 +194,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -203,6 +209,31 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
+# Starts a re-padded table's header line in the key, so a table left as
+# written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
+# a character between them, so restore and the placeholder checks never see it.
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
+# Put in place of the first space of each gap before a row's cell (same
+# length, so age_columns still reads positions) while the rules run, and split
+# on after: no rule matches it, so none reads across two cells, and each row
+# splits back into its own cells whatever a rule does inside one.
+CELL_START_MARK = "\x00"
+# Whitespace other than a space: a line holding any is never part of a table
+# (a cell of `\r` alone would read as a cell, then strip away).
+NON_SPACE_WHITESPACE_RE = re.compile(r"[^\S ]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -246,6 +277,14 @@ RFC1123_RE = re.compile(
 OPENSSL_TS_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})(?: GMT)?\b")
 # `Nov  2 04:13` and `Nov  2  2025` (ls -l).
 LS_DATE_RE = re.compile(r"\b(" + MONTH_ALT + r") {1,2}(\d{1,2}) {1,2}(?:(\d{2}):(\d{2})|(\d{4}))\b")
+# The `..` entry of `ls -la` shows the parent directory's mtime, which tracks
+# how long the install has been up, not anything a case asks about: its time
+# keys as one fixed token (Normalizer.ls_time), still noted for answers. The
+# line before the date (mode, links, owner, group, size, `-h`'s too) and the name after it
+# must be a directory's `..` entry exactly; `.` and every other entry bucket.
+LS_PARENT_ENTRY_HEAD_RE = re.compile(r"^d[rwxsStT-]{9}[.+@]?\s+\d+\s+\S+\s+\S+\s+\d+(?:[.,]\d+)?[KMGTP]?\s+$")
+LS_PARENT_ENTRY_TAIL = " .."
+TIME_LS_PARENT = f"{OPEN}{TIME_CLASS}_ls_parent{CLOSE}"
 # `Thursday, November 05, 2026 (UTC, UTC+00:00)`: the date Hermes writes into
 # the system prompt as "Conversation started". It has no time of day, so it
 # becomes how many calendar days it is from the request's own day (in the
@@ -345,6 +384,9 @@ IPV4_OCTET_MAX = 255
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
+# Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
+# `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
+POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -388,10 +430,17 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
 # a miss, never a wrong answer. Decided over the whole request, like the CIDR
 # decision, so a later message can change how an earlier one keys.
-SHA_KEY = "sha"
+# The version-control verbs print the same commits under `revision`: `clone`'s
+# head of the install's GitOps repository, `publish`'s new commit,
+# `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
+# when the branch has not moved, so the guard above covers it). Every
+# `revision` in agents/ scripts is a commit or a git object id. Helm and
+# Deployment revisions are numbers; Argo CD's sync revision is a GitOps commit
+# and binding it is intended.
+SHA_KEYS = ("sha", "revision")
 FULL_SHA_HEX = 40
 FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
-SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"' + SHA_KEY + r'\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
+SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
 FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
@@ -467,6 +516,33 @@ NAP_POOL_PREFIX = "nap-"
 NAP_POOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
     r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+# A compact UTC stamp, what `date -u +%Y%m%d%H%M%S` prints (`20261203083630`):
+# agents suffix branch names with one (vcs-spent-branch-reuse asks for "the
+# current UTC time"; automerge_switch.py's branches carry one), so it differs
+# between otherwise identical runs. Only a stamp from the hour before the
+# request, give or take STAMP_CLOCK_SKEW_SECONDS of drift between the agent's
+# clock and the proxy's, is bound (Normalizer.stamp_recent): this run made it,
+# and like an ISO timestamp in that hour (TIME_WITHIN_HOUR) it says only "the
+# past hour". Equal stamps share a placeholder, and the stamp is put back in
+# answers like any identifier. Any other stamp stays literal: a migration
+# version or an older backup names which one, and a future one may be a
+# deadline whose side matters. A word character, `.`, `:` or `+` before it
+# stops it, bar an escaped `\n`, `\r` or `\t` (the stamp on the line after
+# another command's output, in unparsed JSON). A word character, `:` or `+`
+# after it stops it, as does `.` or `-` and a digit: an ASN.1 time with a
+# fraction or an offset (`20261116200000.500+0200`) is local time, not UTC.
+# A sentence-ending `.` does not.
+STAMP_CLASS = "STAMP"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+STAMP_WINDOW_SECONDS = SECONDS_PER_HOUR
+STAMP_CLOCK_SKEW_SECONDS = 10
+STAMP_RE = re.compile(
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.:+]))"
+    r"(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d)(?![\w:+]|[.-]\d)")
+# An answer may shorten a bound stamp (`202612030836`): a run of at least this
+# many digits (the date) that starts one counts as the stamp left literal.
+STAMP_MIN_PREFIX_DIGITS = 8
+DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -488,6 +564,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("UID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), 0),
     # Hermes session id: 20261102_002640_791a68.
     ("SESSION", re.compile(r"\b\d{8}_\d{6}_[0-9a-f]{4,}\b"), 0),
+    (STAMP_CLASS, STAMP_RE, 1),
     # Hermes terminal-output cache file: out-<epoch>-<pid>-<4 hex>.log.
     ("TERMOUT", re.compile(r"\bout-(\d{9,11}-\d+-[0-9a-f]{4})\.log\b"), 1),
     # Scratch file suffix _<epoch>_<pid> before an extension.
@@ -503,7 +580,10 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
+    # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
+    # `\b` does not end at.
+    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
+                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -584,6 +664,32 @@ SIMILAR_FILES_KEY = "similar_files"
 # content is written `...\nINVENTORY.md`, with a word character before it.
 DROPPED_FILE_BEFORE = r"(?:(?<![\w.-])|(?<=\\[ntr]))"
 DROPPED_FILE_AFTER = r"(?![\w-]|\.\w)"
+# The fleet audit's `start` finds the stream's ledger by label (audit_report.py
+# `_open_ledgers_labelled`, logged `[FLEET-AUDIT] forge issue-list <repo>`) and,
+# when that listing comes back empty, reads the ledgers the report store
+# remembers, highest first, until one is open and labelled or a read fails
+# (`_ledger_the_listing_left_out`), logging
+# `[FLEET-AUDIT] forge issue-view <repo> #<n>` for each. The numbers, and how many
+# there are, come from the install's run history, so they differ between
+# otherwise identical runs. What the reads found stays in the key: the output's
+# `issue` field, the "left out #<n>" WARNING, a `FAILED:` line and "could not
+# read #<n>". So the run of `issue-view` log lines straight after an
+# `issue-list` log line for the same repository is dropped from the key (the
+# forwarded request is unchanged); any other `issue-view` line stays. A number
+# only those lines held is never served: an answer that holds it with no digit
+# beside it is not saved (Mapping.answer_repeats_bare_number). A number the
+# rest of the text keeps as a ledger (`#<n>`, or `"issue": <n>`: the found
+# ledger's) is keyed there and stays allowed.
+FLEET_AUDIT_LOG_PREFIX = r"(?:\[[^\]\n\\]*\] )?\[FLEET-AUDIT\] "
+FLEET_AUDIT_REPO = r"[\w.⟦⟧-]+/[\w.⟦⟧-]+"
+LEDGER_PROBE_RUN_RE = re.compile(
+    r"(?m)^(" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-list (" + FLEET_AUDIT_REPO + r"))"
+    r"((?:\n" + FLEET_AUDIT_LOG_PREFIX + r"forge issue-view \2 #\d+)+)$")
+LEDGER_PROBE_NUMBER_RE = re.compile(r"#(\d+)$", re.M)
+LEDGER_PROBE_MARKER = "[FLEET-AUDIT] forge issue-view"
+# How the kept text names a ledger: `#<n>`, or the output's `issue` field
+# (its quotes may be backslash-escaped). The number follows.
+LEDGER_KEPT_BEFORE = r'(?:#|\bissue\\*"\s*:\s*)'
 # The front door's kanban_create result carries `"queued": true, "queue":
 # {"running": N, "limit": M}` when the new card's class has no free dispatcher
 # slot at that moment, and neither key otherwise; being queued doesn't change the
@@ -620,7 +726,8 @@ TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
 # Classes whose value is the tail of a longer name (`web-` + the pod's hash
 # suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
 # so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
+SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS,
+                  STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -689,6 +796,125 @@ def warnings_last(text: str) -> str:
     return text
 
 
+def progress_lines_last(text: str) -> str:
+    """JSON documents with gcloud progress lines among them, as the documents and then those lines.
+
+    Any other line (an ERROR, plain output) keeps the whole text in its order.
+    """
+    lines = text.split(LINE_BREAK)
+    progress = [line for line in lines if GCLOUD_PROGRESS_LINE_RE.match(line)]
+    if not progress:
+        return text
+    rest = LINE_BREAK.join(line for line in lines if not GCLOUD_PROGRESS_LINE_RE.match(line)).strip()
+    decoder = json.JSONDecoder()
+    end = 0
+    while end < len(rest):
+        if rest[end] not in JSON_OPENERS:
+            return text
+        try:
+            _, end = decoder.raw_decode(rest, end)
+        except ValueError:
+            return text
+        end = len(rest) - len(rest[end:].lstrip())
+    if not rest:
+        return text
+    return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip() or NON_SPACE_WHITESPACE_RE.search(line):
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def table_regions(raw: str) -> List[Tuple[int, int, List[int]]]:
+    """(header line, end line, column starts) of each table in `raw` to re-pad.
+
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header.
+    Every line must fit the header's column starts (row_fits).
+    """
+    if CELL_START_MARK in raw:
+        return []
+    lines = raw.split("\n")
+    regions = []
+    index = 0
+    while index < len(lines):
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        if end - index > 1 and all(row_fits(lines[k], starts) for k in range(index, end)):
+            regions.append((index, end, starts))
+        index = end
+    return regions
+
+
+def mark_cell_starts(raw: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """`raw` with CELL_START_MARK for the first space of each gap before a row's cell (row_fits found two there)."""
+    lines = raw.split("\n")
+    for index, end, starts in regions:
+        for k in range(index + 1, end):
+            line = lines[k]
+            for start in starts[1:]:
+                at = start - TABLE_MIN_GAP
+                line = line[:at] + CELL_START_MARK + line[at + 1 :]
+            lines[k] = line
+    return "\n".join(lines)
+
+
+def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """Re-pad each table of `regions` in `text` (normalized from mark_cell_starts) to its normalized cells.
+
+    Rows split at CELL_START_MARK, so each keeps exactly its raw cells; the
+    header (left unmarked for age_columns) splits on its gaps, which no rule
+    adds. A table re-padded starts with TABLE_MARKER. One whose header a rule
+    shortened a gap of is left as written, its marks spaces again.
+    """
+    lines = text.split("\n")
+    for index, end, starts in regions:
+        header = TABLE_CELL_GAP_RE.split(lines[index].strip())
+        if len(header) != len(starts):
+            for k in range(index + 1, end):
+                lines[k] = lines[k].replace(CELL_START_MARK, " ")
+            continue
+        cells = [header] + [[cell.strip(" ") for cell in lines[k].split(CELL_START_MARK)] for k in range(index + 1, end)]
+        widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+        for k, row in zip(range(index, end), cells):
+            lines[k] = " " * starts[0] + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        lines[index] = TABLE_MARKER + lines[index]
+    return "\n".join(lines)
+
+
 def sorted_skill_listings(text: str) -> str:
     """A skill_view result with each SKILL_LISTING_KEYS group's file list sorted; any other text as it is.
 
@@ -719,6 +945,17 @@ def sorted_skill_listings(text: str) -> str:
     if tail is not None:
         return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
     return json.dumps(parsed, ensure_ascii=False) if moved else text
+
+
+def ls_parent_entry(m: "re.Match[str]") -> bool:
+    """Whether an LS_DATE_RE match is the date of an `ls -l` line for `..` (LS_PARENT_ENTRY_HEAD_RE)."""
+    text = m.string
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    line_end = text.find("\n", m.end())
+    tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
+    # A table row's cell marks stand for spaces (mark_cell_starts).
+    head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -935,6 +1172,12 @@ class Mapping:
     # Whether a kanban_create result the key dropped `queued` from was queued
     # (without_queue_fields), which an answer must not talk about.
     create_queued: bool = False
+    # Ledger numbers only the dropped fleet-audit probe lines held
+    # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
+    dropped_ledger_numbers: set = field(default_factory=set)
+    # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
+    # repeat: has_identifier refuses any other stamp.
+    literal_stamps: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -963,7 +1206,9 @@ class Mapping:
         return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued)
+                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
+                       set(self.dropped_ledger_numbers),
+                       set(self.literal_stamps))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1079,12 +1324,16 @@ class Mapping:
         counts also as any run of 7 or more hex digits that starts it, or that it
         starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
         pattern binds that.
+        A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
+        that starts it (`202612030836`).
         """
         hex_runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
+            if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
+                return True
             if token_class(token) in HEX_PREFIX_CLASSES:
                 if hex_runs is None:
                     hex_runs = HEX_RUN_RE.findall(text)
@@ -1105,9 +1354,13 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA.
+        kept commit starts it: an answer may shorten or lengthen a SHA. A stamp
+        counts unless the key left the same stamp literal (literal_stamps).
         """
-        if any(pattern.search(text) for _, pattern, _ in ID_CLASSES):
+        for cls, pattern, _ in ID_CLASSES:
+            if cls != STAMP_CLASS and pattern.search(text):
+                return True
+        if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
             return True
         if not self.dropped_hex:
             return False
@@ -1175,6 +1428,9 @@ class Mapping:
                 return True
         # Any length, anywhere: `PR #175`, `pull/175` and `proposal view 175` all name it.
         for value in self.proposal_numbers:
+            if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
+                return True
+        for value in self.dropped_ledger_numbers:
             if re.search(PROPOSAL_NUMBER_BEFORE + re.escape(value) + PROPOSAL_NUMBER_AFTER, text):
                 return True
         return self.answer_repeats_dropped_count(text)
@@ -1341,10 +1597,26 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` field kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
+        if pattern is STAMP_RE:
+            if not self.stamp_recent(value):
+                self.mapping.literal_stamps.add(value)
+                return value
+            # The placeholder hides the stamp's day, so an answer restating it
+            # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
+            when = datetime.strptime(value, STAMP_FORMAT).date()
+            self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
         return self.mapping.placeholder(cls, value)
+
+    def stamp_recent(self, value: str) -> bool:
+        """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
+        try:
+            when = datetime.strptime(value, STAMP_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return False
+        return -STAMP_CLOCK_SKEW_SECONDS <= self.now - when < STAMP_WINDOW_SECONDS
 
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
@@ -1356,7 +1628,7 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key == SHA_KEY and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
@@ -1404,6 +1676,7 @@ class Normalizer:
         self.mapping.dates |= other.dates
         self.mapping.today_dates |= other.today_dates
         self.mapping.proposal_numbers |= other.proposal_numbers
+        self.mapping.dropped_ledger_numbers |= other.dropped_ledger_numbers
 
     def note_counts(self, payload: Any, key: Optional[str] = None) -> None:
         """Every integer in a dropped event's payload, with the key it sat under (Mapping.answer_repeats_dropped_count)."""
@@ -1441,6 +1714,21 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+
+    def ledger_probes_dropped(self, text: str) -> str:
+        """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
+        if LEDGER_PROBE_MARKER not in text:
+            return text
+        numbers: Set[str] = set()
+
+        def drop(m: "re.Match[str]") -> str:
+            numbers.update(LEDGER_PROBE_NUMBER_RE.findall(m.group(3)))
+            return m.group(1)
+
+        kept = LEDGER_PROBE_RUN_RE.sub(drop, text)
+        self.mapping.dropped_ledger_numbers.update(
+            n for n in numbers if not re.search(LEDGER_KEPT_BEFORE + re.escape(n) + PROPOSAL_NUMBER_AFTER, kept))
+        return kept
 
     def beside(self, flag: bool, walk: Callable[[], Any]) -> Any:
         """Run `walk` with time_beside also set when `flag` is, then restore the enclosing value.
@@ -1545,15 +1833,27 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
-        text = warnings_last(text)
+        text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
         if nested is not None:
             return json.dumps(self.walk(nested), sort_keys=True, ensure_ascii=False)
         if strip:
             self.digest_guards(text)
             text = strip_recent_work(text)
+        text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
+        # Outside an answer only: a served answer keeps the recording's spacing
+        # with this run's values, so its columns may no longer line up.
+        regions = [] if self.in_answer else table_regions(text)
+        line_count = text.count("\n")
+        text = mark_cell_starts(text, regions) if regions else text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1575,7 +1875,13 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        if not regions:
+            return text
+        if text.count("\n") != line_count:
+            # A rule took a line break (a date across two lines): the lines no
+            # longer match the regions.
+            return text.replace(CELL_START_MARK, " ")
+        return realign_tables(text, regions)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""
@@ -1764,7 +2070,8 @@ class Normalizer:
                 )
         except ValueError:
             return m.group(0)
-        return self.timestamp(m.group(0), when)
+        token = self.timestamp(m.group(0), when)
+        return TIME_LS_PARENT if ls_parent_entry(m) else token
 
     def age_columns(self, text: str) -> str:
         """Replace ages in a table's AGE / LAST SEEN / Age column, by column position."""

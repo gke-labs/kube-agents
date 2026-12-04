@@ -1,0 +1,30 @@
+{
+  "trigger": {
+    "name": "schedule/morning-check",
+    "origin": "user"
+  },
+  "idempotencyKey": "schedule/kubeagents-system/morning-check/1763100000",
+  "schedule": {
+    "namespace": "kubeagents-system",
+    "name": "morning-check"
+  },
+  "profile": "fleet-audit",
+  "prompt": "Run the compliance audit.",
+  "skills": [
+    "fleet-audit"
+  ],
+  "parameters": {
+    "schedule_mode": "scheduled"
+  },
+  "activeDeadlineSeconds": 3600,
+  "maxTurns": 250,
+  "delivery": {
+    "mode": "chat",
+    "silentWhenClean": true,
+    "jobKey": "morning-check"
+  },
+  "creator": {
+    "backend": "gchat",
+    "subject": "hmac:0123456789abcdef0123456789abcdef"
+  }
+}

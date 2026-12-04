@@ -46,7 +46,7 @@ against an HTTPS server signed by a test CA and against a public site.
 | Pod                         | Image                               | What works                                                                                        |
 | --------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------- |
 | A2A gateway, Teams receiver | Go on `distroless/static`           | `SSL_CERT_DIR` naming the mounted directory: the test CA and the public site are both accepted    |
-| LiteLLM                     | the pinned image (`v1.108.6` here)  | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` |
+| LiteLLM                     | the LiteLLM image at `v1.108.6`     | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` |
 | Credential broker           | the repo's `credential-proxy` image | The same file, named by `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and git's `http.sslCAInfo`          |
 
 What the measurements ruled out:

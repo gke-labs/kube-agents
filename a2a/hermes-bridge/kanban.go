@@ -368,7 +368,7 @@ func (b *Bridge) stopSessionCards(sessionID string) (*cardStopResponse, string) 
 	// control sends (postCardStop, through routeFor). An identity-only route
 	// (Platform empty: a Google-token A2A door's, kept for memory isolation)
 	// carries an a2a: key the control never sends, so it falls back to
-	// routeFor below, as the control does, and the two stops share
+	// routeForWith below, as the control does, and the two stops share
 	// session-kv's single flight.
 	var conversation string
 	if route.Platform != "" {
@@ -386,7 +386,7 @@ func (b *Bridge) stopSessionCards(sessionID string) (*cardStopResponse, string) 
 		contextID = strings.TrimPrefix(sessionID, apiSessionIDPrefix)
 	}
 	if conversation == "" && len(meta.Authority) > 0 {
-		if r, err := routeFor(&lib.Envelope{ContextID: contextID, Authority: meta.Authority}); err == nil {
+		if r, err := routeForWith(&lib.Envelope{ContextID: contextID, Authority: meta.Authority}, b.cfg.InjectRoute); err == nil {
 			conversation = r.Conversation
 		}
 	}
