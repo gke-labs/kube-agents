@@ -127,10 +127,17 @@ RUN python3 -I -B /tmp/kubectl_session_fastpath.py /usr/local/libexec/kubectl-ad
     && chmod 0644 /usr/local/share/kube-agents/kubectl-session-fastpath \
     && test -s /usr/local/share/kube-agents/kubectl-session-fastpath \
     && rm /tmp/kubectl_session_fastpath.py
-# The worker's user reads both files: the admission's table, and the wrapper's
-# fast-path figures. Root reads through any mode, so only this check sees one
-# the user can't (the 0644 directory above).
-RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath'
+# kubectl's preferences file (deploy/sandbox/kubectl-kuberc.yaml), which the wrapper below
+# names in KUBERC on every call: its one entry defaults `describe` to --show-events=true,
+# because kubectl 1.36 prints no Events for a describe that matches more than one object.
+# Root-owned and 0644, so the worker's user reads it and cannot change it. The sandbox
+# image's Dockerfile says what the file may hold and what --kuberc does here.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
+# The worker's user reads all three files: the admission's table, the wrapper's
+# fast-path figures and kubectl's preferences. Root reads through any mode, so only
+# this check sees one the user can't (the 0644 directory above), or one it can write.
+# kubectl exits 1 on every command when the file KUBERC names is missing or unreadable.
+RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
 # The kubectl wrapper: deploy/sandbox/session-kubectl.sh says what it does on
 # each kind of pod.
 COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl

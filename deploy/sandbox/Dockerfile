@@ -136,6 +136,16 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
 # keeps the sandbox's state directory, guard and refusals.
+# Last, it names kubectl's preferences file in KUBERC (deploy/sandbox/kubectl-kuberc.yaml,
+# installed with the cost table below): kubectl 1.36 prints no Events for a describe that
+# matches more than one object, and that file's one entry defaults `describe` to
+# --show-events=true. The wrapper sets the variable on every call, so a value the session
+# exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
+# root-owned, so a session cannot change it. It does not refuse --kuberc on the command
+# line, which kubectl takes ahead of the variable, as before this file existed: a session
+# here can already put any flag on its own command line, and the cluster credential is held
+# at kube-proxy, not in this image. The brokered path is separate and unchanged: the
+# credential proxy refuses --kuberc and runs kubectl with KUBECTL_KUBERC=false.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
@@ -162,6 +172,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
       '  esac' \
       'fi' \
       'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
+      'export KUBERC=/usr/local/share/kube-agents/kubectl-kuberc.yaml' \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
@@ -619,9 +630,15 @@ COPY --chmod=0755 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-adm
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# kubectl's preferences file, which the wrapper above names in KUBERC. Root-owned
+# and 0644 like the table: a session reads it and cannot write it.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
 # Root reads through any mode, so only a read as the agent's login sees a table
-# that login can't read.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json'
+# that login can't read. kubectl exits 1 on every command, `version` included,
+# when the file KUBERC names is missing or unreadable, so this check is what
+# keeps the wrapper's fixed path from breaking kubectl; a login that could write
+# the file could set any flag's default.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the

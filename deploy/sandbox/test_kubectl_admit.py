@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +102,11 @@ class KeyTest(unittest.TestCase):
             (("describe", "pods", "-A"), "get pods cluster json"),                 # describe holds every object
             (("describe", "nodes"), "get nodes cluster json"),
             (("describe", "pod", "x", "-n", "y"), "get pods object json"),          # one object: passes through
+            # --show-events is not a word: the wrappers' KUBERC default adds it inside kubectl, never
+            # on this argv, and one a caller writes changes neither the key nor the charge.
+            (("describe", "pods", "-A", "--show-events=false"), "get pods cluster json"),
+            (("describe", "--show-events", "pods", "-A"), "get pods cluster json"),
+            (("describe", "pod", "x", "-n", "y", "--show-events=true"), "get pods object json"),
             (("get", "pods", "-A", "--sort-by=.status.startTime"), "get pods cluster json"),  # carries each object
             (("get", "pods", "-A", "--sort-by", ".metadata.name"), "get pods cluster json"),
             (("get", "pods", "-Aojson"), "get pods cluster json"),
@@ -771,6 +778,41 @@ class FleetSessionMemoryTest(unittest.TestCase):
         need = table["tiers"]["fleet"]["commands"]["get pods cluster table"]["peak_mib"] * MIB
         self.assertGreater(need, self.one_read(self.limit("DefaultSessionMemoryLimit")))
         self.assertLessEqual(need, self.one_read(self.limit("DefaultSessionMemoryLimitFleet")))
+
+
+class ChildEnvironmentTest(unittest.TestCase):
+    """kubectl gets the admission's environment on both ways out of it. The wrappers name kubectl's
+    preferences file in KUBERC before they start the admission; an admission that built the child's
+    environment itself would drop it, and a describe of several objects would lose its Events."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.seen = Path(tmp.name) / "seen"
+        self.stub = Path(tmp.name) / "kubectl"
+        self.stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "${{KUBERC-unset}}" >"{self.seen}"\n')
+        self.stub.chmod(0o755)
+        self.tmp = tmp.name
+
+    def test_a_charged_read_run_as_a_child_sees_it(self):
+        with mock.patch.object(admit, "KUBECTL_NEXT", str(self.stub)), mock.patch.object(admit, "LEDGER_DIR", self.tmp), \
+                mock.patch.object(admit.signal, "signal"), mock.patch.dict(os.environ, {"KUBERC": "/image/kuberc.yaml"}):
+            self.assertEqual(admit.run(["describe", "pods", "-A"], {"bytes": 1}, parsed("describe", "pods", "-A")), 0)
+        self.assertEqual(self.seen.read_text(), "/image/kuberc.yaml\n")
+
+    def test_a_pass_through_sees_it(self):
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "loader = importlib.machinery.SourceFileLoader('kubectl_admit', sys.argv[1])\n"
+                "module = importlib.util.module_from_spec(importlib.util.spec_from_loader('kubectl_admit', loader))\n"
+                "loader.exec_module(module)\n"
+                "module.KUBECTL_NEXT = sys.argv[2]\n"
+                "module.pass_through(['describe', 'pod', 'x'])\n")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(Path(__file__).with_name("kubectl-admit.py")),
+                               str(self.stub)], env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                                     "KUBERC": "/image/kuberc.yaml"},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.seen.read_text(), "/image/kuberc.yaml\n")
 
 
 if __name__ == "__main__":
