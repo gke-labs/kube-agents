@@ -158,6 +158,20 @@ _KUBECTL_SUBCOMMAND_READ_VERBS = {
 #: Subcommand combinations that are explicitly refused even if parent verb is in read list.
 _KUBECTL_REFUSED_SUBCOMMANDS = frozenset({("cluster-info", "dump")})
 
+#: The tools built on kubectl's command tree. Each finds its command with
+#: cobra and reads `_` in a long flag's name as `-` (kubectl installs
+#: `WordSepNormalizeFunc` on every command's flag set), so for these the gate
+#: reads a flag's name in that spelling and treats an empty word as cobra does.
+_KUBECTL_FAMILY = frozenset({"kubectl", "oc"})
+_LONG_FLAG_PREFIX = "--"
+_FLAG_VALUE_SEPARATOR = "="
+_FLAG_WORD_SEPARATOR = "-"
+_FLAG_WORD_SEPARATOR_ALIAS = "_"
+#: cobra drops an empty argument when it looks for the command and its
+#: subcommand, so `kubectl cluster-info '' dump` runs `dump`. The gate reads
+#: the words as written; a kubectl segment with an empty word is refused.
+_EMPTY_WORD = ""
+
 #: Flags known to consume the subsequent token as an argument value.
 _TOOL_FLAGS_WITH_VALUE = {
     "kubectl": frozenset({
@@ -479,6 +493,36 @@ def _extract_command_and_subcommand(
     return cmd, subcmd, flags, positionals, ambiguous_flag
 
 
+def _kubectl_canonical_flag_names(tokens: list[str]) -> list[str]:
+    """``tokens`` with each long flag's name in the spelling kubectl looks up.
+
+    kubectl reads ``--dry_run=none`` as ``--dry-run=none`` and resolves a
+    repeated flag last-wins, so ``delete ns x --dry-run=client --dry_run=none``
+    is a real delete. Only the name, the part of a ``--`` token before its
+    first ``=``, is rewritten; values and bare words stay as they came.
+    """
+    canonical: list[str] = []
+    for token in tokens:
+        if token.startswith(_LONG_FLAG_PREFIX) and _FLAG_WORD_SEPARATOR_ALIAS in token:
+            name, separator, value = token.partition(_FLAG_VALUE_SEPARATOR)
+            token = name.replace(_FLAG_WORD_SEPARATOR_ALIAS, _FLAG_WORD_SEPARATOR) + separator + value
+        canonical.append(token)
+    return canonical
+
+
+def _names_refused_subcommand(tokens: list[str]) -> bool:
+    """Whether a kubectl segment holds both words of a refused subcommand, anywhere.
+
+    The (command, subcommand) the extraction reads is one guess at where
+    kubectl's flags end: ``cluster-info -A x dump`` reads as ``cluster-info x``
+    there, and kubectl, which does not know ``-A`` on ``cluster-info``, takes
+    ``x`` as its value and runs ``dump``. No reading of a segment that holds
+    neither word can form the pair, so the words are looked for in every
+    token, a flag's value and what follows ``--`` included.
+    """
+    return any(first in tokens and second in tokens for first, second in _KUBECTL_REFUSED_SUBCOMMANDS)
+
+
 def _evaluate_command_tokens(
     exe: str,
     cmd: str,
@@ -493,8 +537,13 @@ def _evaluate_command_tokens(
     if read is None:
         return False
 
-    if exe in ("kubectl", "oc"):
+    if exe in _KUBECTL_FAMILY:
         if not cmd:
+            return False
+
+        # kubectl skips an empty word when it finds the command, so the
+        # command read here is not the one that runs.
+        if _EMPTY_WORD in positionals:
             return False
 
         if (cmd, subcmd) in _KUBECTL_REFUSED_SUBCOMMANDS:
@@ -623,6 +672,22 @@ def _segment_is_read_only(tokens: list[str]) -> bool:
         return False
 
     rest = cleaned[1:]
+    if exe in _KUBECTL_FAMILY:
+        if _names_refused_subcommand(rest):
+            return False
+        # kubectl's reading of the flag names, and the names as written. A
+        # refusal of either refuses the segment: `--dry-run=client
+        # --dry_run=none` is a write in kubectl's reading, and a segment
+        # refused as written stays refused.
+        canonical = _kubectl_canonical_flag_names(rest)
+        if not _arguments_are_read_only(exe, canonical):
+            return False
+        return canonical == rest or _arguments_are_read_only(exe, rest)
+    return _arguments_are_read_only(exe, rest)
+
+
+def _arguments_are_read_only(exe: str, rest: list[str]) -> bool:
+    """Classify the arguments of one segment for a subcommand tool, flag names as given."""
     flags_with_val = _TOOL_FLAGS_WITH_VALUE.get(exe, frozenset())
     cmd, subcmd, flags, positionals, amb_flag = _extract_command_and_subcommand(rest, flags_with_val)
 

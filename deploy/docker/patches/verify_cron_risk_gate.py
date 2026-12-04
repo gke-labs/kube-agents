@@ -161,6 +161,14 @@ def main() -> int:
               ap.check_all_command_guards("kubectl exec -n prod deploy/api -- bash -c id --dry-run=client", "local").get("approved"), False)
         check("high refuses dry-run none",
               ap.check_all_command_guards("kubectl delete ns prod --dry-run=client --dry-run=none", "local").get("approved"), False)
+        check("high refuses cluster-info dump past a flag",
+              ap.check_all_command_guards("kubectl cluster-info -A x dump", "local").get("approved"), False)
+        check("high refuses cluster-info dump past an empty word",
+              ap.check_all_command_guards("kubectl cluster-info '' dump", "local").get("approved"), False)
+        check("high refuses dry-run none in the underscore spelling",
+              ap.check_all_command_guards("kubectl delete ns prod --dry-run=client --dry_run=none", "local").get("approved"), False)
+        check("high allows bare cluster-info",
+              ap.check_all_command_guards("kubectl cluster-info", "local").get("approved"), True)
         check("high refuses non-null file redirect",
               ap.check_all_command_guards("echo evil &> /opt/data/jobs.json", "local").get("approved"), False)
         check("high refuses auth reconcile pipe",

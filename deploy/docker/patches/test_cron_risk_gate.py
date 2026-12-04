@@ -612,6 +612,103 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
                 self.assertFalse(block["approved"])
 
+    def test_kubectl_is_read_the_way_kubectl_reads_it(self):
+        """kubectl finds its command past a flag and an empty word, and reads `_` in a flag name as `-`.
+
+        Each refused command below ran what the comment says on kubectl
+        v1.35.10 and v1.36.7 (the first request at -v=6, against a closed
+        port), while the gate read a bare `cluster-info` or a client dry run.
+        """
+        refused = [
+            # kubectl does not know dump's flags on `cluster-info`, takes the
+            # next word as the flag's value, and runs `dump`.
+            "kubectl cluster-info -A x dump",
+            "kubectl cluster-info --all-namespaces x dump",
+            "kubectl cluster-info --show-managed-fields x dump",
+            "kubectl cluster-info --allow-missing-template-keys false dump",
+            "kubectl cluster-info -A x dump --output-directory=/tmp/x",
+            "kubectl cluster-info --all-namespaces=true dump",
+            "kubectl cluster-info --output=json dump",
+            "kubectl cluster-info -o json dump",
+            "kubectl cluster-info --namespaces x dump",
+            "kubectl cluster-info --all_namespaces x dump",
+            "k cluster-info -A x dump",
+            "oc cluster-info -A x dump",
+            # Both words anywhere in the segment, whatever sits between.
+            "kubectl cluster-info x dump",
+            "kubectl cluster-info -n dump",
+            "kubectl cluster-info -- dump",
+            "kubectl -n prod cluster-info -A x dump",
+            # kubectl drops an empty word when it finds the command.
+            "kubectl cluster-info '' dump",
+            'kubectl cluster-info "" dump',
+            "kubectl cluster-info '' dump --all-namespaces",
+            "kubectl '' cluster-info dump",
+            "kubectl '' get pods",
+            "kubectl get '' pods",
+            "kubectl get pods ''",
+            "kubectl top '' pod",
+            "kubectl '' delete pod x",
+            "kubectl rollout '' status deploy/x",
+            "kubectl config '' view",
+            "oc get '' pods",
+            # The last --dry-run wins in either spelling, so these are writes.
+            "kubectl delete ns foo --dry-run=client --dry_run=none",
+            "kubectl delete ns foo --dry-run=client --dry_run=false",
+            "kubectl delete ns foo --dry-run=server --dry_run=none",
+            "kubectl apply -f x.yaml --dry-run=client --dry_run=none",
+            "oc delete pod x --dry-run=client --dry_run=none",
+            # Refused as written before, and still: the other reading allows nothing.
+            "kubectl delete ns foo --dry_run=client",
+            "kubectl delete ns foo --dry_run=none",
+            "kubectl --request_timeout 5s get pods",
+            "kubectl --request_timeout 5s delete pod x",
+        ]
+        for cmd in refused:
+            with self.subTest(cmd=cmd):
+                block = cron_command_policy_block(cmd, "high")
+                self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
+                self.assertFalse(block["approved"])
+
+        allowed = [
+            "kubectl cluster-info",
+            "kubectl cluster-info -n kube-system",
+            "kubectl cluster-info --context gke_p_l_c",
+            "kubectl cluster-info --request-timeout=5s",
+            # `dump` is refused with `cluster-info` only.
+            "kubectl get pods dump",
+            "kubectl logs dump -n prod",
+            "kubectl describe pod dump",
+            # An empty value of a flag is no word.
+            "kubectl get pods -l ''",
+            "kubectl get pods -n ''",
+            # A client dry run in the hyphenated spelling, alone or last.
+            "kubectl delete ns foo --dry-run=client",
+            "kubectl delete ns foo --dry_run=none --dry-run=client",
+            # An underscore spelling of a flag of a read.
+            "kubectl get pods --all_namespaces",
+            "kubectl get pods --field_selector=status.phase=Running",
+            # A flag name after `--` is not kubectl's.
+            "kubectl get pods -- --dry_run=none",
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
+
+    def test_the_other_cobra_tools_refuse_a_command_hidden_by_an_empty_word(self):
+        # gh and helm drop an empty word as kubectl does. Their rules need a
+        # listed word in a fixed place, or refuse a mutating word anywhere,
+        # so an empty word hides nothing from them.
+        for cmd in (
+            "gh pr '' merge 1",
+            "gh '' pr merge 1",
+            "gh pr view '' merge",
+            "helm '' install x y",
+            "helm list '' install",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(cron_command_policy_block(cmd, "high"), f"{cmd} must be refused")
+
     def test_gcloud_extended_commands_and_evasions(self):
         allowed = [
             "gcloud compute firewall-rules list",
