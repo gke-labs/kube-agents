@@ -203,7 +203,7 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 		return err
 	}
 	return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside,
-		Message: busMetaOutsideMessage(agent, v, named, earliest) + " " + note})
+		Message: busMetaOutsideMessage(agent, v, named, earliest, note)})
 }
 
 // busMetaOutsideRecord reads busMetaOutsideAnnotation; a missing or
@@ -255,22 +255,36 @@ func (p *BusStreamPoller) writeBusMetaOutside(ctx context.Context, agent *agentv
 }
 
 // busMetaOutsideMessage names the servers outside, since when, and what to do.
-func busMetaOutsideMessage(agent *agentv1alpha1.PlatformAgent, v a2aBusMetaVerdict, named []string, since time.Time) string {
+// note is the operator's own repair of one stray (repairBusMeta): that it
+// restarted it, or which guard holds the restart back. With a note, the
+// repair's outcome is the next step, so the message gives no delete command;
+// without one, it says how to restart the stray by hand.
+func busMetaOutsideMessage(agent *agentv1alpha1.PlatformAgent, v a2aBusMetaVerdict, named []string, since time.Time, note string) string {
 	who := strings.Join(named, ", ")
+	withNote := func(msg string) string {
+		if note == "" {
+			return msg
+		}
+		return msg + " " + note
+	}
 	if v.Leader == "" {
-		return fmt.Sprintf("The A2A bus's servers (%s) have agreed on no JetStream meta leader since %s: the bus can't place or change streams until they do, and a server outage now stops it. This isn't one stray to restart; read each server's log for its meta-group votes.",
-			who, since.UTC().Format(time.RFC3339))
+		return withNote(fmt.Sprintf("The A2A bus's servers (%s) have agreed on no JetStream meta leader since %s: the bus can't place or change streams until they do, and a server outage now stops it. This isn't one stray to restart; read each server's log for its meta-group votes.",
+			who, since.UTC().Format(time.RFC3339)))
 	}
 	if len(named) > 1 {
-		return fmt.Sprintf("%s have been outside the JetStream meta group led by %s since %s: the leader lists none of them as current. With more than one server out this isn't a stray to restart, so leave the pods as they are: deleting them takes the streams' other copies away. Read each server's log, and open an issue with each server's /jsz output.",
-			who, v.Leader, since.UTC().Format(time.RFC3339))
+		return withNote(fmt.Sprintf("%s have been outside the JetStream meta group led by %s since %s: the leader lists none of them as current. With more than one server out this isn't a stray to restart, so leave the pods as they are: deleting them takes the streams' other copies away. Read each server's log, and open an issue with each server's /jsz output.",
+			who, v.Leader, since.UTC().Format(time.RFC3339)))
+	}
+	outside := fmt.Sprintf("%s has been outside the JetStream meta group led by %s since %s: the leader doesn't list it as current. The other servers hold quorum, so the bus serves, but one more server down stops it.",
+		who, v.Leader, since.UTC().Format(time.RFC3339))
+	if note != "" {
+		return withNote(outside)
 	}
 	cmds := make([]string, 0, len(named))
 	for _, pod := range named {
 		cmds = append(cmds, fmt.Sprintf("kubectl -n %s delete pod %s", agent.Namespace, pod))
 	}
-	return fmt.Sprintf("%s has been outside the JetStream meta group led by %s since %s: the leader doesn't list it as current. The other servers hold quorum, so the bus serves, but one more server down stops it. Restarting the server usually brings it back: %s.",
-		who, v.Leader, since.UTC().Format(time.RFC3339), strings.Join(cmds, "; "))
+	return fmt.Sprintf("%s Restarting the server usually brings it back: %s.", outside, strings.Join(cmds, "; "))
 }
 
 // removeConditionOf removes one of the poller's conditions, if present.

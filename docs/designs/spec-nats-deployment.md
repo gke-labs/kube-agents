@@ -153,7 +153,8 @@ A server the agreed leader hasn't listed as current, seen that way for at least 
 again. A poll that can't read a server pauses it, a server not running (usually one being restarted)
 restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
 its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
-leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed
+leader, since when, and what the operator did about it (its restart, or the guard that holds it back),
+not a delete command. With no leader agreed
 at all, it says the bus can't place or change streams and isn't one stray to restart. A `False` that
 named a server since back, while another left a moment ago, gives way to `True` (`NoneOutsideLong`).
 

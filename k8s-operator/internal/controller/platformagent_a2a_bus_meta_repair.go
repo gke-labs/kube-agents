@@ -219,20 +219,25 @@ func a2aBusStreamsKeepQuorum(stray string, servers map[string]bool, byServer map
 		}
 	}
 	for name := range names {
+		// The leader is the server whose own report names itself leader;
+		// another server's view, the stray's above all, can be stale. None,
+		// or more than one, refuses.
 		leader := ""
-		for _, streams := range byServer {
-			if c, ok := streams[name]; ok && c.Leader != "" {
-				leader = c.Leader
-				break
+		for server, streams := range byServer {
+			if server == stray {
+				continue
+			}
+			if c, ok := streams[name]; ok && c.Leader == server {
+				if leader != "" {
+					return false
+				}
+				leader = server
 			}
 		}
-		if leader == "" || leader == stray {
+		if leader == "" {
 			return false
 		}
-		cluster, ok := byServer[leader][name]
-		if !ok || cluster.Leader != leader {
-			return false
-		}
+		cluster := byServer[leader][name]
 		current := 0
 		for _, m := range cluster.Members {
 			if !servers[m.Name] {

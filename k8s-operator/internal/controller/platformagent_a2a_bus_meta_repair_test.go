@@ -105,6 +105,9 @@ func TestTheRepairRestartsTheStrayOnceThenLeavesItForAPerson(t *testing.T) {
 	if ev := strings.Join(rig.events(), "\n"); !strings.Contains(ev, a2aBusMetaRepairedReason) || !strings.Contains(ev, repairStray) {
 		t.Errorf("events %q, want a %s Warning naming the stray", ev, a2aBusMetaRepairedReason)
 	}
+	if c := rig.metaCondition(); c != nil && strings.Contains(c.Message, "delete pod") {
+		t.Errorf("message advises a delete on the poll the operator restarted it: %s", c.Message)
+	}
 	// Still outside afterwards: named, and left for a person.
 	rig.views(strayViews(300))
 	rig.poll()
@@ -114,6 +117,8 @@ func TestTheRepairRestartsTheStrayOnceThenLeavesItForAPerson(t *testing.T) {
 	}
 	if c := rig.metaCondition(); c == nil || !strings.Contains(c.Message, "left for a person") {
 		t.Fatalf("condition %+v, want it left for a person", c)
+	} else if strings.Contains(c.Message, "delete pod") {
+		t.Errorf("message advises a second delete after the operator's own restart: %s", c.Message)
 	}
 }
 
@@ -126,6 +131,8 @@ func refused(t *testing.T, rig *busStreamsRig, guard string) {
 	}
 	if c := rig.metaCondition(); c == nil || !strings.Contains(c.Message, guard) {
 		t.Fatalf("condition %+v, want its message to name the guard %q", c, guard)
+	} else if strings.Contains(c.Message, "delete pod") {
+		t.Errorf("message advises a delete the operator just refused (guard %q): %s", guard, c.Message)
 	}
 	if ev := strings.Join(rig.events(), "\n"); !strings.Contains(ev, a2aBusMetaRepairHeldReason) || !strings.Contains(ev, guard) {
 		t.Errorf("events %q, want a %s Event naming %q", ev, a2aBusMetaRepairHeldReason, guard)
@@ -373,4 +380,33 @@ func TestAStreamTheStrayLeadsRefuses(t *testing.T) {
 	})
 	rig.twoPollsOutside()
 	refused(t, rig, a2aBusRepairGuardStreamQuorum)
+}
+
+// A stream's leader is the server whose own report names itself leader, never
+// whichever view map order meets first: the stray, cut off from the group,
+// often holds a stale view of who leads. The verdict is the same on every poll.
+func TestAStaleStrayViewDoesNotDecideTheLeader(t *testing.T) {
+	members := []a2aBusStreamMember{{Name: "s0", Current: true}, {Name: "s1", Current: true}, {Name: "s2", Current: false}}
+	servers := map[string]bool{"s0": true, "s1": true, "s2": true}
+	byServer := map[string]map[string]a2aBusStreamCluster{
+		"s0": {"TASKS": {Leader: "s0", Members: members}},
+		"s1": {"TASKS": {Leader: "s0", Members: members}},
+		"s2": {"TASKS": {Leader: "s2", Members: members}}, // the stray's stale view
+	}
+	for i := 0; i < 200; i++ {
+		if !a2aBusStreamsKeepQuorum("s2", servers, byServer) {
+			t.Fatalf("poll %d: refused, though s0 leads TASKS by its own report and s0, s1 are a current majority", i)
+		}
+	}
+	// No server claiming leadership by its own report: refused, every time.
+	noLeader := map[string]map[string]a2aBusStreamCluster{
+		"s0": {"TASKS": {Leader: "s1", Members: members}},
+		"s1": {"TASKS": {Leader: "s0", Members: members}},
+		"s2": {"TASKS": {Leader: "s2", Members: members}},
+	}
+	for i := 0; i < 50; i++ {
+		if a2aBusStreamsKeepQuorum("s2", servers, noLeader) {
+			t.Fatalf("poll %d: allowed with no server leading TASKS by its own report", i)
+		}
+	}
 }

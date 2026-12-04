@@ -90,7 +90,10 @@ func TestAServerOutsideAProvisionedBusIsNamedAfterTheFloor(t *testing.T) {
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != busMetaReasonServerOutside {
 		t.Fatalf("condition = %+v, want False/%s", c, busMetaReasonServerOutside)
 	}
-	for _, want := range []string{"test-agent-a2a-nats-2", "test-agent-a2a-nats-1", "kubectl -n test-ns delete pod test-agent-a2a-nats-2"} {
+	// The operator's repair runs for one stray, and its outcome is the next
+	// step: this rig serves no stream reports, so the repair is held, and
+	// the message names why rather than giving a delete command.
+	for _, want := range []string{"test-agent-a2a-nats-2", "test-agent-a2a-nats-1", a2aBusRepairGuardUnreadable} {
 		if !strings.Contains(c.Message, want) {
 			t.Errorf("message lacks %q: %s", want, c.Message)
 		}
