@@ -36875,17 +36875,52 @@ class TestShadowRun(BaseTestCase):
         return store
 
     def test_a_delegated_searchs_record_is_read_for_this_run_and_repository(self):
-        decl = {"check": "no-pdb", "namespace": "payments", "object": "Deployment/checkout"}
+        good = {"check": "default-sa-automount", "namespace": "payments ", "object": "Deployment / checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md", "excerpt": "why", "extra": "dropped"}
         store = self.stored_declared(json.dumps({
             "run_id": "task-1", "repo": "acme/gitops",
             audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc", "acme/other@0123abc", "acme/gitops@nothex"],
-            audit_report.DECLARATIONS_KEY: [decl, "not a dict"],
+            audit_report.DECLARATIONS_KEY: [good, "not a dict"],
         }).encode())
         searched, declarations = audit_report.delegated_search_result(AUDIT, self.delegated_record())
         store.read_declared.assert_called_once_with(AUDIT, "acme/gitops", "task-1")
         # Only the record's own repository, with a commit, is credited.
         self.assertEqual(["acme/gitops@0123abc"], searched)
-        self.assertEqual([decl], declarations)
+        # Rebuilt through the parser: canonical fields, nothing extra.
+        self.assertEqual([{"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                           "repo": "acme/gitops", "path": "knowledge/checkout.md", "excerpt": "why"}], declarations)
+
+    def test_a_delegated_searchs_declarations_are_held_to_the_parsers_rules(self):
+        base = {"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md"}
+        for name, edit in (
+            ("another repository", {"repo": "acme/other"}),
+            ("no repository", {"repo": None}),
+            ("another stream's check", {"check": "no-pdb"}),
+            ("an unknown check", {"check": "anything"}),
+            ("no Kind/name", {"object": "checkout"}),
+            ("a kind the check never names", {"check": "wi-gsa-iam-binding-unverifiable", "object": "Deployment/checkout"}),
+            ("an absolute path", {"path": "/etc/passwd"}),
+            ("a path out of the repository", {"path": "../x.md"}),
+            ("no path", {"path": ""}),
+            ("a blank cluster", {"cluster": " "}),
+            ("a bad expiry", {"expires": "soon"}),
+            ("a non-string namespace", {"namespace": 3}),
+        ):
+            with self.subTest(name=name):
+                entry = dict(base, **edit)
+                self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops",
+                                                 audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc"],
+                                                 audit_report.DECLARATIONS_KEY: [entry]}).encode())
+                self.assertEqual([], audit_report.delegated_search_result(AUDIT, self.delegated_record())[1])
+
+    def test_a_delegated_record_crediting_no_search_joins_no_declaration(self):
+        good = {"check": "default-sa-automount", "namespace": "payments", "object": "Deployment/checkout",
+                "repo": "acme/gitops", "path": "knowledge/checkout.md"}
+        self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops",
+                                         audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/other@0123abc"],
+                                         audit_report.DECLARATIONS_KEY: [good]}).encode())
+        self.assertEqual(([], []), audit_report.delegated_search_result(AUDIT, self.delegated_record()))
 
     def test_a_delegated_searchs_record_for_another_run_or_repository_is_no_record(self):
         for name, body in (
