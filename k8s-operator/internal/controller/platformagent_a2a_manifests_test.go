@@ -258,8 +258,11 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// ack to hold — and a consumer on KV_cap is precisely the thing its
 		// grants are shaped to forbid, because one would be a live feed of
 		// every capability in flight.
-		"verifier":        nil,
-		"seed":            nil,
+		"verifier": nil,
+		// The broker's revocation process: one core subscription and no
+		// JetStream at all.
+		a2aSessionRevocationsUser: nil,
+		"seed":                    nil,
 		"web":             nil,
 		"console":         nil,
 		a2aConsoleMCPUser: nil,
@@ -1150,6 +1153,7 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		{"app": "test-agent-a2a-verifier"},
 		{"app": "test-agent-a2a-dispatcher"},
 		{labelPartOf: a2aPartOf, "app.kubernetes.io/component": "a2a-session"},
+		{"app": "test-agent-credential-proxy", "kubeagents.x-k8s.io/component": "credential-proxy"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "provision"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "kv-compact"},
 		{labelPartOf: a2aPartOf, a2aComponentLabel: "bus-migration"},
@@ -4046,6 +4050,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"a2a.trigger.reply.>",
 		// A posted scheduled report to keep, answered by the bridge.
 		"chat.incident",
+		// A session turn's end, core NATS; the gateway is its one writer.
+		"credential.session.turnend",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -4544,6 +4550,10 @@ type a2aGrantRow struct {
 	// accountLevel is the $JS.API discovery the principal may make with no
 	// stream in the subject.
 	accountLevel []string
+	// noReplies is a principal that publishes nothing and so waits on no
+	// reply: its subscribe list holds no inbox. The broker's revocation
+	// process, whose publish allow is held off whole by a deny of `>`.
+	noReplies bool
 	// wholesale records a principal that holds $JS.API.>. No row sets it
 	// any more -- seed came off the wildcard in #1306, worker in #1393 and
 	// gateway in #1666 -- and the field stays because the alternative to a
@@ -4735,7 +4745,14 @@ func checkA2AUserGrants(t a2aGrantReporter, user string, row a2aGrantRow, lists 
 			}
 		}
 
-		// 4. One inbox prefix per user, in each list.
+		// 4. One inbox prefix per user, in each list; none in subscribe
+		// for a principal that waits on no reply.
+		if section == "subscribe" && row.noReplies {
+			if len(inboxes) != 0 {
+				t.Errorf("%s subscribe holds inbox grants %q, and its row says it waits on no reply", user, inboxes)
+			}
+			continue
+		}
 		if !slices.Equal(inboxes, []string{ownInbox}) {
 			t.Errorf("%s %s inbox grants = %q, want exactly [%s]", user, section, inboxes, ownInbox)
 		}
@@ -4914,6 +4931,12 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			// not one per caller.
 			callout: true,
 			streams: map[string][]string{kvCap: {"STREAM.INFO", "DIRECT.GET", "STREAM.MSG.GET"}},
+		},
+		a2aSessionRevocationsUser: {
+			// The broker's revocation process: one core subscription,
+			// no stream verb and no account-level JetStream subject.
+			callout:   true,
+			noReplies: true,
 		},
 	}
 	var staticRows, calloutRows []string
@@ -5202,6 +5225,12 @@ var chatDoorSubjects = []string{consoleInbound, consoleConfirm, consoleOutbound,
 // test decides which principal may hold the door itself.
 func grantNamespaceAllowed(g string) bool {
 	if slices.Contains(chatDoorSubjects, g) {
+		return true
+	}
+	// A session turn's end, admitted as one exact subject like the door:
+	// the gateway writes it and the broker's revocation process reads it,
+	// and nothing else under its first token is a grant.
+	if g == a2aSessionTurnEndSubject {
 		return true
 	}
 	first, _, _ := strings.Cut(g, ".")

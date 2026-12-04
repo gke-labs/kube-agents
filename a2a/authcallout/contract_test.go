@@ -4,6 +4,8 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // The other half of the cross-module contract.
@@ -76,7 +78,11 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	//
 	// `kv-compact`, the hourly session-state compact Job: the one principal
 	// holding a purge, on that one bucket.
-	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true}
+	// `session-revocations` is the credential broker's revocation process,
+	// keyed on the broker's ServiceAccount: one subscription to session
+	// turn ends and no publish at all
+	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal).
+	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
 			t.Errorf("the operator renders a principal this package did not expect: %q", id.User)
@@ -155,6 +161,16 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 			continue
 		}
 
+		if id.User == "session-revocations" {
+			// Publishes nothing (its allow is held off by a deny of
+			// `>`), so it waits on no reply and holds no inbox; its one
+			// subscription is what it needs, and the live test above
+			// measures it.
+			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.DenyPublish, ">") {
+				t.Errorf("%q grants %+v: want the turn-end subscription and a publish deny of >", id.User, id.Grants)
+			}
+			continue
+		}
 		inbox := "_INBOX." + id.User + ".>"
 		if !contains(id.Grants.Subscribe, inbox) {
 			t.Errorf("%q cannot subscribe to %s; every reply it waits on would time out", id.User, inbox)

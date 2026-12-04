@@ -595,3 +595,26 @@ func TestALastAttemptPostsPastALiveClaim(t *testing.T) {
 		t.Fatalf("posts = %+v, want one new message", posts)
 	}
 }
+
+// TestAPostedReportIsKeptAsAnIncidentOnlyWhereTheBridgeKeepsThem: a Slack or
+// Google Chat post is written as its thread's incident; a Teams post isn't
+// asked for, since the bridge keeps no Teams incident and would refuse it.
+func TestAPostedReportIsKeptAsAnIncidentOnlyWhereTheBridgeKeepsThem(t *testing.T) {
+	t.Parallel()
+	r, _, _, incidents := threadRig(t)
+	report := ScheduledReport{Text: "Two findings."}
+	for _, post := range []homePost{
+		{Platform: lib.NotifyPlatformSlack, ChatID: "C0HOME", ThreadID: "1763100000.000100"},
+		{Platform: lib.NotifyPlatformGchat, ChatID: "spaces/HOME", ThreadID: "spaces/HOME/threads/t1"},
+		{Platform: lib.NotifyPlatformTeams, ChatID: "19:home@thread.tacv2", ThreadID: "19:home@thread.tacv2;messageid=1"},
+	} {
+		r.g.keepIncident(context.Background(), post, report, nil)
+	}
+	want := []string{
+		"slack|C0HOME|1763100000.000100|Two findings.",
+		"google_chat|spaces/HOME|spaces/HOME/threads/t1|Two findings.",
+	}
+	if got := incidents.all(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("kept %q, want %q", got, want)
+	}
+}

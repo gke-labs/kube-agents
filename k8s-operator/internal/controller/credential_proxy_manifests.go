@@ -668,6 +668,9 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 			},
 		},
 	}
+	if credentialProxySessionRevocationsEnabled(agent, profiles) {
+		withCredentialProxySessionRevocations(agent, &dep.Spec.Template.Spec)
+	}
 	withCommonLabels(dep, agent)
 	dep.Labels["app"] = credentialProxyName(agent)
 	stampCredentialProxyTemplateHash(&dep.Spec.Template)

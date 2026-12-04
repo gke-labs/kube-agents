@@ -204,6 +204,21 @@ type TriggerSubmit struct {
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
+	// Creator is a user schedule's creator (#5624, Track 7): the verified
+	// requester the schedule tool stamped on it (its
+	// kubeagents.x-k8s.io/created-by-backend and created-by-subject
+	// annotations), the person whose tier the run goes at. Required on an
+	// origin user submission, and never on a built-in one, which runs at the
+	// unattended tier for no person.
+	Creator *TriggerCreator `json:"creator,omitempty"`
+}
+
+// TriggerCreator is a user schedule's creator: a backend and the install's
+// pseudonym for the person on it, the pair tier membership is keyed on
+// (ValidateRequester's shape).
+type TriggerCreator struct {
+	Backend string `json:"backend"`
+	Subject string `json:"subject"`
 }
 
 // TriggerClaim is the trigger as a submission names it: the fields
@@ -241,15 +256,28 @@ func ValidateTriggerSubmit(source string, s TriggerSubmit) error {
 	if !ValidSubjectToken(source) {
 		return fmt.Errorf("trigger source %q is not a dot-free DNS-1123 label", source)
 	}
-	if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
-		return err
-	}
-	bind := validateEventSubmit
-	if source == TriggerSourceSchedule {
-		bind = validateScheduleSubmit
-	}
-	if err := bind(source, s); err != nil {
-		return err
+	if s.Trigger.Origin == TriggerOriginUser {
+		// A user schedule's run (#5624): its tier is its creator's, so it
+		// binds no trigger to its grant and runs no script and writes no
+		// report stream; ValidateTrigger, which every holder of a trigger
+		// shares, stays builtin-only.
+		if err := validateUserScheduleSubmit(source, s); err != nil {
+			return err
+		}
+	} else {
+		if err := ValidateTrigger(s.Trigger.Name, s.Trigger.Origin, s.Trigger.Stream, s.Trigger.Script); err != nil {
+			return err
+		}
+		if s.Creator != nil {
+			return fmt.Errorf("a %s trigger's submission names no creator", s.Trigger.Origin)
+		}
+		bind := validateEventSubmit
+		if source == TriggerSourceSchedule {
+			bind = validateScheduleSubmit
+		}
+		if err := bind(source, s); err != nil {
+			return err
+		}
 	}
 	if !ValidSubjectToken(s.Profile) {
 		return fmt.Errorf("profile %q is not a DNS-1123 label", s.Profile)
@@ -296,6 +324,33 @@ func validateScheduleSubmit(source string, s TriggerSubmit) error {
 	}
 	if s.Schedule.Name != name {
 		return fmt.Errorf("trigger %q does not name schedule %q", s.Trigger.Name, s.Schedule.Name)
+	}
+	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
+}
+
+// validateUserScheduleSubmit checks a user schedule's submission: the
+// schedule source only; a trigger named schedule/<name>, both dot-free
+// DNS-1123 labels, with no stream and no script; the schedule it names and a
+// key for a run of it; and a creator in the form tier membership is keyed on.
+func validateUserScheduleSubmit(source string, s TriggerSubmit) error {
+	if source != TriggerSourceSchedule {
+		return fmt.Errorf("an origin %s submission comes from the %s source only, not %q", TriggerOriginUser, TriggerSourceSchedule, source)
+	}
+	src, name, _ := strings.Cut(s.Trigger.Name, "/")
+	if src != source || !ValidSubjectToken(name) {
+		return fmt.Errorf("trigger name %q is not %s/<schedule> for source %q", s.Trigger.Name, source, source)
+	}
+	if s.Trigger.Stream != "" || s.Trigger.Script != "" {
+		return fmt.Errorf("a user schedule's run writes no report stream and runs no script")
+	}
+	if !validDNS1123Label(s.Schedule.Namespace) || s.Schedule.Name != name {
+		return fmt.Errorf("trigger %q does not name schedule %s/%s", s.Trigger.Name, s.Schedule.Namespace, s.Schedule.Name)
+	}
+	if s.Creator == nil {
+		return fmt.Errorf("a user schedule's submission names no creator")
+	}
+	if err := ValidateRequester(s.Creator.Backend, s.Creator.Subject); err != nil {
+		return fmt.Errorf("creator: %w", err)
 	}
 	return validateIdempotencyKey(s.IdempotencyKey, s.Schedule)
 }
@@ -382,6 +437,18 @@ const (
 	TriggerRefusedProfileUnknown = "profile_unknown"
 	TriggerRefusedTierNotAllowed = "tier_not_allowed"
 	TriggerRefusedUnavailable    = "unavailable"
+	// TriggerRefusedCreatorUnauthorized refuses a user schedule's run whose
+	// creator isn't accepted (#5624): the backend is off, its allowlist no
+	// longer admits them, or the target profile's allowlist excludes them.
+	// Not retried; the reconciler counts it in skipCounts.creatorUnauthorized.
+	TriggerRefusedCreatorUnauthorized = "creator_unauthorized"
+	// TriggerRefusedRunClaimsOff refuses every user schedule's run while the
+	// gateway mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user
+	// run never goes without its scheduledRun marker, which the broker's
+	// scheduled-work rule reads. Not retried; the reconciler counts it in
+	// skipCounts.runClaimsOff. Turning the switch on is what enables user
+	// schedules.
+	TriggerRefusedRunClaimsOff = "run_claims_off"
 )
 
 // A trigger's status query (#5617): what state is one task the gateway

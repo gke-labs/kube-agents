@@ -248,6 +248,18 @@ func TestTheOperatorsTriggerSubmissionIsALibTriggerSubmit(t *testing.T) {
 	}
 }
 
+// The operator's user-schedule submission (#5624) passes the gateway's
+// check as a user schedule's, creator and all.
+func TestTheOperatorsUserScheduleSubmissionIsALibTriggerSubmit(t *testing.T) {
+	s := readOperatorTriggerSubmit(t, "testdata/rendered-trigger-submit-user.json")
+	if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err != nil {
+		t.Fatalf("the operator's user-schedule submission fails the gateway's check: %v", err)
+	}
+	if s.Trigger.Origin != TriggerOriginUser || s.Creator == nil || s.Creator.Backend != "gchat" {
+		t.Fatalf("trigger %+v creator %+v", s.Trigger, s.Creator)
+	}
+}
+
 // An operator rolled back past spec.script reads a script schedule with no
 // prompt and no script (its types have no such field), and sends an empty
 // prompt with no script: the gateway refuses that, so the rollback never runs
@@ -303,5 +315,67 @@ func TestTheTriggerStopSubjectParsesToItsSource(t *testing.T) {
 	}
 	if err := ValidateTriggerStop("triage", TriggerStop{Schedule: ScheduleRef{Namespace: "ns", Name: "n"}, TaskID: "t"}); err == nil {
 		t.Error("a stop from a source other than the schedule validated")
+	}
+}
+
+// goodUserTriggerSubmit is a user schedule's run (#5624): origin user, no
+// stream or script, and its creator.
+func goodUserTriggerSubmit() TriggerSubmit {
+	s := goodTriggerSubmit()
+	s.Trigger = TriggerClaim{Name: "schedule/compliance-audit", Origin: TriggerOriginUser}
+	s.Creator = &TriggerCreator{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	return s
+}
+
+func TestAWellFormedUserTriggerSubmitPasses(t *testing.T) {
+	if err := ValidateTriggerSubmit(TriggerSourceSchedule, goodUserTriggerSubmit()); err != nil {
+		t.Fatal(err)
+	}
+	runNow := goodUserTriggerSubmit()
+	runNow.IdempotencyKey = "run-now/kubeagents-system/compliance-audit/1763100123"
+	if err := ValidateTriggerSubmit(TriggerSourceSchedule, runNow); err != nil {
+		t.Fatalf("run-now key: %v", err)
+	}
+}
+
+// A user schedule's run names its creator in membership's form, and binds
+// nothing a built-in's trigger binds: no stream, no script. A built-in's run
+// names no creator.
+func TestAMalformedUserTriggerSubmitIsRefused(t *testing.T) {
+	for name, mutate := range map[string]func(*TriggerSubmit){
+		"no creator":                    func(s *TriggerSubmit) { s.Creator = nil },
+		"a creator backend not a token": func(s *TriggerSubmit) { s.Creator.Backend = "Slack.x" },
+		"a creator subject in plain":    func(s *TriggerSubmit) { s.Creator.Subject = "U0123ABCD" },
+		"a short creator subject":       func(s *TriggerSubmit) { s.Creator.Subject = "hmac:0123" },
+		"a stream":                      func(s *TriggerSubmit) { s.Trigger.Stream = "compliance-audit" },
+		"a script":                      func(s *TriggerSubmit) { s.Trigger.Script = "compliance-audit" },
+		"a bare source as name":         func(s *TriggerSubmit) { s.Trigger.Name = "schedule" },
+		"a dotted schedule name":        func(s *TriggerSubmit) { s.Trigger.Name, s.Schedule.Name = "schedule/a.b", "a.b" },
+		"a schedule the trigger isn't":  func(s *TriggerSubmit) { s.Schedule.Name = "other" },
+		"a bad namespace":               func(s *TriggerSubmit) { s.Schedule.Namespace = "Kube_System" },
+		"a key for another schedule":    func(s *TriggerSubmit) { s.IdempotencyKey = "schedule/kubeagents-system/other/1" },
+		"an empty prompt":               func(s *TriggerSubmit) { s.Prompt = "  " },
+		"a bad delivery":                func(s *TriggerSubmit) { s.Delivery.Mode = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := goodUserTriggerSubmit()
+			mutate(&s)
+			if err := ValidateTriggerSubmit(TriggerSourceSchedule, s); err == nil {
+				t.Error("accepted")
+			}
+		})
+	}
+	if err := ValidateTriggerSubmit("event-watcher", goodUserTriggerSubmit()); err == nil {
+		t.Error("a user submission from a source other than schedule was accepted")
+	}
+	builtin := goodTriggerSubmit()
+	builtin.Creator = &TriggerCreator{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	if err := ValidateTriggerSubmit(TriggerSourceSchedule, builtin); err == nil {
+		t.Error("a built-in submission naming a creator was accepted")
+	}
+	// ValidateTrigger, which a grant, an authority block and a credential
+	// share, still admits builtin alone.
+	if err := ValidateTrigger("schedule/compliance-audit", TriggerOriginUser, "", ""); err == nil {
+		t.Error("ValidateTrigger admitted origin user")
 	}
 }

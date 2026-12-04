@@ -238,7 +238,9 @@ func (g *Gateway) dayThread(ctx context.Context, threads scheduledStore, key, ta
 }
 
 // keepIncident writes the posted report against where it landed, logged
-// when it fails: the post stands either way.
+// when it fails: the post stands either way. Only a Slack or Google Chat
+// post is written: the bridge keeps no Teams incident, so a Teams reply has
+// the gateway's in-memory copy alone (keepHomeReport), which a restart loses.
 func (g *Gateway) keepIncident(ctx context.Context, post homePost, report ScheduledReport, logArgs []any) {
 	g.keepIncidentAs(ctx, post, report, "", logArgs)
 }
@@ -248,6 +250,10 @@ func (g *Gateway) keepIncident(ctx context.Context, post homePost, report Schedu
 func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) {
 	if g.reportIncidents == nil {
 		g.log.Debug("no incident writer; the posted report is not kept for replies", logArgs...)
+		return
+	}
+	if post.Platform != lib.NotifyPlatformSlack && post.Platform != lib.NotifyPlatformGchat {
+		g.log.Debug("the bridge keeps no incident on this platform; the posted report is not kept for replies", append(logArgs, "platform", post.Platform)...)
 		return
 	}
 	thread := post.ThreadID

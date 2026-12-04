@@ -64,10 +64,10 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
-      # lib/persona/claudecode's cluster persona tests read the persona, the
+      # lib/persona/coreagent's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
-      # a2a/lib/persona/claudecode), and mcp_policy.py, whose
+      # a2a/lib/persona/coreagent), and mcp_policy.py, whose
       # PROFILE_SERVER_TOOLS bounds its servers; cmd/session-persona's
       # TestSourceSkillsTeachNoWrites reads the persona's skills too. An edit
       # to any of them alone has to run those tests.
@@ -78,7 +78,7 @@ on:
       - "agents/platform/skills/version-control/scripts/vcs.py"
       - "agents/platform/scripts/mcp_policy.py"
       # The fleet-audit persona's tests read the persona and the platform
-      # reference it copies (fleetAuditVendored in a2a/lib/persona/claudecode).
+      # reference it copies (fleetAuditVendored in a2a/lib/persona/coreagent).
       - "agents/fleet-audit/persona/**"
       # cmd/persona's shipped-manifest tests glob every agents/*/persona
       # directory and read the persona image build steps in the publish
@@ -374,10 +374,11 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest packages (dispatch, worker-adapter)
-          # run 9-11+ minutes under -race on this runner. 20 minutes per package
-          # stays inside the job's 45-minute timeout (needed on cold Go cache)
-          # and leaves room for the suite to grow.
+          # told otherwise, and the slowest package, dispatch, runs close to that
+          # under -race on this runner: about 580 seconds on 2026-12-04, with
+          # gateway at about 370 and worker-adapter at about 320. 20 minutes
+          # per package stays inside the job's 45-minute timeout (needed on
+          # cold Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
 
       # The console page's own unit tests (a2a/web, vitest). They ran nowhere

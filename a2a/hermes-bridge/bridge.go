@@ -176,11 +176,13 @@ type Config struct {
 	RouteKey string
 	// The channels this install's chat backend serves, which an incident
 	// write must name (report_incident.go): the Slack and Google Chat home
-	// channels from the CR, and the file the Slack home a gateway learned
-	// is projected into. Empty serves none, and every write is refused.
+	// channels from the CR, and the files the Slack and Google Chat homes a
+	// gateway learned are projected into. Empty serves none, and every
+	// write is refused.
 	IncidentSlackHome     string
 	IncidentGchatHome     string
 	IncidentSlackHomeFile string
+	IncidentGchatHomeFile string
 	// InjectRoute records an inject door conversation's route too
 	// (route.go, InjectRouteFromEnv): set only on an eval install, where
 	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
