@@ -593,6 +593,38 @@ class MainSettingsTest(unittest.TestCase):
         self.assertEqual(self.loaded, ["/opt/guard"])
         self.assertEqual(args[4], 2 * GIB)  # no limit file: the guard's figure
 
+    def test_a_pods_own_run_dir_takes_the_downward_api_limit_from_the_environment(self):
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or 6 * GIB
+        args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})
+        self.assertEqual(args[4], 6 * GIB)
+        self.assertEqual(seen[-1].get("SANDBOX_MEMORY_LIMIT_BYTES"), str(6 * GIB))
+
+    def test_a_pods_own_run_dir_with_no_readable_limit_fails_closed(self):
+        """#8100: under gVisor neither the file, the variable nor the cgroup gives a limit;
+        the admission then charges against FAIL_CLOSED_LIMIT_BYTES, not against nothing."""
+        self.guard.memory_limit = lambda _env: None
+        args = self.main({})
+        self.assertEqual(args[4], admit.FAIL_CLOSED_LIMIT_BYTES)
+        events = (self.run_dir / "kubectl-admission" / "events.log").read_text().splitlines()
+        self.assertEqual([json.loads(e)["event"] for e in events], ["no-limit"])
+
+    def test_fail_closed_refuses_a_fleet_pod_list_and_keeps_default_tier_reads(self):
+        limit = admit.FAIL_CLOSED_LIMIT_BYTES
+        cap = guard.effective_watermark(limit, False, 0) - admit.SHELL_FLOOR_BYTES
+        need, _ = admit.cost(json.loads(TABLE_PATH.read_text()), "fleet", admit.parse(["get", "pods", "-A"]))
+        self.assertGreater(need, cap)
+        default_need, _ = admit.cost(json.loads(TABLE_PATH.read_text()), "default", admit.parse(["get", "pods", "-A", "-o", "json"]))
+        self.assertLessEqual(default_need, cap)
+
+    def test_the_sandbox_run_dir_never_reads_the_environment(self):
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or None
+        with mock.patch.object(admit, "RUN_DIR", admit.DEFAULT_RUN_DIR):
+            args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(64 * GIB)})
+        self.assertEqual(seen, [{}])
+        self.assertIsNone(args[4])
+
     def test_an_overridden_run_dir_gets_its_state_dirs(self):
         self.main({})
         for name in ("reservations", "slots", "waiting"):
