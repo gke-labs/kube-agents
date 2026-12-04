@@ -3,12 +3,13 @@
 //
 //	persona validate --in <dir> [--require-integrity]
 //	persona manifest --in <dir> [--git]
-//	persona render --harness claude-code --in <dir> --out <dir> \
+//	persona render --harness core-agent --in <dir> --out <dir> \
 //	    [--relay-url <url> --relay-command '<cmd> <arg> ... {url} ...']
 //
 // render writes the harness config files under --out, which must be empty
-// or absent, and prints {"args", "model", "warnings"} as JSON on stdout. The
-// relay flags stand in for what the profile worker supplies in the pod.
+// or absent, and prints {"args", "allowed", "mcpServers", "model",
+// "warnings"} as JSON on stdout. The relay flags stand in for what the
+// profile worker supplies in the pod.
 //
 // manifest writes the persona's content manifest
 // (persona.IntegrityManifestFile) at the root of --in, over every other file
@@ -189,15 +190,27 @@ func gitPersonaFiles(dir string) ([]string, error) {
 }
 
 type result struct {
-	Args     []string `json:"args"`
-	Model    string   `json:"model,omitempty"`
-	Warnings []string `json:"warnings"`
+	Args       []string          `json:"args"`
+	Allowed    []string          `json:"allowed,omitempty"`
+	MCPServers []mcpServerResult `json:"mcpServers,omitempty"`
+	Model      string            `json:"model,omitempty"`
+	Warnings   []string          `json:"warnings"`
+}
+
+// mcpServerResult is one MCP server a harness that takes them in-process
+// starts (persona.Output.MCPServers).
+type mcpServerResult struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Tools   []string          `json:"tools,omitempty"`
 }
 
 func renderCmd(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	harness := fs.String("harness", "", "the harness to render for (claude-code)")
+	harness := fs.String("harness", "", "the harness to render for (core-agent)")
 	in := fs.String("in", "", "the persona directory")
 	out := fs.String("out", "", "the directory to write the harness config into (empty or absent)")
 	relayURL := fs.String("relay-url", "", "the broker's MCP relay base URL")
@@ -242,5 +255,9 @@ func renderCmd(args []string, stdout, stderr io.Writer) error {
 	}
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
-	return enc.Encode(result{Args: output.Args, Model: output.Model, Warnings: append([]string{}, output.Warnings...)})
+	res := result{Args: append([]string{}, output.Args...), Allowed: output.Allowed, Model: output.Model, Warnings: append([]string{}, output.Warnings...)}
+	for _, s := range output.MCPServers {
+		res.MCPServers = append(res.MCPServers, mcpServerResult(s))
+	}
+	return enc.Encode(res)
 }
