@@ -577,7 +577,9 @@ func wrappedTokenRedacted(s string, m []int) bool {
 		return false
 	}
 	rest := s[m[1]:]
-	if rest == "" || rest[0] == '\n' || rest[0] == '\r' {
+	// Spaces or tabs trailing the run before its line's end are still the
+	// line's end: the line holds nothing but the value's rest.
+	if eol := strings.TrimLeft(rest, " \t"); eol == "" || eol[0] == '\n' || eol[0] == '\r' {
 		return true
 	}
 	if strings.IndexByte(wrappedTokenEnds, rest[0]) < 0 {

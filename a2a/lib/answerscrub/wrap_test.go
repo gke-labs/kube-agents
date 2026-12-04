@@ -68,6 +68,16 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "<token [redacted]>",
 		},
 		{
+			name: "rest followed by trailing spaces or a tab before its line's end",
+			in:   "slack-bot-token = xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN \t\nchannel = #alerts",
+			want: "slack-bot-token = [redacted] \t\nchannel = #alerts",
+		},
+		{
+			name: "rest followed by a trailing space at the end of the text",
+			in:   "use xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN ",
+			want: "use [redacted] ",
+		},
+		{
 			name: "OAuth access token wrapped at a dot",
 			in:   "use ya29.SYNTHETIC0123456789abcdef.\nNOTATOKEN0123456789abcdef",
 			want: "use [redacted]",
