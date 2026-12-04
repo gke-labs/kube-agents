@@ -53,6 +53,9 @@
 # one entry defaults `describe` to --show-events=true. The file is root-owned and
 # holds no other default and no alias. The variable is set here on every call, so a
 # KUBERC the caller exported, or a ~/.kube/kuberc the caller wrote, is not read.
+# KUBECTL_KUBERC is unset beside it: kubectl reads no preferences at all when that
+# is false, and it looks there before it looks at KUBERC, so a caller's export of
+# it would turn the default off for every later call.
 # --kuberc on the command line is not refused here: kubectl takes the flag ahead of
 # the variable, as it did before this file existed. A caller here already chooses
 # every flag on its own command line, and the cluster credential is held at
@@ -201,6 +204,7 @@ all_fast() {
 if [ -n "${KUBE_PROXY_URL:-}" ]; then
   # Before any path below: each one runs kubectl, directly or under the admission.
   export KUBERC="$KUBERC_FILE"
+  unset KUBECTL_KUBERC
   case " $* " in
   *" --context"*)
     /usr/local/libexec/kubectl-context-registered "$@" 2>/dev/null || PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
@@ -250,4 +254,5 @@ if [ -n "${CREDENTIAL_PROXY_URL:-}" ] || [ -n "${CREDENTIAL_PROXY_EXEC_URL:-}" ]
   exec "$CLIENT" kubectl "$@"
 fi
 export KUBERC="$KUBERC_FILE"
+unset KUBECTL_KUBERC
 exec "$REAL_KUBECTL" "$@"

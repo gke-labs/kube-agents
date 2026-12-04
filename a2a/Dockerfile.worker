@@ -136,11 +136,16 @@ COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agent
 # The worker's user reads all three files: the admission's table, the wrapper's
 # fast-path figures and kubectl's preferences. Root reads through any mode, so only
 # this check sees one the user can't (the 0644 directory above), or one it can write.
-# kubectl exits 1 on every command when the file KUBERC names is missing or unreadable.
 RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
 # The kubectl wrapper: deploy/sandbox/session-kubectl.sh says what it does on
 # each kind of pod.
 COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl
+# kubectl exits 1 on every command when the file KUBERC names is missing, unreadable or
+# not a preferences document it knows, so this runs the installed kubectl through the
+# wrapper as the worker's user: `describe --help` needs no server, and fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value it does not
+# take. Nothing else in this image's build runs kubectl against the installed file.
+RUN su node -s /bin/sh -c '/usr/local/bin/kubectl describe --help >/dev/null'
 # credential-proxy-exec is a launcher that imports the client as a module, so
 # Python loads the client from bytecode compiled here and does not compile its
 # source at every brokered call (deploy/sandbox/Dockerfile says more).

@@ -57,10 +57,19 @@ MKDIR_LINE = f"RUN mkdir -p {SHARE_DIR}"
 # The user each image's sessions run as, and so the one the build-time check reads the file as.
 IMAGE_USERS = {SANDBOX_DOCKERFILE: "agent", WORKER_DOCKERFILE: "node"}
 SESSION_CONSTANT = f"readonly KUBERC_FILE={INSTALLED}"
-SESSION_EXPORT = 'export KUBERC="$KUBERC_FILE"'
 SANDBOX_EXPORT = f"export KUBERC={INSTALLED}"
+# kubectl reads no preferences when this is false, and looks at it before KUBERC.
+GATE = "KUBECTL_KUBERC"
+UNSET_GATE = f"unset {GATE}"
+# The build's last word on the file: the installed kubectl, through the installed wrapper, as the
+# session user. `describe --help` needs no server and applies the file's `describe` entry.
+BUILD_RUNS_KUBECTL = "/usr/local/bin/kubectl describe --help >/dev/null"
+# The line after which each image's wrapper exists.
+WRAPPER_INSTALLED = {SANDBOX_DOCKERFILE: "      >/usr/local/bin/kubectl && \\",
+                     WORKER_DOCKERFILE: "COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl"}
 # Either switches preferences off inside kubectl, and the file would then do nothing, silently.
-KUBERC_OFF_RE = re.compile(r"KUBECTL_KUBERC|KUBERC=(off|false)\b")
+# Setting the gate, to anything, is the finding; the wrappers' `unset` of it is not.
+KUBERC_OFF_RE = re.compile(r"KUBECTL_KUBERC[=:]|KUBERC=(off|false)\b")
 # The sandbox wrapper is written by a printf in the Dockerfile, one quoted line per script line.
 SANDBOX_WRAPPER_RE = re.compile(r"printf '%s\\n' \\\n(?P<lines>(?: +'[^'\n]*' \\\n)+) +>/usr/local/bin/kubectl")
 LIBEXEC = "/usr/local/libexec/"
@@ -77,8 +86,9 @@ UNSET = "unset"
 # A list the admission charges, one it never does, and the describes this file exists for.
 CHARGED = ("describe", "pods", "-A")
 UNCHARGED = ("describe", "pod", "x", "-n", "y")
-# What each stub appends to the log: who ran, the KUBERC it saw, its arguments.
-STUB = '#!/bin/sh\nprintf "%s\\t%s\\t%s\\n" {who} "${{KUBERC-' + UNSET + '}}" "$*" >>"$CALL_LOG"\nexit "${{STUB_RC:-0}}"\n'
+# What each stub appends to the log: who ran, the KUBERC and the KUBECTL_KUBERC it saw, its arguments.
+STUB = ('#!/bin/sh\nprintf "%s\\t%s\\t%s\\t%s\\n" {who} "${{KUBERC-' + UNSET + '}}" "${{KUBECTL_KUBERC-' + UNSET + '}}" "$*" '
+        '>>"$CALL_LOG"\nexit "${{STUB_RC:-0}}"\n')
 
 
 def sandbox_wrapper() -> str:
@@ -115,13 +125,29 @@ class ImagesInstallItTest(unittest.TestCase):
                 for needed in (f"test -r {INSTALLED}", f"test ! -w {INSTALLED}", f"test ! -w {SHARE_DIR}"):
                     self.assertIn(needed, checks[0])
 
+    def test_each_build_runs_kubectl_against_it_through_the_wrapper(self):
+        # Readable is not accepted: kubectl exits 1 on every command for a file it cannot decode.
+        for dockerfile, user in IMAGE_USERS.items():
+            with self.subTest(dockerfile=dockerfile.name):
+                lines = dockerfile.read_text(encoding="utf-8").splitlines()
+                after = max(lines.index(COPY_LINE), lines.index(WRAPPER_INSTALLED[dockerfile]))
+                runs = [line for line in lines[after:] if line.startswith(f"RUN su {user} -s /bin/sh -c ") and BUILD_RUNS_KUBECTL in line]
+                self.assertEqual(len(runs), 1, "no kubectl run as the session user once the file and the wrapper are both installed")
+
     def test_the_wrappers_name_the_installed_path(self):
         session = SESSION_WRAPPER.read_text(encoding="utf-8")
         self.assertEqual(session.count(SESSION_CONSTANT), 1)
         self.assertIn(SANDBOX_EXPORT, sandbox_wrapper().splitlines())
+        # Every export in the session wrapper has the gate unset on the next line.
+        session_lines = [line.strip() for line in session.splitlines()]
+        exports = [i for i, line in enumerate(session_lines) if line == 'export KUBERC="$KUBERC_FILE"']
+        self.assertEqual(len(exports), 2)
+        self.assertEqual([session_lines[i + 1] for i in exports], [UNSET_GATE, UNSET_GATE])
 
     def test_nothing_in_either_image_switches_preferences_off(self):
-        sources = [WORKER_DOCKERFILE, *(p for p in SANDBOX.iterdir() if p.is_file() and not p.name.startswith("test_"))]
+        # The smoke test exports the gate itself, to prove the wrapper unsets it; no image installs it.
+        sources = [WORKER_DOCKERFILE, *(p for p in SANDBOX.iterdir()
+                                        if p.is_file() and not p.name.startswith("test_") and p != SMOKE_TEST)]
         for path in sources:
             with self.subTest(file=path.name):
                 text = path.read_text(encoding="utf-8", errors="replace")
@@ -132,6 +158,7 @@ class ImagesInstallItTest(unittest.TestCase):
         smoke = SMOKE_TEST.read_text(encoding="utf-8")
         self.assertIn("kuberc view", smoke)
         self.assertIn("--show-events=true", smoke)
+        self.assertIn(f"{GATE}=false", smoke)
 
 
 class WrapperHarness(unittest.TestCase):
@@ -156,8 +183,8 @@ class WrapperHarness(unittest.TestCase):
         self.shells = [s for s in dict.fromkeys(["/bin/sh", shutil.which("dash")]) if s]
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "CALL_LOG": str(self.log)}
 
-    def calls(self, shell: str, argv: tuple, rc: int = 0, **env) -> list[tuple[str, str, str]]:
-        """(who, the KUBERC it saw, its arguments) for each process the wrapper started, in order."""
+    def calls(self, shell: str, argv: tuple, rc: int = 0, **env) -> list[tuple[str, str, str, str]]:
+        """(who, the KUBERC it saw, the KUBECTL_KUBERC it saw, its arguments) for each process the wrapper started."""
         self.log.write_text("")
         subprocess.run([shell, str(self.wrapper), *argv], env={**self.env, "STUB_RC": str(rc), **env},
                        capture_output=True, text=True, timeout=30, check=False)
@@ -165,12 +192,13 @@ class WrapperHarness(unittest.TestCase):
 
     def assert_every_kubectl_start_names_the_file(self, argv: tuple, expect_who: str, **env):
         for shell in self.shells:
-            for caller in ({}, {"KUBERC": CALLERS_FILE}, {"KUBERC": "off"}, {"KUBERC": ""}):
+            for caller in ({}, {"KUBERC": CALLERS_FILE}, {"KUBERC": "off"}, {"KUBERC": ""}, {GATE: "false"},
+                           {GATE: "false", "KUBERC": CALLERS_FILE}):
                 with self.subTest(shell=shell, argv=argv, caller=caller, **env):
                     calls = self.calls(shell, argv, **env, **caller)
-                    starts = [c for c in calls if c[0] == expect_who and c[2].endswith(" ".join(argv))]
+                    starts = [c for c in calls if c[0] == expect_who and c[3].endswith(" ".join(argv))]
                     self.assertEqual(len(starts), 1, calls)
-                    self.assertEqual(starts[0][1], INSTALLED)
+                    self.assertEqual(starts[0][1:3], (INSTALLED, UNSET))
 
 
 class SessionWrapperTest(WrapperHarness):
@@ -222,10 +250,10 @@ class SessionWrapperTest(WrapperHarness):
 
     def test_the_brokers_path_is_left_as_the_caller_made_it(self):
         # The credential proxy runs its own kubectl with preferences off; this wrapper adds nothing there.
-        for caller, seen in [({}, UNSET), ({"KUBERC": CALLERS_FILE}, CALLERS_FILE)]:
+        for caller, seen in [({}, (UNSET, UNSET)), ({"KUBERC": CALLERS_FILE, GATE: "false"}, (CALLERS_FILE, "false"))]:
             with self.subTest(caller=caller):
                 calls = self.calls("/bin/sh", CHARGED, CREDENTIAL_PROXY_URL="http://broker", **caller)
-                self.assertEqual(calls, [("client", seen, "kubectl " + " ".join(CHARGED))])
+                self.assertEqual(calls, [("client", *seen, "kubectl " + " ".join(CHARGED))])
 
 
 class SandboxWrapperTest(WrapperHarness):
@@ -246,7 +274,7 @@ class SandboxWrapperTest(WrapperHarness):
 
     def test_it_is_the_last_thing_before_the_exec(self):
         lines = sandbox_wrapper().splitlines()
-        self.assertEqual(lines[-2:], [SANDBOX_EXPORT, 'exec python3 -I /usr/local/libexec/kubectl-admit "$@"'])
+        self.assertEqual(lines[-3:], [SANDBOX_EXPORT, UNSET_GATE, 'exec python3 -I /usr/local/libexec/kubectl-admit "$@"'])
 
 
 if __name__ == "__main__":

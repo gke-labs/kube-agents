@@ -1032,6 +1032,10 @@ check "a describe of several objects runs with --show-events=true" "describe pod
   "$("${SSH[@]}" "$KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check "a KUBERC the session exports does not replace it" "describe pods -n smoke -v=5 --show-events=true" \
   "$("${SSH[@]}" "printf '$KUBERC_SESSION_BODY' >$KUBERC_SESSION_FILE; KUBERC=$KUBERC_SESSION_FILE $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'; rm -f $KUBERC_SESSION_FILE" 2>&1)"
+# kubectl reads no preferences at all when KUBECTL_KUBERC is false, and looks there
+# before it looks at KUBERC; the wrapper unsets it.
+check "nor does a KUBECTL_KUBERC=false the session exports turn it off" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "KUBECTL_KUBERC=false $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check_absent "an explicit --show-events=false still wins" "--show-events=true" \
   "$("${SSH[@]}" "$KUBERC_PROBE --show-events=false 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check "and it is the command kubectl ran" "describe pods -n smoke -v=5 --show-events=false" \

@@ -139,7 +139,8 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # Last, it names kubectl's preferences file in KUBERC (deploy/sandbox/kubectl-kuberc.yaml,
 # installed with the cost table below): kubectl 1.36 prints no Events for a describe that
 # matches more than one object, and that file's one entry defaults `describe` to
-# --show-events=true. The wrapper sets the variable on every call, so a value the session
+# --show-events=true. The wrapper sets the variable on every call (and unsets KUBECTL_KUBERC,
+# which switches preferences off when false and is read first), so a value the session
 # exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
 # root-owned, so a session cannot change it. It does not refuse --kuberc on the command
 # line, which kubectl takes ahead of the variable, as before this file existed: a session
@@ -173,6 +174,7 @@ RUN ARCH=$(dpkg --print-architecture) && \
       'fi' \
       'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
       'export KUBERC=/usr/local/share/kube-agents/kubectl-kuberc.yaml' \
+      'unset KUBECTL_KUBERC' \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
@@ -635,10 +637,15 @@ COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
 # Root reads through any mode, so only a read as the agent's login sees a table
 # that login can't read. kubectl exits 1 on every command, `version` included,
-# when the file KUBERC names is missing or unreadable, so this check is what
-# keeps the wrapper's fixed path from breaking kubectl; a login that could write
-# the file could set any flag's default.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
+# when the file KUBERC names is missing, unreadable or not a preferences document
+# it knows; a login that could write the file could set any flag's default. The
+# read and write tests cover the modes. The last step runs the installed kubectl
+# through the installed wrapper as that login: `describe --help` needs no server,
+# and kubectl applies the file's `describe` entry to it, so it fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value the option
+# does not take (`version --client` fails on the first only). It does not show the
+# default took effect: smoke-test.sh section 5 does, on the running image.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the
