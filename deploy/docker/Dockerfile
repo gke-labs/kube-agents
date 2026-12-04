@@ -211,7 +211,23 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # image, not this one. The purge takes their dependencies with it, the kernel
 # headers (linux-libc-dev) among them, which carry most of the image's known
 # vulnerabilities and are read only by a compiler. libolm3 stays, marked
-# manual, because the venv's python-olm loads it. The loops fail the build if
+# manual, because the venv's python-olm loads it.
+#
+# The second purge is the browser. Hermes' image runs `playwright install
+# --with-deps chromium --only-shell`: a headless Chromium under
+# /opt/hermes/.playwright, the fonts, X11, Mesa and NSS packages it loads, and
+# the Playwright package itself in root's npx cache. Every profile disables
+# the browser toolset. The image has never held the driver either: Hermes
+# starts a browser through the agent-browser or browser-use CLI and fetches
+# that at run time. So the packages go here and the copy below leaves the
+# browser and that npx cache out. Without a Chromium on disk, Hermes'
+# check_browser_requirements is false and the browser tools are not offered
+# to the model, so a profile that enables the toolset gets no browser tools,
+# not a failing one; an install that wants a browser builds an image with one.
+# PLAYWRIGHT_BROWSERS_PATH stays set in agent-base because that stage's check
+# holds its environment to Hermes'. docker-cli goes with the same purge: it is
+# for Hermes' Docker terminal backend, the operator pins the backend to the
+# ssh sandbox, and the pod has no Docker socket. The loops fail the build if
 # a named package survives or if the purge takes one the image needs, and the
 # ldd pass fails it if a library the venv, node or uv loads went with them.
 FROM hermes-upstream AS hermes-cleaned
@@ -226,7 +242,11 @@ RUN set -eu; \
     test "$(apt-get -s upgrade | grep -c '^Inst')" -eq 0; \
     apt-mark manual libolm3 >/dev/null; \
     apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
-    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake; do \
+    apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
+      fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
+      libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
+      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2; \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
       fi; \
@@ -244,11 +264,13 @@ RUN set -eu; \
 FROM hermes-upstream AS hermes-pruned
 RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
+    test ! -e /out/opt/hermes/.playwright && \
+    test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
     touch -r /mnt/etc /etc
 
 # A copy of files does not carry the image config, so agent-base re-declares
@@ -290,7 +312,11 @@ RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/
     test -z "$(find / -xdev \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort | diff /mnt/env - && \
-    pwd | diff /mnt/workdir -
+    pwd | diff /mnt/workdir - && \
+    test ! -e "${PLAYWRIGHT_BROWSERS_PATH}" && \
+    scratch="$(mktemp -d)" && \
+    HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "from tools import browser_tool_install as b; assert b._chromium_installed() is False, 'a Chromium is on disk'; assert b.check_browser_requirements() is False, 'Hermes would offer the browser tools'" && \
+    rm -rf "${scratch}"
 
 # Licensing: configuring Telegram does not fetch python-telegram-bot. The copy
 # above leaves the package out, but Hermes keeps an allowlist of packages it
