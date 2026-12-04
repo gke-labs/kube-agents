@@ -1010,6 +1010,44 @@ the profiles the delegation would accept and offers a batch up to the width. A s
 the part (from a gateway that predates it) leaves the tool naming only `platform`, which a profile
 parent may not reach, with no batch.
 
+## Per-user memory (added 12/4)
+
+The gateway is the one place a turn's conversational memory scope is decided. It holds the verified
+authority, and session pods get no path to Hindsight (#6538).
+
+**Recall (#8071)** is off unless `A2A_USER_MEMORY_RECALL=true`.
+
+- **Where the switch comes from:** the operator renders it onto the gateway only on an install whose
+  memory provider is Hindsight-backed, and only when the controller's own environment sets it to
+  exactly `true`. It stays off until retain and the explicit memory operations land and the memory
+  evals pass.
+- **Which turns:** each human turn on the session route.
+  - **Classification:** the gateway classifies the turn (`a2a/usermemory.Classify`) and recalls from
+    the conversational bank (`kube-agents-memory`, the Hermes provider's bank).
+    - A verified person in a DM: their personal tag and the shared tag.
+    - A group: the shared tag alone.
+    - Console, inject, the static-bearer door class, or a missing or default identity: the shared tag
+      alone.
+    - Two people on one turn: unattributable, so the shared tag alone.
+    - A wake, a profile child and a profile route recall nothing and carry no part.
+  - **Timing:** the recall starts before the turn's placement (a warm claim or a fresh name) and
+    joins just before the submission is built. A cold spawn runs after the submission is published,
+    because the pod is told its sequence, so recall can't overlap it. The deadline sits on every
+    turn's path.
+- **Queries:** two, both at budget `low`.
+  - A standing-profile query, sent once to each incarnation. The record's `memoryStandingFor` names
+    the incarnation that has it.
+  - The message itself, capped as `capAsk` caps it.
+- **Deadline:** `A2A_USER_MEMORY_RECALL_TIMEOUT` (default `2500ms`, at most `10s`) covers both
+  queries together.
+- **Never holds the turn:** a recall past it, or one that fails, never holds or fails the turn. The
+  turn goes ahead with the `userMemory` part saying `unreachable`, the outcome is counted
+  (`kubeagents_a2a_gateway_user_memory_recalls_total`), and the log line carries the outcome alone,
+  never the error's text, which can echo a note.
+- **The part:** whatever was recalled rides the submission as a `userMemory` data part
+  (`spec-a2a-payloads.md`), never the user's text. So the notes stay out of `TaskRef.Request`, the
+  rehydration primer and status cards.
+
 ## Session lifecycle
 
 The session manager is the demo's chatops code generalized from one-shot workers to
