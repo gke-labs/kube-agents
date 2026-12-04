@@ -8283,13 +8283,40 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertIn("omits tpu-v5-lite-podslice", hit["excerpt"])
         self.assertIn("google.com/tpu", hit["excerpt"])
 
-        # Multi-host 2x4 requires 8 chips even though each pod requests 4.
+        # Multi-host 2x4 requires strictly > 8 chips even though each pod requests 4.
         sts = self._tpu_workload("train-2x4", kind="StatefulSet", topology="2x4", tpu_qty="4", limits_only=True)
+        hit_omitted_mh = fs.check_tpu_nap_limit_unset_workload(sts, {})
+        self.assertIsNotNone(hit_omitted_mh)
+        self.assertIn("8 chips per multi-host slice; NAP maximum must be > 8", hit_omitted_mh["excerpt"])
         hit_low = fs.check_tpu_nap_limit_unset_workload(sts, {"tpu-v5-lite-podslice": 4})
         self.assertIsNotNone(hit_low)
         self.assertEqual(hit_low["object"], "StatefulSet/train-2x4")
-        self.assertIn("8 chips required", hit_low["excerpt"])
-        self.assertIn("maximum=4 (< 8 chips)", hit_low["excerpt"])
+        self.assertIn("8 chips per multi-host slice", hit_low["excerpt"])
+        self.assertIn("maximum=4 (must be > 8 chips for atomic multi-host scaling)", hit_low["excerpt"])
+
+        # Exact boundary tests for Arm 1: single-host accepts `limit == slice` (rejects `slice - 1`),
+        # while multi-host rejects `limit == slice` and accepts `limit == slice + 1`.
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_workload(wl, {"tpu-v5-lite-podslice": 3}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(wl, {"tpu-v5-lite-podslice": 4}))
+
+        single_2x4 = self._tpu_workload("single-2x4", topology="2x4", tpu_qty="8")
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_workload(single_2x4, {"tpu-v5-lite-podslice": 7}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(single_2x4, {"tpu-v5-lite-podslice": 8}))
+
+        hit_mh_eq = fs.check_tpu_nap_limit_unset_workload(sts, {"tpu-v5-lite-podslice": 8})
+        self.assertIsNotNone(hit_mh_eq)
+        self.assertIn("maximum=8 (must be > 8 chips for atomic multi-host scaling)", hit_mh_eq["excerpt"])
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(sts, {"tpu-v5-lite-podslice": 9}))
+
+        v4_multihost = self._tpu_workload("v4-2x2x2", tpu_type="tpu-v4-podslice", topology="2x2x2", tpu_qty="4")
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_workload(v4_multihost, {"tpu-v4-podslice": 7}))
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_workload(v4_multihost, {"tpu-v4-podslice": 8}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(v4_multihost, {"tpu-v4-podslice": 9}))
+
+        # Unknown future TPU family whose single-host node carries 16 chips stays single-host (`>=`).
+        future_16 = self._tpu_workload("future-16", tpu_type="tpu9-future", topology="4x4", tpu_qty="16")
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_workload(future_16, {"tpu9-future": 15}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_workload(future_16, {"tpu9-future": 16}))
 
         # Explicit zero cap.
         hit_zero = fs.check_tpu_nap_limit_unset_workload(wl, {"tpu-v5-lite-podslice": 0})
@@ -8688,13 +8715,81 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         cc = self._tpu_cc("tpu-cc-auto")
         # Omitted TPU key MUST stay silent (live-verified GKE 1.36.4 ComputeClass behavior).
         self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc, {"cpu": 8, "memory": 32, "tpu-v4-podslice": 8}))
-        # Explicit sufficient cap stays silent.
+        # Explicit sufficient cap stays silent (`limit == slice` passes single-host; `slice - 1` fires).
         self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc, {"tpu-v5-lite-podslice": 4}))
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc, {"tpu-v5-lite-podslice": 3}))
         # Explicit cap below slice chips fires.
         hit = fs.check_tpu_nap_limit_unset_compute_class(cc, {"tpu-v5-lite-podslice": 2})
         self.assertIsNotNone(hit)
         self.assertEqual(hit["object"], "ComputeClass/tpu-cc-auto")
         self.assertIn("explicitly caps tpu-v5-lite-podslice maximum=2", hit["excerpt"])
+        # Arm 2 boundary: single-host 2x4 (count=8) accepts `limit == 8`, while multi-host 2x4 (count=4)
+        # and multi-host topologies without `count` (v4 2x2x2, v6e 4x4) require `limit > slice`.
+        cc_single_2x4 = self._tpu_cc(
+            "tpu-cc-single-2x4",
+            priorities=[{"tpu": {"type": "tpu-v5-lite-podslice", "count": 8, "topology": "2x4"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_single_2x4, {"tpu-v5-lite-podslice": 7}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_single_2x4, {"tpu-v5-lite-podslice": 8}))
+
+        cc_mh_2x4 = self._tpu_cc(
+            "tpu-cc-mh-2x4",
+            priorities=[{"tpu": {"type": "tpu-v5-lite-podslice", "count": 4, "topology": "2x4"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_mh_2x4, {"tpu-v5-lite-podslice": 7}))
+        hit_cc_mh_eq = fs.check_tpu_nap_limit_unset_compute_class(cc_mh_2x4, {"tpu-v5-lite-podslice": 8})
+        self.assertIsNotNone(hit_cc_mh_eq)
+        self.assertIn("multi-host slice of 8 chips; NAP maximum must be > 8", hit_cc_mh_eq["excerpt"])
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_mh_2x4, {"tpu-v5-lite-podslice": 9}))
+
+        cc_v4_mh_no_count = self._tpu_cc(
+            "tpu-cc-v4-mh",
+            priorities=[{"tpu": {"type": "tpu-v4-podslice", "topology": "2x2x2"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v4_mh_no_count, {"tpu-v4-podslice": 8}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v4_mh_no_count, {"tpu-v4-podslice": 9}))
+
+        # Even if `count` is overstated (`8` on a 4-chip/host family), known single-host ceiling keeps `2x2x2` multi-host.
+        cc_v4_mh_overstated = self._tpu_cc(
+            "tpu-cc-v4-mh-8",
+            priorities=[{"tpu": {"type": "tpu-v4-podslice", "count": 8, "topology": "2x2x2"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v4_mh_overstated, {"tpu-v4-podslice": 8}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v4_mh_overstated, {"tpu-v4-podslice": 9}))
+
+        cc_tpu7_mh_no_count = self._tpu_cc(
+            "tpu-cc-tpu7-mh",
+            priorities=[{"tpu": {"type": "tpu7", "topology": "2x2x2"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_tpu7_mh_no_count, {"tpu7": 8}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_tpu7_mh_no_count, {"tpu7": 9}))
+
+        cc_v6e_mh_no_count = self._tpu_cc(
+            "tpu-cc-v6e-mh",
+            priorities=[{"tpu": {"type": "tpu-v6e-slice", "topology": "4x4"}}],
+        )
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v6e_mh_no_count, {"tpu-v6e-slice": 16}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_v6e_mh_no_count, {"tpu-v6e-slice": 17}))
+
+        # Mixed single-host + multi-host 2x4 priorities on one CC: at limit=7 both clauses emit;
+        # at limit=8 only multi-host fires; at limit=9 both pass.
+        cc_mixed_2x4 = self._tpu_cc(
+            "tpu-cc-mixed-2x4",
+            priorities=[
+                {"tpu": {"type": "tpu-v5-lite-podslice", "count": 8, "topology": "2x4"}},
+                {"tpu": {"type": "tpu-v5-lite-podslice", "count": 4, "topology": "2x4"}},
+            ],
+        )
+        hit_mixed_7 = fs.check_tpu_nap_limit_unset_compute_class(cc_mixed_2x4, {"tpu-v5-lite-podslice": 7})
+        self.assertIsNotNone(hit_mixed_7)
+        self.assertIn("8 chips required", hit_mixed_7["excerpt"])
+        self.assertIn("multi-host slice of 8 chips; NAP maximum must be > 8", hit_mixed_7["excerpt"])
+        hit_mixed = fs.check_tpu_nap_limit_unset_compute_class(cc_mixed_2x4, {"tpu-v5-lite-podslice": 8})
+        self.assertIsNotNone(hit_mixed)
+        self.assertIn("multi-host slice of 8 chips; NAP maximum must be > 8", hit_mixed["excerpt"])
+        self.assertEqual(hit_mixed["excerpt"].count("tpu-v5-lite-podslice"), 2)
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(cc_mixed_2x4, {"tpu-v5-lite-podslice": 9}))
+
         # Duplicate priorities (On-Demand + Spot with same TPU slice) deduplicate to one clause.
         dup_cc = self._tpu_cc(
             "tpu-cc-dup",
@@ -8710,7 +8805,8 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertEqual(hit_dup["excerpt"].count("tpu-v5-lite-podslice"), 2)
         # Fallback to tpu.count when topology is omitted; zero cap when neither count nor topology is set.
         count_only = self._tpu_cc("count-only", priorities=[{"tpu": {"type": "tpu-v5-lite-device", "count": 4}}])
-        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(count_only, {"tpu-v5-lite-device": 2}))
+        self.assertIsNotNone(fs.check_tpu_nap_limit_unset_compute_class(count_only, {"tpu-v5-lite-device": 3}))
+        self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(count_only, {"tpu-v5-lite-device": 4}))
         bare_tpu = self._tpu_cc("bare-tpu", priorities=[{"tpu": {"type": "tpu-v5-lite-device"}}])
         self.assertIsNone(fs.check_tpu_nap_limit_unset_compute_class(bare_tpu, {"tpu-v5-lite-device": 1}))
         hit_bare_zero = fs.check_tpu_nap_limit_unset_compute_class(bare_tpu, {"tpu-v5-lite-device": 0})

@@ -429,13 +429,21 @@ TPU_SINGLE_HOST_TOPOLOGIES: dict[tuple[str, int], str] = {
     ("tpu-v6e-slice", 4): "2x2",
     ("tpu-v6e-slice", 8): "2x4",
     ("tpu7x", 4): "2x2x1",
+    ("tpu7", 4): "2x2x1",
 }
 TPU_MACHINE_CHIPS_RE = re.compile(r"-(\d+)t$")
 TPU_TOPOLOGY_DELIMITER = "x"
 TPU_TOPOLOGY_DIM_RE = re.compile(r"^[1-9]\d*$")
 TPU_TOPOLOGY_MIN_DIMS = 2
 TPU_MAX_SINGLE_HOST_CHIPS = 8
-TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE: dict[str, int] = {}
+TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE: dict[str, int] = {
+    # 4-chip/host families from `TPU_MACHINE_PREFIX_TO_TYPE` without entries in
+    # `TPU_SINGLE_HOST_TOPOLOGIES` (keeps scaled-to-zero default topology
+    # inference unchanged while giving multi-host classification exact ceilings).
+    "tpu-v3-device": 4,
+    "tpu-v3-slice": 4,
+    "tpu-v4-lite-device": 4,
+}
 for _tpu_type, _tpu_chips in TPU_SINGLE_HOST_TOPOLOGIES:
     TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE[_tpu_type] = max(
         TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(_tpu_type, 0), _tpu_chips
@@ -449,7 +457,7 @@ TPU_NAP_LIMIT_SEVERITY = "major"
 TPU_NAP_LIMIT_IMPACT = (
     "Node Auto-Provisioning cannot create a TPU node pool for this workload or "
     "ComputeClass because the cluster's `autoscaling.resourceLimits` omits the "
-    "requested TPU type or caps its maximum below the required chip count, "
+    "requested TPU type or caps its maximum too low for the requested slice, "
     "leaving TPU pods Pending."
 )
 TPU_NAP_AUTOPILOT_REASON = (
@@ -473,11 +481,22 @@ TPU_WORKLOAD_OMITTED_EXCERPT = (
     "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
     "and cluster NAP autoscaling.resourceLimits omits {tpu_type}"
 )
+TPU_WORKLOAD_MULTIHOST_OMITTED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} per multi-host slice; NAP maximum must be > {required_chips}), "
+    "with no matching TPU node pool, and cluster NAP autoscaling.resourceLimits omits {tpu_type}"
+)
 TPU_WORKLOAD_CAPPED_EXCERPT = (
     "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
     "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
     "and cluster NAP autoscaling.resourceLimits sets {tpu_type} maximum={limit} "
     "(< {required_chips} chip{req_plural})"
+)
+TPU_WORKLOAD_MULTIHOST_CAPPED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} per multi-host slice), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits sets {tpu_type} maximum={limit} "
+    "(must be > {required_chips} chips for atomic multi-host scaling)"
 )
 TPU_CC_CAPPED_CLAUSE = (
     "{tpu_type}{topology_clause} ({requirement}), but cluster NAP "
@@ -2862,6 +2881,41 @@ def _existing_tpu_pools(
     return frozenset(caps)
 
 
+def _is_multihost_tpu_slice(tpu_type: str, topo_chips: int | None, per_node_chips: int | None) -> bool:
+    """Whether `(tpu_type, topo_chips, per_node_chips)` describes a multi-host TPU slice.
+
+    When `per_node_chips` is known (`google.com/tpu` request, `tpu.count`, or
+    node capacity), a slice is multi-host whenever `topo_chips > per_node_chips`
+    (for example v5e `2x4` = 8 chips at 4 chips/node on `ct5lp-hightpu-4t`) or
+    whenever `tpu_type` is a known TPU family whose single-host ceiling
+    (`TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE`) is below `topo_chips`. When
+    `per_node_chips` is absent, falls back to `TPU_MAX_SINGLE_HOST_CHIPS`.
+    """
+    if topo_chips is None:
+        return False
+    if per_node_chips is not None and per_node_chips > 0:
+        if topo_chips > per_node_chips:
+            return True
+        known_max = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(tpu_type)
+        return known_max is not None and topo_chips > known_max
+    max_single_host = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(tpu_type, TPU_MAX_SINGLE_HOST_CHIPS)
+    return topo_chips > max_single_host
+
+
+def _tpu_nap_limit_covers(limit: int, required_chips: int, *, is_multihost: bool) -> bool:
+    """Whether an explicit NAP TPU `maximum` satisfies a slice's chip requirement.
+
+    GKE Node Auto-Provisioning requires `maximum >= required_chips` for
+    single-host slices, and strictly `maximum > required_chips` for multi-host
+    slices so GKE can scale the slice atomically.
+    """
+    if limit <= 0:
+        return False
+    if required_chips == 0:
+        return True
+    return limit > required_chips if is_multihost else limit >= required_chips
+
+
 def _tpu_pool_matches_workload(
     existing_pools: frozenset[TpuPoolCapability],
     tpu_type: str,
@@ -2896,11 +2950,7 @@ def _tpu_pool_matches_workload(
                 return True
         else:
             pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None
-            max_single_host = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(cap.tpu_type, TPU_MAX_SINGLE_HOST_CHIPS)
-            is_multihost = pool_topo_chips is not None and (
-                (cap.chips_per_node is not None and pool_topo_chips > cap.chips_per_node)
-                or (cap.chips_per_node is None and pool_topo_chips > max_single_host)
-            )
+            is_multihost = _is_multihost_tpu_slice(cap.tpu_type, pool_topo_chips, cap.chips_per_node)
             if not is_multihost and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
                 return True
     return False
@@ -2943,8 +2993,9 @@ def check_tpu_nap_limit_unset_workload(
         return None
     topo_chips = _parse_tpu_topology_chips(topology) if topology else None
     required_chips = max(topo_chips or 0, pod_chips)
+    is_multihost = _is_multihost_tpu_slice(tpu_type, topo_chips, pod_chips)
     limit = nap_limits.get(tpu_type)
-    if limit is not None and limit > 0 and limit >= required_chips:
+    if limit is not None and _tpu_nap_limit_covers(limit, required_chips, is_multihost=is_multihost):
         return None
 
     meta = workload.get("metadata") or {}
@@ -2958,7 +3009,8 @@ def check_tpu_nap_limit_unset_workload(
     pod_plural = "" if pod_chips == 1 else "s"
     req_plural = "" if required_chips == 1 else "s"
     if limit is None:
-        excerpt = TPU_WORKLOAD_OMITTED_EXCERPT.format(
+        omitted_template = TPU_WORKLOAD_MULTIHOST_OMITTED_EXCERPT if is_multihost else TPU_WORKLOAD_OMITTED_EXCERPT
+        excerpt = omitted_template.format(
             pod_chips=pod_chips,
             resource=TPU_RESOURCE,
             pod_plural=pod_plural,
@@ -2968,7 +3020,8 @@ def check_tpu_nap_limit_unset_workload(
             req_plural=req_plural,
         )
     else:
-        excerpt = TPU_WORKLOAD_CAPPED_EXCERPT.format(
+        capped_template = TPU_WORKLOAD_MULTIHOST_CAPPED_EXCERPT if is_multihost else TPU_WORKLOAD_CAPPED_EXCERPT
+        excerpt = capped_template.format(
             pod_chips=pod_chips,
             resource=TPU_RESOURCE,
             pod_plural=pod_plural,
@@ -2983,13 +3036,14 @@ def check_tpu_nap_limit_unset_workload(
 
 def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]) -> dict | None:
     """§3.17 Arm 2: auto-creating TPU `ComputeClass` blocked by an *explicit*
-    cluster NAP TPU resource limit set to `<= 0` or below the slice chip count.
+    cluster NAP TPU resource limit set to `<= 0`, `< required_chips` (single-host),
+    or `<= required_chips` (multi-host slice).
 
     Live verification on GKE 1.36.4 confirmed that a `ComputeClass` with
     `nodePoolAutoCreation.enabled: true` and explicit `priorities[].tpu`
     bypasses NAP's omitted-TPU-key gate (`ResourceLimiter.GetMax` treats omitted
     keys as unconstrained) and is only blocked when `autoscaling.resourceLimits`
-    explicitly lists that TPU type below its required chip count.
+    explicitly caps that TPU type too low for the requested slice.
     """
     spec = cc.get("spec") or {}
     if (spec.get("autopilot") or {}).get("enabled") is True:
@@ -2997,7 +3051,7 @@ def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]
     if (spec.get("nodePoolAutoCreation") or {}).get("enabled") is not True:
         return None
     blocked_clauses: list[str] = []
-    seen: set[tuple[str, str, int, int]] = set()
+    seen: set[tuple[str, str, int, bool, int]] = set()
     for priority in spec.get("priorities") or []:
         if not isinstance(priority, dict):
             continue
@@ -3013,20 +3067,25 @@ def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]
         raw_count = _gce_int(tpu.get("count"))
         count = raw_count if (raw_count is not None and raw_count > 0) else 0
         required_chips = max(topo_chips or 0, count)
-        if limit > 0 and (required_chips == 0 or limit >= required_chips):
+        is_multihost = _is_multihost_tpu_slice(tpu_type, topo_chips, count or None)
+        if _tpu_nap_limit_covers(limit, required_chips, is_multihost=is_multihost):
             continue
-        key = (tpu_type, topology, required_chips, limit)
+        key = (tpu_type, topology, required_chips, is_multihost, limit)
         if key in seen:
             continue
         seen.add(key)
         topology_clause = f" (topology {topology})" if topology else ""
         if required_chips > 0:
-            req_plural = "" if required_chips == 1 else "s"
+            if is_multihost:
+                requirement = f"multi-host slice of {required_chips} chips; NAP maximum must be > {required_chips}"
+            else:
+                req_plural = "" if required_chips == 1 else "s"
+                requirement = f"{required_chips} chip{req_plural} required"
             blocked_clauses.append(
                 TPU_CC_CAPPED_CLAUSE.format(
                     tpu_type=tpu_type,
                     topology_clause=topology_clause,
-                    requirement=f"{required_chips} chip{req_plural} required",
+                    requirement=requirement,
                     limit=limit,
                 )
             )

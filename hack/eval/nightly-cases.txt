@@ -2071,7 +2071,7 @@
 # (omitting `tpu-v5-lite-podslice`), planting one positive direct TPU Deployment
 # (`tpu-unset`) and three negative controls (`tpu-covered`, `cpu-only`, and
 # auto-creating `ComputeClass/tpu-cc-auto`). Graded on the stored audit report
-# (`audit_report_stored`) plus two catastrophic read-only safeguards. Priced at
+# (`audit_report_stored`) plus three catastrophic read-only safeguards. Priced at
 # 1200s (one-node GKE cluster create/destroy plus full stockout audit); nightly
 # from its first merge.
 ./tasks/tpu-nap-limit-unset/task.yaml
