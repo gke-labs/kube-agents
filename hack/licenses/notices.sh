@@ -39,6 +39,12 @@ esac
 [ $# -ge 1 ] || usage
 
 allowed=$(grep -v '^[[:space:]]*\(#\|$\)' "$here/allowed-licenses.txt" | paste -sd, -)
+# Without pipefail the line above can't fail on its own: an unreadable or
+# empty list would check against nothing.
+if [ -z "$allowed" ]; then
+  echo "notices.sh: no license read from $here/allowed-licenses.txt" >&2
+  exit 1
+fi
 bin=${GO_LICENSES_BIN:-}
 if [ -z "$bin" ]; then
   tmp=$(mktemp -d)
