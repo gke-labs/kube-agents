@@ -49,7 +49,8 @@
 #     --build-arg HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' tags.env)" \
 #     --build-arg HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
 #     --build-arg ENVOY_IMAGE=registry.example.com/mirror/envoy \
-#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang .
+#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang \
+#     --build-arg DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot .
 #
 # The defaults are the upstream references, so an ordinary build is unchanged.
 ARG HERMES_AGENT_TAG
@@ -66,17 +67,21 @@ ARG GOLANG_VERSION=1.27-alpine
 ARG KUBE_AGENTS_VERSION=dev
 # The day of the Debian archive that hermes-cleaned upgrades the Hermes base
 # to, as snapshot.debian.org names it. A date, not "today", for two reasons: the
-# same Dockerfile gives the same packages on every build, and moving the date
-# is the one edit that takes newer security fixes, so a cached build cannot
-# hold an old upgrade without the file saying so. Move it forward to pick up a
-# fix; the stage's own comment says what to check when you do. The form is
-# fixed (YYYYMMDDTHHMMSSZ): hermes-pruned also reads it as the time it gives
-# every file the upgrade wrote.
+# same Dockerfile gives the same packages in the base layer on every build, and
+# moving the date is the one edit that takes newer security fixes there, so a
+# cached build cannot hold an old upgrade without the file saying so. That is
+# a claim about the base layer only: the `apt-get install` steps in the later
+# stages read the live archive. Move the date forward to pick up a fix; the
+# stage's own comment says what to check when you do. The form is fixed
+# (YYYYMMDDTHHMMSSZ), and both stages that read it fail the build on any
+# other: hermes-pruned also reads it as the time it gives every file the
+# upgrade wrote.
 ARG DEBIAN_SNAPSHOT=20261204T000000Z
 # Where that day is read from: the root that holds the `debian` and
-# `debian-security` archives by day. A build that cannot reach
-# snapshot.debian.org passes a mirror of it, as it does for the base images.
-ARG DEBIAN_SNAPSHOT_URL=http://snapshot.debian.org/archive
+# `debian-security` archives by day, over https with the CA bundle the Hermes
+# image ships. A build that cannot reach snapshot.debian.org passes a mirror
+# of it, as it does for the base images.
+ARG DEBIAN_SNAPSHOT_URL=https://snapshot.debian.org/archive
 FROM ${ENVOY_IMAGE}:${ENVOY_VERSION} AS envoy-bin
 
 # Every binary in the final image must match the architecture the image ships
@@ -135,9 +140,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves two packages out, GSAP and
-# python-telegram-bot (below), and reads a tree that hermes-cleaned has
-# upgraded and stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
+# files instead, because the copy leaves things out: two packages for their
+# licences, GSAP and python-telegram-bot (below), the Playwright Chromium and
+# root's npm cache, and it reads a tree that hermes-cleaned has upgraded and
+# stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
 # (/opt/hermes/node_modules/gsap), which is under Webflow's "no charge" licence
 # rather than an open-source one. Hermes' built dashboard does not contain it
 # and nothing imports it at run time, but an `rm` in a later layer of a shipped
@@ -210,7 +216,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # packages in the build log. The logs and caches the upgrade writes are
 # removed so that they do not reach the copy.
 #
-# The same RUN purges what Hermes installs and nothing here runs. ffmpeg is
+# The same RUN first purges what Hermes installs and nothing here runs, from
+# dpkg's own state and before the archive is read, so the upgrade fetches
+# nothing for a package that is about to go and the two tests cover only what
+# ships. ffmpeg is
 # for voice: text-to-speech delivery, transcription of an inbound voice note,
 # and the Discord, Telegram, Signal, WhatsApp, Matrix, Feishu and QQ adapters.
 # Every profile disables the tts toolset, no install configures those
@@ -245,24 +254,30 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # a named package survives, if one of the programs is still on PATH however it
 # was installed (a later Hermes may ship one outside dpkg), or if the purge
 # takes a package the image needs, and the ldd pass fails it if a library the
-# venv, node or uv loads went with them.
+# venv, node or uv loads went with them. The last RUN of `platform` and of
+# `credential-proxy` looks for the programs and the browser directory again,
+# since a later `apt-get install` in those stages could bring one back.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 ARG DEBIAN_SNAPSHOT_URL
 RUN set -eu; \
-    export DEBIAN_FRONTEND=noninteractive APT_CONFIG=/tmp/apt-snapshot.conf; \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt_config=/tmp/apt-snapshot.conf; \
     printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
-    printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${APT_CONFIG}"; \
-    apt-get update; \
-    apt-get upgrade -y --no-install-recommends; \
-    test -z "$(apt-mark showhold)"; \
-    test "$(apt-get -s dist-upgrade | grep -c '^Inst')" -eq 0; \
+    printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
     apt-mark manual libolm3 >/dev/null; \
     apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
     apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
       fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
       libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
       libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2; \
+    export APT_CONFIG="${apt_config}"; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    test -z "$(apt-mark showhold)"; \
+    simulated="$(apt-get -s dist-upgrade)"; \
+    if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
     for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
@@ -286,6 +301,7 @@ RUN set -eu; \
 FROM hermes-upstream AS hermes-pruned
 ARG DEBIAN_SNAPSHOT
 RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' && \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
@@ -2928,6 +2944,10 @@ RUN set -eu; \
 # moves it has to move the mirror with it rather than leave the preflight to be
 # killed by the tool before it prints its JSON.
 RUN set -eu; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /opt/hermes/.playwright; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
@@ -3104,7 +3124,11 @@ RUN chmod 0755 /opt/defaults
 # The package the Hermes copy leaves out has not come back through an install
 # in agent-base or proxy-tools (see the no-telegram block in agent-base). A RUN
 # of its own: one that also set a mode could not name `/`.
-RUN test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+RUN for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done && \
+    test ! -e /opt/hermes/.playwright && \
+    test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"
 
 # The same set the `platform` stage lays down at /opt/defaults/scripts, with the
