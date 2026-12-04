@@ -3734,6 +3734,9 @@ type taskStart struct {
 	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
 	// profile task's below a scheduled run, or a wake's continuing one.
 	Scheduled bool
+	// ScheduledRun is the user schedule the task's chain runs for, copied
+	// from the parent's entry (TaskRef.ScheduledRun).
+	ScheduledRun string
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -3907,6 +3910,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending this task with no capability",
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
+	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
 	}
 
 	// A turn for the conversation's own session pod carries the agents its
@@ -4133,6 +4149,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
 	if ts.SubmissionKey != "" && ref.rootID() == taskID {
 		ref.SubmissionKey = ts.SubmissionKey
 	}

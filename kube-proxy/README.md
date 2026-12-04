@@ -30,7 +30,9 @@ For a caller the identity map names as a worker, a request is forwarded only whe
   the caller's entry in the identity map;
 - it names a target cluster, and that target, written `gke_<project>_<location>_<cluster>`, equals
   the cluster the request addresses. A request path with no `/clusters/<id>` prefix is refused: with
-  a default cluster it never matches a task's target, without one it is an invalid route.
+  a default cluster it never matches a task's target, without one it is an invalid route;
+- it is not a read of a pod's `log` subresource in the profile namespace or the platform namespace
+  (the log read rule, under Configuration).
 
 The header is stripped before a request is forwarded, for every caller, whether the gate is on or
 off.
@@ -157,8 +159,16 @@ unset or blank is the default shown, and `0` removes that limit:
 | `KUBE_PROXY_PROFILE_GROUP_MAX_IN_FLIGHT`    | Requests all worker pods together may have in flight. Default `16`.         |
 | `KUBE_PROXY_PROFILE_GROUP_MAX_LONG_RUNNING` | Long-running requests all worker pods together may have open. Default `32`. |
 
+One more names the platform namespace, for the log read rule: `KUBE_DEFAULT_NAMESPACE`, the
+variable the broker reads it from, which the operator sets to the agent's namespace. A worker's
+read of the `log` subresource of `pods` is refused in the namespace of its own ServiceAccount (the profile
+namespace) and in the platform namespace, as the broker refuses a worker's `kubectl logs` there.
+A log read in another namespace passes, and so does every other read. With the variable unset,
+blank or not a namespace name, the gate cannot name the platform namespace: it starts, logs a
+warning once, and refuses every worker log read.
+
 The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}`, the
-binary behaves as `k8s-api-proxy` does and reads none of the other seven, so a profile audience set
+binary behaves as `k8s-api-proxy` does and reads none of the other eight, so a profile audience set
 on its own adds no audience and a worker limit set on its own limits nobody. A malformed identity
 map, key list, lifetime or worker limit stops the binary at startup, and so does an identity map that names a worker with the profile audience unset or blank:
 the proxy would admit none of the workers it is asked to gate. The broker starts in that state,
@@ -167,13 +177,14 @@ identity map with no signing key starts, logs a warning once, and refuses every 
 
 ## Refusals
 
-A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of two
+A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of three
 reasons in `rejection_reason`, and the cause in `error`:
 
-| Reason                   | Cause                                                                                                                       |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `caller.task-credential` | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster. |
-| `caller.task-target`     | A valid credential for this caller that names a different cluster from the one the request addresses.                       |
+| Reason                    | Cause                                                                                                                       |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `caller.task-credential`  | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster. |
+| `caller.task-target`      | A valid credential for this caller that names a different cluster from the one the request addresses.                       |
+| `caller.profile-log-read` | A read of a pod's `log` subresource in the profile namespace or the platform namespace, or one the gate cannot place.       |
 
 The credential is never logged. An admitted request logs `task credential admitted` at `INFO` with
 the task id and the credential's `jti`.
