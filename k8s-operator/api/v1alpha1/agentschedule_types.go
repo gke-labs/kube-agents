@@ -264,6 +264,10 @@ type AgentScheduleSkipCounts struct {
 	// its creator no longer has an identity the install accepts.
 	// +optional
 	CreatorUnauthorized int64 `json:"creatorUnauthorized,omitempty"`
+	// RunClaimsOff: the gateway refused a user schedule's run because it
+	// mints no run claims; user schedules need run claims on.
+	// +optional
+	RunClaimsOff int64 `json:"runClaimsOff,omitempty"`
 }
 
 // AgentScheduleRun is one run in the recent-runs ring.

@@ -51,6 +51,9 @@ const (
 	// A user schedule's creator the install no longer accepts (#5624):
 	// lib.TriggerRefusedCreatorUnauthorized.
 	triggerRefusedCreatorUnauthorized = "creator_unauthorized"
+	// Every user schedule's run while the gateway mints no run claims:
+	// lib.TriggerRefusedRunClaimsOff.
+	triggerRefusedRunClaimsOff = "run_claims_off"
 
 	// The delivery modes (lib.ScheduleDelivery*), and the A2A states a run's
 	// end is read from (lib.State*).
@@ -240,6 +243,8 @@ func (s *natsScheduleSubmitter) Submit(ctx context.Context, sub ScheduleSubmissi
 			return "", fmt.Errorf("%w: %s", ErrScheduleGatewayUnavailable, r.Detail)
 		case triggerRefusedCreatorUnauthorized:
 			return "", fmt.Errorf("%w: %s", ErrScheduleCreatorUnauthorized, r.Detail)
+		case triggerRefusedRunClaimsOff:
+			return "", fmt.Errorf("%w: %s", ErrScheduleRunClaimsOff, r.Detail)
 		}
 		return "", fmt.Errorf("%w (%s): %s", errTriggerRefused, r.Reason, r.Detail)
 	}
@@ -307,8 +312,9 @@ func triggerSubmitFor(sub ScheduleSubmission) triggerSubmitWire {
 		Delivery:       scheduleDeliveryFor(sched),
 	}
 	// A user schedule names its creator, whose tier the gateway runs it at.
-	// The reconciler submits a user schedule only once it is admitted,
-	// which needs a creator in the gateway's form (hasUserScheduleCreator).
+	// The reconciler will submit a user schedule only once it is admitted
+	// (it submits none yet: UserSchedulesDeferred), which needs a creator in
+	// the gateway's form (hasUserScheduleCreator).
 	if sub.Origin == agentv1alpha1.AgentScheduleOriginUser && hasUserScheduleCreator(sched) {
 		w.Creator = &triggerCreatorWire{
 			Backend: sched.Annotations[agentv1alpha1.AgentScheduleCreatedByBackendAnnotation],

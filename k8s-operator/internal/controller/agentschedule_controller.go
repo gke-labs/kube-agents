@@ -144,6 +144,12 @@ var ErrScheduleRateLimited = errors.New("the gateway refused the submission unde
 // back to another tier.
 var ErrScheduleCreatorUnauthorized = errors.New("the gateway refused the run: its creator no longer has an identity this install accepts")
 
+// ErrScheduleRunClaimsOff is the gateway refusing a user schedule's run
+// because it mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user run
+// never goes without its scheduledRun marker. Counted and dropped, never
+// retried; turning the switch on is what enables user schedules.
+var ErrScheduleRunClaimsOff = errors.New("the gateway refused the run: user schedules need run claims on (A2A_MINT_RUN_CLAIMS)")
+
 // runReasonShape is the CRD's pattern for a run's Reason, the gateway's own
 // token alphabet (reasonToken: letters, digits, '.', '_', '-'). The gateway sends
 // only tokens from its reason tables, all of this shape
@@ -206,6 +212,7 @@ const (
 	agentScheduleSkipRateLimited         = "rate_limited"
 	agentScheduleSkipRefused             = "refused"
 	agentScheduleSkipCreatorUnauthorized = "creator_unauthorized"
+	agentScheduleSkipRunClaimsOff        = "run_claims_off"
 	agentScheduleRunSubmitted            = "submitted"
 )
 
@@ -885,11 +892,16 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 		r.skip(pass, sched, agentScheduleSkipRateLimited, &st.SkipCounts.RateLimited)
 		r.dropPending(sched, cronSched, now)
 		return false, nil
-	case errors.Is(err, ErrScheduleCreatorUnauthorized):
+	case errors.Is(err, ErrScheduleCreatorUnauthorized), errors.Is(err, ErrScheduleRunClaimsOff):
 		// Counted apart from the other refusals, and shown on the
 		// condition: the schedule stays as it is, and its next slot asks
-		// again, since an administrator can list the creator again.
-		r.skip(pass, sched, agentScheduleSkipCreatorUnauthorized, &st.SkipCounts.CreatorUnauthorized)
+		// again, since an administrator can list the creator again or turn
+		// run claims on.
+		if errors.Is(err, ErrScheduleRunClaimsOff) {
+			r.skip(pass, sched, agentScheduleSkipRunClaimsOff, &st.SkipCounts.RunClaimsOff)
+		} else {
+			r.skip(pass, sched, agentScheduleSkipCreatorUnauthorized, &st.SkipCounts.CreatorUnauthorized)
+		}
 		meta.SetStatusCondition(&st.Conditions, metav1.Condition{
 			Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
 			Reason: agentScheduleReasonGatewayRefused, Message: agentScheduleRefusalMessage(err), ObservedGeneration: sched.Generation,
@@ -1122,8 +1134,8 @@ var (
 // it (its provenance), UserLimitExceeded past the cap, and otherwise
 // admitted, which still reads UserSchedulesDeferred: the run's tier
 // is its creator's, resolved by the gateway when it fires, so no tier is
-// checked here, and the gateway takes user submissions only from Track 7's
-// fire path (#5624). The checks before the cap make the schedule fully
+// checked here, and the operator doesn't submit user schedules yet (the
+// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
 // admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
@@ -1174,7 +1186,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the gateway takes them (Track 7, #5624)", nil
+	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)", nil
 }
 
 // creatorWrittenUnder is whether sched's creator provenance names policyUID,

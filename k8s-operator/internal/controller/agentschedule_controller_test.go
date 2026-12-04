@@ -675,6 +675,25 @@ func TestAgentScheduleACreatorUnauthorizedSlotIsCountedNotRetried(t *testing.T) 
 	}
 }
 
+// A user run refused because the gateway mints no run claims is counted on
+// its own, and the Submitted condition says user schedules need run claims
+// on, so a creator whose schedule never fires can see why. The slot is
+// dropped, not retried.
+func TestAgentScheduleARunClaimsOffSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the gateway mints no run claims", ErrScheduleRunClaimsOff)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.RunClaimsOff != 1 || s.Status.SkipCounts.CreatorUnauthorized != 0 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "user schedules need run claims on") {
+		t.Errorf("Submitted = %+v, want False saying user schedules need run claims on", cond)
+	}
+}
+
 // A run that ends with no final delivery yet is asked about once on the pass
 // that settles it, not a second time for its delivery on the same pass: that
 // answer was just read. The next pass asks for the delivery.

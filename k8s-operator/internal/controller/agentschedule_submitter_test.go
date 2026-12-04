@@ -263,6 +263,7 @@ func TestTheSubmitterMapsTheGatewaysAnswers(t *testing.T) {
 		{"unavailable", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "unavailable"}}, ErrScheduleGatewayUnavailable, ""},
 		{"invalid", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "invalid"}}, errTriggerRefused, ""},
 		{"creator unauthorized", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "creator_unauthorized"}}, ErrScheduleCreatorUnauthorized, ""},
+		{"run claims off", triggerSubmitReplyWire{Refused: &triggerRefusalWire{Reason: "run_claims_off"}}, ErrScheduleRunClaimsOff, ""},
 		{"no task id", triggerSubmitReplyWire{}, ErrScheduleGatewayUnavailable, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

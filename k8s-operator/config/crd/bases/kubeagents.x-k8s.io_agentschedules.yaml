@@ -447,6 +447,12 @@ spec:
                         trigger's cap."
                       format: int64
                       type: integer
+                    runClaimsOff:
+                      description: |-
+                        RunClaimsOff: the gateway refused a user schedule's run because it
+                        mints no run claims; user schedules need run claims on.
+                      format: int64
+                      type: integer
                     suspended:
                       description: "Suspended: the schedule was suspended."
                       format: int64
