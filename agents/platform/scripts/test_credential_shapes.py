@@ -463,6 +463,17 @@ class WrappedTokenTest(unittest.TestCase):
                 out, _ = cs.redact_tool_output_counted(f"v: {head}\nRESTxPART\n")
                 self.assertEqual(f"v: {cs.REDACTED}\n", out)
 
+    def test_many_heads_with_no_wrap_are_read_in_linear_time(self) -> None:
+        # Heads with no line break after them, one after another: a pattern
+        # that required the break after the head backtracked through the rest
+        # of the text from each one (several seconds at a tenth of this size).
+        for text in ("xoxb-" * 800_000, "xoxb-AAAAAAAAAAAA-\nB " * 200_000):
+            with self.subTest(text=text[:24]):
+                started = time.monotonic()
+                cs.redact_wrapped_tokens(text)
+                # Under a second on a laptop; the bound leaves room for a loaded runner.
+                self.assertLess(time.monotonic() - started, 4.0)
+
     def test_a_wrapped_token_inside_a_cut_head_goes_whole(self) -> None:
         import credential_proxy
 

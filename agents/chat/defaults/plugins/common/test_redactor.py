@@ -671,6 +671,17 @@ class TestWrappedToken(unittest.TestCase):
         out = AuditRedactor.redact_text(f"v {self.HEAD}\npassword: hunter2-synthetic\n")
         self.assertEqual(f"v {self.MARK}\npassword: {self.MARK}\n", out)
 
+    def test_many_heads_with_no_wrap_are_read_in_linear_time(self):
+        # Heads with no line break after them: a pattern that required the
+        # break after the head backtracked through the rest of the text from
+        # each one.
+        for text in ("sk-proj-AAAA " * 400_000, "xoxb-AAAAAAAAAAAA-\nB " * 200_000):
+            with self.subTest(text=text[:24]):
+                started = time.monotonic()
+                AuditRedactor._redact_wrapped_tokens(text)
+                # Well under a second on a laptop; room left for a loaded runner.
+                self.assertLess(time.monotonic() - started, 4.0)
+
     def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self):
         text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{self.HEAD}\n{self.REST}\n"
         self.assertEqual(f"{self.MARK}\n{self.MARK}\n", AuditRedactor.redact_text(text))

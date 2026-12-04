@@ -306,9 +306,12 @@ class AuditRedactor:
     # a whole token may end there.
     WRAPPED_TOKEN_JOINERS = "-_."
     WRAPPED_TOKEN_ENDS = ")]}>"
-    WRAPPED_TOKEN_PATTERN = re.compile(
-        "("
-        + "|".join(
+    # The head is found by itself and the line after it is read from where
+    # the head ends, so a head with no wrap after it costs no backtracking
+    # into its body: many heads with no line break between them are read
+    # once, as the single-line patterns read them.
+    WRAPPED_TOKEN_HEAD_PATTERN = re.compile(
+        "|".join(
             "(?:" + pattern.pattern + ")"
             for pattern in (
                 GCP_API_KEY_PATTERN,
@@ -322,8 +325,13 @@ class AuditRedactor:
                 AWS_ACCESS_KEY_ID_PATTERN,
             )
         )
-        + r")\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)"
     )
+    WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_.\-]*")
+    # What may follow the rest on its line: blanks then the line's end, or
+    # closing brackets then blanks with no `:` or `=` after them. The
+    # lookahead also refuses a blank or a bracket, so backtracking can't stop
+    # short of a `:`.
+    WRAPPED_TOKEN_REST_END_PATTERN = re.compile(r"[ \t]*(?:[\r\n]|\Z)|[)\]}>]+[ \t]*(?![)\]}> \t:=])")
     # The key name may carry a prefix — `SESSION_KV_API_KEY` and
     # `ANTHROPIC_API_KEY` are the two this repository writes most often, and a
     # bare `\b` before `api_key` matches neither, because `_` is a word
@@ -924,41 +932,37 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
-    def _wrapped_token_redacted(cls, text: str, match: "re.Match[str]") -> bool:
-        """Whether a WRAPPED_TOKEN_PATTERN match is a wrapped token: see the pattern."""
-        head = match.group(1)
-        if not head or head[-1] not in cls.WRAPPED_TOKEN_JOINERS:
-            return False
-        rest = text[match.end():]
-        line_end = rest.lstrip(" \t")
-        if not line_end or line_end[0] in "\r\n":
-            return True
-        if rest[0] not in cls.WRAPPED_TOKEN_ENDS:
-            return False
-        after = rest.lstrip(cls.WRAPPED_TOKEN_ENDS).lstrip(" \t")
-        return not after or after[0] not in ":="
+    def _wrapped_token_end(cls, text: str, head: "re.Match[str]") -> Optional[int]:
+        """Where the wrapped token that `head` starts ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS)."""
+        if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
+            return None
+        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
+        if rest is None or cls.WRAPPED_TOKEN_REST_END_PATTERN.match(text, rest.end()) is None:
+            return None
+        return rest.end()
 
     @classmethod
     def _redact_wrapped_tokens(cls, text: str) -> str:
         """`text` with each wrapped token replaced whole by REDACTED_SECRET_MARKER.
 
         Runs before the single-line token shapes, so none of them takes a
-        wrapped token's head and leaves its rest behind. A match that isn't a
-        wrap is left, and the search resumes at the end of its head, not of
-        the match: the run it read as a continuation may start the next token.
+        wrapped token's head and leaves its rest behind. A head that isn't
+        wrapped is left, and the search resumes at its end: the run after it
+        may start the next token.
         """
         pieces: List[str] = []
         last = position = 0
         while True:
-            match = cls.WRAPPED_TOKEN_PATTERN.search(text, position)
-            if match is None:
+            head = cls.WRAPPED_TOKEN_HEAD_PATTERN.search(text, position)
+            if head is None:
                 break
-            if not cls._wrapped_token_redacted(text, match):
-                position = match.end(1)
+            end = cls._wrapped_token_end(text, head)
+            if end is None:
+                position = max(head.end(), head.start() + 1)
                 continue
-            pieces.append(text[last : match.start()])
+            pieces.append(text[last : head.start()])
             pieces.append(REDACTED_SECRET_MARKER)
-            last = position = match.end()
+            last = position = end
         if not pieces:
             return text
         pieces.append(text[last:])

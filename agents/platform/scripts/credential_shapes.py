@@ -339,49 +339,52 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 # password and the PEM block have forms of their own.
 WRAPPED_TOKEN_JOINERS = "-_."
 WRAPPED_TOKEN_ENDS = ")]}>"
-_WRAPPED_HEADS = tuple(
-    _tool_output_form(pattern).pattern
-    for name, pattern in CREDENTIAL_SHAPES
-    if name not in _TOOL_OUTPUT_OWN_FORMS
+# The head is found by itself and the line after it is read from where the
+# head ends, so a head that isn't followed by a wrap costs no backtracking
+# into its body: a text of many heads with no line break between them is
+# read once, as the single-line shapes read it.
+WRAPPED_TOKEN_HEAD = re.compile(
+    "|".join(
+        "(?:" + _tool_output_form(pattern).pattern + ")"
+        for name, pattern in CREDENTIAL_SHAPES
+        if name not in _TOOL_OUTPUT_OWN_FORMS
+    )
 )
-WRAPPED_TOKEN = re.compile(
-    "(" + "|".join("(?:" + head + ")" for head in _WRAPPED_HEADS) + r")\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)"
-)
+WRAPPED_TOKEN_REST = re.compile(r"\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_.-]*")
+# What may follow the rest on its line: blanks then the line's end, or closing
+# brackets then blanks with no `:` or `=` after them. The lookahead also
+# refuses a blank or a bracket, so backtracking can't stop short of a `:`.
+WRAPPED_TOKEN_REST_END = re.compile(r"[ \t]*(?:[\r\n]|\Z)|[)\]}>]+[ \t]*(?![)\]}> \t:=])")
 
 
-def _wrapped_token_redacted(text: str, match: re.Match[str]) -> bool:
-    """Whether a WRAPPED_TOKEN match is a wrapped token: see WRAPPED_TOKEN."""
-    head = match.group(1)
-    if not head or head[-1] not in WRAPPED_TOKEN_JOINERS:
-        return False
-    rest = text[match.end():]
-    line_end = rest.lstrip(" \t")
-    if not line_end or line_end[0] in "\r\n":
-        return True
-    if rest[0] not in WRAPPED_TOKEN_ENDS:
-        return False
-    after = rest.lstrip(WRAPPED_TOKEN_ENDS).lstrip(" \t")
-    return not after or after[0] not in ":="
+def _wrapped_token_end(text: str, head: re.Match[str]) -> int | None:
+    """Where the wrapped token that `head` starts ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS)."""
+    if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
+    rest = WRAPPED_TOKEN_REST.match(text, head.end())
+    if rest is None or WRAPPED_TOKEN_REST_END.match(text, rest.end()) is None:
+        return None
+    return rest.end()
 
 
 def redact_wrapped_tokens(text: str) -> tuple[str, int]:
-    """Tool output with each wrapped token (WRAPPED_TOKEN) replaced whole by REDACTED, and the count.
+    """Tool output with each wrapped token replaced whole by REDACTED, and the count.
 
-    A match that isn't a wrap leaves its text alone, and the search resumes
-    at the end of its head, not of the match: the run it read as a
-    continuation may start the next token.
+    A head that isn't wrapped leaves its text alone, and the search resumes
+    at its end: the run after it may start the next token.
     """
     parts, last, pos, count = [], 0, 0, 0
     while True:
-        match = WRAPPED_TOKEN.search(text, pos)
-        if match is None:
+        head = WRAPPED_TOKEN_HEAD.search(text, pos)
+        if head is None:
             break
-        if not _wrapped_token_redacted(text, match):
-            pos = match.end(1)
+        end = _wrapped_token_end(text, head)
+        if end is None:
+            pos = max(head.end(), head.start() + 1)
             continue
-        parts.append(text[last:match.start()])
+        parts.append(text[last:head.start()])
         parts.append(REDACTED)
-        last = pos = match.end()
+        last = pos = end
         count += 1
     if not count:
         return text, 0
