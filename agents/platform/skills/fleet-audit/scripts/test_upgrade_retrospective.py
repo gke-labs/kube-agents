@@ -2774,6 +2774,70 @@ class LatestReportTest(unittest.TestCase):
         self.assertIn("report-task-1", report["source"])
         self.assertEqual([{"kind": "one"}], report["guards"])
 
+    def test_a_seed_with_no_report_in_it_is_no_source(self):
+        # Exported from a store with no full report: the seed's report record is empty.
+        store = MemoryRecordStore()
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = ur._record_bytes(
+            {"version": 1, "run_id": "seed", "markdown": "", "index": ur.report_index({})})
+        report = self.profile(store)
+        self.assertEqual((None, ""), (report["source"], report["markdown"]))
+
+    def test_a_twin_with_fields_of_the_wrong_type_reads_them_as_absent(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ('{"sections": 1}', '{"reviews": 1}', '{"sections": {"errors": 5}}', '{"unchanged": "x", "upgrading": [1]}'):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                report = self.shell()
+                self.assertEqual("# the report\n", report["markdown"])
+                self.assertEqual({"errors": 0, "warnings": 0}, report["index"]["counts"])
+
+    def test_a_missing_twin_reads_as_unknown_not_none(self):
+        self.files()
+        (self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json").unlink()
+        report = self.shell()
+        self.assertEqual("# the report\n", report["markdown"])
+        self.assertIsNone(report["guards"])
+        self.assertIsNone(report["generated_at"])
+        self.assertTrue(all(value is None for value in report["index"].values()), report["index"])
+
+    def test_an_unreadable_twin_names_the_file(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.write_bytes(b"\xff\xfe not utf-8")
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+        twin.unlink()
+        twin.symlink_to(self.home / ur.GUARDS_FILENAME)
+        with self.assertRaises(ur.StateUnreadable) as caught:
+            self.shell()
+        self.assertIn(str(twin), str(caught.exception))
+
+    def test_a_fifo_at_the_twins_name_is_refused_not_waited_on(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        twin.unlink()
+        os.mkfifo(twin)
+        result: list = []
+
+        def read():
+            try:
+                self.shell()
+                result.append("read")
+            except ur.StateUnreadable as exc:
+                result.append(exc)
+
+        worker = threading.Thread(target=read, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        if worker.is_alive():
+            # Unblock the hung open before failing, so the test run doesn't hang.
+            with open(twin, "w"):
+                pass
+            self.fail("the reader blocked on a FIFO at the twin's name")
+        self.assertIsInstance(result[0], ur.StateUnreadable)
+
     def test_a_malformed_report_record_is_one_line(self):
         for name, body in (
             ("not an object", b"[]"),
@@ -2802,7 +2866,8 @@ class LatestReportTest(unittest.TestCase):
         self.assertEqual("# the report\n", json.loads(out.getvalue())["markdown"])
 
     def test_it_takes_no_other_flag(self):
-        for extra in (["--full"], ["--export-state"], ["--probe-lock"], ["--cluster", "p/l/c"], ["--ledger", "/x"]):
+        for extra in (["--full"], ["--export-state"], ["--probe-lock"], ["--cluster", "p/l/c"], ["--ledger", "/x"],
+                      ["--scope-network-hosts", "host-project"], ["--project", ""], ["--ledger", ""]):
             with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(ur.EXIT_USAGE, ur.main(["--latest-report", *extra]))
                 self.assertIn("--latest-report takes no other", err.getvalue())

@@ -319,7 +319,7 @@ PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", 
 # What `--export-state` refuses beside it: every flag the lock probe refuses,
 # and the paths and scope it would otherwise ignore, since it always reads the
 # default store, whole (#5619).
-EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope_projects", "scope_unread", "scope_exclude_clusters")
+EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope_projects", "scope_unread", "scope_exclude_clusters", "scope_network_hosts")
 # The reset is the same kind of flag: it archives the store and runs nothing,
 # so a run-mode flag beside it would be ignored silently. --dry-run, --ledger
 # and --guards are its own.
@@ -1830,26 +1830,28 @@ def load_broker_state(state: BrokerState) -> tuple[dict, dict]:
 
 
 def report_index(result: dict) -> dict:
-    """The report JSON's fields its readers read, and none of the per-incident detail."""
-    sections = result.get("sections") or {}
+    """The report JSON's fields its readers read, and none of the per-incident detail.
+
+    A field of the wrong type (a twin read from disk, not the result a run
+    just built) reads as absent, never as a traceback.
+    """
+
+    def rows(value: object) -> list[dict]:
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+    def count(value: object) -> int:
+        return len(value) if isinstance(value, list) else 0
+
+    sections = result.get("sections") if isinstance(result.get("sections"), dict) else {}
     return {
         **{key: result.get(key) for key in REPORT_INDEX_KEYS},
-        "reviews": [
-            {key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS}
-            for review in result.get("reviews") or [] if isinstance(review, dict)
-        ],
+        "reviews": [{key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS} for review in rows(result.get("reviews"))],
         # The clusters the run did not review, and those mid-upgrade (`settling`
         # past the operation, inside the floor): what an on-demand answer says
         # about a cluster the report has no review of.
-        "unchanged": [row.get("cluster") for row in result.get("unchanged") or [] if isinstance(row, dict)],
-        "upgrading": [
-            {"cluster": row.get("cluster"), "settling": bool(row.get("settling"))}
-            for row in result.get("upgrading") or [] if isinstance(row, dict)
-        ],
-        "counts": {
-            "errors": len(sections.get("errors") or []),
-            "warnings": len(sections.get("warnings") or []),
-        },
+        "unchanged": [row.get("cluster") for row in rows(result.get("unchanged"))],
+        "upgrading": [{"cluster": row.get("cluster"), "settling": bool(row.get("settling"))} for row in rows(result.get("upgrading"))],
+        "counts": {"errors": count(sections.get("errors")), "warnings": count(sections.get("warnings"))},
     }
 
 
@@ -1939,13 +1941,21 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
 def _read_no_follow(path: Path) -> str | None:
     """A regular file's text, opened without following a symlink at its name; None when it is absent."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a FIFO planted at the name would otherwise block the
+        # open until a writer came, before the fstat check below could
+        # refuse it, as audit_report_store's reads guard against too.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
-    with os.fdopen(descriptor, encoding="utf-8") as handle:
+    except OSError as exc:
+        raise StateUnreadable(f"{path} can't be read: {exc}. Nothing written.") from None
+    with os.fdopen(descriptor, "rb") as handle:
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise StateUnreadable(f"{path} is not a regular file, so it is not read")
-        return handle.read()
+            raise StateUnreadable(f"{path} is not a regular file, so it is not read. Nothing written.")
+        try:
+            return handle.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise StateUnreadable(f"{path} can't be read: {exc}. Nothing written.") from None
 
 
 def _latest_full_files(reports_dir: Path) -> tuple[str | None, str, dict | None]:
@@ -2026,7 +2036,12 @@ def latest_report(store_dir: Path) -> dict:
     target, markdown, twin = _latest_full_files(reports_dir)
     if not markdown:
         return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
-    twin = twin or {}
+    if twin is None:
+        # The Markdown has no JSON twin beside it (a run that wrote its JSON
+        # with --output elsewhere, or one between its two writes): its index
+        # and guards are unknown, never none.
+        return {"source": str(reports_dir / target), "generated_at": None, "markdown": markdown,
+                "index": {key: None for key in report_index({})}, "guards": None}
     guards = twin.get("guards")
     return {
         "source": str(reports_dir / target),
@@ -2062,6 +2077,9 @@ def _latest_report_record(broker: BrokerState) -> dict:
     stored = record.get("index")
     if not isinstance(stored, dict):
         raise refuse(f"report-{run} carries no index")
+    if not isinstance(record.get("markdown"), str) or not record["markdown"]:
+        # A seed exported from a store with no full report: no report to cite.
+        return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
     # Every key the index has today; one a record predates reads as null.
     index = {key: stored.get(key) for key in report_index({})}
     guards = None
@@ -2071,7 +2089,7 @@ def _latest_report_record(broker: BrokerState) -> dict:
     return {
         "source": LATEST_REPORT_RECORD_SOURCE.format(run=run, stream=broker.stream),
         "generated_at": index.get("generated_at"),
-        "markdown": record.get("markdown") if isinstance(record.get("markdown"), str) else "",
+        "markdown": record["markdown"],
         "index": index,
         "guards": guards,
     }
@@ -6488,13 +6506,15 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     going to proceed. `main` calls it before the lock; `collect` repeats it
     for callers that skip `main`."""
     forced = forced_clusters(args)
-    if getattr(args, "export_state", False) and (
-        getattr(args, "probe_lock", False) or any(getattr(args, flag, None) for flag in EXPORT_EXCLUSIVE)
-    ):
+    def given(flag: str) -> bool:
+        # Given at all, an empty string included: `--project ""` is a flag
+        # these modes would otherwise ignore without a word.
+        return getattr(args, flag, None) not in (None, False)
+
+    if getattr(args, "export_state", False) and (getattr(args, "probe_lock", False) or any(given(f) for f in EXPORT_EXCLUSIVE)):
         raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
     if getattr(args, "latest_report", False) and (
-        getattr(args, "probe_lock", False) or getattr(args, "export_state", False)
-        or any(getattr(args, flag, None) for flag in EXPORT_EXCLUSIVE)
+        getattr(args, "probe_lock", False) or getattr(args, "export_state", False) or any(given(f) for f in EXPORT_EXCLUSIVE)
     ):
         raise argparse.ArgumentTypeError(LATEST_REPORT_WITH_OTHERS_TEXT)
     if getattr(args, "probe_lock", False) and any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
