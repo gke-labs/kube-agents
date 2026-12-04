@@ -2149,6 +2149,65 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{what} spells the reserved artifact name by hand instead of through lib.ArtifactDelegate",
             )
 
+    def test_C_the_gateways_delegation_checks_read_no_script(self) -> None:
+        """A script run fans out through the same checks as a prompt run.
+
+        A script run (an AgentSchedule's `spec.script`) is a trigger run whose
+        task record is shaped like a prompt run's. The gateway takes its
+        delegation on the same path, and no check on it reads the script:
+        not the scope, exclusion, width, rounds, depth, tier or
+        parent-scope rule (#8282). A branch keyed on the script (the trigger
+        run's `Script`, the record's `TriggerRuns`, a script route) would
+        give a script parent a check a prompt parent doesn't get, or skip
+        one it does. The script name stays in the trigger run's grant, where
+        the worker adapter reads it.
+
+        A tripwire, not a proof: it reads the two files the delegation path
+        lives in, with comments stripped, for any mention of a script, the
+        record's trigger runs or the authority's trigger. Neither file names
+        one today. A branch behind a helper elsewhere, under a name that
+        mentions none of them, gets past it; the Go test
+        TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes compares
+        what a script parent's delegation comes to with a prompt parent's.
+        """
+        code = {
+            key: "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
+            for key in ("a2a_gateway_delegation", "a2a_gateway_delegation_chain")
+        }
+        for key, src in code.items():
+            for pattern in (r"(?i)script", r"\bTriggerRuns\b", r"\.Trigger\b"):
+                self.assertIsNone(
+                    re.search(pattern, src),
+                    f"{h.path_of(key).name} reads {pattern!r}: the delegation checks must not tell a script parent from a prompt parent",
+                )
+
+    def test_C_every_profile_parents_child_meets_the_parent_scope_rule(self) -> None:
+        """No child is wider than its parent's target, script parent or not.
+
+        `delegateEntryCheck` runs `profileChildRefusal` on every entry of a
+        profile parent's request, before anything is minted.
+        `profileChildRefusal` refuses a child whose scope `parentScopeHolds`
+        doesn't hold, and `parentScopeHolds` holds only what the parent's
+        scope path-contains (the install-scope parent aside, whose children
+        the install's scope check already bounds). A fan-out from a scheduled
+        run, whether a model turn or a script (#8282), rests on this rule.
+        """
+        entry = h.go_function_body(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
+        self.assertRegex(
+            entry,
+            r"if profileParent \{\s*if rule, notice := g\.profileChildRefusal\(rec, parent, route\); rule != \"\" \{",
+            "delegateEntryCheck no longer runs profileChildRefusal on every profile parent's entry",
+        )
+        chain = h.text("a2a_gateway_delegation_chain")
+        self.assertIn(
+            "if !g.parentScopeHolds(capability.Scope(parent.Scope), route.Scope) {",
+            h.go_function_body(chain, "profileChildRefusal"),
+            "profileChildRefusal no longer refuses a child outside its parent's scope",
+        )
+        holds = h.go_function_body(chain, "parentScopeHolds")
+        self.assertIn("return parent.Contains(child)", holds, "parentScopeHolds no longer holds a child to what its parent's scope contains")
+        self.assertEqual(holds.count("return true"), 1, "parentScopeHolds holds a child in a case besides the install-scope parent")
+
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
 
