@@ -46,6 +46,25 @@ class IdentifierTest(unittest.TestCase):
     def test_replicaset_pod_keeps_workload_name(self):
         self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦POD_1⟧")
 
+    def test_kubelet_pod_namespace_form_keys_as_the_same_pod(self):
+        # Kubelet writes `<pod>_<namespace>(<uid>)`; `_` would defeat `\b`.
+        self.assertEqual(
+            norm("pod/web-7d4b9c8f6d-x2k9p: back-off restarting failed container=api pod=web-7d4b9c8f6d-x2k9p_shop("
+                 "0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)"),
+            "pod/web-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦POD_1⟧_shop(⟦UID_1⟧)",
+        )
+        self.assertEqual(
+            fp(request("in pod web-7d4b9c8f6d-x2k9p_shop(0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+            fp(request("in pod web-5c65f5fdf7-jz8qt_shop(1a2b3c4d-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+        )
+        self.assertEqual(norm("web-7d4b9c8f6d-x2k9p_shop( and web-5c65f5fdf7-jz8qt_shop("),
+                         "web-⟦POD_1⟧_shop( and web-⟦POD_2⟧_shop(")
+
+    def test_pod_shape_joined_by_underscore_without_the_kubelet_parenthesis_stays(self):
+        for text in ("web-7d4b9c8f6d-x2k9p_shop", "web-7d4b9c8f6d-x2k9p_shop ()", "web-7d4b9c8f6d-x2k9p_Shop(",
+                     "web-7d4b9c8f6d-x2k9p_(", "web-7d4b9c8f6d-x2k9p_shop-(", "web-7d4b9c8f6d-x2k9pz_shop("):
+            self.assertEqual(norm(text), text)
+
     def test_word_with_vowels_is_not_a_pod_suffix(self):
         self.assertEqual(norm("kube-proxy-config-server"), "kube-proxy-config-server")
 
@@ -1956,6 +1975,14 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
                                    "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
         self.assertEqual(missing, [])
+
+    def test_answer_swaps_and_restores_a_kubelet_pod_namespace_form(self):
+        recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p is crashlooping"), NOW).mapping
+        stored = recorded.apply_to_answer("Back-off in pod web-7d4b9c8f6d-x2k9p_shop(x)")
+        self.assertEqual(stored, "Back-off in pod web-⟦POD_1⟧_shop(x)")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        replay = normalizer.normalize_request(request("pod web-5c65f5fdf7-jz8qt is crashlooping"), NOW).mapping
+        self.assertEqual(replay.restore(stored), ("Back-off in pod web-5c65f5fdf7-jz8qt_shop(x)", []))
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping
