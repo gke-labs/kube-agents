@@ -288,10 +288,10 @@ func (d *Dispatcher) jobRefused(log *slog.Logger, hk holdKey, err error) {
 	}
 }
 
-// jobAdmitted clears every task's refusal, not only this one's: an admitted
-// Job shows the template and the policy take the operator's Jobs again (the
-// refusals come from a param or the policy, not from a task), and a task
-// still refused records it again on its next pass.
+// jobAdmitted clears every task's refusal, not only this one's, as the
+// single report did before refusals were kept per task: an admitted Job
+// shows the policy takes the operator's Jobs again, and a task still refused
+// (its own profile's param stale, say) records it again on its next pass.
 func (d *Dispatcher) jobAdmitted() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
