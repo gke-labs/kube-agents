@@ -260,8 +260,6 @@ In a thread, when the answer ends by asking which of two to five listed options 
 
 When there is one obvious next step instead, the agent marks it for the presenters, and in a thread it becomes a single button under the answer, such as **upgrade plan for seeded-c**. Clicking it, even on an older answer, sends those words as your reply, exactly as typing them would. Options the answer asks you to choose from take the step's place.
 
-A step too long for a button, or one that carries a redacted value, is written out instead at the end of the answer's detail, `Next step: <the step>` (under **why** when the answer is long). A step that is a word the gateway reads itself, such as `stop`, or that holds a link or a mention, is not shown at all, and neither is one when the answer offers options.
-
 The mark is never shown as text: on Google Chat, outside a thread, with the flag off, and wherever no button can be drawn, you read the answer alone. The one exception is a reply streamed into Slack as it is written, which happens only with the agent's `streaming.enabled` setting on: it keeps the mark as its last line, with no button.
 
 An answer that posts whole, as below, still gets the button under it. The exceptions are a report with options to act on, one too long to draw in one message, and one sent where the Slack adapter sends Slack's own markdown blocks or no rich blocks. An answer posts whole, as before, when:
@@ -437,6 +435,8 @@ On the A2A console the answer posts as a message of its own, and the status line
 A task that fails posts `❌ failed — <why>`, in plain words, or `❌ failed: <text>` when the reason arrived as plain text; one that is cancelled posts `🛑 canceled`, unless you stopped it (see `stop` below); one the executor refuses posts `🚫 the executor rejected the task — <why>`. When the agent needs something from you it posts `❓ <its question>`; your next message in the conversation is the answer. On Google Chat, the gateway rewrites the markdown Chat's text format has no syntax for. A heading becomes a bold line, a rule is dropped, and a bulleted list's marker becomes the one Chat draws a bullet from. A pipe table becomes a monospace block with its columns lined up.
 
 On Google Chat, the agent's answer is one formatted text message. Its first sentence is bold, the rest is detail or an open "why" section with any table as a monospace block, and a next step or its options are buttons under it. The final answer to each ask, and each alert or report the agent posts on its own, ends with 👍 and 👎 buttons after any others ([Answer feedback](#answer-feedback)).
+
+Wherever the gateway lays out the agent's answer (Slack, Google Chat and Microsoft Teams), a next step too long for a button, or one that carries a redacted value, is written out instead at the end of the answer's detail, `Next step: <the step>` (under **why** when the answer is long). A step that is a word the gateway reads itself, such as `stop`, or that holds a link or a mention, is not shown at all, and neither is one when the answer offers options.
 
 A card's progress draws one plan message edited in place. A card's report, the needs-you question, the pull-request message, the fleet-audit card, the first-run report, the findings nudge and the stuck-task report lay out the same way as on Slack. The stuck-task report's [Retry and Drop](#stuck-task-report-buttons) are numbered. Google Chat draws no reactions on your message, since the app's credential cannot add one.
 
