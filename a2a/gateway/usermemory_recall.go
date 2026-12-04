@@ -62,12 +62,8 @@ type memoryRecall struct {
 	scope   usermemory.Scope
 	done    chan struct{}
 	timeout time.Duration
-	// standingRan says the standing-profile query ran; podAtFork and
-	// sessionAtFork are the record's pod and incarnation when it started,
-	// to tell at the join which incarnation the profile went to.
-	standingRan   bool
-	podAtFork     string
-	sessionAtFork string
+	// standingRan says the standing-profile query ran.
+	standingRan bool
 
 	mu       sync.Mutex
 	standing []memory.HindsightRecallResult
@@ -75,6 +71,41 @@ type memoryRecall struct {
 	errs     []error
 	// standingOK says the standing query answered (with notes or none).
 	standingOK bool
+}
+
+// MemoryStandingMark is a turn that carried the standing profile, waiting
+// for that turn's end (SessionRecord.MemoryStandingPending).
+type MemoryStandingMark struct {
+	Task string `json:"task"`
+	For  string `json:"for"`
+}
+
+// memoryStandingKey names an incarnation's standing profile: the
+// incarnation and the scope it was recalled under. A turn under another
+// scope (the same conversation attributed after an unattributed turn, or
+// the reverse) doesn't match, and gets its own profile.
+func memoryStandingKey(session string, scope usermemory.Scope) string {
+	return session + "|" + string(scope.State) + "|" + scope.UserTag
+}
+
+// markMemoryStandingSent records that the submission taskID carried the
+// standing profile for scope to the record's incarnation.
+func (rec *SessionRecord) markMemoryStandingSent(taskID string, scope usermemory.Scope) {
+	rec.MemoryStandingPending = &MemoryStandingMark{Task: taskID, For: memoryStandingKey(rec.BusSession, scope)}
+}
+
+// settleMemoryStanding is the end of taskID, under the chain's root: a
+// completed turn that carried the standing profile leaves it in the
+// worker's history; any other end leaves the next turn to send it again.
+func (rec *SessionRecord) settleMemoryStanding(taskID string, state lib.TaskState) {
+	p := rec.MemoryStandingPending
+	if p == nil || p.Task != taskID {
+		return
+	}
+	if state == lib.StateCompleted {
+		rec.MemoryStandingFor = p.For
+	}
+	rec.MemoryStandingPending = nil
 }
 
 // userMemoryTurn is the classifier's view of a human turn on the session
@@ -110,13 +141,13 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		g.metrics.userMemoryRecalled(recallOutcomeNotRequired)
 		return nil
 	}
-	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: g.cfg.UserMemoryRecallTimeout,
-		podAtFork: rec.PodName, sessionAtFork: rec.BusSession}
-	// The standing profile goes once to each incarnation: the worker keeps
-	// it in its session history after that. A live pod that already has it
-	// is skipped; a turn whose placement then rotates to a fresh
-	// incarnation misses it once, and the next turn sends it.
-	r.standingRan = rec.PodName == "" || rec.MemoryStandingFor != rec.BusSession
+	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: g.cfg.UserMemoryRecallTimeout}
+	// The standing profile goes to an incarnation until a turn carrying it
+	// completes there: the worker keeps it in its session history after
+	// that. A live pod that already has it, under this scope, is skipped; a
+	// turn whose placement then rotates to a fresh incarnation misses it
+	// once, and the next turn sends it.
+	r.standingRan = rec.PodName == "" || rec.MemoryStandingFor != memoryStandingKey(rec.BusSession, scope)
 	query := capAsk(strings.TrimSpace(text))
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.timeout)
 	go func() {
@@ -151,11 +182,11 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 }
 
 // joinUserMemoryRecall waits for the recall up to its deadline and returns
-// the turn's userMemory part, and whether the incarnation the turn lands on
-// (session) now has the standing profile. The part is always there when the
+// the turn's userMemory part, and whether it carries the standing profile.
+// The part is always there when the
 // recall ran: unreachable when it failed or ran out of time, so the model
 // can tell "memory is down" from "nothing matched".
-func (g *Gateway) joinUserMemoryRecall(r *memoryRecall, session string) (part lib.Part, standingSent bool, ok bool) {
+func (g *Gateway) joinUserMemoryRecall(r *memoryRecall) (part lib.Part, standingSent bool, ok bool) {
 	if r == nil {
 		return lib.Part{}, false, false
 	}
@@ -191,12 +222,9 @@ func (g *Gateway) joinUserMemoryRecall(r *memoryRecall, session string) (part li
 		g.log.Error("user memory part refused", "err", err)
 		return lib.Part{}, false, false
 	}
-	// The profile went to this incarnation when its query answered and the
-	// turn lands where the fork expected: on a fresh pod (none at the
-	// fork), or on the same live incarnation. A turn that rotated off a
-	// live pod sent the old one's view and leaves the next turn to send it.
-	standingSent = r.standingRan && standingOK && (r.podAtFork == "" || r.sessionAtFork == session)
-	return part, standingSent, true
+	// The profile is the person's, not an incarnation's: whichever
+	// incarnation the turn lands on gets it when its query answered.
+	return part, r.standingRan && standingOK, true
 }
 
 // buildUserMemory turns the two queries' results into the part. Items are

@@ -16,10 +16,11 @@ import (
 // turn may read and recalls it; the envelope carries the notes. Here they
 // become a read-only core-agent memory backend, preloaded at turn start, so
 // core-agent puts its own fenced, data-not-instructions block on the user
-// message (never the system prompt, whose cache stays put) and the model
-// gets the native recall_memory tool over the same notes. The harness has
-// no path to the memory service itself: what the envelope holds is all a
-// turn can recall.
+// message (never the system prompt, whose cache stays put). No memory tool
+// is offered: a search could only return the notes already in that block,
+// and the harness grant permits no memory tool. The harness has no path to
+// the memory service itself: what the envelope holds is all a turn can
+// recall.
 
 const (
 	// userMemoryNamespace and userMemoryPool name the one mount the notes
@@ -99,8 +100,9 @@ func userMemoryOptions(um *lib.UserMemory) ([]agent.Option, string, error) {
 	return []agent.Option{agent.WithMemory(router, agent.MemorySettings{
 		Preload:     agent.MemoryPreloadTurnStart,
 		PreloadTopK: topK,
-		// The model may search these notes, never write or drop one here.
-		DisabledTools: []string{memtools.PersistToolName, memtools.ForgetToolName},
+		// The notes are all in the preloaded block: nothing to search,
+		// and nothing to write or drop here.
+		DisabledTools: []string{memtools.RecallToolName, memtools.PersistToolName, memtools.ForgetToolName},
 	})}, "", nil
 }
 

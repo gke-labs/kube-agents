@@ -78,8 +78,8 @@ func foundUserMemory() *lib.UserMemory {
 
 // The recalled notes reach the model in core-agent's memory block on the
 // user message, ahead of the person's text, each saying whose it is and
-// when it was saved; never in the system instruction. The model can search
-// them, never write or drop one.
+// when it was saved; never in the system instruction. No memory tool is
+// offered: the block already holds every note, and the grant permits none.
 func TestRecalledNotesArePreloadedOntoTheUserMessage(t *testing.T) {
 	m := &requestModel{}
 	withModel(t, m)
@@ -108,11 +108,10 @@ func TestRecalledNotesArePreloadedOntoTheUserMessage(t *testing.T) {
 		}
 		return false
 	}
-	if !has(memtools.RecallToolName) {
-		t.Errorf("tools %v: want %s over the turn's notes", m.tools, memtools.RecallToolName)
-	}
-	if has(memtools.PersistToolName) || has(memtools.ForgetToolName) {
-		t.Errorf("tools %v: a turn's notes are read-only here", m.tools)
+	for _, name := range []string{memtools.RecallToolName, memtools.PersistToolName, memtools.ForgetToolName} {
+		if has(name) {
+			t.Errorf("tools %v: %s offered; the grant would refuse every call to it", m.tools, name)
+		}
 	}
 }
 

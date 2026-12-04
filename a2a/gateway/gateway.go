@@ -3227,6 +3227,7 @@ func (g *Gateway) observeTaskStarted(conversation, taskID string) {
 // the task its turn started, without reading TASKS.
 func (g *Gateway) observeTaskTerminal(rec *SessionRecord, taskID string, state lib.TaskState, source TerminalSource, reason string) {
 	g.metrics.taskTerminal(state, source)
+	rec.settleMemoryStanding(taskID, state)
 	// The task's pod is idle now, so the cap can evict it, or it is
 	// exiting: a slot for the session-cap line, maybe.
 	if g.spawner != nil {
@@ -3964,7 +3965,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// ahead with the status unreachable.
 	memoryStandingSent := false
 	if ts.Recall != nil && ts.Route == nil && ts.Role == "" && ownSession {
-		if part, standing, ok := g.joinUserMemoryRecall(ts.Recall, rec.BusSession); ok {
+		if part, standing, ok := g.joinUserMemoryRecall(ts.Recall); ok {
 			extra = append(extra, part)
 			memoryStandingSent = standing
 		}
@@ -4194,10 +4195,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.observeTaskAccepted(rec.Key, taskID)
 	}
 
-	// The submission carrying the standing memory profile is on the bus, so
-	// this incarnation has it; the record is written by the caller.
+	// The submission carrying the standing memory profile is on the bus; the
+	// incarnation keeps it once this turn completes (settleMemoryStanding).
+	// The record is written by the caller.
 	if memoryStandingSent {
-		rec.MemoryStandingFor = rec.BusSession
+		rec.markMemoryStandingSent(taskID, ts.Recall.scope)
 	}
 
 	// Session-addressed routes get an incarnation; fixed addressees (the

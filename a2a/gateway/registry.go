@@ -142,11 +142,17 @@ type SessionRecord struct {
 	// place of a spawn. The turn's own: never stored, since the record's
 	// PodName and the claim index are what persist.
 	warmClaim string
-	// MemoryStandingFor is the incarnation (BusSession) that was sent the
-	// person's standing memory profile (usermemory_recall.go), so a live pod
-	// gets it once. An older gateway ignores it, and a newer one reading a
-	// record without it sends the profile once more.
-	MemoryStandingFor string `json:"memoryStandingFor,omitempty"`
+	// MemoryStandingFor says which incarnation holds the person's standing
+	// memory profile, and under which scope (memoryStandingKey,
+	// usermemory_recall.go), so a live pod is sent it once.
+	// MemoryStandingPending is the turn that carried it, until that turn
+	// ends: only a completed turn stays in the worker's history, so only a
+	// completed end moves the key into MemoryStandingFor, and any other end
+	// leaves the next turn to send the profile again. An older gateway
+	// ignores both, and a newer one reading a record without them sends the
+	// profile once more.
+	MemoryStandingFor     string              `json:"memoryStandingFor,omitempty"`
+	MemoryStandingPending *MemoryStandingMark `json:"memoryStandingPending,omitempty"`
 	// LastTaskActivity is when a task last started or, from an executor's
 	// terminal, ended in this session. It is what the Slack adapter's
 	// session-thread rule bounds on (Gateway.hasSession), separately from

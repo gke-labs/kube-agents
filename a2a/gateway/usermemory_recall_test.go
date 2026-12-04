@@ -261,55 +261,189 @@ func TestRecallStaysOffWithoutTheFlagOrHindsight(t *testing.T) {
 	}
 }
 
-// The standing profile goes once to a live incarnation: a turn on a pod
-// that already has it runs the topical recall alone, and a turn on a pod
-// that doesn't runs both and marks the pod as having it.
-func TestTheStandingProfileGoesOncePerIncarnation(t *testing.T) {
+// sessionSubmissions are the task submissions on addressee's subject, oldest
+// first, once there are n of them.
+func sessionSubmissions(t *testing.T, r *rig, addressee string, n int) []*lib.Envelope {
+	t.Helper()
+	var got []*lib.Envelope
+	waitFor(t, "task submissions on "+addressee, func() bool {
+		got = got[:0]
+		for _, e := range inSubjectEnvelopes(t, r.url, addressee) {
+			if e.Kind == lib.KindMessage {
+				got = append(got, e)
+			}
+		}
+		return len(got) >= n
+	})
+	return got
+}
+
+func standingRecalls(f *fakeHindsight) int {
+	n := 0
+	for _, c := range f.calls() {
+		if c.Query == userMemoryStandingQuery {
+			n++
+		}
+	}
+	return n
+}
+
+// The standing profile goes to a live incarnation until a turn carrying it
+// completes there: the worker keeps only completed turns in its history, so
+// a turn that failed or was stopped leaves the next turn to send it again.
+func TestTheStandingProfileStaysOnlyOnceATurnCarryingItCompletes(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name         string
-		standingFor  string
-		wantStanding int
+		end          lib.TaskState
+		wantStanding int // standing recalls over both turns
 	}{
-		{"a pod that has it", "chat-heron-mem", 0},
-		{"a pod that doesn't", "", 1},
-		{"a pod after another incarnation had it", "chat-older", 1},
+		{lib.StateCompleted, 1},
+		{lib.StateFailed, 2},
+		{lib.StateCanceled, 2},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(string(tc.end), func(t *testing.T) {
 			t.Parallel()
 			f := newFakeHindsight(t)
 			r, spawn := memoryRig(t, f, 2*time.Second, func(c *Config) { c.SessionReuse = true })
 			ctx := context.Background()
 			pod := "chat-heron-mem"
 			rec := &SessionRecord{Key: "discord:dm-reuse", ContextID: "ctx-mem", Kind: "dm",
-				Addressee: pod, BusSession: pod, PodName: pod, PodReuse: true, SessionRouted: true, Profile: "chat",
-				MemoryStandingFor: tc.standingFor}
+				Addressee: pod, BusSession: pod, PodName: pod, PodReuse: true, SessionRouted: true, Profile: "chat"}
 			if err := r.g.reg.Put(ctx, rec); err != nil {
 				t.Fatal(err)
 			}
 			spawn.setReusable(pod)
+
 			r.adapter.inbox <- InboundMessage{Conversation: rec.Key, Kind: "dm", AuthorID: "1001", MessageID: "m-1", Text: "how is prod?"}
-			origin := r.awaitTask(t, pod)
-			if n := len(spawn.calls()); n != 0 {
-				t.Fatalf("the turn spawned %d pods; it should reuse %s", n, pod)
+			first := sessionSubmissions(t, r, pod, 1)[0]
+			if standingRecalls(f) != 1 {
+				t.Fatalf("standing recalls = %d on a pod without the profile, want 1", standingRecalls(f))
 			}
-			if _, found := userMemoryOf(t, origin); !found {
-				t.Fatal("no userMemory part")
-			}
-			standing := 0
-			for _, c := range f.calls() {
-				if c.Query == userMemoryStandingQuery {
-					standing++
-				}
-			}
-			if standing != tc.wantStanding {
-				t.Fatalf("standing recalls = %d, want %d", standing, tc.wantStanding)
-			}
-			waitFor(t, "the record marks the pod", func() bool {
+			var pending *MemoryStandingMark
+			waitFor(t, "the turn is marked as carrying the profile", func() bool {
 				got, err := r.g.reg.Get(ctx, rec.Key)
-				return err == nil && got.MemoryStandingFor == pod
+				if err == nil && got.MemoryStandingPending != nil {
+					pending = got.MemoryStandingPending
+				}
+				return pending != nil
 			})
+			if pending.Task != first.TaskID || !strings.HasPrefix(pending.For, pod+"|") {
+				t.Fatalf("pending mark = %+v, want task %s on %s", pending, first.TaskID, pod)
+			}
+			if got, _ := r.g.reg.Get(ctx, rec.Key); got.MemoryStandingFor != "" {
+				t.Fatalf("the pod is marked as holding the profile before the turn ended: %q", got.MemoryStandingFor)
+			}
+
+			if err := r.execFor(t, first, pod).PublishStatus(ctx, tc.end, true); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the end settles the mark", func() bool {
+				got, err := r.g.reg.Get(ctx, rec.Key)
+				return err == nil && got.MemoryStandingPending == nil && got.ActiveTask == nil
+			})
+			got, _ := r.g.reg.Get(ctx, rec.Key)
+			if want := map[bool]string{true: pending.For, false: ""}[tc.end == lib.StateCompleted]; got.MemoryStandingFor != want {
+				t.Fatalf("after a %s end MemoryStandingFor = %q, want %q", tc.end, got.MemoryStandingFor, want)
+			}
+
+			r.adapter.inbox <- InboundMessage{Conversation: rec.Key, Kind: "dm", AuthorID: "1001", MessageID: "m-2", Text: "and staging?"}
+			sessionSubmissions(t, r, pod, 2)
+			if n := len(spawn.calls()); n != 0 {
+				t.Fatalf("the turns spawned %d pods; they should reuse %s", n, pod)
+			}
+			if got := standingRecalls(f); got != tc.wantStanding {
+				t.Fatalf("standing recalls = %d, want %d", got, tc.wantStanding)
+			}
 		})
+	}
+}
+
+// fnRecaller answers each query from fn.
+type fnRecaller func(memory.RecallQuery) ([]memory.HindsightRecallResult, error)
+
+func (f fnRecaller) RecallScoped(_ context.Context, _ string, q memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+	return f(q)
+}
+
+func dmAuthority() (Authority, TaskRequester) {
+	return Authority{
+			Requester: AuthorityRequester{Principal: "hmac:0123456789abcdef0123456789abcdef", Backend: "discord", VerifiedBy: "discord-principal-map"},
+			Audience:  AuthorityAudience{Conversation: "discord:dm-1", Kind: "dm"},
+		},
+		TaskRequester{Backend: "discord", Subject: "s"}
+}
+
+// The mark names the scope as well as the incarnation: a pod that was sent
+// a shared-only profile (an unattributed turn) still gets the person's own
+// once a turn is attributed, and a pod holding it under this scope doesn't.
+func TestTheStandingMarkIsPerScope(t *testing.T) {
+	authority, requester := dmAuthority()
+	personal := usermemory.Classify(userMemoryTurn(authority, requester))
+	if !personal.Personal() {
+		t.Fatalf("scope %+v: want an attributed DM", personal)
+	}
+	shared := usermemory.Scope{State: usermemory.StateUnattributable, Reason: usermemory.ReasonNoPerson}
+	g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.DiscardHandler),
+		userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}
+	for _, tc := range []struct {
+		name        string
+		standingFor string
+		want        bool
+	}{
+		{"held under this scope", memoryStandingKey("p", personal), false},
+		{"held under the shared scope", memoryStandingKey("p", shared), true},
+		{"held by another incarnation", memoryStandingKey("q", personal), true},
+		{"not held", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := g.startUserMemoryRecall(context.Background(), &SessionRecord{PodName: "p", BusSession: "p", MemoryStandingFor: tc.standingFor}, authority, requester, "q")
+			if r.standingRan != tc.want {
+				t.Fatalf("standing query ran = %v, want %v", r.standingRan, tc.want)
+			}
+			<-r.done
+		})
+	}
+}
+
+// A standing query that failed sends nothing to hold: the turn still goes
+// with its topical notes, and isn't marked as carrying the profile.
+func TestAFailedStandingQueryIsNotMarkedSent(t *testing.T) {
+	authority, requester := dmAuthority()
+	tag := usermemory.Classify(userMemoryTurn(authority, requester)).UserTag
+	g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.DiscardHandler),
+		userMemory: fnRecaller(func(q memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+			if q.Query == userMemoryStandingQuery {
+				return nil, errors.New("boom")
+			}
+			return []memory.HindsightRecallResult{{ID: "t1", Text: "Prod is in us-east4.", Tags: []string{tag}}}, nil
+		})}
+	r := g.startUserMemoryRecall(context.Background(), &SessionRecord{}, authority, requester, "how is prod?")
+	part, standingSent, ok := g.joinUserMemoryRecall(r)
+	if !ok || standingSent {
+		t.Fatalf("ok %v standingSent %v: want a part, not marked sent", ok, standingSent)
+	}
+	if um, _, _ := lib.UserMemoryOf([]lib.Part{part}); um.Status != lib.UserMemoryFound || len(um.Items) != 1 {
+		t.Fatalf("part = %+v: want the topical note", um)
+	}
+}
+
+// Only the end of the turn that carried the profile settles the mark.
+func TestSettleMemoryStanding(t *testing.T) {
+	for _, tc := range []struct {
+		task          string
+		state         lib.TaskState
+		wantFor       string
+		wantPendingOK bool
+	}{
+		{"t1", lib.StateCompleted, "p|attributed|user:x", false},
+		{"t1", lib.StateFailed, "", false},
+		{"t2", lib.StateCompleted, "", true},
+	} {
+		rec := &SessionRecord{MemoryStandingPending: &MemoryStandingMark{Task: "t1", For: "p|attributed|user:x"}}
+		rec.settleMemoryStanding(tc.task, tc.state)
+		if rec.MemoryStandingFor != tc.wantFor || (rec.MemoryStandingPending != nil) != tc.wantPendingOK {
+			t.Errorf("%s %s: for %q pending %+v", tc.task, tc.state, rec.MemoryStandingFor, rec.MemoryStandingPending)
+		}
 	}
 }
 
@@ -406,7 +540,7 @@ func TestAFailedRecallLogsNoErrorText(t *testing.T) {
 	if r == nil {
 		t.Fatal("no recall started for an attributed turn")
 	}
-	part, _, ok := g.joinUserMemoryRecall(r, "")
+	part, _, ok := g.joinUserMemoryRecall(r)
 	if !ok {
 		t.Fatal("no part")
 	}
