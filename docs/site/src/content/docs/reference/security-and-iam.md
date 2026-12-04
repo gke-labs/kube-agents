@@ -262,6 +262,17 @@ Inside `forges`, it keeps each existing forge's host, port, scheme, provider, `c
 
 While the declaration has a forge the operator refuses in a way that could move that host, the console may not change `forges` at all until an administrator fixes it. The same holds while GitHub forges name two different CA bundles, because the broker trusts the first one's for that host. Adding a repository on a forge with a credential still widens the paths that forge's token may reach.
 
+### The admission policy on the operator's RBAC writes
+
+The operator's ClusterRole lets it create, update, patch and delete ClusterRoles and ClusterRoleBindings, and its Role does the same for Roles and RoleBindings in the install and profile namespaces. It needs them for each `PlatformAgent`'s RBAC, whose names derive from the agent, so `resourceNames` can't pin them. The API server's escalation check stops the operator from granting a permission it doesn't hold, but not from changing or removing RBAC objects it didn't create. Another `ValidatingAdmissionPolicy`, `kube-agents-operator-rbac`, holds the operator's ServiceAccount to its own objects:
+
+- A Role, RoleBinding, ClusterRole or ClusterRoleBinding it creates or updates carries its `app.kubernetes.io/managed-by: platformagent-controller` label.
+- One it updates or deletes was already its own: a `kubeagents:` name, or that label.
+- A binding it writes refers to the role of its own name, or to `system:auth-delegator` (the A2A callout's TokenReview binding), and names ServiceAccounts only.
+- A ClusterRole it writes neither aggregates other roles nor carries an `aggregate-to-*` label, which would merge its rules into a role it doesn't manage, such as `view`.
+
+It doesn't limit what a role grants (the escalation check does) or which ServiceAccount a binding names. The operator holds no write access to admission policies, so it can't change this one. The source is [`k8s-operator/config/admission/operator-rbac-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/operator-rbac-policy.yaml). The chart installs it on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies it by hand ([INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md)).
+
 ### The operator controller is a separate identity
 
 Everything above describes the _agent_. The controller-manager that reconciles `PlatformAgent` CRs runs under its own KSA: `kubeagents-controller` on a kustomize install, `<release>-operator-sa` on a Helm install. Its permissions are the `+kubebuilder:rbac` markers in the controller. `make manifests` renders them into [`k8s-operator/config/rbac/role.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/rbac/role.yaml) as two objects, which the chart copies: a ClusterRole, and a Role (`kubeagents-manager-role` under kustomize, `<release>-operator-namespaced-role` under Helm) bound in the install namespace and in the profile namespace (`<install namespace>-profiles`). Each marker carries the reason its rule exists; this section gives the same reasons in prose.

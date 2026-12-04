@@ -219,6 +219,17 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
 			}))
 		},
+		"a ClusterRole aggregated into view": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"rbac.authorization.k8s.io/aggregate-to-view": "true"}
+			return r.applyManaged(ctx, agent, role)
+		},
+		"a ClusterRole that aggregates others": func() error {
+			role := buildMinimalPlatformRole(agent)
+			role.Name = "kubeagents:aggregating:" + agent.Namespace + ":" + agent.Name
+			role.AggregationRule = &rbacv1.AggregationRule{ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{"rbac.authorization.k8s.io/aggregate-to-admin": "true"}}}}
+			return r.applyManaged(ctx, agent, role)
+		},
 		"a binding naming a Group": func() error {
 			b := buildA2AGatewayRoleBinding(agent)
 			b.Name = b.RoleRef.Name

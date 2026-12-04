@@ -1213,6 +1213,7 @@ kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
+kubectl apply -f config/admission/operator-rbac-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.

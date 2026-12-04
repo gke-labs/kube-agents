@@ -26,6 +26,10 @@
 #      renders does), or to the built-in system:auth-delegator ClusterRole (the A2A callout's
 #      TokenReview binding).
 #   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
+#   5. A created or updated ClusterRole carries no `rbac.authorization.k8s.io/aggregate-to-*` label
+#      and no aggregationRule. Aggregation would merge its rules into a role the operator does not
+#      manage (`view`, `edit`, `admin` and any other aggregating role), or pull another role's rules
+#      into one it does, past checks 2 and 3. No role the operator renders aggregates.
 #
 # What it does not check: what a role grants (the escalation check bounds that to what the operator
 # holds), or which ServiceAccount a binding names.
@@ -87,6 +91,13 @@ spec:
         request.operation == 'DELETE' || !variables.isBinding || !has(object.subjects) ||
         object.subjects.all(s, s.kind == 'ServiceAccount')
       message: "a binding the operator writes may name ServiceAccounts only"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || request.resource.resource != 'clusterroles' ||
+        (!has(object.aggregationRule) &&
+          (!has(object.metadata.labels) ||
+            !object.metadata.labels.exists(k, k.startsWith('rbac.authorization.k8s.io/aggregate-to-'))))
+      message: "a ClusterRole the operator writes may not aggregate, or be aggregated into another role"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
