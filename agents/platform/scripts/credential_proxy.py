@@ -3754,8 +3754,9 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # pod. The shell reads every stream and writes only the install's publish
     # key (no_forge%2Flocal when it has none) or a registered repository's key,
     # as it writes today's file store directly; a profile worker reads with a
-    # profile on the reports allowlist and writes only the stream its builtin
-    # schedule's trigger binds, to the publish key (report_read_permitted,
+    # profile on the reports allowlist, or, with the allowlist set, only the
+    # stream its builtin schedule's trigger binds (#5622), and writes only that
+    # stream, to the publish key (report_read_permitted,
     # report_write_permitted). The A2A gateway's report reader (#5618, the
     # a2a-reports role) reads one finished report, latest or one run, on the
     # publish key alone, which it names as REPORT_A2A_PUBLISH_KEY and the
@@ -4212,6 +4213,29 @@ def _report_profile_permitted(profile: Any, allowlist: frozenset[str]) -> bool:
     return isinstance(profile, str) and bool(profile) and profile in allowlist
 
 
+# What a profile task's profile lets it reach of the store (_report_profile_reach).
+REPORT_REACH_ALL = "all"
+REPORT_REACH_OWN_STREAM = "own-stream"
+REPORT_REACH_NONE = "none"
+
+
+def _report_profile_reach(profile: Any, allowlist: frozenset[str]) -> str:
+    """How much of the store a profile task may reach, before its trigger is asked.
+
+    A profile in ``allowlist`` reaches every stream (REPORT_REACH_ALL). With
+    the allowlist set, any other profile reaches only its own schedule's
+    stream (REPORT_REACH_OWN_STREAM, #5622). With it unset or empty, no
+    profile task reaches the store, as before the own-stream rule: an install
+    that left it unset doesn't gain store access on upgrade. A profile that
+    isn't a non-empty string reaches nothing.
+    """
+    if _report_profile_permitted(profile, allowlist):
+        return REPORT_REACH_ALL
+    if allowlist and isinstance(profile, str) and profile:
+        return REPORT_REACH_OWN_STREAM
+    return REPORT_REACH_NONE
+
+
 def report_route_kind(path: str) -> str | None:
     """Which store route ``path`` is (REPORT_ROUTE_*), or None for any other shape.
 
@@ -4300,14 +4324,15 @@ def report_read_permitted(
     - A profile caller reads every stream with a task credential whose profile
       is in ``allowlist`` (REPORT_PROFILES_ENV); ``profile`` is that
       credential's, None when the caller presented none.
-    - A profile caller outside ``allowlist`` reads only its own schedule's
-      stream (#5622): its credential's ``trigger`` passes
+    - With ``allowlist`` set, a profile caller outside it reads only its own
+      schedule's stream (#5622): its credential's ``trigger`` passes
       report_schedule_stream_refusal for ``audit_id`` (the route's stream),
       ``route`` is one of that stream's routes, never REPORT_ROUTE_LIST, and
       ``key`` is the install's publish key, which ``install_key`` returns
       (report_install_store_keys' first; it is asked only here, and its
       ReportStoreUnavailable is the caller's to answer). With no trigger it is
-      refused as before, RULE_REPORT_PROFILE.
+      refused as before, RULE_REPORT_PROFILE. With ``allowlist`` unset or
+      empty, no profile caller reads (_report_profile_reach).
     - The a2a-reports role reads what report_a2a_reports_read_permitted allows
       of ``route`` and ``key``; left at their defaults, nothing.
     - Every other role is refused.
@@ -4317,8 +4342,11 @@ def report_read_permitted(
     if role == CALLER_ROLE_PROFILE:
         if profile is None:
             return RULE_REPORT_NO_TASK
-        if not _report_profile_permitted(profile, allowlist):
+        reach = _report_profile_reach(profile, allowlist)
+        if reach == REPORT_REACH_OWN_STREAM:
             return report_own_stream_read_refusal(route, key, trigger, audit_id, install_key)
+        if reach != REPORT_REACH_ALL:
+            return RULE_REPORT_PROFILE
         return None
     if role == CALLER_ROLE_A2A_REPORTS:
         return report_a2a_reports_read_permitted(route, key)
@@ -4380,10 +4408,11 @@ def report_write_permitted(
     - A profile caller needs all of: a task credential; a trigger of origin
       builtin, named ``schedule/<stream>``, whose stream is ``audit_id`` (so
       only that schedule's grant writes that audit's baseline,
-      report_schedule_stream_refusal); and the install's key. A profile in
-      ``allowlist`` needs nothing more. One outside it needs nothing more
-      either (#5622: a scheduled task writes its own stream), but with no
-      trigger it is refused as before, RULE_REPORT_PROFILE.
+      report_schedule_stream_refusal); and the install's key; and a profile
+      _report_profile_reach lets reach the store: one in ``allowlist``, or,
+      with the allowlist set, any other (#5622: a scheduled task writes its
+      own stream). With no trigger outside the allowlist, or the allowlist
+      unset or empty, it is refused as before, RULE_REPORT_PROFILE.
     - The a2a-reports role (the A2A gateway's report reader, #5618) writes nothing.
     - Every other role is refused.
     """
@@ -4396,7 +4425,8 @@ def report_write_permitted(
     else:
         if profile is None:
             return RULE_REPORT_NO_TASK
-        if trigger is None and not _report_profile_permitted(profile, allowlist):
+        reach = _report_profile_reach(profile, allowlist)
+        if reach == REPORT_REACH_NONE or (reach == REPORT_REACH_OWN_STREAM and trigger is None):
             return RULE_REPORT_PROFILE
         rule = report_schedule_stream_refusal(trigger, audit_id)
         if rule is not None:
@@ -19402,8 +19432,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         After authentication, the role table, the drain and the exec pod. In
         order: the path must be one of REPORT_CREDENTIAL_ROUTES whole (else
         404); the caller must pass report_read_permitted or
-        report_write_permitted (else 403 with the rule); the store must be
-        configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
+        report_write_permitted (else 403 with the rule, or 503
+        GITOPS_REPO_UNAVAILABLE when the install's repositories a write, or a
+        read under the own-stream rule, is checked against can't be read); the
+        store must be configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
         413). Only then is anything sent to the listener, whose status and body
         come back. Nothing is relayed on any refusal.
         """

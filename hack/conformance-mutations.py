@@ -514,8 +514,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not _report_profile_permitted(profile, allowlist):\n            return report_own_stream_read_refusal(",
-         "        if False:\n            return report_own_stream_read_refusal("),
+        ("    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_OWN_STREAM\n",
+         "    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_ALL\n"),
         "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
@@ -571,8 +571,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-own-stream-no-trigger-write",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if trigger is None and not _report_profile_permitted(profile, allowlist):\n            return RULE_REPORT_PROFILE\n",
-         ""),
+        (" or (reach == REPORT_REACH_OWN_STREAM and trigger is None)", ""),
         "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
         "drop the profile check on writes, since the trigger check follows -- "
         "the refusal then names a missing trigger, not the profile",
@@ -580,11 +579,29 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-own-stream-allowlist-narrowed",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not _report_profile_permitted(profile, allowlist):\n            return report_own_stream_read_refusal(route, key, trigger, audit_id, install_key)\n        return None\n",
-         "        return report_own_stream_read_refusal(route, key, trigger, audit_id, install_key)\n"),
+        ("    if _report_profile_permitted(profile, allowlist):\n        return REPORT_REACH_ALL\n    if allowlist",
+         "    if allowlist"),
         "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
         "hold every profile to its own stream, the allowlist included -- "
         "fleet-audit's report_status then loses the cross-stream reads it runs on",
+    ),
+    Mutation(
+        "A3-report-own-stream-empty-allowlist-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if isinstance(profile, str) and profile:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "admit the own-stream rule with the allowlist unset too, since it asks "
+        "no allowlist -- an install that left the store off gains it on upgrade",
+    ),
+    Mutation(
+        "A3-report-own-stream-any-profile-shape",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if allowlist:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "take any profile claim outside the allowlist as a profile, since the "
+        "verifier checks its shape -- until a verifier change passes a list",
     ),
     Mutation(
         "A3-report-own-stream-handler-no-trigger",
