@@ -755,11 +755,13 @@ func (r *PlatformAgentReconciler) actOnA2ABusReload(ctx context.Context, agent *
 	return nil
 }
 
-// a2aBusVarz is what a reload reads from one server's /varz.
+// a2aBusVarz is what a reload, and the TASKS raise gate (tasksRaiseGate),
+// read from one server's /varz.
 type a2aBusVarz struct {
-	Name   string `json:"server_name"`
-	Start  string `json:"start"`
-	Loaded string `json:"config_load_time"`
+	Name    string `json:"server_name"`
+	Start   string `json:"start"`
+	Loaded  string `json:"config_load_time"`
+	Version string `json:"version"`
 }
 
 // a2aBusVarz reads one bus server's /varz by its pod IP: a Service answers
