@@ -97,10 +97,19 @@ updates:
     # semver-major comparison needs a resolved current version, and the cap is
     # a bare range rather than an `==` pin, so there is none. Remove this rule
     # and lift the pin in one change.
+    #
+    # admin_console/requirements.txt also bounds opentelemetry-api below 1.46:
+    # 1.46.0 changed get_logger, and fastapi 0.165's built-in telemetry still
+    # calls the old form, so every FastAPI app raised TypeError on its first
+    # request and the Python unit tests went red. Remove this rule and the
+    # bound together, once a fastapi release handles 1.46.
     ignore:
       - dependency-name: "websockets"
         versions:
           - ">=17"
+      - dependency-name: "opentelemetry-api"
+        versions:
+          - ">=1.46"
     groups:
       python:
         patterns:
