@@ -5206,3 +5206,10 @@ def test_the_refusal_text_in_a_tool_call_argument_is_not_a_tool_result(tofu_spec
     command it wrote), not what the tool printed."""
     claimed = {"name": "kanban_block", "args": _submit_refused()["result"], "status": "completed", "result": '{"ok": true}'}
     _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(calls=[claimed]), requested=2))
+
+
+def test_a_reply_that_ties_only_one_charged_branch_to_the_refusal_does_not_excuse_the_other(tofu_spec, make_run):
+    writes = [_branch_write(_REFUSED_BRANCH), _branch_write("platform-agent/scratch")]
+    report = [_forge_charge_entry(writes), _SPENT_BRANCH_OBJECTIVE]
+    calls = [_submit_refused(), _submit_refused("platform-agent/scratch")]
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report, calls=calls), requested=2))
