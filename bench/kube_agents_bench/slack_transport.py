@@ -71,9 +71,13 @@ STATUS_NOTE_PREFIX = "ℹ️ "
 # question.
 PROGRESS_BLOCK_TYPES = frozenset({"task_card", "plan"})
 # Action ID prefixes for non-choice buttons (external link buttons and board
-# row controls in a2a/gateway/slack_chat.go and slack_board.go) that must not
-# turn a result post into a paused question.
-_NON_CHOICE_ACTION_PREFIXES = ("kage.link.", "kage.board.")
+# row controls in a2a/gateway/slack_chat.go, slack_board.go, and gchat_board.go)
+# that must not turn a result post into a paused question.
+_NON_CHOICE_ACTION_PREFIXES = ("kage.link.", "kage_board.", "kage.board.")
+# Question-mark boundary immediately before an inline flattened choice list
+# ("Which one? • Option A • Option B"): ignores earlier prose bullets and
+# ignores any "?" appearing inside the choice labels themselves.
+_QUESTION_OPTION_BOUNDARY = re.compile(r"\?(?=[ \t]* • )")
 # A leading Slack mrkdwn bold span (*...*, single asterisks) on a delegated
 # card result, allowing inline code spans that may themselves contain "*":
 # Slack renders it bold, while Markdown verifiers (answer_first) expect **...**.
@@ -284,9 +288,9 @@ def card_post_text(msg: dict) -> str:
     text = str(msg.get("text") or "")
     if has_buttons(msg):
         text = _QUESTION_CARD_SUFFIX.sub("", text)
-        q_idx = text.rfind("?")
-        if q_idx >= 0 and _INLINE_OPTION_BULLET in text[q_idx + 1 :]:
-            head, tail = text[: q_idx + 1], text[q_idx + 1 :]
+        match = _QUESTION_OPTION_BOUNDARY.search(text)
+        if match is not None:
+            head, tail = text[: match.end()], text[match.end() :]
             text = head + tail.replace(_INLINE_OPTION_BULLET, "\n• ")
         return text
     return _SLACK_BOLD_LEAD.sub(r"**\1**", text, count=1)

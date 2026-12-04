@@ -302,7 +302,7 @@ class SlackLaneRunTest(unittest.TestCase):
                 )
                 self.assertFalse(grade.grade_run("case-a", 0, log_file, base_dir=root)["passed"])
 
-            # Link buttons do not flip a result into a question, and inline code '*' stays intact.
+            # Link and board buttons do not flip a result into a question, and inline code '*' stays intact.
             pr_result = {
                 "ts": "1.4",
                 "user": "UBOT",
@@ -313,7 +313,8 @@ class SlackLaneRunTest(unittest.TestCase):
                             {
                                 "type": "actions",
                                 "elements": [
-                                    {"type": "button", "action_id": "kage.link.0", "url": "https://example.com/pr/1"}
+                                    {"type": "button", "action_id": "kage.link.0", "url": "https://example.com/pr/1"},
+                                    {"type": "button", "action_id": "kage_board.retry", "value": "row-0"},
                                 ],
                             }
                         ]
@@ -322,6 +323,27 @@ class SlackLaneRunTest(unittest.TestCase):
             }
             self.assertFalse(slack.has_buttons(pr_result))
             self.assertEqual(slack.card_post_text(pr_result), "**Cron `*/5 * * * *` is healthy.** Done.")
+
+            # Question marks inside choice labels still split all inline options without splitting prose bullets.
+            q_with_qm = {
+                "ts": "1.5",
+                "user": "UBOT",
+                "text": "payments-api (OOMKilled • 64Mi). Which fix? • Scale to 2? • Inspect https://x/logs?pod=web",
+                "attachments": [
+                    {
+                        "blocks": [
+                            {
+                                "type": "actions",
+                                "elements": [{"type": "button", "action_id": "kage.choice.0"}],
+                            }
+                        ]
+                    }
+                ],
+            }
+            self.assertEqual(
+                slack.card_post_text(q_with_qm),
+                "payments-api (OOMKilled • 64Mi). Which fix?\n• Scale to 2?\n• Inspect https://x/logs?pod=web",
+            )
 
 
 if __name__ == "__main__":

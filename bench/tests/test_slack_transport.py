@@ -593,7 +593,13 @@ def test_link_and_board_buttons_stay_results_and_code_asterisks_stay_intact():
                                 "action_id": "kage.link.0",
                                 "url": "https://github.com/example/repo/pull/1",
                                 "text": {"type": "plain_text", "text": "View PR"},
-                            }
+                            },
+                            {
+                                "type": "button",
+                                "action_id": "kage_board.retry",
+                                "value": "row-0",
+                                "text": {"type": "plain_text", "text": "Retry"},
+                            },
                         ],
                     }
                 ],
@@ -624,3 +630,26 @@ def test_prose_bullets_before_question_mark_are_not_split():
         ],
     }
     assert slack.card_post_text(question) == "payments-api (OOMKilled • 64Mi). Which fix?\n• Option A\n• Option B"
+
+
+def test_question_marks_inside_choice_labels_still_split_all_options():
+    question = {
+        "ts": "1800000009.000200",
+        "user": BOT,
+        "text": "payments-api (OOMKilled • 64Mi). Which fix? • Scale to 2 replicas? • Inspect https://x/logs?pod=web",
+        "attachments": [
+            {
+                "blocks": [
+                    {
+                        "type": "actions",
+                        "elements": [{"type": "button", "action_id": "kage.choice.0", "text": {"type": "plain_text", "text": "Scale"}}],
+                    }
+                ]
+            }
+        ],
+    }
+    assert slack.card_post_text(question) == (
+        "payments-api (OOMKilled • 64Mi). Which fix?\n"
+        "• Scale to 2 replicas?\n"
+        "• Inspect https://x/logs?pod=web"
+    )
