@@ -116,7 +116,10 @@ const (
 
 // kubeProxyGateEnvVars are the variables the kube-proxy binary's task
 // credential gate reads (kube-proxy/taskgate), which are the ones
-// credentialProxyProfileEnv renders.
+// credentialProxyProfileEnv renders. The platform namespace, which the gate's
+// log read rule also reads, is not one of them: every render sets it itself
+// (kubeProxyPlatformNamespaceEnv), so a pass that carries these over from the
+// live Deployment carries no second copy of it.
 var kubeProxyGateEnvVars = []string{
 	credentialProxyProfileAudienceEnvVar,
 	credentialProxyProfileIdentitiesEnvVar,
@@ -433,8 +436,10 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
 // the broker's profile-role variables, unchanged. The binary reads those four
-// and no other for the gate, and takes the profile audience's callers from the
-// identity map's keys, so the workers go on no caller list here.
+// for the gate, and takes the profile audience's callers from the identity
+// map's keys, so the workers go on no caller list here. The gate's log read
+// rule also reads the platform namespace, which every kube-proxy render
+// carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 	return credentialProxyProfileEnv(gate)
 }

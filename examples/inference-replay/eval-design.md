@@ -131,6 +131,12 @@ The rules that keep this safe:
   time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
   becomes one token with no unit, since the start time's token already says how long ago in
   equal or coarser steps, and an answer repeating it is not saved.
+- **A table is re-padded to its placeholders.** `kubectl` pads each column to its longest value, so
+  an IP or pod name one character longer in one run moves the spacing of the whole table even after
+  both are swapped. Each table outside the model's own messages is re-padded to the cells as the key
+  writes them, and marked as re-padded so it never keys like a table left as written, but only when
+  every row has a value at each of the header's column positions; a table with a blank cell stays as
+  written, since splitting it on its gaps could move a value under the wrong column.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
@@ -150,8 +156,11 @@ The rules that keep this safe:
   the key keeps is read: a time inside a timestamp that is itself turned into a how-far-from-now
   token doesn't count, since that token keeps its hour, and neither does one in a value the key
   drops or replaces with a placeholder. Dotted and compact times (`10.42.01`, `1042Z`) aren't
-  read, since they look like version numbers. An answer that names one of these dates isn't
-  saved, since replayed the next day it would carry the wrong date.
+  read, since they look like version numbers. The one exception is a 14-digit UTC stamp
+  (`20261203083630`, what `date -u +%Y%m%d%H%M%S` prints for a branch name) from the hour before
+  the request: it is this run's, so it gets a numbered placeholder and is put back in answers like
+  an identifier; an older or future one stays as written. An answer that names one of these dates
+  isn't saved, since replayed the next day it would carry the wrong date.
   The answer is read for dates in any common shape (`memory/2026-11-04.md`, `20261104`,
   `11/04/2026`, "4 November", "nov-04"), and today's date also counts without the year or by its
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
@@ -352,13 +361,14 @@ The rules that keep this safe:
   working directory) are the same on every node or already keyed.
 
 Classes the prototype maps: UUID, Hermes session id, ISO timestamp, kanban task id, A2A task id,
-inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_id`/numeric `id`/
+inject message id, GKE node name, pod name with ReplicaSet hash (also in kubelet's `<pod>_<namespace>(<uid>)` form), IP, `pid`/`run_id`/numeric `id`/
 `resourceVersion`/`generation`, scratch file `_<epoch>_<pid>` suffixes, and ages; the eval pool
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies, and the hashes in GKE instance group, pod range
-and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay lane. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
+lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the

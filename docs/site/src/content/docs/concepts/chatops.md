@@ -683,7 +683,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-a2a-gateway -n kubeagents-system -c gateway | grep '"msg":"task terminal"'
    ```
 
-   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. Neither field copies the executor's own text.
+   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. A core-agent turn's failure is classified by kind too: `context-length`, `max-tokens`, `empty-response`, `compaction`, `panic`, `blocked`, `timeout`, `transport` or `incomplete-stream`. A turn that failed with reason `error_during_execution` and an error the gateway doesn't recognise carries `cause: unknown`. Neither field copies the executor's own text.
 
    A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
 

@@ -75,8 +75,8 @@ const (
 	// defaultModel is the profile-neutral alias LiteLLM routes; naming the
 	// concrete model belongs in the install, not here.
 	defaultModel = "model-default"
-	// defaultMaxTurns bounds one task's agent loop. A string because it is
-	// passed straight through as an argv value.
+	// defaultMaxTurns bounds one task's agent loop when A2A_MAX_TURNS is
+	// unset: a string, as the variable is, parsed by coreAgentMaxTurns.
 	defaultMaxTurns = "20"
 	// defaultAllowedTools is the harness tool surface, deliberately narrow:
 	// no Bash, no in-place edits, nothing that reaches the network. It has to
@@ -225,6 +225,7 @@ func run() int {
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
 	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
+	cfg.ActiveSkillFile = sessionActiveSkillFile(cfg.TurnCredentialFile)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -380,8 +381,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
 	}
-	// The profile worker writes its own task token at that path.
+	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
+	cfg.ActiveSkillFile = ""
 	return cfg
 }
 
@@ -620,6 +622,14 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 		return ""
 	}
 	return p
+}
+
+// sessionActiveSkillFile places a session pod's active-skill file beside
+// TurnCredentialFile (the pod's tmpfs task-token mount, outside /scratch so
+// the model's Write tool cannot modify it). Empty when the pod has no
+// TurnCredentialFile (no cluster view or profile worker).
+func sessionActiveSkillFile(turnCredentialFile string) string {
+	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
 }
 
 // sessionToolLists is a session pod's tool allowlist and denylist, whether
@@ -1009,7 +1019,11 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 				return "", nil, nil, &toolGrantError{harness: driver.Harness(), err: err}
 			}
 		}
-		driver = workeradapter.NewCoreAgentDriver(p, nil)
+		maxTurns, err := coreAgentMaxTurns(getenv)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		driver = workeradapter.WithMaxTurns(workeradapter.NewCoreAgentDriver(p, nil), maxTurns)
 	}
 	// A harness with no default path in the image needs one named, unless a
 	// test replaces the whole argv. Refused here, at startup, rather than at

@@ -312,6 +312,7 @@ operatorRenderedPerReplica:
     ephemeralStorageBytesLimit: 1140850688
     pods: 1
     maxSessionsDefault: 10
+    memoryBytesLimitFleet: 6442450944
   teamsInboundReceiver:
     requests:
       cpu: 50m
