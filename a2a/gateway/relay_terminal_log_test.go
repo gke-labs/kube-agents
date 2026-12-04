@@ -112,6 +112,11 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 		{name: "failed-core-agent-cut-stream", state: lib.StateFailed,
 			message:    "reason: error_during_execution - gemini: the streamed answer ended before the model finished it\npartial output:\nhalf an answer",
 			wantReason: "error_during_execution", wantCause: "incomplete-stream"},
+		// A core-agent failure whose detail matches no shape logs the
+		// constant, never the detail (#7966).
+		{name: "failed-core-agent-unknown", state: lib.StateFailed,
+			message:    "reason: error_during_execution - turn: model returned no usable content password=hunter2-example",
+			wantReason: "error_during_execution", wantCause: "unknown"},
 		// Only the executor's own failed terminal gets a cause: a
 		// supervisor's words are the gateway's, and its token says it all.
 		{name: "failed-by-supervisor-no-cause", state: lib.StateFailed, supervisor: true,
