@@ -2666,7 +2666,7 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)
@@ -2704,12 +2704,17 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice.
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool) {
+// readTask; nil when it found no events) is not read twice. kids is each
+// child link as its stream reads (ConversationState.Children), from the same
+// reads: empty when the chain minted no child, and nil only when taskID is
+// not a chain's root (a child or wake read as itself has no children of its
+// own here).
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
 		if ref.Role != taskRoleChild && ref.rootID() == taskID {
+			kids = []ChildState{}
 			for _, other := range rec.Tasks {
 				if other.ID != taskID && other.rootID() == taskID {
 					links = append(links, other)
@@ -2729,8 +2734,14 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 				folded = nil
 			default:
 				partial = true
+				if i > 0 && link.Role == taskRoleChild {
+					kids = append(kids, ChildState{TaskID: link.ID, Addressee: link.Addressee, Unread: true})
+				}
 				continue
 			}
+		}
+		if i > 0 && link.Role == taskRoleChild {
+			kids = append(kids, childStateOf(link, folded))
 		}
 		if folded == nil {
 			continue
@@ -2747,7 +2758,27 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 	}
-	return usageSum(frontTurns), usageSum(childTurns), partial
+	return usageSum(frontTurns), usageSum(childTurns), partial, kids
+}
+
+// childStateOf is a child link as its folded stream reads (ChildState):
+// folded nil is a stream with no events yet.
+func childStateOf(link TaskRef, folded *lib.Task) ChildState {
+	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
+	if folded == nil {
+		return kid
+	}
+	kid.State, kid.Final = folded.State, folded.Final
+	if art := folded.Artifact(lib.ArtifactResult); art != nil {
+		kid.Result = joinTextParts(art.Parts)
+	}
+	if folded.FinalMessage != nil {
+		kid.Reason = joinTextParts(folded.FinalMessage.Parts)
+	}
+	if folded.State == lib.StateInputRequired && folded.AskMessage != nil {
+		kid.Question = joinTextParts(folded.AskMessage.Parts)
+	}
+	return kid
 }
 
 // chainChildAddressees is whom the delegation chain rooted at taskID's root

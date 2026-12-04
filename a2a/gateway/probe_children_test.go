@@ -1,0 +1,130 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// childStateOf reads a child link as its folded stream stands: the record's
+// id and addressee always, then the state, the result artifact's text, the
+// terminal message's, and the question of a child paused input-required. A
+// stream with no events yet is the ids alone.
+func TestChildStateOfReadsTheChildsStream(t *testing.T) {
+	link := TaskRef{ID: "kid-1", Addressee: "platform", Role: taskRoleChild, RootTaskID: "root"}
+	text := func(s string) *lib.Message {
+		return &lib.Message{Role: "agent", MessageID: "m", Parts: []lib.Part{{Kind: "text", Text: s}}}
+	}
+	result := []lib.Artifact{{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "fleet is green"}}}}
+	for _, tc := range []struct {
+		name   string
+		folded *lib.Task
+		want   ChildState
+	}{
+		{"no events", nil, ChildState{TaskID: "kid-1", Addressee: "platform"}},
+		{"working", &lib.Task{State: lib.StateWorking},
+			ChildState{TaskID: "kid-1", Addressee: "platform", State: lib.StateWorking}},
+		{"completed", &lib.Task{State: lib.StateCompleted, Final: true, Artifacts: result, FinalMessage: text("done")},
+			ChildState{TaskID: "kid-1", Addressee: "platform", State: lib.StateCompleted, Final: true, Result: "fleet is green", Reason: "done"}},
+		{"failed", &lib.Task{State: lib.StateFailed, Final: true, FinalMessage: text("reason: lease-expired")},
+			ChildState{TaskID: "kid-1", Addressee: "platform", State: lib.StateFailed, Final: true, Reason: "reason: lease-expired"}},
+		{"paused", &lib.Task{State: lib.StateInputRequired, AskMessage: text("east or west?")},
+			ChildState{TaskID: "kid-1", Addressee: "platform", State: lib.StateInputRequired, Question: "east or west?"}},
+		// The fold clears the ask when the task moves on; a stale one on a
+		// task no longer paused is not reported as a question.
+		{"moved on", &lib.Task{State: lib.StateWorking, AskMessage: text("east or west?")},
+			ChildState{TaskID: "kid-1", Addressee: "platform", State: lib.StateWorking}},
+	} {
+		if got := childStateOf(link, tc.folded); got != tc.want {
+			t.Errorf("%s: childStateOf = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A child whose stream the read could not reach is still listed, by the
+// record's id and addressee, marked Unread, and the usage is partial: the
+// harness learns that the gateway could not look, never that the child
+// returned nothing. A child or a wake read as itself is no chain's root and
+// lists no children.
+func TestChainUsageListsAnUnreadableChildAsUnread(t *testing.T) {
+	r := startRig(t)
+	rec := &SessionRecord{Key: "inject:eval/unread", Tasks: []TaskRef{
+		{ID: "root", Addressee: "pod-a"},
+		{ID: "kid-1", Addressee: "platform", Role: taskRoleChild, ParentTaskID: "root", RootTaskID: "root"},
+		{ID: "wake-1", Addressee: "pod-a", Role: taskRoleWake, ParentTaskID: "root", RootTaskID: "root"},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, partial, kids := r.g.chainUsage(ctx, rec, "root", "root", nil)
+	want := []ChildState{{TaskID: "kid-1", Addressee: "platform", Unread: true}}
+	if !partial || !slices.Equal(kids, want) {
+		t.Fatalf("chainUsage on unreachable streams: partial %v, children %+v; want partial and %+v", partial, kids, want)
+	}
+	for _, id := range []string{"kid-1", "wake-1"} {
+		if _, _, _, kids := r.g.chainUsage(ctx, rec, id, id, nil); kids != nil {
+			t.Errorf("chainUsage read as %s lists children %+v; want none", id, kids)
+		}
+	}
+}
+
+// The inject door's probe carries the children only on a read that asked for
+// the chain (the per-poll probe reads no child streams): absent otherwise, []
+// for a chain that delegated nothing, and each child under the wire's names
+// with its texts bounded like the root's result.
+func TestInjectProbeCarriesTheChildrenOnlyOnAChainRead(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", injectMaxEntryBytes+100)
+	wire := func(kids []ChildState) map[string]json.RawMessage {
+		t.Helper()
+		door.SetProbe(func(context.Context, string, string) (ConversationState, error) {
+			return ConversationState{TaskID: "task-1", Children: kids}, nil
+		})
+		data, err := json.Marshal(door.runProbe(context.Background(), injectKeyPrefix+"delegated", "task-1", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(data, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got, ok := wire(nil)["children"]; ok {
+		t.Fatalf("children = %s on a read with none; want the key absent", got)
+	}
+	if got := string(wire([]ChildState{})["children"]); got != "[]" {
+		t.Fatalf("children = %s for a chain that delegated nothing; want []", got)
+	}
+	raw := wire([]ChildState{
+		{TaskID: "kid-1", Addressee: "platform", State: lib.StateCompleted, Final: true, Result: long, Reason: "done"},
+		{TaskID: "kid-2", Addressee: "platform", State: lib.StateInputRequired, Question: "east or west?"},
+		{TaskID: "kid-3", Addressee: "triage", Unread: true},
+	})["children"]
+	var got []map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("children = %s; want three", raw)
+	}
+	if got[0]["taskId"] != "kid-1" || got[0]["addressee"] != "platform" || got[0]["executorState"] != "completed" ||
+		got[0]["final"] != true || got[0]["reason"] != "done" {
+		t.Errorf("first child = %v", got[0])
+	}
+	if r, _ := got[0]["result"].(string); r != truncateRunes(long, injectMaxEntryBytes) || len(r) >= len(long) {
+		t.Errorf("first child's result is %d bytes; want it bounded like an entry", len(r))
+	}
+	if got[1]["question"] != "east or west?" || got[1]["executorState"] != "input-required" {
+		t.Errorf("second child = %v", got[1])
+	}
+	if got[2]["unread"] != true || got[2]["executorState"] != nil {
+		t.Errorf("third child = %v; want unread with no state", got[2])
+	}
+}

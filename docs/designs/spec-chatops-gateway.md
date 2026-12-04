@@ -1617,7 +1617,13 @@ not be silent about it.
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
   continued it, apart from the children; each absent when none of its turns published usage;
   each executor publishes a turn's before its terminal, so a read that shows the
-  root final carries all of it); plus the
+  root final carries all of it; and `children`, each child task the chain delegated, in the
+  order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
+  `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
+  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
+  the executor's as published, which is what the room was posted, and are bounded like an entry;
+  the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes
   session after it, which is how the harness finds the kanban cards a turn filed), the

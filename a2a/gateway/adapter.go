@@ -883,6 +883,34 @@ type ConversationState struct {
 	// ChildAddressees: no other door or route reports a pod name.
 	Route      string
 	SessionPod *string
+	// Children is each child task the chain minted under TaskID's root, in
+	// the order delegated, as its own stream reads at the probe
+	// (chainUsage): what it returned, or the question it paused on. Read
+	// only on a read that asked for the chain's usage, which already reads
+	// every link's stream once, so the per-poll probe costs nothing more;
+	// nil otherwise, and empty when the chain delegated nothing. The text
+	// is the executor's as published, which is what the room was posted:
+	// the executors scrub before they publish, and the gateway posts it
+	// unchanged. Carried only by the inject door's read route, like
+	// ChildAddressees, for a harness grading what a session delegated.
+	Children []ChildState
+}
+
+// ChildState is one delegated child task at a probe (ConversationState.Children).
+// State is its stream's latest state, "" when the stream holds no events,
+// and Unread reports that the stream could not be read, so nothing past
+// the record's TaskID and Addressee is known. Result is the result
+// artifact's text, Reason the terminal message's, and Question the ask of
+// a child paused input-required.
+type ChildState struct {
+	TaskID    string
+	Addressee string
+	State     lib.TaskState
+	Final     bool
+	Unread    bool
+	Result    string
+	Reason    string
+	Question  string
 }
 
 // chainUsageKey marks a probe's context as asking for
