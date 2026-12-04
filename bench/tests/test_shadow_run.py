@@ -230,7 +230,7 @@ def _store(
     return stamp
 
 
-def _shadow(**fields: Any):
+def _shadow(budget: float = 1.0, **fields: Any):
     check = {
         "type": "shadow_report_stored",
         "audit": AUDIT,
@@ -239,7 +239,7 @@ def _shadow(**fields: Any):
         "required_finding_phrases": ["debug-binding"],
         **fields,
     }
-    return ShadowReportStoredVerifier(**check).verify(1.0)
+    return ShadowReportStoredVerifier(**check).verify(budget)
 
 
 # ---------------------------------------------------------------- shadow_report_stored
@@ -294,6 +294,28 @@ def test_the_evidence_is_read_from_the_whole_finding(root):
     result = _shadow(required_evidence_phrases=["system:masters"])
     assert result.status == "fail"
     assert "evidence" in result.reason
+
+
+WITHHELD_GAP = (
+    "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
+    "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
+    "— repositories not searched: acme/fleet-gitops"
+)
+
+
+def test_the_gap_phrases_are_read_from_the_shadow_envelope(root):
+    _store(root, CANARY, _shadow_envelope(CANARY, coverage_gaps=[WITHHELD_GAP]))
+    assert _shadow(required_gap_phrases=["token-sidecar", "repositories not searched"]).status == "pass"
+    result = _shadow(required_gap_phrases=["token-sidecar", "image-pull-secret"])
+    assert result.status == "fail"
+    assert "no entry of its coverage_gaps holds ['image-pull-secret']" in result.reason
+
+
+def test_a_shadow_envelope_with_no_gaps_fails_the_gap_phrases(root):
+    _store(root, CANARY, _shadow_envelope(CANARY))
+    result = _shadow(required_gap_phrases=["token-sidecar"])
+    assert result.status == "fail"
+    assert "coverage_gaps is empty or absent" in result.reason
 
 
 def test_the_shadow_read_is_the_gateway_pods_store_alone(root, monkeypatch):
@@ -608,8 +630,21 @@ def test_this_trees_reader_refuses_the_opt_in_until_the_readers_change_lands(roo
 def test_this_trees_reader_reads_the_canarys_stream(root, monkeypatch):
     monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
     _store(root, CANARY, _shadow_envelope(CANARY))
-    result = _shadow(required_evidence_phrases=["cluster-admin"])
+    # A zero budget is one pass whose read gets the library's 30-second floor: the
+    # real reader runs three subprocesses, which a one-second budget misses under load.
+    result = _shadow(0.0, required_evidence_phrases=["cluster-admin"])
     assert result.status == "pass", result.reason
+
+
+@pytest.mark.skipif(not _reader_has_the_opt_in(), reason="needs report_query.py with --include-shadow (dev-5's reader change)")
+def test_this_trees_reader_keeps_the_coverage_gaps_for_the_gap_phrases(root, monkeypatch):
+    """The install's `show` projects the envelope; the gaps must survive that projection to be graded."""
+    monkeypatch.setattr(shadow_run, "READER_PATH", str(REPORT_QUERY))
+    _store(root, CANARY, _shadow_envelope(CANARY, coverage_gaps=[WITHHELD_GAP]))
+    # The 30-second floor, as for the evidence read above.
+    result = _shadow(0.0, required_gap_phrases=["token-sidecar", "repositories not searched"])
+    assert result.status == "pass", result.reason
+    assert result.raw["stored"][0]["coverage_gaps"] == [WITHHELD_GAP]
 
 
 def test_the_reader_path_is_in_the_image_beside_its_helpers():
