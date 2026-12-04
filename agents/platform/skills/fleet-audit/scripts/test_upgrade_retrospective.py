@@ -2653,6 +2653,7 @@ class LatestReportTest(unittest.TestCase):
             "reviews": [{"cluster": SEEDED, "gate": "clear", "what_failed": [{"pod": "x"}]}],
             "unchanged": [{"cluster": GEMMA, "versions": {}}],
             "upgrading": [{"cluster": "p/l/rolling", "operation": "op", "settling": True, "waiting": 2}],
+            "guards": [{"kind": "risk", "cluster": SEEDED}],
         })
         (reports / ur.LATEST_REPORT_LINK).symlink_to("20261122T180159Z.md")
 
@@ -2703,11 +2704,61 @@ class LatestReportTest(unittest.TestCase):
             {"version": 1, "run_id": "seed", "markdown": "# seeded\n", "index": {"generated_at": "2026-11-22T18:01:59Z"}})
         report = self.profile(store)
         self.assertIn("report-seed", report["source"])
-        self.assertEqual([], report["guards"])
+        # No state record for the seed's run: its guards are unknown, not none.
+        self.assertIsNone(report["guards"])
+        # A record that predates the index's newer keys reads them as null.
+        self.assertIsNone(report["index"]["unchanged"])
 
     def test_profile_work_with_no_report_yet_is_no_source(self):
         report = self.profile(MemoryRecordStore())
         self.assertIsNone(report["source"])
+
+    def test_the_shells_guards_are_the_reports_not_the_live_file(self):
+        self.files()
+        # A crash state: guards.json gone beside a live ledger. The report's own guards still answer.
+        (self.home / ur.GUARDS_FILENAME).unlink()
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+        # A later scoped run's guards in the live file don't leak into the full report's.
+        ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {**ur.empty_guards(), "guards": [{"kind": "failure", "cluster": "later"}]})
+        self.assertEqual([{"kind": "risk", "cluster": SEEDED}], self.shell()["guards"])
+
+    def test_a_malformed_twin_is_one_line(self):
+        self.files()
+        twin = self.home / ur.REPORTS_SUBDIR / "20261122T180159Z.json"
+        for body in ("[]", "{", "7"):
+            with self.subTest(body=body):
+                twin.write_text(body)
+                with self.assertRaises(ur.StateUnreadable):
+                    self.shell()
+        twin.write_text('{"reviews": [1, {"cluster": "c", "gate": "clear"}]}')
+        self.assertEqual([{"cluster": "c", "gate": "clear"}], self.shell()["index"]["reviews"])
+
+    def test_the_guards_are_the_reports_own_runs(self):
+        # Run task-2 saved its state and its report write failed: the report is task-1's, and so are the guards.
+        store = MemoryRecordStore()
+        for run, kind in (("task-1", "one"), ("task-2", "two")):
+            store.records[(report_status.STATE_RECORD_PREFIX, ur.AUDIT_ID, run)] = ur._record_bytes(
+                {"version": 1, "run_id": run, "ledger": ur.empty_ledger(), "guards": {**ur.empty_guards(), "guards": [{"kind": kind}]}})
+        store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "task-1")] = ur._record_bytes(
+            {"version": 1, "run_id": "task-1", "markdown": "# one\n", "index": {}})
+        store.writer = f"builtin-schedule:{ur.AUDIT_ID}:task-2"
+        store.ring["20261202T180000.000000Z"] = f"builtin-schedule:{ur.AUDIT_ID}:task-1"
+        store.ring["20261203T180000.000000Z"] = store.writer
+        report = self.profile(store)
+        self.assertIn("report-task-1", report["source"])
+        self.assertEqual([{"kind": "one"}], report["guards"])
+
+    def test_a_malformed_report_record_is_one_line(self):
+        for name, body in (
+            ("not an object", b"[]"),
+            ("another version", ur._record_bytes({"version": 9, "run_id": "seed", "index": {}})),
+            ("no index", ur._record_bytes({"version": 1, "run_id": "seed", "index": []})),
+        ):
+            with self.subTest(name):
+                store = MemoryRecordStore()
+                store.records[(report_status.REPORT_RECORD_PREFIX, ur.AUDIT_ID, "seed")] = body
+                with self.assertRaises(ur.StateUnreadable):
+                    self.profile(store)
 
     def test_a_store_that_cant_answer_is_one_line(self):
         store = MemoryRecordStore()

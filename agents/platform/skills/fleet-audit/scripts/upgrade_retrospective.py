@@ -294,6 +294,7 @@ BROKER_KEY_UNREADABLE_TEXT = "the install's report-store key could not be read: 
 BROKER_STATE_UNREADABLE_TEXT = "the audit-report store's state for {stream} could not be read: {error}. Nothing written."
 BROKER_STATE_SHAPE_TEXT = "the audit-report store's state record {run} for {stream} is not a version-{version} state: {error}. Nothing written."
 EXPORT_DONE_TEXT = "seeded {stream} in the audit-report store: state-{run} and report-{run}"
+LATEST_REPORT_TWIN_TEXT = "the report's JSON twin {path} can't be read: {error}. Nothing written."
 LATEST_REPORT_RECORD_SOURCE = "the report record report-{run} of {stream} in the audit-report store"
 EXPORT_ALREADY_TEXT = "{stream} already has its {kind} seed in the audit-report store ({run}); nothing written"
 EXPORT_RESET_PENDING_TEXT = "a reset is pending ({path}): run the baseline the reset asks for before seeding, so the seed is not an archived state"
@@ -1832,7 +1833,10 @@ def report_index(result: dict) -> dict:
     sections = result.get("sections") or {}
     return {
         **{key: result.get(key) for key in REPORT_INDEX_KEYS},
-        "reviews": [{key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS} for review in result.get("reviews") or []],
+        "reviews": [
+            {key: review.get(key) for key in REPORT_INDEX_REVIEW_KEYS}
+            for review in result.get("reviews") or [] if isinstance(review, dict)
+        ],
         # The clusters the run did not review, and those mid-upgrade (`settling`
         # past the operation, inside the floor): what an on-demand answer says
         # about a cluster the report has no review of.
@@ -1940,28 +1944,42 @@ def _read_no_follow(path: Path) -> str | None:
         return handle.read()
 
 
-def latest_full_report(reports_dir: Path) -> tuple[str, dict]:
-    """The newest full report's Markdown and its JSON twin's index, as the seed carries them.
+def _latest_full_files(reports_dir: Path) -> tuple[str | None, str, dict | None]:
+    """The newest full report's link target, Markdown and parsed JSON twin. Raises StateUnreadable.
 
     The link is read as `prune_reports` reads it: `os.readlink`, and only a
     full report's name in `reports/` (REPORT_NAME_RE, not scoped). Both files
     are opened without following a symlink, and a symlinked `reports/` is
     refused. A root-run export then can't be pointed, by a link the agent's
     account planted, at a file outside the store and publish it. No link, or
-    one that names nothing it may read, is no report: an empty Markdown and
-    index.
+    one that names nothing it may read, is `(None, "", None)`. A twin that
+    isn't a JSON object is refused, never read as empty.
     """
     _refuse_symlinked_store_path(reports_dir)
     try:
         target = os.readlink(reports_dir / LATEST_REPORT_LINK)
     except OSError:
-        return "", report_index({})
+        return None, "", None
     m = REPORT_NAME_RE.match(target)
     if not m or m.group(2) or m.group(3) != "md":
-        return "", report_index({})
+        return None, "", None
     markdown = _read_no_follow(reports_dir / target) or ""
-    twin = _read_no_follow(reports_dir / f"{m.group(1)}.json")
-    return markdown, report_index(json.loads(twin)) if twin else report_index({})
+    text = _read_no_follow(reports_dir / f"{m.group(1)}.json")
+    if text is None:
+        return target, markdown, None
+    try:
+        twin = json.loads(text)
+    except ValueError as exc:
+        raise StateUnreadable(LATEST_REPORT_TWIN_TEXT.format(path=reports_dir / f"{m.group(1)}.json", error=exc)) from None
+    if not isinstance(twin, dict):
+        raise StateUnreadable(LATEST_REPORT_TWIN_TEXT.format(path=reports_dir / f"{m.group(1)}.json", error="not a JSON object"))
+    return target, markdown, twin
+
+
+def latest_full_report(reports_dir: Path) -> tuple[str, dict]:
+    """The newest full report's Markdown and its JSON twin's index, as the seed carries them (`_latest_full_files`)."""
+    _, markdown, twin = _latest_full_files(reports_dir)
+    return markdown, report_index(twin or {})
 
 
 def latest_report(store_dir: Path) -> dict:
@@ -1969,50 +1987,71 @@ def latest_report(store_dir: Path) -> dict:
 
     `{source, generated_at, markdown, index, guards}`: the Markdown a reader
     quotes, the index of the report JSON's fields that decide freshness and
-    coverage, and every guard the state holds. On profile work these are the
-    current report and state records in the audit-report store (#5619); in
-    the shell, the newest full report under `reports/` and `guards.json`.
-    `source` names where it came from, for the answer to cite; None, with
-    empty fields, when no full run has saved a report yet. Read-only, and no
-    lock: it reads what the last finished run left.
+    coverage, and the guards of the same run. On profile work these are the
+    current report record and the same run's state record in the
+    audit-report store (#5619); in the shell, the newest full report under
+    `reports/` and its JSON twin, whose `guards` are the file as that run
+    wrote it. `source` names where it came from, for the answer to cite; None,
+    with empty fields, when no full run has saved a report yet. An index key
+    a record predates, or guards no record holds, read as null: unknown, not
+    none. Read-only, and no lock: it reads what the last finished run left.
     """
     _sibling_scripts()
     broker = broker_state()
     if broker is not None:
-        import report_status  # noqa: PLC0415
+        return _latest_report_record(broker)
+    reports_dir = store_dir / REPORTS_SUBDIR
+    target, markdown, twin = _latest_full_files(reports_dir)
+    if not markdown:
+        return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
+    twin = twin or {}
+    guards = twin.get("guards")
+    return {
+        "source": str(reports_dir / target),
+        "generated_at": twin.get("generated_at"),
+        "markdown": markdown,
+        "index": report_index(twin),
+        "guards": guards if isinstance(guards, list) else None,
+    }
 
-        try:
-            report = report_status.current_run_record(broker.store, report_status.REPORT_RECORD_PREFIX, broker.stream, broker.repo)
-            state = report_status.current_run_record(broker.store, report_status.STATE_RECORD_PREFIX, broker.stream, broker.repo)
-        except (report_status.ReportStoreError, ValueError) as exc:
-            raise StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=exc)) from None
+
+def _latest_report_record(broker: BrokerState) -> dict:
+    """`latest_report` on profile work: the current report record and its own run's state record."""
+    import report_status  # noqa: PLC0415
+
+    def refuse(error: object) -> StateUnreadable:
+        return StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=error))
+
+    try:
+        report = report_status.current_run_record(broker.store, report_status.REPORT_RECORD_PREFIX, broker.stream, broker.repo)
         if report is None:
             return {"source": None, "generated_at": None, "markdown": "", "index": report_index({}), "guards": []}
         run, data = report
-        try:
-            record = json.loads(data.decode("utf-8"))
-            guards = (json.loads(state[1].decode("utf-8")).get("guards") or {}).get("guards") or [] if state else []
-        except (UnicodeDecodeError, ValueError, AttributeError) as exc:
-            raise StateUnreadable(BROKER_STATE_UNREADABLE_TEXT.format(stream=broker.stream, error=exc)) from None
-        index = record.get("index") or {}
-        return {
-            "source": LATEST_REPORT_RECORD_SOURCE.format(run=run, stream=broker.stream),
-            "generated_at": index.get("generated_at"),
-            "markdown": record.get("markdown") or "",
-            "index": index,
-            "guards": guards,
-        }
-    reports_dir = store_dir / REPORTS_SUBDIR
-    markdown, index = latest_full_report(reports_dir)
-    if not markdown:
-        return {"source": None, "generated_at": None, "markdown": "", "index": index, "guards": []}
-    guards = load_json(store_dir / GUARDS_FILENAME, empty_guards(), version=GUARDS_VERSION, move_aside=False)
+        state = broker.store.read_run_record(report_status.STATE_RECORD_PREFIX, broker.stream, broker.repo, run)
+    except (report_status.ReportStoreError, ValueError) as exc:
+        raise refuse(exc) from None
+    try:
+        record = json.loads(data.decode("utf-8"))
+        state_record = json.loads(state.decode("utf-8")) if state is not None else None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise refuse(exc) from None
+    if not isinstance(record, dict) or record.get("version") != REPORT_RECORD_VERSION:
+        raise refuse(f"report-{run} is not a version-{REPORT_RECORD_VERSION} report record")
+    stored = record.get("index")
+    if not isinstance(stored, dict):
+        raise refuse(f"report-{run} carries no index")
+    # Every key the index has today; one a record predates reads as null.
+    index = {key: stored.get(key) for key in report_index({})}
+    guards = None
+    if isinstance(state_record, dict) and isinstance(state_record.get("guards"), dict):
+        held = state_record["guards"].get("guards")
+        guards = held if isinstance(held, list) else None
     return {
-        "source": str(reports_dir / os.readlink(reports_dir / LATEST_REPORT_LINK)),
+        "source": LATEST_REPORT_RECORD_SOURCE.format(run=run, stream=broker.stream),
         "generated_at": index.get("generated_at"),
-        "markdown": markdown,
+        "markdown": record.get("markdown") if isinstance(record.get("markdown"), str) else "",
         "index": index,
-        "guards": guards.get("guards") or [],
+        "guards": guards,
     }
 
 
