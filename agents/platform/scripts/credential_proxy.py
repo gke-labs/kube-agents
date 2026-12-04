@@ -903,7 +903,14 @@ API_RELAY_READ_CHUNK_BYTES = 64 * 1024
 # replace the bearer header. Everything else in the query is forwarded
 # byte-for-byte; the filter grammar is Google's to validate.
 # `bearer_token` is the deprecated spelling of the same system parameter.
+# The keys are held in lower case, and a key is compared in lower case.
 API_RELAY_STRIPPED_QUERY_KEYS = frozenset({"key", "access_token", "oauth_token", "bearer_token"})
+# The strip reads a key as the profile check reads one
+# (profile_api_relay_refusal): decoded once, in any letter case, and after `;`
+# as after `&`. It is not verified that a Google front end takes `;` as a
+# separator or a key in another letter case; the strip holds in each case.
+API_RELAY_QUERY_PAIR_SEPARATOR = "&"
+API_RELAY_QUERY_PIECE_SEPARATOR = ";"
 # The two headers the upstream request carries beyond `Host`, and the only
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
@@ -17123,22 +17130,35 @@ def api_relay_query_key(pair: str) -> str:
     return urllib.parse.unquote_plus(pair.partition("=")[0])
 
 
+def _is_stripped_query_key(pair: str) -> bool:
+    """True when the key of ``pair`` is one of API_RELAY_STRIPPED_QUERY_KEYS,
+    decoded once and in any letter case."""
+    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS
+
+
 def strip_credential_query_keys(query: str) -> str:
     """The query with API_RELAY_STRIPPED_QUERY_KEYS removed and nothing else touched.
 
-    Split on `&` and rejoined rather than parsed and re-encoded, so every pair
-    that stays is forwarded byte-for-byte: the filter grammar is Google's to
+    Split and rejoined rather than parsed and re-encoded, so every piece that
+    stays is forwarded byte-for-byte: the filter grammar is Google's to
     validate, and a re-encoding here would be a second opinion about it.
+
+    A key is read as the profile check reads one (profile_api_relay_refusal):
+    decoded once, in any letter case, and after `;` as after `&`. Each piece
+    whose key is stripped goes, and no other piece: the other pieces of its
+    `&` pair keep their `;`. So a value that holds a raw `;` and then one of
+    these keys is cut there, with no message, for a front end that does not
+    split at `;`; a read that needs such a value encodes the `;`. An encoded
+    `;` is a part of a value.
     """
     kept = []
-    for pair in query.split("&"):
-        if not pair:
-            continue
-        key = api_relay_query_key(pair)
-        if key in API_RELAY_STRIPPED_QUERY_KEYS:
-            continue
-        kept.append(pair)
-    return "&".join(kept)
+    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
+        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]
+        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
+        if rest:
+            # An empty pair is dropped, also one that is empty after the strip.
+            kept.append(rest)
+    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
 
 
 def _vcs_verb_label(verb: str) -> str:

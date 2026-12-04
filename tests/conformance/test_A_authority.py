@@ -2222,6 +2222,88 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
 
+    def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
+        # For each role, the relay removes the query keys that can put another
+        # credential in the place of the broker's. It must read a key as the
+        # profile check reads one: decoded once, in any letter case, and after
+        # `;` as after `&`. Each form below is first shown to be a form of the
+        # profile check (it refuses its own key `name` in that form); then the
+        # strip must remove each of its keys in that form.
+        cp = h.credential_proxy
+        forms = (
+            ("last", "pageSize=5&{key}=v"),
+            ("first", "{key}=v&pageSize=5"),
+            ("upper case", "pageSize=5&{upper}=v"),
+            ("mixed case", "pageSize=5&{title}=v"),
+            ("one letter encoded", "pageSize=5&{encoded}=v"),
+            ("no value", "pageSize=5&{key}"),
+            ("after a semicolon", "pageSize=5;{key}=v"),
+            ("after a semicolon, upper case", "pageSize=5;{upper}=v"),
+            ("after a semicolon, no value", "pageSize=5;{key}"),
+        )
+
+        def spell(template: str, key: str) -> str:
+            return template.format(
+                key=key, upper=key.upper(), title=key.title(), encoded=f"%{ord(key[0]):02X}{key[1:]}",
+            )
+
+        refused = (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_QUERY_KEY)
+        read = self.RELAY_READS[0]
+        # The keys are held in lower case, because a key is compared in lower case.
+        self.assertEqual({key.lower() for key in cp.API_RELAY_STRIPPED_QUERY_KEYS}, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
+        for form, template in forms:
+            with self.subTest(form=form, reader="the profile check"):
+                self.assertEqual(refused, self._relay_refusal(read, query=spell(template, "name")))
+            for key in sorted(cp.API_RELAY_STRIPPED_QUERY_KEYS):
+                with self.subTest(form=form, key=key):
+                    self.assertEqual("pageSize=5", cp.strip_credential_query_keys(spell(template, key)))
+        # The piece that the strip keeps behind a stripped first key is a piece that the profile check reads.
+        self.assertEqual(refused, self._relay_refusal(read, query="key=v;name=v"))
+        # A read's own keys stay as they were written, also behind a `;`.
+        for query in ("filter=metric.type%3D%22a%22&pageSize=5", "filter=a;b&keyed=1", "a=1%3Bkey=2"):
+            with self.subTest(stays=query):
+                self.assertEqual(query, cp.strip_credential_query_keys(query))
+        # The two readers split a query at the same separators.
+        self.assertEqual(
+            f"[{cp.API_RELAY_QUERY_PAIR_SEPARATOR}{cp.API_RELAY_QUERY_PIECE_SEPARATOR}]",
+            cp.PROFILE_API_RELAY_QUERY_SEPARATORS.pattern,
+        )
+        # And the handler sends the upstream the query that the strip returns.
+        # This drives the handler for the shell role with an upstream that
+        # records its target and then times out, so a handler that forwards
+        # the caller's query is red with the strip itself intact.
+        targets: list = []
+
+        class RecordingUpstream:
+            def authorization_header(self) -> str:
+                return "Bearer the-brokers-credential"
+
+            def fetch(self, host: str, target: str, authorization: str, **kwargs: object) -> object:
+                targets.append((host, target, authorization))
+                raise TimeoutError("the stand-in upstream of this row does not answer")
+
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        handler.principal = cp.Principal(workload="system:serviceaccount:ns:shell", role=cp.CALLER_ROLE_SHELL)
+        handler.command = "GET"
+        handler.path = (
+            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries"
+            "?pageSize=5;KEY=v&Access_Token=v&filter=a;oauth_token=v;view=FULL&BEARER_TOKEN=v"
+        )
+        handler.headers = email.message.Message()
+        handler.universe_domain = cp.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay, handler.exclusions = RecordingUpstream(), self._relay_exclusions()
+        replies: list = []
+        handler._json = lambda status, payload: replies.append((int(status), payload))
+        handler._handle_api_relay()
+        self.assertEqual(
+            [(
+                "monitoring.googleapis.com", "/v3/projects/proj-a/timeSeries?pageSize=5&filter=a;view=FULL",
+                "Bearer the-brokers-credential",
+            )],
+            targets,
+        )
+        self.assertEqual([504], [status for status, _ in replies], replies)
+
     def test_A3_a_task_whose_target_is_excluded_or_held_gets_no_relay_read(self) -> None:
         # The exec route refuses each command of such a task. The relay must not be the way around it.
         scope = h.credential_proxy.scope_exclude
