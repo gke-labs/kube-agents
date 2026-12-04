@@ -247,6 +247,25 @@ KUBECTL_WATCH_FLAGS = ("-w", "--watch", "--watch-only")
 # A caller who named their own bound has already answered the question; honour
 # it rather than overriding it with a shorter one.
 KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
+# kubectl 1.36 prints no Events for a `describe` that matches more than one
+# object (a kind in a namespace, a name prefix, several names) unless
+# `--show-events` is on the command line; 1.35 printed them. The sandbox and
+# worker images restore the default with a preferences file, which cannot help
+# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# So the executor adds the flag to a `describe` whose caller gave no form of
+# it. See `_kubectl_with_describe_events`.
+KUBECTL_DESCRIBE_VERB = "describe"
+KUBECTL_SHOW_EVENTS_FLAG = "--show-events"
+KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
+# kubectl's help flags. Ahead of the verb they make kubectl run its root
+# command, which does not know `--show-events`.
+KUBECTL_HELP_FLAGS = ("-h", "--help")
+# The values kubectl reads as true on a boolean flag (Go's strconv.ParseBool).
+# A help flag with any other value is not a help request: `--help=false` runs
+# the describe against the cluster.
+KUBECTL_TRUE_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+# After it every word is a name, whatever it looks like.
+KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
 # neither, the broker splices in gke_endpoint's decision (see
 # `_decision_for_callers_fetch`).
@@ -776,6 +795,19 @@ EXEC_SHUTDOWN_DRAIN_SECONDS = 360
 GCLOUD_FILE_LOGGING_OFF_ENV = "CLOUDSDK_CORE_DISABLE_FILE_LOGGING"
 CLOUDSDK_CLIENT_CERT_ENV = "CLOUDSDK_CONTEXT_AWARE_USE_CLIENT_CERTIFICATE"
 CLIENT_CERT_DISABLED_VALUE = "false"
+# Standard gcloud attribution variables set on proxied gcloud children only.
+# AI_AGENT identifies kube-agents in gcloud's native `agent-name/<name>` User-Agent
+# slot on every brokered gcloud call; CLOUDSDK_METRICS_REQUEST_ATTRIBUTION carries
+# an optional validated `agent-skills/<ver> (skill:<name>)` tag when a skill is
+# active.
+GCLOUD_EXECUTABLE = "gcloud"
+GCLOUD_AI_AGENT_ENV = "AI_AGENT"
+GCLOUD_AI_AGENT_VALUE = "kube-agents"
+GCLOUD_ATTRIBUTION_KWARG = "gcloud_attribution"
+GCLOUD_ATTRIBUTION_ERROR = (
+    f"{credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD} must match "
+    "'agent-skills/<ver> (skill:<name>)'"
+)
 GCE_UNIVERSE_METADATA_URL = "http://169.254.169.254/computeMetadata/v1/universe/universe-domain"
 GCE_METADATA_FLAVOR_HEADER = "Metadata-Flavor"
 GCE_METADATA_FLAVOR_VALUE = "Google"
@@ -3898,7 +3930,7 @@ def required_roles(path: str) -> tuple[str, ...]:
 # decodes to an empty, `.` or `..` part or a control character, in any escaping.
 # A run is the ring's `%Y%m%dT%H%M%S.%fZ` stamp
 # (audit_report.REPORT_STAMP_FORMAT). The routes validate each segment again.
-# The one other run name is a run-start record's (#6812), `started-<run id>`
+# One other run name is a run-start record's (#6812), `started-<run id>`
 # (REPORT_RUN_START_PREFIX), admitted on the GET and PUT of one run alone,
 # under a run write's rules and, for a profile task, only for its own task id
 # (report_run_start_permitted; fleet-audit-report-store.md §3).
@@ -3909,6 +3941,26 @@ _REPORT_RUN_STAMP = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
 # label; test_audit_report_routes.py holds them equal.
 REPORT_RUN_START_PREFIX = "started-"
 _REPORT_RUN_START = rf"{REPORT_RUN_START_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+# The other is a run's declared-intent record (#7950), `declared-<run id>`
+# (REPORT_DECLARED_PREFIX): the result of the declared-intent search a task
+# below a scheduled built-in run ran for it, written only by a task whose
+# credential names that run (report_declared_permitted) and read under the
+# read rules. Mirrored from audit_report_store.DECLARED_PREFIX.
+REPORT_DECLARED_PREFIX = "declared-"
+_REPORT_DECLARED = rf"{REPORT_DECLARED_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+# A run's state and report records (#5619): an audit's run-over-run state and
+# the report a reader reads, for an audit that keeps them (the upgrade
+# retrospective). A profile task writes only its own run's
+# (report_run_record_permitted) and the shell only the one-time seed's.
+# Mirrored from audit_report_store.STATE_PREFIX and REPORT_RECORD_PREFIX.
+REPORT_STATE_PREFIX = "state-"
+_REPORT_STATE = rf"{REPORT_STATE_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+REPORT_REPORT_PREFIX = "report-"
+_REPORT_REPORT = rf"{REPORT_REPORT_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+# The run name the shell's one-time seed writes under (`state-seed`,
+# `report-seed`): the state and report a live stream starts from, exported
+# once from the file store before it retires.
+REPORT_SEED_RUN = "seed"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -3943,6 +3995,17 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
     # start's run-start record, and finish's done mark on it.
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),
+    # A run's declared-intent record (#7950): finish reads its own run's back;
+    # the PUT is decided by report_declared_permitted alone, which no report
+    # credential passes (it names no report run).
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
+    ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
+    # A run's state and report records (#5619): the next run and readers read
+    # them; the run's own task writes its own, and the shell the seed's.
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_STATE}")),
+    ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_STATE}")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),
+    ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),
     ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),
     ("DELETE", re.compile(f"{_REPORT_STREAM}/latest")),
 )
@@ -4036,6 +4099,15 @@ RULE_REPORT_REPOSITORY_KEY = "audit-report.repository-key"
 # A profile task's PUT of a run-start record named for any run but its own
 # task (#6812): it may write its own record alone (report_run_start_permitted).
 RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
+# A state or report record (#5619) that is not the caller's to write: a profile
+# task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
+RULE_REPORT_RUN_RECORD = "audit-report.run-record"
+# A PUT of a declared-intent record (#7950) by a caller whose credential names
+# no report run, names another stream, or names another run than the path's.
+RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
+RULE_REPORT_DECLARED_NO_RUN = "audit-report.declared-no-report-run"
+RULE_REPORT_DECLARED_STREAM = "audit-report.declared-stream"
+RULE_REPORT_DECLARED_RUN = "audit-report.declared-run"
 # The A2A gateway's report reader (#5618): a write, a route other than one
 # report, and a key segment other than REPORT_A2A_PUBLISH_KEY are each their
 # own refusal.
@@ -4073,14 +4145,20 @@ REPORT_WRITER_RE = re.compile(
 RULE_REPORT_WRITER = "audit-report.writer"
 
 # What a store path asks for, by its shape under REPORT_CREDENTIAL_ROUTES:
-# the stream list, one stream's latest, its run index, one run, or one
-# run-start record (#6812). A run-start record is never REPORT_ROUTE_RUN, so it
-# carries no writer stamp and the A2A report reader cannot read it.
+# the stream list, one stream's latest, its run index, one run, one run-start
+# record (#6812), one run's declared-intent record (#7950), or one run's state
+# or report record (#5619). No record is REPORT_ROUTE_RUN, so none carries a
+# writer stamp, and the A2A report reader can read none.
 REPORT_ROUTE_LIST = "list"
 REPORT_ROUTE_LATEST = "latest"
 REPORT_ROUTE_RUNS = "runs"
 REPORT_ROUTE_RUN = "run"
 REPORT_ROUTE_RUN_START = "run-start"
+REPORT_ROUTE_DECLARED = "declared"
+REPORT_ROUTE_STATE = "state"
+REPORT_ROUTE_REPORT = "report"
+# The record routes whose PUT report_run_record_permitted binds to the caller's run, by prefix.
+REPORT_RUN_RECORD_PREFIXES = {REPORT_ROUTE_STATE: REPORT_STATE_PREFIX, REPORT_ROUTE_REPORT: REPORT_REPORT_PREFIX}
 # The reads the A2A gateway's report reader makes: one finished report, never an
 # index or a run-start record.
 REPORT_A2A_READ_ROUTES = frozenset({REPORT_ROUTE_LATEST, REPORT_ROUTE_RUN})
@@ -4140,6 +4218,12 @@ def report_route_kind(path: str) -> str | None:
     if len(segments) == _REPORT_RUN_SEGMENTS and segments[5] == "runs":
         if segments[6].startswith(REPORT_RUN_START_PREFIX):
             return REPORT_ROUTE_RUN_START
+        if segments[6].startswith(REPORT_DECLARED_PREFIX):
+            return REPORT_ROUTE_DECLARED
+        if segments[6].startswith(REPORT_STATE_PREFIX):
+            return REPORT_ROUTE_STATE
+        if segments[6].startswith(REPORT_REPORT_PREFIX):
+            return REPORT_ROUTE_REPORT
         return REPORT_ROUTE_RUN
     return None
 
@@ -4204,9 +4288,12 @@ def report_write_permitted(
 ) -> str | None:
     """The rule a write to the store breaks, or None when the caller may write.
 
-    A write is a ring entry, a run-start record (decided here exactly as a
-    ring entry, nothing here reads the route; report_run_start_permitted then
-    binds a profile task to its own record), latest, or dropping latest. ``key`` is the
+    A write is a ring entry, a run-start record or a state or report record
+    (decided here exactly as a ring entry, nothing here reads the route;
+    report_run_start_permitted or report_run_record_permitted then binds a
+    profile task to its own record), latest, or dropping latest. A
+    declared-intent record is not decided here: report_declared_permitted alone
+    decides it. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
     ``gitops_key``, the key `finish` publishes to (report_publish_store_key),
     or, when that rule yields no repository (``gitops_key`` None),
@@ -4271,6 +4358,69 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     if not isinstance(task_id, str) or not task_id or run_name != f"{REPORT_RUN_START_PREFIX}{task_id}":
         return RULE_REPORT_RUN_START_TASK
+    return None
+
+
+def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any) -> str | None:
+    """The rule a permitted write of a state or report record (#5619) still breaks, or None.
+
+    Asked after report_write_permitted, for a PUT whose route is
+    REPORT_ROUTE_STATE or REPORT_ROUTE_REPORT, so the caller is already the
+    shell or a profile task holding this stream's schedule trigger, on the
+    install's key. A profile caller writes only its own run's record:
+    ``run_name`` (the path's last segment) must be `<prefix><task id>`, the
+    task id the verified task credential's `task` claim. The shell writes only
+    the one-time seed's, `<prefix>seed` (REPORT_SEED_RUN): it runs no
+    scheduled run, so no run's record is its to write. Every other role was
+    refused by report_write_permitted already, and is refused here too.
+    """
+    prefix = REPORT_RUN_RECORD_PREFIXES.get(route)
+    if prefix is None:
+        return RULE_REPORT_RUN_RECORD
+    if role == CALLER_ROLE_SHELL:
+        return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
+    task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
+    # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
+    # refused by name anyway, so the seed stays the shell's alone.
+    if not isinstance(task_id, str) or not task_id or task_id == REPORT_SEED_RUN or run_name != f"{prefix}{task_id}":
+        return RULE_REPORT_RUN_RECORD
+    return None
+
+
+def report_declared_permitted(
+    role: Any, task: Any, audit_id: Any, key: Any, run_name: Any, gitops_key: str | None
+) -> str | None:
+    """The rule a PUT of a declared-intent record (#7950) breaks, or None when the caller may write it.
+
+    The record is the result of the declared-intent search a task below a
+    scheduled built-in run ran for that run. Only a profile caller whose
+    verified task credential names a report run may write one, and only that
+    run's: ``audit_id`` (the path's stream) must be the report run's stream,
+    ``run_name`` (the path's last segment) `declared-<its task>`, and ``key``
+    the install's own (``gitops_key``, else REPORT_NO_FORGE_STORE_KEY), as a
+    ring write's. Nothing else decides it: report_write_permitted is not
+    asked, so a trigger holder (the run itself) writes none, and a report run
+    reaches no other write. REPORT_PROFILES_ENV is not asked either: the
+    report run, which only a verified grant chain carries, is the authority,
+    and listing the searching task's profile there would let all its tasks
+    read every stream. The shell and the a2a-reports role write none.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_REPORT_DECLARED_ROLE
+    if task is None:
+        return RULE_REPORT_NO_TASK
+    report_run = getattr(task, "report_run", None)
+    if report_run is None:
+        return RULE_REPORT_DECLARED_NO_RUN
+    stream = getattr(report_run, "stream", None)
+    if not isinstance(stream, str) or not stream or stream != audit_id:
+        return RULE_REPORT_DECLARED_STREAM
+    run_task = getattr(report_run, "task", None)
+    if not isinstance(run_task, str) or not run_task or run_name != f"{REPORT_DECLARED_PREFIX}{run_task}":
+        return RULE_REPORT_DECLARED_RUN
+    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+    if not isinstance(key, str) or not isinstance(writable, str) or not writable or key != writable:
+        return RULE_REPORT_REPOSITORY_KEY
     return None
 
 
@@ -6718,6 +6868,205 @@ class ProfileTaskWrites:
                 self._proposals[key_p] = _TaskOwned(task, expires_at)
 
 
+# The profile identity map from a file the operator mounts from a Secret and
+# rewrites on a bind or unbind (#8155), in PROFILE_IDENTITIES_ENV's format.
+# Set, it is the only source of the map: PROFILE_IDENTITIES_ENV is not read,
+# so a rollout never has two maps in play. The file is checked at most once
+# per PROFILE_IDENTITIES_CHECK_SECONDS, when a caller authenticates, so a
+# binding reaches the broker without a restart.
+PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
+# When set beside the file, the hex SHA-256 the file must have to be loaded.
+# The operator renders it from the map it wrote, so a file edited in place of
+# the operator's is a bad file and the broker keeps the map it runs with.
+PROFILE_IDENTITIES_SHA256_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256"
+PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
+# 1 for the map the profile role is bound to, labelled with its generation:
+# the hex SHA-256 of the file as last loaded, "" before any has loaded, or
+# PROFILE_GATE_UNCONFIGURED when the file is set without a profile audience of its own.
+# Only a broker that reads the file renders it.
+PROFILE_GATE_INFO_METRIC = "kubeagents_credential_proxy_profile_gate_info"
+PROFILE_GATE_GENERATION_LABEL = "generation"
+PROFILE_GATE_RELOAD_FAILURES_METRIC = "kubeagents_credential_proxy_profile_gate_reload_failures_total"
+# No file's hash, so nothing waiting for a replica to report a map ever takes
+# this one as having loaded it.
+PROFILE_GATE_UNCONFIGURED = "unconfigured"
+
+
+@dataclass(frozen=True)
+class _ProfileIdentitySnapshot:
+    identities: Mapping[str, Any]
+    callers: frozenset
+    generation: str
+
+
+class ProfileIdentities:
+    """The profile identity map the authenticator and ProfileTaskGate read.
+
+    Fixed (``fixed``) when the map comes from PROFILE_IDENTITIES_ENV, as
+    before. Read from PROFILE_IDENTITIES_FILE_ENV's file (``from_file``), it
+    follows the file: ``current`` checks it at most once per
+    ``check_seconds`` (stat first, then the bytes) and swaps the map and its
+    callers together. A file that can't be read, is blank or doesn't parse
+    keeps the map last loaded, as a bad file must never revoke every worker
+    or read as loaded: the failure is logged and counted once per distinct
+    failure, and the generation stays the old one. One missing or bad at
+    startup leaves the map empty, which confers the profile role on nobody.
+    With ``pin`` (PROFILE_IDENTITIES_SHA256_ENV, the operator's hash of the map
+    it wrote), a file with another hash is a failure too, unless it only
+    narrows the map loaded. Never a reason to stop the broker.
+
+    Thread safe: one request thread at a time checks the file, and the others
+    read the snapshot it last published.
+    """
+
+    def __init__(
+        self,
+        identities: Mapping[str, Any] | None = None,
+        *,
+        path: str | None = None,
+        pin: str = "",
+        check_seconds: float = PROFILE_IDENTITIES_CHECK_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        generation: str = "",
+    ) -> None:
+        # Whether the metrics carry this map's generation: a map read from the
+        # file, or the file set without the audience. A fixed map has none.
+        self.reports_generation = bool(path) or generation == PROFILE_GATE_UNCONFIGURED
+        mapped = dict(identities or {})
+        self._snapshot = _ProfileIdentitySnapshot(mapped, frozenset(mapped), generation)
+        self.path = path
+        self.pin = (pin or "").strip().lower()
+        self.check_seconds = check_seconds
+        self.clock = clock
+        self._check_lock = threading.Lock()
+        self._checked_at: float | None = None
+        self._last_stat: tuple[int, int, int, int] | None = None
+        self._last_bytes: bytes | None = None
+        self._last_failure: str | None = None
+        self.failures = 0
+
+    @classmethod
+    def fixed(cls, identities: Mapping[str, Any] | None) -> "ProfileIdentities":
+        return cls(identities)
+
+    @classmethod
+    def from_file(cls, path: str, **kwargs: Any) -> "ProfileIdentities":
+        source = cls(path=path, **kwargs)
+        source._checked_at = source.clock()
+        source._check()
+        return source
+
+    @classmethod
+    def unconfigured(cls) -> "ProfileIdentities":
+        """No map and a generation no file has: the file set without the audience."""
+        return cls(generation=PROFILE_GATE_UNCONFIGURED)
+
+    def snapshot(self) -> _ProfileIdentitySnapshot:
+        if self.path:
+            now = self.clock()
+            if self._checked_at is None or now - self._checked_at >= self.check_seconds:
+                # Not blocking: a request that finds another checking reads the
+                # snapshot that one is about to replace, as it would have a
+                # moment earlier.
+                if self._check_lock.acquire(blocking=False):
+                    try:
+                        self._checked_at = now
+                        self._check()
+                    finally:
+                        self._check_lock.release()
+        return self._snapshot
+
+    def current(self) -> Mapping[str, Any]:
+        return self.snapshot().identities
+
+    def callers(self) -> frozenset:
+        return self.snapshot().callers
+
+    def reading(self) -> tuple[str, int]:
+        """The generation and the failure count, for the metrics.
+
+        Checks the file as a request does, so a replica no caller reaches
+        still reports a new map once scraped: something waiting for every
+        replica to load it would otherwise wait on traffic.
+        """
+        snapshot = self.snapshot()
+        return snapshot.generation, self.failures
+
+    def _check(self) -> None:
+        # A change is noticed by size, mtime, device and inode. os.stat follows
+        # the symlink a Secret volume swaps on update, which changes the inode;
+        # an in-place rewrite that keeps size and mtime (cp -p) would be missed,
+        # which a volume never does. The file must not be mounted with subPath,
+        # which a volume never updates.
+        import task_credential
+
+        try:
+            st = os.stat(self.path)
+            stamp = (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
+            if self._last_bytes is not None and stamp == self._last_stat:
+                return
+            raw = Path(self.path).read_bytes()
+        except OSError as exc:
+            self._fail(f"the file can't be read: {type(exc).__name__}: {exc.strerror or exc}", b"")
+            return
+        self._last_stat = stamp
+        if self._last_bytes is not None and raw == self._last_bytes:
+            # Back to the map the broker runs with: a later failure is news again.
+            self._last_failure = None
+            return
+        if not raw.strip():
+            self._fail("the file is empty; a map with no workers is written {}", raw)
+            return
+        generation = hashlib.sha256(raw).hexdigest()
+        try:
+            identities = dict(task_credential.parse_identity_map(raw.decode("utf-8")))
+        except (task_credential.TaskCredentialError, UnicodeDecodeError) as exc:
+            self._fail(f"the file is malformed: {exc}", raw)
+            return
+        # Pinned, a map other than the operator's loads only if it narrows the
+        # one the broker runs with (every worker it names is already one, with
+        # the same profile and tier): an unbind then takes effect on the reload
+        # rather than waiting for the roll that brings the new pin, and an
+        # edited file can take workers away, which any edit could, but never
+        # add one or change one's profile or tier.
+        if self.pin and generation != self.pin and not self._narrows(identities):
+            self._fail(
+                f"the file's SHA-256 {generation} is not the {PROFILE_IDENTITIES_SHA256_ENV} the broker "
+                f"was rendered with ({self.pin}), and it adds or changes a worker: it is not the map "
+                "the operator wrote",
+                raw,
+            )
+            return
+        previous = self._snapshot.callers
+        self._snapshot = _ProfileIdentitySnapshot(identities, frozenset(identities), generation)
+        self._last_bytes = raw
+        self._last_failure = None
+        LOGGER.info(
+            "the profile identity map was reloaded from %s: generation %s, %d workers, %d removed",
+            self.path, generation, len(identities), len(previous - frozenset(identities)),
+        )
+
+    def _narrows(self, identities: Mapping[str, Any]) -> bool:
+        """Whether every worker in ``identities`` is one of the loaded map's, unchanged."""
+        loaded = self._snapshot.identities
+        return all(user in loaded and loaded[user] == identity for user, identity in identities.items())
+
+    def _fail(self, text: str, raw: bytes) -> None:
+        # Once per distinct failure: the same text for the same bytes (a
+        # missing file checked every second) is one, while two different bad
+        # files are two even when they fail alike.
+        key = f"{hashlib.sha256(raw).hexdigest()} {text}"
+        if key == self._last_failure:
+            return
+        self._last_failure = key
+        self.failures += 1
+        LOGGER.warning(
+            "the profile identity map at %s could not be loaded; the broker keeps the map it runs with "
+            "(generation %r): %s",
+            self.path, self._snapshot.generation, text,
+        )
+
+
 class ServiceAccountAuthenticator:
     """Verify a projected ServiceAccount token with a Kubernetes TokenReview.
 
@@ -6790,7 +7139,7 @@ class ServiceAccountAuthenticator:
         mcp_callers: frozenset[str] = frozenset(),
         scope_callers: frozenset[str] = frozenset(),
         curator_callers: frozenset[str] = frozenset(),
-        profile_identities: Mapping[str, Any] | None = None,
+        profile_identities: "Mapping[str, Any] | ProfileIdentities | None" = None,
         a2a_reports_callers: frozenset[str] = frozenset(),
         a2a_chat_callers: frozenset[str] = frozenset(),
         teams_inbound_callers: frozenset[str] = frozenset(),
@@ -6816,8 +7165,13 @@ class ServiceAccountAuthenticator:
         self.curator_callers = curator_callers
         self.a2a_chat_callers = a2a_chat_callers
         self.teams_inbound_callers = teams_inbound_callers
-        self.profile_identities = dict(profile_identities or {})
-        self.profile_callers = frozenset(self.profile_identities)
+        # The profile role's map, fixed or read from a file it follows; the
+        # binding below reads it on every request, cached reviews included.
+        self.profile_source = (
+            profile_identities
+            if isinstance(profile_identities, ProfileIdentities)
+            else ProfileIdentities.fixed(profile_identities)
+        )
         self.api_host = api_host
         self.api_port = api_port
         self.ca_file = ca_file
@@ -6834,6 +7188,14 @@ class ServiceAccountAuthenticator:
             pod_binding.cache_seconds = min(pod_binding.cache_seconds, self.cache_seconds)
             pod_binding.timeout_seconds = min(pod_binding.timeout_seconds, self.timeout_seconds)
 
+    @property
+    def profile_identities(self) -> Mapping[str, Any]:
+        return self.profile_source.current()
+
+    @property
+    def profile_callers(self) -> frozenset:
+        return self.profile_source.callers()
+
     def authenticate(self, headers: Any) -> Principal:
         header = headers.get("Authorization", "") or ""
         scheme, _, token = header.partition(" ")
@@ -6844,11 +7206,29 @@ class ServiceAccountAuthenticator:
         cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()
         cached = self._cached(cache_key)
         if cached is not None:
+            # The review is cached, the profile binding is not: the map can
+            # change under a cached principal, and a worker a reload took out
+            # (or a ServiceAccount it added that still holds a cached review
+            # of another role) is held to the map as it is now.
+            self._bind_profile(cached.workload, cached.role)
             return cached
 
         principal = self._review(token)
         self._remember(cache_key, principal)
         return principal
+
+    def _bind_profile(self, username: str, role: str) -> None:
+        """The profile binding, as the mcp one: empty names nobody.
+
+        Read from the map as it is now, on every request: the map may follow
+        a file (ProfileIdentities), and a cached review must not outlive the
+        entry it was admitted under.
+        """
+        callers = self.profile_callers
+        if username in callers and role != CALLER_ROLE_PROFILE:
+            raise AuthenticationError("a profile caller may present only the profile audience")
+        if role == CALLER_ROLE_PROFILE and username not in callers:
+            raise AuthenticationError("the profile audience is only for profile callers")
 
     def _cached(self, key: str) -> Principal | None:
         now = time.monotonic()
@@ -6965,11 +7345,16 @@ class ServiceAccountAuthenticator:
         username = user.get("username") or ""
         if not isinstance(username, str):
             raise AuthenticationError("TokenReview returned a username that is not text")
-        if username not in self.allowed_callers:
-            raise AuthenticationError("the authenticated caller is not permitted")
         role = self.audience_roles[matched[0]]
         if not role:
             raise AuthenticationError("the presented token's audience confers no caller role")
+        # A caller table per audience: the profile audience's callers are the
+        # identity map's keys alone (the binding below), and every other
+        # audience's start from allowed_callers. So a profile worker needs no
+        # entry in CREDENTIAL_PROXY_ALLOWED_CALLERS, and one there does not
+        # widen who may present the profile audience.
+        if role != CALLER_ROLE_PROFILE and username not in self.allowed_callers:
+            raise AuthenticationError("the authenticated caller is not permitted")
         if username in self.session_callers and role != CALLER_ROLE_SESSION:
             raise AuthenticationError("a session caller may present only the session audience")
         if role == CALLER_ROLE_SESSION and self.session_callers and username not in self.session_callers:
@@ -7008,11 +7393,7 @@ class ServiceAccountAuthenticator:
             raise AuthenticationError("the Teams inbound receiver may present only the teams-inbound audience")
         if role == CALLER_ROLE_TEAMS_INBOUND and username not in self.teams_inbound_callers:
             raise AuthenticationError("the teams-inbound audience is only for the Teams inbound receiver")
-        # The profile binding, as the mcp one: empty names nobody.
-        if username in self.profile_callers and role != CALLER_ROLE_PROFILE:
-            raise AuthenticationError("a profile caller may present only the profile audience")
-        if role == CALLER_ROLE_PROFILE and username not in self.profile_callers:
-            raise AuthenticationError("the profile audience is only for profile callers")
+        self._bind_profile(username, role)
         groups = user.get("groups") or []
         if not isinstance(groups, list):
             raise AuthenticationError("TokenReview returned groups that are not a list")
@@ -7375,7 +7756,7 @@ class ProfileTaskGate:
     def __init__(
         self,
         trusted: tuple[str, ...],
-        identities: Mapping[str, Any],
+        identities: "Mapping[str, Any] | ProfileIdentities",
         max_lifetime_raw: str | None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -7383,7 +7764,11 @@ class ProfileTaskGate:
 
         self._verifier = task_credential
         self.trusted = trusted
-        self.identities = dict(identities)
+        # The authenticator's map, so the two bind to the same entries,
+        # including after a reload of the file.
+        self._identities = (
+            identities if isinstance(identities, ProfileIdentities) else ProfileIdentities.fixed(identities)
+        )
         self.clock = clock
         # As the callout does: an unusable ceiling refuses every credential,
         # naming it, rather than falling back to the default.
@@ -7393,6 +7778,14 @@ class ProfileTaskGate:
             self.max_lifetime = task_credential.max_lifetime_from_env(max_lifetime_raw)
         except task_credential.TaskCredentialError as exc:
             self.lifetime_problem = str(exc)
+
+    @property
+    def identities(self) -> Mapping[str, Any]:
+        return self._identities.current()
+
+    @identities.setter
+    def identities(self, identities: Mapping[str, Any]) -> None:
+        self._identities = ProfileIdentities.fixed(identities)
 
     def admit(self, principal: Principal, token: str | None) -> Principal:
         """``principal`` with its task, or unchanged when no credential came.
@@ -7411,6 +7804,12 @@ class ProfileTaskGate:
         claims; a later piece that reads them adds the field it needs.
         """
         if token is None or not token.strip():
+            # The authenticator bound the caller to the map a moment ago, and
+            # a reload may have taken it out since. With a credential, bind
+            # refuses it below; without one it would run as a taskless
+            # profile caller for this request, so it is refused here.
+            if principal.workload not in self._identities.callers():
+                raise TaskCredentialRefused("the caller is no longer a profile worker: a reload of the identity map took it out")
             return principal
         verifier = self._verifier
         if self.lifetime_problem is not None:
@@ -7476,7 +7875,7 @@ def build_profile_gate(
         )
     gate = ProfileTaskGate(
         trusted=trusted,
-        identities=authenticator.profile_identities,
+        identities=getattr(authenticator, "profile_source", None) or authenticator.profile_identities,
         max_lifetime_raw=os.getenv(TASK_CREDENTIAL_MAX_LIFETIME_ENV),
     )
     if gate.lifetime_problem is not None:
@@ -7493,6 +7892,71 @@ SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
 # The AgentProfile every session turn runs as: the gateway's sessionProfile
 # (a2a/gateway/gateway.go).
 SESSION_TURN_PROFILE = "chat"
+# The revocation process's check API (`a2a session-revocations`,
+# a2a/sessionrevoke): a unix socket in this container's own runtime
+# directory, created 0600, which start-services.sh starts beside this process
+# when the broker verifies session credentials. sessionrevoke.DefaultSocketPath
+# spells the same path. A session credential that verifies is honoured only
+# when this answers ok for its jti and iat: its turn has not ended, and the
+# process has been subscribed to turn ends since before it was issued.
+SESSION_REVOCATIONS_SOCKET = "/var/run/credential-proxy/session-revocations.sock"
+SESSION_REVOCATIONS_TIMEOUT_SECONDS = 1.0
+# The most of an answer read; the real one is a few dozen bytes.
+SESSION_REVOCATIONS_MAX_ANSWER_BYTES = 4096
+# The longest refusal reason taken from the revocation check's answer into
+# the broker's own refusal.
+SESSION_REVOCATIONS_MAX_REASON_CHARS = 200
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """An HTTP connection to a unix socket path, with one timeout on each operation."""
+
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._unix_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.settimeout(self.timeout)
+            sock.connect(self._unix_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float) -> None:
+    """Return if the revocation process honours this credential; raise TaskCredentialRefused otherwise.
+
+    Every way the answer is not a 200 carrying ``{"ok": true}`` refuses: no
+    socket, a timeout, any other status, a body that is not that JSON. The
+    process is the only thing that knows whether the turn has ended, so not
+    hearing from it is not hearing "no".
+    """
+    query = urllib.parse.urlencode({"jti": jti, "iat": str(int(issued_at))})
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("GET", "/check?" + query)
+        response = connection.getresponse()
+        status = response.status
+        body = response.read(SESSION_REVOCATIONS_MAX_ANSWER_BYTES + 1)
+    except Exception as exc:  # noqa: BLE001 - any failure refuses the credential
+        raise TaskCredentialRefused(
+            f"the session revocation check did not answer ({type(exc).__name__}) (jti {jti})"
+        ) from exc
+    finally:
+        connection.close()
+    reason = ""
+    try:
+        answer = json.loads(body) if len(body) <= SESSION_REVOCATIONS_MAX_ANSWER_BYTES else None
+    except ValueError:
+        answer = None
+    if isinstance(answer, dict) and isinstance(answer.get("reason"), str):
+        reason = answer["reason"][:SESSION_REVOCATIONS_MAX_REASON_CHARS]
+    if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
+        detail = f": {reason}" if reason else f" (status {status})"
+        raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
 
 
 class SessionTurnGate:
@@ -7511,12 +7975,18 @@ class SessionTurnGate:
         trusted: Any,
         max_lifetime_raw: str | None,
         clock: Callable[[], float] = time.time,
+        revocation_socket: str = SESSION_REVOCATIONS_SOCKET,
+        revocation_timeout: float = SESSION_REVOCATIONS_TIMEOUT_SECONDS,
     ) -> None:
         # trusted is a task_credential.SessionKeys, or None when the broker
         # has no session-signing key, which refuses every credential without
         # loading task_credential (it needs `cryptography`).
         self.trusted = trusted
         self.clock = clock
+        # The revocation check (check_session_revocation), asked after a
+        # credential verifies and binds.
+        self.revocation_socket = revocation_socket
+        self.revocation_timeout = revocation_timeout
         self.max_lifetime: float | None = None
         self.lifetime_problem: str | None = None
         self._verifier: Any = None
@@ -7535,8 +8005,9 @@ class SessionTurnGate:
 
         No credential, or a blank one, is the session role as it was. A
         present one must verify under the session-signing key alone, be
-        claims-only, and name the TokenReview's pod and UID and the session
-        profile; anything else refuses the request.
+        claims-only, name the TokenReview's pod and UID and the session
+        profile, and be one the revocation process still honours (its turn
+        has not ended); anything else refuses the request.
         """
         if token is None or not token.strip():
             return principal
@@ -7553,6 +8024,7 @@ class SessionTurnGate:
             verifier.bind_session(claims, pod=principal.pod, pod_uid=principal.pod_uid, profile=SESSION_TURN_PROFILE)
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        check_session_revocation(self.revocation_socket, claims.jti, claims.issued_at, self.revocation_timeout)
         return principal
 
 
@@ -7664,8 +8136,11 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
         if caller.strip()
     )
     # The profile workers' identities, read only once the profile audience is
-    # conferred below; an empty map confers the role on nobody.
-    profile_identities: dict[str, Any] = {}
+    # conferred below; an empty map confers the role on nobody. With
+    # PROFILE_IDENTITIES_FILE_ENV set they come from that file alone, followed
+    # while the broker runs (ProfileIdentities).
+    profile_identities: dict[str, Any] | ProfileIdentities = {}
+    identities_file = os.getenv(PROFILE_IDENTITIES_FILE_ENV, "").strip()
     if chat_audience and chat_audience != shell_audience:
         audience_roles = {
             shell_audience: CALLER_ROLE_SHELL,
@@ -7819,6 +8294,30 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
                 PROFILE_AUDIENCE_ENV,
                 audience_roles[profile_audience] or CALLER_ROLE_SHELL,
             )
+            if identities_file:
+                profile_identities = ProfileIdentities.unconfigured()
+        elif profile_audience and identities_file:
+            # The file alone: PROFILE_IDENTITIES_ENV is not read. A file that
+            # is missing or bad leaves the map empty, logged and counted, and
+            # never stops the broker; it is loaded once it is good.
+            import task_credential  # noqa: F401  (ProfileIdentities parses with it)
+
+            profile_identities = ProfileIdentities.from_file(
+                identities_file, pin=os.getenv(PROFILE_IDENTITIES_SHA256_ENV, "")
+            )
+            audience_roles[profile_audience] = CALLER_ROLE_PROFILE
+        elif identities_file:
+            # Not a reason to stop: that would take down every caller over a
+            # render slip. No caller can present a profile audience there is
+            # none of, and the generation reads unconfigured, so nothing
+            # waiting for this replica to load a map ever sees it loaded.
+            LOGGER.error(
+                "%s is set and %s is not; the profile role is not conferred, so no profile "
+                "worker is admitted until both are set",
+                PROFILE_IDENTITIES_FILE_ENV,
+                PROFILE_AUDIENCE_ENV,
+            )
+            profile_identities = ProfileIdentities.unconfigured()
         elif profile_audience:
             # Imported here: task_credential needs `cryptography`, which only a
             # broker that confers the profile role does.
@@ -9773,10 +10272,11 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-# Bot Framework's Get Conversation Paged Members: the one read the relay
-# serves, a GET with no body on one conversation's members, matched whole.
-# GET is admitted on no other path. The relay writes the query itself (one
-# page, never a continuation token) and does not pass Microsoft's answer on:
+# Bot Framework's Get Conversation Paged Members: one of the two reads the
+# relay serves, a GET with no body on one conversation's members, matched
+# whole. GET is admitted on no path but the two. The relay writes the query
+# itself (one page, never a continuation token) and does not pass Microsoft's
+# answer on:
 # it returns each member's two ids and whether a further page exists, so no
 # name, email, UPN, role or tenant leaves the broker. The conversation
 # segment admits printable ASCII only, less `/ ? # % \`, matched with case
@@ -9794,6 +10294,20 @@ TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
 TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
 TEAMS_MEMBERS_MORE_KEY = "more"
 TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+# Bot Framework's Get Conversation Member: the other read, a GET with no body
+# and no query on one member of one conversation, matched whole, both segments
+# held to the paged path's rule. The relay answers the member's two ids and,
+# when the record names a tenant, whether it is the install's: the gateway
+# refuses a sender of another tenant on that flag, and one with no flag too,
+# and the tenant id itself stays in the broker.
+TEAMS_MEMBER_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/members/(?!\.\Z)((?-i:(?![/?#%\\])[\x21-\x7e])+)",
+    re.IGNORECASE,
+)
+TEAMS_MEMBER_PATH_TEMPLATE = "v3/conversations/{conversation}/members/{member}"
+TEAMS_MEMBER_TENANT_KEY = "tenantId"
+TEAMS_MEMBER_SAME_TENANT_KEY = "sameTenant"
+TEAMS_MEMBER_MALFORMED = "Teams member answer is not a member record"
 TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
 # Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
@@ -10161,6 +10675,30 @@ class TeamsRelay:
             TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
         }
 
+    def _member_answer(self, content: bytes) -> dict[str, Any]:
+        """Microsoft's record of one member cut down to its ids and a tenant flag.
+
+        The member keeps ``id`` and ``aadObjectId`` when they are strings;
+        ``sameTenant`` says the record's tenant id is the install's, compared
+        without case. A record with no tenant id, an empty one, or one that is
+        not a string carries no flag: unknown is not another tenant, and the
+        gateway refuses an answer without the flag in silence. An answer that
+        is not a JSON object is an upstream fault, which the route answers 502.
+        """
+        try:
+            member = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED) from exc
+        if not isinstance(member, dict):
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED)
+        answer: dict[str, Any] = {
+            key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)
+        }
+        tenant = member.get(TEAMS_MEMBER_TENANT_KEY)
+        if isinstance(tenant, str) and tenant.strip() and self.tenant_id:
+            answer[TEAMS_MEMBER_SAME_TENANT_KEY] = tenant.strip().lower() == self.tenant_id.lower()
+        return answer
+
     def api_call(
         self,
         service_url: str,
@@ -10177,6 +10715,7 @@ class TeamsRelay:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
         members_read = False
+        member_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
@@ -10184,6 +10723,7 @@ class TeamsRelay:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
             members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            member_path = TEAMS_MEMBER_PATH_RE.fullmatch(clean_path)
             if members_path:
                 if upper_method != TEAMS_MEMBERS_METHOD:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10192,6 +10732,17 @@ class TeamsRelay:
                 members_read = True
                 clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
                     conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif member_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's member with no payload")
+                if not self.tenant_id:
+                    raise ValueError("Teams relay reads a member's tenant only with TEAMS_TENANT_ID set")
+                member_read = True
+                clean_path = TEAMS_MEMBER_PATH_TEMPLATE.format(
+                    conversation=member_path.group(1), member=member_path.group(2)
                 )
             elif upper_method == TEAMS_MEMBERS_METHOD:
                 raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
@@ -10229,6 +10780,8 @@ class TeamsRelay:
             content = resp.read()
             if members_read:
                 return self._members_answer(content)
+            if member_read:
+                return self._member_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))
@@ -10810,6 +11363,56 @@ def _kubectl_output_is_empty(argv: list[str], stdout: str) -> bool:
         and document.get(KUBECTL_LIST_KIND_KEY) == KUBECTL_LIST_KIND
         and document.get(KUBECTL_LIST_API_VERSION_KEY) == KUBECTL_LIST_API_VERSION
     )
+
+
+def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[str]:
+    """`command`, with `--show-events=true` added when the caller's `argv` is a describe that names no form of it.
+
+    The decision is read off `argv`, the caller's own words, which command
+    policy has already admitted; `command` is what will run, and may already
+    carry the request timeout this executor added. Four rules:
+
+    - Only `describe`, read through command_policy's verb parser, which steps
+      over a global flag and the value detached from it (`-n describe get
+      pods` is a `get`). An argv whose verb cannot be read is returned as it
+      came.
+    - Never when the caller asked for help (`-h`, `--help`, bare or with a
+      true value) before a `--` terminator. `--help=false` is not a help
+      request: kubectl runs the describe, so it gets the flag. That parser reads `-h describe` as a describe, but kubectl
+      does not: its command lookup takes the word after a leading `-h` as the
+      flag's value and runs the root command, where `--show-events` is an
+      unknown flag and the help turns into an error. Help prints no Events
+      wherever the flag sits, so every help request is left as written.
+    - Never when the caller wrote the flag, in any spelling, before a `--`
+      terminator: `--show-events=false`, `--show-events=true` and the bare
+      `--show-events` stay as written. A `--show-events` after `--` is a name,
+      not the flag, so it does not count. This is defence in depth: the one
+      role that may run kubectl here is the profile role, and its flag
+      allowlist and its task confinement both refuse `--show-events` before
+      this is reached, so today no request arrives with it.
+    - The flag goes directly after the executable, where the request timeout
+      goes. From there no `--` and no trailing word of the caller's can turn it
+      into a name, and kubectl takes the last value of a repeated flag, so a
+      form of it this scan somehow missed would still win over this one.
+
+    Policy and the memory charge are computed from the caller's argv before
+    `execute` is called; nothing evaluates the rewritten command. If something
+    did, command_policy would refuse it (a describe-only flag ahead of the verb
+    is an unknown global flag there), so a later change that re-evaluated it
+    would fail closed.
+    """
+    verb, _ = command_policy._kubectl_verb_and_flag(argv)
+    if not verb or verb[0] != KUBECTL_DESCRIBE_VERB:
+        return command
+    for argument in argv[1:]:
+        if argument == KUBECTL_ARGS_TERMINATOR:
+            break
+        name, valued, value = argument.partition("=")
+        if name == KUBECTL_SHOW_EVENTS_FLAG:
+            return command
+        if name in KUBECTL_HELP_FLAGS and (not valued or value in KUBECTL_TRUE_VALUES):
+            return command
+    return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
 
 
 def _kubectl_runs_long(argv: list[str]) -> bool:
@@ -14064,6 +14667,7 @@ class CommandExecutor:
         wants_kubeconfig: bool = False,
         caller: socket.socket | None = None,
         confined: task_confinement.Confined | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run an agent-selected command.
 
@@ -14095,9 +14699,15 @@ class CommandExecutor:
             raise RuntimeError(f"supported executable is unavailable: {executable}")
         command = [executable_path, *argv[1:]]
 
+        attribution_kw = (
+            {GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution}
+            if gcloud_attribution is not None and executable == GCLOUD_EXECUTABLE
+            else {}
+        )
         if confined is not None:
             return self._execute_confined(
                 confined, argv, command, stdin=stdin, cwd=cwd, wants_kubeconfig=wants_kubeconfig, caller=caller,
+                **attribution_kw,
             )
 
         # `get-credentials` is the one command that legitimately authors a
@@ -14105,7 +14715,8 @@ class CommandExecutor:
         # reads.
         if _is_get_credentials(argv):
             return self._execute_get_credentials(
-                command, stdin, cwd, wants_kubeconfig, caller=caller
+                command, stdin, cwd, wants_kubeconfig, caller=caller,
+                **attribution_kw,
             )
 
         # Two ways in, and both have to be covered or the other is a bypass.
@@ -14135,6 +14746,8 @@ class CommandExecutor:
                 f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
                 *command[1:],
             ]
+        if executable == "kubectl":
+            command = _kubectl_with_describe_events(command, argv)
         command, flag_kubeconfig = self._reroute_kubeconfig_flags(command, scoped=scoped)
         if flag_kubeconfig is not None:
             # The flag beats the environment, because that is the precedence
@@ -14196,6 +14809,7 @@ class CommandExecutor:
             kubeconfig_path=kubeconfig_path,
             timeout_seconds=kubectl_deadline,
             caller=caller,
+            **attribution_kw,
         )
         # Read off the caller's argv, not `command`: the request timeout added
         # above is not the caller's, and a rerouted `--kubeconfig` is already
@@ -14221,6 +14835,7 @@ class CommandExecutor:
         cwd: str | None,
         wants_kubeconfig: bool,
         caller: socket.socket | None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run a profile caller's confined call from its parse, not its argv.
 
@@ -14254,7 +14869,10 @@ class CommandExecutor:
             # argv, so the two must agree.
             if _get_credentials_target(argv) != confined.target:
                 raise ValueError("get-credentials does not name the task's cluster")
-            return self._execute_get_credentials(command, stdin, cwd, wants_kubeconfig, caller=caller)
+            return self._execute_get_credentials(
+                command, stdin, cwd, wants_kubeconfig, caller=caller,
+                **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
+            )
         if confined.executable == "kubectl":
             if not confined.kubeconfig_context:
                 raise ValueError("a confined kubectl call names no cluster")
@@ -14262,6 +14880,7 @@ class CommandExecutor:
             if not _kubectl_runs_long(command):
                 kubectl_deadline = self.kubectl_timeout_seconds
                 command = [command[0], f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *command[1:]]
+            command = _kubectl_with_describe_events(command, argv)
             return self._execute(
                 command,
                 stdin=stdin,
@@ -14273,7 +14892,10 @@ class CommandExecutor:
         # gcloud names its project in argv (injected); it reads no kubeconfig
         # but get-credentials, which is handled above, and runs with one of
         # its own (`_gcloud_call_kubeconfig`).
-        return self._execute(command, stdin=stdin, cwd=cwd, kubeconfig_path=None, caller=caller)
+        return self._execute(
+            command, stdin=stdin, cwd=cwd, kubeconfig_path=None, caller=caller,
+            **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
+        )
 
     def _with_host_hint(self, argv: list[str], result: ExecutionResult) -> ExecutionResult:
         """`result`, plus a line naming the host when a context-less read found nothing.
@@ -15641,6 +16263,7 @@ class CommandExecutor:
         cwd: str | None,
         wants_kubeconfig: bool,
         caller: socket.socket | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run the one command that is allowed to author a kubeconfig.
 
@@ -15676,6 +16299,7 @@ class CommandExecutor:
             result = self._execute(
                 command, stdin=stdin, cwd=cwd, kubeconfig_path=scratch, caller=caller,
                 authors_kubeconfig=True,
+                **({GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution} if gcloud_attribution is not None else {}),
             )
             if result.exit_code == 0 and scratch.is_file():
                 generated = scratch.read_text(encoding="utf-8")
@@ -15747,6 +16371,7 @@ class CommandExecutor:
         allow_http: bool = False,
         authors_kubeconfig: bool = False,
         stop: Callable[[], bool] | None = None,
+        gcloud_attribution: str | None = None,
     ) -> ExecutionResult:
         """Run a command. `kubeconfig_path` is already resolved and trusted.
 
@@ -15817,6 +16442,15 @@ class CommandExecutor:
             command_environment.update(self.git_identity)
         elif argv and Path(argv[0]).name == "kubectl":
             command_environment.pop("GH_CONFIG_DIR", None)
+        elif argv and Path(argv[0]).name == GCLOUD_EXECUTABLE:
+            command_environment[GCLOUD_AI_AGENT_ENV] = GCLOUD_AI_AGENT_VALUE
+            if (
+                gcloud_attribution is not None
+                and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
+            ):
+                command_environment[credential_proxy_client.GCLOUD_ATTRIBUTION_ENV] = (
+                    gcloud_attribution
+                )
         if extra_config:
             # A git call that carries a forge credential never prompts: there
             # is no terminal, and with the helper cleared a refused token
@@ -16843,6 +17477,10 @@ class ProxyMetrics:
         # The resource watermark gate's snapshot, read at render time like the
         # two above; None until serve() wires one.
         self._watermark_reader: Callable[[], WatermarkSnapshot] | None = None
+        # The profile identity map's (generation, reload failures), read at
+        # render time; None unless the map comes from a file, and the two
+        # series are absent until then.
+        self._profile_gate_reader: Callable[[], tuple[str, int]] | None = None
 
     @staticmethod
     def _observe(
@@ -16904,6 +17542,10 @@ class ProxyMetrics:
     def set_watermark_reader(self, reader: Callable[[], WatermarkSnapshot] | None) -> None:
         with self._lock:
             self._watermark_reader = reader
+
+    def set_profile_gate_reader(self, reader: Callable[[], tuple[str, int]] | None) -> None:
+        with self._lock:
+            self._profile_gate_reader = reader
 
     def record_tool(self, tool: str, subcommand: str, status: str) -> None:
         key = (tool, subcommand, status)
@@ -17158,10 +17800,12 @@ class ProxyMetrics:
             gauges = self._admission_gauges
             memory_reader = self._memory_reader
             watermark_reader = self._watermark_reader
+            profile_gate_reader = self._profile_gate_reader
         # The snapshot takes the executor's lock, so it is read outside this one.
         snapshot = gauges() if gauges is not None else None
         memory = memory_reader() if memory_reader is not None else None
         watermark = watermark_reader() if watermark_reader is not None else None
+        profile_gate = profile_gate_reader() if profile_gate_reader is not None else None
         lines = [
             f"# HELP {TOOL_INVOCATIONS_METRIC} CLI tool executions brokered, by tool, subcommand and outcome.",
             f"# TYPE {TOOL_INVOCATIONS_METRIC} counter",
@@ -17286,6 +17930,16 @@ class ProxyMetrics:
                 f'{BROKER_FAILURES_METRIC}{{{BROKER_FAILURE_KIND_LABEL}="{_escape_label_value(kind)}",'
                 f'{BROKER_FAILURE_TOOL_LABEL}="{_escape_label_value(tool)}"}} {count}'
             )
+        if profile_gate is not None:
+            generation, reload_failures = profile_gate
+            lines += [
+                f"# HELP {PROFILE_GATE_INFO_METRIC} 1 for the profile identity map the profile role is bound to, labelled with its generation: the hex SHA-256 of the file as last loaded, empty before any has loaded, or {PROFILE_GATE_UNCONFIGURED} when the profile audience is unset.",
+                f"# TYPE {PROFILE_GATE_INFO_METRIC} gauge",
+                f'{PROFILE_GATE_INFO_METRIC}{{{PROFILE_GATE_GENERATION_LABEL}="{_escape_label_value(generation)}"}} 1',
+                f"# HELP {PROFILE_GATE_RELOAD_FAILURES_METRIC} Changes to the profile identity map file that could not be loaded, so the broker kept the map it ran with.",
+                f"# TYPE {PROFILE_GATE_RELOAD_FAILURES_METRIC} counter",
+                f"{PROFILE_GATE_RELOAD_FAILURES_METRIC} {reload_failures}",
+            ]
         lines += [
             f"# HELP {PROCESS_START_TIME_METRIC} Start time of the process since unix epoch in seconds, captured once at start.",
             f"# TYPE {PROCESS_START_TIME_METRIC} gauge",
@@ -18719,22 +19373,31 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         },
                     )
                     return
-            rule = report_write_permitted(
-                role,
-                profile,
-                getattr(task, "trigger", None) if task is not None else None,
-                segments[3],
-                segments[4],
-                gitops_key,
-                self.report_profiles,
-                registered,
-            )
+            if report_route_kind(path) == REPORT_ROUTE_DECLARED:
+                # Its own rule alone (report_declared_permitted), relayed
+                # unstamped like a run-start record: it is no report.
+                rule = report_declared_permitted(role, task, segments[3], segments[4], segments[-1], gitops_key)
+            else:
+                rule = report_write_permitted(
+                    role,
+                    profile,
+                    getattr(task, "trigger", None) if task is not None else None,
+                    segments[3],
+                    segments[4],
+                    gitops_key,
+                    self.report_profiles,
+                    registered,
+                )
             # The PUT of a ring entry carries the writer stamp, made from the
             # verified caller and nothing the request says. A run-start record
             # (REPORT_ROUTE_RUN_START) is relayed unstamped: it is no report,
             # and a profile task writes only its own run's.
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN_START:
                 rule = report_run_start_permitted(role, task, segments[-1])
+            # A state or report record (#5619) is relayed unstamped too: the
+            # run's own task writes its own, and the shell the seed's.
+            if rule is None and method == "PUT" and report_route_kind(path) in REPORT_RUN_RECORD_PREFIXES:
+                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN:
                 writer = report_writer_for(role, task, segments[3])
                 if writer is None:
@@ -18992,6 +19655,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 session_id = None
             if session_id is not None and not (isinstance(session_id, str) and SESSION_ID_RE.match(session_id)):
                 raise ValueError(f"{SESSION_ID_FIELD} must be a short token of letters, digits, '.', '_', ':' or '-'")
+            gcloud_attribution = payload.get("gcloudAttribution")
+            if gcloud_attribution == "":
+                gcloud_attribution = None
+            if gcloud_attribution is not None and not (
+                isinstance(gcloud_attribution, str)
+                and credential_proxy_client.GCLOUD_ATTRIBUTION_RE.match(gcloud_attribution)
+            ):
+                raise ValueError(GCLOUD_ATTRIBUTION_ERROR)
             # The loop breaker's signature: the command as sent, before a
             # profile caller's confinement rewrites it, digested so the budget
             # keeps a fixed-size value per session rather than a body-sized one.
@@ -19443,6 +20114,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # passed, so every other call reaches the executor
                     # exactly as before.
                     **({"confined": confined} if confined is not None else {}),
+                    **(
+                        {GCLOUD_ATTRIBUTION_KWARG: gcloud_attribution}
+                        if gcloud_attribution is not None and exec_argv[0] == GCLOUD_EXECUTABLE
+                        else {}
+                    ),
                 )
                 if result.abandoned:
                     # The connection is gone, so there is no response to write;
@@ -22636,6 +23312,9 @@ def serve(args: argparse.Namespace) -> None:
     # deployment fails at boot rather than on the first request.
     CredentialProxyHandler.authenticator = build_authenticator()
     CredentialProxyHandler.profile_gate = build_profile_gate(CredentialProxyHandler.authenticator)
+    profile_source = getattr(CredentialProxyHandler.authenticator, "profile_source", None)
+    if profile_source is not None and profile_source.reports_generation:
+        CredentialProxyHandler.metrics.set_profile_gate_reader(profile_source.reading)
     CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is

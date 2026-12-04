@@ -3,7 +3,7 @@
 import calendar
 import json
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest import mock
 
 import normalizer
@@ -45,6 +45,25 @@ class IdentifierTest(unittest.TestCase):
 
     def test_replicaset_pod_keeps_workload_name(self):
         self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦POD_1⟧")
+
+    def test_kubelet_pod_namespace_form_keys_as_the_same_pod(self):
+        # Kubelet writes `<pod>_<namespace>(<uid>)`; `_` would defeat `\b`.
+        self.assertEqual(
+            norm("pod/web-7d4b9c8f6d-x2k9p: back-off restarting failed container=api pod=web-7d4b9c8f6d-x2k9p_shop("
+                 "0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)"),
+            "pod/web-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦POD_1⟧_shop(⟦UID_1⟧)",
+        )
+        self.assertEqual(
+            fp(request("in pod web-7d4b9c8f6d-x2k9p_shop(0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+            fp(request("in pod web-5c65f5fdf7-jz8qt_shop(1a2b3c4d-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+        )
+        self.assertEqual(norm("web-7d4b9c8f6d-x2k9p_shop( and web-5c65f5fdf7-jz8qt_shop("),
+                         "web-⟦POD_1⟧_shop( and web-⟦POD_2⟧_shop(")
+
+    def test_pod_shape_joined_by_underscore_without_the_kubelet_parenthesis_stays(self):
+        for text in ("web-7d4b9c8f6d-x2k9p_shop", "web-7d4b9c8f6d-x2k9p_shop ()", "web-7d4b9c8f6d-x2k9p_Shop(",
+                     "web-7d4b9c8f6d-x2k9p_(", "web-7d4b9c8f6d-x2k9p_shop-(", "web-7d4b9c8f6d-x2k9pz_shop("):
+            self.assertEqual(norm(text), text)
 
     def test_word_with_vowels_is_not_a_pod_suffix(self):
         self.assertEqual(norm("kube-proxy-config-server"), "kube-proxy-config-server")
@@ -180,7 +199,7 @@ class AgeTest(unittest.TestCase):
 
     def test_last_seen_column(self):
         table = "LAST SEEN   TYPE      REASON\n12m         Warning   BackOff\n"
-        self.assertEqual(norm(table), "LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧         Warning   BackOff\n")
+        self.assertEqual(norm(table), "⟦⟧ LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧    Warning   BackOff\n")
 
     def test_describe_events_age_column(self):
         table = (
@@ -268,6 +287,183 @@ class AgeColumnTest(unittest.TestCase):
         self.assertRegex(out, r"⟦AGEm_\d+⟧")
 
 
+class TablePaddingTest(unittest.TestCase):
+    HEADER = "NAME                                READY   STATUS    RESTARTS   AGE   IP{ip_pad}NODE                                      NOMINATED NODE   READINESS GATES"
+    ROW = "checkout-gateway-568bd768b4-{pod}   1/1     Running   {restarts}{restart_pad}37d   {ip}   gke-seeded-a-default-pool-6ce9d765-4dbf   <none>           <none>"
+
+    def wide(self, ip, pod="g7vgx", restarts="0"):
+        width = max(len("IP"), len(ip)) + 3
+        restart_width = max(len("RESTARTS"), len(restarts)) + 3
+        header = self.HEADER.replace("RESTARTS   ", "RESTARTS".ljust(restart_width)).format(ip_pad=" " * (width - len("IP")))
+        row = self.ROW.format(pod=pod, ip=ip, restarts=restarts, restart_pad=" " * (restart_width - len(restarts)))
+        return header + "\n" + row
+
+    def test_ips_of_different_lengths_key_alike(self):
+        self.assertEqual(norm(self.wide("10.4.4.17")), norm(self.wide("10.4.13.170")))
+
+    def test_columns_are_padded_to_the_normalized_cells(self):
+        self.assertEqual(
+            norm("NAME    IP            NODE\nweb-1   10.4.13.170   n1\n"),
+            "⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1\n",
+        )
+
+    def test_cell_text_stays_distinct(self):
+        self.assertNotEqual(norm(self.wide("10.4.4.17", restarts="0")), norm(self.wide("10.4.4.17", restarts="1")))
+        self.assertNotEqual(norm(self.wide("10.4.4.17", pod="g7vgx")), norm(self.wide("10.4.4.17", pod="hbwvd")).replace("POD_1", "POD_2"))
+
+    def test_restarts_with_a_space_inside_realign(self):
+        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (9m ago)")))
+
+    def test_a_blank_cell_leaves_the_table_as_written(self):
+        # Which column is blank is the information: re-splitting on gaps would shift cells left.
+        table = "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   10.4.13.170   443"
+        self.assertEqual(norm(table), "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   ⟦IP_1⟧   443")
+
+    def test_a_blank_cell_beside_a_spaced_message_leaves_the_table_as_written(self):
+        # Split on gaps, this row has three cells too, with `Back-off` moved under STATUS.
+        table = "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting 10.4.13.170"
+        self.assertEqual(norm(table), "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting ⟦IP_1⟧")
+
+    def test_a_row_off_the_header_columns_leaves_the_table_as_written(self):
+        table = "NAME   STATUS   IP\nweb  1 Running   10.4.13.170"
+        self.assertEqual(norm(table), "NAME   STATUS   IP\nweb  1 Running   ⟦IP_1⟧")
+
+    def test_a_line_after_the_table_that_is_not_a_row_leaves_it_as_written(self):
+        table = "NAME   IP\nweb    10.4.13.170\nerror: something went wrong"
+        self.assertEqual(norm(table), "NAME   IP\nweb    ⟦IP_1⟧\nerror: something went wrong")
+
+    def test_describe_events_keep_their_indent_and_message(self):
+        table = (
+            "  Type     Reason   Age   From     Message\n"
+            "  ----     ------   ----  ----     -------\n"
+            "  Warning  BackOff  2m    kubelet  Back-off  restarting 10.4.13.170"
+        )
+        self.assertEqual(
+            norm(table),
+            "⟦⟧   Type      Reason    Age        From      Message\n"
+            "  ----      ------    ----       ----      -------\n"
+            "  Warning   BackOff   ⟦AGEm_1⟧   kubelet   Back-off  restarting ⟦IP_1⟧",
+        )
+
+    def test_an_all_caps_row_is_read_against_the_header_above(self):
+        # Read as a header of its own, `X` would key alike whether its 2 sat under A or B.
+        under_b = norm("NAME   A   B\nX          2\ny          2")
+        under_a = norm("NAME   A   B\nX      2\ny      2")
+        self.assertNotEqual(under_b, under_a)
+        self.assertEqual(under_b, "NAME   A   B\nX          2\ny          2")
+
+    def test_an_all_caps_letter_row_is_read_against_the_header_above(self):
+        self.assertNotEqual(norm("NAME   A   B\nX          Z\ny          w"), norm("NAME   A   B\nX      Z\ny      w"))
+        out = norm("NAME    IP            NODE\nWEB-A   NONE          N-B\nweb-2   10.4.13.170   n2")
+        self.assertEqual(out, "⟦⟧ NAME    IP       NODE\nWEB-A   NONE     N-B\nweb-2   ⟦IP_1⟧   n2")
+
+    def test_a_numeric_line_is_not_a_header(self):
+        self.assertNotEqual(norm("TOTAL      5\nweb        2"), norm("TOTAL   5\nweb     2"))
+
+    def test_a_header_shaped_row_under_an_unread_header_is_not_a_header(self):
+        # `cpu` keeps the first line from reading as a header; `XY` is its row, not a new header.
+        self.assertNotEqual(norm("Name   cpu   mem\nXY           Z\npq           r"), norm("Name   cpu   mem\nXY     Z\npq     r"))
+
+    def test_a_header_under_a_line_without_gaps_is_read(self):
+        out = norm('  resourceVersion: ""\nNAME    IP            NODE\nweb-1   10.4.13.170   n1')
+        self.assertEqual(out, '  resourceVersion: ""\n⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1')
+
+    def test_a_header_alone_stays(self):
+        self.assertEqual(norm("NAME      STATUS"), "NAME      STATUS")
+
+    def test_a_gap_inside_a_cell_leaves_the_table_as_written(self):
+        # Split on gaps, `a  b` would be NAME `a`, STATUS `b`, keying like a real `a`, `b` row.
+        table = "NAME     STATUS    MESSAGE\na  b     Running   Back-off"
+        self.assertEqual(norm(table), table)
+
+    def test_a_cell_running_into_the_next_leaves_the_table_as_written(self):
+        # `web-1 x` runs into STATUS with one space; split on gaps it shifts Back-off under STATUS.
+        table = "NAME   STATUS   MESSAGE\nweb-1 xRunning  Back-off  restarting"
+        self.assertEqual(norm(table), table)
+
+    def test_a_cell_of_other_whitespace_leaves_the_table_as_written(self):
+        # A lone `\r` read as a cell, then stripped, once wrote the name into STATUS too.
+        self.assertNotEqual(norm("NAME   STATUS\nweb-1  \r"), norm("NAME   STATUS\nweb-1  web-1"))
+        self.assertEqual(norm("NAME   STATUS\nweb-1  \r"), "NAME   STATUS\nweb-1  \r")
+        self.assertEqual(norm("NAME   A   B\nweb-1  \r  \t"), "NAME   A   B\nweb-1  \r  \t")
+        self.assertEqual(norm("NAME   STATUS\nweb\t1  Running"), "NAME   STATUS\nweb\t1  Running")
+
+    def test_a_date_in_the_last_cell_re_pads_however_it_is_spaced(self):
+        header = "  Type     Reason   Age   From     Message\n"
+        row = "  Warning  BackOff  2m    kubelet  Back-off since {}"
+        one, two = norm(header + row.format("Oct  9 10:42")), norm(header + row.format("Oct 19 10:42"))
+        self.assertEqual(one, two)
+        self.assertTrue(one.startswith(normalizer.TABLE_MARKER))
+
+    def test_no_rule_reads_across_two_cells(self):
+        # `5m` and `ago` sit in different columns, so `5m` is no age here.
+        self.assertEqual(norm("NAME   WHEN   NOTE\nweb    5m     ago"), "⟦⟧ NAME   WHEN   NOTE\nweb    5m     ago")
+
+    def test_a_line_break_a_rule_takes_leaves_the_table_as_written(self):
+        out = norm("November\n05, 2026\n\nNAME   IP\nweb    10.4.13.170")
+        self.assertEqual(out, "⟦TIME_future_days⟧\n\nNAME   IP\nweb    ⟦IP_1⟧")
+
+    def test_text_holding_the_cell_mark_leaves_the_table_as_written(self):
+        table = "NAME    IP            NODE\nweb\x001   10.4.13.170   n1"
+        self.assertEqual(norm(table), "NAME    IP            NODE\nweb\x001   ⟦IP_1⟧   n1")
+
+    def test_text_holding_the_marker_never_keys_like_a_re_padded_table(self):
+        self.assertNotEqual(norm("⟦⟧ NAME   A\nx      y"), norm("NAME  A\nx     y"))
+        self.assertTrue(norm("⟦⟧ NAME   A\nx      y").startswith(normalizer.TABLE_MARKER_BRACKETS * 2))
+
+    def test_an_attempt_heading_is_not_read_across_two_cells(self):
+        first, second = "### Attempt 1 — x", "y, 2026-12-03 07:38, just now)"
+        out = norm("NAME".ljust(len(first) + 3) + "B\n" + first + "   " + second)
+        self.assertIn("just now)", out)
+
+    def test_an_ls_parent_entry_in_a_table_keeps_its_fixed_token(self):
+        out = norm("MODE         REST\ndrwxr-xr-x   2 root root 4096 Nov  2 10:42 ..")
+        self.assertEqual(out, "⟦⟧ MODE         REST\ndrwxr-xr-x   2 root root 4096 ⟦TIME_ls_parent⟧ ..")
+
+    def test_a_header_a_rule_shortened_leaves_the_table_as_written(self):
+        # No rule changes an all-caps header today; the check keeps a future one from splitting it wrong.
+        regions = [(0, 2, [0, 7])]
+        text = "NAME A\nweb" + normalizer.CELL_START_MARK + " x"
+        self.assertEqual(normalizer.realign_tables(text, regions), "NAME A\nweb  x")
+
+    def test_a_table_left_as_written_never_keys_like_a_re_padded_one(self):
+        # `b` has A blank and B `2   3`, so it stays as written; renamed, it reads
+        # like `a` re-padded (A `2`, B `3`) but for the marker.
+        a = "NAME         A   B\n10.4.1.170   2   3\nabcdefghij   x   y"
+        b = "NAME         A   B\n10.4.1.170       2   3\nabcdefghij   x   y"
+        self.assertNotEqual(norm(a), norm(b))
+        self.assertTrue(norm(a).startswith(normalizer.TABLE_MARKER))
+        self.assertFalse(norm(b).startswith(normalizer.TABLE_MARKER))
+
+    def test_the_marker_is_no_placeholder(self):
+        self.assertEqual(normalizer.PLACEHOLDER_RE.findall(normalizer.TABLE_MARKER), [])
+
+    def test_text_before_the_header_indent_leaves_the_table_as_written(self):
+        table = "  TYPE     REASON\nabWarning  BackOff"
+        self.assertEqual(norm(table), table)
+
+    def test_an_answer_quoting_a_table_keys_alike_once_served(self):
+        # A served answer keeps the recording's spacing with this run's IP, so its
+        # columns no longer line up; re-padding only the recording would split them.
+        def table(ip):
+            width = max(len(ip), len("IP")) + 3
+            return "NAME    " + "IP".ljust(width) + "NODE\nweb-1   " + ip.ljust(width) + "n1"
+
+        def body(ip, answer):
+            b = request("show pods", table(ip), answer, "next")
+            b["messages"][1]["role"] = "tool"
+            b["messages"][2]["role"] = "assistant"
+            return b
+
+        recorded = "Here is the pod:\n" + table("10.4.1.5")
+        served = recorded.replace("10.4.1.5", "10.4.13.170")
+        self.assertEqual(fp(body("10.4.1.5", recorded)), fp(body("10.4.13.170", served)))
+
+    def test_whitespace_outside_tables_stays(self):
+        text = "a  b    c\nnot  A  TABLE"
+        self.assertEqual(norm(text), text)
+
+
 class TimeOccurrenceTest(unittest.TestCase):
     def test_only_timestamps_outside_assistant_messages_take_a_position(self):
         # A slot blanks an answer's words, so a timestamp counted there could
@@ -318,6 +514,41 @@ class StderrOrderTest(unittest.TestCase):
         warning = "WARNING: something"
         self.assertNotEqual(norm(warning + "\nlimit: 16"), norm(warning + "\nlimit: 64"))
         self.assertEqual(norm(warning), warning)
+
+
+class GcloudProgressLineTest(unittest.TestCase):
+    PROGRESS = "Fetching server config for us-central1-a"
+    CLUSTER = '{\n  "currentMasterVersion": "1.35.8-gke.1975000"\n}'
+    CONFIG = '{\n  "channels": [{"channel": "STABLE", "defaultVersion": "1.35.8-gke.1796000"}]\n}'
+
+    def test_the_progress_line_between_or_after_the_documents_gives_one_key(self):
+        between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        before = self.PROGRESS + "\n" + self.CLUSTER + "\n" + self.CONFIG + "\n"
+        self.assertEqual(norm(between), norm(after))
+        self.assertEqual(norm(before), norm(after))
+        self.assertEqual(norm(json.dumps({"exit_code": 0, "output": between})),
+                         norm(json.dumps({"exit_code": 0, "output": after})))
+
+    def test_the_location_and_the_documents_still_count(self):
+        after = self.CLUSTER + "\n" + self.CONFIG + "\n" + self.PROGRESS
+        self.assertNotEqual(norm(after), norm(after.replace("us-central1-a", "us-east1-b")))
+        self.assertNotEqual(norm(self.CLUSTER + "\n" + self.PROGRESS + "\n" + self.CONFIG),
+                            norm(self.CONFIG + "\n" + self.PROGRESS + "\n" + self.CLUSTER))
+
+    def test_any_other_line_keeps_the_order(self):
+        error = "ERROR: (gcloud.container.get-server-config) PERMISSION_DENIED"
+        for other in (error, "Pod evicted", "42"):
+            between = self.CLUSTER + "\n" + self.PROGRESS + "\n" + other
+            after = self.CLUSTER + "\n" + other + "\n" + self.PROGRESS
+            self.assertNotEqual(norm(between), norm(after), other)
+            self.assertEqual(norm(between), between)
+
+    def test_a_near_miss_line_is_not_moved(self):
+        for line in ("Fetching server config for us-central1-a.", "Fetching server config for US-CENTRAL1",
+                     "Fetching cluster endpoint and auth data.", "  Fetching server config for us-central1-a"):
+            self.assertNotEqual(norm(self.CLUSTER + "\n" + line + "\n" + self.CONFIG),
+                                norm(self.CLUSTER + "\n" + self.CONFIG + "\n" + line), line)
 
 
 def skill_result(references, scripts, **extra):
@@ -809,6 +1040,30 @@ class TimeTest(unittest.TestCase):
         self.assertEqual(norm("-rw-r--r-- 1 root root 12 Nov  3 11:40 a.txt"), "-rw-r--r-- 1 root root 12 ⟦TIME_past_within_hour⟧ a.txt")
         self.assertEqual(norm("drwxr-xr-x 2 root root 4096 Jan 15  2025 old"), "drwxr-xr-x 2 root root 4096 ⟦TIME_past_years⟧ old")
 
+    def test_ls_parent_entry_time_keys_alike_however_old(self):
+        listing = "total 28\ndrwxr-xr-x  2 agent agent 4096 Nov  3 11:40 .\ndrwxr-xr-x 15 agent agent 4096 Nov  3 {} ..\n" \
+                  "-rw-------  1 agent agent  708 Nov  3 11:40 kubeconfig.yaml"
+        self.assertEqual(fp(request(listing.format("11:30"))), fp(request(listing.format("06:00"))))
+        self.assertEqual(norm(listing.format("06:00")).split("\n")[2], "drwxr-xr-x 15 agent agent 4096 ⟦TIME_ls_parent⟧ ..")
+
+    def test_ls_lah_parent_entry_time_keys_alike(self):
+        line = "drwxr-xr-x 15 agent agent 4.0K Nov  3 {} .."
+        self.assertEqual(norm(line.format("06:00")), norm(line.format("11:30")))
+
+    def test_ls_parent_entry_time_is_put_back_from_this_request(self):
+        n = normalizer.normalize_request(request("drwxr-xr-x 15 agent agent 4096 Nov  3 06:00 .."), NOW)
+        token = n.mapping.apply_to_answer("parent changed Nov  3 06:00")
+        self.assertEqual(token, "parent changed ⟦TIMEVAL_1⟧")
+        self.assertEqual(n.mapping.restore(token), ("parent changed Nov  3 06:00", []))
+
+    def test_other_ls_entries_keep_their_bucket(self):
+        for line in ("drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 ..old",
+                     "drwxr-xr-x  2 agent agent 4096 Nov  3 06:00 .. extra",
+                     "-rw-r--r--  1 agent agent 4096 Nov  3 06:00 ..",
+                     "see ls: Nov  3 06:00 .."):
+            self.assertIn("⟦TIME_past_hours⟧", norm(line), line)
+
     def test_rfc1123_and_openssl_dates(self):
         self.assertEqual(norm("Tue, 03 Nov 2026 10:00:00 +0000"), "⟦TIME_past_hours⟧")
         self.assertEqual(norm("notAfter=Nov  2 04:13:22 2028 GMT"), "notAfter=⟦TIME_future_years⟧")
@@ -1289,6 +1544,61 @@ class ContainerIdTest(unittest.TestCase):
                 self.assertNotIn("CONTAINER", norm(text))
 
 
+def clone_result(revision):
+    """`vcs.py clone` of the install's GitOps repository, its JSON in a terminal result as the agent reads it."""
+    clone = {"repo": "gke-agentic/kube-agents-evals-3-infra", "branch": "main", "baseBranch": None,
+             "revision": revision, "path": "/opt/data/scratch/vcs/main"}
+    return json.dumps({"output": json.dumps(clone, indent=2), "exit_code": 0, "error": None})
+
+
+class RevisionShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_cloned_head_key_alike(self):
+        self.assertEqual(fp(tool_conversation("terminal", clone_result(RECORDED_SHA))),
+                         fp(tool_conversation("terminal", clone_result(REPLAYED_SHA))))
+        self.assertEqual(norm(json.dumps({"revision": RECORDED_SHA})), norm(json.dumps({"revision": REPLAYED_SHA})))
+        self.assertEqual(norm(json.dumps(f'x "revision": "{RECORDED_SHA}"')[1:-1]),
+                         'x \\"revision\\": \\"⟦COMMIT_1⟧\\"')
+
+    def test_a_revision_and_a_sha_of_one_commit_share_a_placeholder(self):
+        same = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": RECORDED_SHA})))
+        self.assertEqual(same, {"revision": "⟦COMMIT_1⟧", "sha": "⟦COMMIT_1⟧"})
+        other = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": CONTEXT_SHA})))
+        self.assertNotEqual(other["revision"], other["sha"])
+
+    def test_an_answer_naming_the_revision_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(tool_conversation("terminal", clone_result(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(tool_conversation("terminal", clone_result(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"python3 vcs.py show {RECORDED_SHA}:README.md")
+        self.assertEqual(stored, "python3 vcs.py show ⟦COMMIT_1⟧:README.md")
+        self.assertEqual(replayed.restore(stored), (f"python3 vcs.py show {REPLAYED_SHA}:README.md", []))
+
+    def spent_branch_view(self, revision, tip):
+        """submit_suggestion naming the spent revision, then `remote-branch view` reporting the branch's tip."""
+        spent = f"'fix' was the source of a closed proposal. That proposal's last revision, {revision}, is not in 'main'."
+        view = json.dumps({"branch": {"name": "fix", "exists": True, "revision": tip}})
+        return tool_conversation("terminal", json.dumps({"output": spent + "\n" + view, "exit_code": 0}))
+
+    def test_a_tip_still_at_the_spent_revision_keys_apart_from_a_moved_one(self):
+        unchanged = fp(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA))
+        moved = fp(self.spent_branch_view(REPLAYED_SHA[:12], CONTEXT_SHA))
+        self.assertNotEqual(unchanged, moved)
+        self.assertEqual(moved, fp(self.spent_branch_view(RECORDED_SHA[:12], CONTEXT_SHA)))
+        normalized = normalizer.normalize_request(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA), NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+        stored = normalized.mapping.apply_to_answer(f"python3 vcs.py remote-branch delete fix --revision {RECORDED_SHA}")
+        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+
+    def test_other_values_under_a_revision_key_stay(self):
+        for doc in ({"revision": 3}, {"revision": "3"}, {"revision": RECORDED_SHA[:12]}, {"revision": None},
+                    {"revision": RECORDED_SHA.upper()}, {"revision": "asm-managed-rapid"},
+                    {"revision": RECORDED_SHA + "\n"}, {"sourceRevision": RECORDED_SHA},
+                    {"deployment.kubernetes.io/revision": "1"}):
+            with self.subTest(doc=doc):
+                self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
+                text = "x " + json.dumps(doc)
+                self.assertEqual(norm(text), text)
+
+
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
     """A read_file result for a missing file as Hermes writes one (tools/file_operations.py), `similar_files` left out when empty."""
     result = {"content": "", "total_lines": 0, "file_size": 0, "truncated": False, "is_binary": False,
@@ -1611,6 +1921,142 @@ class SpentProposalTest(unittest.TestCase):
         self.assertFalse(recorded.answer_repeats_bare_number("git show 3ef98c4e29cf"))
 
 
+FLEET_REPO = "gke-agentic/kube-agents-evals-9-infra"
+
+
+def audit_start(*probes, listings=2, after='{"issue": null, "mode": "content"}', repo=FLEET_REPO):
+    """audit_report.py `start` output: the label listings, then one read per ledger the report store names."""
+    lines = [f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-list {repo}"] * listings
+    lines += [f"[2026-12-03 02:56:5{i}] [FLEET-AUDIT] forge issue-view {repo} #{n}" for i, n in enumerate(probes)]
+    return json.dumps({"output": "\n".join(lines + [after]), "exit_code": 0, "error": None})
+
+
+class LedgerProbeTest(unittest.TestCase):
+    def test_the_probed_ledgers_key_alike_whatever_their_numbers_and_count(self):
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start(2190)))
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start()))
+        self.assertNotIn("issue-view", json.loads(norm(audit_start(2181)))["output"])
+
+    def test_what_the_probes_found_still_counts(self):
+        found = audit_start(2181, after="[2026-12-03 02:56:51] [FLEET-AUDIT] WARNING: the label listing for "
+                            "audit:compliance-audit left out #2181\n" + '{"issue": 2181}')
+        self.assertNotEqual(norm(found), norm(audit_start(2181)))
+        self.assertNotEqual(norm(found), norm(found.replace("2181", "2190")))
+        unread = audit_start(2181, after=f"[2026-12-03 02:56:51] [FLEET-AUDIT] FAILED: forge issue-view {FLEET_REPO} "
+                             "[unavailable]: refused\n" + '{"issue": null}')
+        self.assertNotEqual(norm(unread), norm(audit_start(2181)))
+
+    def test_other_issue_view_lines_stay(self):
+        for raw in (f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-create {FLEET_REPO}\n"
+                    f"[2026-12-03 02:56:50] [FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view other/repo #2181",
+                    f"forge issue-list {FLEET_REPO}\nforge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181 extra",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO} --state closed\n"
+                    f"[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181"):
+            with self.subTest(raw=raw):
+                self.assertIn("#2181", norm(raw))
+        mixed = norm(f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181\n"
+                     f"[FLEET-AUDIT] forge label-ensure {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2178")
+        self.assertNotIn("#2181", mixed)
+        self.assertIn("#2178", mixed, "only the run straight after the listing goes")
+
+    def test_an_answer_naming_a_dropped_ledger_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(audit_start(2181, 2178)), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181", "2178"})
+        for answer in ("the store named #2181", "vcs.py issue view 2178", "https://github.com/x/y/issues/2181"):
+            with self.subTest(answer=answer):
+                self.assertTrue(mapping.answer_repeats_bare_number(answer))
+                self.assertEqual(mapping.apply_to_answer(answer), answer, "a ledger number is never swapped in")
+        for answer in ("#21810", "12181 bytes", "no open ledger"):
+            with self.subTest(answer=answer):
+                self.assertFalse(mapping.answer_repeats_bare_number(answer))
+
+    def test_a_number_the_rest_of_the_output_keys_stays_allowed(self):
+        found = audit_start(2181, 2178, after="[FLEET-AUDIT] WARNING: the label listing left out #2178\n"
+                            '{"issue": 2178}')
+        mapping = normalizer.normalize_request(request(found), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181"})
+        self.assertFalse(mapping.answer_repeats_bare_number("updated ledger #2178"))
+        bytes_only = normalizer.normalize_request(request(audit_start(2181, after='{"bundleBytes": 2181}')), NOW).mapping
+        self.assertEqual(bytes_only.dropped_ledger_numbers, {"2181"}, "only a ledger-shaped mention keys the number")
+
+
+def preflight_and_stamp(stamp):
+    """`gitops_preflight.py --list && date -u +%Y%m%d%H%M%S`'s terminal result: the stamp a branch name gets."""
+    return json.dumps({"output": f"MANAGED: gke-agentic/x-infra\nCONTEXT: none\n{stamp}", "exit_code": 0, "error": None})
+
+
+def stamp_at(when):
+    return datetime.fromtimestamp(when, timezone.utc).strftime("%Y%m%d%H%M%S")
+
+
+class CompactStampTest(unittest.TestCase):
+    RECORDED = stamp_at(NOW - 30)
+    LATER = NOW + 3 * 86400
+    REPLAYED = stamp_at(LATER - 20 * 60)
+
+    def test_this_runs_stamp_keys_alike_on_another_day(self):
+        self.assertEqual(fp(request(preflight_and_stamp(self.RECORDED))),
+                         fp(request(preflight_and_stamp(self.REPLAYED)), now=self.LATER))
+        self.assertIn("CONTEXT: none\\n⟦STAMP_1⟧", norm(preflight_and_stamp(self.RECORDED)))
+
+    def test_after_an_escaped_newline_and_before_a_full_stop(self):
+        self.assertEqual(norm("CONTEXT: none\\n%s\\\"}" % self.RECORDED), "CONTEXT: none\\n⟦STAMP_1⟧\\\"}")
+        self.assertEqual(norm("on branch platform-agent/eval-spent-%s." % self.RECORDED),
+                         "on branch platform-agent/eval-spent-⟦STAMP_1⟧.")
+
+    def test_equal_stamps_share_a_placeholder_and_distinct_ones_stay_distinct(self):
+        other = stamp_at(NOW - 90)
+        self.assertEqual(norm(f"eval-spent-{self.RECORDED} eval-spent-{self.RECORDED} eval-spent-{other}"),
+                         "eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_2⟧")
+        self.assertNotEqual(fp(request(f"{self.RECORDED} {self.RECORDED}")), fp(request(f"{self.RECORDED} {other}")))
+
+    def test_the_answer_is_served_with_this_runs_stamp(self):
+        recorded = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(preflight_and_stamp(self.REPLAYED)), self.LATER).mapping
+        call = json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.RECORDED}"})
+        stored = recorded.apply_to_answer(call)
+        self.assertIn("eval-spent-⟦STAMP_1⟧", stored)
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertFalse(recorded.has_identifier(stored))
+        self.assertEqual(replayed.restore(stored),
+                         (json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.REPLAYED}"}), []))
+
+    def test_the_served_answer_keys_alike_in_the_next_requests_history(self):
+        def body(stamp):
+            return {"model": "m", "messages": [{"role": "user", "content": preflight_and_stamp(stamp)},
+                                               {"role": "assistant", "content": f"Using eval-spent-{stamp}"}]}
+        self.assertEqual(fp(body(self.RECORDED)), fp(body(self.REPLAYED), now=self.LATER))
+
+    def test_an_answer_shortening_or_inventing_a_stamp_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        self.assertTrue(mapping.identifier_left_literal(mapping.apply_to_answer("eval-spent-" + self.RECORDED[:12])))
+        self.assertTrue(mapping.has_identifier(mapping.apply_to_answer("eval-spent-" + stamp_at(NOW - 5))))
+        # The placeholder hides the stamp's day, so restating it in another shape is not saved either.
+        self.assertTrue(mapping.answer_repeats_date(mapping.apply_to_answer("created 2026-11-03")))
+        self.assertTrue(mapping.answer_repeats_date("findings for November 3"))
+        self.assertFalse(mapping.answer_repeats_date("created 2026-11-04"))
+
+    def test_clock_drift_allowance_after_the_request(self):
+        self.assertIn("⟦STAMP_1⟧", norm(stamp_at(NOW + 5)))
+        self.assertEqual(norm(stamp_at(NOW + 15)), stamp_at(NOW + 15))
+
+    def test_stamps_outside_the_hour_before_the_request_stay(self):
+        old = stamp_at(NOW - 61 * 60)
+        for raw in (old, stamp_at(NOW + 5 * 60), "20261131115500", "20261103245500", "2026110311550",
+                    "202611031155001", "v" + self.RECORDED, self.RECORDED + "Z", self.RECORDED + ".500+0200",
+                    self.RECORDED + "-0500", "abc%sdef" % self.RECORDED, "1." + self.RECORDED,
+                    "20261103_115500_791a68", ":" + self.RECORDED, self.RECORDED + ":00", "+" + self.RECORDED,
+                    self.RECORDED + "+0200"):
+            with self.subTest(raw=raw):
+                self.assertNotIn("STAMP", norm(raw))
+        # An old stamp the key kept literal may be repeated by an answer: the key holds it.
+        mapping = normalizer.normalize_request(request(f"migration {old}"), NOW).mapping
+        self.assertFalse(mapping.has_identifier(mapping.apply_to_answer(f"rolled back {old}")))
+        self.assertNotEqual(fp(request(f"migration {old}")), fp(request(f"migration {stamp_at(NOW - 62 * 60)}")))
+
+
 class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
@@ -1706,6 +2152,14 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
                                    "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
         self.assertEqual(missing, [])
+
+    def test_answer_swaps_and_restores_a_kubelet_pod_namespace_form(self):
+        recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p is crashlooping"), NOW).mapping
+        stored = recorded.apply_to_answer("Back-off in pod web-7d4b9c8f6d-x2k9p_shop(x)")
+        self.assertEqual(stored, "Back-off in pod web-⟦POD_1⟧_shop(x)")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        replay = normalizer.normalize_request(request("pod web-5c65f5fdf7-jz8qt is crashlooping"), NOW).mapping
+        self.assertEqual(replay.restore(stored), ("Back-off in pod web-5c65f5fdf7-jz8qt_shop(x)", []))
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping

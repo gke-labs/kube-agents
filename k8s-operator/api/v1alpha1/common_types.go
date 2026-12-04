@@ -1200,15 +1200,20 @@ type TuningSpec struct {
 	// SessionResources are the A2A session pods' CPU and memory requests and
 	// limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
 	// limits.memory is this field's if set to a positive quantity, else its
-	// default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-	// keeps its default. A request set alone above its default limit raises
-	// the limit to match; otherwise a request above its limit is lowered to
-	// it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-	// storage isn't set here. What it costs: the session cap multiplies the
-	// requests, and on Autopilot the requests are billed (on Autopilot
-	// without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-	// instead). A change rolls the gateway; session pods already running keep
-	// their shape until they respawn.
+	// default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+	// spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+	// session pods admit the cluster-wide kubectl lists that tier charges),
+	// independently; a zero or negative key keeps its default. A request set
+	// alone above its default limit raises the limit to match; otherwise a
+	// request above its limit is lowered to it
+	// (ResolveSessionResourcesForTier). Only cpu and memory are read.
+	// Ephemeral storage isn't set here. What it costs: the session cap
+	// multiplies the requests, and on Autopilot the requests are billed (on
+	// Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+	// apply instead, and each limit follows its request, so the fleet tier's
+	// 6Gi takes effect there only with requests.memory set). A change rolls
+	// the gateway; session pods already running keep their shape until they
+	// respawn.
 	// +kubebuilder:validation:XValidation:rule="!has(self.requests) || self.requests.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.requests may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.limits) || self.limits.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.limits may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.claims) || size(self.claims) == 0",message="sessionResources may not set claims"
@@ -4253,13 +4258,14 @@ type ManagedRepoEntry struct {
 // SessionWorkerSpec configures the session pods the A2A gateway spawns.
 type SessionWorkerSpec struct {
 	// Type is the harness the session worker image runs. Absent is
-	// claude-code. The operator passes it to the gateway as
-	// A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-	// to each session pod as A2A_HARNESS, which the worker adapter's
-	// harness selector reads. It is pod configuration only: no route, bus
-	// subject or permission depends on it. claude-code is the only value
-	// accepted today.
-	// +kubebuilder:validation:Enum=claude-code
+	// core-agent, the harness the worker image carries. The operator passes
+	// it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+	// gateway passes it to each session pod as A2A_HARNESS, which the worker
+	// adapter's harness selector reads. It is pod configuration only: no
+	// route, bus subject or permission depends on it. claude-code is still
+	// accepted so an existing install validates, but the worker image no
+	// longer carries it.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
 }

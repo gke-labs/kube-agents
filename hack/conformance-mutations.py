@@ -618,6 +618,16 @@ MUTATIONS: list[Mutation] = [
         "that died reads as never started",
     ),
     Mutation(
+        "A3-report-run-record-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])\n",
+         "                pass\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "let a scheduled task write any run's state or report record, since the run "
+        "write's stream and key rules already hold it to its own stream -- a task "
+        "then overwrites the baseline the next run starts from, or the seed",
+    ),
+    Mutation(
         "A3-report-run-start-any-task",
         "agents/platform/scripts/credential_proxy.py",
         ("                rule = report_run_start_permitted(role, task, segments[-1])\n",
@@ -3100,7 +3110,7 @@ Mutation(
     Mutation(
         "A3-run-claims-grant-always-interactive",
         "a2a/gateway/profiles.go",
-        ("\t\tInteractive: claims.Interactive,\n", "\t\tInteractive: true,\n"),
+        ("\t\tInteractive:  claims.Interactive,\n", "\t\tInteractive:  true,\n"),
         "test_A3_the_minted_claims_reach_the_grant_unchanged",
         "mint every profile grant as interactive, whatever runClaimsFor "
         "returned, inside the mint rather than at the call",
@@ -3108,8 +3118,8 @@ Mutation(
     Mutation(
         "A3-run-claims-block-renders-another-requester",
         "a2a/gateway/run_claims.go",
-        ("\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n",
-         "\tc.Requester.Subject = \"x\"\n\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n"),
+        ("\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive, ScheduledRun: c.ScheduledRun}\n",
+         "\tc.Requester.Subject = \"x\"\n\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive, ScheduledRun: c.ScheduledRun}\n"),
         "test_A3_the_minted_claims_reach_the_grant_unchanged",
         "rewrite the requester while rendering the authority block, which "
         "shares its pointer with the grant's claims",
@@ -3147,7 +3157,7 @@ Mutation(
     Mutation(
         "A3-run-claims-trigger-grant-interactive",
         "a2a/gateway/trigger_ingress.go",
-        ("\t\t\tTrigger:  trigger,\n", "\t\t\tTrigger:  trigger,\n\t\t\tInteractive: true,\n"),
+        ("\t\t\tTrigger:      trigger,\n", "\t\t\tTrigger:      trigger,\n\t\t\tInteractive:  true,\n"),
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "mint a schedule's grant as interactive, outside mintTaskCapability "
         "where the run-claims rows look",
@@ -3156,18 +3166,22 @@ Mutation(
         "A3-run-claims-trigger-entry-assigned-at-the-call",
         "a2a/gateway/trigger_ingress.go",
         ("""\t\tminted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
-\t\t\tTier:     capability.TierUnattended,
-\t\t\tScope:    route.Scope,
-\t\t\tProfile:  route.Profile,
-\t\t\tDelegate: profileGrantDelegate,
-\t\t\tTrigger:  trigger,
+\t\t\tTier:         tier,
+\t\t\tScope:        route.Scope,
+\t\t\tProfile:      route.Profile,
+\t\t\tDelegate:     profileGrantDelegate,
+\t\t\tTrigger:      trigger,
+\t\t\tRequester:    claims.Requester,
+\t\t\tScheduledRun: claims.ScheduledRun,
 \t\t})
 """, """\t\te := capability.Entry{
-\t\t\tTier:     capability.TierUnattended,
-\t\t\tScope:    route.Scope,
-\t\t\tProfile:  route.Profile,
-\t\t\tDelegate: profileGrantDelegate,
-\t\t\tTrigger:  trigger,
+\t\t\tTier:         tier,
+\t\t\tScope:        route.Scope,
+\t\t\tProfile:      route.Profile,
+\t\t\tDelegate:     profileGrantDelegate,
+\t\t\tTrigger:      trigger,
+\t\t\tRequester:    claims.Requester,
+\t\t\tScheduledRun: claims.ScheduledRun,
 \t\t}
 \t\te.Interactive = true
 \t\tminted, err := g.mintTriggerGrant(ctx, taskID, e)
@@ -3193,6 +3207,24 @@ Mutation(
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "set the interactive claim on a trigger's grant by assignment rather "
         "than in its literal",
+    ),
+    Mutation(
+        "A3-run-claims-user-run-claims-without-the-switch",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif g.cfg.MintRunClaims {\n\t\t\tclaims = capability.RunClaims{\n",
+         "\t\tif true {\n\t\t\tclaims = capability.RunClaims{\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "build a user schedule's run claims whatever A2A_MINT_RUN_CLAIMS says, "
+        "so its grant names a requester the switch hasn't turned on",
+    ),
+    Mutation(
+        "A3-run-claims-user-run-claims-before-the-creator-is-accepted",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif !g.creatorAccepted(*s.Creator) {\n",
+         "\t\tif false && !g.creatorAccepted(*s.Creator) {\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "skip the check that the creator still has an identity the install "
+        "accepts before minting a grant that names them",
     ),
     Mutation(
         "A3-run-claims-comment-on-the-case-line",
@@ -4203,6 +4235,17 @@ Mutation(
         "conversation whose context it knows, without the agent",
     ),
     Mutation(
+        "A3-bridge-sends-an-inject-notify",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"$KV.runtime-state.>",',
+         '\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"chat.notify.inject",\n\t\t"$KV.runtime-state.>",'),
+        "test_A3_a_notify_has_one_writer_and_its_answer_has_one",
+        "grant the static bridge publish on the inject door's notify subject, "
+        "so a task the bridge runs can put a report into an eval "
+        "conversation without the agent. The harness then scores text the "
+        "agent never sent",
+    ),
+    Mutation(
         "A3-agent-answers-its-own-notify",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ("\tpublish = append(publish, a2aNotifySubjectGchat, a2aNotifySubjectSlack, a2aNotifySubjectTeams, a2aNotifySubjectConsole)\n",
@@ -4299,6 +4342,18 @@ Mutation(
         "addressee -- and it costs every chat session's `…events` its writer "
         "set, so a forged terminal from the shared credential is "
         "indistinguishable from the executor's on replay",
+    ),
+    Mutation(
+        "A3-kube-proxy-log-read-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {\n\t\treturn err\n\t}\n",
+         ""),
+        "test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule",
+        "drop the gate's call to the log read rule, since the task credential "
+        "already holds the worker to its task's cluster -- the credential "
+        "names the cluster, and the rule is about the namespace. The Go tests "
+        "beside the gate go red on this edit too; this suite runs no Go, so "
+        "the row is what holds the call here",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

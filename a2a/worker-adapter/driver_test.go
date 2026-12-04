@@ -815,3 +815,22 @@ exit 0
 		t.Error("the held steer was not refused")
 	}
 }
+
+// DriverFor reads an unset harness as core-agent, the harness the worker
+// image carries, and refuses claude-code, which it no longer carries. Every
+// layer that reads "absent" (the worker's selector, the operator, the
+// gateway) relies on this one answer for the worker side.
+func TestDriverForReadsAnUnsetHarnessAsCoreAgentAndRefusesClaudeCode(t *testing.T) {
+	for _, h := range []persona.Harness{"", persona.CoreAgent} {
+		d, err := DriverFor(h)
+		if err != nil {
+			t.Fatalf("DriverFor(%q): %v", h, err)
+		}
+		if d.Harness() != persona.CoreAgent {
+			t.Errorf("DriverFor(%q) is %q's driver, want core-agent's", h, d.Harness())
+		}
+	}
+	if _, err := DriverFor(persona.ClaudeCode); !errors.Is(err, ErrHarnessRemoved) {
+		t.Errorf("DriverFor(claude-code) err = %v, want ErrHarnessRemoved", err)
+	}
+}

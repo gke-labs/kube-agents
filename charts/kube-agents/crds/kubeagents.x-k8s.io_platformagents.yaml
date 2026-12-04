@@ -9922,13 +9922,15 @@ spec:
                         type:
                           description: |-
                             Type is the harness the session worker image runs. Absent is
-                            claude-code. The operator passes it to the gateway as
-                            A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-                            to each session pod as A2A_HARNESS, which the worker adapter's
-                            harness selector reads. It is pod configuration only: no route, bus
-                            subject or permission depends on it. claude-code is the only value
-                            accepted today.
+                            core-agent, the harness the worker image carries. The operator passes
+                            it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+                            gateway passes it to each session pod as A2A_HARNESS, which the worker
+                            adapter's harness selector reads. It is pod configuration only: no
+                            route, bus subject or permission depends on it. claude-code is still
+                            accepted so an existing install validates, but the worker image no
+                            longer carries it.
                           enum:
+                            - core-agent
                             - claude-code
                           type: string
                       type: object
@@ -10518,15 +10520,20 @@ spec:
                             SessionResources are the A2A session pods' CPU and memory requests and
                             limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
                             limits.memory is this field's if set to a positive quantity, else its
-                            default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-                            keeps its default. A request set alone above its default limit raises
-                            the limit to match; otherwise a request above its limit is lowered to
-                            it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-                            storage isn't set here. What it costs: the session cap multiplies the
-                            requests, and on Autopilot the requests are billed (on Autopilot
-                            without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-                            instead). A change rolls the gateway; session pods already running keep
-                            their shape until they respawn.
+                            default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+                            spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+                            session pods admit the cluster-wide kubectl lists that tier charges),
+                            independently; a zero or negative key keeps its default. A request set
+                            alone above its default limit raises the limit to match; otherwise a
+                            request above its limit is lowered to it
+                            (ResolveSessionResourcesForTier). Only cpu and memory are read.
+                            Ephemeral storage isn't set here. What it costs: the session cap
+                            multiplies the requests, and on Autopilot the requests are billed (on
+                            Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+                            apply instead, and each limit follows its request, so the fleet tier's
+                            6Gi takes effect there only with requests.memory set). A change rolls
+                            the gateway; session pods already running keep their shape until they
+                            respawn.
                           properties:
                             claims:
                               description: |-
@@ -11407,8 +11414,14 @@ spec:
                           default: false
                           description: |-
                             AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-                            The check is on the conversation's tenant, not each sender's, so in a shared channel or a
-                            group chat a member of another organization is admitted too.
+                            Where the A2A gateway serves Teams and tenantId is set, it reads each sender's member record in
+                            a channel or a group chat, and a sender whose record names another tenant is refused.
+                            A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+                            group chat, with an older credential broker, every sender whose Entra object ID is not in
+                            allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+                            object ID listed in allowedUsers admits one outside person.
+                            On the hermes backend the check is on the conversation's tenant, not each sender's, so there
+                            a member of another organization is admitted too.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
