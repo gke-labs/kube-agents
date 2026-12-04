@@ -582,6 +582,9 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)",
                 ),
                 ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
+                # The same record's copy renders a stop's cancel, so the
+                # cancel's authority equals the grant too.
+                ("trigger_ingress.go", "authority.RunClaims = run.RunClaims"),
             ],
             "an authority block's runClaims is written somewhere other than the task start's one "
             "rendering (a whole-field or subfield write, or a struct-literal field), or read "
