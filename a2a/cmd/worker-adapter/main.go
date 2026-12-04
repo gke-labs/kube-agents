@@ -1009,7 +1009,11 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 				return "", nil, nil, &toolGrantError{harness: driver.Harness(), err: err}
 			}
 		}
-		driver = workeradapter.NewCoreAgentDriver(p, nil)
+		maxTurns, err := coreAgentMaxTurns(getenv)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		driver = workeradapter.WithMaxTurns(workeradapter.NewCoreAgentDriver(p, nil), maxTurns)
 	}
 	// A harness with no default path in the image needs one named, unless a
 	// test replaces the whole argv. Refused here, at startup, rather than at
