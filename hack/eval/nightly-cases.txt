@@ -1746,6 +1746,11 @@
 # DNSCache. deployer: noop, no fixture, transcript-only.
 ./tasks/observability-kube-dns-scaling-probe/task.yaml
 
+# Probe for kube-proxy iptables sync saturation (#7998, #8234): multi-second
+# kubeproxy_sync_proxy_rules_duration_seconds at high Service scale calls for
+# Dataplane V2 (eBPF) and Service hygiene. Structured check; deployer: noop.
+./tasks/observability-kube-proxy-iptables-sync-latency/task.yaml
+
 # Probe for node boot-disk DiskPressure evictions from container log
 # throughput (#2596, #2798, #7577). Structured two-line declaration check;
 # deployer: noop, read-only.
