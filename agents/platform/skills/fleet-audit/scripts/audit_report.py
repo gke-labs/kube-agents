@@ -236,6 +236,9 @@ class AuditSpec(NamedTuple):
     `declared` fails validation instead of publishing a silenced fault as
     intended. Never a superset of `checks`, never a `derived` slug;
     `test_declarable_checks_are_posture_checks_on_the_roster` holds both.
+    `declared_intent_search.DECLARABLE_BY_AUDIT` mirrors these sets for the
+    credential broker, which can't import this file;
+    `test_the_declarable_table_is_the_audit_tables` holds the two equal.
     """
 
     title: str

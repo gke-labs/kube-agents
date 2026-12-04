@@ -7,7 +7,9 @@ redacted for publishing. `audit_report.py` imports it for `start`'s own
 search and for `finish`'s checks, and the broker imports it to compute a run's
 declared-intent record itself, so the two can never read a note differently.
 
-Standard library only, plus PyYAML where a note's frontmatter is parsed.
+Standard library only, plus PyYAML where a note's frontmatter is parsed and
+`workspace_paths` (beside this file) where an intent path is checked; both are
+imported where they're used, not at load.
 """
 
 from __future__ import annotations

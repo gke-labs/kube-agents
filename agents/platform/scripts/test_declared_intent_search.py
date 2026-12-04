@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
 import tempfile
 import unittest
@@ -34,7 +35,11 @@ class SharedSourceTest(unittest.TestCase):
         self.assertTrue(issubclass(audit_report.StartRefused, search.ValidationError))
 
     def test_the_modules_log_goes_through_the_harness_log(self):
-        with mock.patch.object(audit_report, "log") as harness_log:
+        # Loading audit_report points the sink at its own `log`. Another test
+        # can load the file again under a second name, which points the sink
+        # at that copy, so this one loads it again first.
+        harness = importlib.reload(audit_report)
+        with mock.patch.object(harness, "log") as harness_log:
             search.log("a line")
         harness_log.assert_called_once_with("a line")
 
