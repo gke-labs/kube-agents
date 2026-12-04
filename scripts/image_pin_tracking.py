@@ -321,7 +321,9 @@ def read_data(text, pins, now):
         if not isinstance(row, dict) or sorted(row) != sorted(PIN_KEYS):
             raise BadData(f"a pin does not have the keys {', '.join(PIN_KEYS)}")
         name = row["name"]
-        if not isinstance(name, str) or tag_of.get(name) != row["pin"] or name in seen:
+        # `name not in tag_of` first: a name of no image has no pin to compare, and the name of the data is
+        # in no text of this script before it is a name of this checkout.
+        if not isinstance(name, str) or name not in tag_of or tag_of[name] != row["pin"] or name in seen:
             raise BadData("a pin of the data is not a pin of this checkout, or it is there two times")
         if not NAME_RE.fullmatch(name):
             # The next run could not read this name back from the marker, and would open a second issue.

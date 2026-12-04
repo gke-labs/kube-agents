@@ -407,6 +407,9 @@ class GuardTest(TrackingCase):
             "a pin that is no object": json.dumps({**good, "pins": ["alpha"]}),
             "a pin with a key more": changed(extra=1),
             "a name of no image": changed(name="delta"),
+            "a name of no image with no pin": changed(name="delta", pin=None),
+            "a name with a line end and no pin": changed(name="x\n::error::forged", pin=None),
+            "a name of very many characters with no pin": changed(name="x" * 70000, pin=None),
             "a name with markup": changed(name="alpha](https://example.com)"),
             "a pin of another value": changed(pin="9.9.9"),
             "the same pin two times": json.dumps({**good, "pins": [pin, pin]}),
@@ -431,6 +434,8 @@ class GuardTest(TrackingCase):
             code, _, err = self.run_tracking(data)
             self.assertEqual(code, 1, name)
             self.assertIn("the run stopped, nothing written", err, name)
+            # The error text of the run holds no value of the data: one line, with no workflow command in it.
+            self.assertEqual((len(err.splitlines()), "::error::" in err), (1, False), name)
         self.assertEqual(self.github.calls, [])
 
     def test_the_request_that_opens_the_issue_is_sent_one_time_only(self):
