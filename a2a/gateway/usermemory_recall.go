@@ -1,0 +1,313 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/memory"
+	"github.com/gke-labs/kube-agents/a2a/usermemory"
+)
+
+// Per-user memory recall for the session route (#8071, design
+// round-4 front-door memory note §2). The gateway is the only place a
+// turn's memory scope is decided: it holds the verified authority, and
+// session pods get no path to Hindsight. A recall runs beside the turn's
+// placement and joins just before the submission; whatever it found rides
+// a userMemory data part, never the user's text. A recall that misses its
+// deadline or fails never holds or fails the turn.
+
+// userMemoryRecaller is the slice of the Hindsight client recall needs.
+type userMemoryRecaller interface {
+	RecallScoped(ctx context.Context, bankID string, q memory.RecallQuery) ([]memory.HindsightRecallResult, error)
+}
+
+const (
+	// userMemoryBank is the conversational bank: the Hermes provider's
+	// DEFAULT_BANK_ID (agents/chat/plugins/memory/kube_agents_memory/
+	// config_schema.py), so memories already filed there carry over.
+	userMemoryBank = "kube-agents-memory"
+
+	// userMemoryStandingQuery is the standing-profile query, run once per
+	// pod incarnation.
+	userMemoryStandingQuery = "Preferences, clusters and projects this person works with, and how they like answers."
+	// userMemoryStandingTokens and userMemoryTopicalTokens are the two
+	// queries' Hindsight max_tokens (design §2.3).
+	userMemoryStandingTokens = 600
+	userMemoryTopicalTokens  = 1000
+	// userMemoryJoinGrace is how long past the deadline a join still waits
+	// for the recall goroutine to hand its answer over; the HTTP calls
+	// honour the deadline, so this only covers scheduling.
+	userMemoryJoinGrace = 100 * time.Millisecond
+	// userMemoryItemIDLen is the length of an item's short id.
+	userMemoryItemIDLen = 8
+)
+
+// Recall outcomes, as the metric and the log name them.
+const (
+	recallOutcomeFound       = "found"
+	recallOutcomeNoMatch     = "no_match"
+	recallOutcomeError       = "error"
+	recallOutcomeTimeout     = "timeout"
+	recallOutcomeUnscoped    = "unscoped"
+	recallOutcomeNotRequired = "not_required"
+)
+
+// memoryRecall is one turn's recall in flight.
+type memoryRecall struct {
+	scope   usermemory.Scope
+	done    chan struct{}
+	timeout time.Duration
+	// standingRan says the standing-profile query ran; podAtFork and
+	// sessionAtFork are the record's pod and incarnation when it started,
+	// to tell at the join which incarnation the profile went to.
+	standingRan   bool
+	podAtFork     string
+	sessionAtFork string
+
+	mu       sync.Mutex
+	standing []memory.HindsightRecallResult
+	topical  []memory.HindsightRecallResult
+	errs     []error
+	// standingOK says the standing query answered (with notes or none).
+	standingOK bool
+}
+
+// userMemoryTurn is the classifier's view of a human turn on the session
+// route. Steer authors are always empty for a human turn at submission:
+// steers are recorded on the running task after it starts.
+func userMemoryTurn(authority Authority, requester TaskRequester) usermemory.Turn {
+	return usermemory.Turn{
+		Kind:         usermemory.TurnHuman,
+		Principal:    authority.Requester.Principal,
+		Backend:      authority.Requester.Backend,
+		VerifiedBy:   authority.Requester.VerifiedBy,
+		Conversation: authority.Audience.Conversation,
+		AudienceKind: authority.Audience.Kind,
+		Requester:    usermemory.Author{Backend: requester.Backend, Subject: requester.Subject},
+	}
+}
+
+// sessionTurnRequester is the requester startTask records for msg.
+func sessionTurnRequester(ps *Pseudonymizer, backend string, msg InboundMessage) TaskRequester {
+	return TaskRequester{Backend: backend, Subject: requesterSubject(ps, backend, msg.AuthorID)}
+}
+
+// startUserMemoryRecall classifies a human session-route turn and starts
+// its recall. It returns nil when recall is off or the turn may read no
+// memory, and the turn then carries no userMemory part.
+func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord, authority Authority, requester TaskRequester, text string) *memoryRecall {
+	if g.userMemory == nil {
+		return nil
+	}
+	scope := usermemory.Classify(userMemoryTurn(authority, requester))
+	tags := scope.RecallTags()
+	if len(tags) == 0 {
+		g.metrics.userMemoryRecalled(recallOutcomeNotRequired)
+		return nil
+	}
+	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: g.cfg.UserMemoryRecallTimeout,
+		podAtFork: rec.PodName, sessionAtFork: rec.BusSession}
+	// The standing profile goes once to each incarnation: the worker keeps
+	// it in its session history after that. A live pod that already has it
+	// is skipped; a turn whose placement then rotates to a fresh
+	// incarnation misses it once, and the next turn sends it.
+	r.standingRan = rec.PodName == "" || rec.MemoryStandingFor != rec.BusSession
+	query := capAsk(strings.TrimSpace(text))
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.timeout)
+	go func() {
+		defer close(r.done)
+		defer cancel()
+		var wg sync.WaitGroup
+		run := func(q memory.RecallQuery, into *[]memory.HindsightRecallResult, ok *bool) {
+			defer wg.Done()
+			res, err := g.userMemory.RecallScoped(rctx, userMemoryBank, q)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if err != nil {
+				r.errs = append(r.errs, err)
+				return
+			}
+			*into = res
+			if ok != nil {
+				*ok = true
+			}
+		}
+		if query != "" {
+			wg.Add(1)
+			go run(memory.RecallQuery{Query: query, Tags: tags, MaxTokens: userMemoryTopicalTokens}, &r.topical, nil)
+		}
+		if r.standingRan {
+			wg.Add(1)
+			go run(memory.RecallQuery{Query: userMemoryStandingQuery, Tags: tags, MaxTokens: userMemoryStandingTokens}, &r.standing, &r.standingOK)
+		}
+		wg.Wait()
+	}()
+	return r
+}
+
+// joinUserMemoryRecall waits for the recall up to its deadline and returns
+// the turn's userMemory part, and whether the incarnation the turn lands on
+// (session) now has the standing profile. The part is always there when the
+// recall ran: unreachable when it failed or ran out of time, so the model
+// can tell "memory is down" from "nothing matched".
+func (g *Gateway) joinUserMemoryRecall(r *memoryRecall, session string) (part lib.Part, standingSent bool, ok bool) {
+	if r == nil {
+		return lib.Part{}, false, false
+	}
+	timer := time.NewTimer(r.timeout + userMemoryJoinGrace)
+	defer timer.Stop()
+	timedOut := false
+	select {
+	case <-r.done:
+	case <-timer.C:
+		timedOut = true
+	}
+	r.mu.Lock()
+	standing, topical, errs, standingOK := r.standing, r.topical, r.errs, r.standingOK
+	r.mu.Unlock()
+	if timedOut {
+		// Whatever arrives after the deadline is not this turn's.
+		standing, topical, standingOK = nil, nil, false
+	}
+
+	um, outcome := buildUserMemory(r.scope, standing, topical, errs, timedOut)
+	g.metrics.userMemoryRecalled(outcome)
+	if outcome == recallOutcomeError || outcome == recallOutcomeTimeout {
+		g.log.Warn("user memory recall did not complete; the turn goes ahead without it",
+			"outcome", outcome, "state", r.scope.State, "err", errors.Join(errs...))
+	}
+	part, err := lib.UserMemoryPart(um)
+	if err != nil {
+		// buildUserMemory only builds valid parts; a refusal is a bug, and
+		// the turn still goes ahead with no memory.
+		g.log.Error("user memory part refused", "err", err)
+		return lib.Part{}, false, false
+	}
+	// The profile went to this incarnation when its query answered and the
+	// turn lands where the fork expected: on a fresh pod (none at the
+	// fork), or on the same live incarnation. A turn that rotated off a
+	// live pod sent the old one's view and leaves the next turn to send it.
+	standingSent = r.standingRan && standingOK && (r.podAtFork == "" || r.sessionAtFork == session)
+	return part, standingSent, true
+}
+
+// buildUserMemory turns the two queries' results into the part. Items are
+// standing first, then topical, deduplicated by Hindsight id, and cut to the
+// part's caps whole: an item never goes in truncated.
+func buildUserMemory(scope usermemory.Scope, standing, topical []memory.HindsightRecallResult, errs []error, timedOut bool) (lib.UserMemory, string) {
+	um := lib.UserMemory{Version: lib.UserMemoryVersion, Scope: lib.UserMemoryScopeShared}
+	if scope.Personal() {
+		um.Scope = lib.UserMemoryScopePersonal
+	}
+	seen := map[string]bool{}
+	ids := map[string]bool{}
+	total := 0
+	add := func(res []memory.HindsightRecallResult, standing bool) {
+		for _, h := range res {
+			text := strings.TrimSpace(h.Text)
+			key := h.ID
+			if key == "" {
+				key = text
+			}
+			if text == "" || seen[key] || len(um.Items) >= lib.UserMemoryMaxItems || total+len(text) > lib.UserMemoryTextCap {
+				continue
+			}
+			itemScope, ok := userMemoryItemScope(scope, h.Tags)
+			if !ok {
+				continue
+			}
+			seen[key] = true
+			total += len(text)
+			um.Items = append(um.Items, lib.UserMemoryItem{
+				ID:       userMemoryItemID(h, len(um.Items), ids),
+				Scope:    itemScope,
+				Saved:    userMemorySavedDate(h.MentionedAt),
+				Standing: standing,
+				Text:     text,
+			})
+		}
+	}
+	add(standing, true)
+	add(topical, false)
+	switch {
+	case len(um.Items) > 0:
+		um.Status = lib.UserMemoryFound
+		return um, recallOutcomeFound
+	case timedOut:
+		um.Status = lib.UserMemoryUnreachable
+		return um, recallOutcomeTimeout
+	case len(errs) > 0:
+		um.Status = lib.UserMemoryUnreachable
+		if errors.Is(errors.Join(errs...), context.DeadlineExceeded) {
+			return um, recallOutcomeTimeout
+		}
+		return um, recallOutcomeError
+	default:
+		um.Status = lib.UserMemoryNoMatch
+		return um, recallOutcomeNoMatch
+	}
+}
+
+// userMemoryItemScope says whose a recalled note is, and refuses one this
+// turn's scope must not carry: a note the scoped recall should never have
+// returned (no tag this turn may read) is dropped, not trusted.
+func userMemoryItemScope(scope usermemory.Scope, tags []string) (string, bool) {
+	personal, shared := false, false
+	for _, t := range tags {
+		switch {
+		case scope.UserTag != "" && t == scope.UserTag:
+			personal = true
+		case t == usermemory.SharedTag:
+			shared = true
+		}
+	}
+	switch {
+	case personal && scope.Personal():
+		return lib.UserMemoryItemYou, true
+	case shared:
+		return lib.UserMemoryItemTeam, true
+	default:
+		return "", false
+	}
+}
+
+// userMemoryItemID is a short id for the note: a prefix of its Hindsight
+// id, or its position when that is missing or collides.
+func userMemoryItemID(h memory.HindsightRecallResult, n int, used map[string]bool) string {
+	id := h.ID
+	if len(id) > userMemoryItemIDLen {
+		id = id[:userMemoryItemIDLen]
+	}
+	if id == "" || used[id] {
+		id = fmt.Sprintf("n%d", n+1)
+	}
+	used[id] = true
+	return id
+}
+
+// userMemorySavedDate is the YYYY-MM-DD part of a Hindsight timestamp, or
+// "" when it doesn't start with one.
+func userMemorySavedDate(ts string) string {
+	if len(ts) < len(time.DateOnly) {
+		return ""
+	}
+	d := ts[:len(time.DateOnly)]
+	if _, err := time.Parse(time.DateOnly, d); err != nil {
+		return ""
+	}
+	return d
+}
+
+// newUserMemoryRecaller builds the gateway's Hindsight client when recall
+// is on and the install runs Hindsight, and nil otherwise.
+func newUserMemoryRecaller(cfg *Config) userMemoryRecaller {
+	if !cfg.UserMemoryRecall || cfg.HindsightAPIURL == "" {
+		return nil
+	}
+	return memory.NewHindsightClient(cfg.HindsightAPIURL, userMemoryBank)
+}

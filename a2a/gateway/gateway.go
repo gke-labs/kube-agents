@@ -274,6 +274,10 @@ type Gateway struct {
 	usage usageSource
 	// metrics is the gateway's counters (metrics.go); never nil after New.
 	metrics *Metrics
+	// userMemory is the Hindsight client per-user memory recall uses
+	// (usermemory_recall.go); nil when recall is off or the install runs
+	// no Hindsight, and turns then carry no userMemory part.
+	userMemory userMemoryRecaller
 	// feedback is the answer-feedback recorder, set by Run once the
 	// feedback bucket is found (startFeedback); nil leaves answers unmarked.
 	feedback atomic.Pointer[feedbackDesk]
@@ -833,6 +837,13 @@ func New(o Options) (*Gateway, error) {
 	g.metrics = o.Metrics
 	if g.metrics == nil {
 		g.metrics = NewMetrics()
+	}
+	if r := newUserMemoryRecaller(g.cfg); r != nil {
+		g.userMemory = r
+		if g.cfg.UserMemoryRecallTimeoutInvalid != nil {
+			log.Warn("user memory recall timeout refused; using the default",
+				"default", defaultUserMemoryRecallTimeout, "err", g.cfg.UserMemoryRecallTimeoutInvalid)
+		}
 	}
 	return g, nil
 }
@@ -1879,6 +1890,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				return
 			}
 		}
+		var recall *memoryRecall
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -1924,6 +1936,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			rec.Addressee = rec.BusSession
 			msg = wordsAfter(msg, rest)
 		} else if rec.SessionRouted {
+			// The person's memory recall runs while placement does
+			// (usermemory_recall.go), joined before the submission.
+			recall = g.startUserMemoryRecall(ctx, rec, authority, sessionTurnRequester(g.ps, backend, msg), agentText(msg))
 			// A new task on the session route goes to the conversation's
 			// live pod when it can take it, and to a fresh incarnation
 			// otherwise; nextIncarnation says when, and the fresh path
@@ -1965,7 +1980,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// task itself out, and shown on the task's status line (showBusy).
 		// fixedRouteAhead answers false off the fixed route. Informational:
 		// the turn has already started either way.
-		if taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route); taskID != "" {
+		if taskID := g.startTask(ctx, rec, msg, backend, principal, authority, route, recall); taskID != "" {
 			if ahead, busy := g.fixedRouteAhead(ctx, rec, backend, taskID); busy {
 				g.showBusy(rec, taskID, ahead)
 			}
@@ -3004,10 +3019,11 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		return true
 	}
 	msg = wordsAfter(msg, rest)
+	recall := g.startUserMemoryRecall(ctx, rec, authority, sessionTurnRequester(g.ps, backend, msg), agentText(msg))
 	if !g.nextIncarnation(ctx, rec) {
 		return false
 	}
-	g.startTask(ctx, rec, msg, backend, principal, authority, nil)
+	g.startTask(ctx, rec, msg, backend, principal, authority, nil, recall)
 	return true
 }
 
@@ -3677,6 +3693,10 @@ type taskStart struct {
 	// parent's and its child's. Empty for a human turn.
 	SteerAuthors         []TaskRequester
 	SteerAuthorsOverflow bool
+	// Recall is this turn's per-user memory recall in flight
+	// (usermemory_recall.go), joined just before the submission is built;
+	// nil when recall is off or the turn may read no memory.
+	Recall *memoryRecall
 	// RootTaskID is the chain's root (TaskRef.RootTaskID): a child's is its
 	// parent's, a wake's its child's. Empty for a human turn, which is its
 	// own.
@@ -3746,7 +3766,7 @@ func childKeepsLine(rec *SessionRecord, ts taskStart) bool {
 
 // startTask opens a turn for a human message, and returns its task id once
 // the submission is on the bus, "" otherwise (startTaskWith).
-func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute) string {
+func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg InboundMessage, backend, principal string, authority Authority, route *profileRoute, recall *memoryRecall) string {
 	g.noteUnreadQuote(rec.Key, msg)
 	taskID, _ := g.startTaskWith(ctx, rec, taskStart{
 		Route:         route,
@@ -3762,6 +3782,7 @@ func (g *Gateway) startTask(ctx context.Context, rec *SessionRecord, msg Inbound
 		Authority:     authority,
 		// A structured confirm action only: free text never sets it.
 		ChangeRequested: msg.Intent == IntentConfirm,
+		Recall:          recall,
 	})
 	return taskID
 }
@@ -3935,6 +3956,17 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				extra = append(extra, part)
 				threadReportRead = seq
 			}
+		}
+	}
+	// The person's recalled memory, on the conversation's own session only
+	// and only for a human turn: never on a profile route, a wake or a
+	// child, whatever started the recall. Past its deadline the turn goes
+	// ahead with the status unreachable.
+	memoryStandingSent := false
+	if ts.Recall != nil && ts.Route == nil && ts.Role == "" && ownSession {
+		if part, standing, ok := g.joinUserMemoryRecall(ts.Recall, rec.BusSession); ok {
+			extra = append(extra, part)
+			memoryStandingSent = standing
 		}
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
@@ -4160,6 +4192,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// otherwise answer a later turn with an id it will never see end.
 	if ts.Role == "" {
 		g.observeTaskAccepted(rec.Key, taskID)
+	}
+
+	// The submission carrying the standing memory profile is on the bus, so
+	// this incarnation has it; the record is written by the caller.
+	if memoryStandingSent {
+		rec.MemoryStandingFor = rec.BusSession
 	}
 
 	// Session-addressed routes get an incarnation; fixed addressees (the
