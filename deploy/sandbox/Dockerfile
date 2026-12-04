@@ -100,16 +100,23 @@ RUN apt-get update && \
 # replaced that path with the raw path (client-go's `Request.RequestURI` set
 # `pathPrefix = locator.Path`; since v0.34.0 it goes through `AbsPath`). On 1.32
 # every --raw read reached the proxy with no cluster in it (#4739), which the
-# proxy now refuses. The pin is 1.35 rather than the floor because the fleet runs
-# GKE 1.35 and 1.36 (REGULAR's default), and kubectl is supported within one
-# minor of the server: 1.34 would be outside it for 1.36. Keep it within one
-# minor of the fleet. check_kubectl_base_path.py below fails the build for a
+# proxy now refuses. The pin is 1.36 rather than the floor because the fleet runs
+# GKE 1.35 and 1.36 (REGULAR's default), RAPID's default is 1.37, and kubectl
+# is supported within one minor of the server: 1.36 is the one minor inside
+# that for all three. Keep it within one minor of the fleet. A version change
+# re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
+# and test_kubectl_admit.py holds the table's recorded kubectl equal to this
+# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# measurements, because neither tier's reference cluster existed to measure on
+# when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
+# the table is measured again (#8113), so the admission charges 1.35.10's
+# figures meanwhile. check_kubectl_base_path.py below fails the build for a
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.35.10
-ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
-ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+ARG KUBECTL_VERSION=1.36.7
+ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
 # yq and helm are pinned and checked per architecture like kubectl above. yq
 # publishes the bare binary, so its hash is the SHA-256 column of the release's
 # `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
@@ -129,6 +136,17 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
 # It then unsets the session pod's admission settings (session-kubectl.sh), so a sandbox session
 # keeps the sandbox's state directory, guard and refusals.
+# Last, it names kubectl's preferences file in KUBERC (deploy/sandbox/kubectl-kuberc.yaml,
+# installed with the cost table below): kubectl 1.36 prints no Events for a describe that
+# matches more than one object, and that file's one entry defaults `describe` to
+# --show-events=true. The wrapper sets the variable on every call (and unsets KUBECTL_KUBERC,
+# which switches preferences off when false and is read first), so a value the session
+# exported, or a ~/.kube/kuberc the session wrote, is not what kubectl reads; the file is
+# root-owned, so a session cannot change it. It does not refuse --kuberc on the command
+# line, which kubectl takes ahead of the variable, as before this file existed: a session
+# here can already put any flag on its own command line, and the cluster credential is held
+# at kube-proxy, not in this image. The brokered path is separate and unchanged: the
+# credential proxy refuses --kuberc and runs kubectl with KUBECTL_KUBERC=false.
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
@@ -155,6 +173,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
       '  esac' \
       'fi' \
       'unset KUBECTL_ADMIT_RUN_DIR KUBECTL_ADMIT_GUARD_PATH KUBECTL_ADMIT_ON_BUSY' \
+      'export KUBERC=/usr/local/share/kube-agents/kubectl-kuberc.yaml' \
+      'unset KUBECTL_KUBERC' \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
@@ -612,9 +632,20 @@ COPY --chmod=0755 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-adm
 # keeps its mode; the RUN after the table checks it as that user.
 RUN mkdir -p /usr/local/share/kube-agents
 COPY --chmod=0644 deploy/sandbox/kubectl-costs.json /usr/local/share/kube-agents/kubectl-costs.json
+# kubectl's preferences file, which the wrapper above names in KUBERC. Root-owned
+# and 0644 like the table: a session reads it and cannot write it.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
 # Root reads through any mode, so only a read as the agent's login sees a table
-# that login can't read.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json'
+# that login can't read. kubectl exits 1 on every command, `version` included,
+# when the file KUBERC names is missing, unreadable or not a preferences document
+# it knows; a login that could write the file could set any flag's default. The
+# read and write tests cover the modes. The last step runs the installed kubectl
+# through the installed wrapper as that login: `describe --help` needs no server,
+# and kubectl applies the file's `describe` entry to it, so it fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value the option
+# does not take (`version --client` fails on the first only). It does not show the
+# default took effect: smoke-test.sh section 5 does, on the running image.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the

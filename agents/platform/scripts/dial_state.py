@@ -37,11 +37,14 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -93,7 +96,12 @@ BLOCKER_CHECK_EVERY_SECONDS = 3600
 MERGE_BLOCKER_KEY = "merge_blocker"
 SWITCH_MERGE_BLOCKER_KEY = "mergeBlocker"
 BROKER_PATH = "/v1/dial"
+TRACK_RECORD_BROKER_PATH = "/v1/track-record"
 BROKER_TIMEOUT_SECONDS = 5
+POST_MERGE_SWITCH = "POST_MERGE_CHECK"
+SESSION_KV_DB_ENV = "SESSION_KV_DB_PATH"
+SESSION_KV_DB_DEFAULT = "/var/lib/kube-agents/session/session_kv.db"
+DB_READ_TIMEOUT_SECONDS = 5.0
 
 OFF = "The autonomy dial is off on this install."
 NOT_ADMIN = "Only an install admin can change this."
@@ -582,13 +590,61 @@ def report_recorded() -> bool:
     return report_level(raw.get("level") if raw.get("level") in LEVELS else DEFAULT_LEVEL)
 
 
+def report_track_record(db_path: str | None = None, now: datetime | None = None) -> bool:
+    """Push per-(repo, kind) clean-merge and revert counts to the credential broker. Never raises.
+
+    Skips reporting when ``KUBEAGENTS_POST_MERGE_CHECK`` is ``off`` so installs
+    that do not record post-merge outcomes do not falsely stamp zero prior merges.
+    """
+    if kubeagents_switches.switch(POST_MERGE_SWITCH) == kubeagents_switches.OFF:
+        return False
+    base, token_file = broker_url(), os.environ.get("CREDENTIAL_PROXY_TOKEN_FILE", "").strip()
+    if not base or not token_file:
+        return False
+    path = (db_path or os.environ.get(SESSION_KV_DB_ENV, "")).strip() or SESSION_KV_DB_DEFAULT
+    if not os.path.isfile(path):
+        return False
+    try:
+        uri = f"file:{urllib.parse.quote(path, safe='/')}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=DB_READ_TIMEOUT_SECONDS)) as conn:
+            summary = clean_merges.repo_kind_summary(
+                clean_merges.read_rows(conn), now or datetime.now(timezone.utc)
+            )
+    except (sqlite3.Error, clean_merges.SchemaIncomplete, OSError) as exc:
+        logger.warning("dial: could not read post-merge track record from %s: %s", path, exc)
+        return False
+    counts = [
+        {
+            "repo_key": key,
+            "kind": kind,
+            "clean": vals["clean"],
+            "reverted": vals["reverted"],
+            "total": vals["total"],
+        }
+        for (key, kind), vals in sorted(summary.items())
+    ]
+    try:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        request = urllib.request.Request(
+            base + TRACK_RECORD_BROKER_PATH,
+            data=json.dumps({"counts": counts}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with _BROKER_OPENER.open(request, timeout=BROKER_TIMEOUT_SECONDS) as response:
+            answer = json.loads(response.read() or b"{}")
+    except Exception as exc:  # noqa: BLE001 — reported again on the next minute
+        logger.warning("dial: could not report track record to the broker: %s", exc)
+        return False
+    return isinstance(answer, dict) and answer.get("entries") == len(counts)
+
+
 def start_reporter() -> None:
-    """Report the level every minute while the switch is on, once per process.
+    """Report the dial level and post-merge track record every minute, once per process.
 
     The broker treats an install that has not reported as Explain, and loses
-    what it heard when its pod restarts; this keeps it on the dial's level.
-    The thread starts whatever the switch says and reads it each minute, so
-    turning the dial on later needs no restart.
+    what it heard when its pod restarts; this keeps it on the dial's level and
+    keeps its per-kind track record fresh for fix PR bodies.
     """
     global _reporter_started
     with _check_lock:
@@ -600,6 +656,7 @@ def start_reporter() -> None:
         while True:
             if enabled():
                 report_recorded()
+            report_track_record()
             time.sleep(REPORT_EVERY_SECONDS)
 
     threading.Thread(target=loop, name="dial-report", daemon=True).start()
