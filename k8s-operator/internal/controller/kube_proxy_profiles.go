@@ -33,7 +33,8 @@ import (
 // broker's profile role renders from (credentialProxyProfileConfig), read once
 // a pass, so the two name the same workers and trust the same key:
 //
-//   - the gate's four variables, which are the broker's (credentialProxyProfileEnv);
+//   - the gate's five variables, which are the broker's (credentialProxyProfileEnv),
+//     and the identity map's Secret they name (profile_identities_secret.go);
 //   - an ingress peer for the profile namespace on kube-proxy's fence;
 //   - `get` on pods in the profile namespace, for the pod check every
 //     TokenReview caller is held to;

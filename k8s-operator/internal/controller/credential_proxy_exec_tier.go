@@ -354,8 +354,11 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// token, which the by-source filter keeps, and an exec pod runs brokered
 	// commands and never calls the store.
 	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true}
+	// Two Secrets stay: the outbound CA, and the profile identity map, which
+	// names ServiceAccounts and holds no credential, and which an exec pod
+	// verifies a profile caller's task credential against as the broker does.
 	for _, v := range dep.Spec.Template.Spec.Volumes {
-		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName {
+		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName && v.Name != profileIdentitiesVolumeName {
 			dropped[v.Name] = true
 		}
 	}
