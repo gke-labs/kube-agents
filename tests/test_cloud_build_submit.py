@@ -109,6 +109,18 @@ class CloudBuildSubmitTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertGreaterEqual(time.monotonic() - start, 2, "the resubmit waited the backoff")
 
+    def test_a_log_with_both_lines_gets_the_rate_limit_backoff(self):
+        # A rate-limited pull that BuildKit also reports as flightcontrol is
+        # treated as the 429, so the resubmit waits out the limit (#7666).
+        both = f"{_FLIGHTCONTROL}\\n{_RATE_LIMIT}"
+        start = time.monotonic()
+        result, calls = self.run_script([f"{_GCLOUD_FAIL_EXIT} {both}", "0 build ok"], backoff_seconds=2)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(time.monotonic() - start, 2, "the resubmit waited the backoff")
+        self.assertIn(_RATE_LIMIT_WARNING, result.stdout)
+        self.assertNotIn(_RETRY_WARNING, result.stdout)
+
     def test_a_second_rate_limit_death_fails_without_a_third_submit(self):
         result, calls = self.run_script(
             [f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}", f"{_GCLOUD_FAIL_EXIT} {_RATE_LIMIT}", "0 never reached"]

@@ -60,14 +60,16 @@ while true; do
   if [[ "${attempt}" -ge "${MAX_ATTEMPTS}" ]]; then
     exit "${status}"
   fi
-  if grep -qF "${FLIGHTCONTROL_ERROR}" "${build_log}"; then
-    echo "::warning title=Cloud Build retried (#3911)::gcloud builds submit died on '${FLIGHTCONTROL_ERROR}' (attempt ${attempt} of ${MAX_ATTEMPTS}); submitting it again."
-    attempt=$((attempt + 1))
-    continue
-  fi
+  # The 429 is asked first: a log carrying both lines (a rate-limited pull
+  # that BuildKit then reports as flightcontrol) gets the backoff.
   if grep -qE "${RATE_LIMIT_PATTERN}" "${build_log}"; then
     echo "::warning title=Cloud Build retried (#7033)::gcloud builds submit died on a registry '429 Too Many Requests' (#7033) (attempt ${attempt} of ${MAX_ATTEMPTS}); submitting it again in ${RATE_LIMIT_BACKOFF_SECONDS}s."
     sleep "${RATE_LIMIT_BACKOFF_SECONDS}"
+    attempt=$((attempt + 1))
+    continue
+  fi
+  if grep -qF "${FLIGHTCONTROL_ERROR}" "${build_log}"; then
+    echo "::warning title=Cloud Build retried (#3911)::gcloud builds submit died on '${FLIGHTCONTROL_ERROR}' (attempt ${attempt} of ${MAX_ATTEMPTS}); submitting it again."
     attempt=$((attempt + 1))
     continue
   fi
