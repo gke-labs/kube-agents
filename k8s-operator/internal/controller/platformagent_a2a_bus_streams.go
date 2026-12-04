@@ -595,19 +595,32 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	if err != nil {
 		return err
 	}
-	if !settled || jobState == busJobAbsent || jobState == busJobRunning {
-		// No verdict while the bus rolls, converts or provisions: a stream
-		// the Job is about to create, or a server still joining, is not a
-		// loss. The run starts again afterwards.
+	if !settled {
+		// No verdict while the bus rolls or converts: a server still joining
+		// is not outside, and a stream not yet back is not a loss. The runs
+		// start again afterwards.
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
 		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
 		return nil
 	}
-	// The meta check's own failure (a read error, or a status write that
-	// lost its retries) waits for the next poll and doesn't hold the stream
-	// check back.
-	if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
+	// The meta check needs only a settled bus, not the provision Job: a roll
+	// whose new build re-creates the Job leaves it held until the meta group
+	// forms, which is exactly when a server stuck outside must be named
+	// (#7907). Its own failure (a read error, or a status write that lost its
+	// retries) waits for the next poll and doesn't hold the stream check back.
+	// A bus migration holds the Job for its whole run while its streams are
+	// cleared or mid-restore, so the meta check waits for it as it always
+	// has: its message and advice are for a serving bus.
+	if busMigrationHoldsProvision(agent) {
+		streak.metaOutside = nil
+	} else if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
 		logf.FromContext(ctx).Error(err, "the A2A bus meta-group check failed; trying again next poll", "agent", agent.Name)
+	}
+	if jobState == busJobAbsent || jobState == busJobRunning {
+		// No stream verdict while the provision Job is held or running: a
+		// stream it is about to create is not a loss.
+		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
+		return nil
 	}
 	if exporterOmitted {
 		return nil

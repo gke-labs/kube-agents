@@ -6,11 +6,14 @@
 import { useEffect, useRef } from "react";
 import {
   KV_TBD_REASON,
+  SPEND_BY_AGENT_REASON,
+  SPEND_BY_AGENT_TITLE,
   SPEND_EMPTY_REASON,
   SPEND_TASK_NONE_REASON,
   capacities,
   conversationsByBackend,
   currentTaskOf,
+  fmtAgentSpend,
   fmtAgo,
   fmtCost,
   fmtDuration,
@@ -18,6 +21,7 @@ import {
   fmtUsage,
   livenessOf,
   recentTasks,
+  spendByAgent,
   spendCoverage,
   spendOf,
   taskSpend,
@@ -244,6 +248,17 @@ export default function Dashboard({
               <span>{v}</span>
             </div>
           ))
+        )}
+        {spend.total !== undefined && (
+          <div data-split="by-agent" title={SPEND_BY_AGENT_REASON}>
+            <h3 className="panel-subtitle">{SPEND_BY_AGENT_TITLE}</h3>
+            {spendByAgent(state).map(({ agent, spend: s }) => (
+              <div key={agent} className="anomaly-row">
+                <span>{agent}</span>
+                <span>{fmtAgentSpend(s)}</span>
+              </div>
+            ))}
+          </div>
         )}
       </Panel>
     </div>

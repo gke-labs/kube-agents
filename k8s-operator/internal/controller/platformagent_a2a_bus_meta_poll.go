@@ -43,7 +43,8 @@ import (
 // minutes, its meta lag rising, until a person deleted its pod.
 //
 // So the bus-stream poller, on every poll of a provisioned multi-server bus
-// that is settled (no roll, no conversion, no provision Job running), also
+// that is settled (no roll, no conversion, no bus migration; the provision
+// Job may be held or running, as it is after a roll that re-creates it), also
 // reads each server's view of the meta group and writes A2ABusServersCurrent.
 // A server the agreed leader hasn't listed as current for busMetaOutsideAfter
 // turns it False, which Degraded follows (A2ABusServerOutsideMetaGroup), and

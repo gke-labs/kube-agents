@@ -21,6 +21,26 @@ const (
 	DefaultSessionMemoryRequest = "320Mi"
 	DefaultSessionCPULimit      = "2"
 	DefaultSessionMemoryLimit   = "2Gi"
+	// DefaultSessionMemoryLimitFleet is the memory limit's default on an
+	// install whose kubectl admission charges the fleet tier
+	// (FleetKubectlCostTier) (#6988). A session pod under the cluster view
+	// admits a cluster-wide kubectl list only when its measured cost fits
+	// what one read may take below the pod's limit
+	// (deploy/sandbox/kubectl-admit.py: 7/8 of the limit, less a 256MiB shell
+	// floor). The fleet column of deploy/sandbox/kubectl-costs.json charges
+	// `kubectl get pods -A` at 4417MiB, which 2Gi (1536MiB per read) and 5Gi
+	// refuse and 6Gi (5120MiB) admits, with every other cluster-wide list
+	// the column holds. Only the full-object pod lists (`-o json`, 14GiB and
+	// more) stay refused, as they are by the platform pod's shell and
+	// credential broker on the same tier. The request keeps its default, so
+	// the limit costs no scheduling on GKE Standard; on Autopilot without Pod
+	// bursting the limit follows the request, so it takes effect only with a
+	// requests.memory override.
+	DefaultSessionMemoryLimitFleet = "6Gi"
+	// FleetKubectlCostTier is the kubectl admission's tier name
+	// (KUBEAGENTS_KUBECTL_COST_TIER in spec.deployment.env, normalised) that
+	// DefaultSessionMemoryLimitFleet applies to.
+	FleetKubectlCostTier = "fleet"
 	// DefaultSessionEphemeralStorage is the session pod's ephemeral-storage
 	// request and limit. It isn't configurable; it is here so the install
 	// footprint and the quota preflight read one value.
@@ -41,7 +61,28 @@ const (
 //     lower limit works.
 //
 // Ephemeral storage is not resolved here (DefaultSessionEphemeralStorage).
+// The defaults are the default tier's; ResolveSessionResourcesForTier takes
+// the install's kubectl cost tier.
 func ResolveSessionResources(override *corev1.ResourceRequirements) corev1.ResourceRequirements {
+	return ResolveSessionResourcesForTier(override, "")
+}
+
+// SessionMemoryLimitForTier is the session pod's default memory limit on an
+// install whose kubectl admission charges tier (normalised, "" for none):
+// DefaultSessionMemoryLimitFleet on FleetKubectlCostTier, else
+// DefaultSessionMemoryLimit.
+func SessionMemoryLimitForTier(tier string) string {
+	if tier == FleetKubectlCostTier {
+		return DefaultSessionMemoryLimitFleet
+	}
+	return DefaultSessionMemoryLimit
+}
+
+// ResolveSessionResourcesForTier is ResolveSessionResources with the memory
+// limit's default taken from the install's kubectl cost tier
+// (SessionMemoryLimitForTier). An override's keys win over it as over every
+// other default, and a request set alone is weighed against it.
+func ResolveSessionResourcesForTier(override *corev1.ResourceRequirements, tier string) corev1.ResourceRequirements {
 	var requests, limits corev1.ResourceList
 	if override != nil {
 		requests, limits = override.Requests, override.Limits
@@ -58,7 +99,7 @@ func ResolveSessionResources(override *corev1.ResourceRequirements) corev1.Resou
 		req, limit string
 	}{
 		{corev1.ResourceCPU, DefaultSessionCPURequest, DefaultSessionCPULimit},
-		{corev1.ResourceMemory, DefaultSessionMemoryRequest, DefaultSessionMemoryLimit},
+		{corev1.ResourceMemory, DefaultSessionMemoryRequest, SessionMemoryLimitForTier(tier)},
 	} {
 		req, reqSet := pick(requests, r.name, r.req)
 		lim, limSet := pick(limits, r.name, r.limit)

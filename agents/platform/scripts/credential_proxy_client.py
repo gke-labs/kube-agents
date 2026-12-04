@@ -2000,8 +2000,9 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
     writes it here.
 
     Falls back to `$KUBECONFIG`, which is where a Cluster Agent profile's pin
-    lives when the caller did not name one; not in task mode, where KUBECONFIG
-    is not honoured (`ignored_task_environment`).
+    lives when the caller did not name one. In task mode KUBECONFIG is not
+    honoured (`ignored_task_environment`), except for a worker routed through
+    kube-proxy, where `task_kubeconfig_landing` says when it is.
     """
     stripped: list[str] = []
     destination: str | None = None
@@ -2025,7 +2026,57 @@ def get_credentials_destination(argv: list[str]) -> tuple[list[str], Path | None
             and _is_default_sandbox_kubeconfig(env_kc)
         ):
             destination = env_kc
+    if destination is None and task_mode():
+        landing = task_kubeconfig_landing()
+        if landing is not None:
+            return stripped, landing
     return stripped, Path(destination) if destination else None
+
+
+def _get_credentials_names_kubeconfig(argv: list[str]) -> bool:
+    """Whether a get-credentials argv names its own `--kubeconfig`, read as
+    `get_credentials_destination` reads it (any position, either spelling)."""
+    return any(a == "--kubeconfig" or a.startswith("--kubeconfig=") for a in argv)
+
+
+def task_kubeconfig_landing() -> Path | None:
+    """Where a profile task's get-credentials files its kubeconfig, or None.
+
+    A task's kubectl normally goes to the broker, which ignores KUBECONFIG, so
+    the file is not filed. A worker routed through kube-proxy (KUBE_PROXY_URL)
+    runs stock kubectl, which does read KUBECONFIG. A collector that fetches
+    into a per-cluster file and then runs kubectl with KUBECONFIG naming that
+    file would otherwise run against a file that was never written. kubectl
+    then falls back to localhost:8080, which is the worker's own status port,
+    and every read answers 404 (#7965).
+
+    So with KUBE_PROXY_URL set, the file lands where KUBECONFIG names it, but
+    only directly in the kubeconfig directory (`kubeconfig_dir`, the scratch
+    directory the worker empties after each task), with the directory resolved
+    through any symlink, and never at a path that is itself a symlink. Any
+    other path is ignored as before. The file is the loopback kubeconfig for
+    the cluster the broker chose (`rewrite_kubeconfig_for_kube_proxy`) and
+    carries no credential, so the variable picks where the file goes, never
+    which cluster it names.
+    """
+    if not os.environ.get("KUBE_PROXY_URL", "").strip():
+        return None
+    env_kc = os.environ.get("KUBECONFIG", "").strip()
+    if not env_kc or os.pathsep in env_kc:
+        return None
+    candidate = Path(env_kc)
+    if not candidate.is_absolute() or _is_default_sandbox_kubeconfig(candidate):
+        return None
+    try:
+        directory = kubeconfig_dir().resolve(strict=True)
+        parent = candidate.parent.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if parent != directory or candidate.is_symlink():
+        return None
+    if candidate.exists() and not candidate.is_file():
+        return None
+    return parent / candidate.name
 
 
 def _refusal_payload(exc: urllib.error.HTTPError) -> dict | None:
@@ -2419,6 +2470,14 @@ def execute(
     in_task = task_mode()
     if in_task:
         ignored = ignored_task_environment()
+        if (
+            is_get_credentials(argv)
+            and not _get_credentials_names_kubeconfig(argv)
+            and task_kubeconfig_landing() is not None
+        ):
+            # Honoured for this one command: the file lands there (or the
+            # shim says below why it didn't).
+            ignored = [name for name in ignored if name != "KUBECONFIG"]
         if ignored:
             print(
                 f"credential proxy: {', '.join(ignored)} not honoured for a profile task; "
@@ -2426,12 +2485,17 @@ def execute(
                 file=sys.stderr,
             )
     get_credentials = False
+    landed = False
     try:
         context = ""
         if is_get_credentials(argv):
             get_credentials = True
+            explicit = _get_credentials_names_kubeconfig(argv)
             argv, destination = get_credentials_destination(argv)
             implicit_destination = destination is None
+            # The routed task's landing (task_kubeconfig_landing), never a
+            # destination the caller named with --kubeconfig.
+            landed = in_task and not explicit and destination is not None and destination == task_kubeconfig_landing()
         elif argv and argv[0] in KUBECONFIG_AWARE:
             flag_pinned = names_kubeconfig_flag(argv)
             argv = resolve_kubeconfig_flags(argv)
@@ -2591,8 +2655,22 @@ def execute(
     if truncated:
         print(_truncated_marker(payload, stdout_cut), file=sys.stderr)
     generated = payload.get("kubeconfig")
+    rewritten = False
     if generated and os.environ.get("KUBE_PROXY_URL", "").strip():
+        original = generated
         generated = rewrite_kubeconfig_for_kube_proxy(generated)
+        rewritten = generated != original
+    if landed and generated and not rewritten:
+        # Only the loopback file lands: one whose context couldn't be read
+        # would be gcloud's own, naming the real endpoint, so it is not filed,
+        # and the shim says so: a kubectl reading KUBECONFIG next finds no file.
+        print(
+            f"credential proxy: KUBECONFIG not honoured for a profile task: the fetched kubeconfig "
+            f"names no GKE context the kube-proxy loopback can route, so nothing was filed at {destination}",
+            file=sys.stderr,
+        )
+        landed = False
+        destination = None
     if implicit_destination and generated:
         if in_task:
             report_task_kubeconfig(generated)
@@ -2609,6 +2687,11 @@ def execute(
         except OSError as exc:
             print(f"credential proxy: could not write {destination}: {exc}", file=sys.stderr)
             return 1
+        if landed:
+            print(
+                f"credential proxy: the task's cluster kubeconfig is in {destination}, through the kube-proxy loopback",
+                file=sys.stderr,
+            )
     if stdout_cut:
         # Whatever the command itself exited: a cut payload is not the
         # command's answer, and exit 0 on one is what a caller reads as success.
