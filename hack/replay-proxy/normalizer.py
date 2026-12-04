@@ -358,6 +358,9 @@ IPV4_OCTET_MAX = 255
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
+# Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
+# `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
+POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -487,6 +490,33 @@ NAP_POOL_PREFIX = "nap-"
 NAP_POOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
     r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+# A compact UTC stamp, what `date -u +%Y%m%d%H%M%S` prints (`20261203083630`):
+# agents suffix branch names with one (vcs-spent-branch-reuse asks for "the
+# current UTC time"; automerge_switch.py's branches carry one), so it differs
+# between otherwise identical runs. Only a stamp from the hour before the
+# request, give or take STAMP_CLOCK_SKEW_SECONDS of drift between the agent's
+# clock and the proxy's, is bound (Normalizer.stamp_recent): this run made it,
+# and like an ISO timestamp in that hour (TIME_WITHIN_HOUR) it says only "the
+# past hour". Equal stamps share a placeholder, and the stamp is put back in
+# answers like any identifier. Any other stamp stays literal: a migration
+# version or an older backup names which one, and a future one may be a
+# deadline whose side matters. A word character, `.`, `:` or `+` before it
+# stops it, bar an escaped `\n`, `\r` or `\t` (the stamp on the line after
+# another command's output, in unparsed JSON). A word character, `:` or `+`
+# after it stops it, as does `.` or `-` and a digit: an ASN.1 time with a
+# fraction or an offset (`20261116200000.500+0200`) is local time, not UTC.
+# A sentence-ending `.` does not.
+STAMP_CLASS = "STAMP"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+STAMP_WINDOW_SECONDS = SECONDS_PER_HOUR
+STAMP_CLOCK_SKEW_SECONDS = 10
+STAMP_RE = re.compile(
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.:+]))"
+    r"(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d)(?![\w:+]|[.-]\d)")
+# An answer may shorten a bound stamp (`202612030836`): a run of at least this
+# many digits (the date) that starts one counts as the stamp left literal.
+STAMP_MIN_PREFIX_DIGITS = 8
+DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -508,6 +538,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("UID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), 0),
     # Hermes session id: 20261102_002640_791a68.
     ("SESSION", re.compile(r"\b\d{8}_\d{6}_[0-9a-f]{4,}\b"), 0),
+    (STAMP_CLASS, STAMP_RE, 1),
     # Hermes terminal-output cache file: out-<epoch>-<pid>-<4 hex>.log.
     ("TERMOUT", re.compile(r"\bout-(\d{9,11}-\d+-[0-9a-f]{4})\.log\b"), 1),
     # Scratch file suffix _<epoch>_<pid> before an extension.
@@ -523,7 +554,10 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
+    # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
+    # `\b` does not end at.
+    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
+                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -666,7 +700,8 @@ TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
 # Classes whose value is the tail of a longer name (`web-` + the pod's hash
 # suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
 # so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
+SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS,
+                  STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -1018,6 +1053,9 @@ class Mapping:
     # Ledger numbers only the dropped fleet-audit probe lines held
     # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
     dropped_ledger_numbers: set = field(default_factory=set)
+    # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
+    # repeat: has_identifier refuses any other stamp.
+    literal_stamps: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1047,7 +1085,8 @@ class Mapping:
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
                        set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
-                       set(self.dropped_ledger_numbers))
+                       set(self.dropped_ledger_numbers),
+                       set(self.literal_stamps))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1163,12 +1202,16 @@ class Mapping:
         counts also as any run of 7 or more hex digits that starts it, or that it
         starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
         pattern binds that.
+        A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
+        that starts it (`202612030836`).
         """
         hex_runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
+            if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
+                return True
             if token_class(token) in HEX_PREFIX_CLASSES:
                 if hex_runs is None:
                     hex_runs = HEX_RUN_RE.findall(text)
@@ -1189,9 +1232,13 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA.
+        kept commit starts it: an answer may shorten or lengthen a SHA. A stamp
+        counts unless the key left the same stamp literal (literal_stamps).
         """
-        if any(pattern.search(text) for _, pattern, _ in ID_CLASSES):
+        for cls, pattern, _ in ID_CLASSES:
+            if cls != STAMP_CLASS and pattern.search(text):
+                return True
+        if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
             return True
         if not self.dropped_hex:
             return False
@@ -1428,10 +1475,26 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
+        if pattern is STAMP_RE:
+            if not self.stamp_recent(value):
+                self.mapping.literal_stamps.add(value)
+                return value
+            # The placeholder hides the stamp's day, so an answer restating it
+            # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
+            when = datetime.strptime(value, STAMP_FORMAT).date()
+            self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
         return self.mapping.placeholder(cls, value)
+
+    def stamp_recent(self, value: str) -> bool:
+        """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
+        try:
+            when = datetime.strptime(value, STAMP_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return False
+        return -STAMP_CLOCK_SKEW_SECONDS <= self.now - when < STAMP_WINDOW_SECONDS
 
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""

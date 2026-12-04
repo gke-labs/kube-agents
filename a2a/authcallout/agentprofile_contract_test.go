@@ -63,6 +63,8 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		"dispatcher": NarrowingDispatcher,
 		// The gateway's token entry (#5301), beside its static user.
 		"gateway": "",
+		// The credential broker's revocation process.
+		"session-revocations": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
