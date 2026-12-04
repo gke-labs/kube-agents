@@ -711,7 +711,8 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   Ready, and offers that pod the task once, with the same offer, accept and confirm as a warm
   worker. The Job's pod is the warm worker's pod in one-shot mode (`PROFILE_WORKER_ONE_SHOT`):
   it serves that one task and exits. Each (profile, tier) in Job mode has a PodDisruptionBudget
-  with `maxUnavailable: 0` that selects only that tier's Job pods (its profile and tier labels
+  whose `minAvailable` is the profile's concurrency (an integer, the form a budget supports for
+  Job-owned pods), so it allows no disruption; it selects only that tier's Job pods (its profile and tier labels
   plus the Job controller's `batch.kubernetes.io/job-name`), so a cluster-autoscaler scale-down
   or a node drain doesn't end a one-shot task with nothing to retry it (#8135). Warm-pool pods
   aren't held. The budget is named after the tier's `DispatchJobTemplate` param and goes with

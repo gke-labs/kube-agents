@@ -1196,7 +1196,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 			}
 			bundleCopied = true
 		}
-		if err := r.reconcileDispatchJobParams(ctx, agent, jobTemplates); err != nil {
+		if err := r.reconcileDispatchJobParams(ctx, agent, jobTemplates, profileConcurrency(profiles)); err != nil {
 			jobTemplates = nil
 			jobErr = goerrors.Join(err, r.revokeDispatcherJobsRole(ctx, agent))
 			jobModeVerdict = jobModeGrantFailed(jobErr)

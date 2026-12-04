@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1400,12 +1401,12 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	other := a2aTestAgent()
 	other.Name = "other-agent"
 	foreign := buildDispatchJobBudget(other, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
-		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "gone", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
+		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "gone", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}}, 1)
 	withCommonLabels(foreign, other)
 	// This agent's labels and the marker, but a name that isn't the param
 	// name its labels stand for: not ours to delete either.
 	mislabelled := buildDispatchJobBudget(agent, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
-		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "else", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
+		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "else", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}}, 1)
 	withCommonLabels(mislabelled, agent)
 	mislabelled.Name = mislabelled.Name + "-x"
 	r, c := jobTemplateTestReconciler(t, agent, foreign, mislabelled)
@@ -1439,8 +1440,11 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 			if !ok {
 				t.Fatalf("no budget for %s", name)
 			}
-			if got.Spec.MaxUnavailable == nil || got.Spec.MaxUnavailable.IntValue() != 0 || got.Spec.MinAvailable != nil {
-				t.Errorf("%s: maxUnavailable %v minAvailable %v, want maxUnavailable 0 alone", name, got.Spec.MaxUnavailable, got.Spec.MinAvailable)
+			// An integer minAvailable at the profile's concurrency, the form a
+			// budget supports for Job-owned pods, never below 1.
+			wantFloor := max(a.Spec.Concurrency, 1)
+			if got.Spec.MinAvailable == nil || got.Spec.MinAvailable.Type != intstr.Int || int32(got.Spec.MinAvailable.IntValue()) != wantFloor || got.Spec.MaxUnavailable != nil {
+				t.Errorf("%s: minAvailable %v maxUnavailable %v, want minAvailable %d alone", name, got.Spec.MinAvailable, got.Spec.MaxUnavailable, wantFloor)
 			}
 			sel, err := metav1.LabelSelectorAsSelector(got.Spec.Selector)
 			if err != nil {

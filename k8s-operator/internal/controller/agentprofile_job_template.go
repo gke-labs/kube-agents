@@ -599,7 +599,7 @@ func (e errForeignDispatchJobParam) Error() string {
 // A param is keyed by its name, which follows from its (profile, tier)
 // (dispatchJobParamName). A DispatchJobTemplate under a param's name without
 // this agent's labels stops the pass with an error.
-func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context, agent *agentv1alpha1.PlatformAgent, templates map[string]profileJobTemplates) error {
+func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context, agent *agentv1alpha1.PlatformAgent, templates map[string]profileJobTemplates, concurrency map[string]int32) error {
 	ns := profileNamespaceName(agent)
 	var existing agentv1alpha1.DispatchJobTemplateList
 	if err := r.a2aReader().List(ctx, &existing, client.InNamespace(ns), client.MatchingLabels(dispatchJobParamLabels(agent))); err != nil {
@@ -671,7 +671,16 @@ func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context
 			return fmt.Errorf("delete the stale Job template %s: %w", pt.Name, err)
 		}
 	}
-	return r.reconcileDispatchJobBudgets(ctx, agent, want)
+	return r.reconcileDispatchJobBudgets(ctx, agent, want, concurrency)
+}
+
+// profileConcurrency is each profile's concurrency, by name.
+func profileConcurrency(profiles []agentv1alpha1.AgentProfile) map[string]int32 {
+	out := make(map[string]int32, len(profiles))
+	for i := range profiles {
+		out[profiles[i].Name] = profiles[i].Spec.Concurrency
+	}
+	return out
 }
 
 // dispatchJobBudgetLabel marks a PodDisruptionBudget as one of the
@@ -686,7 +695,7 @@ const jobNameLabel = "batch.kubernetes.io/job-name"
 // dispatch Job pods (#8135). A Job's pod runs one task and exits, so a
 // voluntary eviction mid-task (a cluster-autoscaler scale-down, a node
 // drain, an upgrade's drain) ends the task worker-evicted with nothing to
-// retry it. maxUnavailable 0 stops every such eviction for as long as the
+// retry it. The budget stops every such eviction for as long as the
 // pod runs, which the Job's deadline bounds; GKE's node upgrades wait on a
 // budget for a bounded time too. It selects by the template's own profile
 // and tier labels plus the Job controller's job-name label, so a warm pool's
@@ -699,7 +708,8 @@ const jobNameLabel = "batch.kubernetes.io/job-name"
 // beside it in the profile namespace and goes with it. A cross-namespace
 // owner reference to the AgentProfile isn't allowed, so the agent's labels
 // mark it, as they mark the params.
-func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec) *policyv1.PodDisruptionBudget {
+func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec, concurrency int32) *policyv1.PodDisruptionBudget {
+	budgetFloor := max(concurrency, 1)
 	labels := a2aLabels(agent, "dispatcher")
 	labels[dispatchJobBudgetLabel] = "true"
 	labels[agentProfileNameLabel] = tmpl.Labels[agentProfileNameLabel]
@@ -708,7 +718,15 @@ func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmp
 		TypeMeta:   metav1.TypeMeta{APIVersion: "policy/v1", Kind: "PodDisruptionBudget"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: profileNamespaceName(agent), Labels: labels},
 		Spec: policyv1.PodDisruptionBudgetSpec{
-			MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+			// An integer minAvailable, the one form a budget supports for
+			// pods whose controller has no scale subresource, as a Job has
+			// none: with maxUnavailable the disruption controller can't
+			// count the expected pods and refuses evictions only by
+			// failing closed. The profile's concurrency is the most Job
+			// pods one of its tiers can run (a tier's Jobs count against
+			// the profile's cap), so disruptionsAllowed, the healthy count
+			// less this, is never above 0.
+			MinAvailable: ptr.To(intstr.FromInt32(budgetFloor)),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					a2aComponentLabel:     agentProfileWorkerComponent,
@@ -742,14 +760,14 @@ func dispatchJobBudgetIsOurs(pdb *policyv1.PodDisruptionBudget, agent *agentv1al
 
 // reconcileDispatchJobBudgets writes a budget for every (profile, tier) param
 // in want and deletes this agent's budgets for any other.
-func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec) error {
+func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec, concurrency map[string]int32) error {
 	names := make([]string, 0, len(want))
 	for name := range want {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name])); err != nil {
+		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name], concurrency[want[name].Labels[agentProfileNameLabel]])); err != nil {
 			return fmt.Errorf("apply the Job budget %s: %w", name, err)
 		}
 	}
