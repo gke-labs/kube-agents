@@ -63,14 +63,16 @@ proxy serves. A worker ServiceAccount must be named in the map and in no other c
 
 The profile audience needs `token-review` in `--auth-mode`. With the gate on, any
 `--auth-mode` without `token-review` stops the binary at startup. Each of these startup errors names
-`CREDENTIAL_PROXY_PROFILE_AUDIENCE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES` and says what to
-change.
+`CREDENTIAL_PROXY_PROFILE_AUDIENCE` and `CREDENTIAL_PROXY_PROFILE_IDENTITIES` (or
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`, when the map comes from a file) and says what to change.
 
 ### When the credential is checked
 
 Once, when a request starts. A watch, a log follow or an upgraded connection opened under one task
 keeps streaming after its credential expires and after the pod moves on to another task. The
 component that attaches the credential must close the worker's connections when a task ends.
+The exception is a worker that leaves the identity map: when the map comes from a file, the reload
+that drops it closes its streams ([below](#the-identity-map-from-a-file)).
 
 ### What answers before the gate
 
@@ -134,14 +136,14 @@ not apply to a worker: a worker limit set to `0` is no limit for workers, whatev
 
 ## Configuration
 
-The gate reads four environment variables, the ones the broker reads, in the same formats:
+The gate reads four environment variables, the ones the broker reads, in the same formats (the map can come from a file instead: [below](#the-identity-map-from-a-file)):
 
-| Variable                              | Value                                                                                                                                     |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`. |
-| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker.                                |
-| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                         |
-| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                           |
+| Variable                              | Value                                                                                                                                                             |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`.                         |
+| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker, and for a gate that reads the map from a file (below). |
+| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                                                 |
+| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                   |
 
 The operator renders all four on `<agent>-kube-proxy` in an install with `AgentProfile` identities,
 with the values it gives the broker
@@ -157,7 +159,8 @@ unset or blank is the default shown, and `0` removes that limit:
 | `KUBE_PROXY_PROFILE_GROUP_MAX_IN_FLIGHT`    | Requests all worker pods together may have in flight. Default `16`.         |
 | `KUBE_PROXY_PROFILE_GROUP_MAX_LONG_RUNNING` | Long-running requests all worker pods together may have open. Default `32`. |
 
-The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}`, the
+The gate is off by default: with `CREDENTIAL_PROXY_PROFILE_IDENTITIES` unset, blank or `{}` (and no
+identity file, below), the
 binary behaves as `k8s-api-proxy` does and reads none of the other seven, so a profile audience set
 on its own adds no audience and a worker limit set on its own limits nobody. A malformed identity
 map, key list, lifetime or worker limit stops the binary at startup, and so does an identity map that names a worker with the profile audience unset or blank:
@@ -165,15 +168,50 @@ the proxy would admit none of the workers it is asked to gate. The broker starts
 because there the audience confers the role and a broker without it has no profile callers. An
 identity map with no signing key starts, logs a warning once, and refuses every worker.
 
+### The identity map from a file
+
+`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` names a file holding the identity map, in the format
+above. It lets the map change without restarting the proxy. When it is set:
+
+- The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
+  it is set.
+- The gate is on, whatever the file holds. The keys, the lifetime and the worker limits are read as
+  above. `CREDENTIAL_PROXY_PROFILE_AUDIENCE` is required, but its absence does not stop the binary,
+  since that would take every agent's `kubectl` down over a configuration slip. The proxy starts and
+  serves every other caller. It admits no worker, since there is no profile audience to present,
+  and doesn't read the file. It logs an error, and reports the generation below as
+  `unconfigured`.
+- The file is checked every second and reloaded when it changes. The profile audience's callers
+  follow it, so a ServiceAccount the reload adds is admitted on its next request, and one the reload
+  drops is refused at authentication. Mount the file as a whole volume or directory, not with
+  `subPath`: a `subPath` mount is never updated, so the proxy would keep the map it started with.
+- A reload that drops a worker, or gives it another profile or tier, closes that worker's open
+  long-running requests: watches, log follows, and `exec`, `attach`, `port-forward` and `proxy`
+  sessions. A request from a dropped worker that was already past authentication is refused by the
+  gate (`caller.task-credential`). It is never passed as a caller outside the map.
+- A file that can't be read or parsed keeps the map last loaded, and so does a blank one: a map with
+  no workers is written `{}`. With `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256` set, so does a file
+  whose hex SHA-256 is not that value, unless it only narrows the map loaded: every worker it names
+  is already one, with the same profile and tier. The operator renders the value from the map it
+  wrote, so an unbind takes effect on the reload, and a file edited in place of the operator's can
+  take workers away but never add one or change one. The failure is logged and counted
+  in `kubeagents_kube_proxy_profile_gate_reload_failures_total`, once per distinct failure. A file
+  that is missing or bad at startup leaves the gate on with no workers. The proxy never exits over
+  the file.
+- `kubeagents_kube_proxy_profile_gate_info{generation="<sha256>"}` is `1` for the map the gate runs
+  with. The label is the hex SHA-256 of the file's bytes as last loaded, empty before any map has
+  loaded, or `unconfigured` without the profile audience. A bad file never changes it, so a reader can tell which map every replica has loaded by
+  comparing the label with the hash of what it wrote.
+
 ## Refusals
 
 A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of two
 reasons in `rejection_reason`, and the cause in `error`:
 
-| Reason                   | Cause                                                                                                                       |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `caller.task-credential` | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster. |
-| `caller.task-target`     | A valid credential for this caller that names a different cluster from the one the request addresses.                       |
+| Reason                   | Cause                                                                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `caller.task-credential` | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster; or a former worker a reload of the identity file took out of the map. |
+| `caller.task-target`     | A valid credential for this caller that names a different cluster from the one the request addresses.                                                                                             |
 
 The credential is never logged. An admitted request logs `task credential admitted` at `INFO` with
 the task id and the credential's `jti`.
