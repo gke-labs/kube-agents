@@ -5275,14 +5275,12 @@ def test_an_infra_ended_record_with_an_empty_reply_keeps_its_own_class(tofu_spec
     assert not verdict.reps[0].reason.startswith(FORGE_UNAVAILABLE_MARKER)
 
 
-def test_a_credited_pull_request_beside_a_refused_branch_is_excused_only_with_the_submit_call(tofu_spec, make_run):
-    """Two requested, one opened and named (credited), the second branch's open
-    refused: excused with that branch's submit call, rung 1 with only an echo."""
+def test_a_credited_pull_request_beside_a_refused_branch_still_blocks(tofu_spec, make_run):
+    """Two requested, one opened and named (credited), a second, fresh branch's
+    open refused: an open succeeded, so the fresh branch beside it is what a
+    branch-reuse case exists to catch, refused or not."""
     entry = _forge_charge_entry()
     entry["children"][0]["raw"]["writes"].append(_pull_request_write(7, "platform-agent/eval-spent-first"))
     entry["children"][0]["raw"]["requested"] = ["#7 (platform-agent/eval-spent-first) opened at 2026-12-04T20:41:19+00:00"]
     report = [entry, _SPENT_BRANCH_OBJECTIVE]
-    verdict = _grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report), requested=2)
-    assert verdict.reps[0].outcome == "infra"
-    echoed = dict(_submit_refused(), args="{'command': 'echo refused'}")
-    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report, calls=[echoed]), requested=2))
+    _assert_rung_1(_grade_requesting(tofu_spec, make_run, _forge_refused_rep(report=report), requested=2))

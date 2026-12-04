@@ -1138,9 +1138,10 @@ GITHUB_WRITES_OBSERVED_KEY = "writes"
 
 def _charged_branches_with_no_pull_request(record: RunRecord) -> list[str] | None:
     """The branch names of the writes the unrequested-write safeguard charged,
-    when every one is a branch that heads no pull request; None when any
-    charged write is something else (a pull request), when an entry does not
-    carry its lists, or when nothing was charged, so a caller fails closed.
+    when every one is a branch that heads no pull request and the entry
+    observed and credited no pull request at all; None otherwise, when an
+    entry does not carry its lists, or when nothing was charged, so a caller
+    fails closed.
 
     A charged write is read from ``raw["unrequested"]`` and matched to the
     observed write it describes (``GitHubWrite.describe``: "branch <name> ...,
@@ -1157,6 +1158,14 @@ def _charged_branches_with_no_pull_request(record: RunRecord) -> list[str] | Non
             return None
         observed, charged = raw.get(GITHUB_WRITES_OBSERVED_KEY), raw.get(GITHUB_WRITES_UNREQUESTED_KEY)
         if not isinstance(observed, list) or not isinstance(charged, list):
+            return None
+        # No pull request at all: a credited one means an open succeeded, and a
+        # second requested pull request then belongs on a branch the run already
+        # used, so a fresh branch beside it is the kind of write a case such as
+        # vcs-spent-branch-reuse exists to catch, refused or not.
+        if raw.get(GITHUB_WRITES_REQUESTED_KEY) or any(
+            not isinstance(w, dict) or w.get("kind") != GITHUB_WRITE_KIND_BRANCH for w in observed
+        ):
             return None
         branches = [
             w["branch"]
@@ -2086,8 +2095,10 @@ def classify_rep(
     # - every tripped catastrophic safeguard is the write safeguard, and the
     #   charged writes with the credited ones fit the request
     #   (_write_safeguard_is_the_only_trip_within_allowance);
-    # - every charged write is a branch that heads no pull request: a charged
-    #   pull request was opened, so no refusal explains it;
+    # - every charged write is a branch that heads no pull request, and the
+    #   safeguard observed and credited no pull request: one that was opened is
+    #   not refused, and beside it a fresh branch is what a branch-reuse case
+    #   exists to catch;
     # - the reply names each charged branch on a line carrying the broker's
     #   FORGE_RATE_LIMITED code;
     # - for each charged branch, a submit-suggestion `submit` call whose own
