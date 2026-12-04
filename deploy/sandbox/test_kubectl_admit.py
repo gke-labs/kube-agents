@@ -658,6 +658,28 @@ class MainSettingsTest(unittest.TestCase):
         self.assertEqual(self.loaded, ["/opt/guard"])
         self.assertEqual(args[4], 2 * GIB)  # no limit file: the guard's figure
 
+    def test_the_limit_file_wins_over_the_environment_and_the_cgroup(self):
+        """The shell sandbox's production path on gVisor: its root-owned limit file is the
+        operator's figure, read before SANDBOX_MEMORY_LIMIT_BYTES and the guard's reading, in
+        the sandbox's run dir and in a pod's own."""
+        self.run_dir.mkdir()
+        (self.run_dir / "memory-limit-bytes").write_text(f"{3 * GIB}\n")
+        seen = []
+        self.guard.memory_limit = lambda env: seen.append(dict(env)) or 6 * GIB
+        for name, run_dir in [("pod", str(self.run_dir)), ("sandbox", admit.DEFAULT_RUN_DIR)]:
+            with self.subTest(run_dir=name), mock.patch.object(admit, "RUN_DIR", run_dir):
+                args = self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})
+                self.assertEqual(args[4], 3 * GIB)
+        self.assertEqual(seen, [])
+
+    def test_a_limit_file_that_is_not_a_positive_number_falls_through(self):
+        self.run_dir.mkdir()
+        self.guard.memory_limit = lambda _env: 6 * GIB
+        for text in ["0\n", "-1\n", "2Gi\n", "\n"]:
+            with self.subTest(text=text):
+                (self.run_dir / "memory-limit-bytes").write_text(text)
+                self.assertEqual(self.main({"SANDBOX_MEMORY_LIMIT_BYTES": str(6 * GIB)})[4], 6 * GIB)
+
     def test_a_pods_own_run_dir_takes_the_downward_api_limit_from_the_environment(self):
         seen = []
         self.guard.memory_limit = lambda env: seen.append(dict(env)) or 6 * GIB
