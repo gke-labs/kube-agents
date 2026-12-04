@@ -618,6 +618,16 @@ MUTATIONS: list[Mutation] = [
         "that died reads as never started",
     ),
     Mutation(
+        "A3-report-run-record-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])\n",
+         "                pass\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "let a scheduled task write any run's state or report record, since the run "
+        "write's stream and key rules already hold it to its own stream -- a task "
+        "then overwrites the baseline the next run starts from, or the seed",
+    ),
+    Mutation(
         "A3-report-run-start-any-task",
         "agents/platform/scripts/credential_proxy.py",
         ("                rule = report_run_start_permitted(role, task, segments[-1])\n",
@@ -4330,6 +4340,18 @@ Mutation(
         "addressee -- and it costs every chat session's `…events` its writer "
         "set, so a forged terminal from the shared credential is "
         "indistinguishable from the executor's on replay",
+    ),
+    Mutation(
+        "A3-kube-proxy-log-read-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {\n\t\treturn err\n\t}\n",
+         ""),
+        "test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule",
+        "drop the gate's call to the log read rule, since the task credential "
+        "already holds the worker to its task's cluster -- the credential "
+        "names the cluster, and the rule is about the namespace. The Go tests "
+        "beside the gate go red on this edit too; this suite runs no Go, so "
+        "the row is what holds the call here",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

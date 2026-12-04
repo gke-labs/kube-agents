@@ -513,6 +513,10 @@ type Gateway struct {
 	termWaitBus atomic.Bool
 	// which the provision Job creates, so Readiness names that wait.
 	termWaiting atomic.Bool
+	// heartbeatEvery paces the session turn end heartbeat
+	// (sessionTurnEndHeartbeatLoop); zero is
+	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
+	heartbeatEvery time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1114,6 +1118,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	if g.warmPoolOn() {
 		go g.warmPoolLoop(ctx)
 	}
+	// The heartbeat stops with the run, before RunWith returns, so a
+	// replica that lost its lease has published its last one by then.
+	heartbeatStopped := make(chan struct{})
+	if g.heartbeatsSessionTurnEnds() {
+		go func() {
+			defer close(heartbeatStopped)
+			g.sessionTurnEndHeartbeatLoop(ctx)
+		}()
+	} else {
+		close(heartbeatStopped)
+	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
 	// turn whose queue is full); per-conversation order is the queue's job,
@@ -1125,6 +1140,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	cancel(nil)
 	<-bound
 	<-watched
+	<-heartbeatStopped
 	// The adapter's own failure wins over a give-up that raced it.
 	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return busErr
@@ -2686,7 +2702,7 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)
@@ -2724,12 +2740,17 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice.
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool) {
+// readTask; nil when it found no events) is not read twice. kids is each
+// child link as its stream reads (ConversationState.Children), from the same
+// reads: empty when the chain minted no child, and nil only when taskID is
+// not a chain's root (a child or wake read as itself has no children of its
+// own here).
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
 		if ref.Role != taskRoleChild && ref.rootID() == taskID {
+			kids = []ChildState{}
 			for _, other := range rec.Tasks {
 				if other.ID != taskID && other.rootID() == taskID {
 					links = append(links, other)
@@ -2749,8 +2770,14 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 				folded = nil
 			default:
 				partial = true
+				if i > 0 && link.Role == taskRoleChild {
+					kids = append(kids, ChildState{TaskID: link.ID, Addressee: link.Addressee, Unread: true})
+				}
 				continue
 			}
+		}
+		if i > 0 && link.Role == taskRoleChild {
+			kids = append(kids, childStateOf(link, folded))
 		}
 		if folded == nil {
 			continue
@@ -2767,7 +2794,27 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 	}
-	return usageSum(frontTurns), usageSum(childTurns), partial
+	return usageSum(frontTurns), usageSum(childTurns), partial, kids
+}
+
+// childStateOf is a child link as its folded stream reads (ChildState):
+// folded nil is a stream with no events yet.
+func childStateOf(link TaskRef, folded *lib.Task) ChildState {
+	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
+	if folded == nil {
+		return kid
+	}
+	kid.State, kid.Final = folded.State, folded.Final
+	if art := folded.Artifact(lib.ArtifactResult); art != nil {
+		kid.Result = joinTextParts(art.Parts)
+	}
+	if folded.FinalMessage != nil {
+		kid.Reason = joinTextParts(folded.FinalMessage.Parts)
+	}
+	if folded.State == lib.StateInputRequired && folded.AskMessage != nil {
+		kid.Question = joinTextParts(folded.AskMessage.Parts)
+	}
+	return kid
 }
 
 // chainChildAddressees is whom the delegation chain rooted at taskID's root
@@ -3321,6 +3368,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
@@ -3907,10 +3957,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
+	var sessionCredential *SessionCredentialRef
 	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
-		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
+			sessionCredential = &cred
 		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
@@ -4043,6 +4095,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// onto, or a qualifying session turn's (with or without its
 		// credential): only this task's, never inherited.
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential: sessionCredential,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4100,7 +4155,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
+	untrimmed := rec.Tasks
 	trimmed := rec.trimHistory()
+	trimmed = rec.keepUnpublished(untrimmed, trimmed, g.publishTrimmedSessionTurnEnds(held, trimmed, time.Now()))
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}

@@ -3979,6 +3979,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 					// Session pods, by the spawner's labels (see
 					// a2aSessionComponent above).
 					{PodSelector: &metav1.LabelSelector{MatchLabels: a2aSessionPodSelector()}},
+					// The credential broker, whose revocation process
+					// subscribes to session turn ends when it verifies
+					// session credentials
+					// (credential_proxy_session_revocations.go). Here
+					// either way: reaching the port grants nothing without
+					// the token its grant is keyed on.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: credentialProxySelector(agent)}},
 					// The provision Job's pods.
 					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
 						labelPartOf:       a2aPartOf,
@@ -5737,13 +5744,18 @@ func a2aStandingPods(agent *agentv1alpha1.PlatformAgent) int64 {
 }
 
 // sessionQuantity is one of the session pod's resolved requests (request
-// true) or limits, as the gateway's env carries it.
+// true) or limits, as the gateway's env carries it, at the install's kubectl
+// cost tier (a fleet-tier install's memory limit defaults higher, #6988).
 func sessionQuantity(agent *agentv1alpha1.PlatformAgent, request bool, name corev1.ResourceName) string {
 	var override *corev1.ResourceRequirements
 	if limits := agentTuning(agent); limits != nil {
 		override = limits.SessionResources
 	}
-	resolved := agentv1alpha1.ResolveSessionResources(override)
+	tier, ok := kubectlCostTier(agent)
+	if !ok {
+		tier = ""
+	}
+	resolved := agentv1alpha1.ResolveSessionResourcesForTier(override, tier)
 	set := resolved.Limits
 	if request {
 		set = resolved.Requests
