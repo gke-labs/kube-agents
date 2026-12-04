@@ -142,7 +142,7 @@ func fileOptions(opts proxyserver.Options, path string, args []string, getenv fu
 		return opts, noReload, nil
 	}
 	if err == nil {
-		files = taskgate.NewFileIdentities(path, taskgate.DefaultIdentitiesCheckInterval, logger)
+		files = taskgate.NewPinnedFileIdentities(path, getenv(taskgate.IdentitiesSHA256Env), taskgate.DefaultIdentitiesCheckInterval, logger)
 		cfg.Live = files.Live()
 	}
 	if err != nil {
