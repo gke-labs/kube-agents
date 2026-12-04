@@ -757,7 +757,7 @@ func TestADeclaredBridgeBindsThePreCreatedIntake(t *testing.T) {
 
 // TestTheBridgeIsToldTheChannelsAnIncidentMayName: the rendered bridge names
 // the CR's Slack and Google Chat home channels and the projected learned
-// Slack home's file, which an incident write must name before the bridge
+// Slack and Google Chat homes' files, which an incident write must name before the bridge
 // stores it (a2a/hermes-bridge/report_incident.go); with no chat armed it
 // names none, and an inherited copy of any of them is dropped.
 func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
@@ -773,6 +773,7 @@ func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
 		a2aBridgeIncidentSlackHomeEnvVar: "C0SEEDED",
 		a2aBridgeIncidentSlackFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionKey,
 		a2aBridgeIncidentGchatHomeEnvVar: "spaces/SEEDED",
+		a2aBridgeIncidentGchatFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionGchatKey,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("incident env = %v, want %v", got, want)
@@ -785,7 +786,7 @@ func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
 	if env := a2aBridgeIncidentEnv(a2aTestAgent()); len(env) != 0 {
 		t.Errorf("an install with no chat names %v", env)
 	}
-	for _, name := range []string{a2aBridgeIncidentSlackHomeEnvVar, a2aBridgeIncidentGchatHomeEnvVar, a2aBridgeIncidentSlackFileEnvVar} {
+	for _, name := range []string{a2aBridgeIncidentSlackHomeEnvVar, a2aBridgeIncidentGchatHomeEnvVar, a2aBridgeIncidentSlackFileEnvVar, a2aBridgeIncidentGchatFileEnvVar} {
 		if !a2aBridgeDroppedAgentEnv[name] {
 			t.Errorf("%s inherited from the agent container would reach the bridge", name)
 		}

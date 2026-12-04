@@ -31,12 +31,13 @@ import (
 // thread is not something the bridge can tell, so within the home channel
 // the gateway's word is taken. Nothing here starts a turn.
 const (
-	// IncidentSlackHomeEnv, IncidentGchatHomeEnv and IncidentSlackHomeFileEnv
-	// name the served channels (Config.IncidentSlackHome and the rest), set
-	// by the operator.
+	// IncidentSlackHomeEnv, IncidentGchatHomeEnv, IncidentSlackHomeFileEnv
+	// and IncidentGchatHomeFileEnv name the served channels
+	// (Config.IncidentSlackHome and the rest), set by the operator.
 	IncidentSlackHomeEnv     = "A2A_BRIDGE_SLACK_HOME_CHANNEL"
 	IncidentGchatHomeEnv     = "A2A_BRIDGE_GCHAT_HOME_CHANNEL"
 	IncidentSlackHomeFileEnv = "A2A_BRIDGE_SLACK_HOME_FILE"
+	IncidentGchatHomeFileEnv = "A2A_BRIDGE_GCHAT_HOME_FILE"
 	// incidentStorePath is session-kv's write, beside its by-thread read.
 	incidentStorePath = "/v1/incidents"
 	// incidentStoreTimeout bounds the POST, inside the gateway's own wait.
@@ -203,8 +204,10 @@ func (b *Bridge) hostsIncidentChat(platform, chatID string) bool {
 		}
 		return b.cfg.IncidentSlackHomeFile != "" && readHomeFile(b.cfg.IncidentSlackHomeFile) == chatID
 	case lib.NotifyPlatformGchat:
-		home := strings.TrimSpace(b.cfg.IncidentGchatHome)
-		return home != "" && home == chatID
+		if home := strings.TrimSpace(b.cfg.IncidentGchatHome); home != "" && home == chatID {
+			return true
+		}
+		return b.cfg.IncidentGchatHomeFile != "" && readHomeFile(b.cfg.IncidentGchatHomeFile) == chatID
 	}
 	return false
 }
@@ -212,7 +215,7 @@ func (b *Bridge) hostsIncidentChat(platform, chatID string) bool {
 // readHomeFile is the projected home channel, "" when the file is absent,
 // unreadable or empty.
 func readHomeFile(path string) string {
-	f, err := os.Open(path) // #nosec G304 -- the operator-projected home file (A2A_BRIDGE_SLACK_HOME_FILE), not task data
+	f, err := os.Open(path) // #nosec G304 -- an operator-projected home file (A2A_BRIDGE_SLACK_HOME_FILE, A2A_BRIDGE_GCHAT_HOME_FILE), not task data
 	if err != nil {
 		return ""
 	}

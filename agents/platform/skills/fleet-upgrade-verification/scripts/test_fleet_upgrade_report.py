@@ -3063,3 +3063,36 @@ class ReadinessTest(unittest.TestCase):
         self.assertEqual(by_cluster["c3"]["diagnosis_insights"][0]["insight"], insight_central)
         self.assertIn("Recommender API is disabled", by_cluster["c2"]["note"])
         self.assertIn("Recommender API is disabled", by_cluster["c4"]["note"])
+
+    def test_multi_pool_topology_audit_grades_25_specialized_node_pools_and_renders_table(self):
+        v134 = "1.34.13-gke.1051000"
+        v135 = "1.35.8-gke.1796000"
+        v132 = "1.32.1-gke.1000"
+        pool_specs = [(f"pool-{i:02d}", v134) for i in range(1, 26)]
+        rec = cluster("seeded-c", "us-central1", v134, pool_specs)
+        # Pool 01: untainted ComputeClass pool; Pool 02: tainted ComputeClass pool; Pool 03: skew-blocked pool.
+        rec["nodePools"][0]["config"] = {"labels": {"cloud.google.com/compute-class": "general-ccc"}}
+        rec["nodePools"][1]["config"] = {
+            "labels": {"cloud.google.com/compute-class": "reserved-ccc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "reserved-ccc", "effect": "NO_SCHEDULE"}],
+        }
+        rec["nodePools"][2]["version"] = v132
+        fake = FakeReadinessCommands(
+            {"p1": [rec]},
+            {"us-central1": {"channels": [{"channel": "REGULAR", "defaultVersion": v135, "validVersions": [v134, v135, v132]}]}},
+            {"seeded-c": []},
+        )
+        rc, text, written = self._run(fake, "--target-version", v135)
+        self.assertEqual(rc, report.EXIT_OK)
+        node_pools = written["members"][0]["readiness"]["node_pools"]
+        self.assertEqual(len(node_pools), 25)
+        by_pool = {p["name"]: p for p in node_pools}
+        self.assertEqual(by_pool["pool-01"]["status"], readiness.READINESS_READY)
+        self.assertEqual([ri["rule"] for ri in by_pool["pool-01"]["risks"]], ["compute-class-pool-taint"])
+        self.assertEqual(by_pool["pool-02"]["status"], readiness.READINESS_READY)
+        self.assertEqual(by_pool["pool-02"]["risks"], [])
+        self.assertEqual(by_pool["pool-03"]["status"], readiness.READINESS_BLOCKED)
+        self.assertEqual(by_pool["pool-03"]["skew"]["verdict"], readiness.SKEW_BLOCKS)
+        self.assertIn(report.NODE_POOL_READINESS_HEADING, text)
+        self.assertIn("| p1 | seeded-c | us-central1 | pool-01 |", text)
+        self.assertIn("compute-class-pool-taint: pool pool-01 carries label cloud.google.com/compute-class=general-ccc", text)

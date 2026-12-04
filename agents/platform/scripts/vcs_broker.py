@@ -1150,7 +1150,9 @@ class VcsBroker:
         by the same numbers, presenting its credential's headers for `repo`.
         """
         if forge.transport == "cli" and forge.cli:
-            return CliTransport(self._cli_runner, forge.cli, forge.error_overrides)
+            return CliTransport(
+                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+            )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
                 forge.api_url,

@@ -275,12 +275,12 @@ broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A 
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
 for that receiver, which reaches one route by one method) as a bearer header, and the
-runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`.
+runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
 [spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and,
 with an `AgentProfile` bound, each profile tier's (bound to the audience
-`kubeagents-credential-proxy-profile`; see
+`kubeagents-credential-proxy-profile`, and listed by the operator though not required there: that audience's callers are the identity map's keys; see
 [spec-subagent-profiles.md](designs/spec-subagent-profiles.md)), and does not vary on
 which one presented the token — the audience and the route table it feeds do — so the
 allowlist itself keeps other workloads out rather than telling those callers apart. The token
@@ -422,6 +422,15 @@ binaries. A wrapper sends the executable name and argument array to the local
 proxy. The credential runtime directly executes the corresponding real CLI and
 returns output and exit status. It never evaluates an agent-supplied shell
 command.
+
+The wrapper sends no environment, with one exception. On a `gcloud` call it
+forwards `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` (or falls back to the worker's
+`CREDENTIAL_PROXY_ACTIVE_SKILL_FILE`) as the `gcloudAttribution` request field
+when the value matches `agent-skills/<ver> (skill:<name>)`. The proxy checks
+the same grammar, answers `400` to anything else, and sets `AI_AGENT=kube-agents`
+alongside the validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud`
+child only, so a skill's usage tag reaches Google Cloud and no other variable
+does.
 
 Only `gcloud` and `kubectl` are forwarded from the sandbox. The proxy also
 rejects known credential-disclosure, credential-replacement, and

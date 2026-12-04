@@ -55,14 +55,14 @@ func storedEnvelope(t *testing.T, auditID string, finished time.Time, report str
 // broker's stamp ("" for none).
 func stampedEnvelope(t *testing.T, writer, auditID string, finished time.Time, report string) *reportEnvelope {
 	t.Helper()
-	env := envelopeOf(t, fmt.Sprintf(`{"audit_id":%q,"repo":"acme/gitops","started_at":%q,"finished_at":%q,"scheduled":true,"status":"OK","new_ids":["a"],%s}`,
+	env := reportEnvelopeOf(t, fmt.Sprintf(`{"audit_id":%q,"repo":"acme/gitops","started_at":%q,"finished_at":%q,"scheduled":true,"status":"OK","new_ids":["a"],%s}`,
 		auditID, finished.Format(time.RFC3339Nano), finished.Format(time.RFC3339Nano), report))
 	env.Writer = writer
 	return env
 }
 
-// envelopeOf decodes raw as the relay decodes the broker's answer.
-func envelopeOf(t *testing.T, raw string) *reportEnvelope {
+// reportEnvelopeOf decodes raw as the relay decodes the broker's answer.
+func reportEnvelopeOf(t *testing.T, raw string) *reportEnvelope {
 	t.Helper()
 	var env reportEnvelope
 	if err := json.Unmarshal([]byte(raw), &env); err != nil {
@@ -155,7 +155,7 @@ func TestAStoredReportThatIsNotTheRunsFallsBackToItsResult(t *testing.T) {
 			return stampedEnvelope(t, "", id, now, storedReportJSON), nil
 		},
 		"a body that claims the stamp": func(id string) (*reportEnvelope, error) {
-			return envelopeOf(t, fmt.Sprintf(`{"audit_id":%q,"writer":%q,"X-Report-Writer":%q,%s}`, id, reportStoreWriterSchedule+id+":"+goodRunTask, reportStoreWriterSchedule+id+":"+goodRunTask, storedReportJSON)), nil
+			return reportEnvelopeOf(t, fmt.Sprintf(`{"audit_id":%q,"writer":%q,"X-Report-Writer":%q,%s}`, id, reportStoreWriterSchedule+id+":"+goodRunTask, reportStoreWriterSchedule+id+":"+goodRunTask, storedReportJSON)), nil
 		},
 		"no report object": func(id string) (*reportEnvelope, error) { return storedEnvelope(t, id, now, `"x":1`), nil },
 		"another schema": func(id string) (*reportEnvelope, error) {

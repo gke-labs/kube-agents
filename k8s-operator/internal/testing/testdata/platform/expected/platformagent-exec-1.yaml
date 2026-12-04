@@ -949,6 +949,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: CREDENTIAL_PROXY_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: KUBE_DEFAULT_NAMESPACE
+              value: kubeagents-system
             - name: OTEL_SERVICE_NAME
               value: platformagent-kube-proxy
             - name: OTEL_SDK_DISABLED
@@ -2645,7 +2647,7 @@ spec:
         - args:
             - -c
             - /fluent-bit/etc/fluent-bit.conf
-          image: fluent/fluent-bit:5.1.5
+          image: fluent/fluent-bit:5.2.1
           name: fluent-bit
           resources:
             limits:
@@ -2804,6 +2806,8 @@ spec:
                   resource: limits.memory
             - name: BRIDGE_DEBUG_ERROR_TEXT
               value: "false"
+            - name: A2A_BRIDGE_GCHAT_HOME_FILE
+              value: /etc/kube-agents/chat-home/gchat_home
             - name: A2A_CAPABILITY_REQUIRED
               value: "true"
           image: ghcr.io/gke-labs/kube-agents/hermes-bridge:v9.9.9
@@ -3636,7 +3640,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "353759f5ca286257",
+      "version": "14901edb7cb87ae5",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3769,6 +3773,22 @@ data:
           }
         },
         {
+          "serviceAccount": "system:serviceaccount:kubeagents-system:kubeagents-platform-agent",
+          "user": "session-revocations",
+          "account": "TRUSTED",
+          "grants": {
+            "publish": [
+              "_INBOX.session-revocations.>"
+            ],
+            "subscribe": [
+              "credential.session.turnend"
+            ],
+            "denyPublish": [
+              ">"
+            ]
+          }
+        },
+        {
           "serviceAccount": "system:serviceaccount:kubeagents-system:platformagent-a2a-gateway",
           "user": "gateway",
           "account": "TRUSTED",
@@ -3789,6 +3809,7 @@ data:
               "chat.board",
               "a2a.trigger.reply.>",
               "chat.incident",
+              "credential.session.turnend",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3889,7 +3910,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 353759f5ca286257
+    kubeagents.x-k8s.io/a2a-authmap-version: 14901edb7cb87ae5
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4534,6 +4555,7 @@ stringData:
                   "chat.board",
                   "a2a.trigger.reply.>",
                   "chat.incident",
+                  "credential.session.turnend",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -5604,6 +5626,10 @@ spec:
             matchLabels:
               app.kubernetes.io/component: a2a-session
               app.kubernetes.io/part-of: a2a-next
+        - podSelector:
+            matchLabels:
+              app: platformagent-credential-proxy
+              kubeagents.x-k8s.io/component: credential-proxy
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
