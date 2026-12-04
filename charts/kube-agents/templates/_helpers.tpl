@@ -215,6 +215,19 @@ true
 {{- end }}
 
 {{/*
+Whether the chart renders the AgentSchedule creator admission policy
+(templates/agentschedule-creator-admission-policy.yaml): the admissionPolicy
+values gate, on Kubernetes >= 1.30, where ValidatingAdmissionPolicy is v1. The
+operator Deployment sets A2A_AGENTSCHEDULE_CREATOR_POLICY from the same helper,
+and the operator admits no user schedule without it (CreatorPolicyMissing).
+*/}}
+{{- define "kube-agents.agentScheduleCreatorPolicyEnabled" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the chart renders the A2A dispatcher's Job admission policy
 (templates/a2a-dispatcher-job-admission-policy.yaml): the same condition, and
 on an upgrade, its param kind's CRD (DispatchJobTemplate) already installed.

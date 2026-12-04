@@ -1,8 +1,7 @@
-package claudecode
+package coreagent_test
 
 import (
 	"bytes"
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path"
@@ -13,20 +12,15 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 )
 
-// clusterPersonaDir is the cluster agent's persona, the example #3656 ships.
-const clusterPersonaDir = "../../../../agents/cluster/persona"
-
-// The cluster persona loads, and renders for Claude Code without a warning:
-// every skill with its scripts, the developer_knowledge server, and the built-ins it
-// does not grant denied.
+// The cluster persona loads and renders for core-agent: every skill with its
+// scripts, the developer_knowledge server with its include list, and only the
+// tools the manifest grants.
 func TestTheClusterPersonaRendersWhole(t *testing.T) {
 	p := load(t, clusterPersonaDir)
-	out := render(t, p, persona.Target{Relay: relay})
-	if len(out.Warnings) != 0 {
-		t.Errorf("the cluster persona renders with warnings: %q", out.Warnings)
-	}
+	out := renderShipped(t, p)
 
 	wantSkills := []string{
 		"gke-load-bearing-change", "gke-observability", "gke-reliability", "gke-stall-detection",
@@ -41,40 +35,28 @@ func TestTheClusterPersonaRendersWhole(t *testing.T) {
 	if !slices.Equal(gotSkills, wantSkills) {
 		t.Errorf("skills = %v, want %v", gotSkills, wantSkills)
 	}
-	var files []string
-	for _, f := range out.Files {
-		files = append(files, f.Path)
-	}
+	files := renderedPaths(out)
 	for _, want := range []string{
-		MemoryFile,
-		path.Join(SkillsDir, "gke-stall-detection/scripts/stall_report.py"),
-		path.Join(SkillsDir, "gke-workload-security/scripts/audit_cluster.sh"),
-		path.Join(SkillsDir, "version-control/scripts/vcs.py"),
-		path.Join(SkillsDir, "workload-triage-scan/scripts/workload_triage.py"),
-		path.Join(SkillsDir, "workload-triage-scan/references/reporting.md"),
+		coreagent.InstructionsFile,
+		path.Join(coreagent.SkillsDir, "gke-stall-detection/scripts/stall_report.py"),
+		path.Join(coreagent.SkillsDir, "gke-workload-security/scripts/audit_cluster.sh"),
+		path.Join(coreagent.SkillsDir, "version-control/scripts/vcs.py"),
+		path.Join(coreagent.SkillsDir, "workload-triage-scan/scripts/workload_triage.py"),
+		path.Join(coreagent.SkillsDir, "workload-triage-scan/references/reporting.md"),
 	} {
 		if !slices.Contains(files, want) {
 			t.Errorf("rendered files lack %s", want)
 		}
 	}
 
-	var cfg struct {
-		MCPServers map[string]any `json:"mcpServers"`
+	srv, ok := mcpServer(out, "developer_knowledge")
+	if !ok {
+		t.Fatalf("no developer_knowledge server in %+v", out.MCPServers)
 	}
-	if err := json.Unmarshal([]byte(flagValueRaw(t, out.Args, MCPConfigFlag)), &cfg); err != nil {
-		t.Fatal(err)
+	if slices.Contains(srv.Tools, "answer_query") {
+		t.Errorf("answer_query is granted (%v); the persona's include list leaves it out", srv.Tools)
 	}
-	if _, ok := cfg.MCPServers["developer_knowledge"]; !ok {
-		t.Error("--mcp-config lacks developer_knowledge")
-	}
-	if slices.Contains(out.Allowed, "mcp__developer_knowledge__answer_query") {
-		t.Error("answer_query is granted; the persona's include list leaves it out")
-	}
-	for _, tool := range []string{"Edit", "MultiEdit", "Write", "NotebookEdit", "WebFetch", "Task"} {
-		if !slices.Contains(out.Disallowed, tool) {
-			t.Errorf("%s is not denied to a read-only persona: %v", tool, out.Disallowed)
-		}
-	}
+	grantsExactly(t, out, persona.ToolReadFile, persona.ToolShell, persona.ToolWebSearch, "developer_knowledge")
 }
 
 // Nothing cluster-specific is stamped in: the target comes from the task's
@@ -508,15 +490,6 @@ func TestTheClusterPersonaSkillsMatchTheirSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-}
-
-func flagValueRaw(t *testing.T, args []string, flag string) string {
-	t.Helper()
-	i := slices.Index(args, flag)
-	if i < 0 || i+1 >= len(args) {
-		t.Fatalf("no %s in %v", flag, args)
-	}
-	return args[i+1]
 }
 
 // The cluster persona offers only servers and tools the credential broker
