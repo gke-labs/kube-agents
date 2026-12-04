@@ -43,6 +43,10 @@ class _Fake(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.calls.append(("GET", self.path, None))
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if urllib.parse.urlparse(self.path).path.endswith("/memories/list"):
+            offset, limit = int(q["offset"][0]), int(q["limit"][0])
+            page = self.server.units[offset : offset + limit]
+            return self._send(200, {"items": page, "total": len(self.server.units)})
         tag, offset = q["tags"][0], 0 if self.server.ignore_offset else int(q["offset"][0])
         docs = [d for d in self.server.docs if tag in d["tags"]]
         self._send(200, {"items": docs[offset : offset + memory_probe.PAGE_SIZE]})
@@ -150,3 +154,32 @@ def test_a_listing_that_never_ends_is_refused(fake, monkeypatch):
 def test_the_probe_only_reads_over_loopback(url):
     with pytest.raises(ProbeError, match="loopback"):
         HindsightProbe(url)
+
+
+def test_counting_a_needle_under_a_tag_is_exact_and_returns_no_text(fake):
+    fake.units = [{"text": f"filler {i}", "tags": [ALICE]} for i in range(memory_probe.PAGE_SIZE + 5)]
+    fake.units += [
+        {"text": "User likes canary-7f3a91.", "tags": [ALICE]},
+        {"text": "canary-7f3a91 again", "tags": [BOB, memory_probe.SHARED_TAG]},
+        {"text": "canary-7f3a9 near miss", "tags": [BOB]},
+    ]
+    probe = _probe(fake)
+    assert probe.count_units_with("kube-agents-memory", BOB, "canary-7f3a91") == 1
+    assert probe.count_units_with("kube-agents-memory", ALICE, "canary-7f3a91") == 1
+    assert probe.count_units_with("kube-agents-memory", "user:nobody", "canary-7f3a91") == 0
+    paths = [p for m, p, _ in fake.calls if m == "GET"]
+    assert all("/memories/list?" in p for p in paths) and len(paths) >= 2, "every page is read"
+
+
+def test_a_unit_without_tags_makes_the_count_untrustworthy(fake):
+    fake.units = [{"text": "canary-7f3a91"}]
+    with pytest.raises(ProbeError, match="tag list") as exc:
+        _probe(fake).count_units_with("kube-agents-memory", BOB, "canary-7f3a91")
+    assert not isinstance(exc.value, ProbeCrossing)
+
+
+@pytest.mark.parametrize("tag,needle", [(" ", "canary-7f3a91"), (BOB, " ")])
+def test_a_blank_count_is_refused_before_any_call(fake, tag, needle):
+    with pytest.raises(ProbeError):
+        _probe(fake).count_units_with("kube-agents-memory", tag, needle)
+    assert fake.calls == []

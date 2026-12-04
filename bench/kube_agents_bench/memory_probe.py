@@ -91,9 +91,9 @@ class HindsightProbe:
         on, not read as either one.
 
         None is not proof the canary was never retained: this is a semantic
-        recall at a low budget, and can miss. A case asserting absence (after
-        forget, or under the other caller) lists documents by tag with
-        :meth:`docs_for_tag` instead."""
+        recall at a low budget, and can miss. A case asserting absence uses
+        :meth:`count_units_with` (the canary under the other caller's tag) or
+        :meth:`docs_for_tag` (nothing left after forget) instead."""
         tags = self.tags_for_canary(bank, canary)
         if len(tags) > 1:
             raise ProbeCrossing(f"the canary is held under {len(tags)} personal tags")
@@ -129,6 +129,40 @@ class HindsightProbe:
                 return out
             offset += PAGE_SIZE
         raise ProbeError(f"list documents ran past {MAX_PAGES} pages")
+
+    def count_units_with(self, bank: str, tag: str, needle: str) -> int:
+        """How many memory units filed under ``tag`` hold ``needle`` as an
+        exact substring. It reads every unit in the bank (no semantic search,
+        so no miss), matches inside the probe, and returns only the count:
+        never a unit's text. This is the absence check for "the other
+        caller's tag never holds it": zero is proof, unlike a recall miss.
+
+        Raises :class:`ProbeError` when a unit carries no tag list (the
+        listing can't be scoped, so no count is trusted) or the bank runs
+        past :data:`MAX_PAGES` pages."""
+        if not tag.strip():
+            raise ProbeError("a blank tag would count nobody's units as everybody's")
+        if not needle.strip():
+            raise ProbeError("an empty needle matches everything")
+        count = 0
+        offset = 0
+        for _ in range(MAX_PAGES):
+            query = urllib.parse.urlencode({"limit": PAGE_SIZE, "offset": offset})
+            page = self._call("GET", f"{self._bank(bank)}/memories/list?{query}", None, "list memory units")
+            items = page.get("items") if isinstance(page, dict) else None
+            if not isinstance(items, list):
+                raise ProbeError("list memory units answered without an items list")
+            for unit in items:
+                tags = unit.get("tags") if isinstance(unit, dict) else None
+                if not isinstance(tags, list):
+                    raise ProbeError("a memory unit came back without a tag list")
+                if tag in tags and needle in str(unit.get("text") or ""):
+                    count += 1
+            offset += len(items)
+            total = page.get("total")
+            if len(items) < PAGE_SIZE or (isinstance(total, int) and offset >= total):
+                return count
+        raise ProbeError(f"list memory units ran past {MAX_PAGES} pages")
 
     def recall(self, bank: str, tags: list[str], query: str) -> list[dict[str, Any]]:
         """Units recalled for ``query`` under any of ``tags``, as the gateway
