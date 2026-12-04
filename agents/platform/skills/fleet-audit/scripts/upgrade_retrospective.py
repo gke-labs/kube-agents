@@ -4961,7 +4961,9 @@ def recheck_operation_guards(guards: list[dict], operations: list[dict], listed:
         cluster_parts = str(guard.get("cluster") or "").split(CLUSTER_KEY_SEPARATOR, 2)
         own_cluster = tuple(cluster_parts[1:3]) if len(cluster_parts) == 3 else ("", "")
         ops = [op for op in operations if op.get("project") == project]
-        op = next((o for o in ops if o.get("name") == name), None)
+        # The guard's own cluster's operation: a same-named one another
+        # cluster's listing carries never stands for it.
+        op = next((o for o in ops if o.get("name") == name and (parse_target_link(o.get("targetLink", "")) or ("", "", None))[:2] == own_cluster), None)
         summary = operation_summary(op) if op is not None else None
         op_type = guard.get(OPERATION_GUARD_TYPE_KEY) or (summary["type"] if summary else None)
         target = guard.get(OPERATION_GUARD_TARGET_KEY) or (summary["target"] if summary else None)
@@ -7831,14 +7833,20 @@ def _review_reaches_beyond(calls: dict, target: str, slice_guard_ids: set) -> st
     """Why a record speaks for state outside its cluster, if it does: a guard
     filed for another cluster, or a re-check that clears, refreshes or holds
     a guard that is neither in its slice nor one its own review filed."""
+    # Every guard id starts with its cluster's key (`guard_id`), so a guard
+    # of this cluster's can't carry another cluster's id.
+    own = target + "#"
     review = calls.get("review") or {}
     fresh = review.get("guards") or []
-    if not isinstance(fresh, list) or any(not isinstance(g, dict) or g.get("cluster") != target for g in fresh):
+    if not isinstance(fresh, list) or any(not isinstance(g, dict) or g.get("cluster") != target or not str(g.get("id") or "").startswith(own) for g in fresh):
         return "the review files a guard for another cluster"
-    allowed = slice_guard_ids | {g.get("id") for g in fresh}
+    allowed = slice_guard_ids | {g["id"] for g in fresh}
     recheck = calls.get("recheck") or {}
-    named = set(recheck.get("cleared") or []) | set(recheck.get("refreshed") or []) | set((recheck.get("held") or {}).keys())
-    if named - allowed:
+    cleared, refreshed, held = recheck.get("cleared") or [], recheck.get("refreshed") or [], recheck.get("held") or {}
+    if not (isinstance(cleared, list) and isinstance(refreshed, list) and isinstance(held, dict)) or not all(isinstance(i, str) for i in [*cleared, *refreshed, *held]):
+        return "the re-check's guard lists are not lists of guard ids"
+    named = set(cleared) | set(refreshed) | set(held)
+    if named - allowed or any(not i.startswith(own) for i in named):
         return "the re-check names a guard outside its cluster's"
     config = (calls.get("server_config") or [None, None])[0]
     if config is not None and (not isinstance(config, dict) or set(config) != {"defaultClusterVersion", "channels"}):

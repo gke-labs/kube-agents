@@ -7619,3 +7619,19 @@ class ClusterReviewMergeTest(unittest.TestCase):
         merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
         self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
         self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))
+
+        def guard_with_a_peers_id(calls):
+            calls["recheck"]["refreshed"] = [gemma_guard]
+
+        def guards_not_a_list(calls):
+            calls["recheck"]["cleared"] = {"x": 1}
+
+        for mutate, reason in ((guard_with_a_peers_id, "outside its cluster"), (guards_not_a_list, "not lists of guard ids")):
+            merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+            self.assert_held(merged, SEEDED, reason)
+
+    def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
+        guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
+        peer_op = {"name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
+        out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
+        self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
