@@ -579,3 +579,37 @@ func TestABusMigrationStillHoldsTheMetaCheck(t *testing.T) {
 		t.Fatalf("condition = %+v during a bus migration, want none", c)
 	}
 }
+
+// A bus migration holds the meta check while it runs, with the provision Job
+// complete or not, and a report standing from before it can't be kept fresh
+// meanwhile: it is removed with its outside record when the hold starts,
+// rather than left False (and Degraded with it) for the length of a run that
+// may wait for a person. The migration reports itself (A2ABusMigrating).
+func TestABusMigrationRemovesAStandingMetaReport(t *testing.T) {
+	rig := newBusMetaRig(t, 3) // a completed provision Job
+	rig.views(metaViews("test-agent-a2a-nats-0"))
+	rig.poll()
+	rig.poll()
+	if c := rig.metaCondition(); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("setup: condition = %+v, want False", c)
+	}
+	if _, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; !ok {
+		t.Fatal("setup: no outside record")
+	}
+	agent := rig.agent()
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationGrow), RunID: "1-3", Phase: string(busMigrationSnapshot)}
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v once a migration holds the check, want it removed", c)
+	}
+	if rec, ok := rig.agent().Annotations[busMetaOutsideAnnotation]; ok {
+		t.Errorf("outside record %q kept once a migration holds the check", rec)
+	}
+	rig.poll()
+	if c := rig.metaCondition(); c != nil {
+		t.Errorf("condition = %+v written during the migration", c)
+	}
+}

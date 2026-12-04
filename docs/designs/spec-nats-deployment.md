@@ -143,7 +143,7 @@ upgrade that rolled a provisioned three-server bus left one server outside the m
 ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
 check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
 minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
-bus migration under way), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+bus migration under way: a migration removes the condition and its record for its run), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
 provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
 meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
 where only `A2ABusMetaGroup` said so before). The read

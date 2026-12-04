@@ -599,11 +599,20 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	// forms, which is exactly when a server stuck outside must be named
 	// (#7907). Its own failure (a read error, or a status write that lost its
 	// retries) waits for the next poll and doesn't hold the stream check back.
-	// A bus migration holds the Job for its whole run while its streams are
-	// cleared or mid-restore, so the meta check waits for it as it always
-	// has: its message and advice are for a serving bus.
+	// A bus migration's streams are cleared or mid-restore for much of its
+	// run, and the condition's message and advice are for a serving bus, so
+	// the meta check doesn't run while a migration holds provisioning (the
+	// whole run, and a Failed run that keeps its freeze). A report standing
+	// from before can't be kept fresh meanwhile, so it goes with its outside
+	// record rather than stay False, Degraded with it, for a run that may wait
+	// for a person; the migration reports itself (A2ABusMigrating).
 	if busMigrationHoldsProvision(agent) {
 		streak.metaOutside = nil
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			logf.FromContext(ctx).Error(err, "removing the A2A bus meta-group condition during a bus migration; trying again next poll", "agent", agent.Name)
+		} else if err := p.writeBusMetaOutside(ctx, agent, nil); err != nil {
+			logf.FromContext(ctx).Error(err, "removing the A2A bus meta-group record during a bus migration; trying again next poll", "agent", agent.Name)
+		}
 	} else if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
 		logf.FromContext(ctx).Error(err, "the A2A bus meta-group check failed; trying again next poll", "agent", agent.Name)
 	}
