@@ -68,7 +68,10 @@ type Config struct {
 	// AllowedCallers, AudienceCallers or another reloadable set admits is refused for a
 	// reloadable audience, checked per request, since a set that changes can't be checked
 	// once: a caller is admitted for one audience. An empty set admits no one. A key is one
-	// audience, not a comma-separated list, and must not repeat another configured audience.
+	// audience, not a comma-separated list, and must not repeat an audience Audience,
+	// Audiences or AudienceCallers binds to callers. The check is made when a request is
+	// authenticated, so a long-running request (a watch, an exec stream) admitted before
+	// its caller left the set runs on until it ends; closing those is the set owner's job.
 	ReloadableAudienceCallers map[string]CallerSet
 	// CacheTTL is how long a review is reused; defaultTokenReviewCacheTTL when zero. A
 	// caller pod's addresses are reused for the same time, at most maxPodLookupTTL.

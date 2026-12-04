@@ -13,7 +13,7 @@ structured audit records (`pkg/k8sapiproxy/audit.go`), Prometheus metrics
 flags, environment variables and lifecycle.
 
 `tokenreview.NewAuthenticator` (`pkg/tokenreview`) is the binary's default `CallerAuthenticator` (`--auth-mode=token-review`): it accepts a bearer token
-that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each acceptance or refusal for ten seconds by default. The audiences should
+that a TokenReview on the host cluster finds valid for any configured audience (`Audience`, `Audiences`, `AudienceCallers` or `ReloadableAudienceCallers`), from a username in that audience's allowlist, and caches each TokenReview's answer for ten seconds by default (the allowlist check runs on every request). The audiences should
 be ones the API server does not accept, so a token sent to the proxy cannot be used against the API
 server directly; the operator picks them. A review that fails is a 503 rather than a 401. It also
 holds each request to the pod its token was issued to (`podbinding.go`): the TokenReview names the pod
@@ -400,7 +400,11 @@ members may change while the server runs, such as a `tokenreview.CallerList` an 
 from a file it watches. Every request is checked against the set as it is at that moment, so a
 caller added to the set is admitted from its next request and a caller taken off it is refused from
 its next request, with no restart. The token review cache keeps reviews, not admissions, so it
-doesn't delay either change. The audiences themselves are fixed at startup and follow the
+doesn't delay either change. The check is made once per request: a long-running request (a
+`watch`, an `exec` or `attach` stream, `logs -f`) admitted before its caller left the set runs
+on until it ends, so an embedder that revokes callers this way closes those itself. As with
+`Options.AudienceCallers`, a caller is held to its pod, so the proxy's ServiceAccount needs `get`
+on `pods` in the caller's namespace. The audiences themselves are fixed at startup and follow the
 `Options.AudienceCallers` rules: one audience name per key, none the server or
 `Options.AudienceCallers` already accepts, a non-nil set, and `token-review` in `--auth-mode`.
 Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule

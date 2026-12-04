@@ -28,7 +28,8 @@ func NewCallerList(callers ...string) *CallerList {
 }
 
 // Store replaces the list with callers, trimmed, blanks left out. Requests already past
-// their check are not affected; every check after Store returns sees the new list.
+// their check are not affected, including long-running ones (a watch, an exec stream)
+// that keep running until they end; every check after Store returns sees the new list.
 func (l *CallerList) Store(callers []string) {
 	set := sets.New[string]()
 	for _, c := range callers {

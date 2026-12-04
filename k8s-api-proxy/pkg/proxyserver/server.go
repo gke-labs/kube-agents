@@ -422,9 +422,9 @@ func parseSessionAudienceCallers(sessionAud, sessionCallersRaw string) (map[stri
 }
 
 // AudienceCallersError is the error Run and NewHandler return when the server cannot apply
-// the embedder's Options.AudienceCallers: an entry is malformed, collides with an audience
-// or a caller the flags and the environment already configure, or --auth-mode has no
-// token-review. An embedder that fills the option from settings of its own finds it with
+// the embedder's Options.AudienceCallers or Options.ReloadableAudienceCallers: an entry is
+// malformed, collides with an audience or a caller the flags and the environment already
+// configure, or --auth-mode has no token-review. An embedder that fills the option from settings of its own finds it with
 // errors.As and names those settings to its operator.
 type AudienceCallersError struct {
 	// Reason is the error's text.
