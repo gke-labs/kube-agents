@@ -2029,10 +2029,10 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// It is cluster-scoped, so it carries no owner reference — the garbage
 		// collector treats a cluster-scoped object owned by a namespaced one as
 		// an orphan and deletes it immediately, which is worse than leaking it.
-		// cleanupAgentRBAC's two label sweeps do not reach it either: the first
+		// cleanupAgentRBAC's label sweeps do not reach it either: the first
 		// selects agent-name/agent-namespace labels that commonLabels does not
-		// set, the second selects part-of=kube-agents which a2aLabels overrides
-		// to a2a-next, and both then require a kubeagents-prefixed name.
+		// set, and the instance-label sweeps select part-of=kube-agents, which
+		// a2aLabels overrides to a2a-next.
 		//
 		// Left behind, it is a standing grant of tokenreviews/create and
 		// subjectaccessreviews/create to a ServiceAccount name in a namespace,
@@ -4554,6 +4554,17 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
+// agentClusterRBACName reports whether name is one of agent's cluster-scoped
+// RBAC objects: every name the operator has given one, current or legacy, is
+// kubeagents:<role>:<namespace>:<name> (minimal, tokenreview, viewer,
+// explorer). The legacy sweeps select candidates by the instance label, which
+// cannot tell agents apart on its own: it is namespace + "-" + name, cut at 63
+// characters, so namespace team with agent a-x and namespace team-a with agent
+// x share one. A namespace or a name cannot hold a colon, so the suffix can.
+func agentClusterRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
+	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
+}
+
 // cleanupAgentRBAC dynamically purges un-wanted or all RBAC resources for a PlatformAgent.
 // When deleteAll is true (called during finalization), all RBAC resources are deleted.
 // When deleteAll is false (called during reconcile), active canonical bindings (minimal, local, leader) are preserved.
@@ -4593,6 +4604,8 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		}
 	}
 
+	// The instance label is not unique to an agent (agentClusterRBACName), so
+	// what these two sweeps select by it is deleted only under this agent's name.
 	instLabel := instanceLabel(agent.Namespace, agent.Name)
 	var legacyLabeledCRBs rbacv1.ClusterRoleBindingList
 	if err := r.List(ctx, &legacyLabeledCRBs, client.MatchingLabels{
@@ -4606,7 +4619,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (crb.Name == minimalBindingName || crb.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(crb.Name, "kubeagents:") || strings.HasPrefix(crb.Name, "kubeagents-")) && crb.DeletionTimestamp.IsZero() {
+		if agentClusterRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, crb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy ClusterRoleBinding %s: %w", crb.Name, err)
 			}
@@ -4626,7 +4639,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (cr.Name == fmt.Sprintf("kubeagents:minimal:%s:%s", agent.Namespace, agent.Name) || cr.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(cr.Name, "kubeagents:") || strings.HasPrefix(cr.Name, "kubeagents-")) && cr.DeletionTimestamp.IsZero() {
+		if agentClusterRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, cr)); err != nil {
 				return fmt.Errorf("failed to delete legacy ClusterRole %s: %w", cr.Name, err)
 			}

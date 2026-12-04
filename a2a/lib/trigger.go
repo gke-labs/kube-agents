@@ -5,11 +5,17 @@ import (
 	"strings"
 )
 
-// TriggerOriginBuiltin is the one origin an unattended trigger may name today
-// (#4685): a schedule or collector the operator ships. A user's schedule runs
-// at its creator's tier and carries no trigger, so the origin field stays on
-// the wire for a later source but admits nothing else yet.
+// TriggerOriginBuiltin is the one origin an unattended trigger may name
+// (#4685): a schedule or collector the operator ships. It is the only origin
+// a grant or an authority block's trigger carries. TriggerOriginUser is a
+// submission's origin alone: a user's schedule runs at its creator's tier and
+// binds no trigger (#5624).
 const TriggerOriginBuiltin = "builtin"
+
+// TriggerOriginUser is a user schedule's submission (#5624, Track 7): its
+// run goes at its creator's tier and binds no trigger to its grant, so it is
+// a submission's origin only (ValidateTriggerSubmit), never a trigger's.
+const TriggerOriginUser = "user"
 
 // triggerScheduleSource is the source whose triggers name a schedule, and the
 // only one that may bind a report stream.
