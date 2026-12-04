@@ -796,7 +796,8 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # and fails the build the other way too -- if upstream drops the reaction calls,
 # the patch is widening the app's permissions for nothing.
 #
-# Rides this COPY and RUN for the same budget reason as the block above.
+# Rides this COPY and RUN too: this stage is the base for `platform`, the
+# deepest chain shipped, so a patch here does not spend a layer of its own.
 # See the module docstring in
 # deploy/docker/patches/apply_slack_reactions_scope.py.
 #

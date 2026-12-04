@@ -371,7 +371,7 @@ jobs:
       # requirements-test.txt, so the patterns must not depend on which of the
       # two an upstream release uses.
       #
-      # The same six paths are omitted in .coveragerc, so the diff number and
+      # The same five paths are omitted in .coveragerc, so the diff number and
       # the repository total in the comment are computed over one file set --
       # otherwise a PR adding uncovered lines under an excluded path reads
       # 100% on the diff while dragging down a total the floor is blind to.
