@@ -93,7 +93,7 @@ type Reason string
 const (
 	ReasonNone             Reason = ""
 	ReasonGroup            Reason = "group"
-	ReasonSharedCredential Reason = "shared-credential"
+	ReasonSharedCredential Reason = "shared-credential" // #nosec G101 -- a scope reason name, not a credential
 	ReasonNoIdentity       Reason = "no-identity"
 	ReasonAudience         Reason = "audience-not-dm"
 	ReasonMultipleAuthors  Reason = "multiple-authors"
