@@ -26,7 +26,10 @@ var ErrStreamClosed = errors.New("k8sapiproxy: the stream was closed because its
 //
 // The zero value is not usable: use NewStreams. A Streams may be shared by handlers and is
 // safe for concurrent use. Close's match runs under the Streams' lock, so it must not call
-// back into the Streams.
+// back into the Streams. It is also kept while any request that began before the Close is
+// pending, and called from that request's goroutine after Close has returned, so it must be
+// safe for concurrent use and decide on what it captured when Close was called (a fixed set
+// of usernames, say), not on state the embedder goes on changing.
 type Streams struct {
 	mu   sync.Mutex
 	open map[*openStream]struct{}
