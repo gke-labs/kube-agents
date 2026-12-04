@@ -577,6 +577,12 @@ type PlatformAgentReconciler struct {
 	// logged per agent key (logTasksRaiseOnce).
 	tasksRaiseVerdicts sync.Map
 	tasksRaiseLogged   sync.Map
+	// tasksRaisePending holds, per agent key, the width a raise was first
+	// wanted for with no Job of the agent's, and when; tasksRaiseHeld, when
+	// a raise that did not start within a2aTasksRaiseStartLimit is next
+	// tried (tasksRaiseNotHeld).
+	tasksRaisePending sync.Map
+	tasksRaiseHeld    sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -6108,6 +6114,8 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.tasksRaiseVerdicts.Delete(client.ObjectKeyFromObject(agent))
 	r.tasksRaiseLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.tasksRaisePending.Delete(client.ObjectKeyFromObject(agent))
+	r.tasksRaiseHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
 			r.a2aKVCompactFailureLogged.Delete(uid)

@@ -73,6 +73,18 @@ const (
 	// not read every server's /varz on every pass. The bus stream poller's
 	// period, as the width reading's (sessionCapReadingTTL).
 	a2aTasksRaiseClosedReuse = busStreamsPollInterval
+	// a2aTasksRaiseStartLimit bounds how long the principal may be in the
+	// map with no Job of this agent's for the width: the callouts never all
+	// serving the map, a Job create refused each pass, or a Job this agent
+	// doesn't control under the name. Past it the raise is held as a failed
+	// run is, for a2aTasksRaiseTTLSeconds, so the grant never stands with
+	// nothing using it.
+	a2aTasksRaiseStartLimit = 10 * time.Minute
+	// a2aTasksRaiseHeldRecheck is how soon a pass comes back while the raise
+	// is held (a failed run kept for its log, or a start that timed out), so
+	// the retry doesn't wait for an unrelated requeue: the controller doesn't
+	// watch Jobs.
+	a2aTasksRaiseHeldRecheck = 5 * time.Minute
 )
 
 // a2aTasksRaiseServiceAccountName is the raise principal's ServiceAccount.
@@ -169,6 +181,24 @@ type a2aTasksRaiseVerdictReading struct {
 	at  time.Time
 }
 
+// a2aTasksRaisePending is when the raise for a width was first wanted with no
+// Job of this agent's for it (tasksRaisePending).
+type a2aTasksRaisePending struct {
+	want  int
+	since time.Time
+}
+
+// a2aTasksRaiseJobState is what tasksRaiseWanted found under the width's Job
+// name.
+type a2aTasksRaiseJobState int
+
+const (
+	a2aTasksRaiseNoJob a2aTasksRaiseJobState = iota
+	a2aTasksRaiseOurJob
+	a2aTasksRaiseOurFailedJob
+	a2aTasksRaiseForeignJob
+)
+
 // tasksRaiseWanted reports the width the raise would set TASKS to, or 0 when
 // the raise is not wanted, and why not. It is wanted when:
 //   - no bus migration holds provisioning (a run owns TASKS until it ends);
@@ -215,34 +245,77 @@ func (r *PlatformAgentReconciler) tasksRaiseWanted(ctx context.Context, agent *a
 		return 0, why
 	}
 	r.tasksRaiseVerdicts.Delete(key)
-	// A run for this width that failed holds the raise until its TTL
-	// removes it: the principal leaves the map and its ServiceAccount goes,
-	// and the failed Job stays for its pod log. The pass after the TTL tries
-	// again.
-	if failed, err := r.failedA2ATasksRaiseJob(ctx, agent, want); err != nil {
-		return 0, "the TASKS raise Jobs could not be listed (" + err.Error() + ")"
-	} else if failed != "" {
-		r.logTasksRaiseOnce(ctx, agent, "failed/"+failed, "the TASKS raise Job failed; its pod log says why, and the raise is tried again once its TTL removes it", "job", failed)
-		return 0, "the last raise (Job " + failed + ") failed; it is tried again once the Job's TTL removes it"
+	return r.tasksRaiseNotHeld(ctx, agent, want)
+}
+
+// tasksRaiseNotHeld is tasksRaiseWanted's last step, on a narrow TASKS with
+// the gate open: want, unless something holds the raise. Three things do,
+// each leaving the principal out of the map and its ServiceAccount gone:
+//   - a failed run for this width, kept for its pod log until its TTL;
+//   - a Job under the width's name that this agent doesn't control, which no
+//     run of this agent's can replace;
+//   - a raise wanted for a2aTasksRaiseStartLimit with no Job of this
+//     agent's for the width (the callouts never all serving the map, or the
+//     create refused every pass), held for the Job TTL.
+func (r *PlatformAgentReconciler) tasksRaiseNotHeld(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want int) (int, string) {
+	key := client.ObjectKeyFromObject(agent)
+	if v, ok := r.tasksRaiseHeld.Load(key); ok {
+		if until := v.(time.Time); time.Now().Before(until) {
+			return 0, "the last raise did not start within " + a2aTasksRaiseStartLimit.String() + "; it is tried again at " + until.UTC().Format(time.RFC3339)
+		}
+		r.tasksRaiseHeld.Delete(key)
 	}
+	name := a2aTasksRaiseJobName(agent, want)
+	state, err := r.a2aTasksRaiseJobAt(ctx, agent, name)
+	if err != nil {
+		return 0, "the TASKS raise Job could not be read (" + err.Error() + ")"
+	}
+	switch state {
+	case a2aTasksRaiseOurFailedJob:
+		r.tasksRaisePending.Delete(key)
+		r.logTasksRaiseOnce(ctx, agent, "failed/"+name, "the TASKS raise Job failed; its pod log says why, and the raise is tried again once its TTL removes it", "job", name)
+		return 0, "the last raise (Job " + name + ") failed; it is tried again once the Job's TTL removes it"
+	case a2aTasksRaiseForeignJob:
+		r.tasksRaisePending.Delete(key)
+		r.logTasksRaiseOnce(ctx, agent, "foreign/"+name, "a Job under the TASKS raise's name exists and this agent does not control it; not raising TASKS while it is there", "job", name)
+		return 0, "a Job this PlatformAgent does not control holds the raise's name " + name
+	case a2aTasksRaiseOurJob:
+		r.tasksRaisePending.Delete(key)
+		return want, ""
+	}
+	now := time.Now()
+	if v, ok := r.tasksRaisePending.Load(key); ok {
+		if p := v.(a2aTasksRaisePending); p.want == want {
+			if now.Sub(p.since) > a2aTasksRaiseStartLimit {
+				r.tasksRaisePending.Delete(key)
+				r.tasksRaiseHeld.Store(key, now.Add(a2aTasksRaiseTTLSeconds*time.Second))
+				r.logTasksRaiseOnce(ctx, agent, "unstarted/"+name, "the TASKS raise Job did not start within the limit (the callouts not all serving its principal, or its create refused); dropping the principal and trying again in an hour", "job", name)
+				return 0, "the last raise did not start within " + a2aTasksRaiseStartLimit.String()
+			}
+			return want, ""
+		}
+	}
+	r.tasksRaisePending.Store(key, a2aTasksRaisePending{want: want, since: now})
 	return want, ""
 }
 
-// failedA2ATasksRaiseJob names this agent's failed raise Job for width want,
-// or "" when there is none.
-func (r *PlatformAgentReconciler) failedA2ATasksRaiseJob(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want int) (string, error) {
+// a2aTasksRaiseJobAt reads the Job under name and says whose it is and, for
+// this agent's, whether it failed. A Job being deleted is no Job.
+func (r *PlatformAgentReconciler) a2aTasksRaiseJobAt(ctx context.Context, agent *agentv1alpha1.PlatformAgent, name string) (a2aTasksRaiseJobState, error) {
 	job := &batchv1.Job{}
-	name := a2aTasksRaiseJobName(agent, want)
 	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, job); err != nil {
-		return "", client.IgnoreNotFound(err)
+		return a2aTasksRaiseNoJob, client.IgnoreNotFound(err)
 	}
-	if !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {
-		return "", nil
+	if !metav1.IsControlledBy(job, agent) {
+		return a2aTasksRaiseForeignJob, nil
+	}
+	if job.DeletionTimestamp != nil {
+		return a2aTasksRaiseNoJob, nil
 	}
 	if _, failed := a2aJobFinished(job); failed {
-		return name, nil
+		return a2aTasksRaiseOurFailedJob, nil
 	}
-	return "", nil
+	return a2aTasksRaiseOurJob, nil
 }
 
 // reconcileA2ATasksRaise runs the raise for a pass that found it wanted (want
@@ -254,7 +327,7 @@ func (r *PlatformAgentReconciler) failedA2ATasksRaiseJob(ctx context.Context, ag
 // Best effort, as the compact is: a pass that cannot apply, list, create or
 // delete logs it and tries again on the next pass rather than failing a
 // reconcile.
-func (r *PlatformAgentReconciler) reconcileA2ATasksRaise(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want int, why string, served bool) time.Duration {
+func (r *PlatformAgentReconciler) reconcileA2ATasksRaise(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want int, served bool) time.Duration {
 	log := logf.FromContext(ctx)
 	key := client.ObjectKeyFromObject(agent)
 	var jobs batchv1.JobList
@@ -270,29 +343,47 @@ func (r *PlatformAgentReconciler) reconcileA2ATasksRaise(ctx context.Context, ag
 		current = a2aTasksRaiseJobName(agent, want)
 	}
 	var present *batchv1.Job
+	// draining is another width's run still going or still being deleted. A
+	// new width's Job waits for it: two raise pods at once could finish in
+	// either order, and the narrower update landing last would undo the
+	// wider one after its read-back passed.
+	draining, keptFailed := false, false
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
-		if !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {
+		if !metav1.IsControlledBy(job, agent) {
 			continue
 		}
-		if job.Name == current {
+		if job.Name == current && job.DeletionTimestamp == nil {
 			present = job
 			continue
 		}
-		// A failed run stays for its pod log until its TTL; it holds no
-		// grant (tasksRaiseWanted leaves the principal out while it is
-		// there).
-		if _, failed := a2aJobFinished(job); failed {
+		finished, failed := a2aJobFinished(job)
+		if failed && job.DeletionTimestamp == nil {
+			// A failed run stays for its pod log until its TTL; it holds
+			// no grant (tasksRaiseWanted leaves the principal out while
+			// it is there).
+			keptFailed = true
 			continue
 		}
-		// Another target's Job, or any Job once the raise is not wanted.
-		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+		if !finished {
+			draining = true
+		}
+		if job.DeletionTimestamp != nil {
+			continue
+		}
+		// Another width's Job, or any Job once the raise is not wanted.
+		// Foreground, so the Job object stays until its pod is gone and
+		// the wait above sees it.
+		if err := r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationForeground)); client.IgnoreNotFound(err) != nil {
 			log.Error(err, "could not delete a TASKS raise Job; trying again next pass", "job", job.Name)
 		}
 	}
 	if want == 0 {
 		if err := r.deleteA2AObjectIfOwned(ctx, agent, buildA2ATasksRaiseServiceAccount(agent), r.Client, nil); err != nil {
 			log.Error(err, "could not delete the TASKS raise ServiceAccount; trying again next pass")
+		}
+		if _, held := r.tasksRaiseHeld.Load(key); held || keptFailed {
+			return a2aTasksRaiseHeldRecheck
 		}
 		return 0
 	}
@@ -316,9 +407,10 @@ func (r *PlatformAgentReconciler) reconcileA2ATasksRaise(ctx context.Context, ag
 		log.Error(err, "could not apply the TASKS raise ServiceAccount; trying again next pass")
 		return a2aTasksRaiseRecheck
 	}
-	if !served {
+	if !served || draining {
 		// The principal is in the map this pass rendered, but not every
-		// callout serves it yet; a Job now would fail to authenticate.
+		// callout serves it yet, so a Job now would fail to authenticate;
+		// or another width's run hasn't ended.
 		return a2aTasksRaiseRecheck
 	}
 	job := buildA2ATasksRaiseJob(agent, want)

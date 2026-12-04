@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -236,8 +237,8 @@ func TestTheTasksRaiseJobIsAbsentWhenTheGateIsClosed(t *testing.T) {
 	ctx := context.Background()
 	r, agent, _ := tasksRaiseJobFixture(t, "2.10.29", 10)
 	want, why := r.tasksRaiseWanted(ctx, agent)
-	if want != 0 {
-		t.Fatalf("the gate is open on 2.10: want %d", want)
+	if want != 0 || !strings.Contains(why, "below nats-server 2.12") {
+		t.Fatalf("on 2.10: want %d (%s), want 0 and the version named", want, why)
 	}
 	// What an earlier pass, with the gate open, left: the ServiceAccount, a
 	// running Job, and a failed one for another width.
@@ -253,8 +254,10 @@ func TestTheTasksRaiseJobIsAbsentWhenTheGateIsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if requeue := r.reconcileA2ATasksRaise(ctx, agent, want, why, true); requeue != 0 {
-		t.Errorf("a pass with the raise not wanted asks for a requeue in %s", requeue)
+	// The kept failed Job brings the pass back for the retry; the
+	// controller doesn't watch Jobs.
+	if requeue := r.reconcileA2ATasksRaise(ctx, agent, want, true); requeue != a2aTasksRaiseHeldRecheck {
+		t.Errorf("a pass with the raise not wanted and a failed run kept asks for a requeue in %s, want %s", requeue, a2aTasksRaiseHeldRecheck)
 	}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(running), &batchv1.Job{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the running raise Job is still there with the gate closed: %v", err)
@@ -268,7 +271,7 @@ func TestTheTasksRaiseJobIsAbsentWhenTheGateIsClosed(t *testing.T) {
 
 	// Wanted, but the callouts don't serve the map with the principal yet:
 	// the ServiceAccount, no Job.
-	if requeue := r.reconcileA2ATasksRaise(ctx, agent, 200, "", false); requeue != a2aTasksRaiseRecheck {
+	if requeue := r.reconcileA2ATasksRaise(ctx, agent, 200, false); requeue != a2aTasksRaiseRecheck {
 		t.Errorf("a pending raise requeues in %s, want %s", requeue, a2aTasksRaiseRecheck)
 	}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sa), &corev1.ServiceAccount{}); err != nil {
@@ -283,7 +286,7 @@ func TestTheTasksRaiseJobIsAbsentWhenTheGateIsClosed(t *testing.T) {
 	}
 
 	// Served: the Job, as the identity's ServiceAccount, at the width.
-	r.reconcileA2ATasksRaise(ctx, agent, 200, "", true)
+	r.reconcileA2ATasksRaise(ctx, agent, 200, true)
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aTasksRaiseJobName(agent, 200)}, job); err != nil {
 		t.Fatalf("the raise Job is missing once the callouts serve the principal: %v", err)
@@ -305,13 +308,37 @@ func TestTheTasksRaiseJobIsAbsentWhenTheGateIsClosed(t *testing.T) {
 		t.Error("the raise Job is not controlled by the agent")
 	}
 
-	// A new width: the old width's running Job goes, the new one comes.
-	r.reconcileA2ATasksRaise(ctx, agent, 260, "", true)
-	if err := r.List(ctx, &jobs, client.InNamespace(agent.Namespace), client.MatchingLabels{a2aComponentLabel: a2aTasksRaiseComponent}); err != nil {
+	// A new width: the old width's running Job is deleted in the
+	// foreground, and the new one waits until it is gone, so two raise pods
+	// never run at once.
+	list := func() []string {
+		t.Helper()
+		if err := r.List(ctx, &jobs, client.InNamespace(agent.Namespace), client.MatchingLabels{a2aComponentLabel: a2aTasksRaiseComponent}); err != nil {
+			t.Fatal(err)
+		}
+		return jobNames(jobs)
+	}
+	// A finalizer stands in for the pod the foreground delete waits on.
+	job.Finalizers = []string{"test/pod-still-running"}
+	if err := r.Update(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if names, want := jobNames(jobs), []string{failed.Name, a2aTasksRaiseJobName(agent, 260)}; !reflect.DeepEqual(names, want) {
-		t.Errorf("after the width moved the raise Jobs are %v, want %v", names, want)
+	r.reconcileA2ATasksRaise(ctx, agent, 260, true)
+	old := &batchv1.Job{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(job), old); err != nil || old.DeletionTimestamp == nil {
+		t.Fatalf("the old width's Job after the width moved: %v, deleting %v; want it being deleted", err, old.DeletionTimestamp)
+	}
+	if names, want := list(), []string{failed.Name}; !reflect.DeepEqual(names, want) {
+		t.Errorf("while the old width's Job drains the raise Jobs are %v, want %v", names, want)
+	}
+	// The pod is gone and the delete finishes.
+	old.Finalizers = nil
+	if err := r.Update(ctx, old); err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	r.reconcileA2ATasksRaise(ctx, agent, 260, true)
+	if names, want := list(), []string{failed.Name, a2aTasksRaiseJobName(agent, 260)}; !reflect.DeepEqual(names, want) {
+		t.Errorf("once the old width's Job is gone the raise Jobs are %v, want %v", names, want)
 	}
 }
 
@@ -378,11 +405,114 @@ func TestACompletedTasksRaiseRerunsTheProvisionJobRefusedForWidth(t *testing.T) 
 			if err := r.Status().Update(ctx, raise); err != nil {
 				t.Fatal(err)
 			}
-			r.reconcileA2ATasksRaise(ctx, agent, 200, "", true)
+			r.reconcileA2ATasksRaise(ctx, agent, 200, true)
 			err := r.Get(ctx, client.ObjectKeyFromObject(provision), &batchv1.Job{})
 			if gone := apierrors.IsNotFound(err); gone != tc.gone {
 				t.Errorf("the provision Job gone: %v (%v), want %v", gone, err, tc.gone)
 			}
 		})
+	}
+}
+
+// #8095 review: the principal never stands in the map with nothing using it.
+// A Job this agent doesn't control under the width's name holds the raise at
+// once; a raise wanted for a2aTasksRaiseStartLimit with no Job of the
+// agent's (the callouts never all serving it, a create refused every pass)
+// is held for the Job TTL, and the pass comes back for the retry.
+func TestTheTasksRaiseIsHeldWhenItCannotStart(t *testing.T) {
+	ctx := context.Background()
+	probe := a2aTestAgentWithBusReplicas(3)
+	probe.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRouteSession)}}
+	rendered := a2aTasksMaxConsumers(probe)
+
+	r, agent, _ := tasksRaiseJobFixture(t, "2.12.1", rendered-1)
+	foreign := buildA2ATasksRaiseJob(agent, rendered)
+	if err := r.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	if want, why := r.tasksRaiseWanted(ctx, agent); want != 0 || !strings.Contains(why, "does not control") {
+		t.Errorf("a foreign Job under the name: want %d (%s), want 0 and the Job named", want, why)
+	}
+
+	r, agent, _ = tasksRaiseJobFixture(t, "2.12.1", rendered-1)
+	key := client.ObjectKeyFromObject(agent)
+	if want, _ := r.tasksRaiseWanted(ctx, agent); want != rendered {
+		t.Fatalf("first pass: want %d, want %d", want, rendered)
+	}
+	// Still no Job, past the limit.
+	r.tasksRaisePending.Store(key, a2aTasksRaisePending{want: rendered, since: time.Now().Add(-a2aTasksRaiseStartLimit - time.Second)})
+	want, why := r.tasksRaiseWanted(ctx, agent)
+	if want != 0 || !strings.Contains(why, "did not start") {
+		t.Fatalf("past the start limit: want %d (%s), want 0 and the hold named", want, why)
+	}
+	if want, _ := r.tasksRaiseWanted(ctx, agent); want != 0 {
+		t.Errorf("during the hold: want %d, want 0", want)
+	}
+	sa := buildA2ATasksRaiseServiceAccount(agent)
+	sa.OwnerReferences = []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: agent.Name, UID: agent.UID, Controller: ptr.To(true)}}
+	if err := r.Create(ctx, sa); err != nil {
+		t.Fatal(err)
+	}
+	if requeue := r.reconcileA2ATasksRaise(ctx, agent, 0, true); requeue != a2aTasksRaiseHeldRecheck {
+		t.Errorf("a held raise requeues in %s, want %s", requeue, a2aTasksRaiseHeldRecheck)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(sa), &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the raise ServiceAccount stays during the hold: %v", err)
+	}
+	// The hold ends.
+	r.tasksRaiseHeld.Store(key, time.Now().Add(-time.Second))
+	if want, _ := r.tasksRaiseWanted(ctx, agent); want != rendered {
+		t.Errorf("after the hold: want %d, want %d", want, rendered)
+	}
+	// A Job of the agent's for the width clears the clock: a run that is
+	// going is not a start that timed out.
+	ownedTasksRaiseJob(t, r, agent, rendered)
+	r.tasksRaisePending.Store(key, a2aTasksRaisePending{want: rendered, since: time.Now().Add(-time.Hour)})
+	if want, _ := r.tasksRaiseWanted(ctx, agent); want != rendered {
+		t.Errorf("with the agent's Job running: want %d, want %d", want, rendered)
+	}
+	if _, pending := r.tasksRaisePending.Load(key); pending {
+		t.Error("the start clock still runs with the agent's Job there")
+	}
+}
+
+// #8095: a completed raise ends the grant. The pass that sees the Job
+// complete drops the width reading; the next one reads TASKS wide, so the
+// principal leaves the map, and the Job and its ServiceAccount go.
+func TestACompletedTasksRaiseClearsItselfAway(t *testing.T) {
+	ctx := context.Background()
+	probe := a2aTestAgentWithBusReplicas(3)
+	probe.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{DefaultRoute: ptr.To(agentv1alpha1.DefaultRouteSession)}}
+	rendered := a2aTasksMaxConsumers(probe)
+
+	r, agent, reads := tasksRaiseJobFixture(t, "2.12.1", rendered-1)
+	width := rendered - 1
+	r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		*reads++
+		return map[string]a2aBusStream{a2aTasksStream: {MaxConsumers: width}}, nil
+	}
+	want, _ := r.tasksRaiseWanted(ctx, agent)
+	if want != rendered {
+		t.Fatalf("narrow: want %d, want %d", want, rendered)
+	}
+	r.reconcileA2ATasksRaise(ctx, agent, want, false) // the ServiceAccount
+	job := ownedTasksRaiseJob(t, r, agent, rendered)
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := r.Status().Update(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	width = rendered // what the Job did
+	r.reconcileA2ATasksRaise(ctx, agent, want, true)
+	if want, why := r.tasksRaiseWanted(ctx, agent); want != 0 || why != "TASKS is wide enough" {
+		t.Fatalf("after the raise: want %d (%s), want 0, wide; the width reading was not dropped", want, why)
+	}
+	if requeue := r.reconcileA2ATasksRaise(ctx, agent, 0, true); requeue != 0 {
+		t.Errorf("a finished raise asks for a requeue in %s", requeue)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(job), &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the completed raise Job is still there: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(buildA2ATasksRaiseServiceAccount(agent)), &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the raise ServiceAccount is still there: %v", err)
 	}
 }
