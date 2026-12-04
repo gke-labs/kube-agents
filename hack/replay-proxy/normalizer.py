@@ -194,7 +194,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -208,6 +209,31 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
+# Starts a re-padded table's header line in the key, so a table left as
+# written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
+# a character between them, so restore and the placeholder checks never see it.
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
+# Put in place of the first space of each gap before a row's cell (same
+# length, so age_columns still reads positions) while the rules run, and split
+# on after: no rule matches it, so none reads across two cells, and each row
+# splits back into its own cells whatever a rule does inside one.
+CELL_START_MARK = "\x00"
+# Whitespace other than a space: a line holding any is never part of a table
+# (a cell of `\r` alone would read as a cell, then strip away).
+NON_SPACE_WHITESPACE_RE = re.compile(r"[^\S ]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -793,6 +819,100 @@ def progress_lines_last(text: str) -> str:
     if not rest:
         return text
     return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip() or NON_SPACE_WHITESPACE_RE.search(line):
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def table_regions(raw: str) -> List[Tuple[int, int, List[int]]]:
+    """(header line, end line, column starts) of each table in `raw` to re-pad.
+
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header.
+    Every line must fit the header's column starts (row_fits).
+    """
+    if CELL_START_MARK in raw:
+        return []
+    lines = raw.split("\n")
+    regions = []
+    index = 0
+    while index < len(lines):
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        if end - index > 1 and all(row_fits(lines[k], starts) for k in range(index, end)):
+            regions.append((index, end, starts))
+        index = end
+    return regions
+
+
+def mark_cell_starts(raw: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """`raw` with CELL_START_MARK for the first space of each gap before a row's cell (row_fits found two there)."""
+    lines = raw.split("\n")
+    for index, end, starts in regions:
+        for k in range(index + 1, end):
+            line = lines[k]
+            for start in starts[1:]:
+                at = start - TABLE_MIN_GAP
+                line = line[:at] + CELL_START_MARK + line[at + 1 :]
+            lines[k] = line
+    return "\n".join(lines)
+
+
+def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """Re-pad each table of `regions` in `text` (normalized from mark_cell_starts) to its normalized cells.
+
+    Rows split at CELL_START_MARK, so each keeps exactly its raw cells; the
+    header (left unmarked for age_columns) splits on its gaps, which no rule
+    adds. A table re-padded starts with TABLE_MARKER. One whose header a rule
+    shortened a gap of is left as written, its marks spaces again.
+    """
+    lines = text.split("\n")
+    for index, end, starts in regions:
+        header = TABLE_CELL_GAP_RE.split(lines[index].strip())
+        if len(header) != len(starts):
+            for k in range(index + 1, end):
+                lines[k] = lines[k].replace(CELL_START_MARK, " ")
+            continue
+        cells = [header] + [[cell.strip(" ") for cell in lines[k].split(CELL_START_MARK)] for k in range(index + 1, end)]
+        widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+        for k, row in zip(range(index, end), cells):
+            lines[k] = " " * starts[0] + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        lines[index] = TABLE_MARKER + lines[index]
+    return "\n".join(lines)
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -833,7 +953,9 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     line_start = text.rfind("\n", 0, m.start()) + 1
     line_end = text.find("\n", m.end())
     tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
-    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
+    # A table row's cell marks stand for spaces (mark_cell_starts).
+    head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -1711,7 +1833,9 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1721,6 +1845,15 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
+        # Outside an answer only: a served answer keeps the recording's spacing
+        # with this run's values, so its columns may no longer line up.
+        regions = [] if self.in_answer else table_regions(text)
+        line_count = text.count("\n")
+        text = mark_cell_starts(text, regions) if regions else text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1742,7 +1875,13 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        if not regions:
+            return text
+        if text.count("\n") != line_count:
+            # A rule took a line break (a date across two lines): the lines no
+            # longer match the regions.
+            return text.replace(CELL_START_MARK, " ")
+        return realign_tables(text, regions)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""
