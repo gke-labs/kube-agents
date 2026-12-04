@@ -88,6 +88,32 @@ const (
 	// artifact's absence; UsageTotal folds a task's turns (#2816;
 	// spec-a2a-payloads.md, "Reserved artifact names").
 	ArtifactUsage = "usage"
+	// ArtifactContextCheckpoint is a session's summary of its conversation
+	// so far, for the gateway to replay to the next incarnation after a
+	// reap: one data part, ContextCheckpointPart, published before the
+	// terminal like usage. It is the gateway's alone. No renderer, door or
+	// tasks/get view selects it, because each picks the artifacts it shows
+	// by name, so a summary of the whole conversation never reaches anyone's
+	// view. A reader tolerates its absence, and a malformed one is ignored,
+	// never failing the turn.
+	ArtifactContextCheckpoint = "context-checkpoint"
+)
+
+// ContextCheckpointPart is the ArtifactContextCheckpoint data part.
+type ContextCheckpointPart struct {
+	// Version is ContextCheckpointVersion.
+	Version int `json:"v"`
+	// Text is the summary, at most ContextCheckpointTextCap bytes.
+	Text string `json:"text"`
+}
+
+const (
+	// ContextCheckpointVersion is the one version there is.
+	ContextCheckpointVersion = 1
+	// ContextCheckpointTextCap bounds a checkpoint's text in bytes: half the
+	// gateway's primer budget, so the turns after it still have room
+	// beside it.
+	ContextCheckpointTextCap = 4096
 )
 
 // HandoffCards is the ArtifactHandoff text part: the work went to kanban
