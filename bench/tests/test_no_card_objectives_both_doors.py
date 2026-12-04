@@ -98,3 +98,63 @@ def test_a_door_that_cannot_count_children_is_not_a_pass(case: str, name: str) -
     the objective is not a pass there, whatever the card half says."""
     res = _run(case, name, [_MARKER, _READ], children=None)
     assert res.status != "pass", res.reason
+
+
+ROSTERS = [
+    Path(__file__).resolve().parents[2] / "hack" / "eval" / f"{tier}-cases.txt"
+    for tier in ("presubmit", "nightly")
+]
+# Verifiers that grade the cards themselves: the platform front door's alone.
+_CARD_VERIFIERS = {"bootstrap_fanout", "bootstrap_handoff", "replay_card"}
+
+
+def _rostered() -> list[str]:
+    ids = []
+    for roster in ROSTERS:
+        for line in roster.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("./tasks/") and line.endswith("/task.yaml"):
+                ids.append(line.removeprefix("./tasks/").removesuffix("/task.yaml"))
+    return sorted(set(ids))
+
+
+def _grades_card_filing(node: Any, negated: bool = False) -> bool:
+    """Whether a check subtree requires a card to be filed: a positive
+    router-scope ``kanban_create`` (one not under ``none``), or a verifier
+    that reads the cards."""
+    if isinstance(node, list):
+        return any(_grades_card_filing(n, negated) for n in node)
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("type")
+    if kind in _CARD_VERIFIERS:
+        return True
+    if (
+        kind == "tool_called"
+        and not negated
+        and "kanban_create" in (node.get("tool_names") or [])
+        and node.get("scope", "router") == "router"
+    ):
+        return True
+    inner = negated or kind == "none"
+    return any(_grades_card_filing(node.get(key), inner) for key in ("checks", "check"))
+
+
+def test_every_rostered_case_that_grades_filing_a_card_is_platform_only() -> None:
+    """A case whose objective needs a Kanban card can't pass on the session
+    front door, which files none, so it declares ``requires_route: platform``
+    until its session-door twin lands (#8138). A new case of that shape must
+    declare it too, or the front-door A/B reads it as a regression."""
+    missing = []
+    for case in _rostered():
+        doc = yaml.safe_load((TASKS / case / "task.yaml").read_text(encoding="utf-8"))
+        objectives = [
+            e.get("check")
+            for e in doc.get("verification_spec") or []
+            if e.get("role") == "objective"
+        ]
+        if _grades_card_filing(objectives) and doc.get("requires_route") != "platform":
+            missing.append(case)
+    assert not missing, (
+        f"cases that grade filing a card but don't declare requires_route: platform: {missing}"
+    )
