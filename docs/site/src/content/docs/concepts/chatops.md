@@ -681,6 +681,8 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-a2a-gateway -n kubeagents-system -c gateway | grep '"msg":"task terminal"'
    ```
 
+   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. Neither field copies the executor's own text.
+
    A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
 
 4. **The specialist works the card.** The kanban dispatcher in the agent pod starts the specialist against its own profile, with its own identity, permissions and cluster access ([Security and IAM](/kube-agents/reference/security-and-iam/) is canonical). No setting is needed to let it read a cluster. To inspect the cards and read one:
@@ -707,6 +709,8 @@ The session pods that [Security and IAM](/kube-agents/reference/security-and-iam
 An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) connects the A2A gateway, or on the Hermes path the Hermes gateway, to `/v1/chat/teams/*` on the credential broker. The broker holds `TEAMS_APP_ID` and `TEAMS_APP_PASSWORD`, mints and caches Microsoft Entra OAuth 2.0 `client_credentials` tokens, and enforces optional single-tenant isolation (`TEAMS_TENANT_ID`). Outbound calls on `/v1/chat/teams/api` are restricted to `POST v3/conversations/<id>/activities`, plus `PUT` on one `activities/<id>` for the gateway's status line (excluding `/activities/history`), on official Bot Framework hosts (`smba.trafficmanager.net` and `*.botframework.com`, with query strings, fragments, and HTTP redirects refused). The same hosts take `PUT` and `DELETE` on one activity's `reactions/<reaction>`, for the bot's own reaction on your message. `POST v3/conversations` opens a one-to-one chat with one person, held to the install's tenant, and needs a tenant set.
 
 The broker also relays `GET v3/conversations/<id>/pagedmembers`, which reads one conversation's members. It returns member ids and whether there are more, never names or emails.
+
+A shared channel or a group chat can hold members of other organizations. Where the A2A gateway serves Teams with `allowAllUsers` on and `tenantId` set, it reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. The gateway reuses each answer for five minutes. With `allowAllUsers` off, no such read is made.
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between its consumer and the credential broker. The consumer is the A2A gateway, or on the Hermes path the Hermes gateway, and it, not the broker, applies the user allowlist (`allowedUsers` / `allowAllUsers`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 

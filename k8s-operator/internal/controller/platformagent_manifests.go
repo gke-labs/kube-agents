@@ -6623,12 +6623,13 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 	return vols
 }
 
-// agentAllowsSecretsRead returns false when spec.security.disallowSecretsRead is true.
+// agentAllowsSecretsRead returns true only when spec.security.disallowSecretsRead
+// is set to false; unset matches the new-install default of no `secrets` rule.
 func agentAllowsSecretsRead(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent != nil && agent.Spec.Security != nil && agent.Spec.Security.DisallowSecretsRead != nil {
 		return !*agent.Spec.Security.DisallowSecretsRead
 	}
-	return true
+	return false
 }
 
 // buildMinimalPlatformRole generates the minimal read-only audit ClusterRole manifest

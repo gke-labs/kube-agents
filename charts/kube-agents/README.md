@@ -1456,14 +1456,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 
@@ -1791,6 +1792,37 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. No schedule
 runs on it yet.
+
+`profiles.custom` is a list of profiles of your own, rendered when
+`platformAgent.enabled` is set, like the built-ins. Each entry renders one
+`AgentProfile` named by its `name`. It takes `name`, `description` and
+`persona.image`, and optionally `harness.{image,model,maxTurns}`, `allowedTiers` (`read`,
+`unattended` or both; `read` by default), `parameters`, `lifecycle`,
+`concurrency` and `resources`; `values.yaml` shows the defaults.
+
+```yaml
+profiles:
+  custom:
+    - name: finops
+      description: Answers cost questions from billing and usage data.
+      persona:
+        image: registry.example/personas/finops:1.0
+```
+
+`persona.image` is your image's full reference, with a tag or a digest (a bare
+repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
+holds the chart's images and not yours. `harness.image` is the chart's worker,
+as `{repository, tag}`, and follows the mirror and the chart's tag.
+`parameters` repeats the list the persona image declares, in its order. The
+design has the worker refuse a task when the profile's list and the persona's
+differ; nothing checks a custom profile's list for you.
+
+The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
+`tse`, `cluster`, `fleet-audit`, `platform` or `session`. An entry takes no
+other field of the spec, such as a ServiceAccount of its own, topic grants,
+tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
+resource; a profile that needs one is an `AgentProfile` manifest applied
+beside the release (`k8s-operator/examples/`).
 
 ## Uninstalling
 

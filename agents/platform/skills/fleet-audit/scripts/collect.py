@@ -344,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -4391,8 +4398,9 @@ _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
     "This container declares a preStop hook that cannot finish inside the grace "
-    "period. The kubelet waits for the hook until the grace period runs out, then "
-    "sends SIGTERM and SIGKILL about two seconds later, so the process gets about "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
     "two seconds to drain. Requests, streams or long polls it is still serving at "
     "that point are cut off on every rollout, node drain and preemption -- and "
     "3.13 is silent on this workload because a preStop hook does exist."
@@ -4435,11 +4443,19 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     inside, hook included. When the hook's wait reaches that ceiling the
     kubelet stops waiting for the hook and stops the container inside its
     two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
-    kuberuntime): SIGTERM, then SIGKILL about two seconds later. The hook still
-    holds SIGTERM back for the whole grace period, so 3.13's endpoint race is
-    covered wherever the grace period outlasts propagation; what is lost is the process's own drain after SIGTERM, cut to
-    about two seconds -- and 3.13 is quiet, so the ledger says nothing about
-    it unless this check does.
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -5097,13 +5113,14 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, the EndpointSlices list them, and
-    `kubectl get endpoints` prints addresses — so every check anyone would
-    think to run says the Service is healthy. But a `targetPort` given as a
-    name is resolved against the pod's `containerPort` names, and when no
-    container declares that name the controller drops the port from the slice
-    rather than guessing. kube-proxy programs nothing, and the Service refuses
-    on that port while looking entirely fine.
+    selector is right, the pods are up, and the EndpointSlices list them (as
+    does `kubectl describe svc` from kubectl 1.31, which reads them). But a `targetPort` given as a name is resolved
+    against the pod's `containerPort` names, and when no container declares
+    that name the controller drops the port from the slice rather than
+    guessing, and the Service refuses on that port. `kubectl get endpoints`
+    reads the v1 Endpoints object, whose controller skips the port the same
+    way, so on a one-port Service it shows no address at all and points the
+    reader at the selector rather than at the port name.
 
     It is a rename that does it: a container port renamed `web` to `http`, a
     chart whose Service and Deployment templates take the name from two
@@ -7385,6 +7402,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7398,10 +7424,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
@@ -12040,10 +12067,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "major",
         None,
         "This Service asks for a port by a name none of its pods declare, so "
-        "the endpoint controller left that port out and kube-proxy programmed "
-        "nothing for it. The pods are up and the Service lists their "
-        "addresses, so every check anyone would run says it is healthy while "
-        "the port refuses.",
+        "the endpoint controller left that port out and the port refuses. The "
+        "pods are up and the EndpointSlices list their addresses, while kubectl "
+        "get endpoints lists them only under the Service's ports that do "
+        "resolve, none on a one-port Service, so reading the addresses does not "
+        "lead to the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",

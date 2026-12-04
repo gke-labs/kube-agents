@@ -99,10 +99,12 @@ const (
 	// --upstream-token-file: the proxy then lends the file's identity to every peer.
 	unauthenticatedTokenWarning = "caller authentication is disabled and an upstream token is attached: a request from any peer that can reach the listen address is forwarded with the token file's identity; bind the listener to loopback or restrict who can reach it" // #nosec G101 -- a log message, not a credential
 
-	// defaultMaxInFlight keeps a replica under its 512Mi limit (kubeProxyMemoryLimit in
-	// k8s-operator/internal/controller/kube_proxy_manifests.go): at the 500-object pages
-	// kubectl reads, a forwarded list held about 9.5 MiB in flight and the proxy was
-	// OOMKilled at 43 to 48 in flight.
+	// defaultMaxInFlight was sized to keep a replica under a 512Mi memory limit: at the
+	// 500-object pages kubectl reads, a forwarded list held about 9.5 MiB in flight and
+	// the proxy was OOMKilled at 43 to 48 in flight. The operator's limit has since been
+	// raised and a response cache added (kubeProxyMemoryLimit in
+	// k8s-operator/internal/controller/kube_proxy_manifests.go), and the cap was not
+	// re-measured.
 	defaultMaxInFlight = 24
 
 	// otelShutdownTimeout bounds the flush of buffered spans on exit.

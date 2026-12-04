@@ -363,6 +363,22 @@ class MetadataScopeTest(unittest.TestCase):
             "apis/apps/v1/namespaces/kube-system/deployments/gke-scratch-filestorecsi", regex
         )
 
+    def test_a_cluster_named_with_the_time_word_leaves_the_reads_time_bound_on(self):
+        """gcloud adds no --freshness bound to a filter that holds the word
+        timestamp; the clause matches the same names without it."""
+        import logging_reads
+        import datetime as _dt
+
+        named = {"projectId": PROJECT, "location": "us-central1", "clusterName": "prod-timestamp-authority"}
+        exclusions = self.exclusions(named)
+        clause = exclusions.log_exclusion_clause()
+        self.assertNotIn("timestamp", clause)
+        self.assertIn('timestamp>=', logging_reads.freshness_filter(f"severity>=ERROR AND {clause}", _dt.timedelta(hours=1)))
+        pattern = exclusions.node_name_pattern()
+        self.assertRegex("gke-prod-timestamp-a-default-pool-87211b12-yw3r", pattern)
+        cluster_regex = clause.split("=~", 1)[1].split('"')[1]
+        self.assertRegex("prod-timestamp-authority", cluster_regex)
+
     def test_a_short_name_also_matches_a_cluster_that_starts_with_it_and_a_hyphen(self):
         """A node name can't tell cluster scratch with pool dev-pool from cluster
         scratch-dev with pool pool: more than the exclusion, never less."""
