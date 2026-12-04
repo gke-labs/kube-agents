@@ -1051,21 +1051,25 @@ class TestRequestedAudit(unittest.TestCase):
         for stream, request in kal.RUN_REQUESTS.items():
             with self.subTest(stream=stream):
                 note = kal.request_not_published_prefix(stream)
-                self.assertIn(f'ask: "{request}".', note)
+                self.assertIn(f'you can send: "{request}".', note)
                 self.assertTrue(note.startswith("⚠️ **Not published:** the " + kal.AUDIT_NAMES[stream]))
                 self.assertTrue(note.endswith("What follows is not the audit's report.\n\n"))
 
     def test_the_request_note_of_an_unnamed_stream_has_no_request(self):
         note = kal.request_not_published_prefix(kal.UNKNOWN_AUDIT)
-        self.assertNotIn("ask:", note)
+        self.assertNotIn("you can send", note)
         self.assertEqual(note, kal.REQUEST_NOT_PUBLISHED_PREFIX.format(name=kal.UNNAMED_AUDIT, guide=""))
 
-    def test_the_request_is_not_an_order(self):
-        """The front door reads a done card's result again; the sentence must not read as its instruction."""
-        self.assertTrue(kal.REQUEST_GUIDE.lstrip().startswith("To get the full audit"))
+    def test_a_note_carried_into_a_later_card_is_not_a_run_request(self):
+        """The quoted request keeps a relayed note from reading as a new run request."""
+        for stream in kal.RUN_REQUESTS:
+            note = kal.request_not_published_prefix(stream)
+            with self.subTest(stream=stream):
+                self.assertIsNone(kal.requested_audit("", note))
+                self.assertIsNone(kal.requested_audit("", "Previous result:\n\n" + note))
 
     def test_the_start_without_finish_note_is_unchanged(self):
-        self.assertNotIn("ask:", kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET)))
+        self.assertNotIn("you can send", kal.NOT_PUBLISHED_PREFIX.format(name=kal.audit_name(NET)))
 
 
 if __name__ == "__main__":

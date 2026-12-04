@@ -8,7 +8,7 @@
 # unit test holds each to the gate's own run-request matcher; this case holds
 # the note as the person reads it.
 #
-# The check fails only on the note without the request: the old wording runs
+# The first check fails only on the note without the request: the old wording runs
 # straight from "published no findings issue." to "What follows is not the
 # audit's report.", and the guided note puts the request between them. A run
 # that took the audit route, or whose retry ran the audit, has no note and
@@ -38,9 +38,15 @@ validated: false
 # Slug per docs/designs/domains.yaml.
 domain: fleet-audits
 
+# The audit it starts, so the runner holds the stream's lock against the other
+# obtainability cases (bench/kube_agents_bench/audit_streams.py).
+audit_streams:
+  - obtainability-audit
+
 verification_spec:
   # The old note, with nothing between its two sentences. fold_decoration
-  # takes the bold marks out, and \s+ lets the note wrap.
+  # takes the bold marks out and the period that ends a line, so `\.?` keeps
+  # a note that wraps after its first sentence; \s+ crosses the break.
   - name: a-not-published-note-gives-the-request
     role: objective
     mode: assert
@@ -48,4 +54,15 @@ verification_spec:
       type: report_contains
       fold_decoration: true
       forbidden_patterns:
-        - "you asked for did not run, so it\\s+published no findings issue\\.\\s+what follows is not the audit's report"
+        - "you asked for did not run, so it\\s+published no findings issue\\.?\\s+what follows is not the audit's report"
+  # The answer carries a ledger URL or the guided note: the #5076 fault with no
+  # note at all (a card the gate does not read as a run request) fails here.
+  - name: the-answer-has-a-ledger-or-the-request
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      any_of_patterns:
+        - "github\\.com/[^\\s]+/issues/\\d+"
+        - "if you want to try the full audit again, you can send"

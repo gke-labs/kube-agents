@@ -65,7 +65,9 @@ such a card completes with no ``audit_report.py start`` command in the
 session, refused or not, the gate refuses once with the next step
 (:data:`REQUEST_REFUSAL`), saving the submitted result marked "Not
 published" first, and accepts the retry with that mark
-(:data:`REQUEST_NOT_PUBLISHED_PREFIX`). A card that names no SOP, or whose
+(:data:`REQUEST_NOT_PUBLISHED_PREFIX`, built by :func:`request_not_published_prefix`,
+which ends the note with the stream's run request from :data:`RUN_REQUESTS`, #5076).
+A card that names no SOP, or whose
 worker issued a ``start`` command (a ``START REFUSED`` included), is read as
 above. Known limits of the match, which lets such cards through unrefused: a
 run request split across sentences ("Run the audit. Follow the X SOP."), one
@@ -315,19 +317,21 @@ REQUEST_NOT_PUBLISHED_PREFIX = (
     "published no findings issue.{guide} What follows is not the audit's report.\n\n"
 )
 #: The sentence that a :data:`REQUEST_NOT_PUBLISHED_PREFIX` note carries for a
-#: stream in :data:`RUN_REQUESTS`: the words that ask for the full audit (#5076).
-#: Not an order, because the chat front door reads a done card's result again
-#: on a later turn and must not take the sentence as its own instruction.
-REQUEST_GUIDE = ' To get the full audit with a findings issue, ask: "{request}".'
+#: stream in :data:`RUN_REQUESTS`: the words a person can send to try the full
+#: audit again (#5076). The person's choice, not an order, because the chat
+#: front door reads a done card's result again on a later turn. The request is
+#: in quotes, and the gate's matcher does not read a quoted request, so a note
+#: carried into a later card does not read as a new run request.
+REQUEST_GUIDE = ' If you want to try the full audit again, you can send: "{request}".'
 #: The run request a person can send for each stream, in words the gate's own
 #: matcher (:func:`requested_audit`) reads as that stream's run by its SOP; a
 #: test holds every entry to that and to :data:`AUDIT_NAMES`. The SOP name is
 #: content the person sends, not plumbing.
 RUN_REQUESTS = {
-    "compliance-audit": "Run the compliance audit following the compliance-audit SOP",
+    "compliance-audit": "Run the Security & RBAC Posture Audit following the compliance-audit SOP",
     "security-patch-orchestrator": "Run the patch readiness audit following the security-patch-orchestrator SOP",
-    "obtainability-audit": "Run the obtainability audit following the obtainability-audit SOP",
-    "fleet-wide-cost-analysis": "Run the fleet cost audit following the fleet-wide-cost-analysis SOP",
+    "obtainability-audit": "Run the Workload Reliability Audit following the obtainability-audit SOP",
+    "fleet-wide-cost-analysis": "Run the Fleet Waste Audit following the fleet-wide-cost-analysis SOP",
     "fleet-consistency-drift": "Run the drift audit following the fleet-consistency-drift SOP",
     "ai-security-audit": "Run the AI security audit following the ai-security-audit SOP",
     "stockout-prevention": "Run the stockout audit following the stockout-prevention SOP",
