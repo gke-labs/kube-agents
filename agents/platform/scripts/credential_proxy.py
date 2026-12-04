@@ -7666,6 +7666,10 @@ class ProfileTaskGate:
     def identities(self) -> Mapping[str, Any]:
         return self._identities.current()
 
+    @identities.setter
+    def identities(self, identities: Mapping[str, Any]) -> None:
+        self._identities = ProfileIdentities.fixed(identities)
+
     def admit(self, principal: Principal, token: str | None) -> Principal:
         """``principal`` with its task, or unchanged when no credential came.
 
