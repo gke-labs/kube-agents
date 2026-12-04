@@ -1256,6 +1256,8 @@ pin_grader() { # <repo root> <sha> <out>
 # until EVAL_GRADER_PRESENTER_FILES and the loader move with it.
 pin_grader_presenter() { # <repo root> <sha> <out>
   local repo="$1" sha="$2" out="$3/presenter"
+  # An empty list would archive the whole tree and check nothing.
+  [ "${#EVAL_GRADER_PRESENTER_FILES[@]}" -gt 0 ] || return 1
   mkdir -p "${out}" || return 1
   git -C "${repo}" archive "${sha}" "${EVAL_GRADER_PRESENTER_FILES[@]}" | tar -x -C "${out}" --strip-components=3 || return 1
   for f in "${EVAL_GRADER_PRESENTER_FILES[@]}"; do

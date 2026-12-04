@@ -4913,7 +4913,10 @@ _TRAILING_OFF = ("...", "\u2026")
 # ending on a colon that the soft wrap joins onto the sentence ("Summary:" over
 # "A PDB limits drains."). A colon in running prose ("PDBs protect against
 # drains: they …") is neither, so it is not read as one.
-_BOLD_LABEL = re.compile(r"^\s*(\*\*|__)([^*_\n]{1,80}?)(?::\1|\1:)(?=\s)")
+# A bold label: ``**...:**``, ``**...**:`` or the ``__`` forms. Only the
+# delimiter in use is barred inside it, so a label holding the other one's
+# character (a snake_case name, a code span) is still a label.
+_BOLD_LABEL = re.compile(r"^\s*(?:\*\*([^*\n]{1,80}?)(?::\*\*|\*\*:)|__([^_\n]{1,80}?)(?::__|__:))(?=\s)")
 _LABEL_LINE_WORDS = 5
 
 
@@ -4921,9 +4924,18 @@ def _lead_label(lead: str, text: str) -> str:
     """The label ``lead`` (the first sentence as written) opens on, or ``""``."""
     bold = _BOLD_LABEL.match(lead)
     if bold:
-        return bold.group(2).strip() + ":"
+        return (bold.group(1) or bold.group(2)).strip() + ":"
+    # An own-line label is one the lead runs past: the presenter joined it to
+    # the sentence below. A first line longer than the lead holds the lead,
+    # a sentence ended inside it, and its closing colon is no label.
     first = next((line.strip() for line in text.splitlines() if line.strip()), "")
-    if first.endswith(":") and first != lead.strip() and _word_count(first) <= _LABEL_LINE_WORDS:
+    joined = lead.strip()
+    if (
+        first.endswith(":")
+        and len(first) < len(joined)
+        and joined.startswith(first)
+        and _word_count(first) <= _LABEL_LINE_WORDS
+    ):
         return first
     return ""
 # What may follow a sentence's stop: closing quotes, brackets and emphasis.

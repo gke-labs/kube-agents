@@ -149,6 +149,11 @@ def test_the_repository_presenter_is_the_default():
         "**What it protects against:** voluntary disruptions such as drains and evictions.",
         "**What it protects against**: voluntary disruptions such as drains and evictions.",
         "Summary:\nA PodDisruptionBudget limits voluntary disruptions such as drains.",
+        # A bold label may hold the other delimiter's character: a snake_case
+        # name, or a code span with one in it.
+        "**pod_disruption_budget:** voluntary disruptions such as drains are limited.",
+        "**What `max_unavailable` covers:** voluntary disruptions such as drains.",
+        "__What it protects against:__ voluntary disruptions such as drains and evictions.",
     ],
 )
 def test_a_sentence_that_opens_on_a_label_fails(answer):
@@ -159,6 +164,9 @@ def test_a_sentence_that_opens_on_a_label_fails(answer):
 
 def test_a_colon_in_running_prose_is_not_a_label():
     for answer in (
+        # The first line ends on a colon, but the lead is the sentence inside
+        # it, not a label line joined to the sentence below.
+        "All four pods work. Details:\n- pod-a\n- pod-b",
         "PDBs protect against drains: they limit how many pods an eviction may take.",
         "The pod failed at 14:02 because it hit its memory limit.",
     ):
