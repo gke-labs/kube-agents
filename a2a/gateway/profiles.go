@@ -44,6 +44,9 @@ const (
 	noticeProfileNoTarget    = "%s needs a target cluster (project, location and cluster)"
 	noticeProfileTakesNone   = "%s doesn't take a target cluster"
 	noticeProfileTier        = "%s doesn't run at tier %s"
+	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
+	// scheduled scripts alone (spec.scriptsOnly, #5622).
+	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests"
 	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
 	noticeProfileAmbiguous   = "more than one agent profile is pinned to cluster %s"
 	noticeProfileNoGeneric   = "no agent profile serves cluster %s"
@@ -627,6 +630,23 @@ func (g *Gateway) profileRouteFor(addressee string, params map[string]string, ti
 // is in scope is checked when the delegation arrives, through
 // profileRouteFor. Every route a task is minted on is checked.
 func (g *Gateway) profileRouteWith(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, scopeChecked, "")
+}
+
+// scriptRouteFor is profileRouteFor for a schedule's run, which names the
+// script it runs, or "" for a run with a prompt: only a script run reaches a
+// profile whose card says scriptsOnly.
+func (g *Gateway) scriptRouteFor(addressee string, params map[string]string, tier capability.Tier, kind, script string) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, true, script)
+}
+
+// profileRouteRunning is profileRouteWith for a task that runs script, or a
+// model turn when script is "". Every route is resolved here, so a
+// scriptsOnly profile (AgentProfile spec.scriptsOnly, #5622) is refused a
+// chat turn, a delegation and a schedule run with a prompt alike, and a
+// delegating task's target list (profileDelegateTargets, which probes
+// through here) never offers it.
+func (g *Gateway) profileRouteRunning(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, script string) (*profileRoute, error) {
 	profile, target, err := resolveProfile(g.profiles, addressee, params)
 	if err != nil {
 		return nil, err
@@ -636,6 +656,9 @@ func (g *Gateway) profileRouteWith(addressee string, params map[string]string, t
 	// nothing to consume it until the never-started heal. A card with no
 	// tiers is from an operator that predates them, and isn't checked.
 	card, haveCard := g.profiles.lookup(profile)
+	if haveCard && card.ScriptsOnly && script == "" {
+		return nil, refused(noticeProfileScriptsOnly, profile)
+	}
 	if haveCard && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 		return nil, refused(noticeProfileTier, profile, tier)
 	}

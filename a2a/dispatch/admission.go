@@ -209,6 +209,12 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	// the profile, whose list is where the path comes from.
 	// It runs only in Job mode, where each task gets a fresh pod: never on
 	// a pool pod that takes the next task after it.
+	// A scriptsOnly profile (spec.scriptsOnly, #5622) takes a script run
+	// alone. The gateway refuses any other submission from the card; this
+	// holds one an older gateway, or a card it hadn't read yet, let through.
+	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") {
+		return admitted{}, &refusal{ReasonScriptsOnly, fmt.Sprintf("profile %s accepts scripts only, and this submission names no script", prof.Name)}, nil
+	}
 	var script *lib.DispatchScript
 	if trigger != nil && trigger.Script != "" {
 		sc, ok := prof.Script(trigger.Script)

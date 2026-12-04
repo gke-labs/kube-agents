@@ -356,7 +356,8 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	// install's namespace scope, or a target the scope file admits; the
 	// parameters the persona declares; a pin's tiers on its cluster. A
 	// target that routes the task to another profile isn't this schedule's.
-	route, err := g.profileRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop)
+	// A scriptsOnly profile takes a run that names a script alone.
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, s.Trigger.Script)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
 	}
