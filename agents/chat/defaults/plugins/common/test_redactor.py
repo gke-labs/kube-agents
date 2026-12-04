@@ -657,6 +657,7 @@ class TestWrappedToken(unittest.TestCase):
         for line in (
             "next line of the log",
             "token) = other",
+            "token)]: other",
             "kubectl get pods",
             "example.com/path",
             f"{self.REST}`",

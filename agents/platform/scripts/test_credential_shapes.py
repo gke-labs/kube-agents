@@ -433,6 +433,7 @@ class WrappedTokenTest(unittest.TestCase):
             "client_secret = other",
             "password]: other",
             "token) = other",
+            "token)]: other",
             'name": "x"',
             "next line of the log",
             "example.com/path",
