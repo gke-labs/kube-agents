@@ -345,6 +345,7 @@ WATCHED_WORKFLOWS = (
     "GHES Proxy Tests",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
+    "License Check",
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
