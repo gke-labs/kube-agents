@@ -311,6 +311,11 @@ func withoutPolicyFields(cfg nats.StreamConfig) nats.StreamConfig {
 	cfg.Replicas = 0
 	cfg.Sources, cfg.Mirror, cfg.RePublish = nil, nil, nil
 	cfg.Metadata = withoutServerMetadata(cfg.Metadata)
+	// An empty placement is the default: 2.10 reads it back as
+	// {"cluster": ""}, 2.11 leaves it out.
+	if p := cfg.Placement; p != nil && p.Cluster == "" && len(p.Tags) == 0 {
+		cfg.Placement = nil
+	}
 	return cfg
 }
 

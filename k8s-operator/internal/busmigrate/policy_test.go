@@ -142,6 +142,35 @@ func TestServerVersionMetadataIsNotDrift(t *testing.T) {
 	}
 }
 
+// From 2.11 the server leaves an empty placement out of a stream config it
+// returns, where the fresh-install reference, read back from 2.10, holds
+// {"cluster": ""}. An empty placement is the default either way, not drift.
+func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
+	f, err := LoadFreshStreams()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for name, cfg := range f.Streams {
+		if cfg.Placement == nil {
+			continue
+		}
+		checked++
+		cfg.Placement = nil
+		if d := f.OutsidePolicyDrift(cfg); len(d) != 0 {
+			t.Errorf("%s with no placement reported as drift: %v", name, d)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no reference stream carries a placement; the test checks nothing")
+	}
+	cfg := f.Streams["TASKS"]
+	cfg.Placement = &nats.Placement{Cluster: "elsewhere"}
+	if d := f.OutsidePolicyDrift(cfg); len(d) != 1 || !strings.Contains(d[0], "placement") {
+		t.Errorf("a real placement: drift %v, want it named", d)
+	}
+}
+
 // Subject membership is string-exact: a wildcard that covers a policy
 // subject is refused, never read as a match, and so is an empty list; a
 // subset passes, with each missing subject named as a warning.
