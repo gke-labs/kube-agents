@@ -637,6 +637,9 @@ class CheckOkfKnowledgeTest(KnowledgeFixture):
             - [Missing file](does-not-exist.md)
             - [Missing anchor](target.md#no-such-section)
             - [Missing self anchor](#missing-local)
+            - [Site route](/kube-agents/concepts/chatops/)
+            - [Bare site route](/kube-agents)
+            - [Bare site anchor](/kube-agents#_top)
             - `inline [ignored](ignored.md)`
             """,
         )
@@ -687,6 +690,8 @@ class CheckOkfKnowledgeTest(KnowledgeFixture):
 
             - [Valid tracked](target.md#existing-section)
             - [Untracked file](untracked.md)
+            - [Bare site route](/kube-agents)
+            - [Site route](/kube-agents/concepts/chatops/)
             """,
         )
         _, tracked_errors = self.validate(tracked={target.resolve(), linker.resolve()})

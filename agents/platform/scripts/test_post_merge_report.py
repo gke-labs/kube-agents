@@ -185,6 +185,7 @@ class CommentTextTest(unittest.TestCase):
     def test_each_outcome_and_category_gets_its_own_line(self):
         cases = (
             ("verified_fixed", "re-check: clean", "**Verified fixed.**"),
+            ("verified_healthy", "health: applied and stayed healthy through the check", "**Verified healthy.**"),
             ("still_broken", "re-check: the audit's check still fires", "audit's check still fires"),
             ("still_broken", "health: pod restarted", "did not stay healthy"),
             ("applied_not_rechecked", "re-check: could not judge", "**Applied, not re-checked.**"),

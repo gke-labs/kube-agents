@@ -840,11 +840,23 @@ readonly BUILD_FAILED_STATUSES="FAILURE INTERNAL_ERROR TIMEOUT CANCELLED EXPIRED
 readonly BUILD_ID_RE='^[0-9a-fA-F-]+$'
 # A build that ended failed on BuildKit's "flightcontrol: exceeded retry
 # timeout" is a Cloud Build builder flake, not the source: the same commit
-# builds on a second submit (#3911). That fixed string, and only it, earns one
-# resubmit; .github/scripts/cloud_build_submit.sh does the same for main's
-# publish and says why. Submits allowed in total: the first, plus one retry.
+# builds on a second submit (#3911). That fixed string earns one resubmit;
+# .github/scripts/cloud_build_submit.sh does the flightcontrol half for main's
+# publish and says why.
 readonly BUILD_FLIGHTCONTROL_ERROR="flightcontrol: exceeded retry timeout"
-readonly BUILD_MAX_ATTEMPTS=2
+readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
+# A base-image pull that mirror.gcr.io answered with "429 Too Many Requests"
+# is a registry rate limit, not the source (#7033). It earns up to two
+# resubmits, each after a pause long enough to outlast the limit's window: a
+# 120 s pause with one resubmit lost three smokes on 12-02/03, two to a second
+# 429 and one to a flightcontrol flake on the resubmit. The two budgets are
+# counted apart, so a rate-limited build whose resubmit meets flightcontrol
+# still gets that flake's own resubmit. Nothing else is resubmitted. The worst
+# case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
+# backoffs; the Prow job's timeout ends a run that long before section 4 does.
+readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
+readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
 # ─── 1. Validation & Pre-checks ───────────────────────────────────────────────
 # Required on every eval provider: the judge reads it (JUDGE_API_KEY in
@@ -2184,8 +2196,9 @@ else
   # A retry gets its own BUILD_WAIT_CAP_SECONDS: the cap bounds one build
   # (cloudbuild-ci.yaml's timeout plus queueing), and a shared one could cut off
   # a healthy resubmit of a build that failed late. The job's own timeout still
-  # bounds the pair.
-  CLOUD_BUILD_ATTEMPT=1
+  # bounds them all (see BUILD_RATE_LIMIT_MAX_RESUBMITS for the worst case).
+  CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=0
+  CLOUD_BUILD_RATE_LIMIT_RESUBMITS=0
   while :; do
     CLOUD_BUILD_ID=""
     CLOUD_BUILD_LOG_URL=""
@@ -2248,25 +2261,38 @@ else
              --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} >/dev/null \
              || echo "WARNING: gcloud builds cancel ${CLOUD_BUILD_ID} exited $?; it runs until its own timeout" >&2 ;;
       esac
-      # Kept as well as printed, for the flightcontrol check below.
+      # Kept as well as printed, for the flightcontrol and rate-limit checks below.
       CLOUD_BUILD_LOG="$(mktemp)"
       with_deadline "${BUILD_CALL_TIMEOUT_SECONDS}" gcloud builds log "${CLOUD_BUILD_ID}" \
         --project="${PROJECT_ID}" ${BUILD_REGION_ARGS[@]+"${BUILD_REGION_ARGS[@]}"} | tee "${CLOUD_BUILD_LOG}" \
         || echo "WARNING: gcloud builds log ${CLOUD_BUILD_ID} exited $?; read it at ${CLOUD_BUILD_LOG_URL:-the Cloud Build console}" >&2
       # Only a build that ended FAILURE is resubmitted. One the loop gave up on
-      # (the cap, or describe failing) is not a flightcontrol flake, and one
-      # that timed out, was cancelled or expired ended for another reason even
-      # when the line is in its log.
+      # (the cap, or describe failing) is not a flightcontrol flake or a rate
+      # limit, and one that timed out, was cancelled or expired ended for
+      # another reason even when the line is in its log.
       case "${CLOUD_BUILD_OUTCOME}" in
         "ended FAILURE")
-          if [ "${CLOUD_BUILD_ATTEMPT}" -lt "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (attempt ${CLOUD_BUILD_ATTEMPT} of ${BUILD_MAX_ATTEMPTS}); submitting it again" >&2
+          # The 429 is asked first: a log carrying both lines (a rate-limited pull
+          # that BuildKit then reports as flightcontrol) gets the backoff, and a
+          # spent budget on one line still leaves the other's to try.
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
-            CLOUD_BUILD_ATTEMPT=$((CLOUD_BUILD_ATTEMPT + 1))
+            sleep "${BUILD_RATE_LIMIT_BACKOFF_SECONDS}"
             continue
           fi
-          if [ "${CLOUD_BUILD_ATTEMPT}" -ge "${BUILD_MAX_ATTEMPTS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
-            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, on the one resubmit it gets (#3911)" >&2
+          if [ "${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS}" -lt "${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}" ] && grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS=$((CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS + 1))
+            echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}', a builder flake (#3911) (resubmit ${CLOUD_BUILD_FLIGHTCONTROL_RESUBMITS} of ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS}); submitting it again" >&2
+            rm -f "${CLOUD_BUILD_LOG}"
+            continue
+          fi
+          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
+          fi
+          if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then
+            echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on '${BUILD_FLIGHTCONTROL_ERROR}' again, after its ${BUILD_FLIGHTCONTROL_MAX_RESUBMITS} resubmit(s) (#3911)" >&2
           fi ;;
       esac
       rm -f "${CLOUD_BUILD_LOG}"

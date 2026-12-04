@@ -2,7 +2,9 @@
 
 :func:`decide` weighs one merged record and returns the outcome it has reached,
 with why, or None while it is in flight: ``verified_fixed`` (applied, healthy,
-and the audit's check no longer fires), ``still_broken`` (the health window
+and the audit's check no longer fires), ``verified_healthy`` (for ``risk:``
+kinds without a registered audit finding: applied and healthy through the
+window), ``still_broken`` (the health window
 failed, or the check still fires), ``applied_not_rechecked`` (applied, but the
 workload or the re-check could not be read, or the install's scope leaves the
 cluster out) and ``not_applied`` (not live by the kind's apply deadline).
@@ -21,6 +23,7 @@ import sqlite3
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
+import automation_rules
 import post_merge_check
 import post_merge_scope
 from post_merge_check import (
@@ -41,11 +44,12 @@ from post_merge_report import (
     STILL_BROKEN,
     UNREADABLE,
     VERIFIED_FIXED,
+    VERIFIED_HEALTHY,
 )
 
 logger = logging.getLogger("post_merge_check")
 
-OUTCOMES = (VERIFIED_FIXED, STILL_BROKEN, APPLIED_NOT_RECHECKED, NOT_APPLIED)
+OUTCOMES = (VERIFIED_FIXED, VERIFIED_HEALTHY, STILL_BROKEN, APPLIED_NOT_RECHECKED, NOT_APPLIED)
 #: How long after the merge the GitOps tool has to apply it, per kind of fix
 #: (design gke-labs/kube-agents#5054, "Settings per fix").
 APPLY_DEADLINE = {"no-pdb": timedelta(minutes=60)}
@@ -168,6 +172,8 @@ def decide(record: dict, now: datetime, recheck: post_merge_scope.Recheck,
         return None
     if record["health_result"] == HEALTH_FAILED:
         return STILL_BROKEN, f"{HEALTH}: {record['health_detail']}"
+    if automation_rules.is_risk_kind(record["kind"] or ""):
+        return VERIFIED_HEALTHY, f"{HEALTH}: applied and stayed healthy through the check"
     try:
         answer = recheck(record)
     except post_merge_scope.RecheckDeferred:

@@ -41,7 +41,7 @@ from typing import Any
 import yaml
 from devops_bench.tasks.schema import Task as DevopsBenchTask
 
-from kube_agents_bench import burst_reads, delegating_profile, idle_reply, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, stop_hook, worker_trajectory
+from kube_agents_bench import burst_reads, delegating_profile, idle_reply, inject_transport, planted_report, pushed_report, relayed_report, scope_exclude, scope_hold, session_cap, session_tools, stop_hook, worker_trajectory
 from kube_agents_bench.lane import REQUESTED_KEY as _REQUESTED_KEY
 from kube_agents_bench.lane import LaneSafeguardsError as _LaneSafeguardsError
 from kube_agents_bench.lane import declared_pull_requests as _lane_declared_pull_requests
@@ -79,8 +79,9 @@ __all__ = [
 #   (read by ``lane.py`` and by ``load_case``), ``suite``
 #   (``validated-capabilities``: the case runs on the validated-capabilities lane only; the
 #   lane and scripts/validate_bench_cases.py read the bare line from the task
-#   file), ``suite_part`` (which section of that lane, default 1)
-#   -- and ``task_version``, a
+#   file), ``suite_part`` (which section of that lane, default 1),
+#   ``requires_route`` (the inject door's front door the case needs:
+#   :data:`REQUIRES_ROUTE_KEY`) -- and ``task_version``, a
 #   case's own revision note that nothing reads. A new one is added here, in a
 #   pull request before any case a pull-request job grades uses it (the
 #   presubmit roster, or a lane list such as hack/eval/gitlab-cases.txt).
@@ -94,9 +95,17 @@ REPOSITORY_CASE_KEYS = frozenset(
         "domain", "fixtures", "owner", "expected_fail", "tool_calls_optional",
         "audit_streams", scope_exclude.KEY, scope_hold.KEY, "task_version", "writes_alone", "suite",
         "suite_part", delegating_profile.KEY,
-        _REQUESTED_KEY,
+        _REQUESTED_KEY, "requires_route",
     }
 )
+#: ``requires_route:``, the front door a case needs: ``session`` for a case
+#: whose mechanics need a session pod, ``platform`` for one the session door
+#: can't isolate. On an inject record whose door reports the other front door
+#: (inject_transport.ROUTE_ENTRY), the scorer sets every objective aside and
+#: the repetition is not graded on that door (#7741). Absent means the case
+#: runs and grades on either.
+REQUIRES_ROUTE_KEY = "requires_route"
+REQUIRED_ROUTES = frozenset({inject_transport.ROUTE_SESSION, inject_transport.ROUTE_PLATFORM})
 CASE_KEYS = DEVOPS_BENCH_CASE_KEYS | REPOSITORY_CASE_KEYS
 
 # A task that provisions nothing has no infra excuse for a missing record, so
@@ -146,7 +155,7 @@ TRACE_GRADABLE_CHECK_TYPES = frozenset({"tool_called"})
 WORKER_BLIND_CHECK_TYPES = frozenset({"worker_commands", "worker_agents", "worker_budget", "report_times_in_window"})
 TRANSPORT_BLIND_CHECK_TYPES = TRACE_GRADABLE_CHECK_TYPES | WORKER_BLIND_CHECK_TYPES
 # Entries the harness writes on the trajectory itself (``stop_hook.py``,
-# ``pushed_report.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
+# ``pushed_report.py``, ``relayed_report.py``, ``planted_report.py``, ``idle_reply.py``, ``worker_trajectory.py``, ``burst_reads.py``), not calls read off the door's trace, so a lossy
 # trace says nothing about them: a ``tool_called`` leaf naming only these is
 # graded on every record.
 HARNESS_WRITTEN_ENTRIES = frozenset(
@@ -160,9 +169,12 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         burst_reads.ENTRY,
         relayed_report.POSTED_ENTRY,
         relayed_report.REPLIES_ENTRY,
+        planted_report.PLANTED_ENTRY,
+        planted_report.REPLY_ENTRY,
         relayed_report.NO_SESSION_DOOR_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
+        inject_transport.ROUTE_ENTRY,
     }
 )
 _TOOL_CALLED_NAMES_KEY = "tool_names"
@@ -185,6 +197,9 @@ _TOOL_CALLED_ARGUMENTS_KEY = "arguments"
 # The compound type that negates its children ("none of these tools was
 # called"), which is how a safeguard against a forbidden call is written.
 _NEGATED_COMPOUND_TYPE = "none"
+# A verification_spec entry's role for a safeguard (devops-bench's spec); the
+# scorer uses this one rather than a copy.
+SAFEGUARD_ROLE = "safeguard"
 # The polarity of an entry's ``arguments`` leaves
 # (:attr:`CaseSpec.trace_argument_checks`).
 ARGUMENTS_POSITIVE = "positive"
@@ -237,6 +252,11 @@ class CaseSpec:
     path: Path
     """The task.yaml this was read from, for error messages."""
 
+    requires_route: str = ""
+    """``requires_route:`` (:data:`REQUIRES_ROUTE_KEY`): the front door the
+    case needs, ``session`` or ``platform``, or ``""`` when it runs on
+    either."""
+
     transport_blind_checks: frozenset[str] = frozenset()
     """The names of the ``verification_spec`` entries whose check subtree is
     made of leaves of a type in :data:`TRANSPORT_BLIND_CHECK_TYPES` and
@@ -253,6 +273,14 @@ class CaseSpec:
     ``tool_called`` in the ``router`` scope with no ``result`` pattern:
     blind only on an inject record whose door showed no tool-call trace (no
     ``a2a.activity`` marker), and graded in full on one that did."""
+
+    declared_safeguards: frozenset[str] = frozenset()
+    """The names of the ``verification_spec`` entries this task file declares
+    with ``role: safeguard``. Entries the inject lane appends to every case's
+    copy (``hack/eval/inject-lane-safeguards.yaml``, the ``github_writes``
+    one) are not here: they are the lane's, not the case's. When the lane
+    sets aside every one of these, the repetition is not graded rather than
+    passing on its objectives alone (``scoring._inject_lane_view``)."""
 
     negated_trace_blind_checks: frozenset[str] = frozenset()
     """The entries in ``trace_blind_checks`` whose every leaf sits under an
@@ -317,6 +345,19 @@ class CaseSpec:
     call to a named tool, the scorer sets aside a positive entry that
     failed, a negated one that passed, and a mixed one that passed or failed (an error stays, for rung 2)
     (``scoring._inject_lane_view``)."""
+
+    session_only_checks: frozenset[str] = frozenset()
+    """The entries that can fire on nothing but a session or profile pod's
+    call: a lone router-scope ``tool_called``, or a ``none`` whose every
+    leaf is one, naming only tools no Hermes record carries
+    (``session_tools.SESSION_ONLY_TOOL_NAMES``). On an inject record whose
+    trace holds no call the worker adapter published -- the turn the trace
+    shows ran on Hermes -- such an entry is set aside rather than graded, so
+    a ``none`` over tools that could not have been called does not pass
+    (``scoring._inject_lane_view``). A ``none`` that failed stays graded:
+    it saw the call. A leaf like these nested in an
+    ``any`` or ``all`` is left as it grades: a case may use one as a
+    switch beside a check that still grades the answer."""
 
     worker_calls_checks: frozenset[str] = frozenset()
     """The entries in ``worker_blind_checks`` whose every leaf is a
@@ -559,6 +600,43 @@ def _trace_argument_checks(spec: Any) -> tuple[tuple[str, frozenset[str], str], 
     return tuple(out)
 
 
+def _session_only_leaf(leaf: Any) -> bool:
+    """Whether a leaf is a router-scope ``tool_called`` naming only
+    session-only tools (:attr:`CaseSpec.session_only_checks`). Not the
+    ``all`` scope: it reads the workers' tagged calls too, which the scorer's
+    test for a session pod's call does not look at."""
+    if not isinstance(leaf, dict) or str(leaf.get("type") or "") not in TRACE_GRADABLE_CHECK_TYPES:
+        return False
+    scope = leaf.get(_TOOL_CALLED_SCOPE_KEY) or _TOOL_CALLED_ROUTER_SCOPE
+    names = leaf.get(_TOOL_CALLED_NAMES_KEY)
+    return (
+        scope == _TOOL_CALLED_ROUTER_SCOPE
+        and isinstance(names, list)
+        and bool(names)
+        and {str(n) for n in names} <= session_tools.SESSION_ONLY_TOOL_NAMES
+    )
+
+
+def _session_only_checks(spec: Any) -> frozenset[str]:
+    """The entries in :attr:`CaseSpec.session_only_checks`, by name. An
+    entry without a ``name`` can't be matched to its report line and is
+    left out, as in :func:`_transport_blind_checks`."""
+    if not isinstance(spec, list):
+        return frozenset()
+    out: set[str] = set()
+    for entry in spec:
+        if not isinstance(entry, dict) or entry.get("name") is None:
+            continue
+        check = entry.get("check")
+        if _session_only_leaf(check):
+            out.add(str(entry["name"]))
+        elif isinstance(check, dict) and check.get("type") == _NEGATED_COMPOUND_TYPE:
+            leaves = _leaves(check.get("checks"))
+            if leaves and all(_session_only_leaf(leaf) for leaf in leaves):
+                out.add(str(entry["name"]))
+    return frozenset(out)
+
+
 def _coerce_bool(value: Any, *, field: str, path: Path) -> bool:
     """YAML's bool, and nothing looser.
 
@@ -648,6 +726,13 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         raise CaseSpecError(str(exc)) from exc
 
     expected_fail = _coerce_bool(expected_fail_raw, field="expected_fail", path=path)
+    requires_route_raw = doc.get(REQUIRES_ROUTE_KEY)
+    if REQUIRES_ROUTE_KEY in doc and (not isinstance(requires_route_raw, str) or requires_route_raw not in REQUIRED_ROUTES):
+        raise CaseSpecError(
+            f"{path}: '{REQUIRES_ROUTE_KEY}:' {requires_route_raw!r} is not one of "
+            f"{', '.join(sorted(REQUIRED_ROUTES))}"
+        )
+    requires_route = requires_route_raw or ""
     tool_calls_optional = _coerce_bool(
         doc.get("tool_calls_optional", False), field="tool_calls_optional", path=path
     )
@@ -667,7 +752,13 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         domain=domain,
         deployer=deployer,
         declares_verification_spec=declares_spec,
+        declared_safeguards=frozenset(
+            str(e["name"])
+            for e in (spec if isinstance(spec, list) else [])
+            if isinstance(e, dict) and e.get("name") is not None and e.get("role") == SAFEGUARD_ROLE
+        ),
         expected_fail=expected_fail,
+        requires_route=requires_route,
         path=path,
         transport_blind_checks=trace_blind | worker_blind,
         trace_blind_checks=trace_blind,
@@ -676,6 +767,7 @@ def load_case(task_yaml: str | Path) -> CaseSpec:
         worker_router_checks=worker_router,
         worker_untraced_checks=worker_untraced,
         trace_argument_checks=_trace_argument_checks(spec),
+        session_only_checks=_session_only_checks(spec),
         worker_calls_checks=_worker_calls_checks(spec, worker_blind),
         tool_calls_optional=tool_calls_optional,
         requested_pull_requests=max(_lane_requested_pull_requests(spec), declared),

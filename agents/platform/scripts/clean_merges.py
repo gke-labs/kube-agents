@@ -5,8 +5,9 @@ row per fix pull request in Session KV's ``post_merge_records`` table. This
 module only reads that table; the writers own its schema. A merge is clean
 when all of these hold for its row:
 
-- ``outcome`` is ``verified_fixed``: the check saw the fix applied, the
-  workload healthy and the finding gone;
+- ``outcome`` is ``verified_fixed`` for recipe kinds (applied, healthy, and the
+  finding gone) or ``verified_healthy`` for ``risk:`` kinds (applied and healthy
+  through the check window);
 - ``human_edited`` is ``0``: no commit but the agent's and no change request
   before the merge. A row that has not recorded it yet does not count;
 - ``reverted_at`` is empty, or more than :data:`REVERT_WINDOW` after
@@ -46,6 +47,8 @@ import repo_ref
 
 RECORDS_TABLE = "post_merge_records"
 VERIFIED_FIXED = "verified_fixed"
+VERIFIED_HEALTHY = "verified_healthy"
+RISK_KIND_PREFIX = "risk:"
 REVERT_WINDOW = timedelta(days=7)
 CLEAN_MERGES_NEEDED = 5
 DAYS_NEEDED = 2
@@ -96,7 +99,12 @@ def _parse_time(value: Any) -> datetime | None:
 
 def is_clean(row: dict[str, Any], now: datetime) -> bool:
     """Whether one record is a clean merge at ``now``."""
-    if row.get("outcome") != VERIFIED_FIXED:
+    kind = row.get("kind")
+    outcome = row.get("outcome")
+    if isinstance(kind, str) and kind.startswith(RISK_KIND_PREFIX):
+        if outcome != VERIFIED_HEALTHY:
+            return False
+    elif outcome != VERIFIED_FIXED:
         return False
     if row.get("human_edited") not in (0, "0", False):
         return False

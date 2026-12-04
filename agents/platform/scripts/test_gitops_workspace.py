@@ -1099,6 +1099,20 @@ class TestReadersIgnoreWorkerSources(WorkspaceTestCase):
             run.assert_not_called()
         self.assertIsInstance(caught.exception.__cause__, PermissionError)
 
+    def test_the_operators_unusable_marker_on_the_mount_is_refused_not_read_as_no_forge(self):
+        # A profile worker mounts the operator's copy of the state, where a
+        # managed_repos value the operator can't use is replaced by this text
+        # (profileWorkerUnusableRepos in k8s-operator's agentprofile_pool.go).
+        # The reader refuses it as it refuses the source's value on a
+        # platform pod, never reading it as no forge.
+        (self.mount / "managed_repos").write_text(
+            "unusable: the operator could not copy this list from the gitops-state ConfigMap", encoding="utf-8")
+        self.assertTrue(gitops_workspace.managed_repos_registered())
+        with patch.dict(sys.modules, {"github_token_refresh": self.cwd_origin}):
+            with self.assertRaises(RuntimeError) as caught:
+                gitops_workspace.resolve_repo()
+        self.assertIn("cannot use", str(caught.exception))
+
     def test_a_registered_entry_this_image_cannot_use_is_not_called_unregistered(self):
         (self.mount / "managed_repos").write_text(
             json.dumps([{"type": "gogs", "url": "https://gogs.example.com/acme/fleet"}]), encoding="utf-8")

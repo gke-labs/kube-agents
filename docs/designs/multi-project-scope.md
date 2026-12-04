@@ -173,6 +173,16 @@ Rules:
   `custom` role set to exclude the management cluster by that variable; a scope that silently
   ended the exclusion would recreate the one profile they were told to prevent. The places that
   name the variable as the opt-out (§8) change with it.
+- **A declared Shared VPC host is a Compute-only target for the networking audit.** Decided
+  2026-11-30 (#2587). The `fleet_scope` tool hands each `sharedVpcHosts` entry that is not
+  swept, unread or excluded to the collectors as `--scope-network-hosts`, beside a sweep only.
+  The networking audit runs its project-level checks there on Compute reads, so the host's
+  firewall rules meet the service projects' instances, with the `roles/compute.viewer` the
+  host already holds; its cluster check is not applicable there, and its subnets are
+  swept against the use of the service projects in the sweep: one attached but outside it, or
+  unread, makes the count a floor that the subnet's `limitations` names, not a clean verdict. A run narrowed to one project reads no host. The stockout collector counts the hosts in the declared scope when it splits a shared reservation's consumers (#2588); the other collectors accept the flag and ignore it. A cluster on a host the
+  scope does not declare gets a `limitations` line naming the host, and nothing reads the host:
+  reading outside the declaration is what the boundary forbids.
 - **`exclude.clusters` bounds fleet answers and the per-cluster audits, not only the roster.** Decided 2026-10-15
   (#3081). An excluded cluster gets no Cluster Agent. The platform MCP server's `fleet_scope` tool
   lists it under `excluded_clusters` and hands the collectors `--scope-exclude-clusters`, which
@@ -453,7 +463,8 @@ follow the selector type:
   too, and a Shared VPC host not otherwise in scope with `roles/compute.viewer` alone, even when an
   exclude entry names them, because the reconcile's lookups read them (`compute.projects.get` in
   the host; `resourcemanager.projects.get` and `.list` in the scoping project, which both managing
-  roles carry) and an unbound one would read `denied` every tick and freeze the selector; the plan
+  roles carry) and an unbound one would read `denied` every tick and freeze the selector (the
+  networking audit also reads a host's Compute objects with that role); the plan
   is refused when the intersection lacks `roles/compute.viewer` beside a host. A read that fails
   fails the plan, with the selector and the API's answer in the error, before anything is applied,
   which is why the installer runs no preflight for the selectors' reads: a container's failure
@@ -470,8 +481,8 @@ follow the selector type:
 `scope_roles` is a fixed allowlist of read roles intersected with `project_roles`, never
 `project_roles` itself, and it is what every grant outside the host project carries, whether the
 project was named or reached through a container. The allowlist is `container.clusterViewer`,
-`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer` and
-`iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
+`container.viewer`, `compute.viewer`, `monitoring.viewer`, `logging.viewer`, `gkehub.viewer`,
+`recommender.viewer` and `iam.securityReviewer`: the read roles in the list the composition binds, `local.read_only_roles`
 in `terraform/examples/full-install/main.tf`, which the module default (`variable "project_roles"`
 in `terraform/modules/kube-agents-iam/variables.tf`) mirrors. The intersection matters on the
 `custom` permission set, where the operator names `project_roles` outright: a list that carries

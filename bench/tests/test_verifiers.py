@@ -70,6 +70,7 @@ from kube_agents_bench.verifiers import (
     LedgerIssueContainsVerifier,
     PullRequestOpenedVerifier,
     ReplayCardVerifier,
+    ReplyChatVerifier,
     ReplyIsSilentVerifier,
     ReportContainsVerifier,
     ToolCalledVerifier,
@@ -3153,6 +3154,88 @@ def test_an_attempted_forbidden_call_still_counts_without_require_success():
     assert v.verify(5.0).status == "pass"  # the attempt is visible...
     res = VerifierAgent().run_entry(_safeguard_entry(), timeout_sec=10.0)
     assert res.status == "fail"  # ...so the none-wrapped safeguard trips
+
+
+# An inject record's task marker, and a skill-file path and skill patterns of
+# the shape session-crashloop-question-loads-a-skill's leaves use. Made up for
+# these tests.
+_INJECT_TASK = {"name": "inject.task", "args": {"taskId": "task-1"}, "result": None, "status": "completed"}
+_SKILL_FILE = "/home/node/.claude/skills/pod-crashloop-oom/SKILL.md"
+_SKILL_FILE_PATTERN = r"(?i).*(/\.claude(/.*)?|/skills/.*|skill\.md)"
+_SKILL_NAME_PATTERN = r".*(gke-[a-z-]+|pod-crashloop-oom).*"
+
+
+def _calls_under(trajectory, **leaf):
+    transcript.set("done", trajectory)
+    try:
+        return ToolCalledVerifier(type="tool_called", **leaf).verify(5.0)
+    finally:
+        transcript.clear()
+
+
+def test_tool_called_reads_a_session_pod_call_under_either_harness_s_name():
+    """A leaf naming Claude Code's tool grades core-agent's call to the same
+    tool on an inject record, its arguments re-keyed, and the reverse."""
+    core_agent = [
+        _INJECT_TASK,
+        {"name": "load_skill", "args": {"name": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "bash", "args": {"command": "kubectl get pods -n seeded-debug"}, "status": "completed"},
+        {"name": "read_file", "args": {"path": _SKILL_FILE}, "status": "completed"},
+    ]
+    for key in ("skill", "command"):
+        assert _calls_under(core_agent, tool_names=["Skill"], arguments={key: _SKILL_NAME_PATTERN}).status == "pass", key
+    assert _calls_under(core_agent, tool_names=["Bash"], arguments={"command": r"(?s).*\bkubectl\s.*"}).status == "pass"
+    assert _calls_under(core_agent, tool_names=["Read"], arguments={"file_path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A pattern that rules the call out still does.
+    assert _calls_under(core_agent, tool_names=["Skill"], arguments={"skill": "gke-.*"}).status == "fail"
+    claude_code = [
+        _INJECT_TASK,
+        {"name": "Skill", "args": {"command": "pod-crashloop-oom"}, "status": "completed"},
+        {"name": "Read", "args": {"file_path": _SKILL_FILE}, "status": "completed"},
+    ]
+    assert _calls_under(claude_code, tool_names=["load_skill"], arguments={"name": _SKILL_NAME_PATTERN}).status == "pass"
+    assert _calls_under(claude_code, tool_names=["read_file"], arguments={"path": _SKILL_FILE_PATTERN}).status == "pass"
+    # A leaf listing both spellings counts each call once.
+    both = _calls_under(core_agent + claude_code[1:], tool_names=["Skill", "load_skill"])
+    assert both.raw == {"matching_calls": 2}
+
+
+def test_tool_called_reads_a_hermes_call_as_named():
+    """Hermes's read_file is keyed like core-agent's. A call the bridge
+    labelled, an api-transport record's call and a worker's tagged call are
+    never read as Claude Code's Read, so a skill-files safeguard does not
+    fire on the platform agent reading its own skills."""
+    hermes_read = {"name": "read_file", "args": {"path": "/opt/data/skills/gke-x/SKILL.md"}, "status": "completed"}
+    leaf = {"tool_names": ["Read"], "arguments": {"file_path": _SKILL_FILE_PATTERN}}
+    labelled = [_INJECT_TASK, {**hermes_read, "origin": "hermes-bridge"}]
+    assert _calls_under(labelled, **leaf).status == "fail"
+    assert _calls_under([hermes_read], **leaf).status == "fail", "an api-transport record is hermes's"
+    tagged = [_INJECT_TASK, {**hermes_read, "agent": "platform"}]
+    assert _calls_under(tagged, scope="all", **leaf).status == "fail"
+    # The same call unlabelled on an inject record is the worker adapter's.
+    assert _calls_under([_INJECT_TASK, hermes_read], **leaf).status == "pass"
+
+
+def test_session_tools_names_only_core_agent_tools_the_grant_table_knows():
+    """The core-agent names are copied from its builtins and ADK's skill
+    toolset; toolgrant.go classifies every builtin the pinned core-agent
+    has and lists the skill tools, so a rename there fails here."""
+    from kube_agents_bench import session_tools
+
+    table = (Path(__file__).resolve().parents[2] / "a2a" / "lib" / "persona" / "toolgrant" / "toolgrant.go").read_text(
+        encoding="utf-8"
+    )
+    core_agent = {session_tools.counterpart(name) for name in ("Bash", "Skill", "Read", "Glob", "Grep")}
+    for name in sorted(core_agent | session_tools.CORE_AGENT_ONLY_READ_NAMES):
+        assert f'"{name}"' in table, name
+
+
+def test_tool_called_drops_an_argument_with_no_counterpart():
+    """Claude Code's Grep filters by ``glob``; core-agent's grep has no such
+    argument, so a pattern on it rules core-agent's call out."""
+    core_agent = [_INJECT_TASK, {"name": "grep", "args": {"pattern": "x", "path": "/home/node"}, "status": "completed"}]
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"glob": ".*"}).status == "fail"
+    assert _calls_under(core_agent, tool_names=["Grep"], arguments={"path": "/home/node"}).status == "pass"
 
 
 def test_tool_called_arguments_count_only_the_calls_shaped_so():
@@ -15274,3 +15357,96 @@ def test_report_contains_expands_model_placeholder_from_runner_env(monkeypatch):
     monkeypatch.setenv("MODEL_DEFAULT_NAME", "publishers/google/models/gemini-2.5-pro")
     _stash("I am running on Gemini 2.5 Pro.")
     assert check.verify(timeout_sec=5.0).success
+
+
+# ------------------------------------------------------------ reply_chat
+
+_CHAT = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "payments-api is crash-looping on its 64Mi limit.",
+    "choices": [{"text": "raise the limit to 256Mi", "next": True}],
+}
+_OFFER = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "Two pools can be drained first.",
+    "choices": [{"text": "pool-a", "primary": True}, {"text": "pool-b"}],
+}
+
+
+def _chat(answer_chat):
+    transcript.set("ok", _TRAJECTORY, answer_chat=answer_chat)
+
+
+def test_reply_chat_passes_on_a_headline_and_one_next_step():
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", headline=True, next_step=True).verify(5.0)
+    assert res.success, res.reason
+
+
+def test_reply_chat_fails_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "text alone" in res.reason
+
+
+def test_reply_chat_counts_next_steps_and_options_apart():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2).verify(5.0).success
+    res = ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0)
+    assert not res.success and "0 next-step" in res.reason
+    _chat(_CHAT)
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason
+    two_steps = dict(_CHAT, choices=[{"text": "a", "next": True}, {"text": "b", "next": True}])
+    _chat(two_steps)
+    assert not ReplyChatVerifier(type="reply_chat", next_step=True).verify(5.0).success
+
+
+def test_reply_chat_fails_a_message_with_no_headline():
+    _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+    # chatmsg accepts a headline of spaces; it is no headline a user reads.
+    _chat({"schema": "kube-agents.chat/v1", "headline": "   "})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+
+
+def test_reply_chat_errors_when_the_run_could_not_say():
+    _chat(None)
+    res = ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0)
+    assert not res.success and res.status == "error"
+    transcript.clear()
+    assert ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).status == "error"
+
+
+def test_reply_chat_needs_a_check():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat")
+
+
+def test_reply_chat_max_option_words_reads_options_not_the_next_step():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
+    _chat(dict(_OFFER, choices=[{"text": "drain pool-a first tonight"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    sentence = "drain pool-a first because it carries the least traffic tonight"
+    _chat(dict(_OFFER, choices=[{"text": sentence}, {"text": "pool-b"}]))
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0)
+    assert not res.success and "1 option label(s) run past 4 words" in res.reason
+    # A next step is a button's action, not an option; its length is not read.
+    _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
+
+
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+    _chat(None)
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"

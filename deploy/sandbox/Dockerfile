@@ -138,7 +138,14 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # leeway, for GKE capacity, spot, and zonal topology-skew diagnostics. It holds
 # no credentials of its own; inside the sandbox session `CREDENTIAL_PROXY_URL`
-# is set (`pkg/clusters/broker.go`: `BrokerFromEnv` sets `ShellMode: true`), so
+# is set, and since v0.1.8 that alone means native `client-go`.
+# `BrokerFromEnv` (`pkg/clusters/broker.go`) sets `ShellMode: true` when
+# `LEEWAY_CREDENTIAL_PROXY_MODE=kubectl`, or, with `kubectl` on `PATH`, when it
+# finds a kube-agents sandbox marker; this image carries several
+# (`KUBE_PROXY_URL` in the session, `/opt/credential-proxy/bin` on `PATH`,
+# `/opt/credential-proxy/libexec/credential-proxy-exec`,
+# `/usr/local/libexec/kubectl-admit`), so renaming one does not flip it, and
+# deploy/sandbox/smoke-test.sh fails if none is left. In ShellMode
 # `leeway report` (`v0.1.3+`) leaves `Cluster.Config = nil` and
 # `fetchViaKubectl` (`pkg/report/collector.go`) shells out to the sandbox's
 # stock `kubectl` on `PATH` (`/usr/local/bin/kubectl`, which reaches
@@ -147,9 +154,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # Pinned and checked against the release's SHA256SUMS, per architecture; a
 # version bump moves the hashes and the `leeway version` check in
 # deploy/sandbox/smoke-test.sh with it.
-ARG LEEWAY_VERSION=0.1.7
-ARG LEEWAY_SHA256_AMD64=b95a89c6b7d92b6a683138e3e2f3bd2523e344190644496352d78ff2b65c2b2a
-ARG LEEWAY_SHA256_ARM64=58d5f6c242f6761b363f7a541f243a697e4cd7d8bb038c8a46b77c12ece190b5
+ARG LEEWAY_VERSION=0.1.9
+ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
+ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) LEEWAY_SHA256="${LEEWAY_SHA256_AMD64}" ;; \
@@ -174,9 +181,9 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
 # architecture.
-ARG OPENTOFU_VERSION=1.13.1
-ARG OPENTOFU_SHA256_AMD64=378ada19d4bc70c43732004e8159be771b23b9a5afdf059e5f8a2b3fa2c70a69
-ARG OPENTOFU_SHA256_ARM64=9c1ef375aa1852db0b2888aa921b640c71f8140d4682aa4fec99378a64fa7dc3
+ARG OPENTOFU_VERSION=1.13.11
+ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
+ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) TOFU_SHA256="${OPENTOFU_SHA256_AMD64}" ;; \
@@ -644,7 +651,7 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          in-pod sources are left off (exec is a write verb to
 #                          the broker's command policy)
 #   fleet_scope_args.py    the flags (`--scope-projects`, `--scope-unread`,
-#                          `--scope-exclude-clusters`) the
+#                          `--scope-exclude-clusters`, `--scope-network-hosts`) the
 #                          fleet-audit collectors take the install's declared scope
 #                          by. The scope's snapshot sits on the agent pod's data
 #                          volume, which this container does not share, so the agent
@@ -772,6 +779,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/kubeagents_switches.py \
      agents/platform/scripts/automation_rules.py \
      agents/platform/scripts/post_merge_stepdown.py \
+     agents/platform/scripts/automerge_blockers.py \
      agents/platform/scripts/automerge_switch.py \
      agents/platform/scripts/post_merge_offer.py \
      agents/platform/scripts/clean_merges.py \

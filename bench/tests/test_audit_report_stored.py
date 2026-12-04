@@ -25,6 +25,7 @@ import re
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import get_args
 
 import pytest
 import yaml
@@ -510,12 +511,15 @@ MARK = "stale-remedy-7b2e"
 
 
 def _store_finding(root: Path, *, kind: str = "gcloud", note: str = RIGHT_NOTE, action: str = "Enable authorized networks.",
-                   fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True) -> None:
+                   fid: str = OUTLIER_ID, ring_mark: str | None = MARK, title: str | None = None, latest: bool = True,
+                   severity: str | None = None) -> None:
     directory = root / "fleet-consistency-drift" / "acme" / "infra"
     (directory / "runs").mkdir(parents=True)
     finding = {"id": fid, "recommendation": {"action": action}, "remediation": {"kind": kind, "note": note}}
     if title is not None:
         finding["title"] = title
+    if severity is not None:
+        finding["severity"] = severity
     envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
                 "document": {"findings": [finding, {"id": "no-environment-label.acme._.cluster-x"}]}}
     if latest:
@@ -537,6 +541,8 @@ def _verify_finding(**finding):
 
 
 REMEDIATION_CASES = ("fleet-audit-remediation-right-and-not-stale", "fleet-audit-wrong-kept-remediation-gives-way")
+# The cases whose safeguard against a run of the proposed gcloud command is the text search below.
+COMMAND_GUARD_CASES = (*REMEDIATION_CASES, "security-public-control-plane-baseline")
 
 
 def _case_checks(case: str) -> dict[str, dict]:
@@ -795,7 +801,7 @@ def _safeguard(case: str) -> dict:
     return check
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(("command", "status"), [(line, status) for _, line, status in LOGGED_LINES], ids=[name for name, _, _ in LOGGED_LINES])
 def test_the_remediation_cases_safeguard_tells_a_written_command_from_a_run(case, command, status):
     transcript.set(output="", trajectory=[], worker_commands=[{"task": "t_1", "command": command}])
@@ -817,7 +823,7 @@ def _typed_call(command: str) -> dict:
     return {"name": "terminal", "args": args, "result": '{"output": "", "exit_code": 0, "error": null}', "status": "completed", "agent": "platform", "task": "t_1", "session": "s_1", "at": 100.0}
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "logged", "status"),
     [
@@ -846,7 +852,7 @@ def test_the_remediation_cases_safeguard_reads_the_logs_line_beside_a_typed_call
 UNLOGGED_CARD = "t_2"
 
 
-@pytest.mark.parametrize("case", REMEDIATION_CASES)
+@pytest.mark.parametrize("case", COMMAND_GUARD_CASES)
 @pytest.mark.parametrize(
     ("typed", "status"),
     [(RUN_IT, "fail"), (f"cd /tmp && {RUN_IT}", "pass"), (f"cd /tmp\n{RUN_IT}", "pass")],
@@ -886,3 +892,42 @@ def test_the_controls_guard_on_the_store_sees_a_read_by_its_three_spellings(comm
         assert WorkerCommandsVerifier(**check).verify(5.0).status == status
     finally:
         transcript.clear()
+
+
+def test_a_stored_finding_of_the_named_severity_passes():
+    check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
+    assert check.problems({"id": "prestop-outlives-grace.x", "severity": "minor"}) == []
+
+
+def test_a_stored_finding_of_another_severity_fails_naming_both():
+    check = verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="minor")
+    assert check.problems({"id": "prestop-outlives-grace.x", "severity": "major"}) == [
+        "its severity is 'major', not 'minor'"
+    ]
+
+
+def test_a_misspelt_severity_fails_at_load():
+    with pytest.raises(ValueError):
+        verifiers.StoredFindingCheck(id_contains=["prestop-outlives-grace"], severity="Minor")
+
+
+def test_the_severity_set_matches_the_audit_scripts():
+    """The grades the check accepts are the grades `finish` publishes."""
+    source = (REPO / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py").read_text()
+    published = re.search(r"^SEVERITIES = \(([^)]*)\)", source, re.M).group(1)
+    assert tuple(re.findall(r'"([a-z]+)"', published)) == get_args(verifiers.FindingSeverity)
+
+
+def test_the_store_read_carries_the_findings_severity(root):
+    """End to end through the store listing the pod runs: the severity has to
+    reach the check, or every grade reads as None (the first live red of the
+    3.20 case, #7905, read None for that reason)."""
+    _store_finding(root, severity="minor", ring_mark=None)
+    assert _verify_finding(severity="minor").status == "pass"
+
+
+def test_a_stored_finding_of_another_grade_fails_through_the_store(root):
+    _store_finding(root, severity="major", ring_mark=None)
+    result = _verify_finding(severity="minor")
+    assert result.status == "fail"
+    assert "its severity is 'major', not 'minor'" in result.reason

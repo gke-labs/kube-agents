@@ -98,6 +98,7 @@ PROPOSAL_OPENED_AT_MAX_CHARS = 64
 # derived from that id here, never taken from the caller. Both this and the
 # pr_opened plugin read the kinds from fix_recipes/registry.py.
 POST_MERGE_KINDS = tuple(sorted(fix_recipes_registry.kinds()))
+POST_MERGE_RISK_PENDING_KIND = "risk:pending"
 POST_MERGE_FIELD_MAX_CHARS = 256
 # The upward compression walk `_session_origin` takes, as
 # deploy/docker/patches/kanban_event_routing.py `_compression_ancestors` takes it.
@@ -563,9 +564,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID, teamsConversationID); a key for another backend is
-# refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:"}
+# slackConversationID, teamsConversationID, and the eval inject door's
+# injectConversationKey); a key for another backend is refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:", "inject": "inject:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -601,6 +602,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -2149,16 +2153,33 @@ def init_db() -> None:
                     followup_state  TEXT,
                     followup_attempts INTEGER,
                     followup_detail TEXT,
-                    changed_paths   TEXT
+                    changed_paths   TEXT,
+                    risk_level      TEXT,
+                    reason_codes    TEXT
                 )
                 """
             )
-            # `changed_paths` arrived after the table did: the files a merged fix
-            # changed, read from its diff once by `post_merge_check.py health`
-            # and kept, since a merged pull request's files never change.
-            if "changed_paths" not in {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}:
+            # Columns added after the initial table: `changed_paths` (files changed
+            # by a merged fix), `risk_level`, and `reason_codes` (broker-verified
+            # classification metadata populated on merge for risk-gated proposals).
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            existing_pm_cols = {row[1] for row in conn.execute("PRAGMA table_info(post_merge_records)")}
+            if "changed_paths" not in existing_pm_cols:
                 try:
                     conn.execute("ALTER TABLE post_merge_records ADD COLUMN changed_paths TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "risk_level" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN risk_level TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "reason_codes" not in existing_pm_cols:
+                try:
+                    conn.execute("ALTER TABLE post_merge_records ADD COLUMN reason_codes TEXT")
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
@@ -3036,9 +3057,10 @@ CHAT_PLATFORMS = ("google_chat", "slack", "teams")
 # (`chat_notify.routes`); no config file or environment signal enables them
 # here. Teams on the Hermes path has its own cron delivery (`deliver: teams`)
 # and was never a destination of these callers; the gateway's Teams backend
-# (the operator's A2A_TEAMS_BACKEND switch) is, through its chat.notify route,
-# so an install moves to it only with that switch, never on an upgrade. The
-# twin in chat_platforms.py carries the same tuple.
+# is, through its chat.notify route. The gateway serves Teams unless
+# spec.integration.teams.backend is "hermes", or the CR names no backend and
+# the operator runs with A2A_TEAMS_BACKEND=false.
+# The twin in chat_platforms.py carries the same tuple.
 ROUTE_ONLY_PLATFORMS = ("teams",)
 
 # Per-platform environment signals, consulted only when no config file settles
@@ -9138,22 +9160,39 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
     if sent_number is not None and sent_number != number:
         raise HTTPException(status_code=400, detail="number must match the pull request url")
     finding_id = _bounded_text(request_data, "finding_id")
-    kind = finding_id.split(".", 1)[0]
-    if kind not in POST_MERGE_KINDS:
-        raise HTTPException(
-            status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
-        )
-    cluster = _bounded_text(request_data, "cluster")
-    workload = _bounded_text(request_data, "object")
-    if not cluster or not workload:
-        raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+    track_risk = not finding_id and request_data.get("track_risk") is True
+    if track_risk:
+        # Never trust opener-supplied kind, risk_level, reason_codes, cluster,
+        # object, or environment: post_merge_check populates them on merge from
+        # broker-verified `proposal-classify-risk`.
+        kind = POST_MERGE_RISK_PENDING_KIND
+        cluster = ""
+        workload = ""
+        project = ""
+        location = ""
+        namespace = ""
+        environment = None
+    else:
+        kind = finding_id.split(".", 1)[0]
+        if kind not in POST_MERGE_KINDS:
+            raise HTTPException(
+                status_code=400, detail=f"finding_id must name a finding of one of {list(POST_MERGE_KINDS)}"
+            )
+        cluster = _bounded_text(request_data, "cluster")
+        workload = _bounded_text(request_data, "object")
+        if not cluster or not workload:
+            raise HTTPException(status_code=400, detail="cluster and object must name the workload the fix is for")
+        project, location = _cluster_coordinates(cluster)
+        namespace = _bounded_text(request_data, "namespace")
+        # NULL when not sent, so post_merge_environment.py can tell "not read
+        # yet" from a cluster read and found unlabelled, which it stores as "".
+        environment = _bounded_text(request_data, "environment") or None
     origin, platform = _origin_fields(request_data)
     opened_at = request_data.get("opened_at") or datetime.now(timezone.utc).isoformat()
     if not isinstance(opened_at, str) or len(opened_at) > PROPOSAL_OPENED_AT_MAX_CHARS:
         raise HTTPException(
             status_code=400, detail=f"opened_at must be a string of at most {PROPOSAL_OPENED_AT_MAX_CHARS} characters"
         )
-    project, location = _cluster_coordinates(cluster)
     row = (
         url.strip(),
         repository,
@@ -9163,11 +9202,9 @@ def post_post_merge_record(request_data: Dict[str, Any]) -> Dict[str, bool]:
         project,
         location,
         cluster,
-        _bounded_text(request_data, "namespace"),
+        namespace,
         workload,
-        # NULL when not sent, so post_merge_environment.py can tell "not read
-        # yet" from a cluster read and found unlabelled, which it stores as "".
-        _bounded_text(request_data, "environment") or None,
+        environment,
         origin,
         platform,
         opened_at,
@@ -10933,10 +10970,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]

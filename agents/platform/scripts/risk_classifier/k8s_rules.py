@@ -81,6 +81,7 @@ SYSTEM_NAMESPACES = frozenset(
 ENV_LABEL_KEYS = ("kube-agents/environment", "environment", "env", "stage", "tier")
 PRODUCTION_VALUES = frozenset({"prod", "production", "prd", "live"})
 PRODUCTION_PATH_VALUES = frozenset({"prod", "production", "prd"})
+UNKNOWN_RENDERED_NAMESPACE = "kubeagents-unknown-namespace"
 
 CLUSTER_SCOPED_KINDS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -5640,15 +5641,25 @@ def evaluate_resource(
             )
         return _finalize()
 
-    # 3. Missing namespace on a known namespaced resource -> record `unknown` floor and
-    # CONTINUE evaluating security/posture rules so omitting `metadata.namespace` on a
-    # privileged/hostPath Pod or RBAC RoleBinding can never downgrade CRITICAL -> UNKNOWN.
-    if not is_cluster_scoped and not ref.namespace and ref.kind != "TokenRequest":
+    # 3. Missing or unknown rendered namespace on a known namespaced resource -> record `unknown`
+    # floor and CONTINUE evaluating security/posture rules so omitting `metadata.namespace` or
+    # interpolating an unknown `.Release.Namespace` on a privileged/hostPath Pod or RBAC
+    # RoleBinding can never downgrade CRITICAL -> UNKNOWN.
+    if (
+        not is_cluster_scoped
+        and (not ref.namespace or ref.namespace == UNKNOWN_RENDERED_NAMESPACE)
+        and ref.kind != "TokenRequest"
+    ):
+        is_unknown_sentinel = ref.namespace == UNKNOWN_RENDERED_NAMESPACE
         ev.add(
-            "MISSING_NAMESPACE",
+            "UNKNOWN_NAMESPACE" if is_unknown_sentinel else "MISSING_NAMESPACE",
             DIM_BLAST_RADIUS,
             RISK_UNKNOWN if action != ACTION_DELETE else RISK_HIGH,
-            f"namespaced resource {ref.gvk_label()} {ref.name!r} omits metadata.namespace",
+            (
+                f"namespaced resource {ref.gvk_label()} {ref.name!r} targets unknown release namespace"
+                if is_unknown_sentinel
+                else f"namespaced resource {ref.gvk_label()} {ref.name!r} omits metadata.namespace"
+            ),
             blast=BLAST_UNKNOWN,
             revert=REVERT_UNKNOWN,
             disrupt=DISRUPT_DESTRUCTIVE if action == ACTION_DELETE else DISRUPT_UNKNOWN,

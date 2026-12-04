@@ -45,6 +45,7 @@ from post_merge_check import (
 logger = logging.getLogger("post_merge_check")
 
 VERIFIED_FIXED = "verified_fixed"
+VERIFIED_HEALTHY = "verified_healthy"
 STILL_BROKEN = "still_broken"
 APPLIED_NOT_RECHECKED = "applied_not_rechecked"
 NOT_APPLIED = "not_applied"
@@ -113,6 +114,13 @@ def comment_text(record: dict) -> str:
     elif outcome == VERIFIED_FIXED:
         line = (f"**Verified fixed.** kube-agents checked this fix after it merged: {commit} is live, {workload} "
                 "stayed healthy through the check, and the audit's check no longer fires on it.")
+    elif outcome == VERIFIED_HEALTHY:
+        if record["object"]:
+            line = (f"**Verified healthy.** kube-agents checked this change after it merged: {commit} is live and "
+                    f"{workload} stayed healthy through the check.")
+        else:
+            line = (f"**Verified healthy.** kube-agents checked this change after it merged: {commit} is live on "
+                    f"`{record['cluster']}` and stayed healthy through the check.")
     elif outcome == STILL_BROKEN and category == RECHECK:
         line = f"**Still broken.** {commit} is live, but the audit's check still fires on {workload}."
     elif outcome == STILL_BROKEN:

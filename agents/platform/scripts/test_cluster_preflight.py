@@ -2,6 +2,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import textwrap
@@ -37,16 +38,30 @@ CLUSTER = "cluster-a"
 LOCATION = "us-central1"
 EXPECTED_CONTEXT = f"gke_{PROJECT}_{LOCATION}_{CLUSTER}"
 
-# Well under the budget the preflight shares across its kubectl calls, and under
-# the 20s the hanging fake sleeps: a run this fast cannot have waited on either.
-PREFLIGHT_FAST_SECONDS = 10
+# Every kubectl call a passing run makes, as the fake's argv log records them:
+# the ones checks 4 and 5 own, in order. Check 3 makes none.
+PASSING_RUN_KUBECTL_CALLS = ["config current-context", "cluster-info --request-timeout=8s"]
+# A `timeout` that records the duration it was given and then runs the real
+# one: what a call was capped at, read from the call and not from the text the
+# script writes about it.
+REAL_TIMEOUT = shutil.which("timeout") or "timeout"
+TIMEOUT_SHIM = """\
+#!/bin/bash
+printf '%s\\n' "$1" >>{log}
+exec {real} "$@"
+"""
 # A check 4 wait just past the cap the preflight had before #2632 (15s): long
 # enough that the old cap would have fired, short enough to keep the suite fast.
 QUEUED_PAST_OLD_CAP_SECONDS = 16
 # A small budget and a hang that outlasts it, for the test that the preflight
-# still answers with JSON when a brokered call never returns.
+# still answers with JSON when a brokered call never returns. The test reads
+# whether the call was cut from what the run left behind, not from a stopwatch
+# (#7748), so the hang is no bound on the run: it only has to end after the
+# budget's `timeout` fires, however late a loaded runner schedules that, and
+# inside run_preflight's 60s limit, so a cut that is gone fails on the
+# assertions rather than on that limit. A run that is cut never waits it out.
 SHORT_BUDGET_SECONDS = 4
-HANG_PAST_SHORT_BUDGET_SECONDS = 8
+HANG_PAST_SHORT_BUDGET_SECONDS = 30
 
 # Padding one byte longer than the reader's 1 MiB cap (KUBECONFIG_READ_MAX_BYTES),
 # so the file is over it however small the rest of the fixture gets.
@@ -84,6 +99,9 @@ KUBECONFIG_OVER_CAP_BYTES = (1 << 20) + 1
 #                            call) answer only after this many seconds, the way
 #                            a request queued at a busy broker is answered once
 #                            admitted.
+#   FAKE_HANG_RETURNED_LOG - append a line to this file when that wait ends on
+#                            its own, so a test can tell a call that was
+#                            answered from one that was cut while it waited.
 #   FAKE_CLUSTER_INFO_TIMES_OUT - the same for `cluster-info`, check 5's call.
 #   FAKE_KUBECTL_LOG       - append every argv the fake receives to this file.
 #   FAKE_DEADLINE_LOG      - append the retry deadline the preflight told the
@@ -116,7 +134,10 @@ FAKE_KUBECTL = textwrap.dedent(
     case "${ARGS[*]}" in
         "config current-context")
             [ -n "${FAKE_CONFIG_TIMES_OUT:-}" ] && exit 124
-            [ -z "$KCFG" ] && [ -n "${FAKE_CONFIG_HANG_SECONDS:-}" ] && sleep "$FAKE_CONFIG_HANG_SECONDS"
+            if [ -z "$KCFG" ] && [ -n "${FAKE_CONFIG_HANG_SECONDS:-}" ]; then
+                sleep "$FAKE_CONFIG_HANG_SECONDS"
+                [ -n "${FAKE_HANG_RETURNED_LOG:-}" ] && echo returned >>"$FAKE_HANG_RETURNED_LOG"
+            fi
             if [ -n "${FAKE_CONFIG_FAILS:-}" ]; then
                 echo "credential proxy unavailable: [Errno 111] Connection refused" >&2
                 exit 1
@@ -263,6 +284,14 @@ class ClusterPreflightTest(unittest.TestCase):
 
     def write_raw_kubeconfig(self, tail: str) -> None:
         self.kubeconfig.write_text("apiVersion: v1\nkind: Config\n" + tail, encoding="utf-8")
+
+    def log_timeout_durations(self) -> Path:
+        """Put a recording `timeout` first on the run's PATH; return its log."""
+        log = Path(self._tmp.name) / "timeout-durations"
+        shim = self.bin / "timeout"
+        shim.write_text(TIMEOUT_SHIM.format(log=shlex.quote(str(log)), real=shlex.quote(REAL_TIMEOUT)), encoding="utf-8")
+        shim.chmod(0o755)
+        return log
 
     def run_preflight(self, **extra_env) -> dict:
         # KUBECONFIG is exported by default because that is the real dispatch
@@ -552,10 +581,13 @@ class ClusterPreflightTest(unittest.TestCase):
         # The smoke failure at check 3: the shim's request for it
         # queued past the 15s cap on a busy broker and a correct pin failed.
         # Check 4 still asks the broker, and the next test covers it timing out.
-        start = time.monotonic()
-        result = self.run_preflight(FAKE_KUBECONFIG_FLAG_HANGS="1")
+        # The argv log says whether the run made the hanging call; a stopwatch
+        # says how busy the runner was (#7748). The whole list is compared, as
+        # test_check_3_runs_no_kubectl_against_the_pinned_file says why.
+        log = Path(self._tmp.name) / "kubectl.log"
+        result = self.run_preflight(FAKE_KUBECONFIG_FLAG_HANGS="1", FAKE_KUBECTL_LOG=str(log))
         self.assertEqual("ok", result["status"], result)
-        self.assertLess(time.monotonic() - start, PREFLIGHT_FAST_SECONDS)
+        self.assertEqual(PASSING_RUN_KUBECTL_CALLS, log.read_text(encoding="utf-8").splitlines())
 
     def test_a_busy_broker_fails_check_4_as_a_proxy_problem_not_a_bad_pin(self):
         # With check 3 local, check 4 is the first call through the proxy, so a
@@ -657,10 +689,16 @@ class ClusterPreflightTest(unittest.TestCase):
         # The #2632 symptom: a correct pin whose check 4 call the broker admits
         # after a wait longer than 15s. This pins the wiring, so a `timeout 15`
         # put back in front of check 4 fails here rather than shipping.
+        returned = Path(self._tmp.name) / "hang-returned"
         start = time.monotonic()
-        result = self.run_preflight(FAKE_CONFIG_HANG_SECONDS=str(QUEUED_PAST_OLD_CAP_SECONDS))
+        result = self.run_preflight(
+            FAKE_CONFIG_HANG_SECONDS=str(QUEUED_PAST_OLD_CAP_SECONDS),
+            FAKE_HANG_RETURNED_LOG=str(returned),
+        )
         self.assertEqual("ok", result["status"], result)
         self.assertGreaterEqual(time.monotonic() - start, QUEUED_PAST_OLD_CAP_SECONDS)
+        # The wait ended on its own, which is what the next test's cut call never does.
+        self.assertTrue(returned.exists(), "the queued call was not left to finish")
 
     def test_a_call_that_never_returns_still_gets_json_inside_the_budget(self):
         # A broker that never answers, under a budget smaller than the per-call
@@ -668,17 +706,31 @@ class ClusterPreflightTest(unittest.TestCase):
         # printed, naming the budget. Run with a small budget so the suite stays
         # fast; the knob is the one an instruction passing a larger `timeout`
         # would use.
-        start = time.monotonic()
+        #
+        # No stopwatch on the run: most of its wall clock is the script's
+        # dozens of process starts, which a loaded runner stretches past any
+        # bound (#7748). What the run leaves says whether the cut happened. A
+        # call left to finish answers with the right context and check 4
+        # passes; the timed-out text is written only on `timeout`'s own exit
+        # code and names the cap, which assertBudgetCapNamed holds inside the
+        # budget; the duration `timeout` was really given is inside it too,
+        # whatever the text says; and the fake records a wait that ended on
+        # its own, which a cut call never reaches.
+        returned = Path(self._tmp.name) / "hang-returned"
+        caps = self.log_timeout_durations()
         result = self.run_preflight(
             CLUSTER_PREFLIGHT_BUDGET_SECONDS=str(SHORT_BUDGET_SECONDS),
             FAKE_CONFIG_HANG_SECONDS=str(HANG_PAST_SHORT_BUDGET_SECONDS),
+            FAKE_HANG_RETURNED_LOG=str(returned),
         )
-        elapsed = time.monotonic() - start
         self.assertEqual("4", result["check"], result)
         self.assertIn("kubectl itself failed", result["reason"])
         self.assertBudgetCapNamed(result["evidence"], SHORT_BUDGET_SECONDS)
         self.assertIn("CLUSTER_PREFLIGHT_BUDGET_SECONDS", result["evidence"])
-        self.assertLess(elapsed, HANG_PAST_SHORT_BUDGET_SECONDS)
+        self.assertFalse(returned.exists(), "the hanging call ran to its end instead of being cut")
+        given = [float(cap) for cap in caps.read_text(encoding="utf-8").split()]
+        self.assertTrue(given, "no call went through `timeout`")
+        self.assertLessEqual(max(given), SHORT_BUDGET_SECONDS)
 
     def test_a_budget_override_that_is_not_a_positive_integer_keeps_the_default(self):
         # With the default budget the per-call cap is the smaller bound, so the
@@ -714,10 +766,7 @@ class ClusterPreflightTest(unittest.TestCase):
         # 4's plain call, and only the extra entry gives it away.
         log = Path(self._tmp.name) / "kubectl.log"
         self.assertEqual("ok", self.run_preflight(FAKE_KUBECTL_LOG=str(log))["status"])
-        calls = log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(
-            ["config current-context", "cluster-info --request-timeout=8s"], calls
-        )
+        self.assertEqual(PASSING_RUN_KUBECTL_CALLS, log.read_text(encoding="utf-8").splitlines())
 
     def test_reads_a_double_quoted_context(self):
         self.write_raw_kubeconfig(f'current-context: "{EXPECTED_CONTEXT}"\n')

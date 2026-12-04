@@ -339,6 +339,15 @@ func (s *sideDoorAdapter) InboundVerified(conversation, messageID string, verifi
 	}
 }
 
+// ShortcutVerified reaches the primary as InboundVerified does
+// (shortcutVerified); a door has no shortcut.
+func (s *sideDoorAdapter) ShortcutVerified(conversation, messageID, shortcutID string, verified bool) {
+	if s.doorFor(conversation) != nil {
+		return
+	}
+	shortcutVerified(s.primary, InboundMessage{Conversation: conversation, MessageID: messageID, ShortcutID: shortcutID}, verified)
+}
+
 // OpenDirect goes to the chat stack, because the DM switch is a chat
 // affordance: the caller that will one day use it is a classifier deciding to
 // move a reply out of a room, which only a room has. Behind the mux a user id
@@ -488,6 +497,17 @@ func (s *sideDoorAdapter) SetTaskLocator(locate TaskLocator) {
 	for _, d := range s.doors {
 		if sink, ok := d.Door.(TaskLocatorSink); ok {
 			sink.SetTaskLocator(locate)
+		}
+	}
+}
+
+// SetConversationTasks hands the record's task list to every door that can
+// use it (ConversationTasksSink); implemented unconditionally, as SetProbe
+// is.
+func (s *sideDoorAdapter) SetConversationTasks(tasks ConversationTasks) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(ConversationTasksSink); ok {
+			sink.SetConversationTasks(tasks)
 		}
 	}
 }

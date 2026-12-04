@@ -1,5 +1,5 @@
 streamlit>=1.67.0,<2
-plotly>=7.1.0,<8
+plotly>=7.2.0,<8
 fastapi>=0.165.0,<1
 httpx>=0.28.1,<1
 pydantic>=2.14.4,<3

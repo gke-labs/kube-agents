@@ -97,6 +97,16 @@
         {
           "check": "missing-ephemeral-storage-limit",
           "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        },
+        {
+          "check": "hostpath-mount-propagation",
+          "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        }
+      ],
+      "checks_unevaluated": [
+        {
+          "check": "boot-disk-log-throughput",
+          "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         }
       ],
       "commands": [
@@ -144,6 +154,20 @@
         },
         {
           "check": "network-daemonset-missing-ccc-toleration",
+          "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c1_us-central1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
+          "duration_s": 0.7,
+          "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",
+          "rc": 0
+        },
+        {
+          "check": "observability-agent-oom-or-crashloop",
+          "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c1_us-central1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
+          "duration_s": 0.7,
+          "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",
+          "rc": 0
+        },
+        {
+          "check": "fluentbit-cpu-throttling-backpressure",
           "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c1_us-central1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
           "duration_s": 0.7,
           "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",
@@ -250,6 +274,16 @@
         {
           "check": "missing-ephemeral-storage-limit",
           "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        },
+        {
+          "check": "hostpath-mount-propagation",
+          "reason": "No workload on this cluster is in scope: every Deployment, StatefulSet and DaemonSet the dump returned is in a system namespace, addon-managed, owned by another object, opted out, or scaled to zero. This check examined nothing here, which is not the same as finding nothing."
+        }
+      ],
+      "checks_unevaluated": [
+        {
+          "check": "boot-disk-log-throughput",
+          "reason": "Undetermined: `gcloud container node-pools list` returned output that is not a JSON list of node pools (rc=0) (no stderr), so node pool inventory could not be verified. This check cleared nothing on this cluster."
         }
       ],
       "commands": [
@@ -297,6 +331,20 @@
         },
         {
           "check": "network-daemonset-missing-ccc-toleration",
+          "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c2_us-east1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
+          "duration_s": 0.7,
+          "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",
+          "rc": 0
+        },
+        {
+          "check": "observability-agent-oom-or-crashloop",
+          "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c2_us-east1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
+          "duration_s": 0.7,
+          "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",
+          "rc": 0
+        },
+        {
+          "check": "fluentbit-cpu-throttling-backpressure",
           "command": "( export KUBECONFIG=<kubeconfig_dir>/kubeconfig_acme_c2_us-east1.yaml; kubectl get --raw '/apis/apps/v1/deployments?limit=500'; kubectl get --raw '/apis/apps/v1/statefulsets?limit=500'; kubectl get --raw '/apis/apps/v1/daemonsets?limit=500'; kubectl get --raw '/apis/policy/v1/poddisruptionbudgets?limit=500'; kubectl get --raw '/apis/autoscaling/v2/horizontalpodautoscalers?limit=500'; kubectl get --raw '/api/v1/services?limit=500'; kubectl get --raw '/api/v1/limitranges?limit=500'; kubectl get --raw '/apis/batch/v1/cronjobs?limit=500'; kubectl get --raw '/apis/batch/v1/jobs?limit=500'; kubectl get --raw '/apis/discovery.k8s.io/v1/endpointslices?limit=500'; kubectl get --raw '/api/v1/persistentvolumeclaims?limit=500'; kubectl get --raw '/api/v1/namespaces?limit=500'; kubectl get --raw '/api/v1/nodes?limit=100'; kubectl get --raw '/apis/networking.k8s.io/v1/ingresses?limit=500' )",
           "duration_s": 0.7,
           "output_sha256": "8854e39993d96084d110d7538407d24bad2b7f1a6b1a0e631229893916eb297c",

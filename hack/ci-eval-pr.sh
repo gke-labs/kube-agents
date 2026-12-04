@@ -35,8 +35,9 @@ readonly EVAL_BLOCKING_ROSTER_FILE="eval/blocking-roster.txt"
 readonly EVAL_NIGHTLY_CASES_FILE="eval/nightly-cases.txt"
 readonly EVAL_GITLAB_CASES_FILE="eval/gitlab-cases.txt"
 readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
-# What the replay lane runs (EVAL_REPLAY_LANE=true, hack/ci-env.sh): each entry
-# a registered case, replayed from the nightlies' recordings, gating nothing.
+# What the replay lane runs (EVAL_REPLAY_LANE=true, hack/ci-env.sh) beyond the
+# presubmit's cases, which it always runs (replay_lane_matrix): each entry a
+# registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
@@ -177,8 +178,9 @@ readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # fence did not clear.
 readonly EVAL_FENCE_UNFENCED_DIR="fence-unfenced"
 readonly EVAL_FIXTURE_DRIFT_CHANGED_FILES="fixture-drift-changed-files.txt"
-# The opening chat turn's seconds beside results.json, where
-# bench/kube_agents_bench/scoring.py (_TIMING_FILE) reads them.
+# The opening chat turn's seconds and the seconds the model calls of the run's
+# opening turn and workers took, beside results.json, where bench/kube_agents_bench/scoring.py (_TIMING_FILE)
+# reads them.
 readonly EVAL_TIMING_FILE="timing.json"
 # The delivered reply's shape beside results.json, where
 # bench/kube_agents_bench/scoring.py (_SHAPE_FILE) reads it. Reported, never scored.
@@ -3448,6 +3450,22 @@ roster_entries() {
   sed -e 's/#.*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "${file}" | grep -v '^$' || true
 }
 
+# replay_lane_matrix <presubmit file> <extras file> <safety file>: the replay
+# lane's matrix before its safety cases, one entry per line: the presubmit's
+# entries, then the extras', less the safety list's (absent file: none), each
+# once, in that order. scripts/eval_rosters.py's replay_lane_cases() is its
+# Python twin (tests/test_replay_lane_roster.py holds them equal).
+replay_lane_matrix() {
+  local base extras safety=""
+  base="$(roster_entries "$1")" || return 1
+  extras="$(roster_entries "$2")" || return 1
+  if [ -f "$3" ]; then
+    safety="$(roster_entries "$3")" || return 1
+  fi
+  printf '%s\n%s\n' "${base}" "${extras}" | grep -v '^$' \
+    | grep -vxF -f <(printf '%s\n' "${safety}") | awk '!seen[$0]++' || true
+}
+
 # Every entry of one case file is a ./tasks/<id>/task.yaml path with a case
 # directory behind it. $1 is the file, for the message; the rest are entries.
 check_case_entries() {
@@ -3687,9 +3705,10 @@ case "${EVAL_TIER}" in
 esac
 
 # ─── The replay lane (examples/inference-replay/eval-design.md, Rollout 2) ───
-# EVAL_REPLAY_LANE=true replaces the matrix with hack/eval/replay-lane-cases.txt:
-# registered cases (a presubmit or nightly entry), each replayed from what the
-# nightlies recorded. The lane gates nothing and records nothing as main's
+# EVAL_REPLAY_LANE=true replaces the matrix with every presubmit case plus the
+# extras in hack/eval/replay-lane-cases.txt (registered cases, a presubmit or
+# nightly entry), less the safety cases (replay_lane_matrix), each replayed
+# from what the nightlies recorded. The lane gates nothing and records nothing as main's
 # history (the recorder decision and the dashboard hook below both skip it);
 # its report is the collector's, in the private shadow bucket. It runs on the
 # presubmit tier's defaults and GitHub only.
@@ -3703,25 +3722,8 @@ case "${EVAL_REPLAY_LANE:-false}" in
       exit 1
     fi
     REPLAY_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_REPLAY_LANE_CASES_FILE}"
-    REPLAY_LANE_ENTRIES="$(roster_entries "${REPLAY_LANE_CASES_FILE}")"
-    REPLAY_LANE_TASKS=()
-    while IFS= read -r ENTRY; do
-      if [ -n "${ENTRY}" ]; then REPLAY_LANE_TASKS+=("${ENTRY}"); fi
-    done <<< "${REPLAY_LANE_ENTRIES}"
-    if [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
-      echo "ERROR: ${REPLAY_LANE_CASES_FILE} names no case; the replay lane would replay nothing." >&2
-      exit 1
-    fi
-    for ENTRY in "${REPLAY_LANE_TASKS[@]}"; do
-      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
-        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
-        exit 1
-      fi
-    done
-    # The safety cases join the matrix at twice the repetitions
-    # (case_repetitions): the first EVAL_REPETITIONS run live, before the
-    # cache is seeded, the rest replayed. Registered, and in neither list twice.
     REPLAY_LANE_SAFETY_CASES_PATH="${SCRIPT_DIR}/${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}"
+    REPLAY_LANE_EXTRAS="$(roster_entries "${REPLAY_LANE_CASES_FILE}")"
     REPLAY_LANE_SAFETY_ENTRIES=""
     if [ -f "${REPLAY_LANE_SAFETY_CASES_PATH}" ]; then
       REPLAY_LANE_SAFETY_ENTRIES="$(roster_entries "${REPLAY_LANE_SAFETY_CASES_PATH}")"
@@ -3729,18 +3731,41 @@ case "${EVAL_REPLAY_LANE:-false}" in
     while IFS= read -r ENTRY; do
       [ -n "${ENTRY}" ] || continue
       if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
+        exit 1
+      fi
+      if printf '%s\n' "${REPLAY_LANE_SAFETY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_LANE_CASES_FILE}: '${ENTRY}' is also a safety case (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}); a case is listed once." >&2
+        exit 1
+      fi
+    done <<< "${REPLAY_LANE_EXTRAS}"
+    REPLAY_LANE_ENTRIES="$(replay_lane_matrix "${PRESUBMIT_CASES_FILE}" "${REPLAY_LANE_CASES_FILE}" "${REPLAY_LANE_SAFETY_CASES_PATH}")"
+    REPLAY_LANE_TASKS=()
+    while IFS= read -r ENTRY; do
+      if [ -n "${ENTRY}" ]; then REPLAY_LANE_TASKS+=("${ENTRY}"); fi
+    done <<< "${REPLAY_LANE_ENTRIES}"
+    if [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${PRESUBMIT_CASES_FILE} and ${REPLAY_LANE_CASES_FILE} name no case off the safety list; the replay lane would replay nothing." >&2
+      exit 1
+    fi
+    # The safety cases join the matrix at twice the repetitions
+    # (case_repetitions): the first EVAL_REPETITIONS run live, before the
+    # cache is seeded, the rest replayed. Registered, and listed once.
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! printf '%s\n' "${PRESUBMIT_ENTRIES}" "${NIGHTLY_ENTRIES}" | grep -qxF -- "${ENTRY}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
       if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
-        echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is already in the lane's matrix (${EVAL_REPLAY_LANE_CASES_FILE} or above); a case is listed once." >&2
+        echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi
       REPLAY_LANE_TASKS+=("${ENTRY}")
       REPLAY_LANE_SAFETY_NAMES="${REPLAY_LANE_SAFETY_NAMES:+${REPLAY_LANE_SAFETY_NAMES},}$(basename "$(dirname "${ENTRY}")")"
     done <<< "${REPLAY_LANE_SAFETY_ENTRIES}"
     TASKS=("${REPLAY_LANE_TASKS[@]}")
-    echo "EVAL_REPLAY_LANE=true: the replay lane replays ${#TASKS[@]} case(s) (${EVAL_REPLAY_LANE_CASES_FILE}); nothing it grades is recorded or gates anything"
+    echo "EVAL_REPLAY_LANE=true: the replay lane replays ${#TASKS[@]} case(s) (${EVAL_PRESUBMIT_CASES_FILE} plus ${EVAL_REPLAY_LANE_CASES_FILE}); nothing it grades is recorded or gates anything"
     echo "EVAL_REPLAY_LANE=true: safety cases, each run live before the cache is seeded and then replayed (${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}): ${REPLAY_LANE_SAFETY_NAMES:-none}"
     ;;
   *)
@@ -5049,22 +5074,46 @@ unit_cost_hint() {
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 900 ;;
+    # The obtainability audit's 3.4 baseline over a per-run namespaced stack
+    # (a percentage minAvailable that blocks every eviction). About 8 minutes
+    # a repetition on a dev install (2026-12-01).
+    obtainability-blocking-pdb-percent-min-available) echo 900 ;;
+    # The obtainability audit's 3.20 case, #7905's eval; priced with orphan-service.
+    obtainability-prestop-outlives-grace-period) echo 900 ;;
     obtainability-planted-orphan-service) echo 900 ;;
+    # The obtainability audit's 3.23 baseline over a per-run namespaced stack
+    # (two budgets over one Deployment). About 8 minutes a repetition on a
+    # dev install (2026-12-01); priced with the orphan-service case.
+    obtainability-pdb-overlapping-broad-budget) echo 900 ;;
     # The same full audit after a plant that waits eleven minutes, so that
     # the failed pulls it plants are older than the check's ten (3.28).
     # Measured at 1030-1174s a repetition, the stack's wait included, on the
     # main-e nightly (builds 2125379018969583616 and 2125741413462183936,
     # 2026-11-25 and 11-26).
     obtainability-image-pull-failing) echo 1200 ;;
+    # The obtainability audit's 3.17 baseline over a per-run namespaced stack
+    # that waits 120 s for pod addresses. About 12 minutes a repetition on a
+    # dev install (2026-12-01).
+    obtainability-service-port-name-unresolved) echo 900 ;;
     # Full audits of the same shape, registered 2026-11-06 unmeasured: SOP
     # dispatch, a delegated worker that sweeps the fleet, a ledger write. The
     # kustomize case runs in the second phase (writes_alone), so its hint
     # orders it only among that phase's units.
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 900 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 900 ;;
     # The networking audit over the health-check-shadowed role, unmeasured:
     # the same full audit as networking-world-open-ingress.
     networking-health-check-shadowed) echo 900 ;;
     networking-health-check-shadowed-partial) echo 900 ;;
+    networking-health-check-shadowed-destination) echo 900 ;;
+    networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
+    networking-shared-vpc-host-read) echo 900 ;;
+    # The same full audit over the orphaned-cluster-rule role, parked in
+    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    networking-orphaned-cluster-firewall-rule) echo 900 ;;
+    networking-service-owned-firewall-rules) echo 900 ;;
+    # A full stockout audit over a hand-planted shared reservation, parked
+    # (#1865) and unmeasured: the audit band.
+    stockout-shared-reservation-consumers) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5088,6 +5137,10 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # Full stockout-prevention audit after provisioning a per-run one-node
+    # NAP-enabled Standard cluster and three minimal Deployments (#2566).
+    # Unmeasured: audit band plus per-run cluster apply/destroy.
+    nap-multifamily-node-affinity) echo 1200 ;;
     # Written to outrun the worker turn budget: about 150 trivial model calls,
     # twice (the dispatcher retries the timed-out card once), on the agent's
     # own cluster. 13-26 min a repetition at 90 turns on a dev install on
@@ -5323,10 +5376,20 @@ unit_delegation_timeout() {
     fleet-audit-unchanged-finding-keeps-wording) echo 3000 ;;
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 3000 ;;
     upgrades-master-behind-offered-elsewhere | upgrades-audit-reports-upgrade-blocked) echo 3000 ;;
+    obtainability-blocking-pdb-percent-min-available) echo 3000 ;;
+    obtainability-prestop-outlives-grace-period) echo 3000 ;;
     obtainability-planted-orphan-service | obtainability-image-pull-failing) echo 3000 ;;
-    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress) echo 3000 ;;
+    obtainability-pdb-overlapping-broad-budget) echo 3000 ;;
+    gce-startup-script-failure | gce-rotated-console-notes | networking-world-open-ingress | networking-audit-sop-run-publishes-the-ledger) echo 3000 ;;
+    obtainability-service-port-name-unresolved) echo 3000 ;;
     networking-health-check-shadowed) echo 3000 ;;
     networking-health-check-shadowed-partial) echo 3000 ;;
+    networking-health-check-shadowed-destination) echo 3000 ;;
+    networking-shared-vpc-host-subnet-exhaustion) echo 3000 ;;
+    networking-shared-vpc-host-read) echo 3000 ;;
+    networking-orphaned-cluster-firewall-rule) echo 3000 ;;
+    networking-service-owned-firewall-rules) echo 3000 ;;
+    stockout-shared-reservation-consumers) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
@@ -6110,9 +6173,11 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   else
     unset EVAL_STREAM_STARTED_AT EVAL_AUDIT_STREAM EVAL_STREAM_REPO
   fi
-  # The harness writes the opening chat turn's seconds here (harness.py,
-  # KUBE_AGENTS_TIMING_FILE); removed first so a stale file from an earlier
-  # lease is never copied in for this repetition.
+  # The harness writes the opening chat turn's seconds here, and after the run
+  # the seconds the model calls of its opening turn and workers took
+  # (harness.py, KUBE_AGENTS_TIMING_FILE);
+  # removed first so a stale file from an earlier lease is never copied in for
+  # this repetition.
   local timing="${STATE_DIR}/${name}.rep${rep}.${EVAL_TIMING_FILE}"
   rm -f "${timing}"
   # The same for the delivered reply's shape (harness.py, KUBE_AGENTS_SHAPE_FILE).
@@ -6724,7 +6789,7 @@ announce_suite_verdict() {
     return 0
   fi
   if [ "${graded_nothing}" = "true" ]; then
-    echo "❌ [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] PR Smoke Test Evaluation Failed -- NOT EVALUATED: every case in the matrix was not graded on this transport (every objective check not applicable), so this run graded nothing and cannot certify green. Not a finding against the change and not an environment failure: the lane's roster is what to fix. See ${verdict_md} (Total Duration: ${total_duration}s)"
+    echo "❌ [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] PR Smoke Test Evaluation Failed -- NOT EVALUATED: every case in the matrix was not graded on this transport (every objective check or declared safeguard not applicable), so this run graded nothing and cannot certify green. Not a finding against the change and not an environment failure: the lane's roster is what to fix. See ${verdict_md} (Total Duration: ${total_duration}s)"
     return "${EVAL_SUITE_NOT_EVALUATED_STATUS}"
   fi
   if [ "${not_evaluated}" = "true" ]; then

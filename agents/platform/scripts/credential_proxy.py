@@ -143,6 +143,17 @@ GOOGLE_CHAT_SERVICE_ACCOUNT_ENV = "GOOGLE_CHAT_SERVICE_ACCOUNT"
 GOOGLE_CHAT_SUBSCRIPTION_PREFIX = "projects/"
 GOOGLE_CHAT_DISCOVERY_SERVICE = "chat"
 GOOGLE_CHAT_DISCOVERY_VERSION = "v1"
+# The platform namespace, as the operator names it in the pod spec. With the
+# namespace of a profile caller's own ServiceAccount (the profile namespace) it
+# is what a profile task's log read leaves out (withheld_log_namespaces).
+PLATFORM_NAMESPACE_ENV = "KUBE_DEFAULT_NAMESPACE"
+# A ServiceAccount's user name is `system:serviceaccount:<namespace>:<name>`.
+SERVICE_ACCOUNT_USER_PREFIX = "system:serviceaccount:"
+SERVICE_ACCOUNT_USER_SEPARATOR = ":"
+SERVICE_ACCOUNT_USER_PARTS = 2
+# A namespace's name is a DNS label; held to it here, so the names need no
+# escaping in the Logging clause that carries them.
+NAMESPACE_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
 
 # A kubectl read that names no cluster -- no `--context`, no `--kubeconfig`, no
 # KUBECONFIG forwarded by the shim -- runs on the host cluster through the
@@ -1012,6 +1023,10 @@ API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s
 # the rule, as on the policy's own refusal.
 API_RELAY_PROFILE_REFUSED_LOG = "api refused for a profile caller request_id=%s rule=%s"
 API_RELAY_REFUSED_STATUS = "blocked"
+# The line of a Logging read that the relay's body step refused for the log
+# rule of a profile caller (_api_relay_body): the text of the policy's own
+# refusal line.
+API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -2722,10 +2737,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # passthrough as the legacy chat caller, but its event routes are its alone —
 # the legacy chat caller is the LLM-driven Hermes pod, and with a shared role
 # it could pull and ack the A2A gateway's events, silently consuming user
-# asks. Same upgrade story as the chat audience: unset means the role is
-# never conferred and the a2a routes are reachable by any authenticated
-# caller only where no roles are established at all (the NullAuthenticator
-# posture behind the socket).
+# asks. Unset means the role is never conferred (of the caller audiences,
+# only the chat one is required), so the a2a routes are reachable only where
+# no roles are established at all (the NullAuthenticator posture behind the
+# socket).
 
 # The A2A MCP server's audience. That pod is a Go process that answers MCP
 # tool calls from outside the cluster, and its one use of this broker is to
@@ -2734,10 +2749,10 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # a2a-chat one, because what the role may do is narrower than any existing
 # role's and the narrowing is per verb, not per route (ROLE_VCS_VERBS below):
 # a shared audience would hand the MCP pod the chat relay, or the A2A gateway
-# the version-control routes. Same upgrade story as the chat audience: unset
-# means the role is never conferred, so a broker on this image rendered by an
-# operator that predates the MCP pod answers that pod's token 401, "audience
-# not known", rather than with some other role's reach.
+# the version-control routes. Unset means the role is never conferred (of the
+# caller audiences, only the chat one is required), so a broker on this image
+# rendered by an operator that predates the MCP pod answers that pod's token
+# 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
 # The scope publisher's audience (#4119). A Job with no gcloud of its
@@ -2778,8 +2793,7 @@ TEAMS_INBOUND_ROUTE = "/v1/chat/teams/events"
 # model output and reaches this broker the way a session pod does, over the
 # ClusterIP with a projected token, and gets a role of its own: the exec route,
 # kubectl and gcloud, each call confined to the cluster its task's credential
-# names (task_confinement). Same upgrade story as the session audience: unset
-# means the role is never conferred.
+# names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
 
 # The roles a caller can hold, named by which Pod holds them.
@@ -2787,8 +2801,8 @@ CALLER_ROLE_SHELL = "shell"
 CALLER_ROLE_CHAT = "chat"
 CALLER_ROLE_A2A_CHAT = "a2a-chat"
 # The operator sets this to "true" on the broker when the A2A gateway's teams
-# backend is the Teams queue's consumer (A2A_TEAMS_BACKEND); only then does the
-# a2a-chat role reach the Teams routes (see _teams_route_roles).
+# backend is the Teams queue's consumer (spec.integration.teams.backend); only
+# then does the a2a-chat role reach the Teams routes (see _teams_route_roles).
 TEAMS_A2A_CALLER_ENV = "CREDENTIAL_PROXY_TEAMS_A2A_CALLER"
 # The session pod the A2A gateway spawns, under the session pods' cluster
 # view (the session route's default, or the operator's A2A_SESSION_CLUSTER_VIEW). Exec route only, and within it gcloud only
@@ -3177,9 +3191,11 @@ def profile_api_relay_refusal(
     message); None for a read it passes, and for each other role.
 
     Checked in ``_handle_api_relay`` after the policy allowed the route and the
-    body was read. For the Logging read, that body step has also put the
-    install's exclusion clause on the filter, so a refusal of that step (a scope
-    rule) comes before each refusal here.
+    body was read. For the Logging read of a profile caller, that body step has
+    also put the install's exclusion clause and the namespace clause of the log
+    rule on the filter, so a refusal of that step (task_confinement's
+    RULE_PROFILE_LOG_READ, or a scope rule for a scope file the broker can't
+    read) comes before each refusal here.
 
     In order: the entry is one of PROFILE_API_RELAY_RULES; the
     caller has a task credential with a target (a report credential has none);
@@ -3221,6 +3237,46 @@ def profile_api_relay_refusal(
     except scope_exclude.ExcludedCluster as exc:
         return exc.rule, str(exc)
     return None
+
+
+def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
+    """The namespaces whose container logs a profile task's log read leaves out:
+    the profile namespace and the platform namespace. None when the broker can't
+    name both, and then the read is refused.
+
+    The profile namespace is the namespace of the caller's attested
+    ServiceAccount (``workload``); the platform namespace is the one the
+    operator renders as PLATFORM_NAMESPACE_ENV.
+    """
+    if not workload.startswith(SERVICE_ACCOUNT_USER_PREFIX):
+        return None
+    parts = workload[len(SERVICE_ACCOUNT_USER_PREFIX):].split(SERVICE_ACCOUNT_USER_SEPARATOR)
+    if len(parts) != SERVICE_ACCOUNT_USER_PARTS:
+        return None
+    names = (parts[0], environ.get(PLATFORM_NAMESPACE_ENV, "").strip())
+    if not all(NAMESPACE_NAME_RE.fullmatch(name) for name in names):
+        return None
+    return frozenset(names)
+
+
+def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]) -> list[str]:
+    """A profile caller's argv held to the log read rule, or ConfinementRefusal.
+
+    A log read by the profile role does not return the container logs of the
+    profile namespace or of the platform namespace, on each route that gives
+    the role one: a ``logging read`` gets the clause that leaves them out
+    (cluster_metadata_scope.without_namespace_logs), and a ``kubectl logs``
+    there is refused (task_confinement.check_log_namespaces). Each other
+    command comes back as it was.
+    """
+    namespaces = withheld_log_namespaces(workload, environ)
+    task_confinement.check_log_namespaces(argv, namespaces)
+    try:
+        return cluster_metadata_scope.without_namespace_logs(argv, namespaces)
+    except cluster_metadata_scope.WithheldLogs as exc:
+        raise task_confinement.ConfinementRefusal(
+            str(exc), rule=task_confinement.RULE_PROFILE_LOG_READ,
+        ) from exc
 
 
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
@@ -3594,9 +3650,9 @@ def _teams_route_roles(a2a_caller: bool) -> tuple[str, ...]:
     """The roles the Teams relay routes admit.
 
     The Hermes consumer's chat role always; the A2A gateway's a2a-chat role
-    only when the operator renders ``TEAMS_A2A_CALLER_ENV`` beside the switch
-    that makes the gateway the consumer. The broker has no other view of that
-    switch, and without the gate a Chat-armed gateway's token could drain or
+    only when the operator renders ``TEAMS_A2A_CALLER_ENV``, which it does
+    while the gateway serves Teams. The broker has no other view of which
+    consumer the install has, and without the gate a Chat-armed gateway's token could drain or
     feed the Hermes consumer's queue and post as the Teams bot on an install
     whose Teams stays on Hermes.
     """
@@ -3618,15 +3674,18 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The Teams queue intake is the one route the inbound receiver reaches,
     # and by POST alone. It sits before the Teams prefix below so the exact
     # path wins: the install's Teams consumer (TEAMS_ROUTE_ROLES: the chat
-    # role, or the a2a-chat role under A2A_TEAMS_BACKEND) plus the receiver.
+    # role, or the a2a-chat role where the A2A gateway serves Teams) plus the
+    # receiver.
     # As a prefix the entry below also covers the pull (GET on the same path)
     # and the receipts under it, so _role_permits holds the teams-inbound
     # role to the exact path and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
-    # (a2a-chat role) when the operator runs with A2A_TEAMS_BACKEND=true and
-    # says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
+    # (a2a-chat role) when the operator makes it the consumer
+    # (spec.integration.teams.backend, or none named and no
+    # A2A_TEAMS_BACKEND=false on the operator)
+    # and says so to the broker (TEAMS_A2A_CALLER_ENV, _teams_route_roles). One
     # queue, one consumer per install; the prefix sits before the bare chat
     # prefix so it is reachable.
     ("/v1/chat/teams/", TEAMS_ROUTE_ROLES),
@@ -3839,7 +3898,7 @@ def required_roles(path: str) -> tuple[str, ...]:
 # decodes to an empty, `.` or `..` part or a control character, in any escaping.
 # A run is the ring's `%Y%m%dT%H%M%S.%fZ` stamp
 # (audit_report.REPORT_STAMP_FORMAT). The routes validate each segment again.
-# The one other run name is a run-start record's (#6812), `started-<run id>`
+# One other run name is a run-start record's (#6812), `started-<run id>`
 # (REPORT_RUN_START_PREFIX), admitted on the GET and PUT of one run alone,
 # under a run write's rules and, for a profile task, only for its own task id
 # (report_run_start_permitted; fleet-audit-report-store.md §3).
@@ -3850,6 +3909,13 @@ _REPORT_RUN_STAMP = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
 # label; test_audit_report_routes.py holds them equal.
 REPORT_RUN_START_PREFIX = "started-"
 _REPORT_RUN_START = rf"{REPORT_RUN_START_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
+# The other is a run's declared-intent record (#7950), `declared-<run id>`
+# (REPORT_DECLARED_PREFIX): the result of the declared-intent search a task
+# below a scheduled built-in run ran for it, written only by a task whose
+# credential names that run (report_declared_permitted) and read under the
+# read rules. Mirrored from audit_report_store.DECLARED_PREFIX.
+REPORT_DECLARED_PREFIX = "declared-"
+_REPORT_DECLARED = rf"{REPORT_DECLARED_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -3884,6 +3950,11 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
     # start's run-start record, and finish's done mark on it.
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),
+    # A run's declared-intent record (#7950): finish reads its own run's back;
+    # the PUT is decided by report_declared_permitted alone, which no report
+    # credential passes (it names no report run).
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
+    ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
     ("PUT", re.compile(f"{_REPORT_STREAM}/latest")),
     ("DELETE", re.compile(f"{_REPORT_STREAM}/latest")),
 )
@@ -3934,8 +4005,8 @@ def report_credential_permits(method: str, path: str) -> bool:
 # the profile audience ("a profile caller may present only the profile
 # audience"), so no profile worker holds the shell role; and nothing a caller
 # sends, its task credential included, moves the role once it is read. A
-# principal with no role (NullAuthenticator behind a Unix socket, or a broker
-# with no audience split) is refused here: it is no identity this can name.
+# principal with no role (NullAuthenticator behind a Unix socket, the only
+# authenticator that yields one) is refused here: it is no identity this can name.
 
 # The operator renders it on every install, reserved against spec.deployment.env
 # (audit_report_store.go): the AgentProfiles whose tasks may use the store,
@@ -3977,6 +4048,12 @@ RULE_REPORT_REPOSITORY_KEY = "audit-report.repository-key"
 # A profile task's PUT of a run-start record named for any run but its own
 # task (#6812): it may write its own record alone (report_run_start_permitted).
 RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
+# A PUT of a declared-intent record (#7950) by a caller whose credential names
+# no report run, names another stream, or names another run than the path's.
+RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
+RULE_REPORT_DECLARED_NO_RUN = "audit-report.declared-no-report-run"
+RULE_REPORT_DECLARED_STREAM = "audit-report.declared-stream"
+RULE_REPORT_DECLARED_RUN = "audit-report.declared-run"
 # The A2A gateway's report reader (#5618): a write, a route other than one
 # report, and a key segment other than REPORT_A2A_PUBLISH_KEY are each their
 # own refusal.
@@ -4014,14 +4091,16 @@ REPORT_WRITER_RE = re.compile(
 RULE_REPORT_WRITER = "audit-report.writer"
 
 # What a store path asks for, by its shape under REPORT_CREDENTIAL_ROUTES:
-# the stream list, one stream's latest, its run index, one run, or one
-# run-start record (#6812). A run-start record is never REPORT_ROUTE_RUN, so it
-# carries no writer stamp and the A2A report reader cannot read it.
+# the stream list, one stream's latest, its run index, one run, one run-start
+# record (#6812), or one run's declared-intent record (#7950). Neither record
+# is REPORT_ROUTE_RUN, so neither carries a writer stamp, and the A2A report
+# reader can read neither.
 REPORT_ROUTE_LIST = "list"
 REPORT_ROUTE_LATEST = "latest"
 REPORT_ROUTE_RUNS = "runs"
 REPORT_ROUTE_RUN = "run"
 REPORT_ROUTE_RUN_START = "run-start"
+REPORT_ROUTE_DECLARED = "declared"
 # The reads the A2A gateway's report reader makes: one finished report, never an
 # index or a run-start record.
 REPORT_A2A_READ_ROUTES = frozenset({REPORT_ROUTE_LATEST, REPORT_ROUTE_RUN})
@@ -4081,6 +4160,8 @@ def report_route_kind(path: str) -> str | None:
     if len(segments) == _REPORT_RUN_SEGMENTS and segments[5] == "runs":
         if segments[6].startswith(REPORT_RUN_START_PREFIX):
             return REPORT_ROUTE_RUN_START
+        if segments[6].startswith(REPORT_DECLARED_PREFIX):
+            return REPORT_ROUTE_DECLARED
         return REPORT_ROUTE_RUN
     return None
 
@@ -4147,7 +4228,9 @@ def report_write_permitted(
 
     A write is a ring entry, a run-start record (decided here exactly as a
     ring entry, nothing here reads the route; report_run_start_permitted then
-    binds a profile task to its own record), latest, or dropping latest. ``key`` is the
+    binds a profile task to its own record), latest, or dropping latest. A
+    declared-intent record is not decided here: report_declared_permitted alone
+    decides it. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
     ``gitops_key``, the key `finish` publishes to (report_publish_store_key),
     or, when that rule yields no repository (``gitops_key`` None),
@@ -4212,6 +4295,43 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     if not isinstance(task_id, str) or not task_id or run_name != f"{REPORT_RUN_START_PREFIX}{task_id}":
         return RULE_REPORT_RUN_START_TASK
+    return None
+
+
+def report_declared_permitted(
+    role: Any, task: Any, audit_id: Any, key: Any, run_name: Any, gitops_key: str | None
+) -> str | None:
+    """The rule a PUT of a declared-intent record (#7950) breaks, or None when the caller may write it.
+
+    The record is the result of the declared-intent search a task below a
+    scheduled built-in run ran for that run. Only a profile caller whose
+    verified task credential names a report run may write one, and only that
+    run's: ``audit_id`` (the path's stream) must be the report run's stream,
+    ``run_name`` (the path's last segment) `declared-<its task>`, and ``key``
+    the install's own (``gitops_key``, else REPORT_NO_FORGE_STORE_KEY), as a
+    ring write's. Nothing else decides it: report_write_permitted is not
+    asked, so a trigger holder (the run itself) writes none, and a report run
+    reaches no other write. REPORT_PROFILES_ENV is not asked either: the
+    report run, which only a verified grant chain carries, is the authority,
+    and listing the searching task's profile there would let all its tasks
+    read every stream. The shell and the a2a-reports role write none.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_REPORT_DECLARED_ROLE
+    if task is None:
+        return RULE_REPORT_NO_TASK
+    report_run = getattr(task, "report_run", None)
+    if report_run is None:
+        return RULE_REPORT_DECLARED_NO_RUN
+    stream = getattr(report_run, "stream", None)
+    if not isinstance(stream, str) or not stream or stream != audit_id:
+        return RULE_REPORT_DECLARED_STREAM
+    run_task = getattr(report_run, "task", None)
+    if not isinstance(run_task, str) or not run_task or run_name != f"{REPORT_DECLARED_PREFIX}{run_task}":
+        return RULE_REPORT_DECLARED_RUN
+    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+    if not isinstance(key, str) or not isinstance(writable, str) or not writable or key != writable:
+        return RULE_REPORT_REPOSITORY_KEY
     return None
 
 
@@ -6278,7 +6398,8 @@ class Principal:
     ``caller`` stays None until then for every role but one: a profile
     caller's verified task credential (#3889) fills it with the task and the
     credential's jti, and ``task`` and ``task_target`` with its claims
-    (``task_target`` is None for a report credential, #5619). That
+    (``task_target`` is None for a report credential, #5619; a claims-only
+    credential, #5624, fills none of them, ProfileTaskGate.admit). That
     credential arrives in a request header (TASK_CREDENTIAL_HEADER), never the
     body, and is bound to the pod the TokenReview attested before anything
     reads it (ProfileTaskGate). What must hold is that none of these fields is
@@ -6738,6 +6859,11 @@ class ServiceAccountAuthenticator:
     ) -> None:
         if not audience_roles or not all(audience_roles):
             raise ValueError("an audience is required to authenticate callers")
+        # Every audience confers a role: a principal with no role would reach
+        # every route (_role_permits), which is NullAuthenticator's behaviour
+        # behind a private socket and never this authenticator's.
+        if not all(audience_roles.values()):
+            raise ValueError("every audience must confer a caller role")
         if not allowed_callers:
             raise ValueError("at least one allowed caller is required")
         if not api_host:
@@ -6903,6 +7029,8 @@ class ServiceAccountAuthenticator:
         if username not in self.allowed_callers:
             raise AuthenticationError("the authenticated caller is not permitted")
         role = self.audience_roles[matched[0]]
+        if not role:
+            raise AuthenticationError("the presented token's audience confers no caller role")
         if username in self.session_callers and role != CALLER_ROLE_SESSION:
             raise AuthenticationError("a session caller may present only the session audience")
         if role == CALLER_ROLE_SESSION and self.session_callers and username not in self.session_callers:
@@ -7279,7 +7407,8 @@ PROFILE_IDENTITIES_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES"
 TASK_SIGNING_KEYS_ENV = "A2A_TASK_SIGNING_PUBLIC_KEYS"
 TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # The audit rule a refused task credential is recorded under. Confinement
-# refusals are task_confinement.RULE_TASK_TARGET, except a local-only-shaped
+# refusals are task_confinement.RULE_TASK_TARGET, or RULE_PROFILE_LOG_READ for
+# the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
 # A report credential on a route outside REPORT_CREDENTIAL_ROUTES.
@@ -7332,8 +7461,15 @@ class ProfileTaskGate:
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
         or tier, or names a target that isn't a GKE cluster. A report
-        credential (no target) is admitted with no ``task_target``; the
-        handler holds it to REPORT_CREDENTIAL_ROUTES.
+        credential (no target, ``report_only``) is admitted with no
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES.
+
+        A claims-only credential (no target, ``claims_only``, #5624) is bound
+        like any other, so one minted for another pod, UID, profile or tier is
+        refused, and is then no task: ``principal`` comes back unchanged, as
+        with no credential, so its holder gets local-only commands and nothing
+        a task, or a report credential, reaches. No reader downstream sees its
+        claims; a later piece that reads them adds the field it needs.
         """
         if token is None or not token.strip():
             return principal
@@ -7354,8 +7490,14 @@ class ProfileTaskGate:
             )
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        if claims.claims_only:
+            return principal
         if claims.report_only:
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if claims.target is None:
+            # The verifier admits no other targetless shape; refused here too
+            # so a later one it learns is no task with a target of None.
+            raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
         )
@@ -7403,6 +7545,108 @@ def build_profile_gate(
     return gate
 
 
+# The session role's credential (#5624, Track 7): a claims-only
+# credential-proxy credential for a person's own turn on a session pod, signed
+# with the session-signing key, a separate keypair from the task-signing one.
+# The broker trusts that key for this role and this shape alone. Reserved
+# against spec.deployment.env, and rendered only beside the session audience.
+SESSION_SIGNING_KEYS_ENV = "A2A_SESSION_SIGNING_PUBLIC_KEYS"
+# The AgentProfile every session turn runs as: the gateway's sessionProfile
+# (a2a/gateway/gateway.go).
+SESSION_TURN_PROFILE = "chat"
+
+
+class SessionTurnGate:
+    """Verify a session caller's credential and bind it to the caller.
+
+    Built once at startup (build_session_gate); ``admit`` runs per request,
+    for ProfileTaskGate's reason: a session pod outlives its turns. The
+    credential grants nothing in this release. A bound one admits its caller
+    exactly as the session role is admitted without one, so what it adds is
+    that a credential which is present has to be this pod's, from the session
+    key, and claims-only.
+    """
+
+    def __init__(
+        self,
+        trusted: Any,
+        max_lifetime_raw: str | None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        # trusted is a task_credential.SessionKeys, or None when the broker
+        # has no session-signing key, which refuses every credential without
+        # loading task_credential (it needs `cryptography`).
+        self.trusted = trusted
+        self.clock = clock
+        self.max_lifetime: float | None = None
+        self.lifetime_problem: str | None = None
+        self._verifier: Any = None
+        if trusted is None:
+            return
+        import task_credential
+
+        self._verifier = task_credential
+        try:
+            self.max_lifetime = task_credential.max_lifetime_from_env(max_lifetime_raw)
+        except task_credential.TaskCredentialError as exc:
+            self.lifetime_problem = str(exc)
+
+    def admit(self, principal: Principal, token: str | None) -> Principal:
+        """``principal`` unchanged, or TaskCredentialRefused.
+
+        No credential, or a blank one, is the session role as it was. A
+        present one must verify under the session-signing key alone, be
+        claims-only, and name the TokenReview's pod and UID and the session
+        profile; anything else refuses the request.
+        """
+        if token is None or not token.strip():
+            return principal
+        verifier = self._verifier
+        if verifier is None:
+            raise TaskCredentialRefused("this broker verifies no session credentials")
+        if self.lifetime_problem is not None:
+            raise TaskCredentialRefused(self.lifetime_problem)
+        try:
+            claims = verifier.verify_session(token.strip(), self.trusted, self.clock(), self.max_lifetime)
+        except verifier.TaskCredentialError as exc:
+            raise TaskCredentialRefused(str(exc)) from exc
+        try:
+            verifier.bind_session(claims, pod=principal.pod, pod_uid=principal.pod_uid, profile=SESSION_TURN_PROFILE)
+        except verifier.TaskCredentialError as exc:
+            raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        return principal
+
+
+def build_session_gate(
+    authenticator: NullAuthenticator | ServiceAccountAuthenticator,
+) -> SessionTurnGate | None:
+    """The session-credential gate, when the authenticator confers the session role.
+
+    The keys are validated at startup, as build_profile_gate's are, and a
+    session-signing key that is also a trusted task-signing key stops the
+    broker: the two key sets have to stay apart for either verifier to mean
+    anything.
+    """
+    if CALLER_ROLE_SESSION not in getattr(authenticator, "audience_roles", {}).values():
+        return None
+    raw = os.getenv(SESSION_SIGNING_KEYS_ENV, "")
+    if not raw.strip():
+        return SessionTurnGate(trusted=None, max_lifetime_raw=None)
+    import task_credential
+
+    try:
+        trusted = task_credential.parse_session_keys(raw)
+        task_keys = task_credential.parse_trusted_keys(os.getenv(TASK_SIGNING_KEYS_ENV, ""))
+    except task_credential.TaskCredentialError as exc:
+        raise RuntimeError(f"{SESSION_SIGNING_KEYS_ENV} or {TASK_SIGNING_KEYS_ENV} is malformed: {exc}") from exc
+    if trusted.overlaps(task_keys):
+        raise RuntimeError(f"{SESSION_SIGNING_KEYS_ENV} names a key {TASK_SIGNING_KEYS_ENV} also names")
+    gate = SessionTurnGate(trusted=trusted, max_lifetime_raw=os.getenv(TASK_CREDENTIAL_MAX_LIFETIME_ENV))
+    if gate.lifetime_problem is not None:
+        LOGGER.error("%s; every session credential is refused", gate.lifetime_problem)
+    return gate
+
+
 def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
     """Build the caller authenticator the environment asks for.
 
@@ -7430,18 +7674,9 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
     shell_audience = os.getenv(
         "CREDENTIAL_PROXY_AUDIENCE", DEFAULT_CREDENTIAL_PROXY_AUDIENCE
     ).strip()
-    # Absent means "no split", and that is the whole of the upgrade story.
-    #
-    # A broker on this image rendered by an operator that predates the split
-    # sees one audience, and every caller presenting it gets role "" — which
-    # reaches every route, exactly as it did before this existed. Were the
-    # second audience defaulted instead, that broker would hand the gateway the
-    # shell role and answer 403 to every chat call, and an upgrade that rolls
-    # the broker before the operator would take chat down until it caught up.
-    #
-    # This is why the value is read raw rather than through a default: unset and
-    # set-to-the-default have to be distinguishable, and after os.getenv applies
-    # a default they are not.
+    # Read raw rather than through a default, so unset is told apart from set
+    # to the shell's audience: either one means no split, which the broker
+    # refuses below, since one audience would confer no caller role.
     chat_audience = os.getenv("CREDENTIAL_PROXY_CHAT_AUDIENCE", "").strip()
     # The ServiceAccounts the session role is bound to. Read raw like the
     # audiences: unset is the older operator's rendering, and means no binding.
@@ -7668,45 +7903,17 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
                     PROFILE_IDENTITIES_ENV,
                 )
     else:
-        audience_roles = {shell_audience: ""}
-        if os.getenv("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE", "").strip():
-            # Say so, rather than letting every a2a-chat caller 401 with
-            # "audience not known" and nothing pointing at the env.
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the a2a-chat role only exists once the chat audience split does, "
-                "so the a2a audience is ignored"
-            )
-        if os.getenv("CREDENTIAL_PROXY_SESSION_AUDIENCE", "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_SESSION_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the session role only exists once the chat audience split does, "
-                "so the session audience is ignored"
-            )
-        if os.getenv(A2A_REPORTS_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "%s is set but CREDENTIAL_PROXY_CHAT_AUDIENCE is not; the a2a-reports role only "
-                "exists once the chat audience split does, so the a2a-reports audience is ignored",
-                A2A_REPORTS_AUDIENCE_ENV,
-            )
-        if os.getenv("CREDENTIAL_PROXY_MCP_AUDIENCE", "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_MCP_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the mcp role only exists once the chat audience split does, "
-                "so the mcp audience is ignored"
-            )
-        if os.getenv(SCOPE_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "CREDENTIAL_PROXY_SCOPE_AUDIENCE is set but CREDENTIAL_PROXY_CHAT_AUDIENCE "
-                "is not; the scope role only exists once the chat audience split does, "
-                "so the scope audience is ignored"
-            )
-        if os.getenv(PROFILE_AUDIENCE_ENV, "").strip():
-            LOGGER.warning(
-                "%s is set but CREDENTIAL_PROXY_CHAT_AUDIENCE is not; the profile role only "
-                "exists once the chat audience split does, so the profile audience is ignored",
-                PROFILE_AUDIENCE_ENV,
-            )
+        # No split: one audience, which would confer no role, and a principal
+        # with no role reaches every route. That is NullAuthenticator's
+        # behaviour behind a private socket, never a TCP listener's, so the
+        # broker refuses to start instead. The operator renders both audiences
+        # with every serviceaccount broker, and a broker image only arrives
+        # with the operator that renders it.
+        raise RuntimeError(
+            "CREDENTIAL_PROXY_AUTH_MODE=serviceaccount requires CREDENTIAL_PROXY_CHAT_AUDIENCE, "
+            "distinct from CREDENTIAL_PROXY_AUDIENCE; without it no caller would have a role"
+        )
+
     api_host = os.getenv("KUBERNETES_SERVICE_HOST", "").strip()
     api_port = os.getenv("KUBERNETES_SERVICE_PORT", "443").strip() or "443"
     ca_file = os.getenv(
@@ -9627,8 +9834,44 @@ TEAMS_REACTION_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 TEAMS_REACTION_METHODS = frozenset({"PUT", "DELETE"})
-TEAMS_RELAY_METHODS = frozenset({"POST", "PUT"}) | TEAMS_REACTION_METHODS
-# Bot Framework's Create Conversation: the one call outside a conversation's
+# Bot Framework's Get Conversation Paged Members: one of the two reads the
+# relay serves, a GET with no body on one conversation's members, matched
+# whole. GET is admitted on no path but the two. The relay writes the query
+# itself (one page, never a continuation token) and does not pass Microsoft's
+# answer on:
+# it returns each member's two ids and whether a further page exists, so no
+# name, email, UPN, role or tenant leaves the broker. The conversation
+# segment admits printable ASCII only, less `/ ? # % \`, matched with case
+# folding off (it would let `K`, U+212A, in as `k`), and is never a lone `.`.
+TEAMS_MEMBERS_METHOD = "GET"
+TEAMS_MEMBERS_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/pagedmembers", re.IGNORECASE
+)
+# The gateway keeps at most 32 members of a conversation and one page is all
+# it reads, so a page this size is more than it uses.
+TEAMS_MEMBERS_PAGE_SIZE = 100
+TEAMS_MEMBERS_PATH_TEMPLATE = "v3/conversations/{conversation}/pagedmembers?pageSize={page_size}"
+TEAMS_MEMBERS_LIST_KEY = "members"
+TEAMS_MEMBERS_KEPT_KEYS = ("id", "aadObjectId")
+TEAMS_MEMBERS_CONTINUATION_KEY = "continuationToken"
+TEAMS_MEMBERS_MORE_KEY = "more"
+TEAMS_MEMBERS_MALFORMED = "Teams members answer is not a member list"
+# Bot Framework's Get Conversation Member: the other read, a GET with no body
+# and no query on one member of one conversation, matched whole, both segments
+# held to the paged path's rule. The relay answers the member's two ids and,
+# when the record names a tenant, whether it is the install's: the gateway
+# refuses a sender of another tenant on that flag, and one with no flag too,
+# and the tenant id itself stays in the broker.
+TEAMS_MEMBER_PATH_RE = re.compile(
+    r"v3/conversations/(?!\./)((?-i:(?![/?#%\\])[\x21-\x7e])+)/members/(?!\.\Z)((?-i:(?![/?#%\\])[\x21-\x7e])+)",
+    re.IGNORECASE,
+)
+TEAMS_MEMBER_PATH_TEMPLATE = "v3/conversations/{conversation}/members/{member}"
+TEAMS_MEMBER_TENANT_KEY = "tenantId"
+TEAMS_MEMBER_SAME_TENANT_KEY = "sameTenant"
+TEAMS_MEMBER_MALFORMED = "Teams member answer is not a member record"
+TEAMS_RELAY_METHODS = frozenset({"POST", "PUT", TEAMS_MEMBERS_METHOD}) | TEAMS_REACTION_METHODS
+# Bot Framework's Create Conversation: the one write outside a conversation's
 # activities. The relay serves it for a one-to-one chat between the bot and
 # one person of the install's tenant, and writes the request body itself from
 # the member's id, so a caller can name who the chat is with and nothing else:
@@ -9968,6 +10211,56 @@ class TeamsRelay:
             TEAMS_CREATE_IS_GROUP_KEY: False,
         }
 
+    @staticmethod
+    def _members_answer(content: bytes) -> dict[str, Any]:
+        """Microsoft's paged members answer cut down to ids and a ``more`` flag.
+
+        Each member keeps ``id`` and ``aadObjectId`` when they are strings and
+        nothing else; ``more`` says a continuation token came back. An answer
+        that is not a JSON object with a ``members`` list is an upstream
+        fault, which the route answers 502.
+        """
+        try:
+            answer = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED) from exc
+        members = answer.get(TEAMS_MEMBERS_LIST_KEY) if isinstance(answer, dict) else None
+        if not isinstance(members, list):
+            raise TeamsUpstreamError(TEAMS_MEMBERS_MALFORMED)
+        continuation = answer.get(TEAMS_MEMBERS_CONTINUATION_KEY)
+        return {
+            TEAMS_MEMBERS_LIST_KEY: [
+                {key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)}
+                for member in members
+                if isinstance(member, dict)
+            ],
+            TEAMS_MEMBERS_MORE_KEY: isinstance(continuation, str) and continuation != "",
+        }
+
+    def _member_answer(self, content: bytes) -> dict[str, Any]:
+        """Microsoft's record of one member cut down to its ids and a tenant flag.
+
+        The member keeps ``id`` and ``aadObjectId`` when they are strings;
+        ``sameTenant`` says the record's tenant id is the install's, compared
+        without case. A record with no tenant id, an empty one, or one that is
+        not a string carries no flag: unknown is not another tenant, and the
+        gateway refuses an answer without the flag in silence. An answer that
+        is not a JSON object is an upstream fault, which the route answers 502.
+        """
+        try:
+            member = json.loads(content.decode("utf-8"))
+        except Exception as exc:
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED) from exc
+        if not isinstance(member, dict):
+            raise TeamsUpstreamError(TEAMS_MEMBER_MALFORMED)
+        answer: dict[str, Any] = {
+            key: member[key] for key in TEAMS_MEMBERS_KEPT_KEYS if isinstance(member.get(key), str)
+        }
+        tenant = member.get(TEAMS_MEMBER_TENANT_KEY)
+        if isinstance(tenant, str) and tenant.strip() and self.tenant_id:
+            answer[TEAMS_MEMBER_SAME_TENANT_KEY] = tenant.strip().lower() == self.tenant_id.lower()
+        return answer
+
     def api_call(
         self,
         service_url: str,
@@ -9983,13 +10276,39 @@ class TeamsRelay:
         if upper_method not in TEAMS_RELAY_METHODS:
             raise ValueError(f"Teams relay refuses HTTP method: {method}")
         clean_path = path.lstrip("/")
+        members_read = False
+        member_read = False
         if clean_path.lower() == TEAMS_CREATE_CONVERSATION_PATH:
             clean_path = TEAMS_CREATE_CONVERSATION_PATH
             payload = self._create_conversation_body(upper_method, payload)
         else:
             if ".." in clean_path.split("/"):
                 raise ValueError(f"Teams relay refuses endpoint: {path}")
-            if TEAMS_REACTION_PATH_RE.match(clean_path):
+            members_path = TEAMS_MEMBERS_PATH_RE.fullmatch(clean_path)
+            member_path = TEAMS_MEMBER_PATH_RE.fullmatch(clean_path)
+            if members_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's members with no payload")
+                members_read = True
+                clean_path = TEAMS_MEMBERS_PATH_TEMPLATE.format(
+                    conversation=members_path.group(1), page_size=TEAMS_MEMBERS_PAGE_SIZE
+                )
+            elif member_path:
+                if upper_method != TEAMS_MEMBERS_METHOD:
+                    raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+                if payload is not None:
+                    raise ValueError("Teams relay reads a conversation's member with no payload")
+                if not self.tenant_id:
+                    raise ValueError("Teams relay reads a member's tenant only with TEAMS_TENANT_ID set")
+                member_read = True
+                clean_path = TEAMS_MEMBER_PATH_TEMPLATE.format(
+                    conversation=member_path.group(1), member=member_path.group(2)
+                )
+            elif upper_method == TEAMS_MEMBERS_METHOD:
+                raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
+            elif TEAMS_REACTION_PATH_RE.match(clean_path):
                 if upper_method not in TEAMS_REACTION_METHODS:
                     raise ValueError(f"Teams relay refuses {upper_method} on: {path}")
             elif not TEAMS_ALLOWED_ACTIVITY_PATH_RE.match(clean_path):
@@ -10021,6 +10340,10 @@ class TeamsRelay:
         )
         with self._open_url(req, timeout=30) as resp:
             content = resp.read()
+            if members_read:
+                return self._members_answer(content)
+            if member_read:
+                return self._member_answer(content)
             if content:
                 try:
                     return json.loads(content.decode("utf-8"))
@@ -11099,8 +11422,9 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
     and `followRedirects=false` for the same host, so a redirect cannot carry
     the CA to another host. git matches the key's URL against the remote's, so the
     file is the CA bundle for that host and nothing else: github.com and
-    gitlab.com go on using the system bundle. This works with git built on
-    either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
+    gitlab.com go on using the system bundle, or the outbound proxy's combined
+    file when one is set (`outbound_ca_git_config`). This works with git built
+    on either OpenSSL or GnuTLS, which `SSL_CERT_FILE` does not.
     """
     pairs: list[tuple[str, str]] = []
     for entry in entries or ():
@@ -11118,6 +11442,28 @@ def forge_ca_git_config(entries) -> tuple[tuple[str, str], ...]:
         # end in .git, so none of its git traffic needs a redirect.
         pairs.append((f"http.https://{host}/.followRedirects", "false"))
     return tuple(pairs)
+
+
+# The file that holds the public roots and the CA bundle of a proxy that
+# re-signs HTTPS (spec.proxy.caBundleRef), as the operator names it. Read from
+# the broker's own environment, which spec.deployment.env cannot set once the
+# operator does.
+OUTBOUND_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE"
+
+
+def outbound_ca_git_config(environ=None) -> tuple[tuple[str, str], ...]:
+    """git config that trusts the outbound proxy's CA bundle on every host.
+
+    The host-less `http.sslCAInfo`: git in the broker image is built on GnuTLS
+    and reads neither `SSL_CERT_FILE` nor `REQUESTS_CA_BUNDLE`, which carry
+    the same file to the broker's other clients. A forge's own
+    `http.https://<host>/.sslCAInfo` (`forge_ca_git_config`) is the more
+    specific key and wins for that host.
+    """
+    ca_file = str((os.environ if environ is None else environ).get(OUTBOUND_CA_BUNDLE_ENV) or "").strip()
+    if not ca_file:
+        return ()
+    return (("http.sslCAInfo", ca_file),)
 
 
 def forge_ca_sources(entries) -> dict[str, str]:
@@ -12914,6 +13260,8 @@ class CommandExecutor:
         # disagree about a host's certificate.
         entries = _ca_reading_entries(_configured_forge_entries())
         self.forge_ca_config = forge_ca_git_config(entries)
+        # The outbound proxy's CA bundle, for every host, in the same layer.
+        self.outbound_ca_config = outbound_ca_git_config()
         self.forge_ca_sources = forge_ca_sources(entries)
         self.forge_ca_files = {entry["host"]: entry["ca_file"] for entry in entries}
         self.environment = {
@@ -12985,6 +13333,7 @@ class CommandExecutor:
             "GIT_SEQUENCE_EDITOR": "false",
             **_git_forced_config_environment(
                 (
+                    *self.outbound_ca_config,
                     *self.forge_ca_config,
                     ("core.hooksPath", str(self.git_hooks_dir)),
                     *GIT_FORCED_CONFIG,
@@ -13003,6 +13352,8 @@ class CommandExecutor:
             "SSL_CERT_FILE",
             "SSL_CERT_DIR",
             "REQUESTS_CA_BUNDLE",
+            "HTTPLIB2_CA_CERTS",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
             "LANG",
             "LC_ALL",
             "TOKEN_BROKER_URL",
@@ -15597,6 +15948,7 @@ class CommandExecutor:
                 _git_forced_config_environment(
                     (
                         *extra_config,
+                        *self.outbound_ca_config,
                         *self.forge_ca_config,
                         ("core.hooksPath", str(self.git_hooks_dir)),
                         *GIT_FORCED_CONFIG,
@@ -17701,7 +18053,8 @@ def mcp_relay_decision(
     A profile worker (#3658) reaches the relay only inside a task: a warm pod
     between tasks holds no task credential, so it gets no reads. With one, it
     is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential counts as
-    none. Everyone else gets the table.
+    none, and a claims-only one never arrives as a task (ProfileTaskGate.admit).
+    Everyone else gets the table.
     """
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
@@ -17873,6 +18226,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # serve() when the authenticator confers that role. None leaves a profile
     # caller with no task, so local-only commands only.
     profile_gate: ProfileTaskGate | None = None
+    # The session role's credential gate (build_session_gate), set by serve()
+    # when the authenticator confers that role. None: a session caller's
+    # credential header is refused, and without one it is admitted as always.
+    session_gate: SessionTurnGate | None = None
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -17927,6 +18284,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if not self._role_permits(self.principal):
             return None
         if self.principal.role == CALLER_ROLE_PROFILE and not self._admit_task(self.principal):
+            return None
+        if self.principal.role == CALLER_ROLE_SESSION and not self._admit_session(self.principal):
             return None
         return self.principal
 
@@ -18018,6 +18377,48 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return False
         return True
 
+    def _admit_session(self, principal: Principal) -> bool:
+        """Bind a session caller's credential, or answer 403 and return False.
+
+        With no credential header the session role is admitted exactly as
+        before. A present one goes through the session gate (SessionTurnGate)
+        and nothing else: the task-signing key never verifies it, and the
+        session-signing key never verifies a profile caller's. Refused the
+        way _admit_task refuses, under RULE_TASK_CREDENTIAL; the token is never
+        logged.
+        """
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if not values:
+            return True
+        try:
+            if len(values) > 1:
+                raise TaskCredentialRefused("more than one task credential header")
+            if not values[0].strip():
+                return True
+            gate = self.session_gate
+            if gate is None:
+                raise TaskCredentialRefused("this broker verifies no session credentials")
+            self.principal = gate.admit(principal, values[0])
+        except TaskCredentialRefused as exc:
+            LOGGER.warning(
+                "refused a session credential path=%s principal=%s pod=%s reason=%s",
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                _sanitize_for_logging(principal.pod),
+                _sanitize_for_logging(str(exc), max_length=256),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_TASK_CREDENTIAL,
+                    "message": f"The session credential was refused: {exc}.",
+                },
+            )
+            return False
+        return True
+
     def _role_permits(self, principal: Principal) -> bool:
         """Answer 403 and return False if this caller's side may not use this route.
 
@@ -18026,10 +18427,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         yours". Collapsing them would tell the gateway its token had expired
         when what happened is that it asked for a route belonging to the shell.
 
-        A principal with no role reaches everything. That is the
-        ``NullAuthenticator`` behind a Unix socket, and a broker whose operator
-        has not been upgraded to project a second audience yet; ``role`` is set
-        only where the API server confirmed which audience it validated.
+        A principal with no role reaches everything, but only behind an
+        authenticator that authenticates nobody: the ``NullAuthenticator`` on
+        a private socket. Under any other it is refused here, and
+        ``ServiceAccountAuthenticator`` never produces one anyway: it requires
+        every audience to confer a role and refuses a token that would carry
+        none, and ``build_authenticator`` refuses to start without the chat
+        audience.
         """
         if principal.role == CALLER_ROLE_TEAMS_INBOUND and (
             self.command != "POST" or self.path != TEAMS_INBOUND_ROUTE
@@ -18050,7 +18454,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         needed = required_roles(self.path)
-        if not needed or not principal.role or principal.role in needed:
+        if not needed or principal.role in needed:
+            return True
+        # No role reaches everything only behind an authenticator that
+        # declares it authenticates nobody (NullAuthenticator on a private
+        # socket); any authenticator that does confers a role, so none here is
+        # refused. An authenticator that declares neither, or none at all,
+        # counts as authenticating: the missing case lands on the closed side.
+        if not principal.role and not getattr(getattr(self, "authenticator", None), "authenticates", True):
             return True
         LOGGER.warning(
             "refused a route this caller's role does not reach path=%s role=%s needed=%s",
@@ -18423,16 +18834,21 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         },
                     )
                     return
-            rule = report_write_permitted(
-                role,
-                profile,
-                getattr(task, "trigger", None) if task is not None else None,
-                segments[3],
-                segments[4],
-                gitops_key,
-                self.report_profiles,
-                registered,
-            )
+            if report_route_kind(path) == REPORT_ROUTE_DECLARED:
+                # Its own rule alone (report_declared_permitted), relayed
+                # unstamped like a run-start record: it is no report.
+                rule = report_declared_permitted(role, task, segments[3], segments[4], segments[-1], gitops_key)
+            else:
+                rule = report_write_permitted(
+                    role,
+                    profile,
+                    getattr(task, "trigger", None) if task is not None else None,
+                    segments[3],
+                    segments[4],
+                    gitops_key,
+                    self.report_profiles,
+                    registered,
+                )
             # The PUT of a ring entry carries the writer stamp, made from the
             # verified caller and nothing the request says. A run-start record
             # (REPORT_ROUTE_RUN_START) is relayed unstamped: it is no report,
@@ -18887,6 +19303,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         confined: task_confinement.Confined | None = None
         if principal.role == CALLER_ROLE_PROFILE:
             try:
+                # A profile task's log read leaves out the container logs of
+                # the profile namespace and of the platform namespace
+                # (withhold_own_logs), whether or not the install excludes
+                # a cluster.
+                argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
                 # A local-only-shaped command the read-only policy refused is
@@ -19096,7 +19517,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.FORBIDDEN, refusal)
                 return
 
-            # A describe or node-pool read naming an excluded cluster, for every
+            # A describe or node-pool read naming an excluded cluster, or a serial
+            # port read naming one's node, for every
             # caller: after confinement, so a profile caller's argv carries its
             # target's project, location and cluster, and after the gates, so a
             # command they refuse has had its own rule (cluster_metadata_scope).
@@ -19798,7 +20220,39 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return None
         exclusions = getattr(self, "exclusions", None)
-        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
+        principal = self.principal
+        if rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and getattr(principal, "role", "") == CALLER_ROLE_PROFILE:
+            # A profile caller's read also leaves out the container logs of the
+            # profile namespace and of the platform namespace, as its `gcloud
+            # logging read` does (withhold_own_logs), whether or not the install
+            # excludes a cluster; a filter the clause can't go on is refused.
+            try:
+                parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
+                    parsed.get(api_policy.LOGGING_FILTER, ""),
+                    exclusions,
+                    withheld_log_namespaces(principal.workload, os.environ),
+                )
+            except cluster_metadata_scope.WithheldLogs as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, task_confinement.RULE_PROFILE_LOG_READ,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=task_confinement.RULE_PROFILE_LOG_READ),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": task_confinement.RULE_PROFILE_LOG_READ,
+                        "message": str(exc),
+                    },
+                )
+                return None
+            except scope_exclude.ExcludedCluster as exc:
+                self._refuse_excluded_cluster(
+                    exc, request_id, audit, lambda _status: None,
+                )
+                return None
+        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
             # The same clause `gcloud logging read` gets (cluster_metadata_scope):
             # an excluded cluster's entries never come back.
             try:
@@ -20559,9 +21013,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         (409 DIAL_OFF), so a stale report cannot outlive the switch.
 
         The chat role, named: ROUTE_ROLES admits a principal with no role
-        everywhere (a broker no operator has given a second audience), and on
-        such a broker the sandbox's token would carry no role either. A dial the
-        model could move is no dial, so that caller is refused here.
+        everywhere behind the NullAuthenticator on a private socket, and there
+        the sandbox's call would carry no role either. A dial the model could
+        move is no dial, so that caller is refused here.
         """
         if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
             LOGGER.warning(
@@ -22302,6 +22756,7 @@ def serve(args: argparse.Namespace) -> None:
     # deployment fails at boot rather than on the first request.
     CredentialProxyHandler.authenticator = build_authenticator()
     CredentialProxyHandler.profile_gate = build_profile_gate(CredentialProxyHandler.authenticator)
+    CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is
         # believed from this pid alone (EnvoyPeerCheck).

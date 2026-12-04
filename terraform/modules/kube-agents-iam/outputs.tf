@@ -75,7 +75,8 @@ output "scope_shared_vpc_hosts" {
   description = <<-EOT
     The Shared VPC host projects scope.shared_vpc_hosts named. One that is
     not otherwise in scope, and is not project_id, is bound with
-    roles/compute.viewer alone, so the reconcile's lookup can read it
+    roles/compute.viewer alone, so the reconcile's lookup and the networking
+    audit's Compute reads can read it
     (scope_lookup_only_hosts); one that is in scope carries scope_roles like
     any other member.
   EOT
@@ -107,7 +108,8 @@ output "scope_bound_projects" {
 output "scope_lookup_only_hosts" {
   description = <<-EOT
     The Shared VPC hosts bound with roles/compute.viewer alone, for the
-    reconcile's lookup of their service projects: every host in
+    reconcile's lookup of their service projects and the networking audit's
+    Compute reads: every host in
     scope.shared_vpc_hosts that is neither project_id nor in
     scope_bound_projects.
   EOT
@@ -149,4 +151,9 @@ output "scope_export_projects" {
     time, as scope_discovered_projects is.
   EOT
   value       = sort(tolist(setsubtract(local.scope_listed_projects, toset([var.project_id]))))
+}
+
+output "calendar_mode_advice_role" {
+  description = "Full name of the calendar-mode advice custom role bound to the agent (projects/<project>/roles/kubeAgentsCalendarModeAdvice), or null while calendar_mode_advice_enabled is false."
+  value       = var.calendar_mode_advice_enabled ? google_project_iam_custom_role.calendar_mode_advice[0].id : null
 }

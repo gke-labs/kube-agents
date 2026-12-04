@@ -37,6 +37,11 @@ locals {
     # project's RolloutSequences on the GKE Hub role granted below; the API has
     # to be on for the grant to buy anything.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights on the Recommender
+    # viewer role granted below; the API has to be on for the grant to buy
+    # anything.
+    "recommender.googleapis.com",
     # Unconditional: the cluster is created with the Backup for GKE agent
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
@@ -229,6 +234,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -635,7 +641,10 @@ module "kube_agents_iam" {
   project_id    = var.project_id
   namespace     = var.namespace
   project_roles = local.agent_project_roles
-  scope         = var.scope
+  # Beside the permission set, not in it: the one-permission calendar-mode
+  # advice role, off unless asked for.
+  calendar_mode_advice_enabled = var.enable_calendar_mode_advice
+  scope                        = var.scope
   # The scoped service account pool, derived in the module from the same
   # scope object: armed by the switch alone, never by the scope.
   scoped_pool_enabled      = var.scoped_pool_enabled

@@ -272,6 +272,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # one call agents/platform/scripts/sandbox_exec.py and run it over SSH instead.
 # The guard at the end of this stage fails the build if any of them returns.
 
+# pysocks is for httplib2, the transport under google-api-python-client (the
+# credential broker's Google Chat API client): without it httplib2 ignores
+# HTTPS_PROXY and connects directly, so behind an outbound proxy
+# (spec.proxy) the broker's Chat API calls never reach the proxy. Measured in
+# this image: no CONNECT at the proxy without it, one with it. The check at
+# the end fails the build if httplib2 loses its proxy support again.
 RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
     ddgs \
     google-api-python-client \
@@ -282,7 +288,11 @@ RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
     kubernetes \
     opentelemetry-api \
     opentelemetry-sdk \
-    opentelemetry-exporter-otlp-proto-http
+    opentelemetry-exporter-otlp-proto-http \
+    pysocks && \
+    /opt/hermes/.venv/bin/python3 -c "import httplib2; \
+assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
+assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'"
 
 # Google Chat: two fixes upstream has not made as of v2026.9.14. (1) cards.format_message (moved out of
 # adapter.py upstream) restores placeholders in insertion order, so a header/bold/link wrapping inline

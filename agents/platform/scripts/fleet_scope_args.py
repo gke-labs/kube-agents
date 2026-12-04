@@ -35,6 +35,14 @@ SCOPE_EXCLUDE_CLUSTERS_HELP = (
     "operator excluded them on purpose. The networking and GCE audits accept the flag and still count an "
     "excluded cluster's subnet usage and node VMs"
 )
+SCOPE_NETWORK_HOSTS_FLAG = "--scope-network-hosts"
+SCOPE_NETWORK_HOSTS_HELP = (
+    "comma-separated project IDs from the same tool: declared Shared VPC hosts (spec.scope.sharedVpcHosts) that "
+    "are not also in --scope-projects. The install holds roles/compute.viewer there and no cluster read, so the "
+    "networking audit reads their Compute objects (firewall rules among them) and nothing else; the stockout "
+    "collector counts them in the declared scope when it splits a shared reservation's consumers; the other "
+    "collectors accept the flag and ignore it"
+)
 SCOPE_UNREAD_HELP = (
     "project=outcome entries from the same tool: declared projects this install could not read, "
     "recorded as a coverage gap rather than silently absent"
@@ -121,6 +129,7 @@ def add_scope_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(SCOPE_PROJECTS_FLAG, default=None, help=SCOPE_PROJECTS_HELP)
     parser.add_argument(SCOPE_UNREAD_FLAG, default=None, help=SCOPE_UNREAD_HELP)
     parser.add_argument(SCOPE_EXCLUDE_CLUSTERS_FLAG, default=None, type=_exclude_clusters_arg, help=SCOPE_EXCLUDE_CLUSTERS_HELP)
+    parser.add_argument(SCOPE_NETWORK_HOSTS_FLAG, default=None, help=SCOPE_NETWORK_HOSTS_HELP)
 
 
 def _exclude_clusters_arg(value: str) -> str:
@@ -209,13 +218,22 @@ class DeclaredScope:
         self.projects: list[str] | None = None
         self.unread: list[tuple[str, str]] = []
         self.excluded_clusters: frozenset[tuple[str, str, str]] = frozenset()
+        # The declared Shared VPC hosts outside the sweep: Compute-only
+        # targets for the networking audit (`--scope-network-hosts`).
+        self.network_hosts: list[str] = []
         # What `drop_excluded` dropped, per project, as (name, location): a
         # collector that judges project-level objects (a disk, a forwarding
         # rule, an address) against the clusters it read must still know these
         # exist, or their objects read as orphaned (fleet_waste.py).
         self.dropped: dict[str, list[tuple[str, str]]] = {}
 
-    def set(self, scope_projects: str | None, scope_unread: str | None, scope_exclude_clusters: str | None = None) -> None:
+    def set(
+        self,
+        scope_projects: str | None,
+        scope_unread: str | None,
+        scope_exclude_clusters: str | None = None,
+        scope_network_hosts: str | None = None,
+    ) -> None:
         """Records `--scope-projects` and `--scope-unread`. Either flag passed,
         even blank, is a declared scope; `projects` is then the list, possibly
         empty. Neither flag on a sandbox whose operator says the install
@@ -224,13 +242,19 @@ class DeclaredScope:
         `args_missing` set, so the run reports rather than lists. `projects`
         is None only when nothing declares a scope. `--scope-exclude-clusters`
         names clusters to drop and does not by itself declare a scope: the
-        tool passes it beside the other two, never alone."""
+        tool passes it beside the other two, never alone. Neither does
+        `--scope-network-hosts`, whose hosts are kept only under a declared
+        scope and never repeat a swept project."""
         flagged = scope_projects is not None or scope_unread is not None
         self.args_missing = not flagged and sandbox_declares_scope()
         self.declared = flagged or self.args_missing
         self.projects = parse_scope_projects(scope_projects) if self.declared else None
         self.unread = parse_scope_unread(scope_unread)
         self.excluded_clusters = parse_scope_exclude_clusters(scope_exclude_clusters)
+        swept = set(self.projects or [])
+        self.network_hosts = (
+            [host for host in parse_scope_projects(scope_network_hosts) if host not in swept] if self.declared else []
+        )
         self.dropped = {}
 
     def drop_excluded(self, project: str, clusters: list) -> list:

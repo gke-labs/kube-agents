@@ -14,6 +14,57 @@ The Platform Agent's `SOUL.md` forbids direct infrastructure mutations. When the
 - **Compatibility with your existing GitOps.** ArgoCD, Flux, RootSync — whichever reconciler you already run applies the merged change. The agent doesn't compete with your reconciler.
 - **Least privilege on the cluster.** The agent's Kubernetes identity cannot mutate workloads or cluster state — its only write grant is a leader-election housekeeping Role confined to its own namespace — so even a misled persona cannot change a cluster through the Kubernetes API. Its GCP identity is a separate question, governed by the install-time permission set (`read-only` by default; `custom`, where you name every role, is the only way to widen it). See [Security &amp; IAM](/kube-agents/reference/security-and-iam/#what-the-agent-can-and-cannot-do).
 
+## Repository roles
+
+Each entry in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegrationrepositories) has a `role`. The role says what the agent does with that repository.
+
+|                                 | `gitops`                                                                              | `managed`                                                                                  | `context`                                                          |
+| ------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| How many                        | At most one                                                                           | Any number                                                                                 | Any number                                                         |
+| Access                          | Read and write. File changes go through pull requests.                                | Read and write. File changes go through pull requests.                                     | Read only                                                          |
+| Fleet audit                     | By default, a run puts its ledger issue and its fix pull requests here                | Only when a run names it, or when it is the only `managed` repository and none is `gitops` | Never the target. An audit reads a GitHub one for declared intent. |
+| A pull request that you ask for | When it is the only writable repository, or when the request or the resource names it | When it is the only writable repository, or when the request or the resource names it      | Never                                                              |
+
+The list holds up to 64 entries across the three roles.
+
+The `gitops` and `managed` roles give the agent the same access. The `gitops` role also makes the repository a default target: the fleet audit goes there, and so does the issue of the [first-run report](/kube-agents/concepts/chatops/#first-run-onboarding) when the repository is on GitHub. If your team has several repositories that it calls GitOps repositories, give `role: gitops` to the one that gets the audit ledger and `role: managed` to the others. [Which repository gets the ledger](#which-repository-gets-the-ledger) has the details.
+
+For a pull request that you ask for outside the fleet audit, an install with one writable repository, `gitops` or `managed`, uses that repository. An install with more than one writable repository has no default. The agent then uses the repository that your request names. For an existing resource, it also reads the labels and annotations of the resource for the repository that controls it. If neither names a repository, the agent asks which one to use.
+
+This values file declares one `gitops` repository, three `managed` repositories and one `context` repository in one GitHub organization. The names are examples.
+
+```yaml
+platformAgent:
+  integration:
+    forges:
+      - name: github
+        provider: github
+        namespace: example-org
+    repositories:
+      # The default target of the fleet audit: its ledger issue and its fix
+      # pull requests.
+      - forge: github
+        repository: fleet-infra
+        role: gitops
+      # More repositories that the agent can change, for example one Flux
+      # repository for each environment and one Terraform repository.
+      - forge: github
+        repository: clusters-production
+        role: managed
+      - forge: github
+        repository: clusters-staging
+        role: managed
+      - forge: github
+        repository: terraform-network
+        role: managed
+      # Optional: a repository that the agent only reads.
+      - forge: github
+        repository: terraform-modules
+        role: context
+```
+
+An install that `install.sh` made for github.com also needs its `github` block cleared. [Adding repositories to a github.com install](/kube-agents/operator/platformagent-crd/#adding-repositories-to-a-githubcom-install) has that step, the one-organization rule of the GitHub App, and the steps to remove a repository.
+
 ## Write scope shapes a diagnosis
 
 The repositories in [`spec.integration.repositories`](/kube-agents/operator/platformagent-crd/#specintegration) set two boundaries, and they are not the same. A `gitops` or `managed` repository is where a pull request can go. A `context` repository is where the agent may read to find out where a value comes from. So is a public repository that a managed declaration points at: a Flux `GitRepository`, an Argo CD `source.repoURL`, a Terraform module `source`. The agent reads such a repository with the `inspect-repository` skill, through the credential broker, with a context repository's read-only credential or none. Nothing writes there: the broker [refuses a context repository every write](/kube-agents/operator/platformagent-crd/#specintegrationrepositories).

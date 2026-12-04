@@ -280,10 +280,10 @@ func (k *kanbanTracker) ensureMapsLocked() {
 // TASKS; the bridge's own synthesis reads the report from kanban.db instead.
 // A findings preview returns with a live channel that persists nothing
 // (#4975).
-func cardStep(c kanbanCardRow, settled, total int, parentTaskID string) stepmsg.Step {
+func cardStep(c kanbanCardRow, settled, total int, parentTaskID string, act *activityState) stepmsg.Step {
 	// The title is model-written too (the coordinator names the card when it
 	// files it), so it passes the scrubber as a net, like an argument value.
-	title := answerscrub.ScrubInline(strings.TrimSpace(c.Title))
+	title := titleText(c.Title, runSeen(act))
 	shortTitle := shortCardClusterOrTitle(title)
 	if shortTitle == "" {
 		shortTitle = c.ID
@@ -368,7 +368,7 @@ func (b *Bridge) stopSessionCards(sessionID string) (*cardStopResponse, string) 
 	// control sends (postCardStop, through routeFor). An identity-only route
 	// (Platform empty: a Google-token A2A door's, kept for memory isolation)
 	// carries an a2a: key the control never sends, so it falls back to
-	// routeFor below, as the control does, and the two stops share
+	// routeForWith below, as the control does, and the two stops share
 	// session-kv's single flight.
 	var conversation string
 	if route.Platform != "" {
@@ -386,7 +386,7 @@ func (b *Bridge) stopSessionCards(sessionID string) (*cardStopResponse, string) 
 		contextID = strings.TrimPrefix(sessionID, apiSessionIDPrefix)
 	}
 	if conversation == "" && len(meta.Authority) > 0 {
-		if r, err := routeFor(&lib.Envelope{ContextID: contextID, Authority: meta.Authority}); err == nil {
+		if r, err := routeForWith(&lib.Envelope{ContextID: contextID, Authority: meta.Authority}, b.cfg.InjectRoute); err == nil {
 			conversation = r.Conversation
 		}
 	}
@@ -474,19 +474,19 @@ func (b *Bridge) finalizeWaitCanceled(run *taskRun, taskCtx context.Context, err
 		return
 	}
 	answer, why := b.stopSessionCards(sessionID)
-	text, data := canceledCardStopResult(answer, why)
+	text, data := canceledCardStopResult(answer, why, run.act.Load())
 	b.finalizeData(run, lib.StateCanceled, "reason: canceled-by-request", text, data)
 }
 
 // canceledCardStopResult is the canceled terminal's result for a turn that
 // held for its cards: the card-stop text and CardStop part when session-kv
 // answered, else a text saying the stop was not confirmed and why.
-func canceledCardStopResult(answer *cardStopResponse, why string) (string, []byte) {
+func canceledCardStopResult(answer *cardStopResponse, why string, act *activityState) (string, []byte) {
 	if answer == nil {
 		return "canceled; the card stop was not confirmed (" + why + ")", nil
 	}
 	text := "canceled; " + cardStopText(answer)
-	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: cardStopResult(answer)})
+	part, err := lib.CardStopPart(lib.CardStop{CardStopResult: cardStopResult(answer, act)})
 	if err != nil {
 		return text, nil
 	}
@@ -680,7 +680,7 @@ func inferKanbanCardVerdict(c kanbanCardRow) string {
 // which is the answer the user asked for; and for any other end, a line
 // naming the card and how it ended. Its error text is the debugging switch's
 // to add (BRIDGE_DEBUG_ERROR_TEXT), as for a tool call's.
-func cardAnswerText(c kanbanCardRow) string {
+func cardAnswerText(c kanbanCardRow, act *activityState) string {
 	st := strings.ToLower(strings.TrimSpace(c.Status))
 	switch {
 	case isKanbanStatusBlocked(st):
@@ -702,7 +702,7 @@ func cardAnswerText(c kanbanCardRow) string {
 			return out
 		}
 	}
-	title := shortCardClusterOrTitle(answerscrub.ScrubInline(strings.TrimSpace(c.Title)))
+	title := shortCardClusterOrTitle(titleText(c.Title, runSeen(act)))
 	if title == "" {
 		return fmt.Sprintf("Kanban card `%s` finished with status `%s`.", c.ID, st)
 	}
@@ -928,7 +928,7 @@ poll:
 					if !isKanbanStatusSettled(c.Status) || (act != nil && !act.markCardSettledReported(kanbanDeliveryKey(c.ID, c.Status, c.BlockEventID))) {
 						continue
 					}
-					st := cardStep(c, settledCount, totalCount, "")
+					st := cardStep(c, settledCount, totalCount, "", act)
 					progText := fmt.Sprintf("Kanban specialist checks: %d/%d settled (%d running) — latest: %s (%s)",
 						settledCount, totalCount, totalCount-settledCount, st.Subtask.Title, st.Subtask.Verdict)
 					func() {
@@ -947,7 +947,7 @@ poll:
 					var parts []string
 					for _, c := range relevant {
 						b.markKanbanCardDeliveredForStatus(c.ID, c.Status, c.BlockEventID)
-						if out := cardAnswerText(c); out != "" {
+						if out := cardAnswerText(c, act); out != "" {
 							parts = append(parts, out)
 						}
 					}

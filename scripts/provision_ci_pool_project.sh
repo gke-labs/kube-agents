@@ -475,6 +475,7 @@ gcloud services enable \
   monitoring.googleapis.com \
   cloudtrace.googleapis.com \
   gkehub.googleapis.com \
+  recommender.googleapis.com \
   anthosconfigmanagement.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
@@ -591,11 +592,15 @@ done
 # compute.loadBalancerAdmin: the stack plants a backend service and a health
 # check on the default pool's instance group (readiness-lb-drain-timeout,
 # defects-b.tf), and the create needs compute.backendServices.*,
-# compute.healthChecks.* and compute.instanceGroups.use.
+# compute.healthChecks.* and compute.instanceGroups.use; the rejected PSC
+# endpoint (psc-rejected-endpoint, main.tf) adds an unmanaged instance group
+# (compute.instanceGroups.create), a regional health check and backend service.
 # compute.networkAdmin: the stack plants a VPC network peered with `default`
 # (declared-mtu-peering, main.tf), and the create needs compute.networks.create,
 # .delete, .addPeering, .removePeering and .updatePeering, which no other role
-# here carries.
+# here carries; the rejected PSC endpoint adds two VPCs and their subnets, a
+# service attachment (compute.serviceAttachments.*, networkAdmin's alone), two
+# forwarding rules (one a PSC endpoint) and an internal address.
 # gkehub.editor: the stack registers seeded-a to the project's fleet and turns
 # on the Config Sync feature for it on a project listed in
 # post_merge_sync_projects (bench/tf/fleet/config-sync.tf), which needs
@@ -963,6 +968,15 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # granting one leases fine and dies the first night the other draws it.
     # Topic-scoped, so this is publish on one topic rather than a Pub/Sub role
     # on the project.
+    #
+    # enable_calendar_mode_advice binds the one-permission
+    # compute.advice.calendarMode custom role to kubeagents-platform-gsa beside
+    # the read-only set. The nightly's obtainability-window-planning-probe runs
+    # `gcloud beta compute advice calendar-mode`, which no viewer role
+    # authorizes, so without it the agent under test blocks on the permission
+    # and the case fails on a credential rather than on its reasoning (#1833).
+    # verify_ci_pool_project.py expects the role, so a project provisioned
+    # before this line reports it missing with the section 3 hand repair.
     cat > "${TFVARS}" <<EOF
 project_id          = "${PROJECT_ID}"
 cluster_name        = "${HOST_CLUSTER_NAME}"
@@ -971,6 +985,7 @@ api_server_key      = "$(openssl rand -hex 16)"
 model_provider      = "vertex_ai"
 enable_drift_pubsub = true
 drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]
+enable_calendar_mode_advice = true
 EOF
 
     KUBE_AGENTS_STATE_BUCKET="${STATE_BUCKET}" \

@@ -277,6 +277,10 @@ AUDITS: dict[str, AuditSpec] = {
             "image-pull-failing",
             "apiserver-configmap-lease-write-storm",
             "missing-ephemeral-storage-limit",
+            "boot-disk-log-throughput",
+            "observability-agent-oom-or-crashloop",
+            "fluentbit-cpu-throttling-backpressure",
+            "hostpath-mount-propagation",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -434,6 +438,7 @@ AUDITS: dict[str, AuditSpec] = {
             "ccc-unbacked-manual-fallback",
             "capacity-buffer-not-ready",
             "gpu-pool-missing-taint",
+            "nap-multifamily-node-affinity",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -457,6 +462,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "ccc-unbacked-manual-fallback",
                     "capacity-buffer-not-ready",
                     "gpu-pool-missing-taint",
+                    "nap-multifamily-node-affinity",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
@@ -469,7 +475,7 @@ AUDITS: dict[str, AuditSpec] = {
         # finding; the join tells the arms apart by the collector's excerpt
         # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
         # validator cannot, and the SOP's step carries that distinction. The
-        # other fourteen are capacity faults no
+        # other fifteen are capacity faults no
         # declaration excuses: a quota near its limit, a ComputeClass with no
         # fallback, a Spot shape that gets preempted, an autoscaler that
         # already failed to add a node.
@@ -487,10 +493,11 @@ AUDITS: dict[str, AuditSpec] = {
             "firewall-world-open-ingress",
             "missing-nodelocal-dnscache",
             "firewall-health-check-shadowed",
+            "firewall-orphaned-cluster-rule",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # seven. This stream enumerates no clusters.
+        # eight. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -503,6 +510,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "firewall-world-open-ingress",
                     "missing-nodelocal-dnscache",
                     "firewall-health-check-shadowed",
+                    "firewall-orphaned-cluster-rule",
                 ),
             ),
         ),
@@ -510,13 +518,13 @@ AUDITS: dict[str, AuditSpec] = {
         # sets, each peered network's MTU, and reads nothing live, so the only
         # one a repository declaration may keep off the ledger (a jumbo-frame
         # network peered with a 1460 one on purpose). One arm, one object kind
-        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other seven are
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other eight are
         # faults no declaration excuses: a range under 15% free, a VM at its
         # NAT port ceiling, a rejected PSC connection, a preview or duplicate
         # Cloud Armor rule on a production backend, a management port open to
         # the internet on a live external address, a Standard cluster without
         # NodeLocal DNSCache, a DENY that blocks the health-check probes of
-        # live backends.
+        # live backends, a GKE rule left by a deleted cluster.
         declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
@@ -677,6 +685,21 @@ COMMAND_UNCOMPARED_MARKS = ("<", "$", "{", "…", "/")
 # The names of the carry rules, as the run log prints them.
 CARRY_RULE_OTHER_CLUSTER = "a command for another cluster"
 CARRY_RULE_OWNER_VALUE = "a literal value where the SOP leaves the value to the owner"
+CARRY_RULE_SERVICE_OWNED_RULE = "a delete or update of a firewall rule GKE wrote for a Service"
+# The networking collector's excerpt clause for a finding whose own rule GKE
+# wrote for a Service (networking_audit.py `SERVICE_CLAUSE` with
+# `SERVICE_SUBJECT_RULE`; test_networking_audit.py holds the two in step).
+# GKE reconciles such a rule back, so SOP §2.6 fixes the Service instead.
+SERVICE_OWNED_RULE_PHRASE = "the rule written by GKE for Service(s) "
+# The checks whose fix for that rule is the Service. §2.8 names the Service
+# behind the shadowed allows, not the finding's own rule (a DENY a person
+# owns); §2.9 carries the same clause, but deleting a confirmed orphan is its
+# fix.
+SERVICE_OWNED_RULE_CHECKS = ("firewall-world-open-ingress",)
+# The finding object of a firewall rule, and the gcloud words that change one.
+FIREWALL_RULE_OBJECT_PREFIX = "FirewallRule/"
+FIREWALL_RULES_GROUP = "firewall-rules"
+FIREWALL_RULE_WRITE_VERBS = ("delete", "update")
 
 # Every finding must carry all three. The hint is quoted back in the rejection,
 # because "recommendation.rationale is required" does not tell the model what
@@ -1334,7 +1357,7 @@ CHECK_PHRASES = {
     "service-port-unresolved": "{object} points at a port no pod exposes",
     "liveness-preempts-readiness": "{object} restarts before it is ready",
     "spread-not-achieved": "{object} isn't spread the way it asks",
-    "prestop-outlives-grace": "{object} is killed before its shutdown hook ends",
+    "prestop-outlives-grace": "{object} gets about two seconds to shut down",
     "rwo-claim-contended": "{object} shares a volume only one node can write",
     "hpa-floors-at-one": "{object} can scale down to one replica",
     "pdb-overlapping": "{object} has overlapping disruption budgets",
@@ -1345,6 +1368,10 @@ CHECK_PHRASES = {
     "image-pull-failing": "{object} cannot pull its image",
     "apiserver-configmap-lease-write-storm": "{object} disables client-side Kubernetes API rate limiting",
     "missing-ephemeral-storage-limit": "{object} has no ephemeral-storage limit",
+    "boot-disk-log-throughput": "{object} boot disk throughput or kubelet log rotation at risk",
+    "observability-agent-oom-or-crashloop": "{object} is OOM-killed, crash-looping, or unschedulable",
+    "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
+    "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -1408,6 +1435,7 @@ CHECK_PHRASES = {
     "ccc-unbacked-manual-fallback": "ComputeClass `{object}` lists machine options that it cannot use",
     "capacity-buffer-not-ready": "{object} capacity buffer cannot provision warm headroom",
     "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
+    "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",
@@ -1417,6 +1445,7 @@ CHECK_PHRASES = {
     "firewall-world-open-ingress": "{object} firewall rule is open to the internet",
     "missing-nodelocal-dnscache": "{object} cluster runs without NodeLocal DNSCache",
     "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
+    "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
@@ -1996,6 +2025,25 @@ MAX_DELTA_ROWS = 50
 # rows are — a fleet with hundreds of declared postures still publishes its
 # findings, and says how many rows it left out.
 MAX_DECLARED_ROWS = 50
+# Cloud Recommender corroboration attached to a finding under
+# `evidence.corroboration` (either one object or a list of objects) and active
+# Recommender recommendations that matched no kube-agents finding, rendered once
+# on the ledger under `UNCOVERED_RECOMMENDATIONS_HEADING` and never promoted to
+# findings or `/remediate`.
+CORROBORATION_KEY = "corroboration"
+CORROBORATION_RESOURCE_KEYS = ("recommendation", "insight", "name")
+CORROBORATION_SAVING_KEY = "monthly_saving"
+CORROBORATION_SUBTYPE_KEY = "subtype"
+CORROBORATION_RECOMMENDER_KEY = "recommender"
+CORROBORATION_DESCRIPTION_KEY = "description"
+CORROBORATION_TARGET_KEY = "target"
+CORROBORATION_EMPTY_CELL = "—"
+CORROBORATION_CLAUSE_SEPARATOR = "; "
+MAX_CORROBORATION_TEXT_CHARS = 300
+MAX_CORROBORATION_ENTRIES = 5
+UNCOVERED_RECOMMENDATIONS_KEY = "uncovered_recommendations"
+UNCOVERED_RECOMMENDATIONS_HEADING = "## Open GKE recommendations not covered by this audit"
+MAX_UNCOVERED_RECOMMENDATIONS_ROWS = 25
 # What a `declared[]` entry must point at. A declared posture with nothing to
 # point at is a finding the worker chose not to write, so all three are
 # required: the repository and path a reviewer opens, and the lines that pin
@@ -3433,6 +3481,7 @@ TRIAGE_REASONS = {
     "serviceentry-owner": "narrows one team's ServiceEntry, and which team keeps the host is the owners' call",
     "manual-pool-fallback": "creates node pools or turns on automatic node pool creation, and which of the two is the owners' call",
     "image-pull": "follows from why the pull fails, which the alert's triage establishes and this audit does not",
+    "boot-disk-sizing": "changes node-pool boot disk type/size or kubelet config, which recreates nodes and requires operator rollout",
 }
 NO_SWEEP_TRIAGE = frozenset(TRIAGE_REASONS)
 
@@ -5927,34 +5976,37 @@ def render_chat_report(
         )
     else:
         head = findings_headline(name, findings, new, resolved, delta_known)
-    lines = [head]
+    def _one_line(text: object) -> str:
+        return " ".join(str(text).split())
+
+    lines = [_one_line(head)]
     since = since_scheduled_line(payload, delta_known)
     if since:
-        lines.append(f"- {since}")
+        lines.append(f"- {_one_line(since)}")
     for label, key in (
         ("Pull requests opened", "prs_opened"),
         ("Pull requests waiting for review", "prs_still_open"),
         ("Pull requests closed", "prs_closed"),
     ):
-        urls = [str(url) for url in payload.get(key) or []]
+        urls = [_one_line(url) for url in payload.get(key) or [] if _one_line(url)]
         if urls:
             lines.append(f"- {label}: " + ", ".join(urls))
     gaps = list(payload.get("coverage_gaps") or [])
     if gaps:
-        lines.append("- Coverage is incomplete: " + "; ".join(redact_secrets(gap) for gap in gaps))
+        lines.append("- Coverage is incomplete: " + "; ".join(_one_line(redact_secrets(gap)) for gap in gaps))
     under_gap = list(payload.get(UNREPORTED_UNDER_GAP_KEY) or [])
     if under_gap:
         lines.append(
             f"- {len(under_gap)} finding(s) are no longer reported while a coverage gap stays "
-            f"(not resolved): " + ", ".join(under_gap)
+            f"(not resolved): " + ", ".join(_one_line(item) for item in under_gap)
         )
     if unaccounted:
-        lines.append("- Not accounted for: " + ", ".join(unaccounted))
+        lines.append("- Not accounted for: " + ", ".join(_one_line(item) for item in unaccounted))
     retired = list(payload.get(RETIRED_UNLISTED_KEY) or [])
     if retired:
         lines.append(
             f"- {len(retired)} finding(s) retired with the ledger, not confirmed fixed: their "
-            "cluster is no longer in the fleet listing: " + ", ".join(retired)
+            "cluster is no longer in the fleet listing: " + ", ".join(_one_line(item) for item in retired)
         )
     dropped = list(payload.get(UNPUBLISHED_CANDIDATES_KEY) or [])
     if dropped:
@@ -5964,7 +6016,7 @@ def render_chat_report(
     # A noted object that cleared: the notes list below names only what is
     # still noted, so the run that speaks for the clear says which object
     # is visible again (`noted_cleared_ids`).
-    cleared = [str(fid) for fid in payload.get(NOTED_CLEARED_KEY) or []]
+    cleared = [_one_line(fid) for fid in payload.get(NOTED_CLEARED_KEY) or []]
     if cleared:
         shown_cleared, left_cleared = _capped_notes(cleared)
         lines.append(
@@ -5977,7 +6029,7 @@ def render_chat_report(
     # the store — and a run whose noted set changed is not silent
     # (`noted_set_changed`), so the change reaches the channel once. Capped
     # (`_capped_notes`), so sixty long notes do not flood the channel.
-    notes = scope_notes(data)
+    notes = [_one_line(note) for note in scope_notes(data)]
     if notes:
         shown, left = _capped_notes(notes)
         lines.append(
@@ -5986,7 +6038,7 @@ def render_chat_report(
             + (f"; {MORE_NOTES_ROW.format(more=left)}" if left else "")
         )
     if payload.get("issue_url"):
-        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=payload["issue_url"]))
+        lines.append(CHAT_REPORT_LEDGER_LINE.format(url=_one_line(payload["issue_url"])))
     return "\n".join(lines)
 
 
@@ -7443,6 +7495,40 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
             _require_str(
                 evidence.get("excerpt", ""), f"findings[{i}].evidence.excerpt"
             )
+            if CORROBORATION_KEY in evidence and evidence[CORROBORATION_KEY] is not None:
+                raw_corr = evidence[CORROBORATION_KEY]
+                entries = raw_corr if isinstance(raw_corr, list) else [raw_corr]
+                if not isinstance(raw_corr, (dict, list)) or not entries:
+                    _field_error(
+                        f"findings[{i}].evidence.{CORROBORATION_KEY}: expected a corroboration object "
+                        "or non-empty list of objects with a recommendation or insight resource name"
+                    )
+                else:
+                    for j, item in enumerate(entries):
+                        where_corr = f"findings[{i}].evidence.{CORROBORATION_KEY}[{j}]"
+                        if not isinstance(item, dict):
+                            _field_error(f"{where_corr}: expected an object")
+                            continue
+                        resource = next(
+                            (
+                                str(item[key]).strip()
+                                for key in CORROBORATION_RESOURCE_KEYS
+                                if isinstance(item.get(key), str) and str(item[key]).strip()
+                            ),
+                            "",
+                        )
+                        if not resource:
+                            _field_error(
+                                f"{where_corr}: required non-empty 'recommendation', 'insight', or 'name' string"
+                            )
+                        for opt_key in (
+                            CORROBORATION_SAVING_KEY,
+                            CORROBORATION_SUBTYPE_KEY,
+                            CORROBORATION_RECOMMENDER_KEY,
+                            CORROBORATION_DESCRIPTION_KEY,
+                        ):
+                            if opt_key in item and item[opt_key] is not None:
+                                _require_str(item[opt_key], f"{where_corr}.{opt_key}")
 
         # Required on EVERY finding, not only the promotable ones. Deferring the
         # reasoning to promotion time means writing it when the evidence is no
@@ -7785,6 +7871,28 @@ def _validate_findings_document(data: object, audit_id: str, expiry_day: date | 
                     f"at as owner/name@sha, the sha {MIN_SHA_CHARS} to "
                     f"{MAX_SHA_CHARS} lowercase hex characters, got {entry!r}"
                 )
+
+    uncovered = data.get(UNCOVERED_RECOMMENDATIONS_KEY)
+    if uncovered is not None:
+        if not isinstance(uncovered, list):
+            raise ValidationError(
+                f"{UNCOVERED_RECOMMENDATIONS_KEY}: must be a list when present — one object "
+                "per uncovered Cloud Recommender recommendation — or omit the key"
+            )
+        for i, entry in enumerate(uncovered):
+            where = f"{UNCOVERED_RECOMMENDATIONS_KEY}[{i}]"
+            if not isinstance(entry, dict):
+                raise ValidationError(f"{where}: expected an object with 'name'")
+            _require_str(entry.get("name"), f"{where}.name", allow_empty=False)
+            for opt_key in (
+                CORROBORATION_RECOMMENDER_KEY,
+                CORROBORATION_SUBTYPE_KEY,
+                CORROBORATION_TARGET_KEY,
+                CORROBORATION_SAVING_KEY,
+                CORROBORATION_DESCRIPTION_KEY,
+            ):
+                if opt_key in entry and entry[opt_key] is not None:
+                    _require_str(entry[opt_key], f"{where}.{opt_key}")
 
     return data
 
@@ -9201,9 +9309,44 @@ def adopt_collector_evidence(findings: list[dict], manifest: dict | None) -> lis
         if evidence.get("command") != command:
             evidence["command"] = command
             changed = True
+        corroboration = candidate.get(CORROBORATION_KEY)
+        if corroboration is not None:
+            if evidence.get(CORROBORATION_KEY) != corroboration:
+                evidence[CORROBORATION_KEY] = corroboration
+                changed = True
+        elif CORROBORATION_KEY in evidence:
+            del evidence[CORROBORATION_KEY]
+            changed = True
         if changed:
             adopted.append(str(finding.get("id") or ""))
     return adopted
+
+
+def adopt_uncovered_recommendations(data: dict, manifest: dict | None) -> None:
+    """Adopt uncovered Cloud Recommender recommendations from `manifest` onto `data`.
+
+    The collector records active recommendations that matched no kube-agents
+    finding under `uncovered_recommendations`; adopting them here keeps the
+    ledger section deterministic even when the worker omitted the list from
+    `findings.json`, and clears stale or fabricated entries when the fresh
+    manifest carries none.
+    """
+    if not isinstance(manifest, dict):
+        return
+    entries = manifest.get(UNCOVERED_RECOMMENDATIONS_KEY)
+    valid = (
+        [
+            entry
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip()
+        ]
+        if isinstance(entries, list)
+        else []
+    )
+    if valid:
+        data[UNCOVERED_RECOMMENDATIONS_KEY] = valid
+    else:
+        data.pop(UNCOVERED_RECOMMENDATIONS_KEY, None)
 
 
 def adopt_arm_impact(findings: list[dict], manifest: dict | None) -> list[str]:
@@ -9354,12 +9497,37 @@ def _command_gives_owner_value(finding: dict, command: str) -> bool:
     return False
 
 
+def _command_changes_service_owned_rule(finding: dict, command: str) -> bool:
+    """Whether `command` deletes or updates the firewall rule a §2.6 finding
+    names, when the finding's excerpt says GKE wrote that rule for a Service.
+    GKE reconciles the rule back, so the fix is the Service's
+    `spec.loadBalancerSourceRanges`. False for any other check, a finding
+    whose excerpt does not say so, and a command `shlex` cannot read."""
+    if str(finding.get("check") or "") not in SERVICE_OWNED_RULE_CHECKS:
+        return False
+    evidence = finding.get("evidence")
+    excerpt = str(evidence.get("excerpt") or "") if isinstance(evidence, dict) else ""
+    obj = str(finding.get("object") or "")
+    if SERVICE_OWNED_RULE_PHRASE not in excerpt or not obj.startswith(FIREWALL_RULE_OBJECT_PREFIX):
+        return False
+    rule = obj.removeprefix(FIREWALL_RULE_OBJECT_PREFIX)
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if FIREWALL_RULES_GROUP not in argv:
+        return False
+    rest = argv[argv.index(FIREWALL_RULES_GROUP) + 1:]
+    return bool(rest) and rest[0] in FIREWALL_RULE_WRITE_VERBS and rule in rest[1:]
+
+
 # One row per rule on a carried remediation: its name in the run log, and
 # whether one gcloud command fails it for a finding. A rule answers False
 # where it cannot tell, so a command it cannot read is never refused.
 CARRY_RULES: tuple[tuple[str, Callable[[dict, str], bool]], ...] = (
     (CARRY_RULE_OTHER_CLUSTER, _command_names_another_cluster),
     (CARRY_RULE_OWNER_VALUE, _command_gives_owner_value),
+    (CARRY_RULE_SERVICE_OWNED_RULE, _command_changes_service_owned_rule),
 )
 
 
@@ -9390,6 +9558,32 @@ def _carry_rule_failed(finding: dict, source: dict) -> str:
     return ""
 
 
+def _evidence_for_carry_comparison(evidence: object) -> object:
+    """Return a redacted copy of `evidence` with volatile `corroboration.monthly_saving` stripped."""
+    redacted = _redact_document(evidence)
+    if not isinstance(redacted, dict) or CORROBORATION_KEY not in redacted:
+        return redacted
+    corroboration = redacted[CORROBORATION_KEY]
+    if isinstance(corroboration, dict):
+        redacted[CORROBORATION_KEY] = {
+            key: value
+            for key, value in corroboration.items()
+            if key != CORROBORATION_SAVING_KEY
+        }
+    elif isinstance(corroboration, list):
+        redacted[CORROBORATION_KEY] = [
+            {
+                key: value
+                for key, value in item.items()
+                if key != CORROBORATION_SAVING_KEY
+            }
+            if isinstance(item, dict)
+            else item
+            for item in corroboration
+        ]
+    return redacted
+
+
 def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> list[str]:
     """Keep the previous run's wording for a finding whose evidence did not change.
 
@@ -9404,13 +9598,19 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
     and keeps `CARRIED_REMEDIATION_FIELDS` (`recommendation` and `remediation`)
     together when `_remediation_may_carry` allows it.
 
-    "Evidence did not change" is a full comparison of the `evidence` object,
-    command and excerpt. `adopt_collector_evidence` runs first and puts the
-    collector's text in both, so on an unchanged fleet the two runs agree.
-    The store keeps a redacted copy, so this run's evidence is redacted the
-    same way before the comparison. A change in severity stops the carry: the
-    collector calculates severity, so a new severity is a new observation,
-    and the old impact can give the old reason.
+    "Evidence did not change" compares the redacted `evidence` object —
+    `command`, `excerpt`, and any `corroboration` entry's stable identity
+    (`recommendation`/`insight`/`name`, `recommender`, `subtype`,
+    `description`) — while ignoring Cloud Recommender's daily-recomputed
+    `corroboration.monthly_saving`. `adopt_collector_evidence` runs first and
+    puts the collector's text in `evidence`, so on an unchanged fleet the two
+    runs agree even when the rolling saving drifts; the SOP forbids carried
+    wording from citing `monthly_saving`, while a change in `command`,
+    `excerpt`, or stable `corroboration` identity (or adding/removing
+    corroboration) still stops the carry. The store keeps a redacted copy, so
+    both sides are redacted the same way before the comparison. A change in
+    severity stops the carry: the collector calculates severity, so a new
+    severity is a new observation, and the old impact can give the old reason.
 
     Evidence says nothing about the remediation, so a wrong one would stay
     for as long as the evidence does. The previous `recommendation` and
@@ -9436,7 +9636,9 @@ def carry_unchanged_findings(findings: list[dict], previous: dict | None) -> lis
         before = before_by_id.get(fid)
         if before is None:
             continue
-        if before.get("evidence") != _redact_document(finding.get("evidence")):
+        if _evidence_for_carry_comparison(before.get("evidence")) != _evidence_for_carry_comparison(
+            finding.get("evidence")
+        ):
             continue
         if before.get("severity") != finding.get("severity"):
             continue
@@ -14005,6 +14207,13 @@ def render_finding(
         lines.append("")
         lines += _code_block(excerpt, "text")
 
+    corroboration = evidence.get(CORROBORATION_KEY)
+    if corroboration is not None:
+        formatted = _format_corroboration_lines(corroboration)
+        if formatted:
+            lines.append("")
+            lines += formatted
+
     recommendation = finding.get("recommendation") or {}
     lines.append("")
     lines.append(
@@ -15338,6 +15547,76 @@ def _declared_until(entry: dict) -> str:
     return DECLARED_UNTIL_SUFFIX.format(expires=expires) if expires else ""
 
 
+def _format_corroboration_lines(corroboration: object) -> list[str]:
+    """Render `evidence.corroboration` (one object or a list) as concise ledger bullets."""
+    entries = corroboration if isinstance(corroboration, list) else [corroboration]
+    formatted: list[str] = []
+    shown = [e for e in entries if isinstance(e, dict)]
+    for item in shown[:MAX_CORROBORATION_ENTRIES]:
+        resource = next(
+            (
+                str(item[key]).strip()
+                for key in CORROBORATION_RESOURCE_KEYS
+                if isinstance(item.get(key), str) and str(item[key]).strip()
+            ),
+            "",
+        )
+        if not resource:
+            continue
+        details: list[str] = []
+        subtype = _cell(str(item.get(CORROBORATION_SUBTYPE_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if subtype:
+            details.append(subtype)
+        saving = _cell(str(item.get(CORROBORATION_SAVING_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if saving:
+            details.append(f"stated monthly saving: {saving}")
+        description = _cell(str(item.get(CORROBORATION_DESCRIPTION_KEY) or ""), limit=MAX_CORROBORATION_TEXT_CHARS)
+        if description and not saving:
+            details.append(description)
+        suffix = f" ({CORROBORATION_CLAUSE_SEPARATOR.join(details)})" if details else ""
+        formatted.append(
+            f"- **Corroboration (Cloud Recommender):** `{_ident(resource)}`{suffix}"
+        )
+    if len(shown) > MAX_CORROBORATION_ENTRIES:
+        formatted.append(f"- _…and {len(shown) - MAX_CORROBORATION_ENTRIES} more corroborating Recommender item(s)_")
+    return formatted
+
+
+def _render_uncovered_recommendations(entries: list[dict]) -> list[str]:
+    """Active Cloud Recommender recommendations with no matching audit finding.
+
+    Informational only: never promoted to findings, never carries an identity in
+    the hidden delta block, and never eligible for `/remediate`.
+    """
+    valid = [e for e in entries if isinstance(e, dict) and str(e.get("name") or "").strip()]
+    if not valid:
+        return []
+    out = [
+        "",
+        UNCOVERED_RECOMMENDATIONS_HEADING,
+        "",
+        f"{len(valid)} active Cloud Recommender recommendation(s) had no matching finding "
+        "in this audit. Listed for reference only (not promoted to findings and not eligible "
+        "for `/remediate`).",
+        "",
+        "| Recommendation | Type | Target | Stated monthly saving |",
+        "| -------------- | ---- | ------ | --------------------- |",
+    ]
+    for entry in valid[:MAX_UNCOVERED_RECOMMENDATIONS_ROWS]:
+        name = _cell(str(entry.get("name") or ""), limit=MAX_IDENT_CHARS)
+        subtype = _cell(
+            str(entry.get(CORROBORATION_SUBTYPE_KEY) or entry.get(CORROBORATION_RECOMMENDER_KEY) or "")
+        ) or CORROBORATION_EMPTY_CELL
+        target = _cell(str(entry.get(CORROBORATION_TARGET_KEY) or "")) or CORROBORATION_EMPTY_CELL
+        saving = _cell(str(entry.get(CORROBORATION_SAVING_KEY) or "")) or CORROBORATION_EMPTY_CELL
+        out.append(f"| `{name}` | `{subtype}` | `{target}` | {saving} |")
+    if len(valid) > MAX_UNCOVERED_RECOMMENDATIONS_ROWS:
+        out.append(
+            f"| _…and {len(valid) - MAX_UNCOVERED_RECOMMENDATIONS_ROWS} more_ |  |  |  |"
+        )
+    return out
+
+
 def _render_declared(declared: list[dict]) -> list[str]:
     """The postures a check would have flagged and a linked repository declares.
 
@@ -15643,6 +15922,9 @@ def render_issue_body(
     # silently fell off the body would put the posture back in the reader's
     # mind as unexplained.
     declared_section = _render_declared(list(data.get("declared") or []))
+    uncovered_section = _render_uncovered_recommendations(
+        list(data.get(UNCOVERED_RECOMMENDATIONS_KEY) or [])
+    )
     held_entries = list(held or [])
     held_ids = [str(entry.get("id", "")) for entry in held_entries]
 
@@ -15650,7 +15932,7 @@ def render_issue_body(
     # set: each finding is separately charged for its own id slot inside
     # `split_findings_for_body`. The held *rows* are not charged here — they
     # are measured after the findings, below, so they can never displace one.
-    overhead = len("\n".join(fixed + declared_section + withheld_section))
+    overhead = len("\n".join(fixed + declared_section + uncovered_section + withheld_section))
     # The complete id list — the document's findings and the held ids, the
     # delta block's two halves at full width — rides only a truncated body,
     # and which findings are cut is not known until they are selected. So
@@ -15715,7 +15997,7 @@ def render_issue_body(
     # body that raised over them would fail the run with an input the SOP
     # cannot fix. Under every tier the ids ride the block above and the held
     # list, and the last tier was charged before the findings, so it fits.
-    spent = len("\n".join(fixed + findings_lines + declared_section + withheld_section + footer))
+    spent = len("\n".join(fixed + findings_lines + declared_section + uncovered_section + withheld_section + footer))
     # The fourth tier is the default, not a candidate: it was charged before
     # the findings were selected, so it is written whatever they left — the
     # first finding renders whatever it costs, and a tier that had to compete
@@ -15754,7 +16036,7 @@ def render_issue_body(
             break
     spent = len(
         LINE_JOINER.join(
-            fixed + findings_lines + held_section + declared_section + withheld_section + footer
+            fixed + findings_lines + held_section + declared_section + uncovered_section + withheld_section + footer
         )
     )
     # Whatever the findings did not need. The evidence appendix is the last
@@ -15772,6 +16054,7 @@ def render_issue_body(
         + findings_lines
         + held_section
         + declared_section
+        + uncovered_section
         + withheld_section
         + evidence
         + footer
@@ -24100,13 +24383,24 @@ def draft_findings(manifest: dict, audit_id: str) -> dict:
                     "evidence": {
                         "command": str(candidate.get("command") or commands.get(check, "")),
                         "excerpt": str(candidate.get("excerpt") or ""),
+                        **(
+                            {CORROBORATION_KEY: candidate[CORROBORATION_KEY]}
+                            if candidate.get(CORROBORATION_KEY) is not None
+                            else {}
+                        ),
                     },
                     "impact": str(candidate.get("impact") or ""),
                     "recommendation": dict(DRAFT_RECOMMENDATION),
                     "remediation": dict(DRAFT_REMEDIATION),
                 }
             )
-    return {"audit": audit_id, "scope": {"clusters": clusters, "skipped": skipped}, "findings": findings}
+    draft: dict[str, object] = {
+        "audit": audit_id,
+        "scope": {"clusters": clusters, "skipped": skipped},
+        "findings": findings,
+    }
+    adopt_uncovered_recommendations(draft, manifest)
+    return draft
 
 
 def handle_draft(args: argparse.Namespace) -> None:
@@ -27250,6 +27544,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         # body both do — so what renders is what the collector observed.
         adopted = adopt_collector_evidence(data["findings"], manifest)
         adopt_collector_notes(data, manifest)
+        adopt_uncovered_recommendations(data, manifest)
         # Before the dry-run split, so the preview refuses what the real run refuses.
         refuse_resolved_over_notes(data, manifest)
         if adopted:

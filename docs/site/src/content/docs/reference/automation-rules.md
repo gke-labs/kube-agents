@@ -61,6 +61,9 @@ Each rule has `environments` plus one target selector:
 - `risk` (in `deny` rules only): denies risk-based auto-merge at or above that risk level (`low`,
   `medium`, `high`, `critical`, or `*`). A `deny` rule with `fix: "*"` denies both recipe fixes and
   risk-based rules in those environments.
+- `reason` (in `deny` rules only): denies risk-based auto-merge for pull requests carrying a
+  specific uppercase classifier reason code (such as `REPLICA_COUNT_CHANGE`) without disabling the
+  entire risk tier.
 - `environments`: a non-empty list of environment names, written as GKE label values (lowercase
   letters, digits, `_` and `-`, at most 63 characters).
 
@@ -70,9 +73,9 @@ merges unattended because of a rule written before it existed.
 
 Risk-based auto-merge stays off by default even when `KUBEAGENTS_AUTOMERGE` is `on` for `no-pdb`.
 An install admin must set `KUBEAGENTS_AUTOMERGE_MAX_RISK` to `low` or `medium` to opt in (`off` or unset disables it).
-`max_risk` rules obey the Autonomy dial's top-level Auto-merge ceiling, while sitting outside per-recipe clean-merge counters on the dial panel.
-Post-merge health verification and automatic step-down currently cover registered fix recipes (`no-pdb`) only, not `max_risk` merges.
-Run `KUBEAGENTS_AUTOMERGE=practice` in `dev` or `test` before turning `on` (reason-code post-merge health tracking is a planned follow-up).
+`max_risk` rules obey the Autonomy dial's top-level Auto-merge ceiling.
+When `KUBEAGENTS_POST_MERGE_CHECK` is enabled, non-recipe pull requests under `clusters/<cluster>/` are tracked as `risk:pending`, classified on merge from broker-verified `proposal-classify-risk`, and verified as `verified_healthy` after reconciler apply and health-window checks. If an auto-merged workload does not stay healthy, kube-agents opens a step-down pull request with a `reason:` deny rule.
+Run `KUBEAGENTS_AUTOMERGE=practice` in `dev` or `test` before turning `on`.
 
 The credential broker computes `risk:low`, `risk:medium`, `risk:high`, `risk:critical`, or `risk:unknown` labels on GitHub and Gitea; callers cannot modify any `risk:*` label.
 Unrendered Helm, Kustomize, or Terraform changes record an `unsupported` `kube-agents/risk` commit status without adding a `risk:unknown` label.
@@ -94,7 +97,7 @@ environments:
     branches: [main]
 ```
 
-Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed.
+Every changed file in the pull request must match at least one glob in `paths` (and target a branch in `branches` when set). If zero or multiple declared environments match, evaluation fails closed. Before granting `max_risk` auto-merge, the broker checks every in-scope cluster's GitOps reconcilers (Argo CD `Application`, Flux `Kustomization`, Config Sync `RootSync` and `RepoSync`). Auto-merge is refused if any reconciler outside the resolved cluster or environment syncs a changed path, targets an external cluster, or cannot be read.
 
 ## How a fix is decided
 
@@ -114,7 +117,7 @@ Every changed file in the pull request must match at least one glob in `paths` (
      Auto-merge also requires `supported: true`, `effective_changes: true`, and `stale_base: false`
      (if the base branch modified any of the same files since the pull request branched, a rebase is
      required). Registered fix-recipe pull requests (both added and edited manifests, such as `no-pdb`) are always evaluated under their recipe rule and live cluster safety checks, never via `max_risk`.
-6. A deny rule matches the fix or risk level and the environment: not allowed.
+6. A deny rule matches the fix, risk level, or reason code and the environment: not allowed.
 7. An allow rule matches the fix or `max_risk` threshold and the environment: allowed.
 8. Otherwise: not allowed.
 
@@ -128,8 +131,8 @@ cannot be caught this way: it is a valid label value that matches no cluster.
 - `.kube-agents` or the file is a symbolic link.
 - `version` is missing or is not the number `1`.
 - A key is unknown or appears twice, at any level. YAML merge keys (`<<`) are not supported.
-- A rule is missing `environments`, omits a selector (`fix` or `max_risk` in `allow`; `fix` or `risk`
-  in `deny`), or sets more than one selector on the same rule.
+- A rule is missing `environments`, omits a selector (`fix` or `max_risk` in `allow`; `fix`, `risk`,
+  or `reason` in `deny`), or sets more than one selector on the same rule.
 - A rule names an unknown fix kind or invalid risk level, has an environment that is not a label
   value, sets `max_risk` on a non-dev/test environment (such as `staging` or `prod`), or uses `*`
   inside an `allow` rule.
@@ -151,6 +154,8 @@ With the switch `practice` or `on`, each time the fleet audit opens or refreshes
    replicas and all of them are Ready. No other PodDisruptionBudget selects its pods or has the new
    one's name. The new budget's selector is the workload's live selector and selects no other
    workload's pods.
+5. No `active` or `proposed` Decision Memory guard on the base branch reports a `warn` or `block`
+   finding on the changed files, and the Decision Memory guard check itself succeeds.
 
 For general GitOps pull requests opened by kube-agents (`proposal-create`) or updated via `publish`,
 the broker also runs deterministic git risk classification (`proposal-risk-label`):
@@ -163,9 +168,17 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 3. The broker checks `KUBEAGENTS_AUTOMERGE_MAX_RISK` (`low` or `medium`) and `.kube-agents/automation.yaml`
    on the base branch for a matching `max_risk` rule in the verified cluster environment. It also requires
    `disruptiveness: non_disruptive`, `revertability: easy`, `supported: true`, `effective_changes: true`,
-   and `stale_base: false`. When all hold, it records a green `kube-agents/auto-merge` commit status on
-   the head SHA (`on`) and applies `kube-agents:would-auto-merge` (`practice`) or
-   `kube-agents:auto-merge` (`on`, when the autonomy dial allows auto-merge).
+   and `stale_base: false`. No GitOps reconciler outside the resolved cluster or environment may sync
+   the changed paths, and no `active` or `proposed` Decision Memory `warn`/`block` finding (or
+   guard-check error) may match the changed files. When all hold, it records a green
+   `kube-agents/auto-merge` commit status on the head SHA (`on`) and applies
+   `kube-agents:would-auto-merge` (`practice`) or `kube-agents:auto-merge` (`on`, when the autonomy
+   dial allows auto-merge).
+
+   If a Decision Memory finding or guard-check error holds back an eligible pull request under `on`,
+   the pull request still opens without an auto-merge label. A finding posts a `pending`
+   `kube-agents/auto-merge` commit status naming the finding ID so a human verifies it before merge.
+   A guard-check error posts the fixed hold text (`Decision Memory guard check failed; auto-merge held for human review`) without a finding ID.
 
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
@@ -187,6 +200,17 @@ compare the pull requests that carry it with the ones your team merged. Under `o
 merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
 mode.
 
+## Unattended merge checks
+
+When an install admin requests auto-merge from the autonomy dial, and periodically while a rule is on, kube-agents checks whether the target branch can merge pull requests unattended:
+
+- It inspects workflow and CI files in the repository (`.github/workflows/*.{yml,yaml}`, `.gitlab-ci.yml`, `.gitlab/**/*.{yml,yaml}`) for a job referencing `kube-agents:auto-merge` or `kube-agents/auto-merge`.
+- On GitHub, it reads the repository's auto-merge setting, classic branch protection, and active branch rulesets to check required approvals, `CODEOWNERS` reviews, and bypass actors.
+
+Reading classic branch protection on GitHub requires `Administration: read`. A stock kube-agents installation keeps only `Contents`, `Pull requests`, and `Issues` (plus GitHub's automatic `Metadata: read`) so upgrades do not fail with HTTP 422 on unapproved permissions. Auto-merge settings, active branch rulesets (required approvals and `CODEOWNERS`), unprotected branches, and repository workflows all work with stock permissions.
+
+On a protected branch without `Administration: read`, kube-agents shows `Could not verify unattended merge` on the dial row and rules pull request while still checking workflows and active rulesets. GitHub also strips ruleset `bypass_actors` from read-only tokens, so kube-agents omits the bypass hint unless write access returns it. Granting `Administration: read` to both the GitHub App and the token-minter scope policy enables classic branch-protection reads.
+
 ## When an auto-merged fix is still broken
 
 A fix that carries the `kube-agents:auto-merge` label merged without a human review. When it has
@@ -197,10 +221,10 @@ against the branch the fix merged into, and comments once on the fix to link the
   squash or a rebase. The label decides this, so turning the switch off after a bad auto-merge still
   gets the revert.
 - With the switch `on`, `platform-agent/automerge-step-down-<number>` adds a deny rule for that kind
-  of fix in that environment to this file. It edits the file in place and keeps everything else you
-  wrote; in a block-style file a comment above the rule names the fix. Delete the rule later to
-  allow those fixes again. Under `off` or `practice` nothing else merges unattended, so no rule is
-  proposed and the comment says so.
+  of fix (or a `reason: <REASON_CODE>` deny rule for a risk-gated change) in that environment to
+  this file. It edits the file in place and keeps everything else you wrote; in a block-style file a
+  comment above the rule names the fix. Delete the rule later to allow those changes again. Under
+  `off` or `practice` nothing else merges unattended, so no rule is proposed and the comment says so.
 
 Both go through your normal review; kube-agents merges neither. Until the rules change merges, fixes
 of that kind can still merge on their own. A fix a person merged gets only the after-merge report.
@@ -211,6 +235,12 @@ it. The rules change is skipped when the file is absent or refused on that branc
 that kind there, or is laid out in a way kube-agents cannot add a rule to. A failure that persists
 is tried again on later runs, five attempts in all; then kube-agents comments once on the fix with what did and did not
 open, and stops.
+
+## GitLab CI auto-merge example
+
+On GitLab, kube-agents posts `kube-agents/risk` and `kube-agents/auto-merge` commit statuses for qualifying `max_risk` merge requests, and never applies `kube-agents:auto-merge` labels (because `/label` quick actions are not broker-exclusive). Earned fix recipes such as `no-pdb` rely on the `kube-agents:auto-merge` label and remain human-reviewed on GitLab.
+
+Use [`docs/samples/gitlab-ci-automerge.yml`](https://github.com/gke-labs/kube-agents/blob/main/docs/samples/gitlab-ci-automerge.yml) via an external protected CI configuration (or Pipeline Execution Policy) on a dedicated zero-approval `dev` or `test` GitLab project using fast-forward or semi-linear merges (or Merge Trains). The sample verifies the live merge request head SHA and up-to-date target branch base SHA, and confirms the latest `kube-agents/auto-merge` commit status by kube-agents' token user is `success`. It also checks commit authorship, refuses `.kube-agents/` and GitLab CI file changes, and calls the GitLab merge API pinned to that SHA with a separate scoped Project Access Token. See [Auto-merge pipeline](/kube-agents/install/gitlab/#auto-merge-pipeline) for the required GitLab CI/CD variables and version notes.
 
 ## Check a file or classify a pull request
 
