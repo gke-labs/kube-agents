@@ -375,6 +375,10 @@ class ExternalEntryFormTest(unittest.TestCase):
             (dict(tools=frozenset({"search_things", "get\nthing"}),
                   tool_specs=(tool, mcp_policy.McpTool("get\nthing", "Read.", {"type": "object"}))), "a tool name may not"),
             (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", {"type": "object", "required": {"query"}}), EXAMPLE_TOOLS[1])), "is not plain JSON"),
+            # A number that is not finite has no JSON form: a strict parser refuses the served list.
+            (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", {"type": "object", "maxProperties": float("inf")}), EXAMPLE_TOOLS[1])), "is not plain JSON"),
+            (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", {"type": "object", "properties": {"n": {"minimum": float("-inf")}}}), EXAMPLE_TOOLS[1])), "is not plain JSON"),
+            (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", {"type": "object", "maxProperties": float("nan")}), EXAMPLE_TOOLS[1])), "is not plain JSON"),
             (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", {"type": "object", "properties": types.MappingProxyType({})}), EXAMPLE_TOOLS[1])), "is not plain JSON"),
             (dict(tool_specs=(mcp_policy.McpTool(tool.name, "Search.", types.MappingProxyType({"type": "object"})), EXAMPLE_TOOLS[1])), "needs an input schema"),
             (dict(tools=frozenset()), "non-empty set of names"),

@@ -418,7 +418,7 @@ def _validate_external(where: str, server: McpServer) -> None:
         if not isinstance(tool.input_schema, dict) or tool.input_schema.get("type") != TOOL_INPUT_SCHEMA_TYPE:
             raise ValueError(f"{where}: tool {tool.name!r} needs an input schema of type {TOOL_INPUT_SCHEMA_TYPE}")
         try:
-            plain = json.loads(json.dumps(tool.input_schema))
+            plain = json.loads(json.dumps(tool.input_schema, allow_nan=False))
         except (TypeError, ValueError):
             plain = None
         if plain != tool.input_schema:
