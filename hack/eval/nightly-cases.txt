@@ -1334,6 +1334,11 @@
 # general pods spill onto expensive nodes. Structured check; deployer: noop.
 ./tasks/consistency-multi-pool-taint-toleration-skew/task.yaml
 
+# Probe for topologySpreadConstraints vs. narrowed nodeLocations (#2596,
+# #3008, #8238): hard DoNotSchedule maxSkew:1 stalls Pending when pool is
+# pinned to 2 zones and one hits max nodes. Structured check; deployer: noop.
+./tasks/consistency-pod-topology-spread-vs-autoscaler-zones/task.yaml
+
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
