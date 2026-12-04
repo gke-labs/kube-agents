@@ -1009,8 +1009,7 @@ what it renders and how a client connects.
 
 The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
 it submits each due run to the A2A gateway as an unattended task and renders the built-in
-schedules. A built-in renders only where the AgentProfile it runs on exists, so a default
-install renders none. A user-created schedule is admitted but doesn't fire yet. Setting
+schedules. No built-in row ships yet, so an install renders none. A user-created schedule is admitted but doesn't fire yet. Setting
 `operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
 manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
 on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the

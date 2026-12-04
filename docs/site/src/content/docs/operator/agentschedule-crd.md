@@ -7,7 +7,7 @@ sidebar:
 
 An `AgentSchedule` runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule. When a slot comes due, the operator submits the run through the A2A gateway as an `Unattended` task, and the profile dispatcher runs it. It is the replacement for the Hermes cron rosters ([scheduling on profiles](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/scheduling-on-profiles.md)).
 
-**On by default.** The operator reads schedules and submits their runs unless its `A2A_AGENT_SCHEDULES` flag is `false`, which the chart's `operator.agentSchedules.enabled: false` sets. With it off, the API server stores schedules and nothing fires. A default install renders no schedules: a built-in renders only where its AgentProfile exists.
+**On by default.** The operator reads schedules and submits their runs unless its `A2A_AGENT_SCHEDULES` flag is `false`, which the chart's `operator.agentSchedules.enabled: false` sets. With it off, the API server stores schedules and nothing fires. No built-in schedule ships yet, so an install renders none.
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1

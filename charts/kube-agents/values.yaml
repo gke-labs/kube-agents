@@ -191,8 +191,7 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (none ship enabled on a default install: each
-  # built-in row also needs the AgentProfile it runs on). false sets
+  # the built-in schedules (no built-in row ships yet). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
   # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
