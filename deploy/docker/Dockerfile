@@ -69,8 +69,14 @@ ARG KUBE_AGENTS_VERSION=dev
 # same Dockerfile gives the same packages on every build, and moving the date
 # is the one edit that takes newer security fixes, so a cached build cannot
 # hold an old upgrade without the file saying so. Move it forward to pick up a
-# fix; the stage's own comment says what to check when you do.
+# fix; the stage's own comment says what to check when you do. The form is
+# fixed (YYYYMMDDTHHMMSSZ): hermes-pruned also reads it as the time it gives
+# every file the upgrade wrote.
 ARG DEBIAN_SNAPSHOT=20261204T000000Z
+# Where that day is read from: the root that holds the `debian` and
+# `debian-security` archives by day. A build that cannot reach
+# snapshot.debian.org passes a mirror of it, as it does for the base images.
+ARG DEBIAN_SNAPSHOT_URL=http://snapshot.debian.org/archive
 FROM ${ENVOY_IMAGE}:${ENVOY_VERSION} AS envoy-bin
 
 # Every binary in the final image must match the architecture the image ships
@@ -129,8 +135,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves two packages out: GSAP and
-# python-telegram-bot (below). Hermes' dashboard workspace installs GSAP
+# files instead, because the copy leaves two packages out, GSAP and
+# python-telegram-bot (below), and reads a tree that hermes-cleaned has
+# upgraded and stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
 # (/opt/hermes/node_modules/gsap), which is under Webflow's "no charge" licence
 # rather than an open-source one. Hermes' built dashboard does not contain it
 # and nothing imports it at run time, but an `rm` in a later layer of a shipped
@@ -158,8 +165,11 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # time, and BuildKit's resolv.conf and hosts mounts move /etc's, to the time of
 # the build. The copied layer, about a gigabyte, would then differ on every
 # uncached build, so each release would push it again and each node pull it
-# again. Under /out every entry keeps the time Hermes' build gave it, and the
-# layer changes only when the Hermes pin does.
+# again. Under /out every entry Hermes' build wrote keeps the time that build
+# gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
+# time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
+# names instead. The layer then changes only when the Hermes pin, that day or
+# the cleaning step does.
 #
 # The exclusion names the package, not the one path it sits at today: npm
 # decides where a workspace's dependency lands, so a Hermes bump can move it
@@ -175,9 +185,11 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # copy lands. File capabilities are the only extended
 # attribute carried; the pinned image has none, and copying every attribute
 # would also try to copy a builder's SELinux labels. The mount is on /mnt and
-# the `touch` puts /etc's time back so that this stage's own layer, which a
-# mode=max build cache stores, is the same on every build too (Docker 20.10
-# moves /etc's time once more after the step, so there it is not).
+# the last `touch` sets /etc's time to the same day so that this stage's own
+# layer, which a mode=max build cache stores, is the same on every build too
+# (Docker 20.10 moves /etc's time once more after the step, so there it is
+# not). hermes-cleaned's own layer is not: it holds the upgrade as the build
+# wrote it, and a mode=max cache stores a new copy of it per uncached build.
 #
 # hermes-cleaned comes first and is what the copy reads. The Hermes image is
 # built on a Debian point release that is months old when it is pinned (13.4
@@ -189,7 +201,9 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # same packages. The archive is the pinned snapshot only for this RUN; the
 # image keeps Hermes' own sources, so agent-base's later installs read the live
 # archive as before. Nothing is held and nothing is kept back: the two tests
-# after the upgrade fail the build if either changes. The Python check is the
+# after the upgrade fail the build if either changes. The second one simulates
+# a dist-upgrade, because `upgrade` installs no new package and so reports
+# nothing for an update it left out for needing one. The Python check is the
 # one thing an upgrade here can break without a later step seeing it at once:
 # the venv's interpreter is Debian's, and Hermes points it at its own SQLite
 # through ld.so.conf.d. When moving DEBIAN_SNAPSHOT, read the list of upgraded
@@ -228,18 +242,21 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # holds its environment to Hermes'. docker-cli goes with the same purge: it is
 # for Hermes' Docker terminal backend, the operator pins the backend to the
 # ssh sandbox, and the pod has no Docker socket. The loops fail the build if
-# a named package survives or if the purge takes one the image needs, and the
-# ldd pass fails it if a library the venv, node or uv loads went with them.
+# a named package survives, if one of the programs is still on PATH however it
+# was installed (a later Hermes may ship one outside dpkg), or if the purge
+# takes a package the image needs, and the ldd pass fails it if a library the
+# venv, node or uv loads went with them.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
+ARG DEBIAN_SNAPSHOT_URL
 RUN set -eu; \
     export DEBIAN_FRONTEND=noninteractive APT_CONFIG=/tmp/apt-snapshot.conf; \
-    printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
+    printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
     printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${APT_CONFIG}"; \
     apt-get update; \
     apt-get upgrade -y --no-install-recommends; \
     test -z "$(apt-mark showhold)"; \
-    test "$(apt-get -s upgrade | grep -c '^Inst')" -eq 0; \
+    test "$(apt-get -s dist-upgrade | grep -c '^Inst')" -eq 0; \
     apt-mark manual libolm3 >/dev/null; \
     apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
     apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
@@ -249,6 +266,11 @@ RUN set -eu; \
     for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
+      fi; \
+    done; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "still on PATH after the purge: ${program}" >&2; exit 1; \
       fi; \
     done; \
     for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
@@ -262,7 +284,10 @@ RUN set -eu; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
 
 FROM hermes-upstream AS hermes-pruned
+ARG DEBIAN_SNAPSHOT
 RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
+    snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
+    date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
     bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
@@ -271,7 +296,9 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     test -x /out/usr/bin/python3 && \
     test ! -e /out/opt/hermes/.playwright && \
     test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
-    touch -r /mnt/etc /etc
+    find /out -newermt "${snapshot_time}" -exec touch -h -d "${snapshot_time}" {} + && \
+    test -z "$(find /out -newermt "${snapshot_time}" -print -quit)" && \
+    touch -d "${snapshot_time}" /etc
 
 # A copy of files does not carry the image config, so agent-base re-declares
 # what Hermes' sets. This stage records what the pinned image really has, read
