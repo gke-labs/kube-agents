@@ -44,6 +44,7 @@ DEFAULT_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 DEFAULT_REQUIRED_NIGHTS = 3
 DEFAULT_MAX_STALE_HOURS = 48.0
 GCLOUD_TIMEOUT_SECONDS = 60
+SECONDS_PER_HOUR = 3600.0
 
 _NOT_FOUND_MARKERS = ("matched no objects", "no urls matched", "not found")
 
@@ -65,20 +66,27 @@ def _cell(value: str) -> str:
 
 
 def load_expected_cases(cases_file: pathlib.Path) -> dict[str, bool]:
-    """Parse ``hack/slack-lane/cases.txt`` into ``{case_id: has_then}``."""
+    """Parse ``hack/slack-lane/cases.txt`` into ``{case_id: has_then}``.
+
+    Mirrors ``hack/slack-lane/run.sh``: split on ``" then: "`` only when no
+    ``#`` appears before it, strip ``#`` comments from the case side, remove
+    all whitespace from the case id, and set ``has_then`` only when the reply
+    is non-empty.
+    """
     expected: dict[str, bool] = {}
     for raw in cases_file.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        line = raw
+        reply = ""
+        if " then: " in line:
+            before, after = line.split(" then: ", 1)
+            if "#" not in before:
+                reply = after
+                line = before
+        line = line.split("#", 1)[0]
+        case_id = "".join(line.split())
+        if not case_id:
             continue
-        if " then:" in line:
-            case_id = line.split(" then:", 1)[0].strip()
-            has_then = True
-        else:
-            case_id = line.split()[0]
-            has_then = False
-        if case_id:
-            expected[case_id] = has_then
+        expected[case_id] = bool(reply)
     if not expected:
         raise ValueError(f"no cases found in {cases_file}")
     return expected
@@ -284,7 +292,7 @@ def check_gate(
             results,
         )
 
-    age_hours = (now - float(newest_ts)) / 3600.0
+    age_hours = (now - float(newest_ts)) / SECONDS_PER_HOUR
     if age_hours > max_stale_hours:
         return (
             False,

@@ -247,6 +247,38 @@ class CheckSlackCanaryGateTest(unittest.TestCase):
             self.assertIn("PASS", text)
             self.assertIn("603", text)
 
+    def test_load_expected_cases_matches_run_sh_parsing_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = pathlib.Path(tmp) / "cases.txt"
+            cases.write_text(
+                "\n".join(
+                    [
+                        "# full-line comment",
+                        "case-a",
+                        "case-b then: follow up # hash inside reply",
+                        "case-c # then: commented out follow up",
+                        "case-d # plain inline comment",
+                        "case-e then:",
+                        "case-f then: ",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            parsed = gate.load_expected_cases(cases)
+
+        self.assertEqual(
+            parsed,
+            {
+                "case-a": False,
+                "case-b": True,
+                "case-c": False,
+                "case-d": False,
+                "case-ethen:": False,
+                "case-f": False,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
