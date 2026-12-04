@@ -203,7 +203,7 @@ class CostTest(unittest.TestCase):
                         need, listed = admit.cost(table, tier, parsed("get", kinds, "-A"))
                         self.assertTrue(listed, name)
 
-    def test_the_table_is_measured_with_the_kubectl_the_image_pins(self):
+    def test_the_table_is_measured_with_the_kubectl_the_images_pin_or_the_listed_pair(self):
         # Both images carry the table, so both pins are held to it.
         for dockerfile in TABLE_IMAGE_DOCKERFILES:
             lines = dockerfile.read_text().splitlines()
