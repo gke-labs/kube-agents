@@ -107,3 +107,35 @@ func TestTheGatewayEgressAdmitsHindsightOnlyOnHindsightInstalls(t *testing.T) {
 		t.Fatalf("Hindsight rule selects %v, want hindsight-api's pods", sel)
 	}
 }
+
+// The recall switch reaches the gateway only from the controller's own
+// environment, only as exactly "true", and only on a Hindsight install: an
+// install that hasn't opted in keeps the gateway's env, and its pod, as
+// they were.
+func TestTheGatewayGetsTheRecallSwitchOnlyWhenTheControllerTurnsItOn(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		env      string
+		provider string
+		want     bool
+	}{
+		{"unset on a Hindsight install", "", kubeAgentsMemoryProvider, false},
+		{"a typo on a Hindsight install", "True", kubeAgentsMemoryProvider, false},
+		{"on, on a Hindsight install", "true", kubeAgentsMemoryProvider, true},
+		{"on, on a file install", "true", "multiuser_memory", false},
+		{"on, with no provider", "true", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(a2aUserMemoryRecallEnvVar, tc.env)
+			agent := a2aTestAgent()
+			agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Memory: &agentv1alpha1.MemorySpec{Provider: tc.provider}}
+			got, n := envValueCount(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env, a2aUserMemoryRecallEnvVar)
+			switch {
+			case tc.want && (n != 1 || got != "true"):
+				t.Fatalf("%s = %q (%d times), want \"true\" once", a2aUserMemoryRecallEnvVar, got, n)
+			case !tc.want && n != 0:
+				t.Fatalf("%s = %q rendered, want absent", a2aUserMemoryRecallEnvVar, got)
+			}
+		})
+	}
+}
