@@ -354,10 +354,9 @@ func resetPaths(v string) []string {
 }
 
 // profileModeConfig is cfg for a profile worker. The persona supplies the
-// tool flags, so the base argv carries none. The delegate tool is rendered
-// into the persona's flags only for a profile that delegates
-// (profileDelegates); for any other no delegate socket is bound, since its
-// harness is never told of one.
+// tool flags, so the base argv carries none. Only a profile that delegates
+// (profileDelegates) gets the delegate tool; for any other no delegate socket
+// is bound, since its harness is never told of one.
 func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	cfg.HarnessCommand = profileHarnessCommand()
 	cfg.HarnessCommandNoDelegate = nil
@@ -367,10 +366,20 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if !profileDelegates() {
 		cfg.DelegateSocket = ""
 	}
-	// The session delegate server and prompt (core-agent) are a session
-	// turn's; a profile worker's delegate tool, when its profile delegates,
-	// is rendered from its persona (ProfileDelegate) instead.
+	// A core-agent harness takes its MCP servers in each turn's envelope, so
+	// a delegating profile's delegate tool comes from the same per-turn
+	// server a session's does (sessionDelegateMCP): the adapter adds it, with
+	// the turn's socket, targets and grant, on a turn the task lets delegate
+	// (delegateOffForTask), as for a session. sessionDelegateMCP returns nil
+	// for any other harness, whose delegate tool, if any, comes from its
+	// persona render (ProfileDelegate); claude-code can't reach here anyway,
+	// since selectHarness refuses it. So no profile gets two. The
+	// session's delegate prompt is worded for a conversation, so a profile
+	// turn gets none, as on Claude Code: the tool's own description carries it.
 	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
+	if cfg.DelegateSocket != "" {
+		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
+	}
 	// The profile worker writes its own task token at that path.
 	cfg.TurnCredentialFile = ""
 	return cfg
@@ -473,14 +482,10 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	// environment or memory, open its /proc fds (the harness's pipes, where a
 	// forged event line could be written), or attach to it. A harness
 	// process is unaffected: exec makes it dumpable again. Where it fails,
-	// a harness that depends on isolation (core-agent, Antigravity) is
-	// refused; Claude Code runs as it did before, with a warning.
+	// the harness is refused: every harness the worker runs depends on it.
 	if err := protectAdapter(); err != nil {
-		if harness == persona.CoreAgent || harness == persona.Antigravity {
-			log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
-			return workeradapter.Config{}, false
-		}
-		log.Warn("the adapter could not be made non-dumpable", "harness", string(harness), "err", err)
+		log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
+		return workeradapter.Config{}, false
 	}
 
 	originSeq, originSeqStated := originSeq(log)
@@ -949,18 +954,22 @@ func selfPath() string {
 	return self
 }
 
-// selectHarness picks the pod's harness: lib.EnvHarness, else on a profile
-// worker lib.EnvProfileHarness (its older name), else Claude Code. It returns
-// the harness's stream driver and argv builder. A value the worker doesn't
-// know is an error, never a fall back to Claude Code: a typo would otherwise
-// run the wrong harness without a word.
 // protectAdapter is workeradapter.ProtectProcess, swapped in tests.
 var protectAdapter = workeradapter.ProtectProcess
 
+// selectHarness picks the pod's harness: lib.EnvHarness, else on a profile
+// worker lib.EnvProfileHarness (its older name), else core-agent, the
+// harness the worker image carries. It returns the harness's stream driver
+// and argv builder. claude-code, the prototype harness removed from the
+// image, is refused, as is a value the worker doesn't know: a typo would
+// otherwise run the wrong harness without a word.
 func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.Driver, harnessBuilder, error) {
 	h := persona.Harness(getenv(lib.EnvHarness))
 	if h == "" && getenv(lib.EnvProfileWorker) == "true" {
 		h = persona.Harness(getenv(lib.EnvProfileHarness))
+	}
+	if h == "" {
+		h = persona.CoreAgent
 	}
 	driver, err := workeradapter.DriverFor(h)
 	if err != nil {
@@ -975,8 +984,10 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 	// (#6832), and later on session pods (#6716). Elsewhere only the pod
 	// spec or the image's ENV can set it; a profile with no type gets
 	// neither variable, by design, since its image is already trusted code.
-	// core-agent likewise, until its end-of-turn sweep lands (#6710).
-	if (driver.Harness() == persona.Antigravity || driver.Harness() == persona.CoreAgent) && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
+	// core-agent needs no waiver: it runs one turn per process, behind the
+	// turn-boundary check, with the adapter non-dumpable and its tool
+	// children's environment allowlisted (#6710).
+	if driver.Harness() == persona.Antigravity && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
 		return "", nil, nil, fmt.Errorf("harness %q runs without its isolation until #6710 lands; set %s=%s to run it anyway",
 			driver.Harness(), lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
 	}
@@ -1028,8 +1039,6 @@ func (e *toolGrantError) Unwrap() error { return e.err }
 // argv and env under another harness's driver.
 func builderFor(h persona.Harness) (harnessBuilder, error) {
 	switch h {
-	case persona.ClaudeCode:
-		return claudeBuilder{}, nil
 	case persona.Antigravity:
 		return agyBuilder{}, nil
 	case persona.CoreAgent:

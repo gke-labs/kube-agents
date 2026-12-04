@@ -24,7 +24,7 @@ reply in a chat thread under a scheduled report takes.
 
 The reply has to carry both facts (:attr:`Planted.fact1`, :attr:`Planted.fact2`).
 :func:`parse` refuses a case whose reply already states a fact, or whose
-report holds neither, so the answer can come only from the report.
+report doesn't hold both, so the answer can come only from the report.
 
 A report a turn of the conversation's own produced (a card it delegated) would
 not isolate the attachment: on the session front door the session is woken
@@ -35,9 +35,13 @@ The harness drives it through :class:`PlantTransport`; the one today is the
 inject door (``harness._InjectPlantTransport``), whose eval-only route plants a
 report (``inject_transport.PLANT_REPORT_SUFFIX``). A door that refuses that
 shape (an older gateway, or an install without the eval route) is
-infrastructure, never a pass. On either front door the reply is graded: the
-gateway attaches the kept report on every route, where the hermes-bridge (the
-platform door) or the session worker (#7774, the session door) frames it.
+infrastructure, never a pass. A plant a gateway standby refused (with two
+replicas) is sent again once the tunnel finds the Lease holder; any other
+failure is not, since it may have come after the report was kept.
+
+On either front door the reply is graded: the gateway attaches the kept report
+on every route, where the hermes-bridge (the platform door) or the session
+worker (#7774, the session door) frames it.
 
 The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES`` names
 both):

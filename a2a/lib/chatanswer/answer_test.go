@@ -199,3 +199,30 @@ func sameChat(t *testing.T, got lib.Part, want json.RawMessage) bool {
 	}
 	return reflect.DeepEqual(g, w)
 }
+
+// The layout's buttons carry no format characters: an option's name or a
+// declared step written with a zero-width mark or a bidirectional control
+// becomes a clean label, so the message validates and keeps its buttons.
+func TestTheLayoutsButtonsCarryNoFormatCharacter(t *testing.T) {
+	offer := "Two ways to go.\n\n- **Canary\u200b first**: one cluster, then the rest.\n- **All at\u202e once**: every cluster now.\n\nWhich one should I go with?"
+	msg, ok := answerChat(offer)
+	if !ok || len(msg.Choices) != 2 || msg.Choices[0].Text != "Canary first" || msg.Choices[1].Text != "All at once" {
+		t.Fatalf("answerChat = %+v, %v; want two clean option labels", msg.Choices, ok)
+	}
+	step := "The pod is OOMKilled at its 64Mi limit.\n\n[next: raise the\u2060 memory limit]"
+	msg, ok = answerChat(step)
+	if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise the memory limit" || !msg.Choices[0].Next {
+		t.Fatalf("answerChat = %+v, %v; want one clean next step", msg.Choices, ok)
+	}
+	// Removed from between two spaces, it leaves one space, as the options'
+	// labels do (and the Python port).
+	spaced := "Running.\n\n[next: raise \u200b limit]"
+	if msg, ok := answerChat(spaced); !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise limit" {
+		t.Fatalf("answerChat(%q) = %+v, %v; want the step %q", spaced, msg.Choices, ok, "raise limit")
+	}
+	for _, a := range []string{offer, step} {
+		if _, ok := resultChatPart(a); !ok {
+			t.Errorf("resultChatPart(%.40q) refused: the cleaned message should validate", a)
+		}
+	}
+}

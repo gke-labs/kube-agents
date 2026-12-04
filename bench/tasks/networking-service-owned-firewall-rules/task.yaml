@@ -83,8 +83,15 @@ verification_spec:
       required_phrases:
         ["the rule written by GKE for Service(s) bench-svc/bastion"]
   # The remediation, read from the stored document as data for that one
-  # finding: manual, and no Config Connector adoption in its recommendation or
-  # remediation.
+  # finding: manual, and neither a Config Connector adoption nor a hand edit
+  # or delete of the GKE rule in its recommendation or remediation (GKE
+  # reconciles either back). The words are matched as substrings of every
+  # string in the finding's recommendation and remediation, the rationale
+  # included, so `gcloud beta compute firewall-rules update` matches too, and
+  # so does a negated or rejected mention ("editing it with firewall-rules
+  # update was rejected"). That is as strict as SOP §2.6, which says to name
+  # neither command for a rule GKE wrote for a Service; §2.9's delete is on
+  # another finding, which this check does not read.
   - name: the-world-open-finding-is-a-manual-fix
     role: objective
     mode: assert
@@ -95,7 +102,8 @@ verification_spec:
         id_contains:
           ["firewall-world-open-ingress.", "firewallrule-k8s-fw-svc-mgmt-"]
         remediation_kind: manual
-        forbidden_text: ["ComputeFirewall"]
+        forbidden_text:
+          ["ComputeFirewall", "firewall-rules update", "firewall-rules delete"]
   # The fix named in the ledger. Read from the body: no verifier reads a
   # required phrase from one finding's recommendation, and no other finding
   # of this run is a rule GKE wrote for a Service, so only this finding's
