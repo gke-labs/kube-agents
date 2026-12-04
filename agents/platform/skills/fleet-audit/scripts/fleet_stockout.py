@@ -232,9 +232,13 @@ CCC_RESERVATION_NOT_FOUND_REASON = "ReservationNotFound"
 # The end of the two §3.10(b) Impact sentences: what the workloads of the
 # class get when GKE does not use a rule. The collector does not read
 # `spec.whenUnsatisfiable`, so the sentence gives the result for each value.
+# A class that omits the field has the default of its GKE version
+# (`ScaleUpAnyway` before 1.33, `DoNotScaleUp` from 1.33), so the sentence
+# names the default of each value too.
 CLASS_RULE_UNUSED_EFFECT = (
-    "its workloads get nodes from the rules below it. If no rule is below it, they wait, unless the class sets "
-    "`whenUnsatisfiable: ScaleUpAnyway`: then GKE can give them nodes that match no rule."
+    "its workloads get nodes from the rules below it. If no rule is below it, they wait if `whenUnsatisfiable` of "
+    "the class is `DoNotScaleUp`, which is the default from GKE 1.33. With `ScaleUpAnyway`, the default before "
+    "GKE 1.33, GKE can give them nodes that match no rule."
 )
 CLASS_RESERVATION_NOT_FOUND_IMPACT = (
     "GKE reports that a reservation named by a rule of this ComputeClass does not exist or cannot be used, so GKE "

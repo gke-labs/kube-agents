@@ -906,10 +906,15 @@ class DanglingComputeClassTest(unittest.TestCase):
 
     def test_the_two_reservation_sentences_name_the_setting_that_decides_the_wait(self):
         """The collector does not read `whenUnsatisfiable`, so the sentence
-        must not say that the workloads wait for each value of it."""
+        must not say that the workloads wait for each value of it. A class
+        that omits the field has `ScaleUpAnyway` before GKE 1.33 and
+        `DoNotScaleUp` from 1.33, so the sentence names the default of each
+        value, and does not say "unless the class sets"."""
         for impact in (fs.CLASS_RESERVATION_NOT_FOUND_IMPACT, fs.CLASS_RESERVATION_MISSING_IMPACT):
             with self.subTest(impact=impact):
-                self.assertIn("they wait, unless the class sets `whenUnsatisfiable: ScaleUpAnyway`", impact)
+                self.assertIn("they wait if `whenUnsatisfiable` of the class is `DoNotScaleUp`, which is the default from GKE 1.33.", impact)
+                self.assertIn("With `ScaleUpAnyway`, the default before GKE 1.33, GKE can give them nodes that match no rule.", impact)
+                self.assertNotIn("unless the class sets", impact)
 
     def test_other_conditions_are_not_a_reservation_hit(self):
         for conditions in (
