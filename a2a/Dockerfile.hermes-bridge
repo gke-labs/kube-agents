@@ -35,8 +35,30 @@ ENV GOTOOLCHAIN=local
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+# go-licenses for the image's license notices, at the version hack/licenses/go.mod
+# pins (tests/test_license_notices.py holds the two equal). Ahead of the
+# sources so its layer caches.
+ARG GO_LICENSES_VERSION=v2.0.1
+RUN go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge
+# The license and NOTICE of each Go module in the image's binaries, Go's own,
+# and this repository's LICENSE (a2a/LICENSE, a copy of the root one that
+# tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
+# writes them for the images built from the repository root.
+RUN CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/hermes-bridge \
+      --ignore github.com/gke-labs/kube-agents --save_path /out/licenses/third_party \
+ && mkdir -p /out/licenses/third_party/go \
+ && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" /out/licenses/third_party/go/ \
+ && cp LICENSE /out/licenses/LICENSE \
+ && printf '%s\n' \
+      "Licenses for the software in this image built from https://github.com/gke-labs/kube-agents." \
+      "" \
+      "LICENSE: kube-agents, Apache License 2.0." \
+      "third_party/: the license of each Go module compiled into hermes-bridge" \
+      "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
+      "standard library and runtime, linked into each of them." \
+      > /out/licenses/README
 
 # Everything else -- the hermes CLI at /opt/hermes/.venv/bin, the agent
 # entrypoint, the runtime user -- is the platform-agent image's. The ENTRYPOINT
@@ -46,6 +68,7 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/hermes-bridge ./cmd/hermes-bridge
 # container (deploy/shared/docker-entrypoint.sh, step 1.5).
 FROM ${PLATFORM_AGENT_IMAGE}
 COPY --from=build /out/hermes-bridge /usr/local/bin/hermes-bridge
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 # The platform-agent image's own runtime user, restated: the base already ends
 # on it, and the pod imposes the same uid, but a Dockerfile scanner reads this
 # file alone.
