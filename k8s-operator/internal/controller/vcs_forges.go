@@ -205,14 +205,18 @@ func buildVCSForgesVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 }
 
 // gatewayPolicyView is the policy ConfigMap as the gateway pod's hash
-// annotation reads it: without the forge configuration, which only the broker
-// mounts. Without the key -- every GitHub-only install -- it is the ConfigMap
-// itself, so that annotation is what it always was.
+// annotation reads it: without the forge configuration and the external MCP
+// server list, which only the broker mounts. Without those keys -- every
+// GitHub-only install with no external server -- it is the ConfigMap itself,
+// so that annotation is what it always was.
 func gatewayPolicyView(cm *corev1.ConfigMap) *corev1.ConfigMap {
-	if _, ok := cm.Data[vcsForgesKey]; !ok {
+	_, forges := cm.Data[vcsForgesKey]
+	_, servers := cm.Data[externalMCPServersKey]
+	if !forges && !servers {
 		return cm
 	}
 	view := cm.DeepCopy()
 	delete(view.Data, vcsForgesKey)
+	delete(view.Data, externalMCPServersKey)
 	return view
 }

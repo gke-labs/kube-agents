@@ -7234,6 +7234,13 @@ func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1
 	if agent.Spec.Integration == nil {
 		return
 	}
+	// An external MCP server item that the operator does not give to the
+	// broker: one that another CRD version admitted, or one whose
+	// credentialsRef names a Secret of the operator's own, which only the
+	// webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
+	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {
 		return
