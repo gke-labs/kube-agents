@@ -31,12 +31,15 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -668,6 +671,107 @@ func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context
 			return fmt.Errorf("delete the stale Job template %s: %w", pt.Name, err)
 		}
 	}
+	return r.reconcileDispatchJobBudgets(ctx, agent, want)
+}
+
+// dispatchJobBudgetLabel marks a PodDisruptionBudget as one of the
+// dispatcher's Job budgets (buildDispatchJobBudget).
+const dispatchJobBudgetLabel = "kubeagents.x-k8s.io/dispatch-job-budget"
+
+// jobNameLabel is the label the Job controller puts on every pod a Job
+// makes. A warm pool's pods never carry it.
+const jobNameLabel = "batch.kubernetes.io/job-name"
+
+// buildDispatchJobBudget is the PodDisruptionBudget for one (profile, tier)'s
+// dispatch Job pods (#8135). A Job's pod runs one task and exits, so a
+// voluntary eviction mid-task (a cluster-autoscaler scale-down, a node
+// drain, an upgrade's drain) ends the task worker-evicted with nothing to
+// retry it. maxUnavailable 0 stops every such eviction for as long as the
+// pod runs, which the Job's deadline bounds; GKE's node upgrades wait on a
+// budget for a bounded time too. It selects by the template's own profile
+// and tier labels plus the Job controller's job-name label, so a warm pool's
+// pods at the same tier are never held. A budget rather than the autoscaler's
+// safe-to-evict annotation: on GKE Autopilot that annotation makes the pod
+// an extended-duration pod, whose mutation (a node affinity, a raised CPU
+// request) the Job admission policy refuses.
+//
+// It is named after the (profile, tier)'s param (dispatchJobParamName), lives
+// beside it in the profile namespace and goes with it. A cross-namespace
+// owner reference to the AgentProfile isn't allowed, so the agent's labels
+// mark it, as they mark the params.
+func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec) *policyv1.PodDisruptionBudget {
+	labels := a2aLabels(agent, "dispatcher")
+	labels[dispatchJobBudgetLabel] = "true"
+	labels[agentProfileNameLabel] = tmpl.Labels[agentProfileNameLabel]
+	labels[agentProfileTierLabel] = tmpl.Labels[agentProfileTierLabel]
+	return &policyv1.PodDisruptionBudget{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "policy/v1", Kind: "PodDisruptionBudget"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: profileNamespaceName(agent), Labels: labels},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+			Selector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					a2aComponentLabel:     agentProfileWorkerComponent,
+					agentProfileNameLabel: tmpl.Labels[agentProfileNameLabel],
+					agentProfileTierLabel: tmpl.Labels[agentProfileTierLabel],
+				},
+				MatchExpressions: []metav1.LabelSelectorRequirement{{Key: jobNameLabel, Operator: metav1.LabelSelectorOpExists}},
+			},
+		},
+	}
+}
+
+// dispatchJobBudgetIsOurs is whether pdb is this agent's budget for exactly
+// one (profile, tier) param: its name is a param's, and it carries this
+// agent's labels, the budget marker, and the profile and tier labels its
+// name stands for. Anything else in the namespace, another agent's budget
+// included, is never touched.
+func dispatchJobBudgetIsOurs(pdb *policyv1.PodDisruptionBudget, agent *agentv1alpha1.PlatformAgent) bool {
+	l := pdb.Labels
+	if !isDispatchJobTemplateParam(pdb.Name) || !agentLabelsMark(pdb, agent) || l[dispatchJobBudgetLabel] != "true" {
+		return false
+	}
+	profile, tier := l[agentProfileNameLabel], l[agentProfileTierLabel]
+	if profile == "" || tier == "" {
+		return false
+	}
+	// dispatchJobParamName's two forms: the profile's unattended-mode
+	// tier's, and any other tier's.
+	return pdb.Name == dispatchJobTemplatePrefix+profile || pdb.Name == dispatchJobTierTemplatePrefix+profile+"."+tier
+}
+
+// reconcileDispatchJobBudgets writes a budget for every (profile, tier) param
+// in want and deletes this agent's budgets for any other.
+func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec) error {
+	names := make([]string, 0, len(want))
+	for name := range want {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name])); err != nil {
+			return fmt.Errorf("apply the Job budget %s: %w", name, err)
+		}
+	}
+	return r.deleteDispatchJobBudgets(ctx, agent, want)
+}
+
+// deleteDispatchJobBudgets deletes this agent's Job budgets whose (profile,
+// tier) isn't in keep (nil: all of them).
+func (r *PlatformAgentReconciler) deleteDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, keep map[string]*corev1.PodTemplateSpec) error {
+	var budgets policyv1.PodDisruptionBudgetList
+	if err := r.a2aReader().List(ctx, &budgets, client.InNamespace(profileNamespaceName(agent)), client.MatchingLabels{dispatchJobBudgetLabel: "true"}); err != nil {
+		return fmt.Errorf("list the dispatcher's Job budgets: %w", err)
+	}
+	for i := range budgets.Items {
+		pdb := &budgets.Items[i]
+		if keep[pdb.Name] != nil || !dispatchJobBudgetIsOurs(pdb, agent) {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, pdb)); err != nil {
+			return fmt.Errorf("delete the stale Job budget %s: %w", pdb.Name, err)
+		}
+	}
 	return nil
 }
 
@@ -773,6 +877,9 @@ func (r *PlatformAgentReconciler) deleteDispatcherJobsAndTemplates(ctx context.C
 			client.PropagationPolicy(metav1.DeletePropagationBackground))); err != nil {
 			return fmt.Errorf("delete the dispatcher's Job %s: %w", jobs.Items[i].Name, err)
 		}
+	}
+	if err := r.deleteDispatchJobBudgets(ctx, agent, nil); err != nil {
+		return err
 	}
 	var params agentv1alpha1.DispatchJobTemplateList
 	err := r.a2aReader().List(ctx, &params, client.InNamespace(ns), client.MatchingLabels(dispatchJobParamLabels(agent)))
