@@ -8807,7 +8807,11 @@ class CommandExecutorTest(unittest.TestCase):
                     argv,
                 )
 
-    def test_a_describe_keeps_the_show_events_its_caller_wrote(self):
+    def test_defence_in_depth_a_describe_that_arrived_with_show_events_keeps_it(self):
+        # No route delivers such an argv today: the one role that may run kubectl
+        # here is refused the flag first (the allowlist test below). This is what
+        # the executor does if a later change lets one through: it leaves the
+        # caller's flag alone rather than add a second, contradicting one.
         executor = self.fake_kubectl(self.executor())
         written = (
             ["describe", "pods", "-n", "demo", "--show-events=false"],
@@ -8885,22 +8889,95 @@ class CommandExecutorTest(unittest.TestCase):
         self.assertEqual(["kubectl", credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, *caller[1:]], rewritten)
         self.assertFalse(credential_proxy.command_policy.evaluate(rewritten).allowed)
 
-    def test_a_confined_describe_is_run_with_show_events_too(self):
+    def test_a_help_request_is_left_as_written(self):
+        # command_policy's parser reads `-h describe` as a describe; kubectl takes
+        # the word after a leading `-h` as its value and runs the root command,
+        # where `--show-events` is an unknown flag, so the help became an error.
         executor = self.fake_kubectl(self.executor())
         timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        for words in (
+            ["-h", "describe"],
+            ["--help", "describe"],
+            ["describe", "--help"],
+            ["describe", "-h"],
+            ["describe", "pods", "-n", "demo", "--help"],
+            ["--help=true", "describe", "pods"],
+        ):
+            with self.subTest(command=" ".join(words)):
+                argv, _ = self.dispatched(executor, ["kubectl", *words])
+                self.assertEqual([executor.executables["kubectl"], timeout, *words], argv)
+        # After `--` it is a name, as for the flag itself.
+        argv, _ = self.dispatched(executor, ["kubectl", "describe", "pods", "--", "-h"])
+        self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, argv[1])
+
+    def describe_target(self):
+        return credential_proxy_client.ClusterTarget(project="demo-project", location="us-central1", cluster="cluster-a")
+
+    def test_a_profile_tasks_describe_is_run_with_show_events(self):
+        # The route a brokered kubectl takes: the profile role's argv, held to
+        # its task's cluster by the real confinement, then run from that parse.
+        import task_confinement
+
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        context = "gke_demo-project_us-central1_cluster-a"
         for words, expect in (
-            (["describe", "pods", "-n", "demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
-            (["describe", "pods", "--show-events=false"], [timeout]),
-            (["get", "pods"], [timeout]),
+            (["describe", "pods", f"--context={context}", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
+            (["describe", "pods", "--namespace=demo"], [credential_proxy.KUBECTL_SHOW_EVENTS_DEFAULT, timeout]),
+            (["get", "pods", "--namespace=demo"], [timeout]),
         ):
             with self.subTest(command=" ".join(words)):
                 argv = ["kubectl", *words]
-                confined = mock.Mock(argv=argv, executable="kubectl", isolated=False, get_credentials=False,
-                                     kubeconfig_context="gke_p_l_c")
+                self.assertIsNone(credential_proxy.session_kubectl_flag_refusal(credential_proxy.CALLER_ROLE_PROFILE, argv))
+                confined = task_confinement.confine(argv, None, self.describe_target())
+                self.assertFalse(confined.isolated)
+                self.assertEqual(words[0], confined.argv[1])
                 with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
                         mock.patch.object(executor, "_execute") as run:
-                    executor.execute(argv, confined=confined)
-                self.assertEqual([executor.executables["kubectl"], *expect, *words], run.call_args.args[0])
+                    executor.execute(confined.argv, confined=confined)
+                self.assertEqual([executor.executables["kubectl"], *expect, *confined.argv[1:]], run.call_args.args[0])
+
+    def test_a_profile_tasks_help_request_reaches_no_cluster_and_gets_no_flag(self):
+        import task_confinement
+
+        executor = self.fake_kubectl(self.executor())
+        for words in (["-h", "describe"], ["describe", "--help"], ["describe", "pods", "-h"]):
+            with self.subTest(command=" ".join(words)):
+                confined = task_confinement.confine(["kubectl", *words], None, self.describe_target())
+                self.assertTrue(confined.isolated)
+                with mock.patch.object(executor, "_execute") as run:
+                    executor.execute(confined.argv, confined=confined)
+                self.assertEqual([executor.executables["kubectl"], *confined.argv[1:]], run.call_args.args[0])
+
+    def test_a_profile_task_cannot_write_show_events_itself(self):
+        # So on this path Events cannot be turned off: the docs say so
+        # (credential-isolation-design.md, the upgrade table), and this holds it.
+        # Widening either list makes the defence-in-depth branch live, and the
+        # docs wrong.
+        import task_confinement
+
+        context = "gke_demo-project_us-central1_cluster-a"
+        for spelling in ("--show-events=false", "--show-events=true", "--show-events"):
+            argv = ["kubectl", "describe", "pods", f"--context={context}", spelling]
+            for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION):
+                with self.subTest(spelling=spelling, role=role):
+                    self.assertEqual(credential_proxy.KUBECTL_SHOW_EVENTS_FLAG, credential_proxy.session_kubectl_flag_refusal(role, argv))
+            with self.subTest(spelling=spelling, layer="confinement"):
+                with self.assertRaisesRegex(task_confinement.ConfinementRefusal, "--show-events"):
+                    task_confinement.confine(argv, None, self.describe_target())
+
+    def test_defence_in_depth_a_confined_describe_that_arrived_with_show_events_keeps_it(self):
+        # Real confinement refuses this argv (the test above), so the parse is
+        # built by hand: what the confined path does if one ever gets through.
+        executor = self.fake_kubectl(self.executor())
+        timeout = f"--request-timeout={credential_proxy.DEFAULT_KUBECTL_REQUEST_TIMEOUT}"
+        argv = ["kubectl", "describe", "pods", "--show-events=false"]
+        confined = mock.Mock(argv=argv, executable="kubectl", isolated=False, get_credentials=False,
+                             kubeconfig_context="gke_p_l_c")
+        with mock.patch.object(executor, "_resolve_kubeconfig", return_value=Path(os.devnull)), \
+                mock.patch.object(executor, "_execute") as run:
+            executor.execute(argv, confined=confined)
+        self.assertEqual([executor.executables["kubectl"], timeout, *argv[1:]], run.call_args.args[0])
 
     def test_hanging_kubectl_read_is_killed_at_the_short_deadline(self):
         # The end-to-end shape of the fix: the broker-wide deadline is long, the

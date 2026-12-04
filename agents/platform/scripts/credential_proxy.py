@@ -257,6 +257,11 @@ KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
 KUBECTL_DESCRIBE_VERB = "describe"
 KUBECTL_SHOW_EVENTS_FLAG = "--show-events"
 KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
+# kubectl's help flags. Ahead of the verb they make kubectl run its root
+# command, which does not know `--show-events`.
+KUBECTL_HELP_FLAGS = ("-h", "--help")
+# A describe that carries any of these before `--` runs as its caller wrote it.
+KUBECTL_DESCRIBE_AS_WRITTEN_FLAGS = (KUBECTL_SHOW_EVENTS_FLAG, *KUBECTL_HELP_FLAGS)
 # After it every word is a name, whatever it looks like.
 KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
@@ -11290,15 +11295,25 @@ def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[s
 
     The decision is read off `argv`, the caller's own words, which command
     policy has already admitted; `command` is what will run, and may already
-    carry the request timeout this executor added. Three rules:
+    carry the request timeout this executor added. Four rules:
 
-    - Only `describe`, read through command_policy's verb parser, so a global
-      flag with a detached value does not hide or fake the verb. An argv whose
-      verb cannot be read is returned as it came.
+    - Only `describe`, read through command_policy's verb parser, which steps
+      over a global flag and the value detached from it (`-n describe get
+      pods` is a `get`). An argv whose verb cannot be read is returned as it
+      came.
+    - Never when the caller asked for help (`-h`, `--help`) before a `--`
+      terminator. That parser reads `-h describe` as a describe, but kubectl
+      does not: its command lookup takes the word after a leading `-h` as the
+      flag's value and runs the root command, where `--show-events` is an
+      unknown flag and the help turns into an error. Help prints no Events
+      wherever the flag sits, so every help request is left as written.
     - Never when the caller wrote the flag, in any spelling, before a `--`
       terminator: `--show-events=false`, `--show-events=true` and the bare
       `--show-events` stay as written. A `--show-events` after `--` is a name,
-      not the flag, so it does not count.
+      not the flag, so it does not count. This is defence in depth: the one
+      role that may run kubectl here is the profile role, and its flag
+      allowlist and its task confinement both refuse `--show-events` before
+      this is reached, so today no request arrives with it.
     - The flag goes directly after the executable, where the request timeout
       goes. From there no `--` and no trailing word of the caller's can turn it
       into a name, and kubectl takes the last value of a repeated flag, so a
@@ -11316,7 +11331,7 @@ def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[s
     for argument in argv[1:]:
         if argument == KUBECTL_ARGS_TERMINATOR:
             break
-        if argument.partition("=")[0] == KUBECTL_SHOW_EVENTS_FLAG:
+        if argument.partition("=")[0] in KUBECTL_DESCRIBE_AS_WRITTEN_FLAGS:
             return command
     return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
 
