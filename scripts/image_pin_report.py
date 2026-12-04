@@ -9,8 +9,8 @@ For each `third-party` and `build-time` entry, the report shows:
   a newer line (`v1.112.1`), each read from the tag list of the registry;
 - for a pin by digest, whether the tag has another digest now.
 
-It is a report and not a gate. It changes no file, and an old pin does not
-make it fail. A registry read that fails does not make it fail either: that
+It is a report and not a gate. It changes no file of the repository, and an
+old pin does not make it fail. A registry read that fails does not make it fail either: that
 pin shows as "not checked" with the reason. The exit code is 0 unless the
 script cannot read the inventory itself. The `first-party` entries are not in
 the report: each release builds those images again.
@@ -21,13 +21,18 @@ reads are anonymous there. They go to the registry itself and not to
 mirror.gcr.io: the mirror can trail the registry by days, so it cannot say what
 is new.
 
-Run: python3 scripts/image_pin_report.py [--root DIR] [--max-age-days N]
+`--tracking-output FILE` appends the pins that are due to FILE as one line of
+JSON, the step output `tracking`. `scripts/image_pin_tracking.py` keeps one
+tracking issue current from that line; this script sends nothing to GitHub.
+
+Run: python3 scripts/image_pin_report.py [--root DIR] [--max-age-days N] [--tracking-output FILE]
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import html
 import json
 import os
@@ -43,6 +48,9 @@ INVENTORY = "images.json"
 MAX_AGE_DAYS = 30
 REPORTED_ORIGINS = ("third-party", "build-time")
 SUMMARY_ENV = "GITHUB_STEP_SUMMARY"
+# The name of the step output that holds the data for the tracking issue;
+# image-pin-report.yml gives it to scripts/image_pin_tracking.py.
+TRACKING_OUTPUT = "tracking"
 SECONDS_PER_DAY = 86400
 # A version tag names a patch release when it has this many numbers or more.
 PATCH_NUMBER_COUNT = 3
@@ -200,6 +208,39 @@ def assess(pin, age_days, registry, max_age_days):
     return row
 
 
+def is_due(row):
+    """Due for a refresh: older than the cadence, with a newer version or digest upstream.
+    Age alone asks for no work: a pin with nothing newer upstream is current."""
+    return bool(row["over_cadence"] and (row["newer_patch"] or row["newer_line"] or row["digest_moved"]))
+
+
+def pins_sha256(pins):
+    """One sum over the name and the pin of each reported entry. The tracking script
+    compares it with the pins of its own checkout before it writes."""
+    text = json.dumps([[pin["name"], pin["tag"], pin["digest"]] for pin in pins])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def tracking_data(pins, rows, max_age_days):
+    """What the tracking issue needs: each pin that is due, and each pin older than the
+    cadence with a read that failed (the report cannot say whether that one is due). The
+    error text of a failed read stays out: only the fact goes to the job that writes."""
+    listed = [
+        {
+            "name": r["name"],
+            "pin": r["pin"],
+            "age_days": r["age_days"],
+            "newer_patch": r["newer_patch"],
+            "newer_line": r["newer_line"],
+            "digest_moved": r["digest_moved"],
+            "not_checked": bool(r["not_checked"]),
+        }
+        for r in rows
+        if is_due(r) or (r["over_cadence"] and r["not_checked"])
+    ]
+    return {"max_age_days": max_age_days, "pins_sha256": pins_sha256(pins), "pins": listed}
+
+
 def _cell_text(text):
     """A fault text as a table cell: no markup, no cell end, one line."""
     return html.escape(" ".join(text.split()), quote=False).replace("|", "\\|")
@@ -213,12 +254,7 @@ def render(rows, max_age_days):
         f"{sum(bool(r['digest_moved']) for r in rows)} with a tag that has a new digest, "
         f"{sum(bool(r['not_checked']) for r in rows)} not checked"
     )
-    # Age alone asks for no work: a pin with nothing newer upstream is current.
-    due = [
-        f"`{r['name']}`"
-        for r in rows
-        if r["over_cadence"] and (r["newer_patch"] or r["newer_line"] or r["digest_moved"])
-    ]
+    due = [f"`{r['name']}`" for r in rows if is_due(r)]
     lines = [
         "## Image pin report",
         "",
@@ -261,20 +297,27 @@ def main(argv=None, registry=None, now=None, run=subprocess.run):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--max-age-days", type=int, default=MAX_AGE_DAYS)
+    parser.add_argument(
+        "--tracking-output",
+        type=Path,
+        help=f"append the data for the tracking issue to this file, as the step output `{TRACKING_OUTPUT}`",
+    )
     args = parser.parse_args(argv)
     registry = registry or Crane()
     now = now or datetime.datetime.now(datetime.timezone.utc)
 
-    rows = [
-        assess(pin, pin_age_days(args.root, pin, now, run), registry, args.max_age_days)
-        for pin in load_pins(args.root)
-    ]
+    pins = load_pins(args.root)
+    rows = [assess(pin, pin_age_days(args.root, pin, now, run), registry, args.max_age_days) for pin in pins]
     report = render(rows, args.max_age_days)
     sys.stdout.write(report)
     summary = os.environ.get(SUMMARY_ENV)
     if summary:
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(report)
+    if args.tracking_output:
+        # One line `name=value`: JSON with ASCII only has no line end in it.
+        with open(args.tracking_output, "a", encoding="utf-8") as handle:
+            handle.write(f"{TRACKING_OUTPUT}={json.dumps(tracking_data(pins, rows, args.max_age_days))}\n")
     return 0
 
 

@@ -5,22 +5,46 @@ name: Image Pin Report
 # that are due for a refresh. `scripts/image_pin_report.py` holds the rules;
 # the report is the job summary.
 #
-# It is a report and not a gate. The run changes no pin, opens no pull request
-# and no issue. An old pin does not make it red, and a registry read that
-# fails shows as "not checked". It is on no pull request and in no required
-# check.
+# The report is not a gate. It changes no pin and opens no pull request. An
+# old pin does not make it red, and a registry read that fails shows as "not
+# checked". It is on no pull request and in no required check.
+#
+# The run can also keep one tracking issue current with the pins that are
+# due; `scripts/image_pin_tracking.py` holds its rules and its text. Nothing
+# writes until a maintainer starts it. The weekly run writes only if the
+# repository variable IMAGE_PIN_TRACKING is `on`. A maintainer does a dry run
+# by dispatch, then the first real run by dispatch with `dry_run` off, then
+# sets the variable.
+#
+# The script writes with the workflow's own GITHUB_TOKEN. An issue that
+# GITHUB_TOKEN opens starts no other workflow, so this cannot start a loop.
 
 on:
   schedule:
     - cron: "37 6 * * 1" # Monday
+  #checkov:skip=CKV_GHA_7:One boolean, dry_run, which selects the job; no input goes into a shell line
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print the action for the tracking issue and write nothing
+        type: boolean
+        default: true
+
+# The runs that can write share one group, so two runs never read the same
+# state and open the issue two times. GitHub holds one pending run for a group
+# and cancels an older pending run. That is safe: the last run of the group
+# reads the registries again. A dry run has a group of its own, so it cannot
+# replace a pending run that writes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.run_id || 'write' }}
+  cancel-in-progress: false
 
 permissions: {}
 
 jobs:
   report:
     name: Report old image pins
-    # The run uses no secret. The guard keeps the weekly run off a fork, where
+    # This job uses no secret. The guard keeps the weekly run off a fork, where
     # nobody reads its summary.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
@@ -29,6 +53,10 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read # check out images.json and its history
+    outputs:
+      # The pins that are due, as one line of JSON. The two jobs below read it
+      # from an environment variable and check each value before use.
+      tracking: ${{ steps.report.outputs.tracking }}
     steps:
       # The age of a pin is the time of the last commit that changed its line,
       # so the checkout takes the full history.
@@ -61,4 +89,66 @@ jobs:
       # of the runner is enough. No image is pulled. The reads go to each
       # registry itself: mirror.gcr.io can trail a registry by days.
       - name: Write the report to the job summary
-        run: python3 scripts/image_pin_report.py
+        id: report
+        run: python3 scripts/image_pin_report.py --tracking-output "$GITHUB_OUTPUT"
+
+  # The two jobs below hold the token. They run no `crane` and read no
+  # registry: the report job, which has no token, did that.
+  dry-run:
+    name: Tracking issue, dry run
+    needs: report
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      github.event_name == 'workflow_dispatch' && inputs.dry_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the script and images.json
+      issues: read # read the tracking issue
+    steps:
+      # A dispatch checks out the ref that it started from. That is the way to
+      # try the script of a branch; the script itself refuses each request that
+      # is not a GET in a dry run.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Print the action
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_PIN_TRACKING_DATA: ${{ needs.report.outputs.tracking }}
+        run: python3 scripts/image_pin_tracking.py --dry-run
+
+  track:
+    name: Tracking issue
+    needs: report
+    # The gate: the weekly run needs the repository variable; a dispatch with
+    # `dry_run` off is the maintainer's own decision.
+    if: >-
+      github.repository == 'gke-labs/kube-agents' &&
+      ((github.event_name == 'workflow_dispatch' && !inputs.dry_run) ||
+        (github.event_name != 'workflow_dispatch' && vars.IMAGE_PIN_TRACKING == 'on'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # check out the script and images.json
+      issues: write # open, change, comment on and close the tracking issue, and create its label
+    steps:
+      # A run that writes takes the script from the tip of main, and not from
+      # the commit that started it: a dispatch from a branch would run the
+      # script of that branch. The script also refuses to write when the ref of
+      # the run is not main, and when the pins of this checkout are not the
+      # pins that the report job read. So a second attempt of an old run, whose
+      # report job reads an old tree, fails here and writes nothing.
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Make the tracking issue agree with the report
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_PIN_TRACKING_DATA: ${{ needs.report.outputs.tracking }}
+        run: python3 scripts/image_pin_tracking.py
