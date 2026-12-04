@@ -392,5 +392,84 @@ class CredentialShapesTest(unittest.TestCase):
         self.assertEqual("x\\nya29." + "a" * 30, cs.redact("x\\nya29." + "a" * 30))
 
 
+
+# A synthetic Slack-shaped value split after one of its hyphens, as a tool
+# wraps a long line. Not a real token.
+WRAPPED_HEAD = "xoxb-SYNTHETIC-WRAPPED-"
+WRAPPED_REST = "00-NOT-A-TOKEN"
+
+
+class WrappedTokenTest(unittest.TestCase):
+    """#8296: a token a tool wrapped past a line break goes whole, under #8092's rule."""
+
+    def assert_whole(self, text: str, expected: str) -> None:
+        out, count = cs.redact_tool_output_counted(text)
+        self.assertEqual(expected, out)
+        self.assertGreaterEqual(count, 1)
+        self.assertNotIn(WRAPPED_REST, out)
+
+    def test_a_rest_alone_on_its_line_goes_with_the_head(self) -> None:
+        self.assert_whole(
+            f"slack-bot-token = {WRAPPED_HEAD}\n{WRAPPED_REST}\nchannel = #alerts\n",
+            f"slack-bot-token = {cs.REDACTED}\nchannel = #alerts\n",
+        )
+
+    def test_the_rest_may_be_indented_and_end_the_text(self) -> None:
+        self.assert_whole(f"v: {WRAPPED_HEAD}\r\n    {WRAPPED_REST}", f"v: {cs.REDACTED}")
+
+    def test_trailing_spaces_before_the_line_end_are_still_its_end(self) -> None:
+        self.assert_whole(f"v: {WRAPPED_HEAD}\n{WRAPPED_REST} \t\nnext", f"v: {cs.REDACTED} \t\nnext")
+
+    def test_the_rest_may_be_followed_by_closing_brackets(self) -> None:
+        for close in (")", "]", "}", ">", ")]", "] ", "),"):
+            with self.subTest(close=close):
+                self.assert_whole(f"({WRAPPED_HEAD}\n{WRAPPED_REST}{close}\n", f"({cs.REDACTED}{close}\n")
+
+    def test_the_next_line_is_kept_when_it_is_not_the_rest(self) -> None:
+        # The head goes by the single-line shape; the line after it is the
+        # output's own: a key and its separator, a bracket then a separator,
+        # a quoted value, a sentence, a URL, a command.
+        for line in (
+            "client_secret = other",
+            "password]: other",
+            "token) = other",
+            'name": "x"',
+            "next line of the log",
+            "example.com/path",
+            "kubectl get pods",
+            f"{WRAPPED_REST}\"",
+            f"{WRAPPED_REST}`",
+            f"{WRAPPED_REST}, then",
+        ):
+            with self.subTest(line=line):
+                out, _ = cs.redact_tool_output_counted(f"v: {WRAPPED_HEAD}\n{line}\n")
+                self.assertEqual(f"v: {cs.REDACTED}\n{line}\n", out)
+
+    def test_a_head_ending_in_a_letter_or_digit_keeps_the_next_line(self) -> None:
+        token = "xoxb-SYNTHETIC-WHOLE-VALUE0"
+        self.assertEqual(
+            (f"{cs.REDACTED}\nready\n", 1), cs.redact_tool_output_counted(f"{token}\nready\n")
+        )
+
+    def test_a_refused_run_may_start_the_next_wrapped_token(self) -> None:
+        # The first token ends in a digit, so it isn't wrapped; the run after
+        # it is the next token, which is.
+        text = f"xoxb-SYNTHETIC-WHOLE-VALUE0\n{WRAPPED_HEAD}\n{WRAPPED_REST}\n"
+        self.assertEqual((f"{cs.REDACTED}\n{cs.REDACTED}\n", 2), cs.redact_tool_output_counted(text))
+
+    def test_every_plain_token_shape_takes_part(self) -> None:
+        for head in ("sk-proj-SYNTHETICxNOTxAxKEYxABCDEFGHIJKLMN-", "ya29.SYNTHETIC-NOT-A-TOKEN-", "github_pat_SYNTHETIC_NOT_A_TOKEN_"):
+            with self.subTest(head=head):
+                out, _ = cs.redact_tool_output_counted(f"v: {head}\nRESTxPART\n")
+                self.assertEqual(f"v: {cs.REDACTED}\n", out)
+
+    def test_a_wrapped_token_inside_a_cut_head_goes_whole(self) -> None:
+        import credential_proxy
+
+        text = f"v: {WRAPPED_HEAD}\n{WRAPPED_REST}\nmore output"
+        out, _ = credential_proxy.redact_tool_output(text, cut_at=len(text))
+        self.assertNotIn(WRAPPED_REST, out)
+
+
 if __name__ == "__main__":
     unittest.main()

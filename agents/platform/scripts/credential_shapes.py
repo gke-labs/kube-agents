@@ -324,6 +324,71 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 )
 
 
+# A token a tool wrapped across a line break (#8296, the tool-output side of
+# #8092, under the same rule the answer scrubber takes): a token shape whose
+# match ends in one of WRAPPED_TOKEN_JOINERS, a line break, the next line's
+# indent, and the run that starts that line. The match, line break included,
+# becomes one REDACTED, but only where the run is all its line holds up to the
+# line's end (trailing spaces or tabs allowed) or a closing bracket
+# (WRAPPED_TOKEN_ENDS), and the bracket isn't followed by a `:` or `=`.
+# Anything else after the run is the output's own next line and keeps it: a
+# key and its separator, a quoted value, a sentence, a command, a URL. The
+# head must be a whole shape by itself; a token that ends in a letter or
+# digit before the break isn't read as wrapped, since a whole token may end
+# there. Only the plain token shapes take part: the header value, a URL's
+# password and the PEM block have forms of their own.
+WRAPPED_TOKEN_JOINERS = "-_."
+WRAPPED_TOKEN_ENDS = ")]}>"
+_WRAPPED_HEADS = tuple(
+    _tool_output_form(pattern).pattern
+    for name, pattern in CREDENTIAL_SHAPES
+    if name not in _TOOL_OUTPUT_OWN_FORMS
+)
+WRAPPED_TOKEN = re.compile(
+    "(" + "|".join("(?:" + head + ")" for head in _WRAPPED_HEADS) + r")\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)"
+)
+
+
+def _wrapped_token_redacted(text: str, match: re.Match[str]) -> bool:
+    """Whether a WRAPPED_TOKEN match is a wrapped token: see WRAPPED_TOKEN."""
+    head = match.group(1)
+    if not head or head[-1] not in WRAPPED_TOKEN_JOINERS:
+        return False
+    rest = text[match.end():]
+    line_end = rest.lstrip(" \t")
+    if not line_end or line_end[0] in "\r\n":
+        return True
+    if rest[0] not in WRAPPED_TOKEN_ENDS:
+        return False
+    after = rest.lstrip(WRAPPED_TOKEN_ENDS).lstrip(" \t")
+    return not after or after[0] not in ":="
+
+
+def redact_wrapped_tokens(text: str) -> tuple[str, int]:
+    """Tool output with each wrapped token (WRAPPED_TOKEN) replaced whole by REDACTED, and the count.
+
+    A match that isn't a wrap leaves its text alone, and the search resumes
+    at the end of its head, not of the match: the run it read as a
+    continuation may start the next token.
+    """
+    parts, last, pos, count = [], 0, 0, 0
+    while True:
+        match = WRAPPED_TOKEN.search(text, pos)
+        if match is None:
+            break
+        if not _wrapped_token_redacted(text, match):
+            pos = match.end(1)
+            continue
+        parts.append(text[last:match.start()])
+        parts.append(REDACTED)
+        last = pos = match.end()
+        count += 1
+    if not count:
+        return text, 0
+    parts.append(text[last:])
+    return "".join(parts), count
+
+
 def _kept_lead(match: re.Match[str]) -> str:
     """The part of a tool-output match that stays: a header's name, or nothing."""
     return match.groupdict().get(KEPT_LEAD_GROUP) or ""
@@ -343,8 +408,12 @@ def redact_counted(text: str) -> tuple[str, int]:
 
 
 def redact_tool_output_counted(text: str) -> tuple[str, int]:
-    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count."""
-    total = 0
+    """Tool output with every shape, in its tool-output form, replaced by REDACTED, and the count.
+
+    Wrapped tokens go first, so the single-line shapes don't take a wrapped
+    token's head and leave its rest behind.
+    """
+    text, total = redact_wrapped_tokens(text)
     for pattern in TOOL_OUTPUT_SHAPES:
         text, replaced = pattern.subn(_tool_output_replacement, text)
         total += replaced
