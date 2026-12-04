@@ -64,6 +64,9 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
+      # childenv_test reads every file the worker Dockerfile copies, including
+      # the build-only license script.
+      - "hack/licenses/**"
       # lib/persona/claudecode's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
@@ -169,6 +172,7 @@ jobs:
               - "agents/tse/AGENTS.md"
               - "agents/platform/scripts/command_policy.py"
               - "agents/platform/scripts/credential_proxy.py"
+              - "hack/licenses/**"
               - "agents/cluster/persona/**"
               - "agents/platform/scripts/stall_report.py"
               - "agents/platform/skills/gke-workload-security/scripts/audit_cluster.sh"
