@@ -68,8 +68,11 @@ IMPORT_PROVIDERS = {
     "uvicorn": "uvicorn",
     "yaml": "pyyaml",
 }
-# `from google.cloud import pubsub_v1` names the namespace, not the package.
-NAMESPACE_IMPORTS = {"google.cloud": "google.cloud.pubsub_v1"}
+# Namespace packages: `from google.cloud import pubsub_v1` names the namespace
+# as its module, so the package that provides it is found by the imported name,
+# `google.cloud.pubsub_v1`. Another name from the same namespace is another
+# package, and has to be declared on its own.
+NAMESPACE_PACKAGES = frozenset({"google.cloud"})
 # Imported inside a try/except in gitops_workspace.py, for the agent pod, where
 # Hermes is; the broker takes the fallback. Not a requirement of this image.
 GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
@@ -168,19 +171,24 @@ def _third_party_imports() -> dict[str, str]:
         seen.add(name)
         for path in _module_files(local[name]):
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Import):
-                    names = [alias.name for alias in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    names = [NAMESPACE_IMPORTS.get(node.module, node.module)]
-                else:
-                    continue
-                for module in names:
+                for module in _imported_modules(node):
                     top = module.split(".")[0]
                     if top in local:
                         queue.append(top)
                     elif top not in sys.stdlib_module_names:
                         found.setdefault(module, f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
     return found
+
+
+def _imported_modules(node: ast.AST) -> list[str]:
+    """The absolute modules one import statement names; none for any other node."""
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        if node.module in NAMESPACE_PACKAGES:
+            return [f"{node.module}.{alias.name}" for alias in node.names]
+        return [node.module]
+    return []
 
 
 def _provider(module: str) -> str | None:
@@ -245,6 +253,28 @@ class RequirementsCoverTheImportsTest(unittest.TestCase):
         for package in _pins(REQUIREMENTS_IN):
             with self.subTest(package=package):
                 self.assertTrue(package in used or package == PROXY_PACKAGE, f"{package} is declared but nothing imports it")
+
+
+class ImportWalkTest(unittest.TestCase):
+    """The walk reports the module an import names, so a missing package shows."""
+
+    @staticmethod
+    def _modules(source: str) -> list[str]:
+        return [name for node in ast.walk(ast.parse(source)) for name in _imported_modules(node)]
+
+    def test_a_namespace_import_is_reported_by_the_name_it_imports(self) -> None:
+        self.assertEqual(self._modules("from google.cloud import pubsub_v1"), ["google.cloud.pubsub_v1"])
+        self.assertEqual(_provider("google.cloud.pubsub_v1"), "google-cloud-pubsub")
+
+    def test_another_name_from_the_namespace_has_no_provider_until_declared(self) -> None:
+        modules = self._modules("from google.cloud import storage, pubsub_v1")
+        self.assertEqual(modules, ["google.cloud.storage", "google.cloud.pubsub_v1"])
+        self.assertIsNone(_provider("google.cloud.storage"))
+
+    def test_other_import_forms_are_reported_by_their_module(self) -> None:
+        self.assertEqual(self._modules("import yaml, requests.adapters"), ["yaml", "requests.adapters"])
+        self.assertEqual(self._modules("from google.auth import default"), ["google.auth"])
+        self.assertEqual(self._modules("from . import sibling\nfrom .pkg import thing"), [])
 
 
 class LockTest(unittest.TestCase):
