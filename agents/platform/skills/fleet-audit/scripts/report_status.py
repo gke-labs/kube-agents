@@ -81,6 +81,22 @@ RUN_START_PREFIX = "started-"
 RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 RUN_START_HISTORY = 8
 RUN_START_MAX_BYTES = 4096
+
+# A run's state and report records (#5619): an audit's run-over-run state and
+# the report a reader reads, for an audit that keeps them (the upgrade
+# retrospective). Broker store only, `runs/state-<run>` and `runs/report-<run>`
+# on the wire. The run's own task writes its own, and the shell writes the
+# one-time seed's, `<prefix>seed`. Restated from audit_report_store
+# (STATE_PREFIX, REPORT_RECORD_PREFIX, the caps) and credential_proxy
+# (REPORT_SEED_RUN, the writer header and stamp); tests hold them equal.
+STATE_RECORD_PREFIX = "state-"
+REPORT_RECORD_PREFIX = "report-"
+RUN_RECORD_PREFIXES = (STATE_RECORD_PREFIX, REPORT_RECORD_PREFIX)
+STATE_MAX_BYTES = 1 << 20
+REPORT_RECORD_MAX_BYTES = 1 << 20
+SEED_RUN = "seed"
+REPORT_WRITER_HEADER = "X-Report-Writer"
+REPORT_WRITER_BUILTIN = "builtin-schedule"
 # The store's own time of first receipt, which orders the records: the
 # listener sets it, replacing any a writer sends, and the done mark keeps it;
 # the file store sets it as it writes. A record with none (written before it
@@ -1223,6 +1239,27 @@ def _broker_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
+def current_run_record(store: "BrokerReportStore", prefix: str, audit_id: str, repo: str) -> tuple[str, bytes] | None:
+    """The current state or report record (#5619) of a stream: `(run, bytes)`, or None.
+
+    The record of the run `latest` came from, which the broker stamped
+    `builtin-schedule:<audit>:<task>`: a run that died before `finish` wrote no
+    ring entry, so it never moves the baseline, whatever record it saved.
+    Failing that (no `latest`, a shell-written one, or no record for its run),
+    the one-time seed's. None when neither exists: a first run. A store that
+    can't answer raises, as every read does, and is never read as a first run.
+    """
+    writer = store.latest_writer(audit_id, repo)
+    stamp = f"{REPORT_WRITER_BUILTIN}:{audit_id}:"
+    if writer and writer.startswith(stamp):
+        run = writer[len(stamp):]
+        data = store.read_run_record(prefix, audit_id, repo, run)
+        if data is not None:
+            return run, data
+    data = store.read_run_record(prefix, audit_id, repo, SEED_RUN)
+    return (SEED_RUN, data) if data is not None else None
+
+
 class BrokerReportStore(str):
     """The report store, read and written through the broker's /v1/audit-reports.
 
@@ -1258,6 +1295,10 @@ class BrokerReportStore(str):
 
     def _request(self, method: str, path: str, body: bytes | None = None) -> bytes:
         """One request; the body of a 2xx answer. Raises as the class says."""
+        return self._exchange(method, path, body)[0]
+
+    def _exchange(self, method: str, path: str, body: bytes | None = None) -> tuple[bytes, dict[str, str]]:
+        """One request; the body and headers of a 2xx answer. Raises as the class says."""
         if not self.url:
             raise ReportStoreUnavailable(f"the report store is unavailable: {BROKER_URL_ENV} is unset")
         if urllib.parse.urlsplit(self.url).scheme not in ("http", "https"):
@@ -1268,7 +1309,7 @@ class BrokerReportStore(str):
         request = urllib.request.Request(self.url + path, data=body, method=method, headers=headers)
         try:
             with _broker_opener().open(request, timeout=BROKER_TIMEOUT_S) as response:
-                return response.read()
+                return response.read(), {k.lower(): v for k, v in response.headers.items()}
         except urllib.error.HTTPError as exc:
             status = exc.code
             answer = _answer_body(exc)
@@ -1399,6 +1440,33 @@ class BrokerReportStore(str):
         if not RUN_ID_RE.match(str(run_id)):
             raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
         return RUN_START_PREFIX + run_id
+
+    def latest_writer(self, audit_id: str, repo: str) -> str | None:
+        """Who wrote `latest`, as the broker stamped it (REPORT_WRITER_HEADER); None when unstamped or absent."""
+        try:
+            _, headers = self._exchange("GET", self._stream_path(audit_id, repo, "latest"))
+        except FileNotFoundError:
+            return None
+        return headers.get(REPORT_WRITER_HEADER.lower())
+
+    @staticmethod
+    def _run_record_name(prefix: str, run_id: str) -> str:
+        if prefix not in RUN_RECORD_PREFIXES:
+            raise ValueError(f"{prefix!r} is not a run record's prefix")
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return prefix + run_id
+
+    def read_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's state or report record (#5619); None when the store holds none for that run."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)))
+        except FileNotFoundError:
+            return None
+
+    def write_run_record(self, prefix: str, audit_id: str, repo: str, run_id: str, data: bytes) -> None:
+        """PUT one run's state or report record (#5619). Written once: the same bytes again is a retry."""
+        self._request("PUT", self._stream_path(audit_id, repo, "runs", self._run_record_name(prefix, run_id)), data)
 
     def write_latest(self, audit_id: str, repo: str, data: bytes) -> None:
         self._maybe_seed(audit_id, repo)

@@ -70,6 +70,11 @@ class FakeBroker:
         # False: a broker from before run-start records (#6812), which
         # answers their route 404 `not_found` as for any route it lacks.
         self.run_starts = True
+        # False: a broker from before the state and report records (#5619),
+        # which answers their routes 404 `not_found`.
+        self.run_records = True
+        # (audit, key) -> the writer stamp GET latest answers in REPORT_WRITER_HEADER.
+        self.latest_writers: dict[tuple[str, str], str] = {}
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -95,6 +100,9 @@ class FakeBroker:
                     return
                 status, payload = broker.answer(self.command, self.path, body)
                 self.send_response(status)
+                writer = broker.latest_writer_for(self.command, self.path) if status == 200 else None
+                if writer:
+                    self.send_header(report_status.REPORT_WRITER_HEADER, writer)
                 data = b"" if payload is None else (payload if isinstance(payload, bytes) else json.dumps(payload).encode())
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -111,6 +119,12 @@ class FakeBroker:
         self.server.shutdown()
         self.server.server_close()
 
+    def latest_writer_for(self, method: str, path: str) -> str | None:
+        parts = path[len(PREFIX) + 1:].split("/")
+        if method == "GET" and len(parts) == 3 and parts[2] == "latest":
+            return self.latest_writers.get((parts[0], parts[1]))
+        return None
+
     def stream(self, audit: str, key: str) -> dict:
         return self.streams.setdefault((audit, key), {"latest": None, "runs": {}})
 
@@ -123,7 +137,8 @@ class FakeBroker:
                  "newest_run": max(s["runs"]) if s["runs"] else None, "latest_finished_at": None,
                  **({"last_run_start": report_status.newest_run_start(
                      [json.loads(b) for b in s["starts"].values()])} if s.get("starts") else {})}
-                for (audit, key), s in sorted(self.streams.items()) if s["runs"] or s["latest"]
+                for (audit, key), s in sorted(self.streams.items())
+                if audit != "_records" and (s["runs"] or s["latest"])
             ]
             return 200, rows
         parts = path[len(PREFIX) + 1:].split("/")
@@ -148,6 +163,19 @@ class FakeBroker:
                 return 204, None
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_RECORD_PREFIXES):
+            if not self.run_records:
+                return 404, {"status": "not_found"}
+            records = self.streams.setdefault(("_records", audit), {}).setdefault(key, {})
+            if method == "GET":
+                data = records.get(rest[1])
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                # As the listener: written once, kept outside the stream's store.
+                if rest[1] in records:
+                    return (204, None) if records[rest[1]] == body else (409, {"error": "written already"})
+                records[rest[1]] = body
+                return 204, None
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_START_PREFIX):
             if not self.run_starts:
                 return 404, {"status": "not_found"}
@@ -483,6 +511,99 @@ class TestRunStartRecords(BrokerTestCase):
         self.assertIn("done_at", json.loads(starts["task-old"]))
         self.assertNotIn("done_at", json.loads(starts["task-new"]))
         self.assertEqual("task-new", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
+
+
+class TestRunRecords(BrokerTestCase):
+    """A run's state and report records (#5619): read, written once, and the current one resolved."""
+
+    STREAM = "upgrade-retrospective"
+
+    def record(self, run: str, **extra) -> bytes:
+        return json.dumps({"version": 1, "run_id": run, **extra}, sort_keys=True).encode()
+
+    def test_a_record_round_trips_and_is_written_once(self):
+        store = self.store()
+        for prefix in report_status.RUN_RECORD_PREFIXES:
+            with self.subTest(prefix=prefix):
+                body = self.record("task-1")
+                self.assertIsNone(store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                store.write_run_record(prefix, self.STREAM, REPO, "task-1", body)
+                self.assertEqual(body, store.read_run_record(prefix, self.STREAM, REPO, "task-1"))
+                with self.assertRaises(report_status.ReportStoreError):
+                    store.write_run_record(prefix, self.STREAM, REPO, "task-1", self.record("task-1", other=True))
+        self.assertIn(("PUT", f"{PREFIX}/{self.STREAM}/{KEY}/runs/state-task-1"), self.broker.calls("PUT"))
+
+    def test_a_bad_prefix_or_run_id_is_refused_before_any_request(self):
+        store = self.store()
+        for prefix, run in (("declared-", "task-1"), ("state-", "Task-1"), ("state-", "../x"), ("report-", "")):
+            with self.subTest(prefix=prefix, run=run), self.assertRaises(ValueError):
+                store.read_run_record(prefix, self.STREAM, REPO, run)
+        self.assertEqual([], self.broker.calls())
+
+    def test_the_current_record_is_the_one_of_the_run_latest_came_from(self):
+        store = self.store()
+        prefix = report_status.STATE_RECORD_PREFIX
+        store.write_run_record(prefix, self.STREAM, REPO, "task-1", self.record("task-1"))
+        store.write_run_record(prefix, self.STREAM, REPO, "task-2", self.record("task-2"))
+        self.broker.stream(self.STREAM, KEY)["latest"] = b"{}"
+        self.broker.latest_writers[(self.STREAM, KEY)] = f"builtin-schedule:{self.STREAM}:task-1"
+        # task-2 saved a state and died before finish: latest is still task-1's.
+        self.assertEqual(("task-1", self.record("task-1")), report_status.current_run_record(store, prefix, self.STREAM, REPO))
+
+    def test_the_seed_stands_in_until_a_run_of_this_stream_finishes(self):
+        store = self.store()
+        prefix = report_status.STATE_RECORD_PREFIX
+        self.assertIsNone(report_status.current_run_record(store, prefix, self.STREAM, REPO))
+        store.write_run_record(prefix, self.STREAM, REPO, report_status.SEED_RUN, self.record("seed"))
+        cases = (
+            ("no latest", None, None),
+            ("a shell latest", b"{}", "shell"),
+            ("another stream's stamp", b"{}", "builtin-schedule:compliance-audit:task-1"),
+            ("a run with no record", b"{}", f"builtin-schedule:{self.STREAM}:task-9"),
+        )
+        for name, latest, writer in cases:
+            with self.subTest(name):
+                self.broker.stream(self.STREAM, KEY)["latest"] = latest
+                self.broker.latest_writers.pop((self.STREAM, KEY), None)
+                if writer:
+                    self.broker.latest_writers[(self.STREAM, KEY)] = writer
+                self.assertEqual(("seed", self.record("seed")), report_status.current_run_record(store, prefix, self.STREAM, REPO))
+
+    def test_a_broker_without_the_routes_fails_closed(self):
+        # A broker older than the records answers their routes 404 `not_found`:
+        # a store that can't be used now, never a first run with no state.
+        self.broker.run_records = False
+        store = self.store()
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            store.write_run_record(report_status.STATE_RECORD_PREFIX, self.STREAM, REPO, "task-1", self.record("task-1"))
+        with self.assertRaises(report_status.ReportStoreUnavailable):
+            report_status.current_run_record(store, report_status.STATE_RECORD_PREFIX, self.STREAM, REPO)
+
+    def test_the_copies_match_the_listener_and_the_broker(self):
+        import ast
+
+        scripts = Path(__file__).resolve().parents[3] / "scripts"
+        constants = {}
+        for name in ("audit_report_store.py", "credential_proxy.py"):
+            tree = ast.parse((scripts / name).read_text(encoding="utf-8"))
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    try:
+                        constants[(name, node.targets[0].id)] = ast.literal_eval(node.value)
+                    except ValueError:
+                        continue
+        listener, broker = "audit_report_store.py", "credential_proxy.py"
+        self.assertEqual(constants[(listener, "STATE_PREFIX")], report_status.STATE_RECORD_PREFIX)
+        self.assertEqual(constants[(listener, "REPORT_RECORD_PREFIX")], report_status.REPORT_RECORD_PREFIX)
+        self.assertEqual(constants[(broker, "REPORT_SEED_RUN")], report_status.SEED_RUN)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_HEADER")], report_status.REPORT_WRITER_HEADER)
+        self.assertEqual(constants[(broker, "REPORT_WRITER_BUILTIN")], report_status.REPORT_WRITER_BUILTIN)
+        listener_text = (scripts / listener).read_text(encoding="utf-8")
+        self.assertIn(f"\nSTATE_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertIn(f"\nREPORT_RECORD_MAX_BYTES = 1 << 20\n", listener_text)
+        self.assertEqual(1 << 20, report_status.STATE_MAX_BYTES)
+        self.assertEqual(1 << 20, report_status.REPORT_RECORD_MAX_BYTES)
 
 
 class TestSelection(BrokerTestCase):

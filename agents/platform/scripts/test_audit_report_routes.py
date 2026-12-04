@@ -1809,5 +1809,120 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual(f"{listener['DECLARED_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_DECLARED)
 
 
+
+class RunRecordRouteTest(RoutesTestCase):
+    """A run's state record (#5619): `runs/state-<run>`, written by the run's own task or as the shell's seed.
+
+    ReportRecordRouteTest runs every test here for the report record.
+    """
+
+    PREFIX = credential_proxy.REPORT_STATE_PREFIX
+    ROUTE = credential_proxy.REPORT_ROUTE_STATE
+
+    def path(self, run: str, stream: str = STREAM) -> str:
+        return f"{stream}/runs/{self.PREFIX}{run}"
+
+    def test_the_matching_schedule_writes_and_reads_its_own_record_unstamped(self):
+        own = self.path("task-1")
+        self.assert_relayed("PUT", own, self.request("PUT", own, token=REPORT["token"]), BODY)
+        self.assertEqual([], self.store.seen[-1]["writer"])
+        self.assert_relayed("GET", own, self.request("GET", own, token=REPORT["token"]))
+
+    def test_a_profile_task_writes_only_its_own_runs_record(self):
+        self.assertEqual("task-1", REPORT["claims"]["task"])
+        for other in ("task-2", "task-10", credential_proxy.REPORT_SEED_RUN):
+            with self.subTest(run=other):
+                self.assert_refused(
+                    self.request("PUT", self.path(other), token=REPORT["token"]), credential_proxy.RULE_REPORT_RUN_RECORD
+                )
+        # Reading another run's record, or the seed, stays a read.
+        self.store.seen.clear()
+        for other in ("task-2", credential_proxy.REPORT_SEED_RUN):
+            self.assert_relayed("GET", self.path(other), self.request("GET", self.path(other), token=REPORT["token"]))
+
+    def test_the_shell_writes_only_the_seed(self):
+        self.authenticator.principal = self.shell
+        seed = self.path(credential_proxy.REPORT_SEED_RUN)
+        self.assert_relayed("PUT", seed, self.request("PUT", seed, headers={"X-Report-Writer": "shell"}), BODY)
+        self.assertEqual([], self.store.seen[-1]["writer"])
+        self.store.seen.clear()
+        for run in ("task-1", "seeds", "local-0a1b2c3d4e5f"):
+            with self.subTest(run=run):
+                self.assert_refused(self.request("PUT", self.path(run)), credential_proxy.RULE_REPORT_RUN_RECORD)
+
+    def test_another_streams_record_is_refused_by_the_stream_rule(self):
+        path = self.path("task-1", stream=f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}")
+        self.assert_refused(self.request("PUT", path, token=REPORT["token"]), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+
+    def test_another_repository_key_is_refused_by_the_key_rule(self):
+        for key in ("acme%2Fterraform", "no_forge%2Flocal", "Acme%2Fgitops"):
+            with self.subTest(key=key):
+                path = self.path("task-1", stream=f"/v1/audit-reports/{AUDIT}/{key}")
+                self.assert_refused(self.request("PUT", path, token=REPORT["token"]), credential_proxy.RULE_REPORT_REPOSITORY_KEY)
+
+    def test_a_task_with_no_trigger_writes_no_record(self):
+        # An on-demand or scoped run has no schedule trigger, so it writes none.
+        self.set_gate("read")
+        self.assert_refused(self.request("PUT", self.path("task-1"), token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+
+    def test_the_a2a_report_reader_neither_reads_nor_writes_a_record(self):
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        path = self.path("task-1")
+        self.assert_refused(self.request("GET", path), credential_proxy.RULE_REPORT_A2A_REPORTS_ROUTE)
+        self.assert_refused(self.request("PUT", path), credential_proxy.RULE_REPORT_A2A_REPORTS_WRITE)
+
+    def test_every_other_route_refuses_the_name(self):
+        self.authenticator.principal = self.shell
+        for method, path in (
+            ("DELETE", self.path("seed")),
+            ("PUT", f"{STREAM}/{self.PREFIX}seed"),
+            ("GET", self.path("Seed")),
+            ("PUT", self.path("")),
+            ("PUT", self.path("a" * 64)),
+            ("PUT", self.path("seed.json")),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_refused(self.request(method, path), status=404)
+
+    def test_the_rule_alone(self):
+        cp = credential_proxy
+        task = types.SimpleNamespace(task="task-1")
+        for args, rule in (
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-1"), None),
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-2"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}seed"), None),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_A2A_REPORTS, task, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, task, cp.REPORT_ROUTE_RUN, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(rule, cp.report_run_record_permitted(*args))
+
+    def test_the_route_kind_and_the_listeners_name(self):
+        cp = credential_proxy
+        self.assertEqual(self.ROUTE, cp.report_route_kind(self.path("task-1")))
+        self.assertNotIn(self.ROUTE, cp.REPORT_A2A_READ_ROUTES)
+        tree = ast.parse(LISTENER_PATH.read_text(encoding="utf-8"))
+        listener = {
+            target.id: node.value.value
+            for node in tree.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        name = {cp.REPORT_ROUTE_STATE: "STATE_PREFIX", cp.REPORT_ROUTE_REPORT: "REPORT_RECORD_PREFIX"}[self.ROUTE]
+        self.assertEqual(listener[name], self.PREFIX)
+        pattern = {cp.REPORT_ROUTE_STATE: cp._REPORT_STATE, cp.REPORT_ROUTE_REPORT: cp._REPORT_REPORT}[self.ROUTE]
+        self.assertEqual(f"{listener[name]}{listener['_RUN_ID']}", pattern)
+
+
+class ReportRecordRouteTest(RunRecordRouteTest):
+    """A run's report record (#5619): `runs/report-<run>`, under the state record's rules."""
+
+    PREFIX = credential_proxy.REPORT_REPORT_PREFIX
+    ROUTE = credential_proxy.REPORT_ROUTE_REPORT
+
 if __name__ == "__main__":
     unittest.main()
