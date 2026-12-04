@@ -1,6 +1,6 @@
 """Every script the cluster persona copies has its source in the A2A job's path lists.
 
-`TestTheClusterPersonaSkillFilesMatchTheirSources` (a2a/lib/persona/claudecode)
+`TestTheClusterPersonaSkillFilesMatchTheirSources` (a2a/lib/persona/coreagent)
 holds each copied script to its source, named in `scriptSources`. It runs only
 when `a2a-test.yml` runs. A source missing from the workflow's push `paths:`
 let a change to that source alone skip the comparison and reach main with a
@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 
 REPO = Path(__file__).resolve().parent.parent
-PERSONA_TEST = REPO / "a2a/lib/persona/claudecode/cluster_persona_test.go"
+PERSONA_TEST = REPO / "a2a/lib/persona/coreagent/cluster_persona_test.go"
 WORKFLOW = REPO / ".github/workflows/a2a-test.yml"
 # The test's paths are relative to its own package directory.
 _PREFIX = "../../../../"
@@ -95,7 +95,7 @@ class PersonaCopySourcesInA2APathsTest(unittest.TestCase):
         )
 
 
-FLEET_AUDIT_TEST = REPO / "a2a/lib/persona/claudecode/fleet_audit_persona_test.go"
+FLEET_AUDIT_TEST = REPO / "a2a/lib/persona/coreagent/fleet_audit_persona_test.go"
 
 
 class FleetAuditPersonaCopySourcesInA2APathsTest(unittest.TestCase):
