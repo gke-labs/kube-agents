@@ -2503,7 +2503,8 @@ class BrokerStateTest(unittest.TestCase):
         self.assertEqual({}, self.store.records)
 
     def test_export_takes_no_other_mode_flag(self):
-        for extra in (["--dry-run"], ["--cluster", "not-a-cluster-path"], ["--probe-lock"]):
+        for extra in (["--dry-run"], ["--cluster", "not-a-cluster-path"], ["--probe-lock"], ["--ledger", "/x/ledger.json"],
+                      ["--guards", "/x/guards.json"], ["--project", "p"], ["--scope-projects", PROJECT]):
             with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(ur.EXIT_USAGE, ur.main(["--export-state", *extra]))
                 self.assertIn("no other mode flag", err.getvalue())
@@ -2518,6 +2519,40 @@ class BrokerStateTest(unittest.TestCase):
             self.assertEqual(0, ur.main(["--export-state"]))
         export.assert_called_once()
         self.assertIn("seeded", out.getvalue())
+
+    def test_a_planted_report_link_publishes_nothing_outside_the_store(self):
+        self.seed_files()
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / "secret.md").write_text("root-only text\n")
+        link = self.home / ur.REPORTS_SUBDIR / ur.LATEST_REPORT_LINK
+        reports = self.home / ur.REPORTS_SUBDIR
+        (reports / "20261122T180159Z-scoped.md").write_text("# scoped\n")
+        for name, target in (
+            ("an absolute path outside", str(outside / "secret.md")),
+            ("a relative walk out", "../../" + str(outside / "secret.md")),
+            ("a name that is not a report's", "notes.md"),
+            ("a scoped report", "20261122T180159Z-scoped.md"),
+        ):
+            with self.subTest(name):
+                self.store = MemoryRecordStore()
+                link.unlink()
+                link.symlink_to(target)
+                rc, line = self.export()
+                self.assertEqual(0, rc, line)
+                report = self.store.record(report_status.REPORT_RECORD_PREFIX, "seed")
+                self.assertEqual("", report["markdown"])
+                self.assertNotIn("root-only", json.dumps(report))
+
+    def test_a_symlinked_reports_directory_is_refused(self):
+        self.seed_files()
+        reports = self.home / ur.REPORTS_SUBDIR
+        moved = self.home / "elsewhere"
+        reports.rename(moved)
+        reports.symlink_to(moved)
+        rc, line = self.export()
+        self.assertEqual(ur.EXIT_USAGE, rc)
+        self.assertEqual({}, self.store.records)
 
     def test_the_store_is_checked_again_once_the_lock_is_held(self):
         # A --reset-ledger held the lock while the export waited: it archived

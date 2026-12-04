@@ -220,6 +220,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess  # noqa: F401 -- the tests patch subprocess.run through this module's name
 import sys
 import tempfile
@@ -311,6 +312,10 @@ LOCK_PROBE_RESET_PENDING_FORMAT = "{line}; a reset is pending ({marker}): the ne
 LOCK_PROBE_HELD_TEXT = "another retrospective run holds {path} since {since}; nothing started"
 PROBE_LOCK_WITH_OTHERS_TEXT = "--probe-lock takes no other mode flag: it tests the lock and nothing else"
 PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report")
+# What `--export-state` refuses beside it: every flag the lock probe refuses,
+# and the paths and scope it would otherwise ignore, since it always reads the
+# default store, whole (#5619).
+EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope_projects", "scope_unread", "scope_exclude_clusters")
 # The reset is the same kind of flag: it archives the store and runs nothing,
 # so a run-mode flag beside it would be ignored silently. --dry-run, --ledger
 # and --guards are its own.
@@ -1893,13 +1898,7 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
             return refusal
         ledger = load_json(ledger_path, empty_ledger(), version=LEDGER_VERSION, move_aside=False)
         guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False)
-        link = store_dir / REPORTS_SUBDIR / LATEST_REPORT_LINK
-        markdown, index = "", report_index({})
-        if link.exists():
-            markdown = link.read_text(encoding="utf-8")
-            twin = link.resolve().with_suffix(".json")
-            if twin.exists():
-                index = report_index(json.loads(twin.read_text(encoding="utf-8")))
+        markdown, index = latest_full_report(store_dir / REPORTS_SUBDIR)
         store = report_status.BrokerReportStore(os.environ.get(report_status.BROKER_URL_ENV, ""))
         repo = audit_report.shadow_store_repo(AUDIT_ID)
         records = run_records(report_status.SEED_RUN, ledger, guards, markdown, index)
@@ -1917,6 +1916,42 @@ def export_state(store_dir: Path, stream: str = AUDIT_ID) -> tuple[int, str]:
     if not written:
         return 0, EXPORT_ALREADY_TEXT.format(stream=stream, kind="state and report", run=report_status.SEED_RUN)
     return 0, EXPORT_DONE_TEXT.format(stream=stream, run=report_status.SEED_RUN)
+
+
+def _read_no_follow(path: Path) -> str | None:
+    """A regular file's text, opened without following a symlink at its name; None when it is absent."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(descriptor, encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise StateUnreadable(f"{path} is not a regular file, so it is not read")
+        return handle.read()
+
+
+def latest_full_report(reports_dir: Path) -> tuple[str, dict]:
+    """The newest full report's Markdown and its JSON twin's index, as the seed carries them.
+
+    The link is read as `prune_reports` reads it: `os.readlink`, and only a
+    full report's name in `reports/` (REPORT_NAME_RE, not scoped). Both files
+    are opened without following a symlink, and a symlinked `reports/` is
+    refused. A root-run export then can't be pointed, by a link the agent's
+    account planted, at a file outside the store and publish it. No link, or
+    one that names nothing it may read, is no report: an empty Markdown and
+    index.
+    """
+    _refuse_symlinked_store_path(reports_dir)
+    try:
+        target = os.readlink(reports_dir / LATEST_REPORT_LINK)
+    except OSError:
+        return "", report_index({})
+    m = REPORT_NAME_RE.match(target)
+    if not m or m.group(2) or m.group(3) != "md":
+        return "", report_index({})
+    markdown = _read_no_follow(reports_dir / target) or ""
+    twin = _read_no_follow(reports_dir / f"{m.group(1)}.json")
+    return markdown, report_index(json.loads(twin)) if twin else report_index({})
 
 
 def _export_refusal(store_dir: Path, ledger_path: Path, guards_path: Path) -> tuple[int, str] | None:
@@ -6331,7 +6366,7 @@ def validate_args(args: argparse.Namespace, now: datetime | None = None) -> None
     for callers that skip `main`."""
     forced = forced_clusters(args)
     if getattr(args, "export_state", False) and (
-        getattr(args, "probe_lock", False) or any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE)
+        getattr(args, "probe_lock", False) or any(getattr(args, flag, None) for flag in EXPORT_EXCLUSIVE)
     ):
         raise argparse.ArgumentTypeError(EXPORT_WITH_OTHERS_TEXT)
     if getattr(args, "probe_lock", False) and any(getattr(args, flag, None) for flag in PROBE_LOCK_EXCLUSIVE):
