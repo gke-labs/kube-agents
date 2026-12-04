@@ -111,6 +111,31 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
+// The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
+// fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
+// report store, which only the parent reaches, and its review reads more of a cluster than a
+// child's result may carry, so the review runs in the child over the parent's slice of the state:
+// the parent prints each cluster's slice (`--slices`), each child reviews its cluster over its
+// slice and prints a sealed record (`--cluster-review`), and the parent runs again over the whole
+// state with every read answered from the records (`--merge-reviews`), reading no cluster. A
+// record that is missing, changed, misnamed or made over another slice leaves its cluster held,
+// its state kept. At the Hermes job's time (agents/platform/cron/jobs.json: upgrade-retrospective,
+// "0 18 * * 0").
+const (
+	upgradeRetroCanaryName     = "upgrade-retrospective" + builtinCanarySuffix
+	upgradeRetroCanarySchedule = "0 18 * * 0"
+	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
+	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
+		"First run `python3 " + upgradeRetroCollector + " --full <the fleet_scope tool's collector_args> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
+		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE.\n\n" +
+		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
+		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, write each child's result text to its own file, then run " +
+		"`python3 " + upgradeRetroCollector + " --full <the same collector_args> --merge-reviews <project>/<location>/<cluster>=<that child's file> ... --manifest-file <path>`, one pair for each cluster you delegated, a child with no result naming an empty file. " +
+		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
+		"and finish with `--manifest-file` naming it."
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -129,6 +154,15 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              fleetDriftCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                fleetDriftCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:   upgradeRetroCanaryName,
+		Canary: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              upgradeRetroCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}}

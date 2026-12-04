@@ -824,6 +824,7 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
+		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
 	if len(rows) != len(want) {
@@ -842,6 +843,19 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
 			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
 		}
+	}
+}
+
+// The retrospective canary's prompt names the three collector modes the split runs on, the
+// slice's and the record's prefixes, and a collector path the worker image carries.
+func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
+	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's file>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"} {
+		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
+			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
+		}
+	}
+	if len(upgradeRetroCanaryPrompt) > 16384 {
+		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
 	}
 }
 
