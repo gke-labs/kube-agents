@@ -14,9 +14,9 @@ import (
 // The zero value, none, unless every one of these holds:
 //   - the gateway is armed to mint them (Config.MintRunClaims);
 //   - the task is a profile task (a route): only profile.run compares them;
-//   - the chain is a person's, not a schedule's: the task's tier is one a
-//     person holds (capability.IsInteractiveProfileTier), never unattended,
-//     and nothing marks it below a scheduled run;
+//   - the chain is a person's, not a built-in schedule's: the task's tier is
+//     one a person holds (capability.IsInteractiveProfileTier), never
+//     unattended, and nothing marks it below a built-in schedule's run;
 //   - its requester came in through a door a person speaks through
 //     (mintsRunClaims): never the A2A doors, whose callers reach the door
 //     through a program and are admitted under a rule of their own, or the
@@ -25,6 +25,12 @@ import (
 //     install's pseudonym ("hmac:" plus 32 hex, lib.ValidateRequester). A
 //     trigger's requester (its schedule's name) never has that shape, and a
 //     sender the ingress could not verify never reaches a task.
+//
+// Below a user schedule's run (#5624; ts.ScheduledRun set), the same switch,
+// door and requester shape hold, and the claims are the creator as requester
+// and the schedule as scheduledRun, never interactive: no human turn is at
+// that chain's root. The run itself mints them at ingress
+// (handleTriggerSubmit).
 //
 // The requester is the chain's: a child, a wake and a batch child copy their
 // parent's entry, so every task below a human turn names the human who

@@ -122,29 +122,24 @@ func TestAUserSchedulesRunGoesAtItsCreatorsTierWithTheRunClaims(t *testing.T) {
 	}
 }
 
-// With the mint off, the run still goes at the creator's tier with no
-// trigger, and carries no run claims, in its grant or its block.
-func TestAUserSchedulesRunMintsNoClaimsWhenTheSwitchIsOff(t *testing.T) {
+// With the mint off, every user schedule's run is refused run_claims_off,
+// before anything else is checked: a user run never goes without its
+// scheduledRun marker. Nothing is minted or published, even for a creator the
+// install would accept.
+func TestAUserSchedulesRunIsRefusedWhileTheGatewayMintsNoRunClaims(t *testing.T) {
 	tr := startUserScheduleRig(t, false, nil)
-	reply := tr.submit(t, "schedule", goodUserScheduleSubmit(tr, userScheduleCreator))
-	if reply.Refused != nil {
-		t.Fatalf("refused: %+v", reply.Refused)
+	for _, creator := range []string{userScheduleCreator, "mallory@example.com"} {
+		reply := tr.submit(t, "schedule", goodUserScheduleSubmit(tr, creator))
+		if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedRunClaimsOff || reply.TaskID != "" {
+			t.Fatalf("creator %s: reply = %+v, want run_claims_off", creator, reply)
+		}
 	}
-	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
-	m := tr.submissions()[0]
-	if p, tier, _, _, _ := lib.ParseSubmitSubject(m.Subject); p != "fleet-audit" || tier != "read" {
-		t.Fatalf("published on %s", m.Subject)
+	if n := len(tr.submissions()); n != 0 {
+		t.Fatalf("%d submissions published", n)
 	}
-	env := envelopeOf(t, m)
-	if _, ok := authorityKeys(t, env.Authority)["runClaims"]; ok {
-		t.Fatalf("the block carries runClaims with the mint off: %s", env.Authority)
-	}
-	ref, _, err := capability.RefFromAuthority(env.Authority)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if entry := readCapEntry(t, tr.url, ref); entry.Trigger != nil || entry.Requester != nil || entry.ScheduledRun != nil || entry.Tier != capability.TierRead {
-		t.Fatalf("grant = %+v", entry)
+	// A built-in schedule is untouched by the switch.
+	if reply := tr.submit(t, "schedule", goodScheduleSubmit()); reply.Refused != nil {
+		t.Fatalf("a built-in schedule with the mint off: %+v", reply.Refused)
 	}
 }
 
@@ -419,6 +414,18 @@ func TestAPendingUserScheduleRunIsRefusedWhenTheTierChanged(t *testing.T) {
 		t.Fatalf("the pending run's repeat = %+v, want tier_not_allowed", again)
 	}
 
+	// The same tier with another creator (the schedule re-adopted by someone
+	// else between attempts) is refused too.
+	rec = userScheduleRecord(t, tr)
+	other := TaskRequester{Backend: gchatBackend, Subject: requesterSubject(tr.g.ps, gchatBackend, "bob@example.com")}
+	rec.TriggerRuns[0].Tier, rec.TriggerRuns[0].Creator = string(capability.TierRead), &other
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if again := tr.submit(t, "schedule", s); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedTierNotAllowed {
+		t.Fatalf("a pending run minted for another creator = %+v, want tier_not_allowed", again)
+	}
+
 	rec = userScheduleRecord(t, tr)
 	rec.TriggerRuns[0].Tier, rec.TriggerRuns[0].Creator = "", nil
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
@@ -429,5 +436,75 @@ func TestAPendingUserScheduleRunIsRefusedWhenTheTierChanged(t *testing.T) {
 	}
 	if n := len(tr.submissions()); n != 1 {
 		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}
+
+// A pending user run is never published for a built-in submission under the
+// same key: the origin the run was minted for must be the submission's.
+func TestAPendingUserScheduleRunIsNotRepublishedAsABuiltInRun(t *testing.T) {
+	tr := startUserScheduleRig(t, true, nil)
+	s := goodUserScheduleSubmit(tr, userScheduleCreator)
+	if first := tr.submit(t, "schedule", s); first.Refused != nil {
+		t.Fatalf("refused: %+v", first.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	ctx := context.Background()
+	rec := userScheduleRecord(t, tr)
+	rec.TriggerRuns[0].Published = false
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	builtin := s
+	builtin.Trigger.Origin, builtin.Trigger.Stream, builtin.Creator = lib.TriggerOriginBuiltin, "morning-check", nil
+	if again := tr.submit(t, "schedule", builtin); again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid {
+		t.Fatalf("a pending user run retried as a built-in one = %+v, want invalid", again)
+	}
+	if n := len(tr.submissions()); n != 1 {
+		t.Fatalf("%d submissions, want the first alone", n)
+	}
+}
+
+// A creator off the profile's allowlist is refused as their own delegation
+// to that profile would be: the run reaches nothing their turn can't.
+func TestAUserSchedulesRunIsRefusedOffTheProfilesAllowlist(t *testing.T) {
+	tr := startUserScheduleRig(t, true, nil)
+	listed := requesterSubject(tr.g.ps, gchatBackend, "carol@example.com")
+	tr.g.targetAllowed = map[string]map[string]map[string]bool{"fleet-audit": {gchatBackend: {listed: true}}}
+	reply := tr.submit(t, "schedule", goodUserScheduleSubmit(tr, userScheduleCreator))
+	if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedCreatorUnauthorized {
+		t.Fatalf("reply = %+v, want creator_unauthorized", reply)
+	}
+	if n := len(tr.submissions()); n != 0 {
+		t.Fatalf("%d submissions published", n)
+	}
+}
+
+// A profile task below a user run that would carry no scheduledRun claim
+// (here the mint switched off mid-run) is not started: it would run unmarked.
+func TestAUserRunsChildWithoutItsScheduledRunIsNotStarted(t *testing.T) {
+	tr := startUserScheduleRig(t, true, nil)
+	ctx := context.Background()
+	reply := tr.submit(t, "schedule", goodUserScheduleSubmit(tr, userScheduleCreator))
+	if reply.Refused != nil {
+		t.Fatalf("refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	origin := envelopeOf(t, tr.submissions()[0])
+	parent := tr.execFor(t, &origin, "fleet-audit")
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	tr.g.cfg.MintRunClaims = false
+	if err := parent.PublishArtifact(ctx, delegateArtifactWithParameters(t, "cluster", "look", targetParams("p1", "us-east1", "prod"))); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the refusal on the run's entry", func() bool {
+		rec, _ := tr.g.reg.Get(ctx, "trigger:schedule/kubeagents-system/morning-check")
+		return rec != nil && rec.delegationEndFor(origin.TaskID) != ""
+	})
+	for _, m := range tr.submissions() {
+		if _, _, kind, _, ok := lib.ParseSubmitSubject(m.Subject); ok && kind == lib.SubmitKindChild {
+			t.Fatalf("a child was started on %s", m.Subject)
+		}
 	}
 }

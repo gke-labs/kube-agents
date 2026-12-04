@@ -326,6 +326,12 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	var creator *TaskRequester
 	user := s.Trigger.Origin == lib.TriggerOriginUser
 	if user {
+		// A user run carries its run claims, the scheduledRun marker the
+		// broker's scheduled-work rule reads above all, or it doesn't run:
+		// with the mint off, every user schedule is refused, first.
+		if !g.cfg.MintRunClaims {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedRunClaimsOff, "user schedules run only while the gateway mints run claims (A2A_MINT_RUN_CLAIMS), and it doesn't")
+		}
 		creator = &TaskRequester{Backend: s.Creator.Backend, Subject: s.Creator.Subject}
 		if !g.creatorAccepted(*s.Creator) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedCreatorUnauthorized, "the schedule's creator no longer has an identity this install accepts")
@@ -353,6 +359,12 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	route, err := g.profileRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, err.Error())
+	}
+	// A user run reaches only a profile its creator's own delegation could:
+	// the profile's per-backend allowlist, as a person's delegation to it is
+	// checked (delegateEntryCheck), so the run is nothing wider than their turn.
+	if user && !g.targetAllows(route.Profile, creator.Backend, creator.Subject) {
+		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedCreatorUnauthorized, "the schedule's creator isn't on profile "+route.Profile+"'s allowlist")
 	}
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
@@ -511,8 +523,8 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	authority.RunClaims = run.RunClaims
 	requester := TaskRequester{Backend: triggerRequesterBackend, Subject: s.Trigger.Name}
 	if run.Creator != nil {
-		// The creator is a user schedule's run's requester, so per-person
-		// caps and attribution key on them, and the tasks below copy them.
+		// The creator is a user schedule's run's requester: the run claims
+		// name them, and the tasks below copy them.
 		requester = *run.Creator
 	}
 	now := time.Now()

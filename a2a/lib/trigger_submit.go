@@ -374,6 +374,13 @@ const (
 	// backend is off, or its allowlist no longer admits them. Not retried;
 	// the reconciler counts it in skipCounts.creatorUnauthorized.
 	TriggerRefusedCreatorUnauthorized = "creator_unauthorized"
+	// TriggerRefusedRunClaimsOff refuses every user schedule's run while the
+	// gateway mints no run claims (A2A_MINT_RUN_CLAIMS off, #5624): a user
+	// run never goes without its scheduledRun marker, which the broker's
+	// scheduled-work rule reads. Not retried; the reconciler counts it in
+	// skipCounts.runClaimsOff. Turning the switch on is what enables user
+	// schedules.
+	TriggerRefusedRunClaimsOff = "run_claims_off"
 )
 
 // A trigger's status query (#5617): what state is one task the gateway

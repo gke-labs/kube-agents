@@ -61,6 +61,9 @@ func TestACreatorIsAcceptedOnlyWhereTheirOwnTurnWouldBe(t *testing.T) {
 		{"listed on teams", func(g *Gateway) lib.TriggerCreator {
 			return creatorOf(g, teamsBackend, "0A0B0C0D-0000-0000-0000-000000000001")
 		}, nil, true},
+		{"unlisted on teams", func(g *Gateway) lib.TriggerCreator {
+			return creatorOf(g, teamsBackend, "0a0b0c0d-0000-0000-0000-000000000099")
+		}, nil, false},
 		{"teams allow-all", func(g *Gateway) lib.TriggerCreator { return creatorOf(g, teamsBackend, "someone") },
 			func(g *Gateway) { g.teamsAllowAll = true }, true},
 		{"teams disarmed", func(g *Gateway) lib.TriggerCreator {
