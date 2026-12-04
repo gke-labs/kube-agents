@@ -152,3 +152,48 @@ def test_the_stream_result_is_not_what_the_room_showed() -> None:
     fold.stream_result = "east: 14 nodes Ready"
     assert fold.deliverable == "east: 14 nodes Ready"
     assert harness._session_child_sections(fold) == []
+
+
+def test_text_the_session_s_own_answer_carries_is_not_the_relay_s() -> None:
+    """A child's text counts as shown only as the relay posts it: whole posts
+    of its own (a question as "❓ " and the ask). A short result inside a
+    longer post, or a fan-out question or muted result the session quotes in
+    its own answer, was never shown as the child's and is not folded."""
+    children = [
+        inject.ProbeChild("kid-short", state="completed", final=True, result="ok"),
+        inject.ProbeChild(
+            "kid-fanout", state="input-required", question="prod or staging?"
+        ),
+        inject.ProbeChild(
+            "kid-muted",
+            state="completed",
+            final=True,
+            result="**Yes.** east is healthy.",
+        ),
+    ]
+    posts = [
+        "Everything looks fine.",
+        "Before I continue: prod or staging?",
+        "Earlier I heard: **Yes.** east is healthy.",
+    ]
+    assert (
+        harness._session_child_sections(_fold(inject.ROUTE_SESSION, posts, children))
+        == []
+    )
+
+
+def test_only_a_completed_child_with_an_answer_is_folded_as_a_result() -> None:
+    """A failed child whose text matches a post is not folded as a result (the
+    relay posts a failed child's reason as a notice, not as its answer), and a
+    completed child with no text has nothing to fold."""
+    children = [
+        inject.ProbeChild(
+            "kid-failed", state="failed", final=True, result="east: 14 nodes Ready"
+        ),
+        inject.ProbeChild("kid-empty", state="completed", final=True, result=""),
+    ]
+    posts = ["east: 14 nodes Ready", "", "Here is what I found."]
+    assert (
+        harness._session_child_sections(_fold(inject.ROUTE_SESSION, posts, children))
+        == []
+    )

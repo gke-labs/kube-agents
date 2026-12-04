@@ -820,7 +820,8 @@ class ProbeChild:
     is whose word a final child's end is, ``"executor"`` or ``"supervisor"``
     (the gateway or dispatcher wrote it), and ``""`` until it is final or on
     a door older than the field. Read it with ``state``: an executor that
-    failed on its own account still reads ``"executor"``.
+    failed on its own account still reads ``"executor"``. The bench's fold of
+    a child into a delegated section doesn't read it; a case may.
     """
 
     task_id: str
@@ -1274,7 +1275,14 @@ class Fold:
         the session route the window holds the delegated children's posts
         too, which is what decides whether a child's text was seen
         (``harness._session_child_sections``)."""
-        return "".join(post["text"] for post in self.window_posts if post["messageId"] not in self.edited)
+        return "".join(self.shown_posts)
+
+    @property
+    def shown_posts(self) -> list[str]:
+        """The texts of :attr:`shown`, one per post, in order: a relayed
+        child's answer is posts of its own, which the session's answer only
+        quotes inside its own (``harness._session_child_sections``)."""
+        return [post["text"] for post in self.window_posts if post["messageId"] not in self.edited]
 
     @property
     def answer_chat(self) -> dict[str, Any] | None:

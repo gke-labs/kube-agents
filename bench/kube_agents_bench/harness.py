@@ -1557,23 +1557,51 @@ def _session_child_sections(fold: inject.Fold) -> list[str]:
     route a completed child's answer is posted to the room too, and a single
     child's question; a fan-out child's question goes back to the session
     alone, and a stopped child's result is muted. So a child's text is folded
-    only when it appears in the turn's own posts (``inject.Fold.shown``),
-    compared with runs of whitespace made one; otherwise a check about what
-    the person reads could pass on text nobody saw, and only the session's own
-    answer can carry it. One section per child, its question when it asked
-    one, as for a card.
+    only when the relay posted it: its answer as posts of its own, its question
+    as a post reading "❓ " and the ask (:func:`_posted_whole`). Text the
+    session's own answer quotes, or that only appears inside a longer post,
+    is not the relay's and is not folded; otherwise a check about what the
+    person reads could pass on text nobody was shown as the child's. One
+    section per child, its question when it asked one, as for a card.
+
+    A child's text the door cut to its bound ends in "…" and never matches,
+    so that child is left out (a known gap: its answer was over any check's
+    length anyway).
     """
     if fold.route != inject.ROUTE_SESSION or not fold.children:
         return []
-    shown = _one_space(fold.shown)
+    posts = fold.shown_posts
     sections = []
     for child in fold.children:
-        question, result = _one_space(child.question), _one_space(child.result)
-        if question and question in shown:
+        if child.question and _posted_whole(posts, _ASK_MARK + child.question):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
-        elif child.state == "completed" and result and result in shown:
+        elif child.state == "completed" and child.result and _posted_whole(posts, child.result):
             sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
     return sections
+
+
+# The relay's prefix on a child's question posted to the room (relay.go).
+_ASK_MARK = "❓ "
+
+
+def _posted_whole(posts: list[str], text: str) -> bool:
+    """Whether ``text`` is a run of consecutive whole posts: the gateway
+    chunks a long post, and the chunks are joined back with nothing between
+    them. Runs of whitespace compare as one, so a chunk cut on a line break
+    still matches; a post that only contains ``text`` does not."""
+    want = _one_space(text)
+    if not want:
+        return False
+    for start in range(len(posts)):
+        run = ""
+        for post in posts[start:]:
+            run += post
+            got = _one_space(run)
+            if got == want:
+                return True
+            if not want.startswith(got):
+                break
+    return False
 
 
 def _one_space(text: str) -> str:
