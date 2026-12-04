@@ -78,9 +78,17 @@ func TestStreamsCloseEndsTheMatchingCallersLongRunningRequests(t *testing.T) {
 		t.Errorf("%d of the limited caller's audit events carry ErrStreamClosed, want 2", closed)
 	}
 
+	// A watch opened after Close is admitted and tracked as any other. Opened before the
+	// release, which ends every held request, including any opened after it.
+	again := up.hold(context.Background(), h, limitedCaller, limitWatchPath)
+	if got := streams.Len(); got != 2 {
+		t.Errorf("%d streams tracked with a new watch open, want 2", got)
+	}
+
 	up.release()
 	<-other
 	<-list
+	<-again
 	if got := streams.Len(); got != 0 {
 		t.Errorf("%d streams tracked after every request ended, want 0", got)
 	}
@@ -89,12 +97,6 @@ func TestStreamsCloseEndsTheMatchingCallersLongRunningRequests(t *testing.T) {
 			t.Error("the other caller's watch, which ended by itself, is audited as closed")
 		}
 	}
-	// A watch opened after Close is admitted and tracked as any other.
-	again := up.hold(context.Background(), h, limitedCaller, limitWatchPath)
-	if got := streams.Len(); got != 1 {
-		t.Errorf("%d streams tracked for a new watch, want 1", got)
-	}
-	<-again
 }
 
 // Close ends an upgraded connection: the handler, which the reverse proxy keeps in the copy
