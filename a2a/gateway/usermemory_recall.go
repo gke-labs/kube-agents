@@ -145,7 +145,13 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		// tag; refused rather than recalled unscoped.
 		return nil
 	}
-	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: g.cfg.UserMemoryRecallTimeout}
+	timeout := g.cfg.UserMemoryRecallTimeout
+	if timeout <= 0 {
+		// A Config built in code rather than by FromEnv: the default, not
+		// a deadline every recall misses.
+		timeout = defaultUserMemoryRecallTimeout
+	}
+	r := &memoryRecall{scope: scope, done: make(chan struct{}), timeout: timeout}
 	// The standing profile goes to an incarnation until a turn carrying it
 	// completes there: the worker keeps it in its session history after
 	// that. A live pod that already has it, under this scope, is skipped; a

@@ -603,3 +603,21 @@ func TestARecallForARefusedTurnIsCountedAbandoned(t *testing.T) {
 		t.Fatalf("spawned %d pods at the cap", n)
 	}
 }
+
+// A Config built in code with recall on and no timeout gets the default
+// deadline, not one every recall misses.
+func TestAZeroRecallTimeoutMeansTheDefault(t *testing.T) {
+	authority, requester := dmAuthority()
+	g := &Gateway{cfg: &Config{}, log: slog.New(slog.DiscardHandler),
+		userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) {
+			return []memory.HindsightRecallResult{{ID: "t1", Text: "Prod is in us-east4.", Tags: []string{usermemory.SharedTag}}}, nil
+		})}
+	r := g.startUserMemoryRecall(context.Background(), &SessionRecord{}, authority, requester, "how is prod?")
+	if r.timeout != defaultUserMemoryRecallTimeout {
+		t.Fatalf("timeout = %v, want the default %v", r.timeout, defaultUserMemoryRecallTimeout)
+	}
+	part, _, _ := g.joinUserMemoryRecall(r)
+	if um, _, _ := lib.UserMemoryOf([]lib.Part{part}); um.Status != lib.UserMemoryFound {
+		t.Fatalf("status %q, want found", um.Status)
+	}
+}
