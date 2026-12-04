@@ -464,10 +464,12 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    return isinstance(profile, str) and bool(profile) and profile in allowlist\n",
          "    return isinstance(profile, str) and bool(profile)\n"),
-        "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
-        "let every profile's task use the store, since only fleet-audit tasks "
-        "carry a schedule trigger -- any profile a schedule names then writes "
-        "and reads the fleet's audit memory",
+        # A write asks for the stream's own trigger whatever the profile
+        # (#5622), so the allowlist decides reads: every stream, and the list.
+        "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
+        "let every profile's task read the store, since a scheduled task reads "
+        "its own stream anyway -- any profile's task then reads every audit's "
+        "findings and the list of every stream",
     ),
     Mutation(
         "A3-report-write-any-key",
