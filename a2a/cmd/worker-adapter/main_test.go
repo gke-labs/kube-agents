@@ -979,9 +979,11 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 }
 
 // A session pod with a turn credential places its active-skill file beside
-// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
-// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
-// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+// TurnCredentialFile (on the task-token tmpfs off /scratch; tool children share
+// the pod UID and inherit CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is
+// possible and harmless because attribution is metrics-only). Without
+// TurnCredentialFile no file is configured, and profileModeConfig clears it so
+// profile workers bind beside TaskTokenFile.
 func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 	if got := sessionActiveSkillFile(""); got != "" {
 		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)
