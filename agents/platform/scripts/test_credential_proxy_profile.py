@@ -382,6 +382,36 @@ class FlagValueTest(unittest.TestCase):
                     confine(argv, None, None)
         confine(["kubectl", "get", "pods", "--help=true"], None, None)
 
+    def test_a_kubectl_help_flag_given_two_times_is_read_by_its_last_value(self):
+        # kubectl takes the last value of a flag that is given more than once
+        # (#7794). `--help --help=false` runs the command, so it is not
+        # local-only; the other order is a help read.
+        for flags in (["--help", "--help=false"], ["-h", "--help=false"], ["--help=true", "--help=false"]):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(ConfinementRefusal, "no target"):
+                    confine(["kubectl", "get", "pods", *flags], None, None)
+        for flags in (["--help=false", "--help"], ["--help=false", "-h"], ["--help=false", "--help=true"]):
+            with self.subTest(flags=flags):
+                self.assertTrue(confine(["kubectl", "get", "pods", *flags], None, None).isolated)
+
+    def test_the_log_check_takes_no_call_with_a_flag_it_can_not_read_as_a_help_query(self):
+        # The walk reports a flag that the flag tables do not know with no
+        # value, so its read of the flags beside it is not kubectl's: a short
+        # flag with `=value` is one such form. The log check holds that call
+        # as a log read, by itself; confinement refuses the flag after it.
+        namespaces = frozenset({"kubeagents", "kubeagents-profiles"})
+        for namespace in sorted(namespaces):
+            for flags in (["-h=false"], ["--help", "-h=false"], ["--help", "--no-such-flag"]):
+                argv = ["kubectl", "logs", "web-1", "-n", namespace, *flags]
+                with self.subTest(argv=argv):
+                    with self.assertRaises(ConfinementRefusal) as caught:
+                        task_confinement.check_log_namespaces(argv, namespaces)
+                    self.assertEqual(task_confinement.RULE_PROFILE_LOG_READ, caught.exception.rule)
+                    with self.assertRaises(ConfinementRefusal):
+                        confine(argv, None, None)
+        # A call that the walk reads in full stays a help query.
+        task_confinement.check_log_namespaces(["kubectl", "logs", "web-1", "-n", "kubeagents", "--help"], namespaces)
+
     def test_the_walk_gives_a_scope_flag_its_value(self):
         flags, words = task_confinement._gcloud_walk(["gcloud", "--billing-account", "help", "billing", "budgets", "list"])
         self.assertEqual([("--billing-account", "help")], flags)
@@ -3312,6 +3342,10 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 ("PUT", "{stream}/runs/{start}"),
                 ("GET", "{stream}/runs/{declared}"),
                 ("PUT", "{stream}/runs/{declared}"),
+                ("GET", "{stream}/runs/{state}"),
+                ("PUT", "{stream}/runs/{state}"),
+                ("GET", "{stream}/runs/{report}"),
+                ("PUT", "{stream}/runs/{report}"),
                 ("PUT", "{stream}/latest"),
                 ("DELETE", "{stream}/latest"),
             ],
@@ -3319,7 +3353,9 @@ class ReportCredentialRoutesTest(unittest.TestCase):
                 (method, pattern.pattern.replace(credential_proxy._REPORT_STREAM, "{stream}").replace(
                     credential_proxy._REPORT_RUN_STAMP, "{run}").replace(
                     credential_proxy._REPORT_RUN_START, "{start}").replace(
-                    credential_proxy._REPORT_DECLARED, "{declared}"))
+                    credential_proxy._REPORT_DECLARED, "{declared}").replace(
+                    credential_proxy._REPORT_STATE, "{state}").replace(
+                    credential_proxy._REPORT_REPORT, "{report}"))
                 for method, pattern in credential_proxy.REPORT_CREDENTIAL_ROUTES
             ],
         )
