@@ -225,6 +225,7 @@ func run() int {
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
 	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
+	cfg.ActiveSkillFile = sessionActiveSkillFile(cfg.TurnCredentialFile)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -380,8 +381,9 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if cfg.DelegateSocket != "" {
 		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
 	}
-	// The profile worker writes its own task token at that path.
+	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
+	cfg.ActiveSkillFile = ""
 	return cfg
 }
 
@@ -620,6 +622,14 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 		return ""
 	}
 	return p
+}
+
+// sessionActiveSkillFile places a session pod's active-skill file beside
+// TurnCredentialFile (the pod's tmpfs task-token mount, outside /scratch so
+// the model's Write tool cannot modify it). Empty when the pod has no
+// TurnCredentialFile (no cluster view or profile worker).
+func sessionActiveSkillFile(turnCredentialFile string) string {
+	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
 }
 
 // sessionToolLists is a session pod's tool allowlist and denylist, whether
