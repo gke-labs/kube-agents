@@ -31,11 +31,6 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "data:\n  slack-bot-token: [redacted]\n  channel: [redacted]",
 		},
 		{
-			name: "JSON string, closing quote after the continuation",
-			in:   "{\"slack-bot-token\": \"xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN\", \"channel\": \"alerts\"}",
-			want: "{\"slack-bot-token\": \"[redacted]\", \"channel\": \"alerts\"}",
-		},
-		{
 			name: "bare token at a line end, CRLF line break",
 			in:   "Use xoxb-SYNTHETIC-WRAP-\r\n00-NOT-A-TOKEN\r\nfor the bot.",
 			want: "Use [redacted]\r\nfor the bot.",
@@ -53,21 +48,6 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			want: "[redacted]\n[redacted]",
 		},
 		{
-			name: "rest closed by markdown emphasis",
-			in:   "**xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN**",
-			want: "**[redacted]**",
-		},
-		{
-			name: "rest closed by a quote and a comma",
-			in:   "tokens: ['xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN', 'other']",
-			want: "tokens: ['[redacted]', 'other']",
-		},
-		{
-			name: "rest closed by a backtick",
-			in:   "run with `xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN` set",
-			want: "run with `[redacted]` set",
-		},
-		{
 			name: "rest closed by a bracket",
 			in:   "the bot [xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN] is set",
 			want: "the bot [[redacted]] is set",
@@ -76,6 +56,31 @@ func TestScrubRedactsATokenWrappedPastALineBreak(t *testing.T) {
 			name: "rest closed by a parenthesis",
 			in:   "(token xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN)",
 			want: "(token [redacted])",
+		},
+		{
+			name: "rest closed by a brace",
+			in:   "{token xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN}",
+			want: "{token [redacted]}",
+		},
+		{
+			name: "rest closed by an angle bracket",
+			in:   "<token xoxb-SYNTHETIC-WRAP-\n00-NOT-A-TOKEN>",
+			want: "<token [redacted]>",
+		},
+		{
+			name: "OAuth access token wrapped at a dot",
+			in:   "use ya29.SYNTHETIC0123456789abcdef.\nNOTATOKEN0123456789abcdef",
+			want: "use [redacted]",
+		},
+		{
+			name: "wrapped token after an auth scheme word leaves no stray bracket",
+			in:   "bearer ya29.SYNTHETIC0123456789abcdef.\nNOTATOKEN0123456789abcdef",
+			want: "bearer [redacted]",
+		},
+		{
+			name: "hyphen-wrapped token after an auth scheme word leaves no stray bracket",
+			in:   "Authorization: Bearer xoxb-SYNTHETIC-WRAPPED-\n00-NOT-A-TOKEN",
+			want: "Authorization: Bearer [redacted]",
 		},
 		{
 			name: "fine-grained GitHub token wrapped at an underscore",
@@ -271,5 +276,37 @@ func TestCollectToolResultTracksAKeyAfterWhitespaceOnTheNextLine(t *testing.T) {
 	s.CollectToolResult(terminalResult(t, "api_key = AIzaSyD-SYNTHETIC0123456789abcdefghij_\nclient_secret = hunter2-synthetic\n"))
 	if got := Scrub("Log in with hunter2-synthetic.", &s); got != "Log in with [redacted]." {
 		t.Fatalf("the value under the next line's key was not tracked: %q (seen %q)", got, s.Values())
+	}
+}
+
+// A closing bracket then a separator on the line after a token that ends in
+// a joiner is a key, not the token's rest: the line is left whole for the
+// key rules, as before the wrap rule.
+func TestScrubLeavesAKeyClosedByABracketOnTheLineAfterAToken(t *testing.T) {
+	const lead = "token: AIzaSyD-SYNTHETIC0123456789abcdefghij_\n"
+	for _, next := range []string{
+		"password]: hunter2-synthetic",
+		"secret}= hunter2-synthetic",
+		"password) : hunter2-synthetic",
+		"key> = hunter2-synthetic",
+	} {
+		got := Scrub(lead+next, nil)
+		if want := "token: [redacted]\n" + next; got != want {
+			t.Errorf("Scrub(%q)\n     got %q\n    want %q", lead+next, got, want)
+		}
+	}
+}
+
+// Only a line's end or a closing bracket ends a wrapped token's rest: a
+// quote or a backtick does not, so a quoted or code-span value's rest is
+// left as before the wrap rule.
+func TestScrubTakesNoRestClosedByAQuoteOrABacktick(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"the value \"xoxb-SYNTHETIC-WRAPPED-\n00-NOT-A-TOKEN\" is set", "the value \"[redacted]\n00-NOT-A-TOKEN\" is set"},
+		{"use `xoxb-SYNTHETIC-WRAPPED-\n00-NOT-A-TOKEN` here", "use `[redacted]\n00-NOT-A-TOKEN` here"},
+	} {
+		if got := Scrub(tc.in, nil); got != tc.want {
+			t.Errorf("Scrub(%q)\n     got %q\n    want %q", tc.in, got, tc.want)
+		}
 	}
 }

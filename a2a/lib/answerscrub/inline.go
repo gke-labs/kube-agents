@@ -527,21 +527,24 @@ var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.Strin
 const wrappedTokenJoiners = "-_."
 
 // wrappedTokenEnds is what may follow a wrapped value's rest on its line,
-// besides the line's end: a closing quote, bracket, backtick or emphasis.
-// Not a comma: "Afterwards, restart" starts a sentence, and a quoted value
-// closes on its quote.
-const wrappedTokenEnds = "\"'`*)]}>"
+// besides the line's end: a closing bracket. Not a quote, backtick or
+// emphasis mark: those also close a key whose opening mark is missing or on
+// the line before (`password": ...`), and taking that key as the rest would
+// hide its value from the key rules. A wrapped value inside quotes therefore
+// keeps its rest, as before this rule. Not a comma: "Afterwards, restart"
+// starts a sentence.
+const wrappedTokenEnds = ")]}>"
 
 // wrappedTokenRedacted says whether a match is a wrapped value: its head
 // ends in a joiner, and its run is the whole of what its line holds up to
-// the line's end or a closing character (wrappedTokenEnds). A whole token
+// the line's end or a closing bracket (wrappedTokenEnds). A whole token
 // may end in a joiner itself (a base64url value does about one time in
 // 32), so a run followed by anything else is the answer's own next line and
 // is not taken: a key with its separator after it, close, spaced or past a
 // closing mark ("client_secret = ...", `password": ...`), whose value the
-// key rules then judge; a sentence;
+// key rules then judge; a quoted or emphasised value's rest; a sentence;
 // a command; a URL; a list item. A value wrapped in the middle of a
-// sentence keeps its rest, as before this rule.
+// sentence or inside quotes keeps its rest, as before this rule.
 func wrappedTokenRedacted(s string, m []int) bool {
 	if m[3] <= m[2] || strings.IndexByte(wrappedTokenJoiners, s[m[3]-1]) < 0 {
 		return false
@@ -553,9 +556,8 @@ func wrappedTokenRedacted(s string, m []int) bool {
 	if strings.IndexByte(wrappedTokenEnds, rest[0]) < 0 {
 		return false
 	}
-	// A closer then a separator is a key whose opening mark is missing or
-	// on the line before ("password": ..., api_key`: ...): taking the run
-	// would hide the value from the key rules.
+	// A bracket then a separator is a key, not a value's rest: taking the
+	// run would hide the value from the key rules.
 	after := strings.TrimLeft(rest, wrappedTokenEnds)
 	after = strings.TrimLeft(after, " \t")
 	return after == "" || (after[0] != ':' && after[0] != '=')
@@ -743,6 +745,11 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 		tail = tail[i+1:]
 	}
 	if authHeaderKVLeadPattern.MatchString(tail) {
+		return false
+	}
+	// A rule that ran first (a wrapped token) left its placeholder here;
+	// the value stops before its "]", so taking it would leave a stray one.
+	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
 		return false
 	}
 	cred := trimValueEdges(s[m[4]:m[5]])
