@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -295,5 +296,64 @@ func TestAProfilePodMissingItsRoleSignalRefusesToStart(t *testing.T) {
 	}
 	if strings.Contains(stderr, "session skills match") || strings.Contains(stderr, "adapter run failed") {
 		t.Errorf("it went on past the refusal: %q", stderr)
+	}
+}
+
+// A core-agent worker sends its turn budget in every turn's envelope, a
+// session pod and a profile worker alike: A2A_MAX_TURNS (an AgentProfile's
+// spec.harness.maxTurns), else defaultMaxTurns, the budget the same workers
+// had before core-agent. A value that isn't a positive whole number stops
+// the worker at start.
+func TestACoreAgentWorkerSendsItsTurnBudget(t *testing.T) {
+	base := map[string]string{lib.EnvHarness: "core-agent", "A2A_HARNESS_PATH": "/bin/core-agent-harness", "A2A_WORKDIR": "/work"}
+	getenv := func(extra map[string]string) func(string) string {
+		return func(k string) string {
+			if v, ok := extra[k]; ok {
+				return v
+			}
+			return base[k]
+		}
+	}
+	wantDefault, err := strconv.Atoi(defaultMaxTurns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"", "true"} {
+		for _, c := range []struct {
+			value   string
+			want    int
+			wantErr bool
+		}{
+			{"", wantDefault, false},
+			{"7", 7, false},
+			{"250", 250, false},
+			{"0", 0, true},
+			{"-3", 0, true},
+			{"ten", 0, true},
+			{"7.5", 0, true},
+		} {
+			name := map[string]string{"": "session", "true": "profile"}[role] + " A2A_MAX_TURNS=" + c.value
+			_, driver, _, err := selectHarness(getenv(map[string]string{lib.EnvProfileWorker: role, "A2A_MAX_TURNS": c.value}))
+			if c.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "A2A_MAX_TURNS") {
+					t.Errorf("%s: err %v, want a refusal naming A2A_MAX_TURNS", name, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			line, err := driver.EncodeUser("hi")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var env coreagentwire.Envelope
+			if err := json.Unmarshal(line, &env); err != nil {
+				t.Fatal(err)
+			}
+			if env.MaxTurns != c.want {
+				t.Errorf("%s: max_turns %d, want %d", name, env.MaxTurns, c.want)
+			}
+		}
 	}
 }

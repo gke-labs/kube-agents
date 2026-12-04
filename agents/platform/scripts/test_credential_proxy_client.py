@@ -1897,6 +1897,131 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             else:
                 self.assertIn(name, sent["stderr"])
 
+    def test_gcloud_attribution_forwards_valid_tag_only_for_gcloud(self):
+        valid = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        gcloud_argv = ["gcloud", "container", "clusters", "list"]
+        sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", sent["stderr"])
+
+        get_creds_sent = self.run_shim(
+            ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, get_creds_sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", get_creds_sent["stderr"])
+
+        # Explicit inline tag preserves non-1.0 version token and outranks the file.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        skill_file = tmp / "active-skill"
+        skill_file.write_text("gke-basics\n", encoding="utf-8")
+        v2 = "agent-skills/2.1 (skill:gke-upgrades)"
+        v2_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=v2,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(v2, v2_sent["payload"].get("gcloudAttribution"))
+
+        # Active-skill file fallback works when inline env var is unset or invalid.
+        file_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual("agent-skills/1.0 (skill:gke-basics)", file_sent["payload"].get("gcloudAttribution"))
+
+        invalid_inline_fallback = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION="not-a-valid-tag",
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(
+            "agent-skills/1.0 (skill:gke-basics)",
+            invalid_inline_fallback["payload"].get("gcloudAttribution"),
+        )
+
+        # Maximum-length 128-byte skill with trailing newline is accepted.
+        max_skill = "gke-" + "a" * (credential_proxy_client.ACTIVE_SKILL_MAX_BYTES - 4)
+        skill_file.write_text(max_skill + "\n", encoding="utf-8")
+        max_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual(
+            f"agent-skills/1.0 (skill:{max_skill})",
+            max_sent["payload"].get("gcloudAttribution"),
+        )
+
+        # Unset env and file sends no gcloudAttribution.
+        unset_sent = self.run_shim(gcloud_argv, self.task_env())
+        self.assertNotIn("gcloudAttribution", unset_sent["payload"])
+        self.assertEqual("", unset_sent["stderr"])
+
+        # kubectl and git never send gcloudAttribution.
+        kubectl_sent = self.run_shim(
+            ["kubectl", "get", "pods"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", kubectl_sent["payload"])
+
+        git_sent = self.run_shim(
+            ["git", "status"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", git_sent["payload"])
+
+        # Malformed inline tags are silently dropped.
+        for bad in (
+            "",
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:-leading-hyphen)",
+            "agent-skills/1.0 (skill:foo) extra",
+            "agent-skills/1.0 (skill:foo)\nbar",
+            "agent-skills/" + "1" * 9 + " (skill:foo)",
+            "agent-skills/1." + "0" * 9 + " (skill:foo)",
+            "agent-skills/1.0 (skill:" + "a" * 129 + ")",
+        ):
+            with self.subTest(attribution=bad):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=bad),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
+
+        # Symlinks, FIFOs, directories, and oversized or malformed active-skill files are ignored.
+        symlink_path = tmp / "active-skill-link"
+        symlink_path.symlink_to(skill_file)
+        fifo_path = tmp / "active-skill-fifo"
+        os.mkfifo(fifo_path, 0o600)
+        oversized_path = tmp / "active-skill-big"
+        oversized_path.write_text("a" * 200 + "\n", encoding="utf-8")
+        malformed_path = tmp / "active-skill-bad"
+        malformed_path.write_text("BAD_UPPER\n", encoding="utf-8")
+        for bad_path in (symlink_path, fifo_path, tmp, oversized_path, malformed_path):
+            with self.subTest(active_skill_path=str(bad_path)):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(bad_path)),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
+
 
 class TestExecutePolicyBlocked(unittest.TestCase):
     """When the credential proxy blocks a command under security policy.
