@@ -77,9 +77,7 @@ THREAD_REPLY_OPTION = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
 #: Extensions whose bytes are worth putting in a chat message. A deliverable
 #: outside this set -- a PDF, a PNG, an archive -- has no text form, and the
-#: notice upstream posts (patched to English and to this deployment's reality
-#: by deploy/docker/patches/apply_google_chat_attachment_notice.py) is still the
-#: right answer for it.
+#: notice upstream posts is still the right answer for it.
 INLINE_SUFFIXES = frozenset(
     {".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".log"}
 )

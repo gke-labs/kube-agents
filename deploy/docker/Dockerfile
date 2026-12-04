@@ -294,28 +294,7 @@ RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'"
 
-# Google Chat: two fixes upstream has not made as of v2026.9.14. (1) cards.format_message (moved out of
-# adapter.py upstream) restores placeholders in insertion order, so a header/bold/link wrapping inline
-# code leaks its \x00GCn\x00 key; reversing the restore fixes nesting (kube-agents #277). (2) The standalone
-# REST send (_standalone_send, used by send_message from cron) posts thread.name without messageReplyOption,
-# which the Chat API ignores by default -- upstream's _create_kwargs docstring says so, SDK path only. With
-# GOOGLE_CHAT_RELAY_URL set, google_chat_relay_patch replaces that sender and sets the option itself, so this
-# edit matters only on an install that sends with its own credential.
-# Both edits are exact-count guarded (c.count(t) == 1) until they become an applier + verifier.
-RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/plugins/platforms/google_chat/cards.py'); c = p.read_text(); t = 'for key, value in placeholders.items():'; r = 'for key, value in reversed(list(placeholders.items())):'; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/plugins/platforms/google_chat/adapter.py'); c = p.read_text(); t = 'f\"https://chat.googleapis.com/v1/{chat_id}/messages\", json=_thread_body(message, thread_id),'; r = 'f\"https://chat.googleapis.com/v1/{chat_id}/messages\" + (\"?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD\" if thread_id else \"\"), json=_thread_body(message, thread_id),'; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    grep -q "reversed(list(placeholders.items()))" /opt/hermes/plugins/platforms/google_chat/cards.py && \
-    grep -qF '"?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" if thread_id' /opt/hermes/plugins/platforms/google_chat/adapter.py
-
-# Hotfix: explicit google_chat space/thread targets in send_message. Upstream moved _parse_target_ref to
-# tools/send_message_targets.py (parser table + fallbacks); google_chat has no parser there and registers no
-# parse_target_ref_fn, so "spaces/<id>" and "spaces/<id>:spaces/<id>/threads/<id>" fall through to
-# channel-directory resolution and fail. A bare thread name "spaces/<id>/threads/<id>" (no colon) is the
-# space before "/threads/" plus the whole name as the thread, the shape the adapter's thread ids take.
-# Exact-count guarded like the step above.
-#
-# Anchor the launchctl approval pattern -- a second edit in this layer, because the agent-base -> platform
-# chain is held to the budget scripts/check_image_layers.py gates. v2026.9.14's
+# Anchor the launchctl approval pattern. v2026.9.14's
 # tools/approval_detection.py opens the "stop/restart hermes launchd service" rule with two unanchored
 # whole-input lookaheads, so re.search retries them at every position of a command that does not match,
 # once per normalised variant the detector generates for the command (one per word whose deobfuscation
@@ -331,10 +310,7 @@ RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/her
 # one edit until the base moves, and the count guard fails the build the day the base already has it. The
 # last line is upstream's regression test for the fix: the anchored rule answers a 100 KB non-matching
 # input in microseconds and the unanchored one in tens of seconds, so a 5 s bound tells the two apart.
-RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/send_message_targets.py'); c = p.read_text(); t = '    parser = _PLATFORM_PARSERS.get(platform_name)\n'; r = '    if platform_name == \"google_chat\":\n        parts = target_ref.split(\":\", 1)\n        if len(parts) == 2 and parts[0].startswith(\"spaces/\"):\n            return parts[0].strip(), parts[1].strip(), True\n        elif target_ref.startswith(\"spaces/\") and \"/threads/\" in target_ref:\n            return target_ref.split(\"/threads/\", 1)[0].strip(), target_ref.strip(), True\n        elif target_ref.startswith(\"spaces/\"):\n            return target_ref.strip(), None, True\n' + t; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    grep -qF 'if platform_name == "google_chat":' /opt/hermes/tools/send_message_targets.py && \
-    grep -qF 'target_ref.split("/threads/", 1)[0]' /opt/hermes/tools/send_message_targets.py && \
-    /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/approval_detection.py'); c = p.read_text(); t = r\"(r'(?=[\s\S]*\blaunchctl\"; r = r\"(r'\A(?=[\s\S]*\blaunchctl\"; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
+RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/approval_detection.py'); c = p.read_text(); t = r\"(r'(?=[\s\S]*\blaunchctl\"; r = r\"(r'\A(?=[\s\S]*\blaunchctl\"; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
     grep -qF "(r'\A(?=[\s\S]*\blaunchctl" /opt/hermes/tools/approval_detection.py && \
     cd /opt/hermes && timeout 5 /opt/hermes/.venv/bin/python3 -c "from tools.approval_detection import DANGEROUS_PATTERNS_COMPILED as P; r = [rx for rx, d in P if d == 'stop/restart hermes launchd service (kills running agents)']; assert len(r) == 1 and r[0].search('x' * 100000) is None"
 
@@ -762,66 +738,6 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
     /opt/hermes/.venv/bin/python3 /tmp/kanban-notifier/verify_kanban_notifier.py && \
     rm -rf /tmp/kanban-notifier
 
-# Hotfix: stop the Slack channel-directory refresh probing thread ids as if they
-# were channels. Measured 2026-08-09: the credential proxy returned a 502 on
-# every Slack call it relayed for this, in bursts of 33, every five minutes --
-# about 9,500 failed calls a day, all channel_not_found. `_session_entry_id`
-# composes a session-derived entry's id as `<channel>:<thread>`, so 33 threads in
-# one DM became 33 directory entries; the unresolved filter matched all of them
-# (their names begin with the raw channel id) and each was passed verbatim to
-# conversations.info, which has never heard of a thread. The handler logged the
-# failure at DEBUG and continued, so no name was ever fixed and the identical 33
-# calls were reissued on the next refresh, forever.
-#
-# v2026.8.13 absorbed the first half: upstream now resolves against the channel
-# rather than the thread and probes each channel once, concurrently, applying the
-# answer to every entry on it (33 calls -> 1). Upstream's shape is kept as-is.
-# What is left to this patch is the repetition -- a channel the bot genuinely
-# cannot resolve is still re-probed on every five-minute refresh forever, which
-# is the unbounded part of the 9,500 -- so the work list comes from
-# _unresolved_by_channel (six-hour miss cache plus a per-refresh cap) and every
-# dead end records itself through _note_unresolvable. Entry ids are NOT changed
-# -- the thread suffix is what routes a reply to the right thread; only the
-# human-readable name is rewritten, by _rename_entry, and only its channel part,
-# so two threads in one DM stay distinguishable.
-#
-# The negative gate is on upstream's unfiltered work list rather than on the old
-# `conversations_info(channel=entry["id"])`, which upstream itself no longer
-# writes and so could no longer fail. Be precise about what the replacement
-# buys, because it is less than it looks: the applier's OLD_GROUPING anchor
-# already contains upstream's `unresolved_by_base.setdefault(...)` grouping
-# line and substitute() demands exactly one occurrence, so the ordinary
-# regression -- upstream reinstating the unfiltered list -- fails the applier,
-# not this grep. What is left to the grep is the case substitute() cannot see:
-# a SECOND occurrence of that work list elsewhere in channel_directory.py,
-# which the applier would leave untouched and every positive gate above would
-# still match. That is a narrow catch, and it is the honest description of one.
-#
-# A grep guard cannot catch this class of bug: the original code resolved every
-# entry, handled the error and logged it, and was wrong only in the value it
-# passed and how many times. verify_channel_directory_threads.py therefore drives
-# the real, patched `_build_slack` over the directory that produced the storm and
-# counts the Slack calls that come out. It buys two layers rather than riding an
-# existing block: this is a different subsystem from every kanban patch here, and
-# the block above just gave two layers back by consolidating its COPYs.
-# See the module docstring in deploy/docker/patches/channel_directory_threads.py.
-COPY deploy/docker/patches/channel_directory_threads.py \
-     deploy/docker/patches/apply_channel_directory_threads.py \
-     deploy/docker/patches/verify_channel_directory_threads.py \
-     deploy/docker/patches/patchlib.py \
-     /tmp/channel-directory/
-RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/channel_directory_threads.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/channel-directory/apply_channel_directory_threads.py /opt/hermes && \
-    grep -qF "conversations_info(channel=base_id)" /opt/hermes/gateway/channel_directory.py && \
-    grep -q "from gateway.channel_directory_threads import" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "unresolved_by_base: Dict[str, list] = dict(_unresolved_by_channel(channels))" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "_note_unresolvable(" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "_rename_entry(" /opt/hermes/gateway/channel_directory.py && \
-    ! grep -qF "unresolved_by_base.setdefault(" /opt/hermes/gateway/channel_directory.py && \
-    cd /opt/hermes && \
-    /opt/hermes/.venv/bin/python3 /tmp/channel-directory/verify_channel_directory_threads.py && \
-    rm -rf /tmp/channel-directory
-
 # Slack: let bold and italic survive an inline code span in Block Kit output.
 # `_inline_elements` tokenized inline code by *splitting* the run on it and
 # handing each gap to the emphasis scan separately, so a `**` that opened before
@@ -841,48 +757,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # drives the real patched render_blocks over the reported line and asserts on
 # the elements it returns.
 # See the module docstring in deploy/docker/patches/apply_slack_code_emphasis.py.
-#
-# Google Chat: say the failed-attachment notice in English, and only offer
-# /setup-files where it works. Upstream writes the four user-facing lines of
-# `_post_attachment_fallback` in Spanish, inside an otherwise English adapter,
-# so a user who asked for a report in English gets a Spanish refusal and reads
-# it as the agent having switched language mid-thread. It is not a rare path:
-# native media.upload needs a *per-user* OAuth token, so until each user has run
-# /setup-files in their own DM every attachment reaches this method, and on the
-# install where this was reported no user had. The second half of the fix is the
-# advice itself: agents/platform/scripts/google_chat_relay_patch.py stubs
-# /setup-files out where the relay patch is armed (GOOGLE_CHAT_RELAY_URL set, and
-# sitecustomize.py on PYTHONPATH), so there that instruction is a dead end. (The
-# operator set the variable on every install with Google Chat enabled. It renders
-# it no longer: the A2A gateway is Google Chat's one consumer, and the Hermes
-# google_chat platform does not run on an operator install.) The
-# notice branches on the _credential_proxy_relay_patched marker that patch leaves
-# on the class, and gives the reason instead. The direct branch is for an image
-# run outside the operator; it is kept rather than folded away because deleting
-# it hard-codes the instruction off in the one place it works.
-# Since #999 the notice is not what the user sees for all of those: the same
-# relay patch overrides this method to paste a small UTF-8 text deliverable into
-# the thread, so what still reaches the notice is a format with no text form, a
-# file over 32 KiB, undecodable bytes, or a paste the API refused.
-#
-# A grep guard cannot catch this class of bug. The two branches differ only in
-# which strings are appended, so a patch that wired the condition backwards --
-# offering /setup-files precisely where it has been stubbed out -- greps
-# identically to a correct one, and the next reader of the difference is a user
-# following an instruction into a dead end.
-# verify_google_chat_attachment_notice.py therefore builds the real notice from
-# the patched adapter on both branches and asserts on the text.
-#
-# This rides the Slack block's COPY and RUN rather than buying two layers of its
-# own, and it is a different subsystem, which the channel-directory block above
-# treats as grounds for its own pair. The difference is the budget: this stage
-# is the base for `credential-proxy`, the longest chain in the file and the one
-# the layer note at the top of this file is about, so a pair of its own is two
-# layers out of what little that chain has left. Both patches here rewrite an
-# outbound message surface, which is as close to one subject as the grouping
-# gets.
-# See the module docstring in
-# deploy/docker/patches/apply_google_chat_attachment_notice.py.
 #
 # Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves both files
 # behaving as upstream). With it on, --agent-view describes the app by its
@@ -993,15 +867,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # edit_message; the steer and auth failure replies are replaced where they
 # are built, so no exception text reaches Slack). See
 # deploy/docker/patches/slack_boilerplate.py.
-# Slack, flag or not: a message_changed that is not an edit (no `edited`, or
-# the same `edited.ts` as previous_message, since Slack keeps it once set, or
-# with no previous_message an `edited.ts` older than the event by more than a
-# minute) is dropped instead of being read as a new message. Slack sends one for a thread's
-# parent whenever a reply in the thread changes, and after a restart empties the
-# adapter's processed-ts map that change re-ran the thread's opening @mention.
-# A real edit carries a new `edited`, so an @mention edited in still gets its turn.
-# Applied first, against upstream's text. See the module docstring in
-# deploy/docker/patches/apply_slack_unedited_change.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
 # person's message, and every context block says it is conversation, not observed
@@ -1011,8 +876,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # thread. See deploy/docker/patches/apply_slack_thread_provenance.py.
 COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/verify_slack_code_emphasis.py \
-     deploy/docker/patches/apply_google_chat_attachment_notice.py \
-     deploy/docker/patches/verify_google_chat_attachment_notice.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
@@ -1053,20 +916,12 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/patchlib.py \
      deploy/docker/patches/apply_slack_agent_view.py \
      deploy/docker/patches/verify_slack_agent_view.py \
-     deploy/docker/patches/apply_slack_unedited_change.py \
-     deploy/docker/patches/verify_slack_unedited_change.py \
      deploy/docker/patches/apply_slack_thread_provenance.py \
      deploy/docker/patches/verify_slack_thread_provenance.py \
      /tmp/message-surface/
-RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_change.py /opt/hermes && \
-    grep -qF "kube-agents patch: slack_unedited_change" /opt/hermes/plugins/platforms/slack/adapter.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis.py /opt/hermes && \
+RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis.py /opt/hermes && \
     grep -q "_CODE_SENTINEL_RE" /opt/hermes/plugins/platforms/slack/block_kit.py && \
     ! grep -q "inline code is opaque" /opt/hermes/plugins/platforms/slack/block_kit.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_google_chat_attachment_notice.py /opt/hermes && \
-    grep -qF "kube-agents patch: attachment-fallback notice" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
-    grep -qF "_credential_proxy_relay_patched" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
-    ! grep -qF "No he podido adjuntar" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_api_platform_hint.py /opt/hermes && \
     grep -qF "kube-agents chat gateway" /opt/hermes/agent/prompt_builder.py && \
     ! grep -qF "assume plain text" /opt/hermes/agent/prompt_builder.py && \
@@ -1113,7 +968,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_chan
     grep -qF "_KAGE_SUGGESTED_PROMPTS = " /opt/hermes/plugins/platforms/slack/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_agent_view.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_code_emphasis.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_google_chat_attachment_notice.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_reactions_scope.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_reactions.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_status.py && \
@@ -1124,7 +978,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_chan
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_failure.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_kanban_progress_lines.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_boilerplate.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_unedited_change.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_thread_provenance.py /opt/hermes && \
     rm -rf /tmp/message-surface
 
