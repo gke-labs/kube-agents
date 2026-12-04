@@ -21,7 +21,7 @@ The rows for `platform-agent`, `credential-proxy` and `hermes-bridge` describe i
 
 `credential-proxy` also has packages from outside Debian: `google-cloud-cli`, `google-cloud-cli-gke-gcloud-auth-plugin` and `kubectl` from the Google Cloud package repository (packages.cloud.google.com), and `gh` from its project's releases. They appear in its package list with their own maintainers.
 
-`tools-leeway` also carries the `leeway` binary from go-steer/leeway's releases, which isn't a Debian package. Its license (Apache-2.0) is at `/files/share/licenses/leeway/LICENSE`, and its source is at the release's tag in the go-steer/leeway repository.
+`tools-leeway` also carries the `leeway` binary from go-steer/leeway's releases, which isn't a Debian package. Its license (Apache-2.0) is at `/files/share/licenses/leeway/LICENSE`, and its source is at the release's tag in the go-steer/leeway repository. The licenses and NOTICE files of the Go modules built into it, and Go's own, are under `/files/share/licenses/leeway/third_party/`.
 
 ## Where the source code is
 

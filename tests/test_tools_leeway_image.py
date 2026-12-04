@@ -17,6 +17,8 @@ from pathlib import Path
 _REPO = Path(__file__).resolve().parents[1]
 _TOOLS = _REPO / "a2a" / "Dockerfile.tools-leeway"
 _SANDBOX = _REPO / "deploy" / "sandbox" / "Dockerfile"
+_IGNORE = _REPO / "a2a" / "Dockerfile.tools-leeway.dockerignore"
+_THIRD_PARTY = _REPO / "agents" / "helpers" / "tools" / "leeway" / "third_party"
 
 
 def _arg(text: str, name: str) -> str:
@@ -78,6 +80,29 @@ class TheToolsImageVerifiesWhatItShips(unittest.TestCase):
         self.assertEqual(len(stages), 2)
         runtime = self.text.rsplit(stages[1], 1)[1]
         self.assertEqual([line for line in runtime.splitlines() if line.strip()], ["COPY --from=fetch /files/ /files/"])
+
+
+class TheToolsImageShipsTheModulesNotices(unittest.TestCase):
+    # The binary's Go modules' licence texts and NOTICEs, and Go's own, ship
+    # beside leeway's LICENSE; nothing else of the context reaches the image.
+
+    def test_only_third_party_is_in_the_build_context(self) -> None:
+        rules = [line for line in _IGNORE.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+        self.assertEqual(rules, ["*", "!third_party"])
+
+    def test_the_fetch_stage_copies_them_under_the_licenses_dir(self) -> None:
+        text = _TOOLS.read_text(encoding="utf-8")
+        fetch = text.rsplit(re.findall(r"^FROM .*$", text, flags=re.M)[1], 1)[0]
+        self.assertIn("COPY third_party/ /files/share/licenses/leeway/third_party/", fetch.splitlines())
+
+    def test_every_module_dir_has_a_licence_and_go_has_its_own(self) -> None:
+        self.assertTrue((_THIRD_PARTY / "go" / "LICENSE").is_file())
+        self.assertTrue((_THIRD_PARTY / "go" / "PATENTS").is_file())
+        leaves = {f.parent for f in _THIRD_PARTY.rglob("*") if f.is_file()}
+        self.assertGreater(len(leaves), 50)
+        for leaf in sorted(leaves):
+            with self.subTest(module=str(leaf.relative_to(_THIRD_PARTY))):
+                self.assertTrue(any(f.name.upper().startswith(("LICENSE", "COPYING", "LICENCE")) for f in leaf.iterdir()))
 
 
 if __name__ == "__main__":

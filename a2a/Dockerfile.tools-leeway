@@ -18,8 +18,11 @@
 #
 # The release's LICENSE (Apache-2.0) ships beside it, at
 # /files/share/licenses/leeway/LICENSE, outside bin/ so it never lands on PATH.
+# The licence texts and NOTICE files of the Go modules built into the binary,
+# and Go's own LICENSE and PATENTS, ship under third_party/ there. They come
+# from the context's third_party/ (see its README for how they're made).
 #
-# Build with the tool's directory as the context (nothing is copied from it):
+# Build with the tool's directory as the context (only third_party/ is copied):
 #   docker build -f a2a/Dockerfile.tools-leeway -t <registry>/tools-leeway:<tag> agents/helpers/tools/leeway
 ARG DEBIAN_IMAGE=docker.io/library/debian
 ARG DEBIAN_VERSION=trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -65,6 +68,8 @@ RUN set -eu; \
     chmod 0555 /files/bin/leeway; \
     chmod 0444 /files/share/licenses/leeway/LICENSE; \
     /files/bin/leeway version
+COPY third_party/ /files/share/licenses/leeway/third_party/
+RUN chmod -R a=rX /files/share/licenses/leeway/third_party
 
 FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
 COPY --from=fetch /files/ /files/
