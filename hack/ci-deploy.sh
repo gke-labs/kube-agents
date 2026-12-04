@@ -1790,7 +1790,8 @@ fi
 # its turns; shipped leaves the cap at the install default, what a customer
 # install gets, and an eviction, a wait or a refusal there is a finding about
 # that default.
-EVAL_FRONT_DOOR="${EVAL_FRONT_DOOR:-platform}"
+# DO NOT MERGE (held twin of #8191): the session front door, for session turn credentials.
+EVAL_FRONT_DOOR="${EVAL_FRONT_DOOR:-session}"
 EVAL_FRONT_DOOR_SESSIONS="${EVAL_FRONT_DOOR_SESSIONS:-fair}"
 case "${EVAL_FRONT_DOOR}" in
 platform | session) ;;
@@ -1835,7 +1836,7 @@ MODE_NEXT_SESSION_CONSUMERS="${A2A_SESSION_CONSUMERS}"
 FRONT_DOOR_HELM_SETS=()
 if [ "${EVAL_FRONT_DOOR}" = "session" ]; then
   MODE_NEXT_SESSION_CONSUMERS=$((A2A_SESSION_CONSUMERS + A2A_SESSION_REPLAY_ASKS))
-  FRONT_DOOR_HELM_SETS=(--set-string "platformAgent.harness.tuning.defaultRoute=session")
+  FRONT_DOOR_HELM_SETS=(--set-string "platformAgent.harness.tuning.defaultRoute=session" --set "platformAgent.harness.tuning.runClaims=true")
   if [ "${EVAL_FRONT_DOOR_SESSIONS}" = "fair" ]; then
     MODE_NEXT_MAX_SESSIONS=$((MODE_NEXT_BRIDGE_CONCURRENCY + FRONT_DOOR_SESSION_HEADROOM))
   else
