@@ -174,6 +174,9 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 			} else if tc.wantCause != "" && c != tc.wantCause {
 				t.Errorf("cause = %v, want %q (line %v)", c, tc.wantCause, line)
 			}
+			if raw, _ := json.Marshal(line); strings.Contains(string(raw), "hunter2") {
+				t.Errorf("the executor's detail reached the line: %v", line)
+			}
 			// The pairing the issue asks for: the same keys as ingress.
 			for _, k := range []string{"taskId", "conversation", "addressee"} {
 				if line[k] != ingress[0][k] {
