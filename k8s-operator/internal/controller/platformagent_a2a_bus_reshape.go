@@ -18,10 +18,12 @@ import (
 
 // a2aBusReshapeAnnotation, set on the PlatformAgent to any value (a
 // nonce), asks for TASKS to be recreated at the max_consumers the CR
-// renders: JetStream never changes a stream's max_consumers after it is
-// created, so the only way to widen it, keeping its history, is a snapshot
-// and a restore with the wider config, behind a write freeze. Never
-// automatic: the freeze is a person's to schedule.
+// renders: before nats-server 2.12 JetStream never changes a stream's
+// max_consumers after it is created, so the only way to widen it, keeping
+// its history, is a snapshot and a restore with the wider config, behind a
+// write freeze. Never automatic: the freeze is a person's to schedule. On a
+// bus whose every server runs 2.12 or later the operator raises TASKS in
+// place instead, with no freeze (platformagent_a2a_tasks_raise_job.go).
 const a2aBusReshapeAnnotation = "kubeagents.x-k8s.io/bus-reshape"
 
 // a2aBusReshapeConsumedAnnotation, on the bus StatefulSet, records the

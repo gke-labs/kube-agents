@@ -89,6 +89,23 @@ another `busReplicas` change while one runs.
   annotation value, which the bus StatefulSet records. The run's phases are only names the hold below
   knows, so an operator rolled back to the release that added the hold holds a reshape too
   (amended 11/19).
+- **Raise in place**, automatic, no freeze (amended 12/04, #8095): nats-server 2.12 is the first
+  release that applies a `max_consumers` change to a stream that exists. When TASKS is narrower
+  than the CR renders and every bus server reports 2.12 or later on its own `/varz`, the bus
+  StatefulSet is at rest at the count the CR records, and no bus migration is in flight or failed
+  waiting for a person, the operator runs a one-shot Job, `<agent>-a2a-tasks-raise-<width>`, as
+  its own callout principal, `tasks-raise`. It reads TASKS's config, sends it back with only
+  `max_consumers` changed, reads it again, and fails unless `max_consumers` is the target and
+  nothing else moved (the server's own `_nats.` metadata keys aside). The principal holds
+  `STREAM.INFO.TASKS` and `STREAM.UPDATE.TASKS` and its inbox, nothing else, and is in the identity
+  map only while the raise is wanted; the Job starts once every callout serves that map. Its
+  residue is the update's body: a holder of its token could send TASKS any config the server
+  accepts, which is why the grant lasts only as long as the Job is wanted and the read-back checks
+  the result. `provision`'s grants don't change: it creates every stream and updates none. A run
+  that fails stays failed, with the principal out of the map, until its one-hour TTL; the next pass
+  then tries again. On the platform route, where a narrow TASKS shows as the provision Job's
+  refusal, a raise that completes re-runs that Job. Below 2.12 nothing renders, and the session
+  cap stays fitted or the provision Job refuses, as before.
 - **A run of a leg this operator does not run** (one a later release started, found after a
   rollback) is held where it is: nothing advances, the freeze and the provision hold stay, and
   the bus keeps its count, until the operator that started it is back or a person gives it up

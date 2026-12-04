@@ -571,6 +571,12 @@ type PlatformAgentReconciler struct {
 	// Job under a compact name the agent does not control, so it is said
 	// once rather than every pass. One entry per agent, replaced each time.
 	a2aKVCompactForeignLogged sync.Map
+	// tasksRaiseVerdicts holds, per agent key, a closed TASKS raise gate's
+	// verdict and when it was read, reused for a2aTasksRaiseClosedReuse
+	// (tasksRaiseWanted). tasksRaiseLogged holds the raise state last
+	// logged per agent key (logTasksRaiseOnce).
+	tasksRaiseVerdicts sync.Map
+	tasksRaiseLogged   sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -1827,6 +1833,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.kvCompactRequeue > 0 {
 			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
+		if a2aState.tasksRaiseRequeue > 0 {
+			requeue = min(requeue, a2aState.tasksRaiseRequeue)
+		}
 		// So can the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
 	}
@@ -1868,6 +1877,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// And the next session-state compact Job (the hour).
 		if a2aState.kvCompactRequeue > 0 {
 			requeue = min(requeue, a2aState.kvCompactRequeue)
+		}
+		if a2aState.tasksRaiseRequeue > 0 {
+			requeue = min(requeue, a2aState.tasksRaiseRequeue)
 		}
 		// And the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
@@ -1953,6 +1965,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The next session-state compact Job: nothing watched marks the hour.
 	if a2aState.kvCompactRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.kvCompactRequeue)
+	}
+	if a2aState.tasksRaiseRequeue > 0 {
+		requeueAfter = min(requeueAfter, a2aState.tasksRaiseRequeue)
 	}
 	// An exec tier short of its count: the scheduler's verdict lands on a pod,
 	// which is not watched, so the pass that reads it has to be asked for.
@@ -6091,6 +6106,8 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.tasksRaiseVerdicts.Delete(client.ObjectKeyFromObject(agent))
+	r.tasksRaiseLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
 			r.a2aKVCompactFailureLogged.Delete(uid)

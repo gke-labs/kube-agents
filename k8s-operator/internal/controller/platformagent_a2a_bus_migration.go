@@ -71,8 +71,10 @@ const (
 	busMigrationGrow busMigrationLeg = "OneToThree"
 	// busMigrationReshape recreates TASKS at the width the CR renders, at
 	// the server count the bus runs, by snapshot and restore behind a write
-	// freeze: JetStream never changes a stream's max_consumers after it is
-	// created. Started only by a person, with the bus-reshape annotation
+	// freeze: before nats-server 2.12 JetStream never changes a stream's
+	// max_consumers after it is created (from 2.12 the operator raises it
+	// in place, platformagent_a2a_tasks_raise_job.go). Started only by a
+	// person, with the bus-reshape annotation
 	// (maybeStartBusReshape). Its phases are only names #6479's operator knows
 	// (busReshapePhases), so an operator rolled back to that release holds
 	// the run, with an identity in the frozen map for every pod it has.
