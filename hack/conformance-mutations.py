@@ -2343,7 +2343,7 @@ Mutation(
         "C2-unknown-flag-fail-open",
         "agents/platform/scripts/command_policy.py",
         ("            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
-         "                return None, name\n",
+         "                return None, name, index\n",
          "            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
          "                index += 1\n                continue\n"),
         "test_C2_an_unparseable_argv_is_refused",
@@ -2966,6 +2966,32 @@ Mutation(
         "judge kubectl's reading alone, as the simpler rule. An argv that was "
         "refused as written, for a flag ahead of the verb that the walk could "
         "not size, is then allowed: a fix for one spelling that loosens another",
+    ),
+    Mutation(
+        "D15-refused-subcommand-read-from-the-walk-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in ():\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "take the refused pair from the verb walk alone, as the allowlist "
+        "does. The walk stops at a flag it cannot size, cobra does not: "
+        "`cluster-info --output=json dump` reads as the bare, allowed "
+        "`cluster-info` and runs `dump`",
+    ),
+    Mutation(
+        "D15-refused-subcommand-any-later-word",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in argv[2:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "match the second word anywhere in the argv, the simpler rule. A "
+        "word the walk sized as a flag's value is then a subcommand: "
+        "`cluster-info -n dump`, a namespace, is refused, and a gate that "
+        "refuses reads is one that gets switched off",
     ),
     Mutation(
         "D15-help-flag-read-by-name",

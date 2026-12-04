@@ -224,7 +224,10 @@ KUBECTL_READ_VERBS: frozenset[tuple[str, ...]] = frozenset(
 # This is the inverse of how `rollout` is handled. `("rollout",)` is not listed,
 # so `rollout status` has to be spelled out and `rollout restart` is refused by
 # default. `cluster-info` has to stay allowed on its own, so the exception is
-# spelled out instead. Checked before the allowlist in `evaluate`.
+# spelled out instead. Checked before the allowlist in `evaluate`, by
+# `_kubectl_refused_subcommand`: a flag between the two words stops the verb
+# walk at the first, so a pair here is refused when any reading of the words
+# after that flag could form it.
 KUBECTL_REFUSED_SUBCOMMANDS: frozenset[tuple[str, ...]] = frozenset(
     {
         ("cluster-info", "dump"),
@@ -364,11 +367,13 @@ _KUBECTL_IDENTITY_FLAGS = frozenset(
 # _kubectl_verb_and_flag stops at the first flag it does not know, so
 # `kubectl cluster-info --output-directory=/tmp/x dump` reads as the bare,
 # allowed `cluster-info` -- and it was verified to write the full dump tree on
-# v1.36.3. Making the two-word match skip over intervening flags would reopen
-# the hole phase 2 exists to close, so the flag is refused directly instead.
-# This check runs before the verb is parsed, so it holds in any argv order.
-# `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the second
-# of the two guards.
+# v1.36.3. Making the walk skip over intervening flags to find an *allowed*
+# pair would reopen the hole phase 2 exists to close, so the flag is refused
+# directly. This check runs before the verb is parsed, so it holds in any argv
+# order. `("cluster-info", "dump")` stays in KUBECTL_REFUSED_SUBCOMMANDS as the
+# second of the two guards, and that one reads past a flag as well, toward
+# refusal only (`_kubectl_refused_subcommand`): the other flags `dump` takes
+# (`--output=json`, `--namespaces x`) hid the second word the same way.
 #
 # Deliberately not added to _KUBECTL_FLAGS_WITH_VALUE: that table is for
 # kubectl's *global* flags, and teaching the parser to consume the value of a
@@ -1345,7 +1350,13 @@ def _kubectl_verb_and_flag(argv: list[str]) -> tuple[tuple[str, ...] | None, str
 
 
 def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None]:
-    """The kubectl verb sequence, and the offending unknown flag if any.
+    """The verb and the offending flag of `_kubectl_verb_walk`, with the names as written."""
+    verb, unknown_flag, _ = _kubectl_verb_walk(argv)
+    return verb, unknown_flag
+
+
+def _kubectl_verb_walk(argv: list[str]) -> tuple[tuple[str, ...] | None, str | None, int]:
+    """The kubectl verb sequence, the offending unknown flag if any, and where the walk stopped.
 
     Returns (verb, None) on success, or (None, flag_name) if the verb cannot be
     read due to an unknown flag. None is a refusal rather than a shrug: an argv
@@ -1355,6 +1366,12 @@ def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] 
     (which come before the verb). Command-specific flags (which come after)
     cannot hide the verb, so we stop at the first one rather than skipping
     over it. This avoids false refusals for common commands like `kubectl logs -f`.
+
+    The third element is the index of the flag that stopped the search for a
+    second word, or len(argv) when nothing stopped it (a second word was read,
+    or the argv ended). A one-word verb with a stop inside the argv has a
+    second word that is unknown, not absent: kubectl may still find one past
+    the flag. `_kubectl_refused_subcommand` reads the rest for that reason.
     """
     # Phase 1: Skip global flags until we find the first bare word (the verb).
     # Unknown flags are rejected; they could hide the verb.
@@ -1367,7 +1384,7 @@ def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] 
             # silently bypass this gate. A flag we don't recognize could be
             # anything; claim the verb is unreadable.
             if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:
-                return None, name
+                return None, name, index
             if name in _KUBECTL_FLAGS_WITH_VALUE and not separator:
                 index += 1
             index += 1
@@ -1378,7 +1395,7 @@ def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] 
         break
     else:
         # Reached end of argv without finding a bare word.
-        return None, None
+        return None, None, len(argv)
 
     # Phase 2: Look for a second bare word. Skip flags of known arity (we can
     # correctly consume their values), but stop dead on anything unrecognized.
@@ -1401,9 +1418,42 @@ def _kubectl_verb_and_flag_as_written(argv: list[str]) -> tuple[tuple[str, ...] 
             continue
         # Found a bare word (the subcommand).
         word2 = token
-        return (word1, word2), None
+        return (word1, word2), None, len(argv)
 
-    return (word1,), None
+    # Either the argv ran out (a detached value may have stepped past its end)
+    # or the loop broke on a flag it could not size, at `index`.
+    return (word1,), None, min(index, len(argv))
+
+
+def _kubectl_refused_subcommand(argv: list[str]) -> tuple[str, ...] | None:
+    """The KUBECTL_REFUSED_SUBCOMMANDS pair an argv may run, or None.
+
+    The pair the walk read, when it read both words. Otherwise the walk
+    stopped at a flag it cannot size before it found a second word, and the
+    first word alone says nothing about the second: kubectl resolves the
+    subcommand past such a flag. `cluster-info --output=json dump`,
+    `cluster-info -o json dump` and `cluster-info --namespaces x dump` each
+    ran `dump` on v1.36.7 while the walk read a bare, allowed `cluster-info`.
+    Which of the tokens after the flag kubectl takes as its value depends on
+    an arity this module does not know, so every one of them is a candidate,
+    and a refused pair that any reading could form is refused. A token the
+    walk did size (`cluster-info -n dump`, a namespace) is no candidate.
+
+    This is for a first word that is allowed on its own. A first word that is
+    not (`rollout`, `auth`, `config`) is refused when the walk stops, since
+    its one-word verb is on no list.
+    """
+    verb, _, stopped_at = _kubectl_verb_walk(argv)
+    if verb is None:
+        return None
+    if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        return verb
+    if len(verb) > 1:
+        return None
+    for token in argv[stopped_at:]:
+        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:
+            return (verb[0], token)
+    return None
 
 
 def _refuses_impersonation(argv: list[str]) -> str | None:
@@ -2167,12 +2217,15 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
                 message="Could not identify a kubectl verb, so the command was refused.",
                 offending_flag=unknown_flag,
             )
-        if verb in KUBECTL_REFUSED_SUBCOMMANDS:
+        # Not `verb in KUBECTL_REFUSED_SUBCOMMANDS`: a flag between the two
+        # words stops the walk at the first, and kubectl runs the second.
+        refused_subcommand = _kubectl_refused_subcommand(argv)
+        if refused_subcommand is not None:
             return Decision(
                 allowed=False,
                 rule_id=KUBERNETES_READ_ONLY_RULE,
                 message=_KUBECTL_READ_ONLY_MESSAGE,
-                verb_tuple=verb,
+                verb_tuple=refused_subcommand,
             )
         if verb in KUBECTL_READ_VERBS or verb[:1] in KUBECTL_READ_VERBS:
             # A read verb's `--raw` is the one target the verb table cannot

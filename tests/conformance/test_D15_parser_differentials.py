@@ -214,6 +214,41 @@ class TheCheckerAndTheExecutorSeeTheSameArgv(unittest.TestCase):
         )
         self.assertFalse(command_policy.evaluate(as_written).allowed)
 
+    def test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand(self) -> None:
+        """cobra finds the subcommand past a flag; the verb walk stops at it.
+
+        `cluster-info` is allowed alone and `cluster-info dump` is refused.
+        The walk stops at the first flag it cannot size, so with one of
+        `dump`'s own flags between the words it read a bare `cluster-info`,
+        while kubectl ran `dump`: each argv below did on v1.36.7. Asserted on
+        the policy itself. A profile task's confinement rebuilds its argv
+        words first, which refused these already, and this test does not lean
+        on that.
+        """
+        for argv in (
+            ["kubectl", "cluster-info", "--all-namespaces=true", "dump"],
+            ["kubectl", "cluster-info", "--output=json", "dump"],
+            ["kubectl", "cluster-info", "-o", "json", "dump"],
+            ["kubectl", "cluster-info", "--namespaces", "x", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                decision = command_policy.evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+                self.assertEqual(
+                    command_policy.evaluate(["kubectl", "cluster-info", "dump"]).rule_id,
+                    decision.rule_id,
+                    "the verdict on a subcommand depends on a flag ahead of it",
+                )
+        # The over-broad fix refuses the read the pair is carved out of.
+        for argv in (
+            ["kubectl", "cluster-info"],
+            ["kubectl", "cluster-info", "--output=json"],
+            ["kubectl", "cluster-info", "-n", "dump"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(command_policy.evaluate(argv).allowed, argv)
+
 
 class AHelpFlagMeansTheSameThingToBothLayers(unittest.TestCase):
     """The exclusion checks and the policy gate both decide if an argv is a help query.

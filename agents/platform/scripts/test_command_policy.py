@@ -1368,6 +1368,152 @@ class KubectlClusterInfoDumpTest(unittest.TestCase):
         self.assertTrue(evaluate(["kubectl", "cluster-info"]).allowed)
         self.assertTrue(evaluate(["kubectl", "cluster-info", "-n", "kube-system"]).allowed)
 
+    # Flags the verb walk cannot size, in the forms kubectl takes them. The
+    # first four ran `dump` on v1.36.7; the rest kubectl rejects or reads as a
+    # bare `cluster-info`, and they are refused all the same.
+    UNSIZED_FLAGS = (
+        (["--all-namespaces=true"], "a boolean of dump with =value"),
+        (["--output=json"], "a value flag of dump with =value"),
+        (["-o", "json"], "a shorthand of dump with a detached value"),
+        (["--namespaces", "x"], "a value flag of dump with a detached value"),
+        (["-ojson"], "a shorthand of dump with an attached value"),
+        (["--namespaces=x"], "a value flag of dump with =value"),
+        (["--pod-running-timeout", "5s"], "another value flag of dump"),
+        (["--all-namespaces"], "a bare boolean, which kubectl reads as taking `dump`"),
+        (["-A"], "a bare shorthand"),
+        (["--no-such-flag"], "a flag kubectl does not know"),
+        (["--no-such-flag=1"], "an unknown flag with =value"),
+        (["--no-such-flag", "x"], "an unknown flag with a detached value"),
+        (["--all_namespaces=true"], "an underscore spelling"),
+        (["--"], "a bare --"),
+    )
+
+    def test_a_flag_the_walk_cannot_size_does_not_hide_dump(self):
+        for flag, desc in self.UNSIZED_FLAGS:
+            for argv, where in (
+                (["kubectl", "cluster-info", *flag, "dump"], "between the words"),
+                (["kubectl", "cluster-info", *flag, "dump", "default"], "between, with a namespace after"),
+                (["kubectl", "cluster-info", *flag, "-n", "prod", "dump"], "between, before a known flag"),
+                (["kubectl", "cluster-info", "-n", "prod", *flag, "dump"], "between, after a known flag"),
+                (["kubectl", "-n", "prod", "cluster-info", *flag, "dump"], "between, a known flag first"),
+                (["kubectl", "cluster-info", *flag, "--output=yaml", "dump"], "between, with a second flag"),
+                (["kubectl", "cluster-info", "dump", *flag], "after the pair"),
+            ):
+                with self.subTest(desc=desc, where=where):
+                    decision = evaluate(argv)
+                    self.assertFalse(decision.allowed, argv)
+                    self.assertEqual("kubernetes.read-only", decision.rule_id, argv)
+                    self.assertEqual(("cluster-info", "dump"), decision.verb_tuple, argv)
+
+    def test_an_unsized_flag_before_the_pair_is_still_unreadable(self):
+        # kubectl resolves `--namespaces x cluster-info dump` to dump as well.
+        # Ahead of the first word the walk refuses any flag it cannot size.
+        for flag, desc in self.UNSIZED_FLAGS:
+            if flag == ["--"]:
+                continue
+            with self.subTest(desc=desc):
+                decision = evaluate(["kubectl", *flag, "cluster-info", "dump"])
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.unreadable-command", decision.rule_id)
+
+    def test_cluster_info_without_dump_passes_through(self):
+        for argv in (
+            "kubectl cluster-info",
+            "kubectl cluster-info -n kube-system",
+            "kubectl cluster-info --context gke_p_l_c",
+            "kubectl cluster-info --request-timeout=5s",
+            "kubectl --request-timeout 5s cluster-info",
+            # A flag the walk cannot size, and no `dump` after it.
+            "kubectl cluster-info --output=json",
+            "kubectl cluster-info -o json",
+            "kubectl cluster-info --no-such-flag x",
+            # `dump` sized by the walk as a value is no subcommand, and
+            # kubectl agrees: none of these ran `dump` on v1.36.7.
+            "kubectl cluster-info -n dump",
+            "kubectl cluster-info --context dump",
+            "kubectl cluster-info --namespace=dump",
+            # A second word that is not `dump` ends kubectl's search too.
+            "kubectl cluster-info x dump",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_word_dump_is_refused_on_cluster_info_alone(self):
+        for argv in (
+            "kubectl get pods --output=json dump",
+            "kubectl get --output=json pods dump",
+            "kubectl describe --show-events=false pod dump",
+            "kubectl logs --tail=5 dump",
+            "kubectl top --containers=true pod dump",
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(shlex.split(argv)).allowed)
+
+    def test_the_refused_subcommand_reader(self):
+        read = command_policy._kubectl_refused_subcommand
+        pair = ("cluster-info", "dump")
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info -n x dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info --output=json dump")))
+        self.assertEqual(pair, read(shlex.split("kubectl cluster-info -o json --namespaces x dump y")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info -n dump")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info --output=json")))
+        self.assertIsNone(read(shlex.split("kubectl cluster-info x dump")))
+        self.assertIsNone(read(shlex.split("kubectl get --output=json dump")))
+        self.assertIsNone(read(shlex.split("kubectl --no-such-flag cluster-info dump")))
+        self.assertIsNone(read(["kubectl"]))
+        # A value flag with no value steps past the end of the argv.
+        self.assertIsNone(read(shlex.split("kubectl cluster-info -n")))
+
+    def test_the_walk_says_where_it_stopped(self):
+        walk = command_policy._kubectl_verb_walk
+        for argv, expected in (
+            ("kubectl cluster-info", (("cluster-info",), None, 2)),
+            ("kubectl cluster-info -n", (("cluster-info",), None, 3)),
+            ("kubectl cluster-info -n x", (("cluster-info",), None, 4)),
+            ("kubectl cluster-info -n x dump", (("cluster-info", "dump"), None, 5)),
+            ("kubectl cluster-info --output=json dump", (("cluster-info",), None, 2)),
+            ("kubectl cluster-info -n x -o json dump", (("cluster-info",), None, 4)),
+            ("kubectl --no-such-flag cluster-info", (None, "--no-such-flag", 1)),
+            ("kubectl -n x", (None, None, 3)),
+        ):
+            with self.subTest(argv=argv):
+                words = shlex.split(argv)
+                self.assertEqual(expected, walk(words))
+                self.assertEqual(expected[:2], command_policy._kubectl_verb_and_flag_as_written(words))
+
+    def test_every_other_two_word_verb_is_refused_when_a_flag_hides_its_second_word(self):
+        # The first word of each is on no list by itself, so a walk that
+        # stops there refuses: reads and writes alike.
+        for argv in (
+            "kubectl rollout --revision=1 history deploy/x",
+            "kubectl rollout --timeout 5s status deploy/x",
+            "kubectl rollout --revision=1 undo deploy/x",
+            "kubectl rollout --selector=a=b restart deploy",
+            "kubectl auth --list=true can-i",
+            "kubectl auth --output=json whoami",
+            "kubectl auth --filename=x reconcile",
+            "kubectl config --minify=true view",
+            "kubectl config --output=name get-contexts",
+            "kubectl certificate --force=true approve x",
+            "kubectl set --local=false image deploy/x a=b",
+            "kubectl apply --output=json view-last-applied deploy/x",
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(shlex.split(argv))
+                self.assertFalse(decision.allowed)
+                self.assertEqual("kubernetes.read-only", decision.rule_id)
+
+    def test_every_refused_pair_starts_with_a_verb_that_is_allowed_alone(self):
+        # The reader past a flag exists for exactly these. A pair whose first
+        # word is not allowed alone needs no entry: it is refused already.
+        for pair in command_policy.KUBECTL_REFUSED_SUBCOMMANDS:
+            with self.subTest(pair=pair):
+                self.assertEqual(2, len(pair))
+                self.assertIn(pair[:1], command_policy.KUBECTL_READ_VERBS)
+                self.assertFalse(evaluate(["kubectl", pair[0], "--output=json", pair[1]]).allowed)
+
 
 class PreviouslyAllowedReadsTest(unittest.TestCase):
     """Regression floor: the reads this branch must never take away."""
