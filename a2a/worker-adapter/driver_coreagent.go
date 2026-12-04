@@ -12,6 +12,14 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
+const (
+	// coreAgentSkillTool is the tool core-agent loads a skill with (ADK's
+	// skilltoolset, one of toolgrant.CoreAgentSkillTools), and
+	// coreAgentSkillInputKey the key of its input that names the skill.
+	coreAgentSkillTool     = "load_skill"
+	coreAgentSkillInputKey = "name"
+)
+
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
 // the worker's core-agent runner, one process per turn. The turn's input is
 // one coreagentwire.Envelope on stdin, which carries the tool policy and MCP
@@ -41,6 +49,10 @@ type coreAgentDriver struct {
 	// Memory is the turn's recalled per-user memory, from the submission's
 	// userMemory part (withTurnMemory); nil on a turn that carried none.
 	Memory *lib.UserMemory
+	// MaxTurns is the worker's turn budget, sent in each turn's envelope
+	// (WithMaxTurns): the harness refuses the model call past it. Zero is
+	// no cap.
+	MaxTurns int
 
 	conv *coreAgentConversations
 }
@@ -59,6 +71,22 @@ func newCoreAgentDriver() coreAgentDriver {
 
 // coreAgentErrorToken is a failed turn's reason token.
 const coreAgentErrorToken = "error_during_execution" // #nosec G101 -- a failure reason token, not a credential
+
+// coreAgentMaxTurnsToken is the reason token of a turn that used its turn
+// budget (coreagentwire.ReasonMaxTurns), the one the gateway words for the
+// person.
+const coreAgentMaxTurnsToken = "error_max_turns" // #nosec G101 -- a failure reason token, not a credential
+
+// coreAgentSkillName is the skill a load_skill call's input names, or ""
+// when the input names none as a string.
+func coreAgentSkillName(input json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	var name string
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[coreAgentSkillInputKey], &name) != nil {
+		return ""
+	}
+	return name
+}
 
 func (coreAgentDriver) Harness() persona.Harness { return persona.CoreAgent }
 
@@ -121,10 +149,20 @@ func WithInstructions(d Driver, lines []string) Driver {
 	return d
 }
 
+// WithMaxTurns is d carrying the worker's turn budget for every turn's
+// envelope, on a core-agent driver; any other driver is returned as it is.
+func WithMaxTurns(d Driver, n int) Driver {
+	if c, ok := d.(coreAgentDriver); ok {
+		c.MaxTurns = n
+		return c
+	}
+	return d
+}
+
 // EncodeUser is the turn's envelope: the message, the policy and MCP
 // servers, and the history of the conversation WithResume named.
 func (d coreAgentDriver) EncodeUser(text string) ([]byte, error) {
-	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, Memory: d.Memory}
+	env := coreagentwire.Envelope{Message: text, Policy: d.Policy, MCP: d.MCP, Instructions: d.Instructions, Memory: d.Memory, MaxTurns: d.MaxTurns}
 	if d.conv != nil {
 		d.conv.mu.Lock()
 		env.Session = d.conv.resume
@@ -250,11 +288,19 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 	case coreagentwire.TypeThinking:
 		return []Event{{Kind: EventThinking, Text: ln.Text}}, nil
 	case coreagentwire.TypeText:
-		return []Event{{Kind: EventProgress, Text: ln.Text}}, nil
+		// The harness streams the model's text as it arrives, a piece per
+		// line (core-agent-harness observe, a partial event), so a line can
+		// stop partway into the next: Delta lets the adapter hold a step line
+		// still open at its end (chatanswer.HeldStepTail).
+		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
 	case coreagentwire.TypeToolCall:
-		return []Event{{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}}, nil
+		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
+		if ln.Tool == coreAgentSkillTool {
+			ev.SkillCall, ev.Skill = true, coreAgentSkillName(ln.Input)
+		}
+		return []Event{ev}, nil
 	case coreagentwire.TypeToolResult:
-		ev := Event{Kind: EventToolResult, Tool: ln.Tool, Text: ln.Text, Failed: ln.Failed}
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed}
 		if ln.Text != "" {
 			// The tool's function response for the answer's scrub, never
 			// published. As core-agent returns it, a JSON object, it goes in
@@ -300,7 +346,11 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 			}
 		}
 		if ln.Failed {
-			ev.Failed, ev.Token = true, withDetail(coreAgentErrorToken, ln.Error)
+			token := coreAgentErrorToken
+			if ln.Reason == coreagentwire.ReasonMaxTurns {
+				token = coreAgentMaxTurnsToken
+			}
+			ev.Failed, ev.Token = true, withDetail(token, ln.Error)
 		}
 		return []Event{ev}, nil
 	}

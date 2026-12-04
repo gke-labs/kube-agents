@@ -442,6 +442,13 @@ type TaskRef struct {
 	// that grant. Never copied to a child or a wake. False on entries written
 	// before it existed, and on every task while the mint is off.
 	Interactive bool `json:"interactive,omitempty"`
+	// SessionCredential is the jti and expiry of the session turn credential
+	// this task's submission carried (sessionTurnCredential), kept until its
+	// end is published (publishSessionTurnEnd), which clears it. Nil on every
+	// other task, on a turn whose mint failed, and on entries written before
+	// it existed; an older gateway drops it when it rewrites the record, and
+	// that turn's credential then lasts until it expires.
+	SessionCredential *SessionCredentialRef `json:"sessionCredential,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the

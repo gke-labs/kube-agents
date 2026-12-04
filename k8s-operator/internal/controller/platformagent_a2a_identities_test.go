@@ -64,6 +64,13 @@ func TestEveryPrincipalMaySubscribeToItsOwnInbox(t *testing.T) {
 			continue
 		}
 		want := "_INBOX." + id.user + ".>"
+		if id.user == a2aSessionRevocationsUser {
+			// Publishes nothing (its allow is held off by a deny of `>`)
+			// and so waits on no reply: its one subscription is the
+			// turn-end subject, pinned in
+			// TestTheSessionRevocationsPrincipalSubscribesToTurnEndsAlone.
+			continue
+		}
 		if !slices.Contains(id.subscribe, want) {
 			t.Errorf("%s: subscribe list lacks %q; every reply it waits on would time out", id.user, want)
 		}
@@ -286,10 +293,13 @@ func TestEveryCalloutPrincipalHasAClientThatCanPresentAToken(t *testing.T) {
 	// the static `worker` credential was retired; and the capability verifier
 	// Deployment, through a2aBusTokenVolumeSource again — asserted directly
 	// rather than only promised, in
-	// TestTheVerifierDeploymentPresentsTheTokenItsGrantsAreKeyedOn; and
-	// the session-state compact Job, through a2aBusTokenVolumeSource
-	// (a2aKVCompactPodSpec).
-	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier"}
+	// TestTheVerifierDeploymentPresentsTheTokenItsGrantsAreKeyedOn; the
+	// session-state compact Job, through a2aBusTokenVolumeSource
+	// (a2aKVCompactPodSpec); and the broker's revocation process, through
+	// a2aBusTokenVolumeSource on the credential-proxy Deployment while it
+	// verifies session credentials, asserted in
+	// TestTheBrokerPresentsTheTokenTheRevocationPrincipalIsKeyedOn.
+	want := []string{"provision", a2aKVCompactUser, "session", a2aAgentBusUser, "verifier", a2aSessionRevocationsUser}
 	if !slices.Equal(got, want) {
 		t.Errorf("callout principals = %v, want %v.\nA new callout principal needs a rendered workload that mounts an a2a-bus token for its ServiceAccount (a2aBusTokenVolumeSource / a2aBusTokenVolumeMount). Without one the entry authorizes nobody and misreports who authenticates.", got, want)
 	}

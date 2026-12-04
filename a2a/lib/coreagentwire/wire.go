@@ -53,6 +53,11 @@ type Envelope struct {
 	// turn carried none. The harness preloads it onto the user message,
 	// never the system prompt.
 	Memory *lib.UserMemory `json:"memory,omitempty"`
+	// MaxTurns caps the turn's model calls, the worker's turn budget (an
+	// AgentProfile's spec.harness.maxTurns, A2A_MAX_TURNS). The call past it
+	// is refused and the turn ends failed with ReasonMaxTurns. Zero (an
+	// older worker) is no cap.
+	MaxTurns int `json:"max_turns,omitempty"`
 }
 
 // Policy is a turn's tool policy: the tools the model is offered and the
@@ -95,6 +100,10 @@ type MCPServer struct {
 	Tools   []string          `json:"tools,omitempty"`
 }
 
+// ReasonMaxTurns is a result's Reason when the turn used its MaxTurns model
+// calls and the next was refused.
+const ReasonMaxTurns = "max_turns"
+
 // Event types, one JSON object per stdout line.
 const (
 	TypeInit       = "init"
@@ -128,6 +137,10 @@ type Event struct {
 	// whose turn failed; Error says why.
 	Failed bool   `json:"failed,omitempty"`
 	Error  string `json:"error,omitempty"`
+	// Reason names why a failed result failed, when the harness knows a
+	// reason the worker reports on its own (ReasonMaxTurns); empty for any
+	// other failure.
+	Reason string `json:"reason,omitempty"`
 	// Usage is set on the result: the turn's token counts.
 	Usage *Usage `json:"usage,omitempty"`
 	// Event is an event line's conversation event, opaque to the adapter.

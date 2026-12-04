@@ -764,3 +764,34 @@ func TestAWaitCanceledResultScrubsWithTheRunsSeenValues(t *testing.T) {
 		t.Fatalf("no published event names the stopped card; %d events", len(events))
 	}
 }
+
+// On an eval install (Config.InjectRoute) a card stop on an inject
+// conversation names that conversation to session-kv, as the bridge records
+// a route for it: session-kv seeds the stop with the conversation's cards
+// that have no session by it. Without the flag it names none, as for any
+// conversation the notify route doesn't serve.
+func TestCardStop_NamesTheInjectConversationOnlyWhenArmed(t *testing.T) {
+	for _, armed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("armed=%v", armed), func(t *testing.T) {
+			_, url := startServer(t)
+			store := newStopStore(t, http.StatusOK, stopAnswer)
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) {
+				withStore(store)(c)
+				c.InjectRoute = armed
+			})
+			c := gatewayClient(t, url)
+
+			submitCardStop(t, c, "task-stop", "ctx-stop", "inject:eval-1", nil)
+			waitTerminal(t, c, "task-stop")
+			want := ""
+			if armed {
+				want = "inject:eval-1"
+			}
+			posts := store.seen()
+			if len(posts) != 1 || posts[0].body.Conversation != want {
+				t.Fatalf("session-kv requests = %+v, want one naming conversation %q", posts, want)
+			}
+		})
+	}
+}

@@ -136,6 +136,16 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 	if err != nil {
 		return fmt.Errorf("tool policy: %w", err)
 	}
+	if env.MaxTurns < 0 {
+		return fmt.Errorf("max_turns %d is negative", env.MaxTurns)
+	}
+	if env.MaxTurns > 0 {
+		capPlugin, err := turnCapPlugin(env.MaxTurns)
+		if err != nil {
+			return fmt.Errorf("turn cap: %w", err)
+		}
+		plugins = append(plugins, capPlugin)
+	}
 	gate := permissions.New(permOpts)
 	reg, err := tools.Build(&config.Config{}, gate, "", builtins)
 	if err != nil {
