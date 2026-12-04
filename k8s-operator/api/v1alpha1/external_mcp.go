@@ -19,7 +19,6 @@ package v1alpha1
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -108,22 +107,14 @@ func ExternalMCPServerSites(name string) []string {
 // that the operator writes for its own workloads, for a PlatformAgent of any
 // name: a Secret with a bus credential (a name and one of the endings of
 // A2ACredentialSecretNames), a Secret with a caller key of the inference
-// gateway (<name>-inference-key-<class>), or the caller-key map. An external
-// MCP server's credentialsRef may not name one: the operator would mount one
-// of its keys into the credential broker's pod. The rule reads the form of the
+// gateway (<name>-inference-key-<class>), or the caller-key map. It is the one
+// name rule of the PlatformAgent refusals: an external MCP server's
+// credentialsRef may not name such a Secret, and a volume of spec.deployment
+// may not mount one (BusCredentialRoutes). The rule reads the form of the
 // name and no agent's name, so a Secret of an administrator's own that has
 // such a name is refused too.
 func IsOperatorCredentialSecretName(name string) bool {
-	if name == InferenceCallerKeysSecretName {
-		return true
-	}
-	for _, ending := range A2ACredentialSecretNames("") {
-		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
-			return true
-		}
-	}
-	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
-	return found && agent != "" && class != ""
+	return IsA2ACredentialSecretName(name) || IsInferenceKeySecretName(name)
 }
 
 // ValidExternalMCPServers returns the items the operator hands to the broker:
