@@ -2765,6 +2765,316 @@ def vote_manifest(
     return manifest
 
 
+# ---------------------------------------------------------------------------
+# Profile work (#5620): one child per cluster, the vote in the parent
+# ---------------------------------------------------------------------------
+#
+# On the fleet-audit profile no task reads the whole fleet. Each `cluster`
+# child reads its own cluster and prints one record (`--cluster-record`); the
+# parent, which reaches no cluster, votes over its children's records
+# (`--vote-records`). A record travels in the child's result text, which a
+# model relays and the gateway cuts at 64 KiB, so it carries only the fields
+# the vote reads (`project_cluster`) and a digest of itself: a record a model
+# paraphrased or cut short fails its digest and is reported by cluster as a
+# coverage gap, never voted on.
+
+CLUSTER_RECORD_KIND = "fleet-drift-cluster-record"
+CLUSTER_RECORD_VERSION = 1
+# The line a record is printed on starts with this, so a parent finds it in a
+# child's result whatever prose surrounds it.
+CLUSTER_RECORD_PREFIX = "FLEET_DRIFT_RECORD "
+# A record names its cluster as `<project>/<location>/<cluster>`, the qualified
+# target `qualify_targets` gives it.
+RECORD_TARGET = re.compile(r"\A(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
+# The manifest row standing for records too damaged to name their cluster.
+# Uppercase, so no project id collides with it (as UNENUMERATED_PROJECTS).
+UNREADABLE_RECORDS_TARGET = PROJECT_TARGET_PREFIX + "UNREADABLE_RECORDS"
+# The Cluster fields the vote, the cohort keys, eligibility and the
+# cohort-independent checks read, each kept whole, plus the collector's own
+# `_project` (the parent's vote qualifies each target again). test_fleet_drift holds that a vote over records
+# projected to these equals the vote over the full listing, so a facet that
+# reads a field missing here fails there.
+RECORD_CLUSTER_FIELDS = (
+    "name", "location", "zone", "status", "createTime", "autopilot",
+    "releaseChannel", "shieldedNodes", "binaryAuthorization", "autoscaling",
+    "networkConfig", "networkPolicy", "privateClusterConfig",
+    "controlPlaneEndpointsConfig", "masterAuthorizedNetworksConfig",
+    "loggingConfig", "monitoringConfig", "databaseEncryption", "resourceLabels",
+    "_project",
+)
+RECORD_ADDON_FIELDS = ("configConnectorConfig",)
+RECORD_POOL_FIELDS = ("name", "autoscaling")
+RECORD_POOL_CONFIG_FIELDS = (
+    "imageType", "diskType", "diskSizeGb", "kubeletConfig", "shieldedInstanceConfig", "taints",
+)
+# The Config Connector read's fields on a manifest entry, carried from a
+# child's own read to the parent's entry for the same cluster.
+RECORD_KCC_FIELDS = (kcc_health.UNREADY_FIELD, kcc_health.UNREAD_FIELD, kcc_health.KINDS_READ_FIELD)
+# The keys a record holds, besides its digest.
+RECORD_KEYS = frozenset({
+    "kind", "version", "checks_revision", "target", "project", "clusters", "command",
+    "error", "cohort_independent", "config_connector", "config_connector_read",
+})
+
+
+def project_cluster(c: dict) -> dict:
+    """The fields of one listed cluster that the vote reads (RECORD_*_FIELDS)."""
+    out = {k: c[k] for k in RECORD_CLUSTER_FIELDS if k in c}
+    addons = c.get("addonsConfig")
+    if isinstance(addons, dict):
+        kept = {k: addons[k] for k in RECORD_ADDON_FIELDS if k in addons}
+        if kept:
+            out["addonsConfig"] = kept
+    pools = c.get("nodePools")
+    if isinstance(pools, list):
+        out["nodePools"] = [_project_pool(p) for p in pools if isinstance(p, dict)]
+    return out
+
+
+def _project_pool(p: dict) -> dict:
+    out = {k: p[k] for k in RECORD_POOL_FIELDS if k in p}
+    config = p.get("config")
+    if isinstance(config, dict):
+        out["config"] = {k: config[k] for k in RECORD_POOL_CONFIG_FIELDS if k in config}
+    return out
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def record_digest(body: dict) -> str:
+    """sha256 of a record's canonical JSON, its digest left out."""
+    return hashlib.sha256(_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def _key_text(key: tuple) -> str:
+    return _canonical(list(key))
+
+
+def cluster_record(
+    project: str,
+    location: str,
+    cluster: str,
+    *,
+    run: RunFn = default_run,
+    now: datetime | None = None,
+    kubeconfigs: dict[str, Path] | None = None,
+) -> tuple[dict, list[dict]]:
+    """One cluster's record, for a parent to vote on, and the cluster as listed.
+
+    A `cluster` child's broker holds `clusters list` to the child's own
+    cluster; the record keeps only the named one either way. The
+    cohort-independent §4.17 check runs here, on this cluster alone, and its
+    result rides in the record. The digest is added by `seal_record` once the
+    Config Connector read (if any) is in."""
+    now = now or datetime.now(timezone.utc)
+    target = QUALIFIED_TARGET_SEPARATOR.join((project, location, cluster))
+    clusters: list[dict] = []
+    command: dict | None = None
+    discovery = discover_fleet(project, run=run)
+    if discovery.error:
+        error: str | None = discovery.error
+    else:
+        listed, command, listing_error = collect_project(project, run=run, now=now)
+        clusters = [
+            c for c in listed
+            if c.get("name") == cluster and (c.get("location") or c.get("zone") or "") == location
+        ]
+        # An incomplete listing that still returned this cluster has lost
+        # nothing this record speaks for.
+        error = None if clusters else (
+            listing_error or f"`clusters list --project {project}` did not return {location}/{cluster}"
+        )
+    qualify_targets(clusters)
+    cohort_independent = kubelet_cfs_quota_candidates(
+        clusters,
+        command_by_project={project: command} if command else {},
+        run=run,
+        max_workers=1,
+        kubeconfigs=kubeconfigs,
+    )
+    body = {
+        "kind": CLUSTER_RECORD_KIND,
+        "version": CLUSTER_RECORD_VERSION,
+        "checks_revision": CHECKS_REVISION,
+        "target": target,
+        "project": project,
+        "clusters": [project_cluster(c) for c in clusters],
+        "command": command if clusters else None,
+        "error": error[:ERROR_EXCERPT_CHARS] if error else None,
+        "cohort_independent": [{_key_text(k): v for k, v in part.items()} for part in cohort_independent],
+        "config_connector": {},
+        "config_connector_read": False,
+    }
+    return body, clusters
+
+
+def seal_record(body: dict) -> str:
+    """The record's line: the prefix, then its canonical JSON with its digest."""
+    sealed = dict(body)
+    sealed["digest"] = record_digest(body)
+    return CLUSTER_RECORD_PREFIX + _canonical(sealed)
+
+
+def parse_record(text: str) -> tuple[dict | None, str, str]:
+    """A record line's body, the target it claims, and why it was refused.
+
+    The body is None when the record is refused; the claimed target is "" when
+    even that can't be read. Nothing in a refused record is voted on."""
+    try:
+        body = json.loads(text)
+    except ValueError:
+        return None, "", "the record is not JSON"
+    if not isinstance(body, dict):
+        return None, "", "the record is not a JSON object"
+    claimed = body.get("target") if isinstance(body.get("target"), str) and RECORD_TARGET.match(body.get("target")) else ""
+    if body.get("kind") != CLUSTER_RECORD_KIND or body.get("version") != CLUSTER_RECORD_VERSION:
+        return None, claimed, "the record is not a version-1 fleet-drift cluster record"
+    if set(body) != RECORD_KEYS | {"digest"}:
+        return None, claimed, "the record's keys are not a cluster record's"
+    if body.get("digest") != record_digest(body):
+        return None, claimed, "the record failed its digest check (changed or cut short on the way)"
+    if body["checks_revision"] != CHECKS_REVISION:
+        return None, claimed, f"the record was collected by collector revision {str(body['checks_revision'])[:REVISION_DIGEST_CHARS]}, not this one"
+    problem = _record_shape_problem(body, claimed)
+    if problem:
+        return None, claimed, problem
+    return body, claimed, ""
+
+
+def _record_shape_problem(body: dict, claimed: str) -> str:
+    if not claimed:
+        return "the record names no cluster"
+    project, location, name = claimed.split(QUALIFIED_TARGET_SEPARATOR)
+    if body["project"] != project:
+        return "the record's project is not its target's"
+    clusters = body["clusters"]
+    if not isinstance(clusters, list) or len(clusters) > 1 or not all(isinstance(c, dict) for c in clusters):
+        return "the record holds more than its one cluster"
+    for c in clusters:
+        if (c.get("name"), c.get("location") or c.get("zone"), c.get("_project")) != (name, location, project):
+            return "the record's cluster is not its target"
+        if set(c) - {*RECORD_CLUSTER_FIELDS, "addonsConfig", "nodePools"}:
+            return "the record's cluster carries fields a record doesn't"
+    if clusters and not (isinstance(body["command"], dict) and isinstance(body["command"].get("command"), str)):
+        return "the record's cluster has no listing command"
+    if body["error"] is not None and not isinstance(body["error"], str):
+        return "the record's error is not text"
+    parts = body["cohort_independent"]
+    if not isinstance(parts, list) or len(parts) != 5 or not all(isinstance(p, dict) for p in parts):
+        return "the record's cohort-independent result is not five maps"
+    for part in parts:
+        for key in part:
+            try:
+                decoded = json.loads(key)
+            except ValueError:
+                return "the record's cohort-independent result is keyed by something other than a cluster"
+            if decoded != [project, location, name]:
+                return "the record's cohort-independent result names another cluster"
+    if not isinstance(body["config_connector"], dict) or set(body["config_connector"]) - {claimed}:
+        return "the record's Config Connector read names another cluster"
+    for fields in body["config_connector"].values():
+        if not isinstance(fields, dict) or set(fields) - set(RECORD_KCC_FIELDS):
+            return "the record's Config Connector read carries fields a record doesn't"
+    return ""
+
+
+def record_lines(text: str) -> list[str]:
+    """Each record's JSON in a child's result, found by its prefix."""
+    out = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(CLUSTER_RECORD_PREFIX):
+            out.append(stripped[len(CLUSTER_RECORD_PREFIX):])
+    return out
+
+
+def _gate_failed_cluster(target: str, error: str) -> dict:
+    project, location, _ = target.split(QUALIFIED_TARGET_SEPARATOR)
+    return {"name": target, "project": project, "location": location, "outcome": OUTCOME_GATE_FAILED, "error": error[:ERROR_EXCERPT_CHARS]}
+
+
+def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | None = None) -> dict:
+    """The manifest a parent writes from its children's records.
+
+    It reads nothing itself. A refused record, a child that sent none
+    (`expected` names the clusters the parent delegated), and a record whose
+    child could not read its cluster each become a `gate-failed` row named for
+    that cluster, which the document must account for as a coverage gap."""
+    now = now or datetime.now(timezone.utc)
+    started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
+    good: dict[str, dict] = {}
+    refused: dict[str, str] = {}
+    unreadable: list[str] = []
+    for text in texts:
+        for line in record_lines(text):
+            body, claimed, reason = parse_record(line)
+            if body is None:
+                if claimed:
+                    refused.setdefault(claimed, reason)
+                else:
+                    unreadable.append(reason)
+                continue
+            earlier = good.get(claimed)
+            if earlier is not None and earlier["digest"] != body["digest"]:
+                refused[claimed] = "two different records name this cluster"
+                continue
+            good[claimed] = body
+    for target in refused:
+        good.pop(target, None)
+
+    all_clusters: list[dict] = []
+    command_by_target: dict[str, dict] = {}
+    merged: list[dict] = [{}, {}, {}, {}, {}]
+    for target, body in sorted(good.items()):
+        if not body["clusters"]:
+            refused[target] = body["error"] or "the child's record holds no cluster"
+            continue
+        for c in body["clusters"]:
+            all_clusters.append(json.loads(_canonical(c)))
+            command_by_target[target] = body["command"]
+        for into, part in zip(merged, body["cohort_independent"]):
+            into.update({tuple(json.loads(k)): v for k, v in part.items()})
+    missing = [t for t in expected if t not in good and t not in refused]
+    for target in missing:
+        refused[target] = "the child's result carried no record"
+
+    projects = sorted({body["project"] for body in good.values()} | {t.split(QUALIFIED_TARGET_SEPARATOR)[0] for t in refused})
+    error = None
+    if not all_clusters:
+        error = (
+            f"no cluster could be read: {len(refused) + len(unreadable)} child record(s) were refused or missing"
+            if refused or unreadable else "no child record to vote on"
+        )
+    manifest = vote_manifest(
+        all_clusters,
+        command_for=lambda c: command_by_target.get(target_name(c)),
+        failed_projects={},
+        discovery=Discovery(projects, error, None),
+        cohort_independent=lambda _clusters: tuple(merged),
+        now=now,
+        started_at=started_at,
+    )
+    by_name = {entry["name"]: entry for entry in manifest["clusters"]}
+    for body in good.values():
+        for name, fields in body["config_connector"].items():
+            if name in by_name:
+                by_name[name].update(fields)
+    reasons = [body["config_connector_read"] for body in good.values() if body["config_connector_read"]]
+    manifest[kcc_health.READ_STAMP_FIELD] = reasons[0] if reasons else False
+    manifest["clusters"] += [_gate_failed_cluster(t, refused[t]) for t in sorted(refused) if RECORD_TARGET.match(t)]
+    if unreadable:
+        manifest["clusters"].append({
+            "name": UNREADABLE_RECORDS_TARGET,
+            "project": "",
+            "location": "global",
+            "outcome": OUTCOME_GATE_FAILED,
+            "error": f"{len(unreadable)} child record(s) could not be read: {unreadable[0]}"[:ERROR_EXCERPT_CHARS],
+        })
+    return manifest
+
+
 def candidate_summary(manifest: dict) -> list[str]:
     """The closing stderr lines: how many candidates this run produced, and where.
 
@@ -2822,8 +3132,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", help="single project to audit (on an install with a declared scope, one the fleet_scope tool lists, passed with its collector_args); omit to sweep --scope-projects when given, else run §1's project discovery")
     fleet_scope_args.add_scope_arguments(parser)
     kcc_health.add_flag(parser)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cluster-record", action="store_true", help="profile work: read the one cluster --project, --location and --cluster name and print its record for the parent's vote, instead of a manifest")
+    mode.add_argument("--vote-records", nargs="+", metavar="FILE", help="profile work: read no cluster; vote over the records in these files (each a child's result) and print the manifest")
+    parser.add_argument("--location", help="with --cluster-record: the cluster's location")
+    parser.add_argument("--cluster", help="with --cluster-record: the cluster's name")
+    parser.add_argument("--expect", action="append", default=[], metavar="PROJECT/LOCATION/CLUSTER", help="with --vote-records: a cluster the parent delegated; one with no record is a coverage gap")
     args = parser.parse_args(argv)
+    if args.cluster_record and not (args.project and args.location and args.cluster):
+        parser.error("--cluster-record needs --project, --location and --cluster")
+    if (args.location or args.cluster) and not args.cluster_record:
+        parser.error("--location and --cluster go with --cluster-record")
+    if args.expect and not args.vote_records:
+        parser.error("--expect goes with --vote-records")
+    if args.vote_records:
+        texts = []
+        for path in args.vote_records:
+            try:
+                texts.append(Path(path).read_text(errors="replace"))
+            except OSError as exc:
+                log(f"WARNING: {path}: {exc}")
+                texts.append("")
+        manifest = vote_records(texts, expected=args.expect)
+        print(json.dumps(manifest, indent=2))
+        if manifest.get("error"):
+            log(f"WARNING: {manifest['error']}")
+            return 1
+        for line in candidate_summary(manifest):
+            log(line)
+        return 0
     declared_scope.set(args.scope_projects, args.scope_unread, args.scope_exclude_clusters)
+    if args.cluster_record:
+        return _print_cluster_record(args)
     # The Config Connector reads below end inside a budget measured from here.
     started = time.monotonic()
     fetched_kubeconfigs: dict[str, Path] = {}
@@ -2863,6 +3203,45 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for line in candidate_summary(manifest):
         log(line)
+    return 0
+
+
+def _print_cluster_record(args: argparse.Namespace) -> int:
+    """`--cluster-record`: one cluster's record, with its own Config Connector
+    read when the manifest's would have made one."""
+    started = time.monotonic()
+    kubeconfigs: dict[str, Path] = {}
+    # default_run read here, not bound at definition, so a test's patch holds.
+    body, clusters = cluster_record(args.project, args.location, args.cluster, run=default_run, kubeconfigs=kubeconfigs)
+    reason = kcc_health.read_reason(args.config_connector, AUDIT_ID)
+    body["config_connector_read"] = reason
+    if reason and clusters:
+        # The read the sweep makes after its vote, here on this one cluster:
+        # a one-cluster manifest carries the entry fields it reads.
+        one = vote_manifest(
+            [json.loads(_canonical(c)) for c in clusters],
+            command_for=lambda _c: body["command"],
+            failed_projects={},
+            discovery=Discovery([args.project], None, None),
+            cohort_independent=lambda _clusters: ({}, {}, {}, {}, {}),
+            now=datetime.now(timezone.utc),
+            started_at=time.strftime(TIMESTAMP_FORMAT, time.gmtime()),
+        )
+        kcc_health.annotate_manifest(
+            one,
+            deadline=kcc_health.run_deadline(started),
+            mapper=map,
+            kubeconfig_for=(lambda entry: kubeconfigs.get(str(entry.get("name") or ""))) if kubeconfigs else None,
+            kinds=kcc_health.CONTAINER_KINDS,
+        )
+        for entry in one["clusters"]:
+            fields = {k: entry[k] for k in RECORD_KCC_FIELDS if k in entry}
+            if fields:
+                body["config_connector"][entry["name"]] = fields
+    print(seal_record(body))
+    if body["error"]:
+        log(f"WARNING: {body['error']}")
+        return 1
     return 0
 
 

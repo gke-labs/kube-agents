@@ -3693,3 +3693,248 @@ class KubeletCpuCfsQuotaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterRecordVoteTest(unittest.TestCase):
+    """Profile work (#5620): each `cluster` child prints its cluster's record
+    (`--cluster-record`), and the parent votes over the records
+    (`--vote-records`). The vote over projected records must be the vote over
+    the full listing, and a record a model changed on the way is a coverage
+    gap, never a vote."""
+
+    BULK = {
+        "masterAuth": {"clusterCaCertificate": "Q" * 4000},
+        "selfLink": "https://container.googleapis.com/v1/projects/x/locations/y/clusters/z",
+        "conditions": [{"code": "GCE_STOCKOUT", "message": "m" * 500}],
+        "currentMasterVersion": "1.30.5-gke.100",
+        "endpoint": "203.0.113.10",
+    }
+    POOL_BULK = {"instanceGroupUrls": ["https://www.googleapis.com/compute/v1/" + "g" * 200] * 3}
+
+    def _bulky(self, doc):
+        doc = {**copy.deepcopy(doc), **copy.deepcopy(self.BULK)}
+        for p in doc.get("nodePools") or []:
+            p.update(copy.deepcopy(self.POOL_BULK))
+            p.setdefault("config", {})["oauthScopes"] = ["https://www.googleapis.com/auth/cloud-platform"] * 5
+            p["config"]["metadata"] = {"disable-legacy-endpoints": "true"}
+        return doc
+
+    def _fleet(self):
+        prod = [cluster(f"p{i}", labels={"environment": "prod"}) for i in range(6)]
+        prod[1]["nodePools"] = [pool("default-pool", secure_boot=False)]
+        prod[2]["loggingConfig"] = {"componentConfig": {"enableComponents": ["SYSTEM_COMPONENTS"]}}
+        prod[3]["nodePools"] = [pool("default-pool"), pool("win", image="WINDOWS_LTSC_CONTAINERD")]
+        prod[4]["nodePools"] = [pool("default-pool", taints=[{"key": "dedicated", "value": "x", "effect": "NO_SCHEDULE"}])]
+        prod[5]["nodePools"] = [pool("default-pool", kubelet={"cpuCfsQuota": False, "cpuManagerPolicy": "static"})]
+        prod[5]["masterAuthorizedNetworksConfig"] = {"enabled": False}
+        staging = [
+            cluster("s0", labels={"environment": "staging"}),
+            cluster("s1", labels={"environment": "staging"}, location="us-central1-a"),
+            cluster("s2", labels={"environment": "staging"}, autopilot=True),
+            cluster("s3", labels={"environment": "staging"}, status="PROVISIONING"),
+            cluster("s4", labels={"environment": "staging"}, created="2026-07-31T23:00:00Z"),
+            cluster("s5", labels={"env": "stg", "team": "core"}),
+        ]
+        # Every field a record keeps differs somewhere in this fleet, so a
+        # projection that dropped one would change the vote.
+        varied = [
+            cluster("v0", labels={"environment": "prod"}, releaseChannel={"channel": "RAPID"}, shieldedNodes={"enabled": False}),
+            cluster("v1", labels={"environment": "prod"}, binaryAuthorization={"evaluationMode": "DISABLED"},
+                    autoscaling={"enableNodeAutoprovisioning": False}, networkPolicy={"enabled": True},
+                    networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": True}),
+            cluster("v2", labels={"environment": "prod"}, networkConfig={"datapathProvider": "LEGACY_DATAPATH", "enableIntraNodeVisibility": False},
+                    databaseEncryption={"state": "DECRYPTED"},
+                    monitoringConfig={"componentConfig": {"enableComponents": []}, "managedPrometheusConfig": {"enabled": False}}),
+            cluster("v3", labels={"environment": "prod"}, nodePools=[pool("default-pool", disk_type="pd-standard", disk_gb=50)]),
+        ]
+        for name in ("v4", "v5"):
+            moved = cluster(name, labels={"environment": "prod"})
+            del moved["privateClusterConfig"], moved["masterAuthorizedNetworksConfig"]
+            moved["networkConfig"]["defaultEnablePrivateNodes"] = name == "v4"
+            moved["controlPlaneEndpointsConfig"] = {"ipEndpointsConfig": {
+                "enablePublicEndpoint": name == "v5", "authorizedNetworksConfig": {"enabled": True, "cidrBlocks": [{"cidrBlock": "10.0.0.0/8"}]}}}
+            varied.append(moved)
+        varied.append(cluster("v6", labels={"environment": "prod"}, nodePools=[pool("default-pool", image="UBUNTU_CONTAINERD")]))
+        varied.append(cluster("v7", labels={"environment": "prod"}, nodePools=[pool("default-pool", autoscaling=False), pool("b", autoscaling=False)]))
+        zonal = cluster("z0", labels={"environment": "prod"})
+        zonal["zone"] = zonal.pop("location")
+        varied.append(zonal)
+        other = [
+            cluster("p0", project="other", labels={"environment": "prod"}),
+            cluster("o1", project="other", labels={}, addonsConfig={"configConnectorConfig": {"enabled": True}}),
+            cluster("o2", project="other", labels={}, privateClusterConfig={"enablePrivateNodes": False}),
+        ]
+        return {"acme": prod + staging + varied, "other": other}
+
+    def _run(self, fleet):
+        listing = {p: json.dumps([self._bulky(c) for c in cs]) for p, cs in fleet.items()}
+        node = {"kind": "Node", "metadata": {"name": "n1", "labels": {fd.GKE_NODEPOOL_LABEL: "default-pool"}}}
+        pod = {
+            "kind": "Pod", "metadata": {"name": "a", "namespace": "payments"},
+            "spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "i", "resources": {"limits": {"cpu": "2"}}}]},
+            "status": {"phase": "Running"},
+        }
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "projects", "list"]:
+                return run_of(0, "\n".join(fleet))
+            if argv[:4] == ["gcloud", "config", "get-value", "project"]:
+                return run_of(0, next(iter(fleet)))
+            if "list" in argv and "clusters" in argv:
+                return run_of(0, listing[argv[argv.index("--project") + 1]])
+            if "get-credentials" in argv:
+                return run_of(0)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                if "/api/v1/nodes" in argv[3]:
+                    return run_of(0, json.dumps({"items": [node]}))
+                if "/api/v1/pods" in argv[3]:
+                    return run_of(0, json.dumps({"items": [pod]}))
+            return run_of(0)
+
+        return run
+
+    def _records(self, fleet, run):
+        lines = []
+        for project, clusters in fleet.items():
+            for c in clusters:
+                body, _ = fd.cluster_record(project, c.get("location") or c["zone"], c["name"], run=run, now=NOW)
+                lines.append(fd.seal_record(body))
+        return lines
+
+    @staticmethod
+    def _comparable(manifest):
+        out = {k: v for k, v in manifest.items() if k not in ("started_at", "finished_at", fd.kcc_health.READ_STAMP_FIELD)}
+        out["clusters"] = sorted(out["clusters"], key=lambda e: e["name"])
+        return out
+
+    def _both(self, fleet):
+        run = self._run(fleet)
+        with tempfile.TemporaryDirectory() as tmp:
+            import collect as collect_mod
+            with mock.patch.object(collect_mod, "KUBECONFIG_DIR", Path(tmp)):
+                direct = fd.collect_fleet(run=run, now=NOW)
+                lines = self._records(fleet, run)
+        voted = fd.vote_records(["some prose\n" + "\n".join(lines) + "\nmore prose"], now=NOW)
+        return direct, voted, lines
+
+    def test_the_vote_over_projected_records_is_the_vote_over_the_full_listing(self):
+        direct, voted, _ = self._both(self._fleet())
+        self.assertGreater(sum(len(e.get("candidates") or []) for e in direct["clusters"]), 0, "the fleet must drift for this to mean anything")
+        self.assertEqual(self._comparable(direct), self._comparable(voted))
+
+    def test_a_record_is_small_and_carries_none_of_the_listings_bulk(self):
+        _, _, lines = self._both(self._fleet())
+        for line in lines:
+            self.assertLess(len(line), 8 * 1024, line[:200])
+            for marker in ("clusterCaCertificate", "selfLink", "instanceGroupUrls", "oauthScopes", "conditions"):
+                self.assertNotIn(marker, line)
+
+    def test_each_record_is_one_line_with_the_prefix(self):
+        _, _, lines = self._both({"acme": [cluster("c0")]})
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith(fd.CLUSTER_RECORD_PREFIX))
+        self.assertNotIn("\n", lines[0])
+
+    def _one(self, name="c0"):
+        run = self._run({"acme": [cluster(name)]})
+        body, _ = fd.cluster_record("acme", "us-central1", name, run=run, now=NOW)
+        return body
+
+    def test_a_changed_record_fails_its_digest_and_is_a_gap_named_for_its_cluster(self):
+        line = fd.seal_record(self._one())
+        changed = line.replace('"REGULAR"', '"RAPID"')
+        self.assertNotEqual(line, changed)
+        manifest = fd.vote_records([changed], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+        self.assertIn("digest", manifest["clusters"][0]["error"])
+        self.assertIn("no cluster could be read", manifest["error"])
+
+    def test_a_record_cut_short_is_an_unreadable_record_row(self):
+        line = fd.seal_record(self._one())
+        manifest = fd.vote_records([line[: len(line) // 2]], now=NOW)
+        self.assertEqual([e["name"] for e in manifest["clusters"]], [fd.UNREADABLE_RECORDS_TARGET])
+        self.assertIn("1 child record(s) could not be read", manifest["clusters"][0]["error"])
+
+    def test_a_good_record_beside_a_bad_one_still_votes(self):
+        good = fd.seal_record(self._one("c0"))
+        bad = fd.seal_record(self._one("c1")).replace('"REGULAR"', '"RAPID"')
+        manifest = fd.vote_records([good, bad], now=NOW)
+        outcomes = {e["name"]: e["outcome"] for e in manifest["clusters"]}
+        self.assertEqual(outcomes, {T("c0"): "collected", T("c1"): "gate-failed"})
+        self.assertNotIn("error", manifest)
+
+    def test_a_delegated_cluster_with_no_record_is_a_gap(self):
+        manifest = fd.vote_records([fd.seal_record(self._one("c0"))], expected=[T("c0"), T("c9")], now=NOW)
+        entry = {e["name"]: e for e in manifest["clusters"]}[T("c9")]
+        self.assertEqual(entry["outcome"], "gate-failed")
+        self.assertIn("no record", entry["error"])
+
+    def _resealed(self, body):
+        return fd.seal_record(body)
+
+    def test_a_record_resealed_around_another_shape_is_refused(self):
+        # A digest proves only that the record arrived as some writer sealed
+        # it; the shape checks hold what a record may say about its cluster.
+        base = self._one()
+        cases = {
+            "two clusters": {**base, "clusters": base["clusters"] * 2},
+            "another cluster": {**base, "clusters": [{**base["clusters"][0], "name": "zz"}]},
+            "another project": {**base, "project": "other"},
+            "extra field": {**base, "clusters": [{**base["clusters"][0], "masterAuth": {}}]},
+            "another revision": {**base, "checks_revision": "0" * fd.REVISION_DIGEST_CHARS},
+            "cohort-independent result for another cluster": {
+                **base, "cohort_independent": [{json.dumps(["acme", "us-central1", "zz"]): []}, {}, {}, {}, {}],
+            },
+            "Config Connector read for another cluster": {**base, "config_connector": {T("zz"): {}}},
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                manifest = fd.vote_records([self._resealed(body)], now=NOW)
+                self.assertEqual([e["outcome"] for e in manifest["clusters"]], ["gate-failed"], manifest["clusters"])
+
+    def test_two_different_records_for_one_cluster_are_both_refused(self):
+        base = self._one()
+        other = {**base, "error": None, "config_connector_read": "flag"}
+        manifest = fd.vote_records([fd.seal_record(base), fd.seal_record(other)], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("c0"), "gate-failed")])
+
+    def test_a_child_whose_listing_lacks_its_cluster_says_so(self):
+        run = self._run({"acme": [cluster("c0")]})
+        body, clusters = fd.cluster_record("acme", "us-central1", "gone", run=run, now=NOW)
+        self.assertEqual(clusters, [])
+        self.assertIn("did not return us-central1/gone", body["error"])
+        manifest = fd.vote_records([fd.seal_record(body)], now=NOW)
+        self.assertEqual([(e["name"], e["outcome"]) for e in manifest["clusters"]], [(T("gone"), "gate-failed")])
+
+    def test_a_record_keeps_only_its_named_cluster(self):
+        # The broker holds a child's listing to its cluster; the record does
+        # not rely on that.
+        run = self._run({"acme": [cluster("c0"), cluster("c1")]})
+        body, _ = fd.cluster_record("acme", "us-central1", "c1", run=run, now=NOW)
+        self.assertEqual([c["name"] for c in body["clusters"]], ["c1"])
+
+    def test_the_cli_round_trips_a_record_through_a_file(self):
+        run = self._run({"acme": [cluster("c0"), cluster("c1")]})
+        lines = []
+        for name in ("c0", "c1"):
+            out = io.StringIO()
+            with mock.patch.object(fd, "default_run", run), mock.patch.object(fd.kcc_health, "read_reason", return_value=False), \
+                    contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main(["--cluster-record", "--project", "acme", "--location", "us-central1", "--cluster", name]), 0)
+            lines.append(out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.txt"
+            path.write_text("child 1 says:\n" + lines[0] + "child 2 says:\n" + lines[1])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(fd.main(["--vote-records", str(path), "--expect", T("c0"), "--expect", T("c1")]), 0)
+        manifest = json.loads(out.getvalue())
+        self.assertEqual(sorted(e["name"] for e in manifest["clusters"]), [T("c0"), T("c1")])
+
+    def test_the_cli_refuses_a_record_without_its_cluster(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            fd.main(["--cluster-record", "--project", "acme"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            fd.main(["--cluster", "c0"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            fd.main(["--expect", T("c0")])
