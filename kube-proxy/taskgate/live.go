@@ -23,11 +23,11 @@ import (
 
 const (
 	// IdentitiesFileEnv names a file holding the profile identity map, in IdentitiesEnv's
-	// format, which the operator mounts from a Secret of its own and rewrites when a profile
-	// is bound or unbound (#8155). Set, it is the only source of the map: IdentitiesEnv is
-	// ignored even if present, so a rollout never has two maps in play. The file is re-read
-	// when it changes, so a binding reaches the proxy without a restart; and with it set the
-	// gate is on whenever ProfileAudienceEnv is, with or without workers in the file.
+	// format, meant to be mounted from a Secret that is rewritten when a profile is bound or
+	// unbound. Set, it is the only source of the map: IdentitiesEnv is ignored even if
+	// present, so a rollout never has two maps in play. The file is re-read when it changes,
+	// so a binding reaches the proxy without a restart. With it set the gate is on, with or
+	// without workers in the file, and ProfileAudienceEnv is required.
 	IdentitiesFileEnv = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE" // #nosec G101 -- an environment variable name
 
 	// DefaultIdentitiesCheckInterval is how often the file is checked for a change.
@@ -35,8 +35,8 @@ const (
 
 	// gateInfoMetric is a gauge set to 1 for the identity map the gate runs with, labelled
 	// with its generation: the hex SHA-256 of the file's bytes as last parsed and validated,
-	// or "" before any map has loaded. The operator computes the same hash from what it
-	// wrote and holds a newly bound profile until every replica reports it.
+	// or "" before any map has loaded. A writer can compute the same hash from what it
+	// wrote and wait until every replica reports it.
 	gateInfoMetric     = "kubeagents_kube_proxy_profile_gate_info"
 	gateGenerationKey  = "generation"
 	gateReloadFailures = "kubeagents_kube_proxy_profile_gate_reload_failures_total"

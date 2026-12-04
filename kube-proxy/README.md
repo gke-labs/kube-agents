@@ -136,14 +136,14 @@ not apply to a worker: a worker limit set to `0` is no limit for workers, whatev
 
 ## Configuration
 
-The gate reads four environment variables, the ones the broker reads, in the same formats:
+The gate reads four environment variables, the ones the broker reads, in the same formats (the map can come from a file instead: [below](#the-identity-map-from-a-file)):
 
-| Variable                              | Value                                                                                                                                     |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`. |
-| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker.                                |
-| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                         |
-| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                           |
+| Variable                              | Value                                                                                                                                                                      |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CREDENTIAL_PROXY_PROFILE_IDENTITIES` | JSON object: worker ServiceAccount username (`system:serviceaccount:<namespace>:<name>`) to `{"profile": "<profile>", "tier": "<tier>"}`.                                  |
+| `CREDENTIAL_PROXY_PROFILE_AUDIENCE`   | The audience a worker's ServiceAccount token is issued for. Required when the identity map names a worker, and whenever `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` is set. |
+| `A2A_TASK_SIGNING_PUBLIC_KEYS`        | The task-signing public keys, comma separated: one, or two during a key rotation.                                                                                          |
+| `A2A_TASK_CREDENTIAL_MAX_LIFETIME`    | The longest lifetime a credential may have, as a Go duration (`6h` when unset, at most `168h`).                                                                            |
 
 The operator renders all four on `<agent>-kube-proxy` in an install with `AgentProfile` identities,
 with the values it gives the broker
@@ -171,7 +171,7 @@ identity map with no signing key starts, logs a warning once, and refuses every 
 ### The identity map from a file
 
 `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` names a file holding the identity map, in the format
-above. It lets the map change without restarting the proxy (#8155). When it is set:
+above. It lets the map change without restarting the proxy. When it is set:
 
 - The file is the only source of the map. `CREDENTIAL_PROXY_PROFILE_IDENTITIES` is not read, even if
   it is set.
@@ -201,10 +201,10 @@ above. It lets the map change without restarting the proxy (#8155). When it is s
 A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of two
 reasons in `rejection_reason`, and the cause in `error`:
 
-| Reason                   | Cause                                                                                                                       |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| `caller.task-credential` | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster. |
-| `caller.task-target`     | A valid credential for this caller that names a different cluster from the one the request addresses.                       |
+| Reason                   | Cause                                                                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `caller.task-credential` | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster; or a former worker a reload of the identity file took out of the map. |
+| `caller.task-target`     | A valid credential for this caller that names a different cluster from the one the request addresses.                                                                                             |
 
 The credential is never logged. An admitted request logs `task credential admitted` at `INFO` with
 the task id and the credential's `jti`.
