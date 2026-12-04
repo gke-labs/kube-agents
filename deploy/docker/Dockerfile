@@ -195,6 +195,25 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # through ld.so.conf.d. When moving DEBIAN_SNAPSHOT, read the list of upgraded
 # packages in the build log. The logs and caches the upgrade writes are
 # removed so that they do not reach the copy.
+#
+# The same RUN purges what Hermes installs and nothing here runs. ffmpeg is
+# for voice: text-to-speech delivery, transcription of an inbound voice note,
+# and the Discord, Telegram, Signal, WhatsApp, Matrix, Feishu and QQ adapters.
+# Every profile disables the tts toolset, no install configures those
+# adapters, and each caller looks for the binary first and goes without it.
+# The compiler set (gcc, g++, make, cmake, the Python, libffi and libolm
+# headers) is there to build a wheel that has no binary for the platform.
+# Every wheel this file installs has one, and the purge is before those
+# installs, so a package that starts to need a compiler fails the build here
+# instead of at run time; at run time Hermes installs nothing, since the image
+# sets HERMES_DISABLE_LAZY_INSTALLS and the operator pins
+# security.allow_lazy_installs to false, and the model's shell is the sandbox
+# image, not this one. The purge takes their dependencies with it, the kernel
+# headers (linux-libc-dev) among them, which carry most of the image's known
+# vulnerabilities and are read only by a compiler. libolm3 stays, marked
+# manual, because the venv's python-olm loads it. The loops fail the build if
+# a named package survives or if the purge takes one the image needs, and the
+# ldd pass fails it if a library the venv, node or uv loads went with them.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 RUN set -eu; \
@@ -205,7 +224,21 @@ RUN set -eu; \
     apt-get upgrade -y --no-install-recommends; \
     test -z "$(apt-mark showhold)"; \
     test "$(apt-get -s upgrade | grep -c '^Inst')" -eq 0; \
-    /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
+    apt-mark manual libolm3 >/dev/null; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
+        echo "still installed after the purge: ${package}" >&2; exit 1; \
+      fi; \
+    done; \
+    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+      dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
+        || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
+    done; \
+    unresolved="$(find /opt/hermes/.venv /usr/local/bin /usr/local/lib -maxdepth 8 -type f \( -name '*.so' -o -name '*.so.*' -o -name node -o -name uv -o -name uvx \) -not -path '*/node_modules/*' -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)"; \
+    test -z "${unresolved}" || { echo "a shared library is missing after the purge: ${unresolved}" >&2; exit 1; }; \
+    node --version >/dev/null; \
+    /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib, olm; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
 
 FROM hermes-upstream AS hermes-pruned
