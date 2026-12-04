@@ -429,3 +429,24 @@ def test_no_token_is_infrastructure(door_ask, monkeypatch):
 def test_a_malformed_door_directive_is_an_error_not_a_send(door_ask):
     got, door = door_ask([_ended()], prompt=f"{D} caller=a b]\nask")
     assert got.errors and not door.sends
+
+
+@pytest.mark.parametrize("check", [
+    {"required_addressees": ["platform"]},  # a listed caller's case
+    {"max_children": 0},  # an unlisted caller's case
+    {"forbidden_addressees": [".+"]},
+])
+def test_a_door_ask_on_a_gateway_that_shows_no_chain_errors_delegated_to_never_pass_or_fail(door_ask, check):
+    """Before the gateway shows the chain on a door task, a door case's
+    delegated_to is an error (unknown), never a false green or a false red."""
+    from kube_agents_bench import transcript
+    from kube_agents_bench.verifiers import DelegatedToVerifier
+
+    got, _ = door_ask([_ended(chain=None)])
+    assert not got.errors
+    transcript.set(
+        got.output, got.trajectory,
+        child_addressees=got.metadata.get("child_addressees"), child_count=got.metadata.get("child_count"),
+    )
+    res = DelegatedToVerifier(type="delegated_to", **check).verify(5.0)
+    assert res.status == "error" and not res.success, res.reason
