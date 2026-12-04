@@ -33,8 +33,9 @@
 #      binding the operator renders has one of these shapes; a binding to `view`, `edit`, `admin`
 #      or another built-in role is refused whatever it is named.
 #   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
-#   5. A created or updated ClusterRole has no aggregationRule, and no label outside the
-#      `app.kubernetes.io/` and `kubeagents.x-k8s.io/` keys the operator sets. An aggregating role
+#   5. A created or updated ClusterRole has no aggregationRule, and no label but the ones the
+#      operator sets: `app.kubernetes.io/name`, `instance` and `managed-by` (check 1 pins its value),
+#      `app.kubernetes.io/part-of` as `kube-agents` or `a2a-next`, and `kubeagents.x-k8s.io/` keys. An aggregating role
 #      selects its sources by label (`rbac.authorization.k8s.io/aggregate-to-*` for `view`, `edit`
 #      and `admin`, or any label a custom aggregating role names), so another label could merge the
 #      operator's rules into a role it does not manage, and an aggregationRule could pull another
@@ -108,7 +109,10 @@ spec:
         request.operation == 'DELETE' || request.resource.resource != 'clusterroles' ||
         (!has(object.aggregationRule) &&
           (!has(object.metadata.labels) ||
-            object.metadata.labels.all(k, k.startsWith('app.kubernetes.io/') || k.startsWith('kubeagents.x-k8s.io/'))))
+            object.metadata.labels.all(k,
+              k in ['app.kubernetes.io/name', 'app.kubernetes.io/instance', 'app.kubernetes.io/managed-by'] ||
+              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] in ['kube-agents', 'a2a-next']) ||
+              k.startsWith('kubeagents.x-k8s.io/'))))
       message: "a ClusterRole the operator writes may not aggregate, or carry a label another role could aggregate it by"
       reason: Forbidden
 ---

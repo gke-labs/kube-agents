@@ -234,6 +234,11 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
 			}))
 		},
+		"a ClusterRole carrying another app.kubernetes.io label": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"app.kubernetes.io/component": "aggregate-me"}
+			return r.applyManaged(ctx, agent, role)
+		},
 		"a ClusterRole carrying a custom aggregation label": func() error {
 			role := buildCredentialBrokerTokenReviewRole(agent)
 			role.Labels = map[string]string{"example.com/aggregate-to-ops": "true"}

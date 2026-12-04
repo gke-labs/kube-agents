@@ -1522,7 +1522,7 @@ delete one only if it was already the operator's: a `kubeagents:` name, or that
 label. A binding it writes may refer only to its own role of the same name (a Role,
 or a `kubeagents:` ClusterRole) or to `system:auth-delegator`, and may name
 ServiceAccounts only. A ClusterRole it writes may not aggregate, or carry a
-label outside the `app.kubernetes.io/` and `kubeagents.x-k8s.io/` keys. The operator holds no
+label but the operator's own. The operator holds no
 write access to admission policies, so it can't change this one. On Kubernetes
 1.29, or with `admissionPolicy.enabled=false`, the chart renders no policy and
 its notes warn that only the API server's escalation check bounds the
