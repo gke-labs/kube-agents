@@ -22,6 +22,9 @@ const (
 	// primer, so one giant artifact cannot crowd every other task out of a
 	// fresh pod's first input.
 	primerTaskResultCap = 2000
+	// primerCheckpointLabel heads a conversation's checkpoint in the
+	// primer (primerFromCheckpoint).
+	primerCheckpointLabel = "Your own summary of this conversation before the turns below"
 )
 
 // noFirstEventNotice is what the reap scan posts, once per task, when a
@@ -356,15 +359,17 @@ func (g *Gateway) requesterExpired(rec *SessionRecord, now time.Time) bool {
 // that is the opening turn's, so the set's AskTTL clock starts there. The
 // pod reads what they said, so a
 // delegation from it is checked against them too (seedSessionAuthors, in
-// ensureSessionPod), exactly as a wake carries its parent's set. Task-stream retention bounds how far back this
-// reaches, deliberately: a three-day-silent thread restarting with fresh
-// context beats a bot that suddenly remembers June. Session files are cache;
-// the stream is the record.
+// ensureSessionPod), exactly as a wake carries its parent's set. Without a
+// checkpoint, task-stream retention bounds how far back this reaches. Session
+// files are cache; the stream is the record.
 //
 // When the conversation has a checkpoint the primer may replay
 // (rehydrationCheckpoint), it stands in for the turns before its Through
 // task: the primer is the summary plus the turns from Through on, and the
-// people are the checkpoint's authors plus those turns'.
+// people are the checkpoint's authors plus those turns'. A checkpoint lives
+// until its record is deleted at SessionTTL, so it reaches back past both
+// the stream's retention and AskTTL; its authors' hashed ids live with it
+// (checkpointAuthorsLive).
 func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord, current string) (primer string, authors []TaskRequester, unknown bool, since time.Time) {
 	// A checkpoint stands in for the turns before its Through task, which
 	// the loop then skips; the turns from Through on are replayed verbatim.
@@ -451,9 +456,9 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 	switch {
 	case cp != nil:
 		primer, kept = primerFromCheckpoint(cp.Text, turns)
-		// The checkpoint's people join with no age of their own: their
-		// copy in the live set is new, so the ask bound counts it from now
-		// (checkpointAuthorsLive says why).
+		// The checkpoint's people join with no age of their own; the set
+		// ages from the turns replayed beside them (checkpointAuthorsLive
+		// says why).
 		authors = append(authors, cp.Authors...)
 		unknown = cp.AuthorsUnknown
 	case len(turns) == 0:
@@ -525,9 +530,6 @@ func primerFromTurns(turns []string) (string, []int) {
 	return joinPrimerTurns(turns, kept, gap), kept
 }
 
-// primerCheckpointLabel heads the checkpoint's block in the primer.
-const primerCheckpointLabel = "Your own summary of this conversation before the turns below"
-
 // primerFromCheckpoint is the primer when the conversation has a
 // checkpoint: the summary, then the newest of the turns after it that fit
 // beside it, dropping whole turns from the oldest end, with primerOmitted
@@ -577,7 +579,7 @@ func (g *Gateway) rehydrationCheckpoint(ctx context.Context, rec *SessionRecord)
 		return nil, 0
 	}
 	from, ok := cp.applies(rec)
-	if !ok || !checkpointAuthorsLive(cp) {
+	if !ok {
 		return nil, 0
 	}
 	return cp, from

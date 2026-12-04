@@ -91,11 +91,12 @@ const (
 	// ArtifactContextCheckpoint is a session's summary of its conversation
 	// so far, for the gateway to replay to the next incarnation after a
 	// reap: one data part, ContextCheckpointPart, published before the
-	// terminal like usage. It is the gateway's alone. No renderer, door or
-	// tasks/get view selects it, because each picks the artifacts it shows
-	// by name, so a summary of the whole conversation never reaches anyone's
-	// view. A reader tolerates its absence, and a malformed one is ignored,
-	// never failing the turn.
+	// terminal like usage. It is the gateway's alone. No chat surface, door
+	// or tasks/get view selects it, because each picks the artifacts it
+	// shows by name, so it's never rendered or returned to a caller. Like
+	// every artifact it sits on the TASKS stream beside the turn's answer,
+	// readable by the principals that read the answer. A reader tolerates
+	// its absence, and a malformed one is ignored, never failing the turn.
 	ArtifactContextCheckpoint = "context-checkpoint"
 )
 

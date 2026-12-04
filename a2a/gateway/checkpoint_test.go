@@ -82,22 +82,6 @@ func TestTheRehydrationPrimerReplaysTheCheckpointAndTheTurnsAfterIt(t *testing.T
 	}
 }
 
-// A checkpoint whose set didn't list everyone passes the mark on, so the
-// next pod's delegations fail closed as the writing incarnation's did.
-func TestACheckpointMarkedUnknownMarksThePrimersPeople(t *testing.T) {
-	t.Parallel()
-	r := startRig(t)
-	ctx := context.Background()
-	rec, cp := checkpointConversation("discord:g1/cp-unknown")
-	cp.AuthorsUnknown = true
-	if err := r.g.reg.PutCheckpoint(ctx, cp); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, unknown, _ := r.g.buildRehydrationPrimer(ctx, rec, ""); !unknown {
-		t.Error("the checkpoint's unknown mark was dropped")
-	}
-}
-
 // Every way a checkpoint may not stand in for its turns sends the primer down
 // the transcript path, unchanged: the opening turn is back.
 func TestACheckpointThatDoesNotApplyLeavesTheTranscriptPrimer(t *testing.T) {
@@ -108,6 +92,8 @@ func TestACheckpointThatDoesNotApplyLeavesTheTranscriptPrimer(t *testing.T) {
 		"another conversation under the key": func(cp *ContextCheckpoint) { cp.ContextID = "ctx-older" },
 		"its task no longer in the history":  func(cp *ContextCheckpoint) { cp.Through = "task-trimmed" },
 		"no author set":                      func(cp *ContextCheckpoint) { cp.Authors = nil },
+		"an author set marked unknown":       func(cp *ContextCheckpoint) { cp.AuthorsUnknown = true },
+		"no task named":                      func(cp *ContextCheckpoint) { cp.Through = "" },
 		"text over the cap":                  func(cp *ContextCheckpoint) { cp.Text = strings.Repeat("x", lib.ContextCheckpointTextCap+1) },
 		"empty text":                         func(cp *ContextCheckpoint) { cp.Text = " " },
 	}
@@ -203,6 +189,88 @@ func TestTheTurnsAfterACheckpointKeepTheNewestWithinTheCap(t *testing.T) {
 	small, smallKept := primerFromCheckpoint("short", turns[:2])
 	if strings.Contains(small, primerOmitted) || len(smallKept) != 2 {
 		t.Error("turns that fit beside the summary were dropped or marked")
+	}
+}
+
+// A turn after the checkpoint dropped to fit is text the pod never reads,
+// so its person isn't counted; the kept turns' people and the checkpoint's
+// are.
+func TestThePrimerCountsOnlyTheTurnsItKeepsBesideACheckpoint(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	rec, cp := checkpointConversation("discord:g1/cp-kept-people")
+	cp.Text = strings.Repeat("s", lib.ContextCheckpointTextCap)
+	for i := 0; i < 8; i++ {
+		who := TaskRequester{Backend: "slack", Subject: "tail-" + string(rune('a'+i))}
+		rec.Tasks = append(rec.Tasks, TaskRef{ID: "task-tail-" + string(rune('a'+i)), Addressee: "platform", Request: strings.Repeat("x", 1000), Requester: &who})
+	}
+	if err := r.g.reg.PutCheckpoint(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	primer, authors, _, _ := r.g.buildRehydrationPrimer(ctx, rec, "")
+	if !strings.Contains(primer, primerOmitted) {
+		t.Fatal("fixture assumption broken: every turn after the checkpoint fit")
+	}
+	has := func(subject string) bool {
+		for _, a := range authors {
+			if a.Subject == subject {
+				return true
+			}
+		}
+		return false
+	}
+	if has("tail-a") {
+		t.Error("a turn dropped from beside the checkpoint was counted")
+	}
+	if !has("tail-h") || !has(cp.Authors[0].Subject) {
+		t.Errorf("authors = %v, want the newest kept turn's and the checkpoint's", authors)
+	}
+}
+
+// The checkpoint's cap leaves room beside it: at most half the primer.
+func TestTheCheckpointCapLeavesRoomForTurns(t *testing.T) {
+	if lib.ContextCheckpointTextCap > primerCap/2 {
+		t.Errorf("lib.ContextCheckpointTextCap = %d, over half of primerCap %d", lib.ContextCheckpointTextCap, primerCap)
+	}
+}
+
+// The sweep visits a bounded batch and resumes from its cursor, so a bucket
+// with more checkpoints than one batch is covered over several passes.
+func TestCheckpointListingResumesFromItsCursor(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		_, cp := checkpointConversation("discord:g1/cp-page-" + string(rune('a'+i)))
+		if err := r.g.reg.PutCheckpoint(ctx, cp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := map[string]bool{}
+	cursor, passes := "", 0
+	for {
+		passes++
+		last, done, err := r.g.reg.checkpointEntries(ctx, cursor, 2, func(key string, _ uint64, _ *ContextCheckpoint) error {
+			if seen[key] {
+				t.Errorf("%s visited twice", key)
+			}
+			seen[key] = true
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			break
+		}
+		if passes > 5 {
+			t.Fatal("the listing never finished")
+		}
+		cursor = last
+	}
+	if len(seen) != 5 || passes != 3 {
+		t.Errorf("visited %d checkpoints in %d passes, want 5 in 3", len(seen), passes)
 	}
 }
 
