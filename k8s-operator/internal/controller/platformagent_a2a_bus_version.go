@@ -111,13 +111,28 @@ func a2aBusImageVersion(image string) (a2aBusServerVersion, bool) {
 	return a2aBusServerVersion{}, false
 }
 
-// a2aBusImageRepository is an image reference without its tag and digest.
+// a2aBusImageRepository is an image reference without its tag and digest, in
+// Docker's normalized form, so the spellings of one Docker Hub repository
+// (nats, library/nats, docker.io/library/nats, index.docker.io/...) compare
+// equal: the chart renders the long one and the operator's built-in default
+// the short one.
 func a2aBusImageRepository(image string) string {
 	ref, _, _ := strings.Cut(image, "@")
 	if colon := strings.LastIndex(ref, ":"); colon > strings.LastIndex(ref, "/") {
 		ref = ref[:colon]
 	}
-	return ref
+	domain, path := "docker.io", ref
+	if first, rest, ok := strings.Cut(ref, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		domain, path = first, rest
+	}
+	switch domain {
+	case "index.docker.io", "registry-1.docker.io":
+		domain = "docker.io"
+	}
+	if domain == "docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	return domain + "/" + path
 }
 
 // a2aBusVersionRecord is the guard's record.

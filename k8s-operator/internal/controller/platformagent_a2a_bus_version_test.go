@@ -453,3 +453,33 @@ func TestTheHeldMessageReadsCleanly(t *testing.T) {
 		t.Errorf("message repeats the annotation: %s", msg)
 	}
 }
+
+// Docker Hub's official images have several spellings of one repository: the
+// chart renders docker.io/library/nats, the operator's built-in default is
+// nats. The guard compares repositories, so they must compare equal, or a
+// newer live bus in one spelling isn't kept against an older image in the other.
+func TestDockerHubSpellingsAreOneRepository(t *testing.T) {
+	for _, image := range []string{
+		"nats:2.11.17-alpine",
+		"library/nats:2.11.17-alpine",
+		"docker.io/nats:2.11.17-alpine",
+		"docker.io/library/nats:2.11.17-alpine@sha256:abc",
+		"index.docker.io/library/nats:2.11.17-alpine",
+		"registry-1.docker.io/library/nats",
+	} {
+		if got := a2aBusImageRepository(image); got != a2aBusImageRepository("nats") {
+			t.Errorf("a2aBusImageRepository(%q) = %q, want %q", image, got, a2aBusImageRepository("nats"))
+		}
+	}
+	for _, image := range []string{"mirror.example:5000/nats:2.11.17", "mirror.example/library/nats", "ghcr.io/nats-io/nats"} {
+		if a2aBusImageRepository(image) == a2aBusImageRepository("nats") {
+			t.Errorf("%q compared equal to Docker Hub's nats", image)
+		}
+	}
+	// With no record, an older built-in default isn't applied over a newer
+	// bus the chart's spelling rendered.
+	d := guardA2ABusImage(guardImage210, nil, nil, "docker.io/library/nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00")
+	if d.Refused != a2aBusImageOlder || d.Image == "" || d.Record == nil || d.Record.Version.String() != "2.11.17" {
+		t.Errorf("decision = %+v, want the live 2.11.17 kept and recorded", d)
+	}
+}
