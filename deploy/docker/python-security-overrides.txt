@@ -9,7 +9,9 @@
 # Hermes pins certifi, pillow and pyjwt exactly in its core requirements and
 # aiohttp, mcp and httpx2 in its extras, so `uv pip check` reports the first
 # three against hermes-agent; that report is expected. Drop a line when the
-# Hermes pin reaches its version.
+# Hermes pin reaches its version: the build fails on a line whose version
+# Hermes already ships or has passed, and on a name the finished environment
+# does not hold at that version, which is also what a misspelt name does.
 aiohttp==3.14.4
 anyio==4.14.2
 brotlicffi==1.2.1.0

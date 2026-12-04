@@ -266,10 +266,14 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # are tools the image keeps (the build below uses both, and a configured MCP
 # server may start through uvx or npx), so each moves to a pinned release: uv
 # from its release archive, checked against the digest below, and npm to the
-# newest 11.x, which Hermes' package.json allows. The Python packages are the
-# ones in python-security-overrides.txt; that file says how it is read and
-# which of them Hermes pins. The imports after the install are Hermes' own
-# entry modules, so a bump that breaks one fails here.
+# newest 11.x, which Hermes' package.json allows. Each pin is a floor: a
+# Hermes that already ships that release or a newer one keeps its own. The
+# Python packages are the ones in python-security-overrides.txt; that file
+# says how it is read and which of them Hermes pins. An override is only ever
+# an upgrade: a line Hermes has reached or passed fails the build, so a Hermes
+# bump cannot be moved back to an older package by a line nobody dropped. The
+# imports after the install are Hermes' own entry modules, so a bump that
+# breaks one fails here.
 #
 # The copy then leaves out what only Hermes' build used: uv's cache under
 # /root/.cache, and the node_modules trees. The dashboard (web_dist) and the
@@ -278,7 +282,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # build inputs; the Photon sidecar's belongs to an iMessage adapter no install
 # configures. The checks after the copy fail the build if a node_modules
 # directory survives under /opt/hermes or /root, or if either built file is
-# missing. mcp-remote's own tree is installed later, in agent-base.
+# missing. mcp-remote's own tree is installed later, in agent-base. That
+# stage's installs write no cache back (uv runs with --no-cache, npm's is
+# removed), and the last RUN of `platform` and of `credential-proxy` fails the
+# build if /root/.cache or /root/.npm is there again.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 ARG DEBIAN_SNAPSHOT_URL
@@ -289,6 +296,7 @@ ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd9
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     set -eu; \
+    at_least() { test "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2"; }; \
     echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt_config=/tmp/apt-snapshot.conf; \
@@ -329,21 +337,33 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
       arm64) uv_arch=aarch64; uv_sha="${UV_SHA256_ARM64}" ;; \
       *) echo "no uv build is pinned for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-musl.tar.gz"; \
-    printf '%s  %s\n' "${uv_sha}" /tmp/uv.tar.gz | sha256sum -c -; \
-    tar -C /usr/local/bin --strip-components=1 --no-same-owner -xzf /tmp/uv.tar.gz "uv-${uv_arch}-unknown-linux-musl/uv" "uv-${uv_arch}-unknown-linux-musl/uvx"; \
-    rm -f /tmp/uv.tar.gz; \
-    test "$(/usr/local/bin/uv --version | cut -d' ' -f2)" = "${UV_VERSION}"; \
-    npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"; \
-    test "$(npm --version)" = "${NPM_VERSION}"; \
+    uv_shipped="$(/usr/local/bin/uv --version 2>/dev/null | cut -d' ' -f2 || true)"; \
+    if ! at_least "${uv_shipped:-0}" "${UV_VERSION}"; then \
+      curl -fsSL --retry 8 --retry-all-errors -o /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-musl.tar.gz"; \
+      printf '%s  %s\n' "${uv_sha}" /tmp/uv.tar.gz | sha256sum -c -; \
+      tar -C /usr/local/bin --strip-components=1 --no-same-owner -xzf /tmp/uv.tar.gz "uv-${uv_arch}-unknown-linux-musl/uv" "uv-${uv_arch}-unknown-linux-musl/uvx"; \
+      rm -f /tmp/uv.tar.gz; \
+    fi; \
+    at_least "$(/usr/local/bin/uv --version | cut -d' ' -f2)" "${UV_VERSION}"; \
+    if ! at_least "$(npm --version)" "${NPM_VERSION}"; then \
+      npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"; \
+    fi; \
+    at_least "$(npm --version)" "${NPM_VERSION}"; \
     npm cache clean --force; \
-    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python | sed 's/==.*//' > /tmp/python-installed.txt; \
+    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
     grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
-      if grep -Fxq "${spec%%==*}" /tmp/python-installed.txt; then echo "${spec}"; fi; \
+      echo "${spec}" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*==[0-9][0-9a-z.]*$' \
+        || { echo "not a name==version line as uv pip freeze prints it: ${spec}" >&2; exit 1; }; \
+      shipped="$(sed -n "s/^${spec%%==*}==//p" /tmp/python-installed.txt)"; \
+      if [ -z "${shipped}" ]; then continue; fi; \
+      if at_least "${shipped}" "${spec##*==}"; then \
+        echo "Hermes ships ${spec%%==*} ${shipped}, which the override ${spec} does not raise: drop the line" >&2; exit 1; \
+      fi; \
+      echo "${spec}"; \
     done > /tmp/python-present.txt; \
     test -s /tmp/python-present.txt; \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt -r /tmp/python-present.txt; \
-    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
+    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
     while read -r spec; do \
       grep -Fxq "${spec}" /tmp/python-installed.txt || { echo "not at its override: ${spec}" >&2; exit 1; }; \
     done < /tmp/python-present.txt; \
@@ -474,7 +494,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # this image: no CONNECT at the proxy without it, one with it. The check at
 # the end fails the build if httplib2 loses its proxy support again.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
-    /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
+    /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
     --override /tmp/python-security-overrides.txt \
     ddgs \
     google-api-python-client \
@@ -487,11 +507,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
-    /usr/local/bin/uv pip freeze --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
+    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
     grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
-      if grep -q "^${spec%%==*}==" /tmp/python-installed.txt && ! grep -Fxq "${spec}" /tmp/python-installed.txt; then \
-        echo "not at its override after the install: ${spec}" >&2; exit 1; \
-      fi; \
+      grep -Fxq "${spec}" /tmp/python-installed.txt \
+        || { echo "not installed at its override (a misspelt name, or a package the image no longer has): ${spec}" >&2; exit 1; }; \
     done && \
     rm -f /tmp/python-installed.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
@@ -2349,6 +2368,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git && \
     grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
     npm prune --production && \
     npm cache clean --force && \
+    rm -rf /root/.npm && \
     rm -rf .git /tmp/apply_mcp_remote_forward_errors.py /tmp/apply_mcp_remote_bearer_file.py /tmp/patchlib.py
 
 # 5. Create base defaults directory and copy shared defaults
@@ -3013,6 +3033,7 @@ RUN set -eu; \
       if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
+    test ! -e /root/.cache; test ! -e /root/.npm; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
