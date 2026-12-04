@@ -980,6 +980,19 @@ Consequences:
   interactive verbs (`exec`, `attach`, `debug`, `port-forward`, `proxy`),
   `logs --follow`, anything watching with `-w`, and any command whose caller
   supplied its own `--timeout` or `--request-timeout`.
+- A proxied `kubectl describe` runs with `--show-events=true`. `kubectl` 1.36
+  prints no Events when a describe matches more than one object and the flag
+  is absent, and the preferences file that restores the default in the shell
+  and worker images cannot apply here, because the broker runs `kubectl` with
+  preferences off (`KUBECTL_KUBERC=false`). The broker adds the flag after
+  command policy has admitted the caller's own argv, directly after the
+  executable, where a `--` or a trailing name cannot change what it means. No
+  other verb gets it, a help request (`-h`, `--help`) is left as written, and
+  policy never evaluates the command the broker builds. A caller on this path
+  cannot turn Events off: only the profile role runs `kubectl` here, and its
+  flag allowlist and task confinement refuse `--show-events` in every
+  spelling. The executor would leave a caller's own `--show-events` as
+  written, but that branch is defence in depth that no route reaches today.
 - The broker reads a command's output as it streams and keeps at most
   `CREDENTIAL_PROXY_MAX_OUTPUT_BYTES` of each stream (8 MiB as the operator
   deploys it); the rest is drained and dropped, so what a command prints past

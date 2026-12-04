@@ -3408,8 +3408,17 @@ var (
 //     error on the reason line: core-models' cut stream gives
 //     "incomplete-stream" (a core-models release after v0.16.1 adds it),
 //     a genai.APIError gives "api-error-<status>", and an expired
-//     deadline or core-models' header timeout gives "timeout". Otherwise
-//     the next shape is tried, since Claude Code uses the token too.
+//     deadline or core-models' header timeout gives "timeout". So that a
+//     late failure in a long turn names its kind (#7966), these come first:
+//     "context-length" (a refusal of an over-long request), "max-tokens",
+//     "empty-response" (llm.ErrEmptyResponse), "compaction" (ADK's
+//     compaction failing mid-turn), "panic" (core-agent's recovered panic)
+//     and "blocked" (a content finish reason, after the status code); a
+//     failing connection gives "transport". The adapter collapses the
+//     detail's whitespace and cuts it at 200 runes before it reaches the
+//     reason line, so a marker that comes late in a long chain of wrapped
+//     errors is cut off and reads "unknown". Otherwise the next shape is
+//     tried, since Claude Code uses the token too.
 //   - Claude Code (the worker adapter puts the result text after a
 //     "partial output:" heading): if the first non-blank line after the
 //     reason line starts "API Error", the cause is "api-error", then the
@@ -3417,18 +3426,87 @@ var (
 //     comes first on the line; "Request timed out" and "Connection error"
 //     give "api-error-timeout" and "api-error-connection".
 //
-// Anything else gives no cause.
+// Anything else under error_during_execution (core-agent's token, which
+// Claude Code also uses) gives "unknown" (#7966). A failed turn whose detail
+// matches no shape here still says so: no cause at all would read the same
+// as a line from before the cause existed. Any other token with no match
+// gives no cause.
 func terminalCause(message string) string {
+	if c := knownTerminalCause(message); c != "" {
+		return c
+	}
+	first, _, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		return unknownTerminalCause
+	}
+	return ""
+}
+
+var (
+	// contextLengthWords are the phrases a model API uses to refuse a
+	// request longer than its context window (Gemini's 400, and the
+	// OpenAI- and Anthropic-shaped servers core-models also speaks to).
+	contextLengthWords = []string{"exceeds the maximum number of tokens", "input token count",
+		"context length", "context_length_exceeded", "prompt is too long", "too many tokens"}
+	// blockedFinishReason matches a Gemini finish reason that stops an
+	// answer for its content, as core-models and core-agent name them, as a
+	// whole word.
+	blockedFinishReason = regexp.MustCompile(`\b(SAFETY|RECITATION|PROHIBITED_CONTENT|BLOCKLIST|SPII)\b`)
+	// transportErrorWords are a connection failing under a model call.
+	transportErrorWords = []string{"connection reset by peer", "unexpected EOF", "broken pipe",
+		"TLS handshake timeout", "no such host", "connection refused", "http2: ", "i/o timeout"}
+)
+
+// containsAny is whether s contains one of words.
+func containsAny(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownTerminalCause is terminalCause's answer for an error_during_execution
+// detail that matches none of knownTerminalCause's shapes.
+const unknownTerminalCause = "unknown"
+
+// knownTerminalCause is terminalCause's classification of the shapes it
+// knows, and "" for anything else.
+func knownTerminalCause(message string) string {
 	first, rest, _ := strings.Cut(message, "\n")
 	if reasonToken(first) == coreAgentFailedReason {
 		switch {
 		case strings.Contains(first, "streamed answer ended before the model finished it"):
 			return "incomplete-stream"
+		// Before the status code: Gemini answers an over-long request with
+		// a 400 whose message says so, and the bucket names more than the
+		// code does.
+		case containsAny(first, contextLengthWords):
+			return "context-length"
+		case strings.Contains(first, "MAX_TOKENS"):
+			return "max-tokens"
+		// llm.ErrEmptyResponse, which core-models' gemini dialect wraps.
+		case strings.Contains(first, "model returned no usable content"):
+			return "empty-response"
+		// ADK's compaction.ErrCompaction, from a summary run mid-turn.
+		case strings.Contains(first, "context compaction failed"):
+			return "compaction"
+		// core-agent's recovered panic in a turn.
+		case strings.Contains(first, "panic in agent turn"):
+			return "panic"
 		case genaiErrorStatus.MatchString(first):
 			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		// After the status code: a 400's message may name a safety
+		// setting, and the status says more than "blocked" would. Whole
+		// words only, so a word that merely contains one doesn't count.
+		case blockedFinishReason.MatchString(first):
+			return "blocked"
 		case strings.Contains(first, "context deadline exceeded"),
 			strings.Contains(first, "no response headers within the header timeout"):
 			return "timeout"
+		case containsAny(first, transportErrorWords):
+			return "transport"
 		}
 		// Claude Code also ends a turn with this token; its error, if any,
 		// is after the heading as below.
