@@ -56,6 +56,8 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
+It writes the profile identity map to the Secret `<agent>-profile-identities`, which the credential broker and `kube-proxy` mount; a Secret by that name that the `PlatformAgent` does not own is an error.
+
 It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
 To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
