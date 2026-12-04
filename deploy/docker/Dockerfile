@@ -64,6 +64,13 @@ ARG GOLANG_VERSION=1.27-alpine
 # stage declares. The value and what it is for are documented where the ENV is
 # set, at the end of the `platform` stage.
 ARG KUBE_AGENTS_VERSION=dev
+# The day of the Debian archive that hermes-cleaned upgrades the Hermes base
+# to, as snapshot.debian.org names it. A date, not "today", for two reasons: the
+# same Dockerfile gives the same packages on every build, and moving the date
+# is the one edit that takes newer security fixes, so a cached build cannot
+# hold an old upgrade without the file saying so. Move it forward to pick up a
+# fix; the stage's own comment says what to check when you do.
+ARG DEBIAN_SNAPSHOT=20261204T000000Z
 FROM ${ENVOY_IMAGE}:${ENVOY_VERSION} AS envoy-bin
 
 # Every binary in the final image must match the architecture the image ships
@@ -171,8 +178,38 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # the `touch` puts /etc's time back so that this stage's own layer, which a
 # mode=max build cache stores, is the same on every build too (Docker 20.10
 # moves /etc's time once more after the step, so there it is not).
+#
+# hermes-cleaned comes first and is what the copy reads. The Hermes image is
+# built on a Debian point release that is months old when it is pinned (13.4
+# for v2026.9.14), so the stage upgrades every Debian package to the archive
+# of DEBIAN_SNAPSHOT. It does that here, not in agent-base, because agent-base
+# copies this tree in as its one base layer: a file an upgrade replaces in a
+# later layer stays in the layer under it, and here the old file is never in a
+# pushed image. The credential-proxy image is built on agent-base and gets the
+# same packages. The archive is the pinned snapshot only for this RUN; the
+# image keeps Hermes' own sources, so agent-base's later installs read the live
+# archive as before. Nothing is held and nothing is kept back: the two tests
+# after the upgrade fail the build if either changes. The Python check is the
+# one thing an upgrade here can break without a later step seeing it at once:
+# the venv's interpreter is Debian's, and Hermes points it at its own SQLite
+# through ld.so.conf.d. When moving DEBIAN_SNAPSHOT, read the list of upgraded
+# packages in the build log. The logs and caches the upgrade writes are
+# removed so that they do not reach the copy.
+FROM hermes-upstream AS hermes-cleaned
+ARG DEBIAN_SNAPSHOT
+RUN set -eu; \
+    export DEBIAN_FRONTEND=noninteractive APT_CONFIG=/tmp/apt-snapshot.conf; \
+    printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
+    printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${APT_CONFIG}"; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    test -z "$(apt-mark showhold)"; \
+    test "$(apt-get -s upgrade | grep -c '^Inst')" -eq 0; \
+    /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
+
 FROM hermes-upstream AS hermes-pruned
-RUN --mount=type=bind,from=hermes-upstream,source=/,target=/mnt \
+RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     mkdir /out && \
     bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
