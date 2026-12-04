@@ -8,8 +8,12 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 ## The skills
 
-- [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The broker refuses the skill's write verbs without the task's change permit, and a consult is never confirmed as a change, so this profile can only read.
+- [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The instructions forbid its write verbs. The broker refuses them unless the task's credential carries the change permit.
 - [`skills/project-records/`](skills/project-records/SKILL.md) is the persona's own: where the GitOps repository keeps decision and lesson records and how to read their status.
+
+## What it needs before it runs
+
+Every version-control verb needs a task credential from the dispatcher. Today the dispatcher mints one for a profile task only when the task names a cluster, and a consult names none, so this persona's reads are refused until a credential for a task with no cluster exists. No chart value renders the profile in the meantime.
 
 ## What it reads, and what it doesn't
 

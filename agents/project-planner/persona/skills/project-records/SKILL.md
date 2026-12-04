@@ -13,8 +13,8 @@ Clone the GitOps repository with the `version-control` skill (`python3 "$V" clon
 
 - `knowledge/decision/DEC-*.md` and `knowledge/lesson/LES-*.md` are the usual places.
 - `knowledge/decisions/` and `knowledge/lessons/` are accepted too.
-- `.kube-agents/intent.yaml`, if present, may name other knowledge paths. Read it.
-- `knowledge/index.md` and `log.md` files are navigation and history, not records.
+- `.kube-agents/intent.yaml`, if present, may name other knowledge paths. Read it, and search those paths too.
+- Not records: `index.md`, `log.md`, `README.md`, `STATE_OF_BEING.md`, `template.md`, and files whose names start with `0000-`.
 
 ## How to search
 
@@ -34,7 +34,7 @@ The frontmatter fields that matter for an answer:
 
 - `id` and `title`: cite the id, with the file's path.
 - `status`:
-  - `active`: the team's current rule or lesson.
+  - `active` (also written `accepted`, `approved` or `stable`): the team's current rule or lesson.
   - `proposed`: not yet confirmed by a person. Say so whenever you cite one.
   - `superseded`: replaced. `superseded_by` names the record that replaced it; cite that one as the current rule.
   - `rejected` or `retired`: history only. Cite it only as "tried before and not kept".
@@ -45,7 +45,7 @@ The frontmatter fields that matter for an answer:
 
 ## Proposed records not yet merged
 
-A record still under review sits on an open pull request, not on the default branch. To find one, list open pull requests with the `version-control` skill and look for ones whose files are under `knowledge/`. Cite one only as "proposed, under review in `owner/repo#N`".
+A record still under review sits on an open pull request, not on the default branch. To find one, page through `proposal list --state open` with the `version-control` skill, pick the pull requests whose titles look like records, and run `proposal view N --diff` on each to see whether it changes files under `knowledge/`. Cite one only as "proposed, under review in `owner/repo#N`".
 
 ## When nothing matches
 
