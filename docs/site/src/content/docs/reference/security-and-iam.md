@@ -268,8 +268,8 @@ The operator's ClusterRole lets it create, update, patch and delete ClusterRoles
 
 - A Role, RoleBinding, ClusterRole or ClusterRoleBinding it creates or updates carries its `app.kubernetes.io/managed-by: platformagent-controller` label.
 - One it updates or deletes was already its own: a `kubeagents:` name, or that label.
-- A binding it writes refers to the role of its own name, or to `system:auth-delegator` (the A2A callout's TokenReview binding), and names ServiceAccounts only.
-- A ClusterRole it writes neither aggregates other roles nor carries an `aggregate-to-*` label, which would merge its rules into a role it doesn't manage, such as `view`.
+- A binding it writes refers to its own role of the same name (a Role, or a `kubeagents:` ClusterRole) or to `system:auth-delegator` (the A2A callout's TokenReview binding), never to `view`, `edit`, `admin` or another built-in role, and names ServiceAccounts only.
+- A ClusterRole it writes doesn't aggregate other roles, and carries no label outside the `app.kubernetes.io/` and `kubeagents.x-k8s.io/` keys, so no aggregating role (such as `view`) can merge its rules.
 
 It doesn't limit what a role grants (the escalation check does) or which ServiceAccount a binding names. The operator holds no write access to admission policies, so it can't change this one. The source is [`k8s-operator/config/admission/operator-rbac-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/operator-rbac-policy.yaml). The chart installs it on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies it by hand ([INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md)).
 

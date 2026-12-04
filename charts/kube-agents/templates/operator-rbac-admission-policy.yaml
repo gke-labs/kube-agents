@@ -26,14 +26,19 @@
 #      (every cluster-scoped name the operator has written, and its local and leader bindings,
 #      current or legacy), or it carries that label. A ClusterRole or binding that someone else
 #      wrote is refused.
-#   3. A created or updated binding refers to the role of its own name (every binding the operator
-#      renders does), or to the built-in system:auth-delegator ClusterRole (the A2A callout's
-#      TokenReview binding).
+#   3. A created or updated binding refers to the operator's own role of the same name: a
+#      RoleBinding to the Role of its own name in its namespace, a ClusterRoleBinding to the
+#      `kubeagents:` ClusterRole of its own name. A ClusterRoleBinding may instead refer to the
+#      built-in system:auth-delegator ClusterRole (the A2A callout's TokenReview binding). Every
+#      binding the operator renders has one of these shapes; a binding to `view`, `edit`, `admin`
+#      or another built-in role is refused whatever it is named.
 #   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
-#   5. A created or updated ClusterRole carries no `rbac.authorization.k8s.io/aggregate-to-*` label
-#      and no aggregationRule. Aggregation would merge its rules into a role the operator does not
-#      manage (`view`, `edit`, `admin` and any other aggregating role), or pull another role's rules
-#      into one it does, past checks 2 and 3. No role the operator renders aggregates.
+#   5. A created or updated ClusterRole has no aggregationRule, and no label outside the
+#      `app.kubernetes.io/` and `kubeagents.x-k8s.io/` keys the operator sets. An aggregating role
+#      selects its sources by label (`rbac.authorization.k8s.io/aggregate-to-*` for `view`, `edit`
+#      and `admin`, or any label a custom aggregating role names), so another label could merge the
+#      operator's rules into a role it does not manage, and an aggregationRule could pull another
+#      role's rules into one it does, past checks 2 and 3. No role the operator renders aggregates.
 #
 # What it does not check: what a role grants (the escalation check bounds that to what the operator
 # holds), or which ServiceAccount a binding names.
@@ -87,9 +92,12 @@ spec:
       reason: Forbidden
     - expression: >-
         request.operation == 'DELETE' || !variables.isBinding ||
-        object.roleRef.name == object.metadata.name ||
-        (object.roleRef.kind == 'ClusterRole' && object.roleRef.name == 'system:auth-delegator')
-      message: "a binding the operator writes may refer only to the role of its own name, or to system:auth-delegator"
+        (request.resource.resource == 'rolebindings' &&
+          object.roleRef.kind == 'Role' && object.roleRef.name == object.metadata.name) ||
+        (request.resource.resource == 'clusterrolebindings' && object.roleRef.kind == 'ClusterRole' &&
+          ((object.roleRef.name == object.metadata.name && object.roleRef.name.startsWith('kubeagents:')) ||
+            object.roleRef.name == 'system:auth-delegator'))
+      message: "a binding the operator writes may refer only to its own role of the same name (a Role, or a kubeagents: ClusterRole), or to system:auth-delegator"
       reason: Forbidden
     - expression: >-
         request.operation == 'DELETE' || !variables.isBinding || !has(object.subjects) ||
@@ -100,8 +108,8 @@ spec:
         request.operation == 'DELETE' || request.resource.resource != 'clusterroles' ||
         (!has(object.aggregationRule) &&
           (!has(object.metadata.labels) ||
-            !object.metadata.labels.exists(k, k.startsWith('rbac.authorization.k8s.io/aggregate-to-'))))
-      message: "a ClusterRole the operator writes may not aggregate, or be aggregated into another role"
+            object.metadata.labels.all(k, k.startsWith('app.kubernetes.io/') || k.startsWith('kubeagents.x-k8s.io/'))))
+      message: "a ClusterRole the operator writes may not aggregate, or carry a label another role could aggregate it by"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,7 +114,7 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := operator.Delete(ctx, probe)
-		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		if refusedByThePolicy(err) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -219,6 +220,25 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
 			}))
 		},
+		"a RoleBinding named after the view ClusterRole, to it": func() error {
+			return operator.Create(ctx, labelled(&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "view", Namespace: agent.Namespace},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+			}))
+		},
+		"a ClusterRoleBinding named after the view ClusterRole, to it": func() error {
+			return operator.Create(ctx, labelled(&rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "view"},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: agent.Name, Namespace: agent.Namespace}},
+			}))
+		},
+		"a ClusterRole carrying a custom aggregation label": func() error {
+			role := buildCredentialBrokerTokenReviewRole(agent)
+			role.Labels = map[string]string{"example.com/aggregate-to-ops": "true"}
+			return r.applyManaged(ctx, agent, role)
+		},
 		"a ClusterRole aggregated into view": func() error {
 			role := buildCredentialBrokerTokenReviewRole(agent)
 			role.Labels = map[string]string{"rbac.authorization.k8s.io/aggregate-to-view": "true"}
@@ -237,8 +257,8 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			return r.applyManaged(ctx, agent, b)
 		},
 	} {
-		if err := write(); !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) {
-			t.Errorf("%s: %v, want refused", name, err)
+		if err := write(); !refusedByThePolicy(err) {
+			t.Errorf("%s: %v, want refused by kube-agents-operator-rbac", name, err)
 		}
 	}
 
@@ -260,6 +280,12 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 			t.Errorf("an administrator's delete of %T %s: %v", obj, obj.GetName(), err)
 		}
 	}
+}
+
+// refusedByThePolicy reports whether err is this policy's refusal: the API
+// server names the policy in the message, which an RBAC Forbidden does not.
+func refusedByThePolicy(err error) bool {
+	return (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "kube-agents-operator-rbac")
 }
 
 // The operator's own RBAC cannot write admission policies, so it cannot edit
