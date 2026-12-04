@@ -14,6 +14,7 @@ import (
 // too, so the preflight resolves every override as the operator does.
 type sessionResourcesCase struct {
 	Name     string                       `json:"name"`
+	Tier     string                       `json:"tier"`
 	Override map[string]map[string]string `json:"override"`
 	Want     struct {
 		CPURequestMillis   int64 `json:"cpuRequestMillis"`
@@ -52,7 +53,7 @@ func TestResolveSessionResourcesMatchesTheSharedCases(t *testing.T) {
 					}
 				}
 			}
-			got := ResolveSessionResources(override)
+			got := ResolveSessionResourcesForTier(override, c.Tier)
 			cpuReq, cpuLim := got.Requests[corev1.ResourceCPU], got.Limits[corev1.ResourceCPU]
 			memReq, memLim := got.Requests[corev1.ResourceMemory], got.Limits[corev1.ResourceMemory]
 			if cpuReq.MilliValue() != c.Want.CPURequestMillis || cpuLim.MilliValue() != c.Want.CPULimitMillis ||
