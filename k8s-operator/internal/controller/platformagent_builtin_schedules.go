@@ -95,8 +95,8 @@ const (
 // profile, beside the Hermes job, as the compliance canary is. Drift compares clusters with each
 // other, so no child can judge its own cluster: each child prints its cluster's record
 // (`fleet_drift.py --cluster-record`), and the parent, which reaches no cluster, votes over the
-// records (`--vote-records`), which checks each record's digest and makes a changed, cut or
-// missing one a coverage gap. At the Hermes job's time (agents/platform/cron/jobs.json:
+// records (`--vote-records`), each paired with the cluster its child was delegated, and makes a
+// changed, cut, missing or misnamed one a coverage gap. At the Hermes job's time (agents/platform/cron/jobs.json:
 // fleet-consistency-drift, "20 8 * * 1").
 const (
 	fleetDriftCanaryName     = "fleet-consistency-drift" + builtinCanarySuffix
@@ -105,8 +105,8 @@ const (
 	fleetDriftCanaryPrompt   = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
 		"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
 		"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
-		"When every result is in, write each child's result text to its own file in one directory, then run " +
-		"`python3 " + fleetDriftCollector + " --vote-records <each file> --expect <project>/<location>/<cluster>` (one --expect per cluster you delegated) " +
+		"When every result is in, write each child's result text to its own file, then run " +
+		"`python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's file> ...`, one pair for each cluster you delegated, a child with no result naming an empty file, " +
 		"and save its output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
 		"and finish with `--manifest-file` naming it."
 )
