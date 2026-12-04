@@ -56,7 +56,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: "a2a/go.mod"
-          cache-dependency-path: "**/go.sum"
+          # Off: with every go.sum as its key this job's cache would be the
+          # same entry CodeQL's Go build restores, and the first writer wins.
+          cache: false
 
       - name: Build the pinned go-licenses
         run: go -C hack/licenses build -o "$RUNNER_TEMP/go-licenses" github.com/google/go-licenses/v2
@@ -65,11 +67,17 @@ jobs:
         env:
           GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
         run: |
+          # Every tracked go.mod but the tool pin's and test fixtures'.
+          modules=$(git ls-files -- '*go.mod' | grep -v -e '^hack/licenses/' -e '/testdata/' | xargs -r -n1 dirname)
+          if [ -z "$modules" ]; then
+            echo "::error::no Go module found to check"
+            exit 1
+          fi
           status=0
-          for mod in $(git ls-files -- '*go.mod' | grep -v '^hack/licenses/' | xargs -n1 dirname); do
+          for mod in $modules; do
             echo "::group::$mod"
             if ! hack/licenses/notices.sh check "$mod" ./...; then
-              echo "::error::$mod: a dependency's license is not on hack/licenses/allowed-licenses.txt"
+              echo "::error::$mod: the license check failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
               status=1
             fi
             echo "::endgroup::"
