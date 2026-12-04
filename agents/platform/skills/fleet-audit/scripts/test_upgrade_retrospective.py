@@ -7592,3 +7592,30 @@ class ClusterReviewMergeTest(unittest.TestCase):
         for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
             with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
                 self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
+
+    def _resealed(self, text, mutate):
+        line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        body.pop("digest")
+        mutate(body["calls"])
+        return ur.seal_review(body)
+
+    def test_a_record_cannot_reach_another_clusters_state(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        _, guards = self.state()
+        gemma_guard = next(g["id"] for g in guards["guards"] if g["cluster"] == GEMMA)
+
+        def clear_a_peers_guard(calls):
+            calls["recheck"]["cleared"] = list(calls["recheck"]["cleared"]) + [gemma_guard]
+
+        def other_server_config(calls):
+            calls["server_config"][0]["defaultClusterVersion"] = "9.9.9-gke.1"
+
+        good = self.results(FakeFleet, later)
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], clear_a_peers_guard)), good[1]], now=later)
+        self.assert_held(merged, SEEDED, "outside its cluster")
+        self.assertIn(gemma_guard, [g["id"] for g in merged["guards"]])
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
+        self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
+        self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))

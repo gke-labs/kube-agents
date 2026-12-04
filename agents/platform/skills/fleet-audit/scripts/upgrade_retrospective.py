@@ -7827,6 +7827,25 @@ def _review_shape_problem(calls: object, target: str) -> str:
     return ""
 
 
+def _review_reaches_beyond(calls: dict, target: str, slice_guard_ids: set) -> str:
+    """Why a record speaks for state outside its cluster, if it does: a guard
+    filed for another cluster, or a re-check that clears, refreshes or holds
+    a guard that is neither in its slice nor one its own review filed."""
+    review = calls.get("review") or {}
+    fresh = review.get("guards") or []
+    if not isinstance(fresh, list) or any(not isinstance(g, dict) or g.get("cluster") != target for g in fresh):
+        return "the review files a guard for another cluster"
+    allowed = slice_guard_ids | {g.get("id") for g in fresh}
+    recheck = calls.get("recheck") or {}
+    named = set(recheck.get("cleared") or []) | set(recheck.get("refreshed") or []) | set((recheck.get("held") or {}).keys())
+    if named - allowed:
+        return "the re-check names a guard outside its cluster's"
+    config = (calls.get("server_config") or [None, None])[0]
+    if config is not None and (not isinstance(config, dict) or set(config) != {"defaultClusterVersion", "channels"}):
+        return "the review's server config is not a projected one"
+    return ""
+
+
 class _ChildReviewMissing(Exception):
     pass
 
@@ -7842,8 +7861,13 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             refused[target] = "the parent holds two results for this cluster"
             continue
         seen.add(target)
-        body, reason = parse_review(text, target, slice_digest(state_slice(target, ledger, guards, flags)))
+        own = state_slice(target, ledger, guards, flags)
+        body, reason = parse_review(text, target, slice_digest(own))
         if body is None:
+            refused[target] = reason
+            continue
+        reason = _review_reaches_beyond(body["calls"], target, {g.get("id") for g in own["guards"]["guards"]})
+        if reason:
             refused[target] = reason
         else:
             good[target] = body
@@ -7879,20 +7903,29 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             if error:
                 errors.append(f"{t}: {error}")
             for op in listed:
-                ops.setdefault(str(op.get("name")), op)
+                # Keyed by the record's own cluster too: one child's
+                # operation never stands in for another's of the same name.
+                ops.setdefault(f"{t} {op.get('name')}", op)
         errors += gaps(project)
         return json.loads(_canonical(list(ops.values()))), ("; ".join(errors)[:ERROR_EXCERPT_CHARS] if errors else None)
 
     def server_config(project, location, **_k):
-        errors = []
+        # One config serves every cluster of the location, so the children
+        # there must agree on it: one that doesn't can't set its siblings'
+        # next target, only leave the location's read failed.
+        configs, errors = set(), []
         for t, body in sorted(good.items()):
             if t.split(CLUSTER_KEY_SEPARATOR)[:2] != [project, location]:
                 continue
             config, error = body["calls"].get("server_config") or [None, None]
             if config is not None:
-                return json.loads(_canonical(config)), None
-            if error:
+                configs.add(_canonical(config))
+            elif error:
                 errors.append(error)
+        if len(configs) == 1 and not errors:
+            return json.loads(configs.pop()), None
+        if len(configs) > 1 or (configs and errors):
+            return None, f"the children of {project}/{location} disagree on its server config"
         return None, (errors[0] if errors else f"no child review read the server config of {project}/{location}")
 
     def review(selection, ledger_, **k):
