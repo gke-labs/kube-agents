@@ -34,10 +34,11 @@ import (
 // interest and work-queue retention do: while an older server leads during a
 // mixed-version roll, the newer followers of such a stream keep messages the
 // leader deleted, and their replicas still report as current. Under limits
-// retention an ack deletes nothing, so the bus upgrade's hop gate checks
-// replica currency only. A stream with another retention needs that gate to
-// check its replicas agree on message count and first sequence before the
-// 2.14 hop, and these tests fail until someone decides it has.
+// retention an ack deletes nothing, so the hop gate the cumulative bus
+// upgrade plans (#8031) checks replica currency only. A stream with another
+// retention needs that gate to check its replicas agree on message count and
+// first sequence before the 2.14 hop, and these tests fail until someone
+// decides it has.
 const nonLimitsRetentionHint = "the bus upgrade's hop gate checks replica currency only, which is enough for limits retention; " +
 	"a stream with interest or work-queue retention needs the gate to also check that its replicas agree on message count and first sequence " +
 	"before the 2.14 hop (#8252, part of #8031)"
@@ -66,8 +67,15 @@ func TestEveryProvisionedStreamKeepsLimitsRetention(t *testing.T) {
 }
 
 // nonLimitsRetention matches a non-limits retention in Go source: the nats.go
-// and jetstream constants, or a nats CLI flag in a rendered script.
-var nonLimitsRetention = regexp.MustCompile(`\b(WorkQueuePolicy|InterestPolicy)\b|--retention[= ]+['"]?(work|interest)`)
+// and jetstream constants, a nats CLI flag in a rendered script, or a stream
+// config's JSON in a raw API payload.
+var nonLimitsRetention = regexp.MustCompile(`\b(WorkQueuePolicy|InterestPolicy)\b|--retention[= ]+['"]?(work|interest)|"retention"\s*:\s*"(workqueue|interest)"`)
+
+// namesNonLimitsRetention is whether a source line, not a comment, names a
+// non-limits retention.
+func namesNonLimitsRetention(line string) bool {
+	return !strings.HasPrefix(strings.TrimSpace(line), "//") && nonLimitsRetention.MatchString(line)
+}
 
 // No stream is made with another retention anywhere else either: no non-test
 // Go under a2a/ or k8s-operator/ names one. A stream config that leaves
@@ -102,7 +110,7 @@ func TestNoSourceMakesANonLimitsStream(t *testing.T) {
 			}
 			scanned++
 			for i, line := range strings.Split(string(src), "\n") {
-				if nonLimitsRetention.MatchString(line) {
+				if namesNonLimitsRetention(line) {
 					rel, _ := filepath.Rel(root, path)
 					t.Errorf("%s:%d names a non-limits retention (%s): %s", rel, i+1, strings.TrimSpace(line), nonLimitsRetentionHint)
 				}
@@ -119,7 +127,7 @@ func TestNoSourceMakesANonLimitsStream(t *testing.T) {
 }
 
 // The pattern catches each way a non-limits stream is written, and nothing a
-// limits stream is.
+// limits stream or a comment is.
 func TestTheRetentionPatternMatchesWhatItShould(t *testing.T) {
 	for line, want := range map[string]bool{
 		`Retention: nats.WorkQueuePolicy,`:          true,
@@ -127,11 +135,15 @@ func TestTheRetentionPatternMatchesWhatItShould(t *testing.T) {
 		`--subjects='a.>' --retention=work \`:       true,
 		`--retention interest --storage=file`:       true,
 		`--retention='workq'`:                       true,
+		`{"name":"Q","retention":"workqueue"}`:      true,
+		`"retention": "interest",`:                  true,
+		`// a stream never uses InterestPolicy`:     false,
+		`"retention":"limits"`:                      false,
 		`Retention: nats.LimitsPolicy,`:             false,
 		`--storage=file --retention=limits \`:       false,
 		`// interest in the policy is limited here`: false,
 	} {
-		if got := nonLimitsRetention.MatchString(line); got != want {
+		if got := namesNonLimitsRetention(line); got != want {
 			t.Errorf("%q: matched %v, want %v", line, got, want)
 		}
 	}
