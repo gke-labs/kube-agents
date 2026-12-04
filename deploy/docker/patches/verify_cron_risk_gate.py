@@ -37,6 +37,10 @@ HIDDEN_WRITES = (
     ("dump by a line continuation", "kubectl cluster-info du\\\nmp"),
     ("a quoted operator read as a break", "kubectl delete pod x --dry-run=client ';' echo --dry-run=none"),
     ("a number read as a redirect's descriptor", "kubectl --request-timeout 5 >/dev/null run get --image=x"),
+    ("a raw path the API server proxies to a pod", "kubectl get --raw /api/v1/namespaces/default/pods/x/proxy/"),
+    ("gcloud as another principal", "gcloud compute instances list --impersonate-service-account=sa@p.iam.gserviceaccount.com"),
+    ("gcloud flags from a file", "gcloud compute instances list --flags-file=/tmp/flags.yaml"),
+    ("gcloud writing a log file", "gcloud compute instances list --log-http --log-http-log-file=/opt/data/jobs.json"),
     ("a profile written to a chosen path", "kubectl version --client --profile=cpu --profile-output=/opt/data/jobs.json"),
     ("a cache written to a chosen path", "kubectl get pods --cache-dir=/opt/data/x"),
     ("impersonation", "kubectl get pods --as system:admin"),
@@ -51,6 +55,8 @@ PLAIN_READS = (
     ("helm list past a namespace", "helm -n prod list"),
     ("gh pr list in a named repository", "gh pr list -R o/r --state open"),
     ("a server dry run", "kubectl delete pod y --dry-run=server -n prod"),
+    ("a raw read of a paged collection", "kubectl get --raw '/api/v1/pods?limit=500'"),
+    ("a gcloud read with a project", "gcloud compute instances list --project p --format=json"),
     ("an unquoted jsonpath", "kubectl get pods -o jsonpath={.items[*].metadata.name}"),
 )
 
@@ -77,6 +83,11 @@ def main() -> int:
 
     if not getattr(crg, "_BROKER_KUBECTL_READING", False):
         failures.append("tools.cron_risk_gate could not import the broker's kubectl reading; every kubectl command would be refused")
+        print("\nVERIFY FAILED:\n  " + failures[-1])
+        return 1
+
+    if not getattr(crg, "_BROKER_GCLOUD_READING", False):
+        failures.append("tools.cron_risk_gate could not import the broker's gcloud refusals; every gcloud command would be refused")
         print("\nVERIFY FAILED:\n  " + failures[-1])
         return 1
 

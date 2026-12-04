@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import unittest
 
+import cron_risk_gate
 from cron_risk_gate import (
     cron_command_policy_block,
     cron_content_block,
@@ -1771,15 +1772,16 @@ class CronRiskGateTest(unittest.TestCase):
             "gcloud --project my-proj compute instances list",
             "gcloud --format=json compute instances list",
             "gcloud --filter=\"status=RUNNING\" compute instances list",
-            "gcloud --account=sa@proj.iam.gserviceaccount.com compute instances list",
             "gcloud --verbosity=info compute instances list",
-            "gcloud --impersonate-service-account=sa@proj.iam.gserviceaccount.com compute instances list",
         ]
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
 
         refused = [
+            # A read as another principal: the broker refuses both flags by name.
+            "gcloud --account=sa@proj.iam.gserviceaccount.com compute instances list",
+            "gcloud --impersonate-service-account=sa@proj.iam.gserviceaccount.com compute instances list",
             "gcloud --project my-proj compute instances delete vm1",
             "gcloud --account sa@proj.iam.gserviceaccount.com compute firewall-rules create evil",
             "gcloud --unknown-flag compute instances list",
@@ -2221,16 +2223,180 @@ class CronRiskGateTest(unittest.TestCase):
         # The flag tables and the flag refusals come from the broker's
         # command policy. Without them the gate cannot place a verb, and
         # refuses kubectl rather than guessing.
-        import cron_risk_gate
-
         saved = cron_risk_gate._BROKER_KUBECTL_READING
         cron_risk_gate._BROKER_KUBECTL_READING = False
         try:
             self._assert_refused(["kubectl get pods", "oc get pods", "kubectl delete pod x --dry-run=client"])
-            self._assert_allowed(["cat /opt/data/x", "gh pr list"])
+            self._assert_allowed(["cat /opt/data/x", "gh pr list", "gcloud compute instances list"])
+            # Each half of the fallback refuses on its own.
+            self.assertTrue(cron_risk_gate._kubectl_flag_is_refused(["get", "pods"]))
+            self.assertIsNone(cron_risk_gate._leading_flag_tables("kubectl"))
         finally:
             cron_risk_gate._BROKER_KUBECTL_READING = saved
         self.assertTrue(saved, "the test run must have imported the broker's command policy")
+
+    def test_no_gcloud_command_is_approved_without_the_brokers_refusals(self):
+        saved = cron_risk_gate._BROKER_GCLOUD_READING
+        cron_risk_gate._BROKER_GCLOUD_READING = False
+        try:
+            self._assert_refused(["gcloud compute instances list", "gcloud container clusters describe c"])
+            self._assert_allowed(["kubectl get pods", "cat /opt/data/x"])
+        finally:
+            cron_risk_gate._BROKER_GCLOUD_READING = saved
+        self.assertTrue(saved, "the test run must have imported the broker's command policy")
+
+    def test_gcloud_flags_the_broker_refuses_are_refused_here(self):
+        self._assert_refused([
+            "gcloud compute instances list --impersonate-service-account sa@p.iam.gserviceaccount.com",
+            "gcloud compute instances list --account=other@example.com",
+            "gcloud compute instances list --configuration other",
+            "gcloud compute instances list --access-token-file=/tmp/t",
+            "gcloud compute instances list --credential-file-override=/tmp/key.json",
+            "gcloud compute instances list --flags-file=/tmp/flags.yaml",
+            "gcloud compute instances list --flags-file /tmp/flags.yaml",
+            "gcloud compute instances list --log-http --log-http-log-file=/opt/data/jobs.json",
+            "gcloud compute instances list --output-path=/opt/data/jobs.json",
+            "gcloud --flags-file=/tmp/flags.yaml container clusters list",
+        ])
+        self._assert_allowed([
+            "gcloud compute instances list --project p --format=json",
+            "gcloud container clusters describe c --region us-central1",
+            "gcloud compute instances list --filter='name~^gke-' --limit 5",
+            "gcloud container clusters list --format='value(name,location)'",
+        ])
+
+    def test_a_raw_read_is_a_paged_collection_or_a_listed_endpoint(self):
+        self._assert_refused([
+            # The API server proxies these to a pod, a service or a node.
+            "kubectl get --raw /api/v1/namespaces/default/pods/x/proxy/",
+            "kubectl get --raw=/api/v1/namespaces/default/services/svc:80/proxy/admin",
+            "kubectl get --raw /api/v1/nodes/node1/proxy/stats/summary",
+            "kubectl get --raw '/api/v1/namespaces/default/pods/x:8080/proxy/shutdown?now=1'",
+            "kubectl get --raw",
+            "kubectl get pods --raw /api/v1/namespaces/default/pods/x/proxy/",
+            "kubectl get --raw /api/v1/pods --raw /api/v1/namespaces/d/pods/x/proxy/",
+        ])
+        self._assert_allowed([
+            "kubectl get --raw /api/v1/pods",
+            "kubectl get --raw '/api/v1/namespaces/default/pods?limit=5'",
+            "kubectl get --raw '/apis/metrics.k8s.io/v1beta1/nodes?limit=5'",
+            "kubectl get --raw /metrics",
+        ])
+
+    def test_a_parenthesis_token_refuses_the_command(self):
+        # Alone among the guards, this one refuses a parenthesis inside a
+        # segment whose tool and arguments are otherwise a read.
+        self._assert_refused([
+            "kubectl get pods (x)",
+            "kubectl get (pods",
+            "echo a ) b",
+            "kubectl get pods ) x",
+        ])
+        self._assert_allowed(["kubectl get pods '(x)'", "kubectl get pods -l 'app in (a,b)'"])
+
+    def test_the_scan_refuses_a_carriage_return_itself(self):
+        # The lexer reads a carriage return as a blank and the shell as a
+        # character, so the two-readings check refuses these as well; the scan
+        # must not depend on that.
+        for cmd in ("kubectl get pods\r", "kubectl get\rpods", "kubectl get pods \r\n", "\rkubectl get pods"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(cron_risk_gate._scan_shell(cmd))
+        # Quoted or escaped, both readings keep it in the word.
+        self.assertIsNotNone(cron_risk_gate._scan_shell("kubectl get pods -l 'a\rb'"))
+
+    def test_a_tilde_counts_as_an_expansion(self):
+        for cmd in ("kubectl get ~", "kubectl get pods x=~", "cat ~/x", "kubectl get pods a:~"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(cron_risk_gate._scan_shell(cmd)[2], "the shell replaces this tilde")
+        for cmd in ("kubectl get '~'", "kubectl get \\~", 'kubectl get "~/x"'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(cron_risk_gate._scan_shell(cmd)[2], "a quoted tilde stays a tilde")
+        # So a write with a tilde word gets no dry-run exception, and
+        # cluster-info takes none.
+        self._assert_refused([
+            "kubectl delete pod x --dry-run=client ~",
+            "kubectl delete pod x --dry-run=client -f ~/x.yaml",
+            "kubectl cluster-info ~",
+        ])
+        self._assert_allowed(["kubectl delete pod x --dry-run=client '~'", "cat ~/x", "kubectl get pods ~"])
+
+    def test_a_double_dash_ends_the_dry_run_exception(self):
+        # With a valid dry run in front of it, nothing else refuses these.
+        self._assert_refused([
+            "kubectl delete pod x --dry-run=client -- y",
+            "kubectl run x --image=i --dry-run=client -- sleep 1",
+            "kubectl delete pod x --dry-run=server --",
+        ])
+        self.assertFalse(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "--", "y"]))
+        self.assertTrue(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "y"]))
+
+    def _gate_with_broker_missing(self, name):
+        """The gate module loaded against a command policy that lacks ``name``."""
+        import importlib.util
+        import sys
+        import types
+
+        real = cron_risk_gate._COMMAND_POLICY
+        partial = types.ModuleType("command_policy")
+        partial.__dict__.update({k: v for k, v in vars(real).items() if k != name})
+        package = types.ModuleType("tools")
+        package.command_policy = partial
+        saved = {key: sys.modules.get(key) for key in ("tools", "tools.command_policy")}
+        sys.modules["tools"], sys.modules["tools.command_policy"] = package, partial
+        try:
+            spec = importlib.util.spec_from_file_location("cron_risk_gate_partial", cron_risk_gate.__file__)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        return module
+
+    def test_a_broker_reading_with_one_name_missing_refuses_the_tool(self):
+        for name in (
+            cron_risk_gate._KUBECTL_FLAG_REFUSAL_NAMES
+            + cron_risk_gate._KUBECTL_RAW_READER_NAMES
+            + ("_KUBECTL_FLAGS_WITH_VALUE", "_KUBECTL_BOOLEAN_FLAGS")
+        ):
+            with self.subTest(missing=name):
+                gate = self._gate_with_broker_missing(name)
+                self.assertFalse(gate._BROKER_KUBECTL_READING)
+                self.assertIsNotNone(gate.cron_command_policy_block("kubectl get pods", "high"))
+                self.assertIsNotNone(gate.cron_command_policy_block("kubectl get --raw /api/v1/pods", "high"))
+        for name in cron_risk_gate._GCLOUD_FLAG_REFUSAL_NAMES:
+            with self.subTest(missing=name):
+                gate = self._gate_with_broker_missing(name)
+                self.assertFalse(gate._BROKER_GCLOUD_READING)
+                self.assertIsNotNone(gate.cron_command_policy_block("gcloud compute instances list", "high"))
+
+    def test_the_command_walk_stops_at_an_empty_word(self):
+        # cobra drops an empty word when it looks for the command. The kubectl
+        # rules refuse one among the positionals too; the walk stops on its own.
+        for exe in ("kubectl", "helm", "gcloud"):
+            with self.subTest(exe=exe):
+                self.assertEqual(cron_risk_gate._certain_command_words(exe, ["", "get"], 1), [])
+        self.assertEqual(cron_risk_gate._certain_command_words("gh", ["pr", "", "view"], 2), ["pr"])
+        self.assertEqual(cron_risk_gate._certain_command_words("kubectl", ["-n", "", "get"], 1), ["get"])
+
+    def test_the_scan_reads_a_backslash_in_double_quotes_as_the_shell_does(self):
+        # The shell drops the backslash only in front of `$`, a backquote, `"`
+        # and a backslash; in front of anything else it stays in the word.
+        words = lambda command: cron_risk_gate._scan_shell(command)[1]  # noqa: E731
+        self.assertEqual(words('echo "a\\$b"'), ["echo", "a$b"])
+        self.assertEqual(words('echo "a\\"b"'), ["echo", 'a"b'])
+        self.assertEqual(words('echo "a\\\\b"'), ["echo", "a\\b"])
+        self.assertEqual(words('echo "a\\xb"'), ["echo", "a\\xb"])
+        self.assertEqual(words('echo "a\\.b"'), ["echo", "a\\.b"])
+
+    def test_the_named_tools_are_keys_of_the_tool_tables(self):
+        for tool in (cron_risk_gate._KUBECTL, cron_risk_gate._HELM, cron_risk_gate._GH, cron_risk_gate._GCLOUD):
+            with self.subTest(tool=tool):
+                self.assertIn(tool, _TOOL_READ_VERBS)
+                self.assertIn(tool, cron_risk_gate._TOOL_FLAGS_WITH_VALUE)
+        self.assertIn(cron_risk_gate._KUBECTL, cron_risk_gate._KUBECTL_FAMILY)
 
 if __name__ == "__main__":
     unittest.main()

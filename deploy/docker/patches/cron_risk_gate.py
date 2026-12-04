@@ -56,6 +56,35 @@ DIGEST_ENCODE_ERRORS = "surrogatepass"
 DEFAULT_MAX_GCLOUD_COMMAND_LEN = 5
 #: How many directories above this file the repository root is, in a checkout.
 _REPOSITORY_ROOT_DEPTH = 3
+#: Where the broker's command policy sits under the repository root, and the
+#: two directories of the image that hold a copy.
+_COMMAND_POLICY_REPOSITORY_PARTS = ("agents", "platform", "scripts")
+_COMMAND_POLICY_IMAGE_DIRS = ("/opt/defaults/scripts", "/opt/hermes/tools")
+#: The tools the new checks name. Each is a key of the ``_TOOL_*`` tables
+#: below; test_cron_risk_gate holds the two in step.
+_KUBECTL = "kubectl"
+_HELM = "helm"
+_GH = "gh"
+_GCLOUD = "gcloud"
+#: The broker checks reused on a kubectl segment and on a gcloud segment, by
+#: the name ``command_policy`` gives them.
+_KUBECTL_FLAG_REFUSAL_NAMES = (
+    "_refuses_impersonation",
+    "_kubectl_has_kuberc",
+    "_kubectl_refuses_identity_change",
+    "_kubectl_refuses_file_write",
+)
+_KUBECTL_RAW_READER_NAMES = ("_kubectl_raw_values", "_kubectl_raw_path_problem")
+_GCLOUD_FLAG_REFUSAL_NAMES = (
+    "_refuses_impersonation",
+    "_gcloud_has_flags_file",
+    "_gcloud_refuses_identity_change",
+    "_gcloud_writes_a_file",
+)
+#: What a flag of known arity and its value take from the words, and how many
+#: leading words name a command with a subcommand.
+_FLAG_WITH_VALUE_WIDTH = 2
+_COMMAND_WITH_SUBCOMMAND_WORDS = 2
 
 MSG_EXECUTE_CODE_REFUSED = (
     "BLOCKED: execute_code is refused during autonomous cron runs "
@@ -355,10 +384,12 @@ def _load_command_policy():
 def _repository_scripts_dir():
     from pathlib import Path
     parents = Path(__file__).resolve().parents
-    return parents[_REPOSITORY_ROOT_DEPTH] / "agents" / "platform" / "scripts" if len(parents) > _REPOSITORY_ROOT_DEPTH else Path(__file__).resolve().parent
+    if len(parents) <= _REPOSITORY_ROOT_DEPTH:
+        return Path(__file__).resolve().parent
+    return parents[_REPOSITORY_ROOT_DEPTH].joinpath(*_COMMAND_POLICY_REPOSITORY_PARTS)
 
 
-_COMMAND_POLICY_DIRS = (_repository_scripts_dir(), "/opt/defaults/scripts", "/opt/hermes/tools")
+_COMMAND_POLICY_DIRS = (_repository_scripts_dir(), *_COMMAND_POLICY_IMAGE_DIRS)
 _COMMAND_POLICY = _load_command_policy()
 GCLOUD_READ_COMMANDS = getattr(_COMMAND_POLICY, "GCLOUD_READ_COMMANDS", frozenset())
 
@@ -369,20 +400,25 @@ GCLOUD_READ_COMMANDS = getattr(_COMMAND_POLICY, "GCLOUD_READ_COMMANDS", frozense
 #: imported, and a kubectl segment is then refused.
 _KUBECTL_GLOBAL_VALUE_FLAGS = getattr(_COMMAND_POLICY, "_KUBECTL_FLAGS_WITH_VALUE", None)
 _KUBECTL_GLOBAL_BOOLEAN_FLAGS = getattr(_COMMAND_POLICY, "_KUBECTL_BOOLEAN_FLAGS", None)
-_KUBECTL_FLAG_REFUSALS = tuple(
-    getattr(_COMMAND_POLICY, name, None)
-    for name in (
-        "_refuses_impersonation",
-        "_kubectl_has_kuberc",
-        "_kubectl_refuses_identity_change",
-        "_kubectl_refuses_file_write",
-    )
+_KUBECTL_FLAG_REFUSALS = tuple(getattr(_COMMAND_POLICY, name, None) for name in _KUBECTL_FLAG_REFUSAL_NAMES)
+#: The broker's readers of `kubectl get --raw`: every value given to the flag,
+#: and why one is not a paged collection read. A raw path reaches whatever the
+#: API server proxies to, a pod or a service included.
+_KUBECTL_RAW_VALUES, _KUBECTL_RAW_PATH_PROBLEM = (
+    getattr(_COMMAND_POLICY, name, None) for name in _KUBECTL_RAW_READER_NAMES
 )
 _BROKER_KUBECTL_READING = (
     _KUBECTL_GLOBAL_VALUE_FLAGS is not None
     and _KUBECTL_GLOBAL_BOOLEAN_FLAGS is not None
     and all(callable(check) for check in _KUBECTL_FLAG_REFUSALS)
+    and callable(_KUBECTL_RAW_VALUES)
+    and callable(_KUBECTL_RAW_PATH_PROBLEM)
 )
+#: The broker's refusals for gcloud, by flag name wherever it stands: another
+#: principal, a flags file, a credential or configuration the caller names,
+#: and a flag that writes a file. A gcloud segment is refused without them.
+_GCLOUD_FLAG_REFUSALS = tuple(getattr(_COMMAND_POLICY, name, None) for name in _GCLOUD_FLAG_REFUSAL_NAMES)
+_BROKER_GCLOUD_READING = all(callable(check) for check in _GCLOUD_FLAG_REFUSALS)
 
 # Include compute instances reads if not already present in GCLOUD_READ_COMMANDS
 _CRON_GCLOUD_READ_COMMANDS = GCLOUD_READ_COMMANDS | frozenset({
@@ -463,6 +499,8 @@ _SHELL_BLANKS = " \t"
 _SHELL_NEWLINE = "\n"
 _SHELL_CARRIAGE_RETURN = "\r"
 _SHELL_ESCAPE = "\\"
+#: A backslash and the character it escapes.
+_SHELL_ESCAPE_PAIR_WIDTH = 2
 _SHELL_SINGLE_QUOTE = "'"
 _SHELL_DOUBLE_QUOTE = '"'
 _SHELL_COMMENT = "#"
@@ -628,7 +666,7 @@ def _scan_shell(command: str) -> Optional[tuple[str, list[str], bool]]:
             if index + 1 >= length or command[index + 1] == _SHELL_NEWLINE:
                 return None
             word.add(command[index + 1], quoted=True)
-            index += 2
+            index += _SHELL_ESCAPE_PAIR_WIDTH
         elif char == _SHELL_SINGLE_QUOTE:
             end = command.find(_SHELL_SINGLE_QUOTE, index + 1)
             if end < 0:
@@ -649,7 +687,7 @@ def _scan_shell(command: str) -> Optional[tuple[str, list[str], bool]]:
                         return None
                     escaped = command[index + 1]
                     word.add(escaped if escaped in _SHELL_DOUBLE_QUOTE_ESCAPABLE else inner + escaped, quoted=True)
-                    index += 2
+                    index += _SHELL_ESCAPE_PAIR_WIDTH
                 elif inner == _SHELL_PARAMETER:
                     after = parameter(index, True)
                     if after is None:
@@ -823,12 +861,12 @@ def _leading_flag_tables(exe: str) -> Optional[tuple[frozenset[str], frozenset[s
         if not _BROKER_KUBECTL_READING:
             return None
         return _KUBECTL_GLOBAL_VALUE_FLAGS, _KUBECTL_GLOBAL_BOOLEAN_FLAGS - _HELP_FLAGS, _NO_FLAGS
-    if exe == "helm":
+    if exe == _HELM:
         return _HELM_GLOBAL_VALUE_FLAGS, _HELM_GLOBAL_BOOLEAN_FLAGS, _NO_FLAGS
-    if exe == "gh":
+    if exe == _GH:
         return _NO_FLAGS, _NO_FLAGS, _GH_REPO_FLAGS
-    if exe == "gcloud":
-        return _TOOL_FLAGS_WITH_VALUE["gcloud"], _GCLOUD_BOOLEAN_FLAGS, _NO_FLAGS
+    if exe == _GCLOUD:
+        return _TOOL_FLAGS_WITH_VALUE[_GCLOUD], _GCLOUD_BOOLEAN_FLAGS, _NO_FLAGS
     return None
 
 
@@ -857,7 +895,7 @@ def _certain_command_words(exe: str, tokens: list[str], count: int) -> list[str]
                 # `-x=v` carries its value; no reading gives it the next word.
                 index += 1
             elif name in value_flags or (words and name in later_value_flags):
-                index += 2
+                index += _FLAG_WITH_VALUE_WIDTH
             elif name in boolean_flags:
                 index += 1
             else:
@@ -871,12 +909,14 @@ def _certain_command_words(exe: str, tokens: list[str], count: int) -> list[str]
 def _relied_on_words(exe: str, positionals: list[str]) -> Optional[list[str]]:
     """The leading positionals whose reading decides the verdict for ``exe``; None when no walk applies."""
     if exe in _KUBECTL_FAMILY:
-        return positionals[:2] if positionals[:1] and positionals[0] in _KUBECTL_SUBCOMMAND_READ_VERBS else positionals[:1]
-    if exe == "helm":
+        has_subcommand = positionals[:1] and positionals[0] in _KUBECTL_SUBCOMMAND_READ_VERBS
+        return positionals[:_COMMAND_WITH_SUBCOMMAND_WORDS] if has_subcommand else positionals[:1]
+    if exe == _HELM:
         return positionals[:1]
-    if exe == "gh":
-        return positionals[:2] if positionals[:1] and positionals[0].lower() in _GH_NOUNS else positionals[:1]
-    if exe == "gcloud":
+    if exe == _GH:
+        has_subcommand = positionals[:1] and positionals[0].lower() in _GH_NOUNS
+        return positionals[:_COMMAND_WITH_SUBCOMMAND_WORDS] if has_subcommand else positionals[:1]
+    if exe == _GCLOUD:
         return positionals[:len(_gcloud_read_path([p.lower() for p in positionals]) or ())]
     return None
 
@@ -921,12 +961,30 @@ def _kubectl_flag_is_refused(tokens: list[str]) -> bool:
     The broker's own checks: impersonation, a preferences file, a caller-chosen
     credential or server, and the profile, cache and dump paths. A read with
     one of them is not a read of the cluster the job was given, or it writes
-    to the agent's disk without an API call.
+    to the agent's disk without an API call. A ``--raw`` path is held to the
+    broker's rule too: a paged collection or a listed endpoint, never a path
+    the API server proxies to a pod or a service.
     """
     if not _BROKER_KUBECTL_READING:
         return True
-    argv = ["kubectl", *tokens]
-    return any(check(argv) for check in _KUBECTL_FLAG_REFUSALS)
+    argv = [_KUBECTL, *tokens]
+    if any(check(argv) for check in _KUBECTL_FLAG_REFUSALS):
+        return True
+    return any(_KUBECTL_RAW_PATH_PROBLEM(value) for value in _KUBECTL_RAW_VALUES(argv))
+
+
+def _gcloud_flag_is_refused(tokens: list[str]) -> bool:
+    """Whether a gcloud segment names a flag the broker refuses on every gcloud command.
+
+    ``--impersonate-service-account`` and ``--account`` read as someone else,
+    ``--flags-file`` brings flags the gate never sees, ``--configuration``
+    and the credential files name an identity, and ``--log-http-log-file``
+    and ``--output-path`` write a file without changing a resource.
+    """
+    if not _BROKER_GCLOUD_READING:
+        return True
+    argv = [_GCLOUD, *tokens]
+    return any(check(argv) for check in _GCLOUD_FLAG_REFUSALS)
 
 
 def _gcloud_read_path(pos_lower: list[str]) -> Optional[tuple[str, ...]]:
@@ -1111,6 +1169,8 @@ def _segment_is_read_only(tokens: list[str], expands: bool = False) -> bool:
         if not _arguments_are_read_only(exe, canonical, dry_run_certain):
             return False
         return canonical == rest or _arguments_are_read_only(exe, rest, dry_run_certain)
+    if exe == _GCLOUD and _gcloud_flag_is_refused(rest):
+        return False
     return _arguments_are_read_only(exe, rest)
 
 
