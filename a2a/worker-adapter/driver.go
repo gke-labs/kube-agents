@@ -129,6 +129,11 @@ type Event struct {
 	ModelDropped bool
 
 	Text string
+	// Delta marks an EventProgress whose Text is a piece of a text block
+	// streamed in parts (agy's text deltas), not a whole block: a line may
+	// run on into the next one, so the adapter holds a step line still open
+	// at its end (chatanswer.HeldStepTail).
+	Delta bool
 
 	Tool  string
 	Input json.RawMessage
@@ -136,8 +141,8 @@ type Event struct {
 	// on the call (EventActivity), where the activity entry carries it and a
 	// refused-call log record names it, and the same value on the call's
 	// result (EventToolResult), which is how the per-tool log line joins the
-	// two (toollog.go). The Claude Code driver reads it on both events; the
-	// core-agent driver reads it on the call.
+	// two (toollog.go). The Claude Code driver and the core-agent driver read
+	// it on both events.
 	CallID string
 	// SkillCall marks a call of the harness's skill tool, and Skill is the
 	// name its input asks for, or "" when the input names none the driver

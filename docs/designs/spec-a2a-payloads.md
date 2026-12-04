@@ -959,7 +959,7 @@ unchanged, and a worker that predates the part ignores it.
 `{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
 task, on the submission rather than the pod, because one session pod can serve several people in a
 thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
-credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
+credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier at turn start, and the session pod and the UID the API server gives it at that
@@ -997,6 +997,37 @@ the audit-report routes, so it sends none of these yet; the route that reads one
   token out of shape or past the cap, or a second part is refused, and the worker runs the turn as
   one without a credential.
 - The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
+
+When a turn whose submission carried the part ends, however it ends, the gateway publishes
+`{"jti", "exp"}` for its credential on `credential.session.turnend` (core NATS, outside `a2a.*`;
+the gateway is its one writer, `lib.SessionTurnEnd`). The credential broker's revocation process
+(`a2a session-revocations`, run in the broker container when it verifies session credentials) is
+its one reader. It keeps each ended `jti` until that credential's expiry, and the broker refuses
+that credential from then on, though it has not expired. The broker honours a session credential
+only while the process is subscribed, and only if the credential was issued at least the clock skew
+allowance (`taskcred.Skew`) after the process last confirmed its subscription, since `iat` is the
+gateway's clock. So a broker restart or a bus disconnect refuses every credential issued before the
+process resubscribed, or within that allowance after, until the next turn mints a fresh one.
+
+The leading gateway replica (the one holding the election's lease, or the only one when the gateway
+is unelected), and no standby, also publishes a heartbeat on the same subject every 5 seconds while the session-signing seed is configured:
+`{"heartbeat", "source", "term"}`, its Unix time, its pod name and its gateway term
+(`lib.SessionTurnEndHeartbeat`). A message is exactly one of the two shapes; anything else is
+malformed. The broker refuses every session credential until the first heartbeat after the process
+subscribes, and again once 15 seconds pass without one, so a connection that looks live but
+delivers nothing can't hide a turn's end. A heartbeat that ends such a silence, one from another
+source or term (a leader handover), and a malformed message each count as the process
+resubscribing: credentials issued before it, or within the skew allowance after, are refused.
+
+The process holds a bounded number of ended credentials, sized from the lifetime ceiling. If ends
+arrive faster than that, the one that doesn't fit is dropped and every session credential is refused
+until the dropped one would have expired: at most the lifetime ceiling plus twice the skew
+allowance. Only the gateway publishes ends, so only the gateway can cause this.
+
+The gateway counts an end as published once the bus server confirms it. A turn dropped from the
+session's history while it still holds its credential publishes its end then too, and stays in the
+history if that publish fails. A publish that fails is logged and tried again on the turn's next
+path to its end; if none comes, that credential lasts until it expires.
 
 **Scope clusters.** Beside its `delegateTargets` part, a delegating profile's own task (the same
 gate: a card that says it delegates, no `via`, a route set) carries

@@ -1536,7 +1536,14 @@ not be silent about it.
   `parameters` without a `profile` (platform takes none), each with a 400. Everything else goes
   down the one profile path every door takes: the profile resolved (a generic one yields to the one
   pinned to the target), its card, tier, parameters and target scope checked, and a refusal posted
-  to the conversation. It reaches nothing the same eval identity can't already reach by asking a session to delegate to the profile: the same tier (read) and the same profile checks. Neither path checks the target's allowed-users list for a profile today, since only `platform` renders one (#5947). The adapter prefixes the key
+  to the conversation. It reaches nothing the same eval identity can't already reach by asking a session to delegate to the profile: the same tier (read) and the same profile checks. Neither path checks the target's allowed-users list for a profile today, since only `platform` renders one (#5947). The body may
+  also carry a `replyTo` (added 11/25): the task a relayed report on this conversation was on (the
+  transcript entry's `replyTo`, the root the report was kept under), when the turn answers that
+  report, as the console frame's `replyTo` does. It goes on the submission as a `replyTo` part, with
+  the report kept under that root in this same conversation; a root kept under any other
+  conversation attaches nothing, since kept reports are looked up by the posting turn's own key. An
+  inject conversation is not thread-keyed, so a turn without `replyTo` carries no kept report. The
+  door refuses a `replyTo` that isn't a task id's shape with a 400. The adapter prefixes the key
   with `inject:` and delivers an `InboundMessage`; from there a typed turn is indistinguishable from
   a Discord message - the text is routed the way any text is, the gateway's literal affordances
   included, so a prompt whose first word is `delegate` or `stop` reaches those paths rather than
@@ -1610,7 +1617,14 @@ not be silent about it.
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
   continued it, apart from the children; each absent when none of its turns published usage;
   each executor publishes a turn's before its terminal, so a read that shows the
-  root final carries all of it); plus the
+  root final carries all of it; and `children`, each child task the chain delegated, in the
+  order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
+  `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
+  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
+  the executor's as published, so what a child returned rather than what the room was shown, and
+  are bounded like an entry;
+  the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes
   session after it, which is how the harness finds the kanban cards a turn filed), the
@@ -1662,6 +1676,18 @@ not be silent about it.
   kills the run inside the kill grace with a `canceled-by-request` terminal. That look-ahead is
   the bridge's work, not the door's
   ([`a2a/docs/hermes-bridge.md`](../../a2a/docs/hermes-bridge.md), "Lifecycle, steering, cancel").
+- `POST /conversations/{key}/plant-report` puts a report on the conversation the way the
+  `chat.notify` route posts a scheduled report or a card's report into a thread, with no task or
+  agent behind it, so an eval can send a human turn under a report the answering session never
+  produced (the bench's `[bench:reply-under-planted-report]`). The body is `{"text": ...}`, held
+  to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
+  keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
+  and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root
+  carries the report as its `pushedReport` part, as a turn under a card's report does. The key
+  check is the other routes', so only an `inject:` conversation can be planted on. The route
+  answers 404 unless the gateway handed the door its report keeper, which `realMain` does
+  beside the inject notify route, for an armed door alone. No other door or route can produce
+  a planted report.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -2299,6 +2325,32 @@ platform, and its notifier reads a subscription's platform through its own `Plat
 the notify patch registers one in Hermes's platform registry. That registration is kanban-era
 and goes when kanban does.
 
+The eval harness's inject door has a route of its own too, `chat.notify.inject` (added 11/24),
+on an eval install only. It is the console route's code path on the door's own subject and
+conversation prefix (`inject:`): conversation requests only, each request one entry on the
+inject conversation's transcript (a `post`, or an `edit` naming the post an `update` key made),
+carrying the whole text, `replyTo` (the chain's root, as on a console frame) and `report: true`
+on a card's report, so the harness reads a relayed report back through the door's read route; a
+report is kept for the reply under it exactly as a console report is. The gateway subscribes
+only with the inject door armed (`A2A_INJECT_LISTEN` and its token, which the operator renders
+only under `A2A_INJECT_BACKEND`), and the operator grants the subject (the agent's publish, the
+gateway's subscribe, APP's export and TRUSTED's import, each beside the console's) only under the
+same flag. On any other install nothing subscribes to the subject and no principal may publish
+it, so a card on an inject conversation is refused by the bus, which the kanban notifier counts
+as a failed send like any refused notify. The agent side reaches it as platform `inject`
+(`lib.NotifyPlatformInject`, `a2a notify --platform inject`) and the conversation prefix
+`inject:` in the kanban notifier and the session-kv route store, all armed by one switch: under
+`A2A_INJECT_BACKEND` the operator names `inject`, last, in `A2A_NOTIFY_CONVERSATIONS` (never in
+`A2A_NOTIFY_PLATFORM`). With it named, the hermes-bridge, which inherits the variable, records an
+inject conversation's route with the turn's task (`InjectRouteFromEnv`); the kanban notify patch
+registers an `inject` platform with Hermes as it registers the console's; `kanban_event_routing`
+addresses the card to `inject:<key>#<task>` (always suffixed, the task possibly empty, and split
+on the last `#`, since an inject key may contain one); and the notifier sends it with
+`--reply-to`, so the gateway keeps the report by root. The agent's home-post fallback to every
+armed route leaves `inject` out (`CONVERSATION_ONLY_PLATFORMS` in `chat_notify.py` and
+`kanban_chat_notify.py`): the route serves conversations only. Without the variable naming it,
+none of this happens.
+
 The gateway keeps each report the route posts into a conversation for the reply under it: a post
 the kanban notifier marks as a card's report (`report`, `a2a notify --report`, set by
 `kanban_progress_lines._with_answer` on the settled card's report post alone, never on a progress
@@ -2316,7 +2368,7 @@ conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
 forgotten whole, so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
 alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a task (the console
-frame's `replyTo`, read as its chain's root) carries the newest report kept on that root, as often
+frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
 newest report kept for the thread's key, and once that turn's submission is on the bus the gateway
 forgets the reports the turn read (one kept during the publish stays for the next turn); a message
@@ -2338,8 +2390,8 @@ or a conversation the gateway holds a session record for carrying the request's 
 thread of another space, or a conversation without that record and context, is refused before
 any post (on Slack, a home post lands in the home channel only, which the gateway sets on every
 post). Who: the agent principal alone publishes `chat.notify.gchat`, `chat.notify.slack`,
-`chat.notify.teams` and `chat.notify.console`, and reads `chat.notify.reply.agent.>`; the gateway alone reads those four
-and publishes the reply. The answer does not go to the agent's `_INBOX` for the reason the verifier's does not:
+`chat.notify.teams` and `chat.notify.console` (and, on an eval install, `chat.notify.inject`), and reads
+`chat.notify.reply.agent.>`; the gateway alone reads those subjects and publishes the reply. The answer does not go to the agent's `_INBOX` for the reason the verifier's does not:
 the agent reads its JetStream replies there, and a gateway able to publish into it could
 forge them; a request whose reply subject is outside the namespace is dropped unanswered.
 The agent could already post the same text to the same channel or conversation through
@@ -3369,10 +3421,12 @@ up to five minutes old.
 shared channel or a group chat of the install's tenant can hold members of other tenants. An
 `allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
 nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
-personal chat, the adapter reads the sender's member record before it reads the activity as a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
 message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
 (Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
-for a thread and the activity's `from.id`. The broker returns the member's two ids and, when the
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
 record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
 to case; the tenant id stays in the broker, a record that names no tenant carries no flag
 (unknown is not another tenant), and an install with no tenant configured is refused the read. A

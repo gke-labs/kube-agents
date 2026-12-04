@@ -30,6 +30,14 @@ export const LIVENESS_STALE_MS = LIVENESS_STALE_POLLS * POLL_MS;
 /** What the spend tile and panel say before any task has reported a turn's usage. */
 export const SPEND_EMPTY_REASON =
   "no task has reported usage yet: each executor publishes a usage artifact when a turn finishes (the worker adapter from the harness result line, the hermes-bridge from the API turn's answer); the bridge's CLI executor reports duration alone, and cost is carried only by a harness that prices its own turns";
+/** The addressee of the platform agent's tasks, and its row in the spend panel's split by agent. */
+export const SPEND_PLATFORM_AGENT = "platform";
+/** The split's last row: tasks addressed to neither the platform agent nor a profile the page has seen. */
+export const SPEND_OTHER_AGENTS = "sessions and other";
+/** The heading over the spend panel's split by agent, and what it says about its reach. */
+export const SPEND_BY_AGENT_TITLE = "by agent";
+export const SPEND_BY_AGENT_REASON =
+  "the same tasks split by the agent each was for: the platform agent, each agent profile, and everything else. It covers the tasks the page has read from the bus, and cost only where an executor prices its turns";
 /** The tasks table's cost cell for a task whose turns reported nothing, and its title. */
 export const SPEND_NONE = "—";
 export const SPEND_TASK_NONE_REASON =
@@ -254,7 +262,11 @@ export interface Spend {
 }
 
 export function spendOf(state: UiState): Spend {
-  const usages = [...state.tasks.values()].flatMap((t) => (t.usage ? [t.usage] : []));
+  return spendOfTasks([...state.tasks.values()]);
+}
+
+function spendOfTasks(tasks: TaskView[]): Spend {
+  const usages = tasks.flatMap((t) => (t.usage ? [t.usage] : []));
   const total = usageTotal(usages);
   return {
     reported: usages.length,
@@ -263,6 +275,54 @@ export function spendOf(state: UiState): Spend {
     models: [...new Set(usages.flatMap((u) => (u.model ? [u.model] : [])))],
     total: total === undefined ? undefined : { ...total, model: undefined },
   };
+}
+
+/** One row of the spend panel's split by agent: who the tasks were for, and their figures. */
+export interface AgentSpend {
+  /** The platform agent's addressee, a profile's name, or `SPEND_OTHER_AGENTS`. */
+  agent: string;
+  spend: Spend;
+}
+
+/**
+ * The spend panel's split by agent. A task counts for the agent its subject
+ * addresses: the platform agent, or a profile the page has seen a card or a
+ * worker for. Every other task (a session pod's own turns, an addressee the
+ * page cannot name) lands in one last row, so the rows' task counts, tokens
+ * and cost sum to the panel's totals. Rows are the platform agent, then
+ * profiles by name, then the rest; an agent with no reporting task has no
+ * row.
+ */
+export function spendByAgent(state: UiState): AgentSpend[] {
+  const profiles = new Set([...state.agents.values()].flatMap((a) => (a.profile ? [a.profile] : [])));
+  const groups = new Map<string, TaskView[]>();
+  for (const t of state.tasks.values()) {
+    if (!t.usage) continue;
+    const agent = t.addressee === SPEND_PLATFORM_AGENT || profiles.has(t.addressee) ? t.addressee : SPEND_OTHER_AGENTS;
+    const group = groups.get(agent);
+    if (group) group.push(t);
+    else groups.set(agent, [t]);
+  }
+  const rank = (agent: string) => (agent === SPEND_PLATFORM_AGENT ? 0 : agent === SPEND_OTHER_AGENTS ? 2 : 1);
+  return [...groups.entries()]
+    .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([agent, tasks]) => ({ agent, spend: spendOfTasks(tasks) }));
+}
+
+/** An agent's figures on one line: its tokens, its cost, and how many of its tasks each sum covers. */
+export function fmtAgentSpend({ reported, counted, priced, total }: Spend): string {
+  const parts: string[] = [];
+  if (total?.inputTokens !== undefined || total?.outputTokens !== undefined) {
+    parts.push(`${fmtTokenCounts(total)}${spendCoverage(counted, reported)}`);
+  }
+  if (total?.costUsd !== undefined) parts.push(`${fmtCost(total.costUsd)}${spendCoverage(priced, reported)}`);
+  if (parts.length === 0) parts.push(fmtDuration(total?.durationMs ?? 0));
+  return `${parts.join(", ")} (${taskCount(reported)})`;
+}
+
+/** "1 task", "3 tasks". */
+function taskCount(n: number): string {
+  return `${n} task${n === 1 ? "" : "s"}`;
 }
 
 /** "over 1 of 3 tasks" when a sum covers fewer tasks than reported, else "". */
@@ -279,7 +339,7 @@ export function spendCoverage(part: number, reported: number): string {
 export function spendTile(state: UiState): { text: string; title: string } {
   const { reported, priced, counted, total } = spendOf(state);
   if (total === undefined) return { text: "none yet", title: SPEND_EMPTY_REASON };
-  const tasks = `${reported} task${reported === 1 ? "" : "s"} reported usage`;
+  const tasks = `${taskCount(reported)} reported usage`;
   if (total.costUsd !== undefined) {
     return { text: fmtCost(total.costUsd), title: `${tasks}: ${fmtCost(total.costUsd)}${spendCoverage(priced, reported)}` };
   }
