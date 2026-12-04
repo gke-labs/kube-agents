@@ -145,6 +145,10 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		// tag; refused rather than recalled unscoped.
 		return nil
 	}
+	// Which tags the turn reads, by kind, never their values: the audit
+	// line for "this turn could read only the team's notes".
+	g.log.Info("user memory recall", "conversation", rec.Key, "state", scope.State,
+		"tags", userMemoryTagKinds(scope, tags))
 	timeout := g.cfg.UserMemoryRecallTimeout
 	if timeout <= 0 {
 		// A Config built in code rather than by FromEnv: the default, not
@@ -190,6 +194,23 @@ func (g *Gateway) startUserMemoryRecall(ctx context.Context, rec *SessionRecord,
 		wg.Wait()
 	}()
 	return r
+}
+
+// userMemoryTagKinds names the recall's tags by kind (personal, shared), for
+// the log: a person's tag is pseudonymous but still theirs.
+func userMemoryTagKinds(scope usermemory.Scope, tags []string) []string {
+	kinds := make([]string, 0, len(tags))
+	for _, t := range tags {
+		switch {
+		case t == usermemory.SharedTag:
+			kinds = append(kinds, "shared")
+		case scope.UserTag != "" && t == scope.UserTag:
+			kinds = append(kinds, "personal")
+		default:
+			kinds = append(kinds, "other")
+		}
+	}
+	return kinds
 }
 
 // joinUserMemoryRecall waits for the recall up to its deadline and returns

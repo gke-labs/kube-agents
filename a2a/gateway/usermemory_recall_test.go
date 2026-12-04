@@ -621,3 +621,35 @@ func TestAZeroRecallTimeoutMeansTheDefault(t *testing.T) {
 		t.Fatalf("status %q, want found", um.Status)
 	}
 }
+
+// Each recall logs which tags it reads by kind, never a person's tag: the
+// audit line a live run reads to show a group turn asks for the team's
+// notes alone.
+func TestARecallLogsItsTagKindsNeverTheTag(t *testing.T) {
+	authority, requester := dmAuthority()
+	group := authority
+	group.Audience = AuthorityAudience{Conversation: "discord:g1/thread-1", Kind: "group"}
+	for _, tc := range []struct {
+		name      string
+		authority Authority
+		want      string
+	}{
+		{"a direct message", authority, "tags=\"[personal shared]\""},
+		{"a group", group, "tags=[shared]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &lockedBuffer{}
+			g := &Gateway{cfg: &Config{UserMemoryRecallTimeout: time.Second}, log: slog.New(slog.NewTextHandler(logs, nil)),
+				userMemory: fnRecaller(func(memory.RecallQuery) ([]memory.HindsightRecallResult, error) { return nil, nil })}
+			r := g.startUserMemoryRecall(context.Background(), &SessionRecord{Key: tc.authority.Audience.Conversation}, tc.authority, requester, "q")
+			g.joinUserMemoryRecall(r)
+			out := logs.String()
+			if !strings.Contains(out, "msg=\"user memory recall\"") || !strings.Contains(out, tc.want) {
+				t.Fatalf("log = %q, want the recall line with %s", out, tc.want)
+			}
+			if strings.Contains(out, usermemory.UserTagPrefix) {
+				t.Fatalf("log = %q carries a person's tag", out)
+			}
+		})
+	}
+}

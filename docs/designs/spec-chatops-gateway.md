@@ -1053,6 +1053,9 @@ authority, and session pods get no path to Hindsight (#6538).
 - **The part:** whatever was recalled rides the submission as a `userMemory` data part
   (`spec-a2a-payloads.md`), never the user's text. So the notes stay out of `TaskRef.Request`, the
   rehydration primer and status cards.
+- **The audit line:** each recall logs `user memory recall` with the conversation, the scope state
+  and the tags it reads by kind (`personal`, `shared`), never a tag itself, so the log shows a group
+  turn reading the team's notes alone.
 - **A refused turn:** a turn refused after its recall started (at the session cap, or because
   placement failed) never uses it. The recall's calls stop, and it is counted as `abandoned`. A turn
   parked at the cap starts a recall each time it is retried.
