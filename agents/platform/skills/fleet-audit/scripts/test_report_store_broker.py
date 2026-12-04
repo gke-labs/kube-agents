@@ -70,6 +70,8 @@ class FakeBroker:
         # False: a broker from before run-start records (#6812), which
         # answers their route 404 `not_found` as for any route it lacks.
         self.run_starts = True
+        # Declared-intent records by (audit, key), then run id (#7950).
+        self.declared: dict = {}
         broker = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -148,6 +150,18 @@ class FakeBroker:
                 return 204, None
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.DECLARED_PREFIX):
+            # As the listener: kept outside the stream, no store needed, written once.
+            run_id = rest[1][len(report_status.DECLARED_PREFIX):]
+            kept = self.declared.setdefault((audit, key), {})
+            if method == "GET":
+                data = kept.get(run_id)
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                if run_id in kept and kept[run_id] != body:
+                    return 409, {"error": "written already"}
+                kept[run_id] = body
+                return 204, None
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_START_PREFIX):
             if not self.run_starts:
                 return 404, {"status": "not_found"}
@@ -483,6 +497,31 @@ class TestRunStartRecords(BrokerTestCase):
         self.assertIn("done_at", json.loads(starts["task-old"]))
         self.assertNotIn("done_at", json.loads(starts["task-new"]))
         self.assertEqual("task-new", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
+
+
+class TestDeclaredRecords(BrokerTestCase):
+    """A run's declared-intent record (#7950) through the broker: the run route, written once, no store needed."""
+
+    def test_a_record_round_trips_without_a_store_and_is_written_once(self):
+        store = self.store()
+        body = json.dumps({"run_id": "task-1", "repo": REPO}).encode()
+        store.write_declared(AUDIT, REPO, "task-1", body)
+        self.assertEqual([("PUT", f"{PREFIX}/{AUDIT}/{KEY}/runs/declared-task-1")], self.broker.calls("PUT"))
+        self.assertEqual(body, store.read_declared(AUDIT, REPO, "task-1"))
+        self.assertIsNone(store.read_declared(AUDIT, REPO, "task-2"))
+        # The same bytes again is a retry; other bytes are refused.
+        store.write_declared(AUDIT, REPO, "task-1", body)
+        with self.assertRaises(Exception):
+            store.write_declared(AUDIT, REPO, "task-1", json.dumps({"run_id": "task-1", "repo": "x"}).encode())
+        # No stream store was made or seeded for it.
+        self.assertNotIn((AUDIT, KEY), self.broker.streams)
+
+    def test_a_run_id_that_is_no_label_is_refused_before_any_request(self):
+        self.broker.requests.clear()
+        for bad in ("Task-1", "../latest", "", "a" * 64):
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                self.store().read_declared(AUDIT, REPO, bad)
+        self.assertEqual([], self.broker.requests)
 
 
 class TestSelection(BrokerTestCase):

@@ -78,6 +78,10 @@ RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 # equal), as this file imports nothing (the module docstring).
 RUN_STARTS_DIR = "run-starts"
 RUN_START_PREFIX = "started-"
+# A run's declared-intent record (#7950): the search a task below a scheduled
+# built-in run ran for it, written once under `runs/declared-<run id>` and
+# read back by that run's finish. Mirrored from audit_report_store.DECLARED_PREFIX.
+DECLARED_PREFIX = "declared-"
 RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 RUN_START_HISTORY = 8
 RUN_START_MAX_BYTES = 4096
@@ -1142,6 +1146,25 @@ def _task_credential_nats_claims() -> dict | None:
     return nats if isinstance(nats, dict) else None
 
 
+def report_run_from_credential() -> tuple[str, str] | None:
+    """`(task, stream)` from this pod's task credential's `report_run` claim, read unverified, or None.
+
+    The scheduled built-in run a task below it belongs to (#7950): the run's own
+    task id and the report stream its trigger binds. Read, not trusted: the
+    broker verifies the credential, and admits the declared-intent write only
+    for the run and stream the claim names. None when there is no claim, or
+    either field is not a DNS-1123 label.
+    """
+    nats = _task_credential_nats_claims()
+    claim = nats.get("report_run") if nats is not None else None
+    if not isinstance(claim, dict):
+        return None
+    task, stream = claim.get("task"), claim.get("stream")
+    if isinstance(task, str) and RUN_ID_RE.match(task) and isinstance(stream, str) and RUN_ID_RE.match(stream):
+        return task, stream
+    return None
+
+
 def task_id_from_credential() -> str | None:
     """The task id (`nats.task`) of this pod's task credential, read unverified, or None.
 
@@ -1385,6 +1408,26 @@ class BrokerReportStore(str):
             return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_start_name(run_id)))
         except FileNotFoundError:
             return None
+
+    def write_declared(self, audit_id: str, repo: str, run_id: str, data: bytes) -> None:
+        """PUT one run's declared-intent record (`runs/declared-<run id>`, #7950).
+        Not seeded: the listener keeps the record outside every stream's store,
+        so it needs none to exist. Written once: other bytes for a run that has
+        its record are refused (409)."""
+        self._request("PUT", self._stream_path(audit_id, repo, "runs", self._declared_name(run_id)), data)
+
+    def read_declared(self, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's declared-intent record's bytes; None when the store holds none."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._declared_name(run_id)))
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _declared_name(run_id: str) -> str:
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return DECLARED_PREFIX + run_id
 
     def last_run_start(self, audit_id: str, repo: str) -> dict | None:
         """The newest record the stream list carries for this stream (`last_run_start`)."""

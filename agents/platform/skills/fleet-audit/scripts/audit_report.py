@@ -21089,6 +21089,9 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             if isinstance(sources, list)
             else []
         ),
+        # `start --search-delegated` (#7950): the search is another task's,
+        # and its result is joined from the report store.
+        RUN_RECORD_SEARCH_DELEGATED_KEY: data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True,
     }
 
 
@@ -21114,19 +21117,77 @@ def join_harness_declarations(
     derived ones.
     """
     fold_searched_record(data, record)
+    # A delegated search's result, from the report store (#7950): its
+    # `searched` joins as start's own does, and its declarations join start's
+    # file. Nothing joins when the run's record says the search was its own.
+    delegated = delegated_search_result(audit_id, record)
+    if delegated is not None:
+        fold_searched_record(data, {RUN_RECORD_SEARCHED_KEY: delegated[0]})
     # Split once, against the day the run started — the same day the
     # validator holds a hand-written `declaration.expires` to — so one
     # `finish`, or a later `remediate`, gives a date one answer whichever
     # route filed it, and a retry after midnight reads the run as the run.
     # The join reports a lapsed entry against the finding it covered; the
     # manifest route and the shields read only the standing ones.
-    standing, expired = split_expired_declarations(
-        read_declarations(audit_id, repo=repo), today=run_start_day(audit_id)
-    )
+    filed = read_declarations(audit_id, repo=repo) + (delegated[1] if delegated is not None else [])
+    standing, expired = split_expired_declarations(filed, today=run_start_day(audit_id))
     moved = apply_declarations(data, standing, expired=expired)
     from_manifest = declare_collector_candidates(data, standing, manifest)
     shielded = shield_declared_account_siblings(data, standing, manifest)
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
+
+
+def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
+    """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
+
+    Read only when the run's record says its search was delegated
+    (`start --search-delegated`, #7950), and only from the broker store, under
+    this task's own run id and the record's repository: the record the broker
+    let a task of this run write (credential_proxy.report_declared_permitted).
+    Anything that isn't that record, for this run and repository, is no
+    record, and no record leaves every declarable posture withheld. A
+    `searched` entry is kept only when it names the record's own repository
+    with a commit, so the record can credit nothing else.
+    """
+    if not isinstance(record, dict) or record.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is not True:
+        return None
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    repo = record.get("repo")
+    if store is None or run_id is None or not isinstance(repo, str) or not repo:
+        log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
+        return None
+    try:
+        raw = store.read_declared(audit_id, repo, run_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
+        log(f"Declared intent: the delegated search's record could not be read ({exc}); withheld.")
+        return None
+    if raw is None:
+        log("Declared intent: the delegated search wrote no record for this run; withheld.")
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        log("Declared intent: the delegated search's record is not JSON; withheld.")
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or not isinstance(data.get("repo"), str)
+        or _ledger_key(data["repo"].strip()) != _ledger_key(repo.strip())
+    ):
+        log("Declared intent: the delegated search's record names another run or repository; withheld.")
+        return None
+    own = _ledger_key(repo.strip())
+    searched = [
+        entry
+        for entry in data.get(RUN_RECORD_SEARCHED_KEY) or []
+        if isinstance(entry, str)
+        and _ledger_key(entry.partition("@")[0].strip()) == own
+        and _searched_entry(entry.partition("@")[0], entry.partition("@")[2]) == entry
+    ]
+    declarations = [entry for entry in data.get(DECLARATIONS_KEY) or [] if isinstance(entry, dict)]
+    return searched, declarations
 
 
 def run_start_day(audit_id: str) -> date:

@@ -36856,6 +36856,73 @@ class TestShadowRun(BaseTestCase):
         raw = json.loads(Path(audit_report.run_record_path_for(AUDIT)).read_text(encoding="utf-8"))
         self.assertNotIn(audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY, raw)
 
+    def delegated_record(self, **edit):
+        """A run record for a delegated search on acme/gitops, as `start --search-delegated` writes one."""
+        record = {"repo": "acme/gitops", "context_repos": [], audit_report.RUN_RECORD_SEARCHED_KEY: [],
+                  audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY: True}
+        record.update(edit)
+        return record
+
+    def stored_declared(self, raw, run_id="task-1"):
+        """Patch the broker store client to answer `raw` for this run's declared-intent record."""
+        store = mock.MagicMock()
+        store.read_declared.return_value = raw
+        self.patch_attr("_report_store_client", lambda: store)
+        status = audit_report._report_status()
+        patcher = patch.object(status, "task_id_from_credential", return_value=run_id)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return store
+
+    def test_a_delegated_searchs_record_is_read_for_this_run_and_repository(self):
+        decl = {"check": "no-pdb", "namespace": "payments", "object": "Deployment/checkout"}
+        store = self.stored_declared(json.dumps({
+            "run_id": "task-1", "repo": "acme/gitops",
+            audit_report.RUN_RECORD_SEARCHED_KEY: ["acme/gitops@0123abc", "acme/other@0123abc", "acme/gitops@nothex"],
+            audit_report.DECLARATIONS_KEY: [decl, "not a dict"],
+        }).encode())
+        searched, declarations = audit_report.delegated_search_result(AUDIT, self.delegated_record())
+        store.read_declared.assert_called_once_with(AUDIT, "acme/gitops", "task-1")
+        # Only the record's own repository, with a commit, is credited.
+        self.assertEqual(["acme/gitops@0123abc"], searched)
+        self.assertEqual([decl], declarations)
+
+    def test_a_delegated_searchs_record_for_another_run_or_repository_is_no_record(self):
+        for name, body in (
+            ("another run", {"run_id": "task-2", "repo": "acme/gitops"}),
+            ("another repository", {"run_id": "task-1", "repo": "acme/other"}),
+            ("no repository", {"run_id": "task-1"}),
+            ("a list", []),
+        ):
+            with self.subTest(name=name):
+                self.stored_declared(json.dumps(body).encode())
+                self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(b"{not json")
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+
+    def test_a_search_that_was_not_delegated_reads_no_record(self):
+        store = self.stored_declared(json.dumps({"run_id": "task-1", "repo": "acme/gitops"}).encode())
+        for record in (None, self.delegated_record(**{audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY: False})):
+            with self.subTest(record=record):
+                self.assertIsNone(audit_report.delegated_search_result(AUDIT, record))
+        store.read_declared.assert_not_called()
+
+    def test_a_delegated_search_with_no_store_or_run_id_reads_no_record(self):
+        self.patch_attr("_report_store_client", lambda: None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+        self.stored_declared(b"{}", run_id=None)
+        self.assertIsNone(audit_report.delegated_search_result(AUDIT, self.delegated_record()))
+
+    def test_a_delegated_start_records_the_flag_finish_reads(self):
+        self.start(audit_report.STORE_ONLY_FLAG, audit_report.SEARCH_DELEGATED_FLAG)
+        record = audit_report.read_run_record(AUDIT)
+        self.assertTrue(record[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+        audit_report.release_in_flight(AUDIT)
+        self.start(audit_report.STORE_ONLY_FLAG)
+        self.assertFalse(audit_report.read_run_record(AUDIT)[audit_report.RUN_RECORD_SEARCH_DELEGATED_KEY])
+
     def test_a_live_start_refuses_a_delegated_search(self):
         # A live run's search is the harness's own; skipping it would withhold
         # every declarable posture from a published report.
