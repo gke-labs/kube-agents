@@ -68,11 +68,14 @@ func TestEveryProvisionedStreamKeepsLimitsRetention(t *testing.T) {
 
 // nonLimitsRetention matches a non-limits retention in Go source: the nats.go
 // and jetstream constants, a nats CLI flag in a rendered script, or a stream
-// config's JSON in a raw API payload.
+// config's JSON in a raw API payload. These are the spellings in use; a
+// numeric literal (nats.RetentionPolicy(2)) or a retention held in a variable
+// would slip past, which isn't worth a type-checked walk.
 var nonLimitsRetention = regexp.MustCompile(`\b(WorkQueuePolicy|InterestPolicy)\b|--retention[= ]+['"]?(work|interest)|"retention"\s*:\s*"(workqueue|interest)"`)
 
 // namesNonLimitsRetention is whether a source line, not a comment, names a
-// non-limits retention.
+// non-limits retention. Only // lines are skipped: a match inside a /* */
+// block still fails, which errs toward a false alarm.
 func namesNonLimitsRetention(line string) bool {
 	return !strings.HasPrefix(strings.TrimSpace(line), "//") && nonLimitsRetention.MatchString(line)
 }
