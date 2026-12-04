@@ -180,8 +180,20 @@ jobs:
           # branch and a patch of an older release line get the report only.
           record=false
           if [ "${EVENT_NAME}" != "pull_request" ] && [ "${release}" = "${newest}" ] &&
-            [ "${alerts_ref}" = "refs/heads/${default_branch}" ] && [ -n "${alerts_sha}" ]; then
-            record=true
+            [ "${alerts_ref}" = "refs/heads/${default_branch}" ]; then
+            if [ -n "${alerts_sha}" ]; then
+              record=true
+            else
+              # A `release` run that could not read that commit still scans.
+              echo "::warning title=Image vulnerability scan::The findings of this run were not sent to code scanning"
+              {
+                echo "## Image vulnerability scan: not sent to code scanning"
+                echo
+                echo "The newest commit of the default branch could not be read."
+                echo "This run sent no finding to code scanning and saved no baseline. Its report follows."
+                echo
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
           fi
           {
             echo "ok=true"

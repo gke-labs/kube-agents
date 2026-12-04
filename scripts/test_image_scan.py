@@ -745,6 +745,19 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('[ "${EVENT_NAME}" != "pull_request" ] && [ "${release}" = "${newest}" ]', script)
         self.assertIn('[ "${alerts_ref}" = "refs/heads/${default_branch}" ]', script)
 
+    def test_a_run_with_no_commit_for_its_alerts_says_that_it_is_not_recorded(self):
+        script = self.steps["List the images of the release"]["run"]
+        # A run that the record rule takes is recorded only with a commit for its alerts ...
+        recorded, no_commit = script.split('  if [ -n "${alerts_sha}" ]; then\n', 1)[1].split("\n  else\n", 1)
+        self.assertEqual(recorded.strip(), "record=true")
+        self.assertEqual(script.count("record=true"), 1)
+        # ... and with no commit it gives a warning and a note in the summary, and the scan still runs.
+        no_commit = no_commit.split("\n  fi\n", 1)[0]
+        self.assertIn("::warning title=Image vulnerability scan::", no_commit)
+        self.assertIn('>> "${GITHUB_STEP_SUMMARY}"', no_commit)
+        self.assertNotIn("not_run", no_commit)
+        self.assertNotIn("exit", no_commit)
+
     def test_the_baseline_cache_has_the_output_in_its_key_and_one_path(self):
         restore, save = self.steps["Restore the baseline"]["with"], self.steps["Save the baseline for the next run"]["with"]
         self.assertEqual(restore["path"], save["path"])
