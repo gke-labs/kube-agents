@@ -3067,13 +3067,18 @@ ENV PYTHONUNBUFFERED=1 \
 # build resolved.
 #
 # gh is the release .deb, checked against the checksum its release publishes.
+# The broker passes `gh api` one flag an older gh rejects, on the read of a pull
+# request's diff (`cli_raw_read_args` on the forge in agents/platform/scripts/
+# providers/github/forge.py says why). The code and the binary ship in this one
+# image, so the check after the install is what keeps a pin moved back below
+# that flag from shipping: the build fails instead of every diff read.
 ARG GCLOUD_VERSION=594.0.1
 ARG KUBECTL_VERSION=1.35.10
 ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
 ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
-ARG GH_VERSION=2.92.0
-ARG GH_SHA256_AMD64=8f8212b1a9cec261a8839e0893168f50d3fc70f095da257feef4229234cefdf8
-ARG GH_SHA256_ARM64=34d620b7c884774ed86236541535170889fda0b99aafbdab8b69c7d458b5ca6b
+ARG GH_VERSION=2.106.0
+ARG GH_SHA256_AMD64=d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
+ARG GH_SHA256_ARM64=8951c515bd53f48b5b98803441d88673651beac96cebbc07a04c3311867148e5
 RUN apt-get update && apt-get install -y --no-install-recommends \
       curl \
       git \
@@ -3096,6 +3101,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     echo "${GH_SHA256}  /tmp/gh.deb" | sha256sum -c - && \
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
+    gh api --help | grep -q -- --allow-escape-sequences && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/envoy
 
