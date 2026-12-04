@@ -392,7 +392,6 @@ jobs:
               "*deploy/docker/patches/verify_*.py" \
               "*deploy/docker/patches/kanban*.py" \
               "*deploy/docker/patches/cron*.py" \
-              "*deploy/docker/patches/channel_directory_threads*.py" \
               "*deploy/docker/patches/slack_code_emphasis*.py" \
               "*examples/*"
 
