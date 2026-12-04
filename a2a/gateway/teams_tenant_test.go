@@ -280,6 +280,13 @@ func TestTeamsListedObjectIDIsAdmittedWithoutARead(t *testing.T) {
 	if msg, reason := a.classify(decodeTeamsActivity(t, press)); reason != "" || msg.Intent != IntentCancel {
 		t.Fatalf("a listed object id's press: %+v, reason %q", msg, reason)
 	}
+	// The list holds its ids lower-cased: an activity that spells the id in
+	// upper case is the same person.
+	upper := testTeamsActivity("f:6", "<at>Kage</at> hi")
+	upper["from"] = map[string]any{"id": "29:1abc", "aadObjectId": strings.ToUpper(testTeamsUser)}
+	if msg, reason := a.classify(decodeTeamsActivity(t, upper)); reason != "" || msg.AuthorID != strings.ToUpper(testTeamsUser) {
+		t.Fatalf("a listed object id in upper case: %+v, reason %q", msg, reason)
+	}
 	if n := len(teamsMemberReads(relay)); n != 0 {
 		t.Fatalf("member reads %d, want none", n)
 	}
@@ -352,6 +359,52 @@ func TestTeamsSenderIsCheckedWhereTheConversationTypeIsAbsent(t *testing.T) {
 		t.Fatalf("member reads %d, want 1", n)
 	}
 	a.noticing.Wait()
+}
+
+// The personal chat's exemption takes the conversation's type and its id
+// together: an activity typed personal whose id has a channel's form is
+// checked, and one whose id has the personal form is not read.
+func TestTeamsSenderIsCheckedWhereAPersonalTypeCarriesAChannelID(t *testing.T) {
+	a, relay := tenantGuardAdapter(t, false)
+	act := testTeamsActivity("f:1", "hi")
+	act["conversation"] = map[string]any{"id": testTeamsChannelID, "conversationType": "personal", "tenantId": testTeamsTenant}
+	delete(act, "entities")
+	if _, reason := a.classify(decodeTeamsActivity(t, act)); reason != teamsSenderForeignReason {
+		t.Fatalf("a channel id typed personal: reason %q", reason)
+	}
+	reads := teamsMemberReads(relay)
+	if len(reads) != 1 || reads[0]["endpoint"] != "v3/conversations/"+testTeamsChannelID+"/members/29:1abc" {
+		t.Fatalf("member reads %v, want one in the channel", reads)
+	}
+	a.noticing.Wait()
+
+	personal := testTeamsActivity("f:2", "hi")
+	personal["conversation"] = map[string]any{"id": testTeamsDM, "conversationType": "personal", "tenantId": testTeamsTenant}
+	delete(personal, "entities")
+	if msg, reason := a.classify(decodeTeamsActivity(t, personal)); reason != "" || msg.AuthorID != testTeamsUser {
+		t.Fatalf("a personal chat: %+v, reason %q", msg, reason)
+	}
+	if n := len(teamsMemberReads(relay)); n != 1 {
+		t.Fatalf("member reads %d after a personal chat's message, want still 1", n)
+	}
+}
+
+// A thread suffix in Microsoft's other spelling (";messageId=") is cut like
+// Bot Framework's: the read goes to the channel, not to the thread's path.
+func TestTeamsSenderReadCutsAThreadSuffixInAnySpelling(t *testing.T) {
+	a, relay := tenantGuardAdapter(t, true)
+	act := testTeamsActivity("f:1", "<at>Kage</at> hi")
+	act["conversation"] = map[string]any{
+		"id":               testTeamsChannelID + ";messageId=1794603936403",
+		"conversationType": "channel", "tenantId": testTeamsTenant,
+	}
+	if msg, reason := a.classify(decodeTeamsActivity(t, act)); reason != "" || msg.AuthorID != testTeamsUser {
+		t.Fatalf("%+v, reason %q", msg, reason)
+	}
+	reads := teamsMemberReads(relay)
+	if len(reads) != 1 || reads[0]["endpoint"] != "v3/conversations/"+testTeamsChannelID+"/members/29:1abc" {
+		t.Fatalf("member reads %v, want one in the channel", reads)
+	}
 }
 
 // No read is made in a personal chat, with an allowed-users list, or with

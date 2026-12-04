@@ -236,22 +236,27 @@ Run these from `a2a/`:
 
 ```sh
 go run ./cmd/persona validate --in <dir>
-go run ./cmd/persona render --harness claude-code --in <dir> --out /tmp/out \
+go run ./cmd/persona render --harness core-agent --in <dir> --out /tmp/out \
   --relay-url http://credential-proxy:8765/v1/mcp \
   --relay-command 'node /opt/mcp-remote/dist/proxy.js {url} --transport http-only'
 ```
 
-`render` writes into an empty `--out` and prints `{args, model, warnings}`
-as JSON on stdout; the warnings also go to stderr. `--relay-command` is
+`render` writes into an empty `--out` and prints `{args, allowed,
+mcpServers, model, warnings}` as JSON on stdout; the warnings also go to
+stderr. A `core-agent` rendering carries its grants in `allowed` and its
+servers in `mcpServers`, and refuses what it can't take rather than warn. `--relay-command` is
 space-separated, and `{url}` becomes each server's relay URL; a relay with no `{url}` in its args is an error. Without the
-relay flags every broker server is dropped; the two go together, and either
+relay flags, `core-agent` refuses a persona with a broker server (`claude-code`
+drops each one); the two go together, and either
 one alone is a usage error.
 
 A dispatched profile worker renders with its own relay, not `mcp-remote`:
 each broker server becomes `worker-adapter mcp-relay <broker>/v1/mcp/<server>`
 (`a2a/worker-adapter/mcprelay.go`). It sends each message to the credential
 broker with the pod's projected ServiceAccount token and, when the task has
-one, its task credential, both read from their files on every request. It
+one, its task credential, both read from their files on every request, and
+reads `CREDENTIAL_PROXY_ACTIVE_SKILL_FILE` per request to append active-skill
+attribution tokens to `User-Agent`. It
 refuses any URL outside the broker's own `/v1/mcp/` route and follows no
 redirect. That is defence in depth: what keeps the credentials in the pod is
 the profile namespace's NetworkPolicy, which lets a worker reach only DNS, the

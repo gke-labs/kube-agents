@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -328,6 +328,14 @@ above. The before run has to reproduce the alert at `main`'s line, and the SARIF
 names the source the flagged line was reached from; the after run reports none. Quote both under
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
+
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. The header of the workflow says what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
@@ -964,7 +972,12 @@ between the attempts, so the code was not the cause; the issue is where the occu
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.

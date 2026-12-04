@@ -3,7 +3,7 @@
 import calendar
 import json
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest import mock
 
 import normalizer
@@ -45,6 +45,25 @@ class IdentifierTest(unittest.TestCase):
 
     def test_replicaset_pod_keeps_workload_name(self):
         self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦POD_1⟧")
+
+    def test_kubelet_pod_namespace_form_keys_as_the_same_pod(self):
+        # Kubelet writes `<pod>_<namespace>(<uid>)`; `_` would defeat `\b`.
+        self.assertEqual(
+            norm("pod/web-7d4b9c8f6d-x2k9p: back-off restarting failed container=api pod=web-7d4b9c8f6d-x2k9p_shop("
+                 "0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)"),
+            "pod/web-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦POD_1⟧_shop(⟦UID_1⟧)",
+        )
+        self.assertEqual(
+            fp(request("in pod web-7d4b9c8f6d-x2k9p_shop(0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+            fp(request("in pod web-5c65f5fdf7-jz8qt_shop(1a2b3c4d-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+        )
+        self.assertEqual(norm("web-7d4b9c8f6d-x2k9p_shop( and web-5c65f5fdf7-jz8qt_shop("),
+                         "web-⟦POD_1⟧_shop( and web-⟦POD_2⟧_shop(")
+
+    def test_pod_shape_joined_by_underscore_without_the_kubelet_parenthesis_stays(self):
+        for text in ("web-7d4b9c8f6d-x2k9p_shop", "web-7d4b9c8f6d-x2k9p_shop ()", "web-7d4b9c8f6d-x2k9p_Shop(",
+                     "web-7d4b9c8f6d-x2k9p_(", "web-7d4b9c8f6d-x2k9p_shop-(", "web-7d4b9c8f6d-x2k9pz_shop("):
+            self.assertEqual(norm(text), text)
 
     def test_word_with_vowels_is_not_a_pod_suffix(self):
         self.assertEqual(norm("kube-proxy-config-server"), "kube-proxy-config-server")
@@ -1348,6 +1367,61 @@ class ContainerIdTest(unittest.TestCase):
                 self.assertNotIn("CONTAINER", norm(text))
 
 
+def clone_result(revision):
+    """`vcs.py clone` of the install's GitOps repository, its JSON in a terminal result as the agent reads it."""
+    clone = {"repo": "gke-agentic/kube-agents-evals-3-infra", "branch": "main", "baseBranch": None,
+             "revision": revision, "path": "/opt/data/scratch/vcs/main"}
+    return json.dumps({"output": json.dumps(clone, indent=2), "exit_code": 0, "error": None})
+
+
+class RevisionShaTest(unittest.TestCase):
+    def test_runs_differing_only_in_the_cloned_head_key_alike(self):
+        self.assertEqual(fp(tool_conversation("terminal", clone_result(RECORDED_SHA))),
+                         fp(tool_conversation("terminal", clone_result(REPLAYED_SHA))))
+        self.assertEqual(norm(json.dumps({"revision": RECORDED_SHA})), norm(json.dumps({"revision": REPLAYED_SHA})))
+        self.assertEqual(norm(json.dumps(f'x "revision": "{RECORDED_SHA}"')[1:-1]),
+                         'x \\"revision\\": \\"⟦COMMIT_1⟧\\"')
+
+    def test_a_revision_and_a_sha_of_one_commit_share_a_placeholder(self):
+        same = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": RECORDED_SHA})))
+        self.assertEqual(same, {"revision": "⟦COMMIT_1⟧", "sha": "⟦COMMIT_1⟧"})
+        other = json.loads(norm(json.dumps({"revision": RECORDED_SHA, "sha": CONTEXT_SHA})))
+        self.assertNotEqual(other["revision"], other["sha"])
+
+    def test_an_answer_naming_the_revision_is_served_with_this_runs(self):
+        recorded = normalizer.normalize_request(tool_conversation("terminal", clone_result(RECORDED_SHA)), NOW).mapping
+        replayed = normalizer.normalize_request(tool_conversation("terminal", clone_result(REPLAYED_SHA)), NOW).mapping
+        stored = recorded.apply_to_answer(f"python3 vcs.py show {RECORDED_SHA}:README.md")
+        self.assertEqual(stored, "python3 vcs.py show ⟦COMMIT_1⟧:README.md")
+        self.assertEqual(replayed.restore(stored), (f"python3 vcs.py show {REPLAYED_SHA}:README.md", []))
+
+    def spent_branch_view(self, revision, tip):
+        """submit_suggestion naming the spent revision, then `remote-branch view` reporting the branch's tip."""
+        spent = f"'fix' was the source of a closed proposal. That proposal's last revision, {revision}, is not in 'main'."
+        view = json.dumps({"branch": {"name": "fix", "exists": True, "revision": tip}})
+        return tool_conversation("terminal", json.dumps({"output": spent + "\n" + view, "exit_code": 0}))
+
+    def test_a_tip_still_at_the_spent_revision_keys_apart_from_a_moved_one(self):
+        unchanged = fp(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA))
+        moved = fp(self.spent_branch_view(REPLAYED_SHA[:12], CONTEXT_SHA))
+        self.assertNotEqual(unchanged, moved)
+        self.assertEqual(moved, fp(self.spent_branch_view(RECORDED_SHA[:12], CONTEXT_SHA)))
+        normalized = normalizer.normalize_request(self.spent_branch_view(RECORDED_SHA[:12], RECORDED_SHA), NOW)
+        self.assertIn(RECORDED_SHA, json.dumps(normalized.messages))
+        stored = normalized.mapping.apply_to_answer(f"python3 vcs.py remote-branch delete fix --revision {RECORDED_SHA}")
+        self.assertTrue(normalized.mapping.identifier_left_literal(stored))
+
+    def test_other_values_under_a_revision_key_stay(self):
+        for doc in ({"revision": 3}, {"revision": "3"}, {"revision": RECORDED_SHA[:12]}, {"revision": None},
+                    {"revision": RECORDED_SHA.upper()}, {"revision": "asm-managed-rapid"},
+                    {"revision": RECORDED_SHA + "\n"}, {"sourceRevision": RECORDED_SHA},
+                    {"deployment.kubernetes.io/revision": "1"}):
+            with self.subTest(doc=doc):
+                self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
+                text = "x " + json.dumps(doc)
+                self.assertEqual(norm(text), text)
+
+
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):
     """A read_file result for a missing file as Hermes writes one (tools/file_operations.py), `similar_files` left out when empty."""
     result = {"content": "", "total_lines": 0, "file_size": 0, "truncated": False, "is_binary": False,
@@ -1670,6 +1744,142 @@ class SpentProposalTest(unittest.TestCase):
         self.assertFalse(recorded.answer_repeats_bare_number("git show 3ef98c4e29cf"))
 
 
+FLEET_REPO = "gke-agentic/kube-agents-evals-9-infra"
+
+
+def audit_start(*probes, listings=2, after='{"issue": null, "mode": "content"}', repo=FLEET_REPO):
+    """audit_report.py `start` output: the label listings, then one read per ledger the report store names."""
+    lines = [f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-list {repo}"] * listings
+    lines += [f"[2026-12-03 02:56:5{i}] [FLEET-AUDIT] forge issue-view {repo} #{n}" for i, n in enumerate(probes)]
+    return json.dumps({"output": "\n".join(lines + [after]), "exit_code": 0, "error": None})
+
+
+class LedgerProbeTest(unittest.TestCase):
+    def test_the_probed_ledgers_key_alike_whatever_their_numbers_and_count(self):
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start(2190)))
+        self.assertEqual(norm(audit_start(2181, 2178)), norm(audit_start()))
+        self.assertNotIn("issue-view", json.loads(norm(audit_start(2181)))["output"])
+
+    def test_what_the_probes_found_still_counts(self):
+        found = audit_start(2181, after="[2026-12-03 02:56:51] [FLEET-AUDIT] WARNING: the label listing for "
+                            "audit:compliance-audit left out #2181\n" + '{"issue": 2181}')
+        self.assertNotEqual(norm(found), norm(audit_start(2181)))
+        self.assertNotEqual(norm(found), norm(found.replace("2181", "2190")))
+        unread = audit_start(2181, after=f"[2026-12-03 02:56:51] [FLEET-AUDIT] FAILED: forge issue-view {FLEET_REPO} "
+                             "[unavailable]: refused\n" + '{"issue": null}')
+        self.assertNotEqual(norm(unread), norm(audit_start(2181)))
+
+    def test_other_issue_view_lines_stay(self):
+        for raw in (f"[2026-12-03 02:56:49] [FLEET-AUDIT] forge issue-create {FLEET_REPO}\n"
+                    f"[2026-12-03 02:56:50] [FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view other/repo #2181",
+                    f"forge issue-list {FLEET_REPO}\nforge issue-view {FLEET_REPO} #2181",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181 extra",
+                    f"[FLEET-AUDIT] forge issue-list {FLEET_REPO} --state closed\n"
+                    f"[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181"):
+            with self.subTest(raw=raw):
+                self.assertIn("#2181", norm(raw))
+        mixed = norm(f"[FLEET-AUDIT] forge issue-list {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2181\n"
+                     f"[FLEET-AUDIT] forge label-ensure {FLEET_REPO}\n[FLEET-AUDIT] forge issue-view {FLEET_REPO} #2178")
+        self.assertNotIn("#2181", mixed)
+        self.assertIn("#2178", mixed, "only the run straight after the listing goes")
+
+    def test_an_answer_naming_a_dropped_ledger_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(audit_start(2181, 2178)), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181", "2178"})
+        for answer in ("the store named #2181", "vcs.py issue view 2178", "https://github.com/x/y/issues/2181"):
+            with self.subTest(answer=answer):
+                self.assertTrue(mapping.answer_repeats_bare_number(answer))
+                self.assertEqual(mapping.apply_to_answer(answer), answer, "a ledger number is never swapped in")
+        for answer in ("#21810", "12181 bytes", "no open ledger"):
+            with self.subTest(answer=answer):
+                self.assertFalse(mapping.answer_repeats_bare_number(answer))
+
+    def test_a_number_the_rest_of_the_output_keys_stays_allowed(self):
+        found = audit_start(2181, 2178, after="[FLEET-AUDIT] WARNING: the label listing left out #2178\n"
+                            '{"issue": 2178}')
+        mapping = normalizer.normalize_request(request(found), NOW).mapping
+        self.assertEqual(mapping.dropped_ledger_numbers, {"2181"})
+        self.assertFalse(mapping.answer_repeats_bare_number("updated ledger #2178"))
+        bytes_only = normalizer.normalize_request(request(audit_start(2181, after='{"bundleBytes": 2181}')), NOW).mapping
+        self.assertEqual(bytes_only.dropped_ledger_numbers, {"2181"}, "only a ledger-shaped mention keys the number")
+
+
+def preflight_and_stamp(stamp):
+    """`gitops_preflight.py --list && date -u +%Y%m%d%H%M%S`'s terminal result: the stamp a branch name gets."""
+    return json.dumps({"output": f"MANAGED: gke-agentic/x-infra\nCONTEXT: none\n{stamp}", "exit_code": 0, "error": None})
+
+
+def stamp_at(when):
+    return datetime.fromtimestamp(when, timezone.utc).strftime("%Y%m%d%H%M%S")
+
+
+class CompactStampTest(unittest.TestCase):
+    RECORDED = stamp_at(NOW - 30)
+    LATER = NOW + 3 * 86400
+    REPLAYED = stamp_at(LATER - 20 * 60)
+
+    def test_this_runs_stamp_keys_alike_on_another_day(self):
+        self.assertEqual(fp(request(preflight_and_stamp(self.RECORDED))),
+                         fp(request(preflight_and_stamp(self.REPLAYED)), now=self.LATER))
+        self.assertIn("CONTEXT: none\\n⟦STAMP_1⟧", norm(preflight_and_stamp(self.RECORDED)))
+
+    def test_after_an_escaped_newline_and_before_a_full_stop(self):
+        self.assertEqual(norm("CONTEXT: none\\n%s\\\"}" % self.RECORDED), "CONTEXT: none\\n⟦STAMP_1⟧\\\"}")
+        self.assertEqual(norm("on branch platform-agent/eval-spent-%s." % self.RECORDED),
+                         "on branch platform-agent/eval-spent-⟦STAMP_1⟧.")
+
+    def test_equal_stamps_share_a_placeholder_and_distinct_ones_stay_distinct(self):
+        other = stamp_at(NOW - 90)
+        self.assertEqual(norm(f"eval-spent-{self.RECORDED} eval-spent-{self.RECORDED} eval-spent-{other}"),
+                         "eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_1⟧ eval-spent-⟦STAMP_2⟧")
+        self.assertNotEqual(fp(request(f"{self.RECORDED} {self.RECORDED}")), fp(request(f"{self.RECORDED} {other}")))
+
+    def test_the_answer_is_served_with_this_runs_stamp(self):
+        recorded = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        replayed = normalizer.normalize_request(request(preflight_and_stamp(self.REPLAYED)), self.LATER).mapping
+        call = json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.RECORDED}"})
+        stored = recorded.apply_to_answer(call)
+        self.assertIn("eval-spent-⟦STAMP_1⟧", stored)
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        self.assertFalse(recorded.has_identifier(stored))
+        self.assertEqual(replayed.restore(stored),
+                         (json.dumps({"command": f"vcs.py clone --branch platform-agent/eval-spent-{self.REPLAYED}"}), []))
+
+    def test_the_served_answer_keys_alike_in_the_next_requests_history(self):
+        def body(stamp):
+            return {"model": "m", "messages": [{"role": "user", "content": preflight_and_stamp(stamp)},
+                                               {"role": "assistant", "content": f"Using eval-spent-{stamp}"}]}
+        self.assertEqual(fp(body(self.RECORDED)), fp(body(self.REPLAYED), now=self.LATER))
+
+    def test_an_answer_shortening_or_inventing_a_stamp_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(preflight_and_stamp(self.RECORDED)), NOW).mapping
+        self.assertTrue(mapping.identifier_left_literal(mapping.apply_to_answer("eval-spent-" + self.RECORDED[:12])))
+        self.assertTrue(mapping.has_identifier(mapping.apply_to_answer("eval-spent-" + stamp_at(NOW - 5))))
+        # The placeholder hides the stamp's day, so restating it in another shape is not saved either.
+        self.assertTrue(mapping.answer_repeats_date(mapping.apply_to_answer("created 2026-11-03")))
+        self.assertTrue(mapping.answer_repeats_date("findings for November 3"))
+        self.assertFalse(mapping.answer_repeats_date("created 2026-11-04"))
+
+    def test_clock_drift_allowance_after_the_request(self):
+        self.assertIn("⟦STAMP_1⟧", norm(stamp_at(NOW + 5)))
+        self.assertEqual(norm(stamp_at(NOW + 15)), stamp_at(NOW + 15))
+
+    def test_stamps_outside_the_hour_before_the_request_stay(self):
+        old = stamp_at(NOW - 61 * 60)
+        for raw in (old, stamp_at(NOW + 5 * 60), "20261131115500", "20261103245500", "2026110311550",
+                    "202611031155001", "v" + self.RECORDED, self.RECORDED + "Z", self.RECORDED + ".500+0200",
+                    self.RECORDED + "-0500", "abc%sdef" % self.RECORDED, "1." + self.RECORDED,
+                    "20261103_115500_791a68", ":" + self.RECORDED, self.RECORDED + ":00", "+" + self.RECORDED,
+                    self.RECORDED + "+0200"):
+            with self.subTest(raw=raw):
+                self.assertNotIn("STAMP", norm(raw))
+        # An old stamp the key kept literal may be repeated by an answer: the key holds it.
+        mapping = normalizer.normalize_request(request(f"migration {old}"), NOW).mapping
+        self.assertFalse(mapping.has_identifier(mapping.apply_to_answer(f"rolled back {old}")))
+        self.assertNotEqual(fp(request(f"migration {old}")), fp(request(f"migration {stamp_at(NOW - 62 * 60)}")))
+
+
 class NestedJsonTest(unittest.TestCase):
     def test_tool_result_json_is_normalized_inside(self):
         content = json.dumps({"output": "pod web-7d4b9c8f6d-x2k9p age: 5m", "exit_code": 0, "pid": 4821})
@@ -1765,6 +1975,14 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
                                    "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
         self.assertEqual(missing, [])
+
+    def test_answer_swaps_and_restores_a_kubelet_pod_namespace_form(self):
+        recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p is crashlooping"), NOW).mapping
+        stored = recorded.apply_to_answer("Back-off in pod web-7d4b9c8f6d-x2k9p_shop(x)")
+        self.assertEqual(stored, "Back-off in pod web-⟦POD_1⟧_shop(x)")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        replay = normalizer.normalize_request(request("pod web-5c65f5fdf7-jz8qt is crashlooping"), NOW).mapping
+        self.assertEqual(replay.restore(stored), ("Back-off in pod web-5c65f5fdf7-jz8qt_shop(x)", []))
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping

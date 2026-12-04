@@ -285,6 +285,12 @@ const (
 	a2aNotifySubjectConsole = "chat.notify.console"
 	a2aNotifySubjectTeams   = "chat.notify.teams"
 	a2aNotifyReplySubjects  = "chat.notify.reply.agent.>"
+	// The inject door's route (lib.NotifySubjectInject): a card filed from
+	// an eval turn reports back into its inject conversation. Granted, to
+	// the same two principals as the console's, only under the operator's
+	// eval flag (a2aInjectNotifyGrants); with the flag off no principal
+	// holds it and the account config neither exports nor imports it.
+	a2aNotifySubjectInject = "chat.notify.inject"
 
 	// The board route (a2a/gateway/board.go, a2a/hermes-bridge/board.go,
 	// a2a/lib/board.go): the Slack Home tab's read of the agent pod's board.
@@ -582,6 +588,12 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
 	}
+	// The broker's session-credential revocation process
+	// (credential_proxy_session_revocations.go), unless the broker's
+	// ServiceAccount is another principal's.
+	if id, ok := sessionRevocationsIdentityFor(agent, ns); ok {
+		ids = append(ids, id)
+	}
 	// The operator, when the manager was deployed knowing its own
 	// ServiceAccount (agentprofile_identities.go). An install whose manager
 	// lacks the downward-API variables renders no entry and publishes no
@@ -653,6 +665,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// A schedule trigger's finished runs (a2a/gateway/scheduled_reports.go),
 		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.SCHEDULED_REPORTS.>",
+		// Each schedule's thread for a UTC day (a2a/gateway/schedule_threads.go),
+		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULE_THREADS.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -690,6 +705,12 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// The gateway answers only on the asking source's own prefix
 		// (lib.ValidTriggerReplySubject).
 		a2aTriggerReplySubjects,
+		// A session turn's end (a2a/gateway/session_credential.go,
+		// publishSessionTurnEnd): core NATS, outside a2a.*, read by the
+		// broker's revocation process alone (sessionRevocationsIdentity).
+		// The gateway is its one writer, which is what makes an end on it
+		// the gateway's.
+		a2aSessionTurnEndSubject,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -706,7 +727,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		"_INBOX.gateway.>",
 	)
 
-	return a2aIdentity{
+	id := a2aIdentity{
 		user:    a2aGatewayUser,
 		account: a2aAccountControl,
 		comment: "task requester, chat-session supervisor, session-registry owner.\n" +
@@ -721,7 +742,8 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"TASKS, and INFO, DIRECT.GET and consumer create/delete on\n" +
 			"KV_session-state, its own registry, on KV_feedback, the kept\n" +
 			"answer ratings, and on KV_people, one hashed key per chat person;\n" +
-			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs.\n" +
+			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
+			"and on KV_SCHEDULE_THREADS, a schedule's thread for the day.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -793,6 +815,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		denyPublish:   withTasksFixedDurableDeny(capDenyPublish),
 		denySubscribe: capDenySubscribe,
 	}
+	// The inject door's report route, read beside the console's, on an eval
+	// install alone (nothing otherwise; a2aInjectNotifyGrants).
+	id.subscribe = append(id.subscribe, a2aInjectNotifyGrants()...)
+	return id
 }
 
 // The `agent` principal below is the correction of a claim this file used to
@@ -839,7 +865,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// principal create a
 		// consumer that delivers TASKS into its own inbox, and delete any
 		// stream on the bus. It provisions - it creates the six streams
-		// and seven buckets, idempotently, with an info-then-add - so it
+		// and eight buckets, idempotently, with an info-then-add - so it
 		// needs CREATE and INFO on exactly those and nothing else. A KV
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
@@ -879,6 +905,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
 			"$JS.API.STREAM.CREATE.DISPATCH_STOPS",
 			"$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -892,6 +919,7 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.PROFILE_SUBMITS",
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
 			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
 			// consumer add asks for them: INFO, then CREATE with the filter
 			// token for one filter and without it for two. CREATE is
@@ -1108,6 +1136,9 @@ func agentIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	// the gateway posts it to the home channel or to a conversation it holds a
 	// live session record for, and nowhere else.
 	publish = append(publish, a2aNotifySubjectGchat, a2aNotifySubjectSlack, a2aNotifySubjectTeams, a2aNotifySubjectConsole)
+	// The inject door's report route, on an eval install alone (nothing
+	// otherwise; a2aInjectNotifyGrants).
+	publish = append(publish, a2aInjectNotifyGrants()...)
 	publish = append(publish, "_INBOX."+a2aAgentBusUser+".>")
 
 	return a2aIdentity{
