@@ -1361,8 +1361,8 @@ def strip_fenced_blocks(text: str) -> str:
 
 # The credential broker's half (#7950): a run's declared-intent record, computed
 # from one revision of the install's GitOps repository by the search above, so
-# no task's words reach it. The record's keys are the ones `finish` reads back
-# (audit_report.delegated_search_result).
+# no task's words reach it. The record's keys are the ones the fleet-audit
+# harness's `finish` reads back when it folds a delegated search (#7950).
 RECORD_RUN_ID_KEY = "run_id"
 RECORD_REPO_KEY = "repo"
 RECORD_SEARCHED_KEY = "searched"
