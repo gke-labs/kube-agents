@@ -856,3 +856,29 @@ func TestMintHoldsTheProjectTargetRules(t *testing.T) {
 		}
 	}
 }
+
+// checkTargetKeys holds the raw target claim to its two key sets on its own,
+// whatever validate would also refuse after it.
+func TestCheckTargetKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		target any
+		ok     bool
+	}{
+		"a cluster target":              {map[string]any{"project": "p", "location": "l", "cluster": "c"}, true},
+		"a project target":              {map[string]any{"project": "p"}, true},
+		"no target object":              {nil, true},
+		"no project":                    {map[string]any{"location": "l", "cluster": "c"}, false},
+		"a location and no cluster":     {map[string]any{"project": "p", "location": "l"}, false},
+		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
+		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
+		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
+	} {
+		nats := map[string]interface{}{}
+		if c.target != nil {
+			nats["target"] = c.target
+		}
+		if err := checkTargetKeys(nats); (err == nil) != c.ok {
+			t.Errorf("%s: checkTargetKeys = %v, want ok=%v", name, err, c.ok)
+		}
+	}
+}

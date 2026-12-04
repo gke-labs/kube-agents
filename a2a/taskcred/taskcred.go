@@ -206,9 +206,10 @@ func UnverifiedTrigger(token string) (*Trigger, error) {
 	return claims.Nats.Trigger, nil
 }
 
-// UnverifiedTarget is the cluster a credential's claims name, read without
+// UnverifiedTarget is the target a credential's claims name, read without
 // checking its signature, nil when they name none (a report or a claims-only
-// credential). It
+// credential). A project target (#6667) is non-nil and names no cluster
+// (IsCluster). It
 // is for routing and for messages only: a worker asks it which cluster a
 // task's kubectl should be pointed at and held to on the worker's own side,
 // where a forged claim can only send a request the verifier then refuses.
@@ -377,6 +378,7 @@ type Claims struct {
 
 	// Target is for AudienceCredentialProxy only, and required there except
 	// on a report credential (ReportOnly) and a claims-only one (ClaimsOnly).
+	// It names a cluster or a project alone (#6667); see Target.
 	Target *Target
 
 	// Permits is for AudienceCredentialProxy only: each a known Permit, none
