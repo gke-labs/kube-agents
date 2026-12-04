@@ -115,7 +115,7 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 		// A core-agent failure whose detail matches no shape logs the
 		// constant, never the detail (#7966).
 		{name: "failed-core-agent-unknown", state: lib.StateFailed,
-			message:    "reason: error_during_execution - turn: model returned no usable content password=hunter2-example",
+			message:    "reason: error_during_execution - turn: something new password=hunter2-example",
 			wantReason: "error_during_execution", wantCause: "unknown"},
 		// Only the executor's own failed terminal gets a cause: a
 		// supervisor's words are the gateway's, and its token says it all.
@@ -268,8 +268,22 @@ func TestTerminalCause(t *testing.T) {
 		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "unknown",
 		// A detail that matches no shape still says the turn failed for a
 		// reason not classified here (#7966), never the text itself.
-		"reason: error_during_execution - turn: model returned no usable content": "unknown",
+		"reason: error_during_execution - turn: model returned no usable content": "empty-response",
 		"reason: error_during_execution":                                          "unknown",
+		// #7966's buckets, each from the error text core-models, ADK or
+		// core-agent writes.
+		"reason: error_during_execution - turn: gemini: model returned no usable content with no finish reason and no error — likely a silent safety filter (model returned no usable content)": "empty-response",
+		"reason: error_during_execution - turn: Error 400, Message: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)., Status: INVALID_ARGUMENT":          "context-length",
+		"reason: error_during_execution - turn: finish_reason=MAX_TOKENS":                                                             "max-tokens",
+		"reason: error_during_execution - turn: context compaction failed: summarize: Error 503, Message: busy":                       "compaction",
+		"reason: error_during_execution - panic in agent turn: runtime error: index out of range [3] with length 3":                   "panic",
+		"reason: error_during_execution - turn: error=SAFETY: blocked":                                                                "blocked",
+		"reason: error_during_execution - turn: Post \"https://example.invalid/v1\": read tcp 10.0.0.1:443: connection reset by peer": "transport",
+		"reason: error_during_execution - turn: unexpected EOF":                                                                       "transport",
+		// A bucket's words count only on the reason line, and never under
+		// another token.
+		"reason: success - model returned no usable content":                               "",
+		"reason: error_during_execution - x\npartial output:\npanic in agent turn: echoed": "unknown",
 		// Claude Code ends a turn with the same token: no API error after its
 		// heading is a miss too.
 		"reason: error_during_execution\npartial output:\nsome text": "unknown",
