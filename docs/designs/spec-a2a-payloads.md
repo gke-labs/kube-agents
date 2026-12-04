@@ -1075,12 +1075,15 @@ behind `A2A_USER_MEMORY_RECALL`, off by default).
   - `no_match` and `unreachable` come with none. `unreachable` covers a recall that failed or missed
     its deadline, which never holds the turn.
 - **Each item:**
-  - a short `id`, unique in the part;
+  - a short `id`, unique in the part: at most 16 letters, digits, `-` or `_`, so a reader may write it
+    as it is;
   - `scope` `you` (the person's own, allowed only under `personal+shared`) or `team`;
-  - the date it was `saved` when known;
-  - `standing` for a note from the standing-profile query, which goes once to each incarnation;
+  - the date it was `saved` (`YYYY-MM-DD`) when known;
+  - `standing` for a note from the standing-profile query, which an incarnation is sent until a turn
+    carrying it completes there;
   - the note's `text`.
-- **Caps:** at most 40 items and 8192 bytes of text together.
+- **Caps:** at most 40 items, 900 bytes of text each (so a reader's memory block never cuts one), and
+  8192 bytes of text together.
 - **Never in the text:** the part never enters the user's text, so recalled notes stay out of
   `TaskRef.Request`, the rehydration primer and status cards.
 - **Readers:**

@@ -1028,25 +1028,34 @@ authority, and session pods get no path to Hindsight (#6538).
     - A group: the shared tag alone.
     - Console, inject, the static-bearer door class, or a missing or default identity: the shared tag
       alone.
-    - Two people on one turn: unattributable, so the shared tag alone.
-    - A wake, a profile child and a profile route recall nothing and carry no part.
+    - A wake, a profile child, a profile route, a `delegate:` turn and a scheduled run recall nothing
+      and carry no part.
   - **Timing:** the recall starts before the turn's placement (a warm claim or a fresh name) and
     joins just before the submission is built. A cold spawn runs after the submission is published,
     because the pod is told its sequence, so recall can't overlap it. The deadline sits on every
     turn's path.
 - **Queries:** two, both at budget `low`.
-  - A standing-profile query, sent once to each incarnation. The record's `memoryStandingFor` names
-    the incarnation that has it.
+  - A standing-profile query, sent to an incarnation until a turn carrying it completes there: the
+    worker keeps only completed turns in its history. The record's `memoryStandingPending` names the
+    turn that carried it, and `memoryStandingFor` the incarnation and scope that hold it once that
+    turn completes. A failed or stopped turn leaves the next turn to send it again. A worker that
+    loses its history some other way (a container restart, or compaction dropping it) is not sent it
+    again until its next incarnation.
   - The message itself, capped as `capAsk` caps it.
 - **Deadline:** `A2A_USER_MEMORY_RECALL_TIMEOUT` (default `2500ms`, at most `10s`) covers both
-  queries together.
+  queries together. The operator doesn't render it, so on an operator install the default holds
+  unless the variable is added through the operator's extra environment.
 - **Never holds the turn:** a recall past it, or one that fails, never holds or fails the turn. The
-  turn goes ahead with the `userMemory` part saying `unreachable`, the outcome is counted
+  turn goes ahead with the `userMemory` part saying `unreachable` (or `found`, with what the other
+  query returned, when only one query failed), the outcome is counted
   (`kubeagents_a2a_gateway_user_memory_recalls_total`), and the log line carries the outcome alone,
   never the error's text, which can echo a note.
 - **The part:** whatever was recalled rides the submission as a `userMemory` data part
   (`spec-a2a-payloads.md`), never the user's text. So the notes stay out of `TaskRef.Request`, the
   rehydration primer and status cards.
+- **A refused turn:** a turn refused after its recall started (at the session cap, or because
+  placement failed) never uses it. The recall's calls stop, and it is counted as `abandoned`. A turn
+  parked at the cap starts a recall each time it is retried.
 
 ## Session lifecycle
 

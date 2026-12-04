@@ -31,7 +31,7 @@ const (
 	// userMemoryUnreachableNote and userMemoryNoMatchNote go ahead of the
 	// message when the recall found nothing to preload, so the model never
 	// has to guess whether "I don't remember" means memory is down.
-	userMemoryUnreachableNote = "(Long-term memory about this person was unavailable for this turn. If you are asked what you remember, say memory is unavailable right now, not that you don't remember.)"
+	userMemoryUnreachableNote = "(Long-term memory was unavailable for this turn. If you are asked what you remember, say memory is unavailable right now, not that you don't remember.)"
 	userMemoryNoMatchNote     = "(Long-term memory: no saved notes matched this message.)"
 )
 

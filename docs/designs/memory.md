@@ -428,6 +428,10 @@ Hindsight. There, the gateway decides each turn's scope from the verified author
 | wake           | a session woken by a finished child                                                                                    | none                        |
 | profile child  | a task delegated to a profile                                                                                          | none                        |
 
+- **The table is the classifier's:** recall runs only for a human turn's submission, where no steer
+  is recorded yet (steers reach the task once it runs), and never for a scheduled run. The steered and
+  unattended rows apply where the classifier is consulted after the turn, as retaining notes will
+  (#8072).
 - **Stricter than the provider in three ways:**
   - An empty or unknown audience kind is not taken as a DM.
   - A turn a second person steered, or whose author record overflowed, is unattributable.
@@ -438,7 +442,8 @@ Hindsight. There, the gateway decides each turn's scope from the verified author
 - **How the notes reach the model:**
   - The notes ride the submission as a `userMemory` data part, never the user's text.
   - The core-agent harness preloads them onto the user message as a read-only memory mount. That
-    keeps the system prompt's cache, as the provider does.
+    keeps the system prompt's cache, as the provider does. No memory tool is offered: the block
+    holds every note the turn may read.
   - The read status (`found`, `no_match`, `unreachable`) is kept: a turn with no notes gets a
     one-line note saying which.
   - A recall that fails or misses its deadline never holds the turn.
