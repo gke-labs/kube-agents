@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Order the Python test sweep and split it into shards by recorded duration.
 
-The Makefile's sweep (``sweep_python_test_files``) calls ``assign`` with the
-sweep's files on stdin. It prints the files of one shard, longest first:
+The Makefile's ``python_test_shard_files`` calls ``assign`` with the sweep's
+files on stdin, and the sweep runs what it prints. It prints the files of one shard, longest first:
 
     printf '%s\\n' tests/test_a.py tests/test_b.py \\
         | python3 scripts/python_test_shards.py assign scripts/python_test_durations.tsv 2/5
@@ -25,9 +25,11 @@ more green runs of ``.github/workflows/python-tests.yml``:
     python3 scripts/python_test_shards.py record scripts/python_test_durations.tsv shard-*.log
 
 It reads each file's ``==> <path>`` block and the block's last
-``Ran N tests in S s`` line. A file in more than one log gets the median. Use
-the logs of green runs: a red file's block can hold output that looks like
-another block.
+``Ran N tests in S s`` line. A file in more than one log gets the median. A
+file in no log keeps its entry while the file exists, so run it from the
+repository root; the logs of some of the shards then leave the other shards'
+entries as they were. Use the logs of green runs: a red file's block can hold
+output that looks like another block.
 """
 
 from __future__ import annotations
@@ -120,12 +122,18 @@ def read_log(text: str) -> dict[str, float]:
     return seconds
 
 
-def record(logs: list[str]) -> str:
-    """The durations file's text for the given logs' texts."""
+def record(logs: list[str], previous: dict[str, float] | None = None) -> str:
+    """The durations file's text for the given logs' texts.
+
+    An entry of `previous` for a file no log has a block for is kept, so the
+    logs of some of the shards do not drop the other shards' entries.
+    """
     samples: dict[str, list[float]] = {}
     for text in logs:
         for name, seconds in read_log(text).items():
             samples.setdefault(name, []).append(seconds)
+    for name, seconds in (previous or {}).items():
+        samples.setdefault(name, [seconds])
     lines = []
     for name in sorted(samples):
         seconds = round(statistics.median(samples[name]))
@@ -140,7 +148,8 @@ def main(argv: list[str]) -> int:
         print("\n".join(assign(files, read_durations(Path(argv[1])), argv[2])))
         return 0
     if len(argv) >= 3 and argv[0] == "record":
-        text = record([Path(log).read_text(errors="replace") for log in argv[2:]])
+        previous = {name: seconds for name, seconds in read_durations(Path(argv[1])).items() if Path(name).is_file()}
+        text = record([Path(log).read_text(errors="replace") for log in argv[2:]], previous)
         Path(argv[1]).write_text(text)
         return 0
     print(USAGE, file=sys.stderr)

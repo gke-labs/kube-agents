@@ -183,7 +183,7 @@ sweep-lists:
 ORDER_MAKEFILE = f"""\
 include Makefile
 sweep-order:
-\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"
+\t@echo "{FILES_MARKER}$(PYTHON_TEST_FILES)"; echo "{ORDER_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 
 #: The verdict probe with the sweep's own output kept, for the case that reads
@@ -271,7 +271,7 @@ def _marked(stdout, marker):
 
 
 def _order_lists(args=()):
-    """(PYTHON_TEST_FILES, PYTHON_TEST_RUN_ORDER) as make expands them."""
+    """(PYTHON_TEST_FILES, PYTHON_TEST_SHARD_ORDER of the whole sweep) as make expands them."""
     done = _with_wrapper(ORDER_MAKEFILE, "sweep-order", list(args))
     return _marked(done.stdout, FILES_MARKER), _marked(done.stdout, ORDER_MARKER)
 
@@ -601,7 +601,7 @@ SHARD_MARKER = "SWEEP-SHARD:"
 SHARD_MAKEFILE = f"""\
 include Makefile
 sweep-shard:
-\t@echo "{ORDER_MARKER}$(PYTHON_TEST_RUN_ORDER)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
+\t@echo "{ORDER_MARKER}$(call python_test_shard_files,1/1)"; echo "{SHARD_MARKER}$(PYTHON_TEST_SHARD_ORDER)"
 """
 #: The word a malformed PYTHON_TEST_SHARD expands to, which the worker refuses.
 SHARD_BAD = "invalid-PYTHON_TEST_SHARD"
@@ -611,7 +611,7 @@ SHARD_COUNTS = (2, 3, 5)
 
 
 def _shard(value, args=()):
-    """(PYTHON_TEST_RUN_ORDER, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
+    """(the whole sweep's order, PYTHON_TEST_SHARD_ORDER) for PYTHON_TEST_SHARD=value."""
     done = _with_wrapper(SHARD_MAKEFILE, "sweep-shard", [f"PYTHON_TEST_SHARD={value}", *args])
     return _marked(done.stdout, ORDER_MARKER), _marked(done.stdout, SHARD_MARKER)
 

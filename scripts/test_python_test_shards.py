@@ -134,6 +134,11 @@ class RecordTest(unittest.TestCase):
         text = shards.record(logs)
         self.assertEqual(text, shards.DURATIONS_HEADER + "6\tscripts/test_b.py\n20\ttests/test_a.py\n")
 
+    def test_an_entry_no_log_has_a_block_for_is_kept(self):
+        logs = [log("==> tests/test_a.py", "Ran 1 test in 20.000s")]
+        text = shards.record(logs, {"tests/test_a.py": 90.0, "tests/test_other_shard.py": 300.0})
+        self.assertEqual(text, shards.DURATIONS_HEADER + "20\ttests/test_a.py\n300\ttests/test_other_shard.py\n")
+
     def test_what_record_writes_is_what_read_durations_reads(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "durations.tsv")
@@ -146,7 +151,10 @@ class RecordTest(unittest.TestCase):
 
 class CommandLineTest(unittest.TestCase):
     def run_script(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True)
+        # From the repository root: `record` keeps an entry while its file exists there.
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True, cwd=_REPO_ROOT
+        )
 
     def test_assign_prints_the_shard_one_file_to_a_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +175,16 @@ class CommandLineTest(unittest.TestCase):
             done = self.run_script("record", str(durations), str(shard_log))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0})
+
+    def test_record_keeps_the_entry_of_a_file_that_exists_and_drops_one_that_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shard_log, durations = Path(tmp, "shard.log"), Path(tmp, "durations.tsv")
+            shard_log.write_text(log("==> tests/test_a.py", "Ran 1 test in 20.000s"))
+            kept = Path(__file__).resolve().relative_to(_REPO_ROOT).as_posix()
+            durations.write_text(f"300\t{kept}\n40\ttests/test_deleted_long_ago.py\n")
+            done = self.run_script("record", str(durations), str(shard_log))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(shards.read_durations(durations), {"tests/test_a.py": 20.0, kept: 300.0})
 
     def test_anything_else_is_a_usage_error(self):
         for args in ((), ("assign",), ("assign", "x"), ("record", "x"), ("split", "a", "b")):

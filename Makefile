@@ -324,12 +324,10 @@ PYTHON_TEST_SHARD_BAD := invalid-PYTHON_TEST_SHARD
 # prints the files it was given and no others, so a run narrowed with
 # PYTHON_TEST_FILES="..." runs the files it names.
 python_test_shard_files = $(shell printf '%s\n' $(PYTHON_TEST_FILES) | python3 $(PYTHON_TEST_SHARDS_SCRIPT) assign $(PYTHON_TEST_DURATIONS) '$(1)' || echo $(PYTHON_TEST_SHARD_BAD))
-# The order the workers take the whole sweep in: longest first. Only the feed
-# to xargs reads an order; the captured output is still printed in
-# PYTHON_TEST_FILES order, so the blocks read in path order whatever order the
-# files ran in.
-PYTHON_TEST_RUN_ORDER = $(call python_test_shard_files,1/1)
-# The files this shard runs, in run order.
+# The files this shard runs, in the order the workers take them: longest
+# first. Only the feed to xargs reads the order; the captured output is still
+# printed in PYTHON_TEST_FILES order, so the blocks read in path order
+# whatever order the files ran in.
 PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 
 # How many of those files `test-python` and `coverage` run at once. They are
@@ -340,7 +338,7 @@ PYTHON_TEST_SHARD_ORDER = $(call python_test_shard_files,$(PYTHON_TEST_SHARD))
 # tests/ alone took ten of the job's twelve minutes while the other three sat
 # idle. Per file, the files spread across the workers and the sweep costs
 # about the total divided by this number, down to the slowest single file,
-# provided the long files start first (PYTHON_TEST_RUN_ORDER above).
+# provided the long files start first (PYTHON_TEST_SHARD_ORDER above).
 #
 # Set it to 1 to serialise. That is for reproducing a failure you suspect is
 # concurrency's doing, or for a machine you need the cores back on -- not for
@@ -371,7 +369,7 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a variable assigned in a subprocess cannot come back to the parent. And each
 # file's output still arrives as a labelled block, because it is captured to
 # its own file and printed afterwards in PYTHON_TEST_FILES order, whatever
-# order PYTHON_TEST_RUN_ORDER ran them in -- concurrent
+# order PYTHON_TEST_SHARD_ORDER ran them in -- concurrent
 # writers to one stream interleave mid-line and the "==> file" headers stop
 # meaning anything. What that costs is progress, and a run killed mid-sweep (a
 # CI cancellation, a step timeout) loses the captured output entirely, so each
