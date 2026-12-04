@@ -51,6 +51,8 @@ type Config struct {
 	// slog.Default() when nil.
 	Logger *slog.Logger
 	// Metrics records Prometheus metrics for requests, rejections, and Secret redactions; optional.
+	// Give each handler its own: the slot-capacity gauge holds one handler's MaxInFlight, so
+	// two handlers sharing a Metrics would report the last one's capacity beside both's use.
 	Metrics *Metrics
 	// TracerProvider emits OpenTelemetry server and upstream client spans; optional.
 	TracerProvider trace.TracerProvider
@@ -207,6 +209,7 @@ func NewHandler(cfg Config) (http.Handler, error) {
 
 	upstream := cfg.Upstream
 	metrics := cfg.Metrics
+	metrics.setSlotsCapacity(cfg.MaxInFlight)
 	tp := cfg.TracerProvider
 	cache := newResponseCache(cfg.Cache, metrics)
 	baseRoundTrip := func(req *http.Request) (*http.Response, error) {
@@ -442,12 +445,16 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 		release, ok := h.acquireSlot()
 		if !ok {
 			ev.Outcome = OutcomeThrottled
+			h.metrics.recordSlotRefusal()
 			writeThrottled(w, throttledMessage)
 			return
 		}
 		// The reverse proxy copies the whole response before it returns, so the slot covers
 		// the body the proxy buffers.
 		defer release()
+	} else {
+		h.metrics.addLongRunning(1)
+		defer h.metrics.addLongRunning(-1)
 	}
 
 	sanitizeRequestHeaders(out.Header, h.extraHeaders, h.policy.permitsUpgrade(info))
@@ -492,7 +499,13 @@ func (h *handler) acquireSlot() (release func(), ok bool) {
 	}
 	select {
 	case h.slots <- struct{}{}:
-		return func() { <-h.slots }, true
+		h.metrics.addSlotsInUse(1)
+		return func() {
+			// The gauge drops before the slot is freed, so a scrape never reads
+			// more slots in use than there are.
+			h.metrics.addSlotsInUse(-1)
+			<-h.slots
+		}, true
 	default:
 		return nil, false
 	}

@@ -2656,6 +2656,9 @@ AuditId = Literal[
 # Every `status` a fleet-audit `finish` stores, for `audit_report_stored`:
 # a typo fails at spec-load time, as `AuditId` does for the stream.
 AuditStatus = Literal["OPENED", "UPDATED", "CLEAN", "HELD", "NO_FORGE", "STORE_LEDGER"]
+# The grades a fleet audit gives a finding, `SEVERITIES` in the fleet-audit
+# skill's `audit_report.py`; a misspelt grade fails at load, not as a quiet miss.
+FindingSeverity = Literal["critical", "major", "minor"]
 
 # Environment names carrying the read credential, in precedence order. See
 # LedgerIssueContainsVerifier's docstring for what it has to be. A literal
@@ -3109,16 +3112,25 @@ _CLIPPED_CODE_HEAD_RE = re.compile(r'"code"\s*:\s*"((?:[^"\\]|\\.)*)')
 
 _INTERPRETER_CODE_FLAG = "-c"
 _USAGE_FLAGS = ("-h", "--help")
+_OPTION_TERMINATOR = "--"
+_OPTION_PREFIX = "-"
+_LONG_OPTION_PREFIX = "--"
+_OPTION_VALUE_SEPARATOR = "="
+_SHORT_OPTION_LEN = 2
 
 
 class WorkerRun(BaseModel):
     """One program run a case requires of a worker, or forbids: a script by its basename (or its
     module stem under ``-m``), the flags that have to follow it on the same shell segment as exact
-    words, and ``word_patterns``, regular expressions each of which some later word of the segment
+    words, ``word_patterns``, regular expressions each of which some later word of the segment
     must match on its own (``^(?:get|describe)$`` for a verb; a resource list such as
     ``pdb,validatingwebhookconfigurations`` is one word, so a pattern over the word reads it
-    whole, and a quoted mention of the whole command is one word that is no command), and
-    ``succeeded`` (for ``required_runs`` only), whether the command must have exited 0 (graded from
+    whole, and a quoted mention of the whole command is one word that is no command),
+    ``positional_patterns``, regular expressions that must match the leading positional (non-flag)
+    words after the script in order after skipping options (with ``boolean_flag_patterns`` naming
+    options that do not consume the following word, and ``optional_leading_patterns`` naming
+    optional leading positional tokens such as ``gcloud`` release tracks to strip before matching),
+    and ``succeeded`` (for ``required_runs`` only), whether the command must have exited 0 (graded from
     the worker trajectory's terminal call exit status; a non-zero or unrecorded exit does not count;
     to ensure the call's exit status faithfully reflects the command, the command segment must run
     alone on its line; connectives at depth 0 such as preceding or following ``&&``, ``||``, ``|``,
@@ -3135,9 +3147,12 @@ class WorkerRun(BaseModel):
     script: str
     flags: list[str] = Field(default_factory=list)
     word_patterns: list[str] = Field(default_factory=list)
+    positional_patterns: list[str] = Field(default_factory=list)
+    boolean_flag_patterns: list[str] = Field(default_factory=list)
+    optional_leading_patterns: list[str] = Field(default_factory=list)
     succeeded: bool = False
 
-    @field_validator("word_patterns")
+    @field_validator("word_patterns", "positional_patterns", "boolean_flag_patterns", "optional_leading_patterns")
     @classmethod
     def _word_patterns_compile(cls, patterns: list[str]) -> list[str]:
         for pattern in patterns:
@@ -3146,6 +3161,14 @@ class WorkerRun(BaseModel):
             except re.error as error:
                 raise ValueError(f"word pattern {pattern!r} does not compile: {error}") from error
         return patterns
+
+    @model_validator(mode="after")
+    def _positional_options_need_positional_patterns(self) -> WorkerRun:
+        if (self.boolean_flag_patterns or self.optional_leading_patterns) and not self.positional_patterns:
+            raise ValueError(
+                "boolean_flag_patterns and optional_leading_patterns apply only with positional_patterns"
+            )
+        return self
 
     @field_validator("script")
     @classmethod
@@ -3223,9 +3246,9 @@ def _cut_command_read(line: str, argvs: list[list[str]], parts: list[str]) -> tu
 def _refused_part_can_hold(part: str, run: WorkerRun) -> bool:
     """Whether a part that the reader refuses can hold ``run``. A run is an argv with the script
     as a word (by its basename, or its module stem after ``-m``), each flag as a word, and for
-    each word pattern a word that matches it. So the part can hold the run only when its text,
-    with the line continuations and the quoting characters off, has all of those words. The
-    limit of this test: a run that reaches the script by another spelling (through a variable,
+    each word or positional pattern a word that matches it. So the part can hold the run only when
+    its text, with the line continuations and the quoting characters off, has all of those words.
+    The limit of this test: a run that reaches the script by another spelling (through a variable,
     or with a word that holds a blank or an operator character inside quotes) is not found,
     and the check is graded on what was read."""
     bare = part.replace(_SHELL_LINE_CONTINUATION, "").translate(_SHELL_QUOTING_CHARS_OFF)
@@ -3234,7 +3257,14 @@ def _refused_part_can_hold(part: str, run: WorkerRun) -> bool:
     named = any(os.path.basename(word) == run.script for word in words) or any(
         flag == _INTERPRETER_MODULE_FLAG and module == stem for flag, module in zip(words, words[1:])
     )
-    return named and _words_after_carry(words, run)
+    return (
+        named
+        and all(flag in words for flag in run.flags)
+        and all(
+            any(re.search(pattern, word) for word in words)
+            for pattern in (*run.word_patterns, *run.positional_patterns)
+        )
+    )
 
 
 def _refused_part_naming(refused: list[tuple[str, str]], runs: list[WorkerRun]) -> tuple[str, str] | None:
@@ -3437,10 +3467,63 @@ def _argv_runs(argv: list[str], run: WorkerRun) -> bool:
     return False
 
 
+def _positional_words(words: list[str], boolean_flag_patterns: list[str]) -> list[str]:
+    """Positional (non-flag) words from ``words``, skipping options and their values.
+
+    Stops option parsing at ``--``. A token starting with ``-`` (other than bare ``-``)
+    is skipped as a flag: one carrying ``=``, one matching ``boolean_flag_patterns``, or
+    a single-dash token longer than two characters (an attached short-flag value such as
+    ``-ndebug`` or ``-fmanifest.yaml``) consumes only itself; any other flag also
+    consumes the next token as its value when that token is bare ``-`` or does not start
+    with ``-``.
+    """
+    positionals: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == _OPTION_TERMINATOR:
+            positionals.extend(words[index + 1 :])
+            break
+        if word.startswith(_OPTION_PREFIX) and word != _OPTION_PREFIX:
+            is_single_token = (
+                _OPTION_VALUE_SEPARATOR in word
+                or any(re.search(pattern, word) for pattern in boolean_flag_patterns)
+                or (not word.startswith(_LONG_OPTION_PREFIX) and len(word) > _SHORT_OPTION_LEN)
+            )
+            if not is_single_token and index + 1 < len(words):
+                next_word = words[index + 1]
+                if next_word == _OPTION_PREFIX or not next_word.startswith(_OPTION_PREFIX):
+                    index += 2
+                    continue
+            index += 1
+            continue
+        positionals.append(word)
+        index += 1
+    return positionals
+
+
 def _words_after_carry(words: list[str], run: WorkerRun) -> bool:
-    """Whether the words after the script carry every flag as an exact word and, for every word
-    pattern, some word that matches it on its own."""
-    return all(flag in words for flag in run.flags) and all(any(re.search(pattern, word) for word in words) for pattern in run.word_patterns)
+    """Whether the words after the script carry every flag as an exact word, for every word
+    pattern some word that matches it on its own, and (when ``positional_patterns`` is set)
+    leading positional words matching each pattern in order after skipping options and any
+    matching ``optional_leading_patterns``."""
+    if not (
+        all(flag in words for flag in run.flags)
+        and all(any(re.search(pattern, word) for word in words) for pattern in run.word_patterns)
+    ):
+        return False
+    if not run.positional_patterns:
+        return True
+    positionals = _positional_words(words, run.boolean_flag_patterns)
+    for pattern in run.optional_leading_patterns:
+        if positionals and re.search(pattern, positionals[0]):
+            positionals = positionals[1:]
+    if len(positionals) < len(run.positional_patterns):
+        return False
+    return all(
+        re.search(pattern, word) is not None
+        for pattern, word in zip(run.positional_patterns, positionals)
+    )
 
 
 def _code_call_text_and_clip(entry: dict[str, Any]) -> tuple[str | None, bool]:
@@ -4799,6 +4882,89 @@ class DelegatedToVerifier(BaseVerifier):
             elapsed_time=time.monotonic() - start,
             reason=f"the chain delegated to {seen}",
         )
+
+
+# How much of the answer's headline a reply_chat reason quotes, so a failure
+# names the message it read without echoing a long answer.
+_REPLY_CHAT_HEADLINE_ECHO = 80
+
+_NO_ANSWER_CHAT_REASON = (
+    "the run did not report the chat message its answer was laid out with: the record came "
+    "through a transport other than the inject door, or the door rebuilt the answer after a "
+    "restart and kept no chat entry, so this check could not be evaluated"
+)
+
+
+@VERIFIERS.register("reply_chat")
+class ReplyChatVerifier(BaseVerifier):
+    """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
+
+    A chat user reads the answer's layout, not only its words: a bold
+    headline, the rest folded, its options as buttons, and one button for a
+    declared next step (spec-a2a-payloads.md, "Chat messages"). The inject
+    door records the chat message each post was laid out with, and the
+    harness keeps the answer's (``TranscriptSnapshot.answer_chat``). This
+    reads that and nothing else.
+
+    ``headline``: the answer has a non-empty headline.
+    ``next_step``: exactly one choice is a next step (``next: true``).
+    ``min_choices``: at least this many choices that are not a next step,
+    the options an answer offers to choose between.
+    At least one is set.
+
+    An answer laid out with no chat message fails every check. Fails closed: a
+    run that could not say (the api transport, which no CI lane uses) is
+    ``status="error"``, never a pass or a fail, and so is an answer the door
+    rebuilt after a restart, which keeps no chat entry. A door older than the
+    chat entry records none, which reads as an answer with none.
+    """
+
+    type: Literal["reply_chat"]
+    headline: bool = False
+    next_step: bool = False
+    min_choices: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _one_check_set(self) -> "ReplyChatVerifier":
+        if not self.headline and not self.next_step and self.min_choices is None:
+            raise ValueError("reply_chat needs at least one of headline, next_step, min_choices")
+        return self
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_TRANSCRIPT_REASON
+            )
+        if snap.answer_chat is None:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start, reason=_NO_ANSWER_CHAT_REASON
+            )
+        chat = snap.answer_chat
+        if not chat:
+            return VerificationResult(
+                success=False,
+                elapsed_time=time.monotonic() - start,
+                reason="the answer was posted as text alone: it carried no chat message to lay it out",
+            )
+        choices = [c for c in chat.get("choices") or [] if isinstance(c, dict)]
+        steps = [c for c in choices if c.get("next") is True]
+        options = [c for c in choices if c.get("next") is not True]
+        headline = str(chat.get("headline") or "").strip()
+        problems = []
+        if self.headline and not headline:
+            problems.append("the answer's chat message has no headline")
+        if self.next_step and len(steps) != 1:
+            problems.append(f"the answer offers {len(steps)} next-step button(s), not exactly one")
+        if self.min_choices is not None and len(options) < self.min_choices:
+            problems.append(f"the answer offers {len(options)} choice(s), fewer than {self.min_choices}")
+        seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
+        if problems:
+            return VerificationResult(
+                success=False, elapsed_time=time.monotonic() - start, reason=f"{'; '.join(problems)} ({seen})"
+            )
+        return VerificationResult(success=True, elapsed_time=time.monotonic() - start, reason=seen)
 
 
 # The dispatcher's record of a worker that ran out of its turn budget: the
@@ -10026,6 +10192,8 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "ingress-gateway-healthcheck-mismatch", "network-daemonset-missing-ccc-toleration",
         "image-pull-failing", "apiserver-configmap-lease-write-storm",
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
+        "observability-agent-oom-or-crashloop",
+        "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10034,6 +10202,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "autoscaler-out-of-resources", "dangling-compute-class", "ccc-unbacked-manual-fallback",
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
+        "nap-multifamily-node-affinity",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
@@ -10991,7 +11160,7 @@ def report_store_command(
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
-    the ``title``, ``recommendation`` and ``remediation`` of each finding whose id contains
+    the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
     every fragment (``findings``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
@@ -11018,7 +11187,7 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
             }}
         if {fragments!r}:
             entry[{_LISTED_FINDINGS_KEY!r}] = [
-                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
+                {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
             ]
@@ -11165,7 +11334,10 @@ class StoredFindingCheck(BaseModel):
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
-    impact, which ``finish`` keeps with the title, is not read). ``planted_mark`` is
+    impact, which ``finish`` keeps with the title, is not read). ``severity`` is
+    the finding's ``severity`` as stored, the grade the collector computed and
+    the run published, read as data rather than from a ledger body that may
+    list or cut a finding by its grade. ``planted_mark`` is
     the mark of a previous run the case's stack planted: when no envelope of
     the store holds it, the plant is gone and the check is an error, not a pass.
     """
@@ -11181,6 +11353,7 @@ class StoredFindingCheck(BaseModel):
     forbidden_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
+    severity: FindingSeverity | None = None
     planted_mark: str | None = None
 
     @model_validator(mode="after")
@@ -11238,6 +11411,8 @@ class StoredFindingCheck(BaseModel):
         kept = [word for word in self.title_lacks if word in title]
         if kept:
             found.append(f"its title holds {kept}")
+        if self.severity is not None and finding.get("severity") != self.severity:
+            found.append(f"its severity is {finding.get('severity')!r}, not {self.severity!r}")
         return found
 
 
@@ -11454,7 +11629,7 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     it: what the collector observed and ``finish`` published, read where it was
     stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
     also carries ids a run held without finding them.
-    ``finding`` reads one finding's title, recommendation and remediation as data
+    ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
 
     No envelope from this run is a fail: the audit published nothing where the

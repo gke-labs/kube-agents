@@ -4,6 +4,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 
 ## Prerequisites
 
+- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it, and the A2A console requires it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` so the operator holds the A2A console back
 - Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release
@@ -260,8 +261,8 @@ feeds `FLUENT_BIT_IMAGE`:
 Each takes `repository` and `tag`; the pins are those in `images.json`, which
 `make mirror-images` copies, and the operator's compiled defaults and the chart's
 own copy in `templates/_helpers.tpl` (`kube-agents.a2aBusImageDefaults`) are the
-same pins (`make images-check` holds the four in step). The reloader and the
-exporter are pinned by digest as well as tag. Under
+same pins (`make images-check` holds the four in step). All four are pinned by
+digest as well as tag. Under
 `global.thirdPartyImageRegistry` each renders as `<prefix>/<trailing name>:<tag>`
 with the digest dropped, because the mirror holds the copy by tag and the
 copy's digest differs from the upstream one. A release whose values carry no
@@ -308,7 +309,7 @@ for the model's provider split evenly across `litellm.replicaCount`; a replica
 whose share is spent refuses model calls until the window ends, and exports the
 remaining share as `litellm_provider_remaining_budget_metric`
 ([details](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-a-spend-ceiling)).
-On a Claude model the gateway
+On a Claude model behind `anthropic`, `vertex_ai` or `sap` the gateway
 drops `temperature`, `top_p` and `top_k` from every request
 ([why](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#setting-the-default-model)),
 and only a Claude model gets the prompt-caching breakpoints
@@ -534,7 +535,9 @@ in the credentials Secret, or custom environment variables for `vertex_ai`:
 - **Any other LiteLLM provider** (`azure`, `bedrock`, `databricks`, ...): set
   `litellm.modelProvider` to the slug, `litellm.modelDefaultName` to the model
   (required; the chart has no default for it), and the driver's variables in
-  the Secret.
+  the Secret. For `openrouter` that is `OPENROUTER_API_KEY`, with the model
+  in OpenRouter's `<vendor>/<model>` form
+  ([what the chart derives for it](https://gke-labs.github.io/kube-agents/concepts/inference-gateway/#other-litellm-providers)).
 - **An OpenAI-compatible gateway behind OAuth2 client credentials.** With
   `openai_compatible` and `OPENAI_COMPATIBLE_OAUTH_TOKEN_URL`,
   `OPENAI_COMPATIBLE_OAUTH_CLIENT_ID` and `OPENAI_COMPATIBLE_OAUTH_CLIENT_SECRET`
@@ -1027,20 +1030,27 @@ off a real install, and a listed member's posts through any app in the workspace
 
 How many delegate requests one AgentProfile task may make, each minted or refused using one up;
 the A2A gateway refuses one past it under its `delegation.rounds` rule. `1`, the default, is the
-only value supported until a profile task's later rounds ship: the values schema and the render
+only value supported for now (lifting it is a later change): the values schema and the render
 refuse any other. The controller manager renders `A2A_DELEGATION_ROUNDS_MAX=1` onto the gateway,
 and an `A2A_DELEGATION_ROUNDS_MAX` it carries from `operator.extraEnv` other than `1` is refused
 in its startup log and rendered as `1`.
 
-### Microsoft Teams on the A2A gateway (`A2A_TEAMS_BACKEND`)
+### Microsoft Teams on the A2A gateway
 
-An `operator.extraEnv` entry `A2A_TEAMS_BACKEND=true` (no value key yet) has the A2A gateway's
-`teams` backend consume the credential broker's Teams queue for every `PlatformAgent` whose
-`integration.teams` is enabled, in place of the Planning Agent's Teams adapter: replies render as
-Adaptive Cards, the gateway's `chat.notify` route posts proactive alerts and reports into
-`integration.teams.homeChannel`, the agent's delivery resolver names Teams for the roster's scheduled reports (a Hermes cron job that names `deliver: teams` or `deliver: chat` by hand does not reach Teams there: the Hermes scheduler has no Teams platform on an armed install), and the broker admits the gateway on its Teams routes only on this switch. Off by default,
-so an operator upgrade moves no Teams install on its own. `docs/chatops/microsoft-teams.md` in the
-repository has the details.
+The A2A gateway's `teams` backend consumes the credential broker's Teams queue for every
+`PlatformAgent` whose `integration.teams` is enabled, in place of the Planning Agent's Teams
+adapter, unless the CR's `spec.integration.teams.backend` is `hermes`. An `operator.extraEnv` entry
+`A2A_TEAMS_BACKEND=false` keeps every `PlatformAgent` that names no backend on the Planning Agent's
+adapter; `true` or unset changes nothing, and the field on the CR wins either way.
+`platformAgent.integration.teams.backend` and `platformAgent.integration.teams.answerFeedback` set
+the two CR fields.
+
+On the gateway, replies render as Adaptive Cards, the gateway's `chat.notify` route posts proactive
+alerts and reports into `integration.teams.homeChannel`, and the agent's delivery resolver names
+Teams for the roster's scheduled reports. A Hermes cron job that names `deliver: teams` or
+`deliver: chat` by hand does not reach Teams there: the Hermes scheduler has no Teams platform on
+such an install. The broker admits the gateway on its Teams routes only while the gateway serves
+Teams. `docs/chatops/microsoft-teams.md` in the repository has the details.
 
 ### Data volume size (`platformAgent.storage.size`)
 
@@ -1243,6 +1253,31 @@ set, needs `upgrade.sh --drop-undeclared-values`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#one-incident-per-workload)
 has the fold rules.
 
+`platformAgent.deployment.autonomyPilot` is a preset that expands into the Earned Autonomy pilot's
+`KUBEAGENTS_*` entries in `spec.deployment.env`. With `enabled: false` (the default), it renders no
+entries. Setting `enabled: true` emits `KUBEAGENTS_DIAL="on"`,
+`KUBEAGENTS_POST_MERGE_CHECK="report"`, and `KUBEAGENTS_AUTOMERGE` set to `mode` (`"practice"` by
+default, or `"on"`). Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
+`^[UW][A-Z0-9]{2,20}$`) and emits a comma-joined `KUBEAGENTS_DIAL_ADMINS` when non-empty; leaving
+`admins` empty omits the variable, so the operator pins it empty and the Slack Home tab dial stays
+read-only for everyone. Optional `maxRisk` accepts `""` (default, omits
+`KUBEAGENTS_AUTOMERGE_MAX_RISK`), `"off"`, `"low"`, or `"medium"`, emitting
+`KUBEAGENTS_AUTOMERGE_MAX_RISK` when non-empty (the credential broker treats unset and `"off"` the
+same). Quote `"on"` and `"off"` in YAML values files so YAML 1.1 parsers keep them as strings.
+Multi-project fleets that also need `GKE_PROJECTS` keep setting it in
+`platformAgent.deployment.env`. An explicit entry with the same name in
+`platformAgent.deployment.env` wins over the preset without creating duplicate env names. While
+`enabled` is `true`, a `valueFrom` entry for `KUBEAGENTS_DIAL`, `KUBEAGENTS_POST_MERGE_CHECK`,
+`KUBEAGENTS_AUTOMERGE`, or (when `admins` is non-empty) `KUBEAGENTS_DIAL_ADMINS` fails the render,
+because the operator forwards only literal values for those variables to the agent pod's managed
+`.env` and the shell sandbox. A `valueFrom` entry for `KUBEAGENTS_AUTOMERGE_MAX_RISK` overrides the
+preset, because only the credential broker reads it and the operator forwards `valueFrom` entries
+there. Both `values.schema.json` and the template reject invalid `mode`, `maxRisk`, and `admins`
+values. A re-tag to a chart that does not declare the key, after it was set, needs
+`upgrade.sh --drop-undeclared-values`. The
+[autonomy pilot runbook](https://gke-labs.github.io/kube-agents/deploy/autonomy-pilot/) covers
+prerequisites, `.kube-agents/automation.yaml`, and Phase 1/Phase 2 rollout steps.
+
 #### PlatformAgent annotations
 
 `platformAgent.annotations` is copied onto the CR's `metadata.annotations`, and
@@ -1250,9 +1285,12 @@ it is the chart's route to the `kubeagents.x-k8s.io/*` annotations the operator
 reads, such as `prevent-deletion`, `enable-litellm-network-policy`, and
 `otlp-collector-namespace` (see the
 [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)).
-The Terraform composition uses the same route for one annotation the operator
-does not read, `network-policy-enforcement: absent-accepted`, the record of an
-install that chose to proceed onto a cluster enforcing no NetworkPolicy.
+The Terraform composition uses the same route for
+`network-policy-enforcement: absent-accepted`, the record of an install that
+chose to proceed onto a cluster enforcing no NetworkPolicy. The operator reads
+it: the A2A console requires NetworkPolicy enforcement, so with this annotation
+the operator runs no A2A console. A direct Helm install onto a cluster without
+enforcement should set it here.
 Four of those the chart also stamps from values: `litellm.networkPolicy=false`
 stamps `enable-litellm-network-policy: "false"`, a non-empty
 `telemetry.collectorNamespace` stamps `otlp-collector-namespace`, and
@@ -1418,14 +1456,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 
@@ -1753,6 +1792,37 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. No schedule
 runs on it yet.
+
+`profiles.custom` is a list of profiles of your own, rendered when
+`platformAgent.enabled` is set, like the built-ins. Each entry renders one
+`AgentProfile` named by its `name`. It takes `name`, `description` and
+`persona.image`, and optionally `harness.{image,model,maxTurns}`, `allowedTiers` (`read`,
+`unattended` or both; `read` by default), `parameters`, `lifecycle`,
+`concurrency` and `resources`; `values.yaml` shows the defaults.
+
+```yaml
+profiles:
+  custom:
+    - name: finops
+      description: Answers cost questions from billing and usage data.
+      persona:
+        image: registry.example/personas/finops:1.0
+```
+
+`persona.image` is your image's full reference, with a tag or a digest (a bare
+repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
+holds the chart's images and not yours. `harness.image` is the chart's worker,
+as `{repository, tag}`, and follows the mirror and the chart's tag.
+`parameters` repeats the list the persona image declares, in its order. The
+design has the worker refuse a task when the profile's list and the persona's
+differ; nothing checks a custom profile's list for you.
+
+The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
+`tse`, `cluster`, `fleet-audit`, `platform` or `session`. An entry takes no
+other field of the spec, such as a ServiceAccount of its own, topic grants,
+tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
+resource; a profile that needs one is an `AgentProfile` manifest applied
+beside the release (`k8s-operator/examples/`).
 
 ## Uninstalling
 

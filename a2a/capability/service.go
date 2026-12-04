@@ -229,7 +229,9 @@ type Response struct {
 	RequestID string `json:"requestId,omitempty"`
 	// RunClaimsChecked says this verifier compared the request's run claims
 	// (requester, interactive, scheduled run) with the grant's, which it does
-	// on every profile.run it allows (#5624). A verifier from before the
+	// on every profile.run it allows (#5624) but one: a request carrying no
+	// run claims against a grant binding some is allowed unchecked, so it
+	// runs without them (PermitsProfile's downgrade, #7733). A verifier from before the
 	// claims decodes them leniently and drops them unchecked, so it never
 	// sets this: a caller that would mint the claims into a credential mints
 	// them only when it is set, and fails closed on an older verifier.
@@ -317,10 +319,18 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 	}
 	if req.Verb == VerbProfileRun {
 		claims := RunClaims{Requester: req.Requester, Interactive: req.Interactive, ScheduledRun: req.ScheduledRun}
-		if err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims); err != nil {
+		checked, err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims)
+		if err != nil {
 			return Response{Reason: Reason(err)}
 		}
-		return Response{Allowed: true, RunClaimsChecked: true}
+		if !checked && s.Log != nil {
+			// The downgrade (PermitsProfile): the operator's sign of a
+			// dispatcher that forwards no claims beside a gateway that
+			// mints them. Named by key, never by claim value.
+			s.Log.Info("profile.run permitted without the grant's run claims: the request carries none, so the task runs without them",
+				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision)
+		}
+		return Response{Allowed: true, RunClaimsChecked: checked}
 	}
 	if req.Profile != "" || req.Tier != "" || req.Trigger != nil {
 		return Response{Reason: "profile, tier and trigger are only read for profile.run"}
@@ -551,8 +561,9 @@ func (c *Client) CheckProfileRun(ctx context.Context, ref Ref, profile string, t
 // the verifier holds equal to the grant's. claimsChecked is the permitting
 // answer's RunClaimsChecked: true only when err is nil and the verifier says
 // it compared the claims. A verifier from before the claims permits without
-// it, having dropped them unchecked, so a caller mints the claims into a
-// credential only when claimsChecked is set.
+// it, having dropped them unchecked, and so does this one when claims is
+// empty against a grant binding some (PermitsProfile's downgrade), so a
+// caller mints the claims into a credential only when claimsChecked is set.
 func (c *Client) CheckProfileRunClaims(ctx context.Context, ref Ref, profile string, tier Tier, target Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
 	resp, err := c.check(ctx, Request{
 		Ref: ref, Verb: VerbProfileRun, Resource: target, Profile: profile, Tier: tier, Trigger: trigger,

@@ -306,7 +306,19 @@ func TestWorkerRefusals(t *testing.T) {
 			credentials: []string{with(reportOnly)},
 			identities:  map[string]Identity{testWorker: {Profile: testProfile, Tier: taskcred.ReportTier}},
 			reason:      ReasonTaskCredential,
-			detail:      "report credential",
+			detail:      "names no cluster",
+		},
+		{
+			// A claims-only credential (#5624): verified and bound, and still
+			// refused, since it names no cluster.
+			name: "a claims-only credential",
+			credentials: []string{with(func(c *taskcred.Claims) {
+				c.Target = nil
+				c.Requester = &taskcred.Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+				c.Interactive = true
+			})},
+			reason: ReasonTaskCredential,
+			detail: "names no cluster",
 		},
 		{
 			name:        "a target that is not a GKE cluster name",

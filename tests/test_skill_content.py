@@ -794,5 +794,174 @@ class PlatformWorkloadTroubleshootingBatchingTest(unittest.TestCase):
         )
 
 
+class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
+    """Pins the DR regional machine-family availability & quota pre-check across
+    capacity-obtainability/SKILL.md and stockout_prevention_sop.md."""
+
+    def test_capacity_obtainability_documents_dr_regional_parity_workflow(self):
+        skill = (
+            REPO_ROOT / "agents/platform/skills/capacity-obtainability/SKILL.md"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "## Disaster recovery (DR) regional parity pre-check",
+            "--dr-region",
+            "--primary-region",
+            "--knowledge-dir",
+            "--fixture-file",
+            "Unattended daily stockout-prevention sweeps pass neither flag",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "zone ~ ^<dr-region>- AND deprecated.state!=OBSOLETE",
+            "gcloud compute regions describe <dr-region>",
+            "resourceLabels",
+            "Quota is separate from live capacity.",
+            "Matching regions produce no finding",
+            "**`capacity`**",
+            "**`quota`**",
+            "**`capacity,quota`**",
+            "**CPU platform**",
+            "**Local SSD**",
+            "**GPU or accelerator**",
+            "**Node image**",
+            "**Minimum CPU platform**",
+            "staging",
+        ):
+            self.assertIn(expected, skill, f"capacity-obtainability/SKILL.md missing {expected!r}")
+
+    def test_stockout_sop_documents_dr_regional_parity_under_section_3_7(self):
+        sop = (
+            REPO_ROOT / "agents/platform/governance/stockout_prevention_sop.md"
+        ).read_text(encoding="utf-8")
+        section = sop.split("#### 3.7 ")[1].split("#### 3.8 ")[0]
+        for expected in (
+            "DR regional parity pre-check",
+            "activates in `fleet_stockout.py` only when an operator explicitly passes",
+            "--dr-region",
+            "--knowledge-dir",
+            "unattended daily sweeps pass none of these flags",
+            "dr_pairs",
+            "gcloud compute machine-types list",
+            "deprecated.state!=OBSOLETE",
+            "manifest.dr_region_parity",
+            "findings.json",
+            "capacity,quota",
+            "CPU platform, local SSD, GPU or accelerator, node image, and minimum CPU platform",
+            "staging test",
+            "matching DR regions",
+        ):
+            self.assertIn(expected, section, f"stockout_prevention_sop.md §3.7 missing {expected!r}")
+
+
+class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
+    """Pins Part of #2797 mesh version skew, Envoy xDS NACK, and release-channel pre-change checks."""
+
+    def test_service_connectivity_and_pod_crashloop_cover_mesh_skew_and_envoy_nacks(self):
+        for rel in (
+            "agents/cluster/skills/service-connectivity/SKILL.md",
+            "agents/cluster/persona/skills/service-connectivity/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "istio-system",
+                "asm-system",
+                "controlplanerevisions.mesh.cloud.google.com",
+                "istio-proxy",
+                "istio.io/rev",
+                "proxy.istio.io/config",
+                "istio_authn",
+                "no_healthy_upstream",
+                "gcloud container fleet mesh describe",
+                "Do not recommend raising `istio-proxy` `resources.limits.memory`",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+        for rel in (
+            "agents/cluster/skills/pod-crashloop-oom/SKILL.md",
+            "agents/cluster/persona/skills/pod-crashloop-oom/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("istio_authn", content, rel)
+            self.assertIn("service-connectivity", content, rel)
+
+    def test_routing_exempts_mesh_nacks_from_system_namespace_folding(self):
+        cluster_soul = (REPO_ROOT / "agents/cluster/SOUL.md").read_text(encoding="utf-8")
+        section = cluster_soul[cluster_soul.index("## 3. Skill Discovery") : cluster_soul.index("## 4.")]
+        self.assertIn("service-mesh / Envoy NACK symptoms", section)
+        self.assertIn("istio_authn", section)
+
+        session_persona = (REPO_ROOT / "a2a/persona/session/persona.md").read_text(encoding="utf-8")
+        self.assertIn("Envoy xDS NACK loops", session_persona)
+
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/skills/gke-workload-troubleshooting/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-troubleshooting/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("istio_authn", content, rel)
+            self.assertIn("asm-system", content, rel)
+
+    def test_gke_upgrades_and_sops_warn_before_release_channel_change_on_managed_mesh(self):
+        for rel in (
+            "agents/platform/SOUL.md",
+            "agents/platform/AGENTS.md",
+            "agents/platform/skill-overlays/gke-upgrades/append.md",
+            "agents/platform/skills/gke-upgrades/SKILL.md",
+            "agents/platform/governance/fleet_consistency_drift_sop.md",
+            "agents/platform/governance/security_patch_orchestrator_sop.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "Managed Cloud Service Mesh",
+                "## Release channel changes with managed Cloud Service Mesh",
+                "mesh_skew_check.py",
+                "--kubeconfig",
+                "gcloud container fleet mesh describe",
+                "istio-proxy",
+            ):
+                if (
+                    expected == "## Release channel changes with managed Cloud Service Mesh"
+                    and (rel.startswith("agents/platform/governance/") or rel == "agents/platform/SOUL.md")
+                ):
+                    continue
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+            if rel not in ("agents/platform/AGENTS.md", "agents/platform/SOUL.md"):
+                self.assertIn("no_healthy_upstream", content, f"{rel} missing 'no_healthy_upstream'")
+            else:
+                self.assertIn("gke-upgrades", content, f"{rel} missing 'gke-upgrades'")
+                self.assertIn("Envoy xDS NACK", content, f"{rel} missing 'Envoy xDS NACK'")
+            if rel.startswith("agents/platform/governance/"):
+                self.assertIn(
+                    "no extra kubeconfig or in-cluster read",
+                    content,
+                    f"{rel} must not contradict unattended audit read contract",
+                )
+            if rel != "agents/platform/SOUL.md":
+                self.assertIn(
+                    "does not support changing GKE release channels",
+                    content,
+                    f"{rel} must match Cloud Service Mesh channel-change documentation",
+                )
+                self.assertIn(
+                    "new cluster on the target",
+                    content.lower(),
+                    f"{rel} must prescribe provisioning a new cluster on the target channel",
+                )
+            self.assertNotIn(
+                "unless explicitly migrated via",
+                content.lower(),
+                f"{rel} must not cite unsupported in-place Fleet API / ControlPlaneRevision migration",
+            )
+
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            step3 = content[content.index("3. If the scan ends") : content.index("4. Otherwise,")]
+            self.assertIn("service-mesh / Envoy NACK symptoms", step3, rel)
+
+
 if __name__ == "__main__":
     unittest.main()

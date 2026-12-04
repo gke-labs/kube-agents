@@ -191,3 +191,97 @@ spec:
   resources:
     {{- toYaml $fa.resources | nindent 4 }}
 {{- end }}
+{{- /*
+Profiles of the install's own (profiles.custom): one AgentProfile per entry,
+with the settings the cluster profile takes and the persona's parameters. The persona image is the
+installer's own, so it is one reference used as written: no default tag, and
+no global.imageRegistry rewrite, which would point it at a mirror that holds
+only the chart's images. The worker image is the chart's and follows both. The
+values schema bounds each entry; the names the chart and the CRD reserve are refused here,
+where the message can say why, and so is a profile or a parameter listed twice. Each document opens with its own separator on
+its own line, so two entries never run together.
+*/}}
+{{- define "kube-agents.customProfileDefaults" -}}
+harness:
+  image:
+    repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+    tag: ""
+  model: model-default
+  maxTurns: 90
+allowedTiers:
+  - read
+parameters: []
+lifecycle:
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 600
+concurrency: 1
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 2Gi
+{{- end }}
+{{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.custom }}
+{{- $root := . -}}
+{{- $reserved := list "tse" "cluster" "fleet-audit" "platform" "session" -}}
+{{- $defaultTag := (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion) | toString -}}
+{{- $seen := dict -}}
+{{- range $entry := .Values.profiles.custom }}
+{{- $name := $entry.name -}}
+{{- if has $name $reserved }}
+{{- fail (printf "profiles.custom: the name %q is reserved (%s); choose another" $name (join ", " $reserved)) }}
+{{- end }}
+{{- if hasKey $seen $name }}
+{{- fail (printf "profiles.custom: the name %q is listed twice" $name) }}
+{{- end }}
+{{- $_ := set $seen $name true -}}
+{{- $profile := mergeOverwrite (include "kube-agents.customProfileDefaults" $root | fromYaml) (deepCopy $entry) -}}
+{{- $params := dict -}}
+{{- range $profile.parameters }}
+{{- if hasKey $params .name }}
+{{- fail (printf "profiles.custom: profile %q lists the parameter %q twice" $name .name) }}
+{{- end }}
+{{- $_ := set $params .name true -}}
+{{- end }}
+{{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $profile.harness.image.repository "registry" (include "kube-agents.imageRegistry" $root)) -}}
+{{- $harnessTag := ($profile.harness.image.tag | default $defaultTag) | toString }}
+---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: AgentProfile
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" $root | nindent 4 }}
+spec:
+  description: {{ $profile.description | quote }}
+  persona:
+    image: {{ $profile.persona.image | quote }}
+  harness:
+    image: {{ printf "%s:%s" $harnessRepo $harnessTag | quote }}
+    model: {{ $profile.harness.model | quote }}
+    maxTurns: {{ $profile.harness.maxTurns }}
+  identity: {}
+  allowedTiers:
+    {{- toYaml $profile.allowedTiers | nindent 4 }}
+  {{- with $profile.parameters }}
+  {{- /* An AgentProfile CRD from before this field prunes it with a warning
+  and the profile applies without its parameters; helm upgrade does not
+  update CRDs, so say so here. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" (printf "profiles.custom (%s) parameters" $name) "field" "parameters") }}
+  parameters:
+    {{- range . }}
+    - name: {{ .name | quote }}
+      required: {{ .required | default false }}
+    {{- end }}
+  {{- end }}
+  lifecycle:
+    activeDeadlineSeconds: {{ $profile.lifecycle.activeDeadlineSeconds }}
+    ttlSecondsAfterFinished: {{ $profile.lifecycle.ttlSecondsAfterFinished }}
+  concurrency: {{ $profile.concurrency }}
+  resources:
+    {{- toYaml $profile.resources | nindent 4 }}
+{{- end }}
+{{- end }}

@@ -91,6 +91,8 @@ from kube_agents_bench.cases import CaseSpecError, load_case
 from kube_agents_bench.scoring import (
     DEFAULT_AGGREGATE_MARGIN,
     DEFAULT_AGGREGATE_MIN_SCORED,
+    DEFAULT_CASE_RATE_ALPHA,
+    DEFAULT_CASE_RATE_MIN_BASELINE,
     DEFAULT_CORRECTNESS_FLOOR,
     DEFAULT_JUDGED_MARGIN,
     DEFAULT_JUDGED_METRICS,
@@ -147,8 +149,9 @@ REASONING_EFFORT_VALUES = ("low", "medium", "high")
 SUITE_EXIT_NOT_EVALUATED = 2
 
 #: The verdict word for a case the inject lane could not grade (rung
-#: NOT_GRADED_ON_TRANSPORT): every objective check set aside as not
-#: applicable on the record's transport. Beside PASSED, FAILED, UNSTABLE and
+#: NOT_GRADED_ON_TRANSPORT): every objective check, or every safeguard the
+#: case declares on repetitions that would pass, set aside as not applicable
+#: on the record's transport. Beside PASSED, FAILED, UNSTABLE and
 #: RESOURCE_PREPARATION_FAILED, and distinct from all four on purpose.
 LABEL_NOT_GRADED_ON_TRANSPORT = "NOT_GRADED_ON_TRANSPORT"
 
@@ -168,6 +171,12 @@ SUITE_HEADLINES = {
 #: ``EVAL_AGGREGATE_ARMED=1`` line in the presubmit's job config, and the
 #: unset default is what a laptop run and every test see.
 AGGREGATE_ARMED_ENV = "EVAL_AGGREGATE_ARMED"
+#: Same opt-in switch for the per-case failure-rate rule (Fisher's exact test
+#: against each case's own baseline window). Advisory by default so runs show
+#: when it would fire before any Prow job arms it.
+CASE_RATE_ARMED_ENV = "EVAL_CASE_RATE_ARMED"
+CASE_RATE_ALPHA_ENV = "EVAL_CASE_RATE_ALPHA"
+CASE_RATE_MIN_BASELINE_ENV = "EVAL_CASE_RATE_MIN_BASELINE"
 _TRUTHY = frozenset({"1", "true", "yes"})
 
 #: The verdict table's two evidence columns, shown together once a store is
@@ -195,9 +204,13 @@ RECORD_CELL_UNKNOWN = "--"
 # caps at the same figure, so the two never disagree about the cut.
 REPORT_EXCERPT_MAX_CHARS = 300
 # The keys of the `rep N timing:` line. The collector
-# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses the same two.
+# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses `agent_s` and `turn1_s`
+# and skips a key it does not know, so `llm_s` (the seconds the model calls
+# of the run's opening turn and workers took, kube_agents_bench.model_time)
+# stays in the build log and is not on the dashboard.
 REP_TIMING_AGENT_KEY = "agent_s"
 REP_TIMING_TURN1_KEY = "turn1_s"
+REP_TIMING_LLM_KEY = "llm_s"
 # The line's precision. A value that rounds to zero at it is left out, as the
 # collector reads `0.0` as unknown.
 REP_TIMING_DECIMALS = 1
@@ -282,6 +295,11 @@ def _aggregate_armed() -> bool:
     return os.environ.get(AGGREGATE_ARMED_ENV, "").strip().lower() in _TRUTHY
 
 
+def _case_rate_armed() -> bool:
+    """Whether the per-case failure-rate rule may red the job. See :data:`CASE_RATE_ARMED_ENV`."""
+    return os.environ.get(CASE_RATE_ARMED_ENV, "").strip().lower() in _TRUTHY
+
+
 def _record_decided(cases: list[dict[str, Any]]) -> bool:
     """Whether the store held a full window for any case this run.
 
@@ -353,8 +371,9 @@ def _label(case: dict[str, Any]) -> str:
     FAILED and RESOURCE_PREPARATION_FAILED keep their historical spellings:
     people and scripts grep build logs for both. NOT_GRADED_ON_TRANSPORT is
     the inject lane's fifth word (#2039): the case ran and was read, and
-    every objective check it declares was set aside as not applicable on
-    that transport, so neither PASSED, UNSTABLE nor the infrastructure word
+    every objective check it declares (or, on repetitions that would pass,
+    every safeguard it declares) was set aside as not applicable on that
+    transport, so neither PASSED, UNSTABLE nor the infrastructure word
     is true of it. The dashboard's collector does not know the word yet
     (#2008); a line it cannot parse is left out rather than misread.
     """
@@ -511,6 +530,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
     # quiet until one has recorded the case there.
     evidence = store.evidence_for(spec.case_id, key, min_runs=bar.min_runs)
     baseline_judged = evidence.judged_means if evidence else None
+    # Snapshot the per-case rate baseline here, before `bench-gate record` appends
+    # the current run's line to the store on main/nightly runs. Keep `evidence`
+    # (and `baseline_judged`) on `bar.min_runs` so raising
+    # `EVAL_CASE_RATE_MIN_BASELINE` does not widen rung 6's judged window.
+    case_rate_min = _env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE)
+    count_evidence = (
+        store.evidence_for(spec.case_id, key, min_runs=case_rate_min)
+        if case_rate_min > bar.min_runs
+        else evidence
+    )
 
     verdict = grade_case(
         spec,
@@ -535,8 +564,8 @@ def _cmd_case(args: argparse.Namespace) -> int:
     payload["record_verdict"] = decision.record
     payload["version_key"] = key.to_dict() if key else None
     payload["baseline_judged"] = baseline_judged
-    payload["baseline_runs"] = evidence.runs if evidence else 0
-    payload["baseline_passes"] = evidence.passes if evidence else 0
+    payload["baseline_runs"] = count_evidence.runs if count_evidence else 0
+    payload["baseline_passes"] = count_evidence.passes if count_evidence else 0
     # The shell used to grep this out of the task file itself and echo it; it
     # is reported here instead so there is one parser, not two that can
     # disagree about which task provisions infrastructure.
@@ -558,11 +587,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
         judged = " ".join(f"{k}={v}" for k, v in sorted(rep.judged.items()))
         print(f"  rep {rep.index}: {rep.outcome} -- {rep.reason}" + (f" [{judged}]" if judged else ""))
         # The agent run's wall clock and its opening chat turn, for the
-        # dashboard's latency rollup. A missing value is left out, and no
-        # line at all when both are. `rep N timing:` does not match `rep N:`.
+        # dashboard's latency rollup, and the seconds the model calls of its
+        # opening turn and workers took, which the dashboard does not collect. A missing value is left out,
+        # and no line at all when all are. `rep N timing:` does not match `rep N:`.
         timing = " ".join(
             f"{key}={value:.{REP_TIMING_DECIMALS}f}"
-            for key, value in ((REP_TIMING_AGENT_KEY, rep.latency), (REP_TIMING_TURN1_KEY, rep.turn1_s))
+            for key, value in (
+                (REP_TIMING_AGENT_KEY, rep.latency),
+                (REP_TIMING_TURN1_KEY, rep.turn1_s),
+                (REP_TIMING_LLM_KEY, rep.llm_s),
+            )
             if value is not None and round(value, REP_TIMING_DECIMALS) > 0
         )
         if timing:
@@ -669,8 +703,9 @@ def _markdown(
             named = ", ".join(f"`{case_id}`" for case_id in verdict.not_graded)
             banner = (
                 "> **NOT EVALUATED — nothing on this transport could be graded.** "
-                f"{named}: every objective check is not applicable on this "
-                "transport, so this run graded nothing and cannot certify green. "
+                f"{named}: every objective check, or every safeguard the case "
+                "declares, is not applicable on this transport, so this run "
+                "graded nothing and cannot certify green. "
                 "This is not a finding against the change under test and not "
                 "an environment failure: the lane's roster is what to fix."
             )
@@ -806,6 +841,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         margin=args.margin,
         min_scored=args.min_scored,
         armed=_aggregate_armed(),
+        case_rate_alpha=args.case_rate_alpha,
+        case_rate_min_baseline=args.case_rate_min_baseline,
+        case_rate_armed=_case_rate_armed(),
     )
 
     # BOOTSTRAP_ADMITTED is hand-edited in hack/eval/blocking-roster.txt, and a
@@ -1203,6 +1241,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "scored repetitions the aggregate needs before it may block; "
             "below this it is reported but advisory (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-alpha",
+        type=float,
+        default=_env_float(CASE_RATE_ALPHA_ENV, DEFAULT_CASE_RATE_ALPHA),
+        help=(
+            "one-sided Fisher exact p-value cutoff for the per-case failure-rate "
+            "rule (default: %(default)s)"
+        ),
+    )
+    suite.add_argument(
+        "--case-rate-min-baseline",
+        type=int,
+        default=_env_int(CASE_RATE_MIN_BASELINE_ENV, DEFAULT_CASE_RATE_MIN_BASELINE),
+        help=(
+            "baseline runs a case needs before the per-case failure-rate rule "
+            f"evaluates it (default: %(default)s; set via {CASE_RATE_MIN_BASELINE_ENV} "
+            "so `bench-gate case` snapshots a pre-record window at least this large)"
         ),
     )
     suite.add_argument(

@@ -281,5 +281,29 @@ class TwoRepositoriesTest(unittest.TestCase):
         self.assertEqual([(c["repo"], c["clean"]) for c in narrowed], [(REPO, 1)])
 
 
+    def test_verified_healthy_counts_only_for_risk_kinds(self):
+        risk_kind = "risk:REPLICA_COUNT_CHANGE"
+        for n in range(5):
+            self.conn.execute(
+                "INSERT INTO post_merge_records VALUES (?, ?, ?, 'dev', 'verified_healthy', ?, 0, NULL)",
+                (f"{REPO}/pull/{200 + n}", REPO, risk_kind, days_ago(n % 2 + 1).isoformat()),
+            )
+        # verified_fixed must NOT count for a risk: kind, and verified_healthy must NOT count for no-pdb.
+        self.conn.execute(
+            "INSERT INTO post_merge_records VALUES (?, ?, ?, 'dev', 'verified_fixed', ?, 0, NULL)",
+            (f"{REPO}/pull/299", REPO, risk_kind, days_ago(3).isoformat()),
+        )
+        self.conn.execute(
+            "INSERT INTO post_merge_records VALUES (?, ?, 'no-pdb', 'dev', 'verified_healthy', ?, 0, NULL)",
+            (f"{REPO}/pull/300", REPO, days_ago(3).isoformat()),
+        )
+        risk_entry = clean_merges.ready_in(self.conn, repo=REPO, kind=risk_kind, environment="dev", now=NOW)
+        self.assertEqual(risk_entry["clean"], 5)
+        self.assertTrue(risk_entry["ready"])
+        recipe_entry = clean_merges.ready_in(self.conn, repo=REPO, kind="no-pdb", environment="dev", now=NOW)
+        self.assertEqual(recipe_entry["clean"], 0)
+        self.assertFalse(recipe_entry["ready"])
+
+
 if __name__ == "__main__":
     unittest.main()

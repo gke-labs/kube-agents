@@ -7,6 +7,10 @@ that the broker makes for such a caller
 a task credential with a target, the project of the task named by its ID, no
 query key that can name another project, a target that is not excluded or
 held, and no Monitoring or Trace read while the install excludes a cluster.
+They also hold the log rule in the relay's body step
+(CredentialProxyHandler._api_relay_body): a profile caller's Logging filter
+gets the clause that leaves out the container logs of the profile namespace
+and of the platform namespace, and a filter that can't take it is refused.
 The route table still refuses the profile role on the relay; a test here
 widens it for its own server.
 """
@@ -40,6 +44,17 @@ TRACE_HOST = "cloudtrace.googleapis.com"
 LOGGING_HOST = "logging.googleapis.com"
 GKE_HOST = "container.googleapis.com"
 LOGGING_PATH = "v2/entries:list"
+PLATFORM_NAMESPACE = "kubeagents-system"
+# PROFILE_SA is a ServiceAccount of the namespace kubeagents-profiles.
+NAMESPACE_CLAUSE = (
+    'NOT (resource.type="k8s_container" AND '
+    'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
+)
+OTHER_CLUSTER_CLAUSE = (
+    'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+    ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+)
+CALLER_FILTER = "severity>=ERROR"
 
 
 def get_paths(project: str) -> dict[str, tuple[str, str]]:
@@ -424,6 +439,10 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         CredentialProxyHandler.exclusions = exclusions_for(self)
         # Not from the environment of the machine that runs the test.
         CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        # The platform namespace, as the operator renders it into the broker's environment.
+        environment = mock.patch.dict(os.environ, {credential_proxy.PLATFORM_NAMESPACE_ENV: PLATFORM_NAMESPACE})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -468,9 +487,16 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         host, path = get_paths(project)[rule_id]
         return self.request("GET", host, path, **kwargs)
 
-    def logging_read(self, project=TARGET.project, **kwargs):
-        body = {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{project}"], api_policy.LOGGING_FILTER: "severity>=ERROR"}
+    def logging_read(self, project=TARGET.project, filter_text=CALLER_FILTER, **kwargs):
+        body = {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{project}"]}
+        if filter_text is not None:
+            body[api_policy.LOGGING_FILTER] = filter_text
         return self.request("POST", LOGGING_HOST, LOGGING_PATH, body=body, **kwargs)
+
+    def forwarded_filter(self):
+        """The filter of the one Logging body that reached the upstream."""
+        self.assertEqual(1, len(self.relay.fetches))
+        return json.loads(self.relay.fetches[0][2]["body"])[api_policy.LOGGING_FILTER]
 
     def assert_refused(self, answer, rule, message=None):
         status, body = answer
@@ -504,6 +530,74 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         host, target, kwargs = self.relay.fetches[0]
         self.assertEqual((LOGGING_HOST, f"/{LOGGING_PATH}"), (host, target))
         self.assertEqual([f"projects/{TARGET.project}"], json.loads(kwargs["body"])[api_policy.LOGGING_RESOURCE_NAMES])
+
+    # -- the log rule: the container logs of the profile and platform namespaces stay out --
+
+    def test_a_logging_read_leaves_out_the_two_namespaces_when_no_cluster_is_excluded(self):
+        self.widen()
+        status, body = self.logging_read()
+        self.assertEqual(200, status, body)
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+
+    def test_a_logging_read_with_no_filter_gets_the_clause_as_its_filter(self):
+        self.widen()
+        status, body = self.logging_read(filter_text=None)
+        self.assertEqual(200, status, body)
+        self.assertEqual(NAMESPACE_CLAUSE, self.forwarded_filter())
+
+    def test_a_logging_read_gets_both_clauses_while_the_install_excludes_another_cluster(self):
+        self.widen()
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        status, body = self.logging_read()
+        self.assertEqual(200, status, body)
+        self.assertEqual(
+            f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {NAMESPACE_CLAUSE}", self.forwarded_filter(),
+        )
+
+    def test_a_filter_that_names_the_namespaces_can_not_shed_the_clause(self):
+        self.widen()
+        asked = 'resource.labels.namespace_name="kubeagents-system" OR severity>=DEFAULT'
+        status, body = self.logging_read(filter_text=asked)
+        self.assertEqual(200, status, body)
+        self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+
+    def test_a_filter_that_could_swallow_the_clause_is_refused_with_no_cluster_excluded(self):
+        self.widen()
+        for filter_text in (
+            'jsonPayload.message="unterminated',
+            "resource.labels.namespace_name='kubeagents-system'",
+            "severity>=ERROR -- the rest is a comment",
+            "(severity>=ERROR",
+        ):
+            with self.subTest(filter=filter_text):
+                answer = self.logging_read(filter_text=filter_text)
+                self.assert_refused(answer, task_confinement.RULE_PROFILE_LOG_READ)
+                self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_FILTER, answer[1]["message"])
+
+    def test_a_logging_read_is_refused_when_the_broker_can_not_name_the_platform_namespace(self):
+        self.widen()
+        with mock.patch.dict(os.environ):
+            del os.environ[credential_proxy.PLATFORM_NAMESPACE_ENV]
+            answer = self.logging_read()
+        self.assert_refused(answer, task_confinement.RULE_PROFILE_LOG_READ)
+        self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_NAMESPACES_UNKNOWN, answer[1]["message"])
+
+    def test_the_shell_role_gets_no_namespace_clause(self):
+        self.widen()
+        CredentialProxyHandler.authenticator = _StubAuthenticator(
+            credential_proxy.Principal(
+                workload="system:serviceaccount:kubeagents-system:shell", role=credential_proxy.CALLER_ROLE_SHELL,
+            )
+        )
+        status, body = self.logging_read(token=None)
+        self.assertEqual(200, status, body)
+        self.assertEqual(CALLER_FILTER, self.forwarded_filter())
+        # And with a cluster excluded it gets the cluster clause alone, as before.
+        self.relay.fetches.clear()
+        CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
+        status, body = self.logging_read(token=None)
+        self.assertEqual(200, status, body)
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE}", self.forwarded_filter())
 
     def test_another_project_is_refused(self):
         self.widen()

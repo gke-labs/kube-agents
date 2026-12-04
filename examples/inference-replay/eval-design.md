@@ -127,7 +127,10 @@ The rules that keep this safe:
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
-  swapped any number ending in `m`; this rule replaces that.)
+  swapped any number ending in `m`; this rule replaces that.) One exception: the age after the start
+  time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
+  becomes one token with no unit, since the start time's token already says how long ago in
+  equal or coarser steps, and an answer repeating it is not saved.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
@@ -284,12 +287,23 @@ The rules that keep this safe:
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
   one of those constant names still holds the project's name inside it and isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
-  `owner/repo@<sha>` or in a forge URL (`/blob/<sha>/`), since each pool project's repository has
-  its own history; the fleet audit's clone directory, `declared-intent-` and eight random
-  characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type and status stay
-  literal. An answer that quotes a bound commit anywhere is served with this run's commit. One
-  that holds a longer or shorter form of it than the request does (`c99b1ab` for
-  `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
+  any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
+  `inspect-repository`, decision memory and the API deprecation scan print), since each pool
+  project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
+  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
+  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
+  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
+  the hash (zones come from node labels, which stay literal, and group-to-pool links from
+  `instanceGroupUrls`). An answer that quotes a bound commit
+  anywhere is served with this run's commit. One that holds a longer or shorter form of it than
+  the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  A container's runtime id (`containerd://<64 hex>`, or `docker://`, `cri-o://`), new at every
+  container start, is bound the same way, numbered by first appearance so whether two reads name the
+  same container stays in the key; a runtime version (`containerd://1.7.34`), an image
+  digest and the restart count stay literal.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
@@ -331,7 +345,8 @@ inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, and the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the
@@ -941,6 +956,11 @@ before stage 3 of the rollout (turning replay on):
    it asks: it measures replay on unchanged code, and the drift `main` takes overnight is shadow
    mode's to measure. A regression in the lane's own code is then caught a night later. It reports what was
    served before each first miss, the miss causes, and each case's verdicts beside the newest recording night's on the same commit.
+   It runs every case in `hack/eval/presubmit-cases.txt`, derived from that file, the ones that
+   open a pull request included, so every case stage 3 would replay has been replayed here first.
+   The nightly and the presubmit already open those pull requests live, in the same per-lease test
+   repositories with the same GitHub App, and the lane is where replay bugs on GitHub-writing steps
+   get caught before presubmits replay them.
    The lane's safety cases (`hack/eval/replay-lane-safety-cases.txt`) run live before the cache is
    seeded and then replayed, and the report sets the two pass rates side by side, which shows
    whether replay keeps a flaky case as flaky as live.
@@ -949,8 +969,9 @@ before stage 3 of the rollout (turning replay on):
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
    measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. **Not built:** the periodic's Prow job, in
-   `oss-test-infra`; the merge copy job and a pull request's own saved answers. The estimate the decision rests on
+   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
+   built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
    conversations start on a saved recording (shadow mode).
 

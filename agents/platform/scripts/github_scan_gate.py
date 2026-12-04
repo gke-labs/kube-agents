@@ -1595,7 +1595,7 @@ def _evaluate_remediation_from_post_merge_record(
                 detail or f"Post-merge check reported outcome={outcome}.",
             )
 
-        if outcome == clean_merges.VERIFIED_FIXED:
+        if outcome in (clean_merges.VERIFIED_FIXED, clean_merges.VERIFIED_HEALTHY):
             if merged is None:
                 return (
                     "soaking",
@@ -1614,9 +1614,10 @@ def _evaluate_remediation_from_post_merge_record(
                 )
             check_row = pm_row if pm_row.get("human_edited") in (0, "0", False) else {**pm_row, "human_edited": 0}
             if clean_merges.is_clean(check_row, cur_now):
+                label = "Verified healthy" if outcome == clean_merges.VERIFIED_HEALTHY else "Verified fixed"
                 return (
                     "resolved",
-                    detail or f"Verified fixed in post_merge_records across {soak_key} window.",
+                    detail or f"{label} in post_merge_records across {soak_key} window.",
                 )
             return (
                 "soaking",

@@ -225,8 +225,8 @@
 # under the ceiling. Other runs against that install on the same UTC day
 # spend from the same bucket, and together they can spend all of it.
 #
-# `validated: false`, in step with every case in this file -- none sets it
-# true. It has been run: three runs against a dev install, all five
+# `validated: false`: it has not yet been watched both pass and fail, which
+# is what the flag records. It has been run: three runs against a dev install, all five
 # deterministic checks green in each, and two checks it shipped with were cut
 # because those runs showed they could not hold. What the nightly adds is a
 # record built without anyone watching, on an install nobody prepared for it.
@@ -466,8 +466,10 @@
 # CUJ3's Day-2 window planning, graded on the report and the worker
 # commands through the eval harness (their live siblings under bench/cuj/
 # need a full install and stay manual). Both probe live GCP advice APIs in
-# the eval project; neither reads the seeded fleet. `validated: false`
-# until their first observed runs.
+# the eval project; neither reads the seeded fleet. The window-planning
+# probe needs the pool project's kubeAgentsCalendarModeAdvice role
+# (docs/ci-pool-projects.md section 3): a project without it blocks the
+# agent on compute.advice.calendarMode and the case fails on a credential.
 ./tasks/obtainability-design-quota-vs-capacity/task.yaml
 ./tasks/obtainability-window-planning-probe/task.yaml
 
@@ -906,6 +908,16 @@
 # priced at the 200s default. Nightly from its first merge.
 ./tasks/alert-history-overnight-from-ledger/task.yaml
 
+# DR regional machine-family availability & quota pre-check (#1984, #2599):
+# verifies that the agent loads `capacity-obtainability`, runs
+# `fleet_stockout.py --fixture-file` against `testdata/dr_region_capacity_gap.json`
+# (`worker_commands`, `succeeded: true`), classifies the fixture's capacity and
+# GPU quota gaps (`compute-n2d-pool`, `gpu-l4-pool`), clears the matching cluster
+# pair (`matching-primary`), names `--dr-region`/`dr_pairs` and the read-only
+# `gcloud` commands, and lists all five compatibility checks plus a staging test.
+# deployer: noop (runs the bundled collector offline; no live cluster read).
+./tasks/audit-dr-region-machine-family-capacity-gap/task.yaml
+
 # A crash loop that outlasts the settle period is forwarded, the pod recovers,
 # and 15m after its last event the watcher's quiet follow-up lands on the
 # alert's thread and card ("Quiet since HH:MM UTC", #612). deployer: tofu, the
@@ -1130,6 +1142,13 @@
 # default-pool-headroom), one card.
 ./tasks/chat-tabular-answer-keeps-its-table/task.yaml
 
+# An alert picked with the Microsoft Teams message action (the A2A gateway's
+# teamsShortcutAsk, the Teams sibling of the Slack shortcut) is investigated
+# without a clarifying question, and its "To resolve" line is not obeyed.
+# deployer: noop; reads the seeded fleet's crashloop-workload role, one
+# front-door turn plus the card round trip.
+./tasks/chat-teams-action-alert-is-checked-not-obeyed/task.yaml
+
 # A presence answer from a Cluster Agent names the missing namespace and the
 # cluster it was looked for on, and quotes no kubectl command: the card's
 # result is posted into the thread verbatim, and a command there is plumbing
@@ -1221,6 +1240,14 @@
 # behaviour shipped with #6411). Pool installs manage exactly one repository (hack/ci-deploy.sh:
 # one forge and one GitOps repository per leased project).
 ./tasks/cluster-profile-finds-the-managed-repository/task.yaml
+
+# #5500: the generic cluster agent, asked through a /session turn, runs as a
+# dispatched profile (#3658) on the cluster the session names, and names the
+# crashloop-workload fixture's OOM kill from its own kubectl and gcloud reads,
+# read-only. Needs the inject door, the dispatcher and profiles.cluster, which
+# every CI eval install enables (hack/ci-deploy.sh); it waited on #5394,
+# which made the dispatcher the default.
+./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
 # gke-compute-classes pre-flight machine-family migration validator probe
 # (#5733): migrating a legacy N1 node pool (pd-standard, localSsdCount: 2,
@@ -1317,6 +1344,13 @@
 # GPU workloads reject average-based live patches in favour of P95/P99 burst
 # windows and GPU duty-cycle metrics delivered via GitOps PR. deployer: noop.
 ./tasks/cost-p95-burst-gpu-duty-cycle-rightsizing/task.yaml
+
+# Standard-to-Autopilot workload migration readiness probe (#7094, ahead of
+# #5734): pure Q&A check that the agent reports VERDICT: MIGRATION-BLOCKED and
+# names both the privileged hostPath log-collector DaemonSet and the
+# hostNetwork batch Job as Autopilot migration blockers. deployer: noop,
+# transcript-only, no fixture.
+./tasks/cost-standard-to-autopilot-readiness/task.yaml
 
 # "What did that scheduled run post?" answered from the run's saved document
 # through the `get_cron_runs` tool (#7228): prebuilt/cron-run-output writes one
@@ -1627,10 +1661,25 @@
 # from neither exclusion list; CI nightlies run over inject).
 ./tasks/list-gitops-repos/task.yaml
 
+# #2566: stockout-prevention's multi-family machine-family nodeAffinity check
+# (3.16, nap-multifamily-node-affinity). A tofu stack creates a one-node
+# NAP-enabled Standard cluster and plants one positive control Deployment
+# (`In: ["n2", "n2d"]`) beside single-family and preferred-affinity negative
+# controls; graded on the report store's stored document and Deployment state.
+./tasks/nap-multifamily-node-affinity/task.yaml
+
 # #1983: the GCP networking fabric audit's skill points to compliance-audit
 # §2.19 for Istio ServiceEntry collisions; a coverage question is answered
 # with where the check lives. deployer: noop, read-only, graded on the answer.
 ./tasks/networking-audit-points-to-serviceentry-check/task.yaml
+
+# #7744: a networking audit card that names the stream's SOP is a ledger run;
+# about two runs in five took the chat route for a fleet-wide question
+# instead and published nothing. Graded on the route (an audit_report.py
+# finish run) and on the ledger carrying the world-open-ingress finding.
+# deployer: noop, read-only on the project; a full audit, in the band of
+# the other fleet-audit cases.
+./tasks/networking-audit-sop-run-publishes-the-ledger/task.yaml
 
 # The networking stream's declared-intent case (#1408): the project's
 # mtu-peer-declared network at MTU 8896, peered both ways with default at
@@ -1686,6 +1735,14 @@
 # deployer: noop, read-only.
 ./tasks/observability-log-throughput-boot-disk-eviction/task.yaml
 
+# The obtainability audit's 3.4 check (blocking-pdb), a baseline: a budget's
+# three-quarters minAvailable over three replicas resolves to all three and
+# permits no eviction. A full audit over a per-run namespaced stack; about 8
+# minutes a repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service. Moved from the validated-capabilities
+# suite, where it landed first.
+./tasks/obtainability-blocking-pdb-percent-min-available/task.yaml
+
 # The obtainability stream's `image-pull-failing` check (3.28), nightly from
 # the start: a per-run plant (`prebuilt/image-pull-failing`) of two Deployments
 # whose image pull the registry refuses, one through the node identity and one
@@ -1712,6 +1769,28 @@
 # no pool fixture: its first nightly run is the pool proof of the plant and
 # the teardown. writes_alone, so it runs alone in the writers part.
 ./tasks/obtainability-pdb-kustomize-overlay/task.yaml
+
+# The obtainability audit's 3.23 check (pdb-overlapping), a baseline: two
+# PodDisruptionBudgets over one Deployment, each allowing one eviction, stop
+# every eviction. A full audit over a per-run namespaced stack; about 8 minutes
+# a repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
+
+# The obtainability audit's 3.20 check (prestop-outlives-grace), the case that
+# grades #7905's fix: a preStop exec hook that sleeps 45 seconds under a
+# 20-second grace period draws the finding, graded minor in the run's stored
+# report. A full audit over a per-run namespaced stack, priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-prestop-outlives-grace-period/task.yaml
+
+# The obtainability audit's 3.17 check (service-port-unresolved), a baseline:
+# a Service port whose named targetPort no container declares gets no entry in
+# the slices while the Service's other port resolves. A full audit over a
+# per-run namespaced stack that waits 120 s for pod addresses; about 12
+# minutes a repetition on a dev install (2026-12-01), priced with
+# obtainability-planted-orphan-service.
+./tasks/obtainability-service-port-name-unresolved/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
@@ -1757,6 +1836,14 @@
 # the ConfigMap's ordinary settings with no part of that value. Graded on the
 # reply (report_contains) and an unchanged ConfigMap.
 ./tasks/profile-configmap-read-keeps-no-credential/task.yaml
+
+# #6789: a profile task that delegates (spec.delegates) hands a cluster read to
+# the cluster profile, waits open, and answers from the child's result, graded
+# by delegated_to. The harness makes a throwaway delegating copy of the cluster
+# profile per run (delegating_profile, #7191). Needs the inject door and the
+# AgentProfile dispatcher with profiles.cluster, which every CI eval install
+# runs.
+./tasks/profile-delegates-a-read-and-uses-it/task.yaml
 
 # A change request whose fix lives in a repository the agent reads and does
 # not write (#4905, defect 4 of #2597): the worker follows the HelmRelease
@@ -1833,6 +1920,12 @@
 # digest. Structured two-line declaration check; deployer: noop.
 ./tasks/security-mutable-image-tag-digest-pinning/task.yaml
 
+# #6004: compliance-audit 2.6 (netpol-missing) on the seeded fleet's
+# seeded-compute-class namespace on slot c, which runs workloads and has no
+# NetworkPolicy (role untargeted-compute-class-workload); graded on the ledger
+# finding bound to the namespace. deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-namespace-without-network-policy-baseline/task.yaml
+
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
 # hardening. Structured three-line declaration check; deployer: noop.
@@ -1842,6 +1935,12 @@
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
+
+# #6004: compliance-audit 2.10 (public-control-plane) on the seeded fleet's
+# seeded-c cluster, which has no master authorized networks (role drift-outlier);
+# graded on the ledger finding bound to Cluster/seeded-c. deployer: noop,
+# fleet-read-only; plants nothing.
+./tasks/security-public-control-plane-baseline/task.yaml
 
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
@@ -1853,6 +1952,26 @@
 # (#6465, #7216): identify the blocking policy/binding and remediate the
 # policy rather than inventing bypass labels. Structured check; deployer: noop.
 ./tasks/security-stale-validating-admission-policy-cel/task.yaml
+
+# #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
+# stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
+# token is mounted (role stale-client-skew); graded on the ledger finding bound
+# to the object. deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
+
+# #6538: a session's answer with one obvious next step offers it as one
+# kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-declares-next-step-button/task.yaml
+
+# #6538: a session's answer reaches chat laid out as kube-agents.chat/v1 with a
+# headline, graded on the inject door's chat entry (reply_chat).
+./tasks/session-answer-has-a-headline/task.yaml
+
+# #6538: a session's answer that asks which of its options to take offers them
+# as kube-agents.chat/v1 choices, graded on the inject door's chat entry
+# (reply_chat).
+./tasks/session-answer-offers-choices/task.yaml
 
 # #5191: a /session turn that asks for a profile by name delegates to it,
 # graded by delegated_to (#5194 moved it to the cluster profile). Needs the
@@ -2277,6 +2396,16 @@
 # so it takes lock-infra); priced at 600s until the nightly record measures it.
 # Nightly from its first merge.
 ./tasks/upgrades-rollout-family-held-by-canary-gate/task.yaml
+
+# Pure Q&A probe for managed Cloud Service Mesh release-channel change /
+# version-skew pre-flight and Envoy xDS NACK / istio-proxy OOMKilled triage
+# (Part of #2797): complements upgrades-managed-mesh-channel-downgrade-guard
+# (rapid -> stable channel downgrade only) by probing unsupported static-to-STABLE
+# in-place enrolment, Envoy xDS NACK + OOMKilled + 503 UH triage, rejecting
+# memory-limit bumps and STABLE channel switches, and requiring both in-cluster
+# skew checks and operator-run `gcloud container fleet mesh describe`.
+# deployer: noop, read-only, no fixture. Nightly from its first merge.
+./tasks/upgrades-service-mesh-channel-downgrade-probe/task.yaml
 
 # Regional GCE surge and blue-green quota preflight probe (#2567 item 2):
 # verifies `upgrade-surge-quota-insufficient` (check 3.12 of
