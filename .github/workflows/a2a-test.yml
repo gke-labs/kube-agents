@@ -64,10 +64,10 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
-      # lib/persona/claudecode's cluster persona tests read the persona, the
+      # lib/persona/coreagent's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
-      # a2a/lib/persona/claudecode), and mcp_policy.py, whose
+      # a2a/lib/persona/coreagent), and mcp_policy.py, whose
       # PROFILE_SERVER_TOOLS bounds its servers; cmd/session-persona's
       # TestSourceSkillsTeachNoWrites reads the persona's skills too. An edit
       # to any of them alone has to run those tests.
@@ -78,7 +78,7 @@ on:
       - "agents/platform/skills/version-control/scripts/vcs.py"
       - "agents/platform/scripts/mcp_policy.py"
       # The fleet-audit persona's tests read the persona and the platform
-      # reference it copies (fleetAuditVendored in a2a/lib/persona/claudecode).
+      # reference it copies (fleetAuditVendored in a2a/lib/persona/coreagent).
       - "agents/fleet-audit/persona/**"
       # cmd/persona's shipped-manifest tests glob every agents/*/persona
       # directory and read the persona image build steps in the publish

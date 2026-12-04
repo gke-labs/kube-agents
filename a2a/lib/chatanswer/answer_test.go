@@ -170,6 +170,42 @@ func TestVisibleText(t *testing.T) {
 	}
 }
 
+// heldStepTail holds back a last line that may still become a step line,
+// and nothing else: a delta split inside "[next:" or inside its label waits
+// for the rest, and so does one cut right after a line break.
+func TestHeldStepTail(t *testing.T) {
+	type split struct{ head, tail string }
+	for in, want := range map[string]split{
+		"Up.\n\n[":                      {"Up.\n\n", "["},
+		"Up.\n\n[ne":                    {"Up.\n\n", "[ne"},
+		"Up.\n\n[NEXT:":                 {"Up.\n\n", "[NEXT:"},
+		"Up.\n\n[next: raise the li":    {"Up.\n\n", "[next: raise the li"},
+		"Up.\n\n  [next: raise":         {"Up.\n\n", "  [next: raise"},
+		"[next: raise":                  {"", "[next: raise"},
+		"Up.\n\n[next: raise it]":       {"Up.\n\n", "[next: raise it]"},
+		"Up.\r\n\r\n[next: raise":       {"Up.\r\n\r\n", "[next: raise"},
+		"Up.\n\n[next: raise it] now":   {"Up.\n\n[next: raise it] now", ""},
+		"Up.\n\n[next: a]\nMore.":       {"Up.\n\n[next: a]\nMore.", ""},
+		"Up.\n\n[next: raise it]\n":     {"Up.\n\n", "[next: raise it]\n"},
+		"Up.\n\n[next: raise it]\r\n\n": {"Up.\n\n", "[next: raise it]\r\n\n"},
+		"[next: raise it]\n":            {"", "[next: raise it]\n"},
+		"Up.\n\n[ne\n":                  {"Up.\n\n[ne\n", ""},
+		"Up.\n\n[see the docs":          {"Up.\n\n[see the docs", ""},
+		"Up. [next":                     {"Up. [next", ""},
+		"Up.\n":                         {"Up.\n", ""},
+		"Up.":                           {"Up.", ""},
+		"":                              {"", ""},
+	} {
+		head, tail := heldStepTail(in)
+		if head != want.head || tail != want.tail {
+			t.Errorf("heldStepTail(%q) = (%q, %q), want (%q, %q)", in, head, tail, want.head, want.tail)
+		}
+		if head+tail != in {
+			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
+		}
+	}
+}
+
 // withNote puts a note above a declared step's line, which has to stay last,
 // and after the answer when it declares none.
 func TestWithNote(t *testing.T) {
@@ -198,4 +234,31 @@ func sameChat(t *testing.T, got lib.Part, want json.RawMessage) bool {
 		t.Fatal(err)
 	}
 	return reflect.DeepEqual(g, w)
+}
+
+// The layout's buttons carry no format characters: an option's name or a
+// declared step written with a zero-width mark or a bidirectional control
+// becomes a clean label, so the message validates and keeps its buttons.
+func TestTheLayoutsButtonsCarryNoFormatCharacter(t *testing.T) {
+	offer := "Two ways to go.\n\n- **Canary\u200b first**: one cluster, then the rest.\n- **All at\u202e once**: every cluster now.\n\nWhich one should I go with?"
+	msg, ok := answerChat(offer)
+	if !ok || len(msg.Choices) != 2 || msg.Choices[0].Text != "Canary first" || msg.Choices[1].Text != "All at once" {
+		t.Fatalf("answerChat = %+v, %v; want two clean option labels", msg.Choices, ok)
+	}
+	step := "The pod is OOMKilled at its 64Mi limit.\n\n[next: raise the\u2060 memory limit]"
+	msg, ok = answerChat(step)
+	if !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise the memory limit" || !msg.Choices[0].Next {
+		t.Fatalf("answerChat = %+v, %v; want one clean next step", msg.Choices, ok)
+	}
+	// Removed from between two spaces, it leaves one space, as the options'
+	// labels do (and the Python port).
+	spaced := "Running.\n\n[next: raise \u200b limit]"
+	if msg, ok := answerChat(spaced); !ok || len(msg.Choices) != 1 || msg.Choices[0].Text != "raise limit" {
+		t.Fatalf("answerChat(%q) = %+v, %v; want the step %q", spaced, msg.Choices, ok, "raise limit")
+	}
+	for _, a := range []string{offer, step} {
+		if _, ok := resultChatPart(a); !ok {
+			t.Errorf("resultChatPart(%.40q) refused: the cleaned message should validate", a)
+		}
+	}
 }
