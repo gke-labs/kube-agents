@@ -317,6 +317,7 @@ SKILL_GROUPS: dict[str, list[str]] = {
         "gke-ai-troubleshooting-jobset-interruption",
         "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
         "gke-ai-troubleshooting-tpu-metrics-monitoring",
+        "gke-ai-troubleshooting-tpu-partition-overlap",
         "gke-ai-troubleshooting-tpu-vbar-oom",
         "gke-golden-path",
         "gke-inference",

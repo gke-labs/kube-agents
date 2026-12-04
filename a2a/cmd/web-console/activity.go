@@ -644,6 +644,7 @@ var knownPlatformSkills = []string{
 	"gke-ai-troubleshooting-jobset-interruption",
 	"gke-ai-troubleshooting-tpu-dynamic-slices-monitoring",
 	"gke-ai-troubleshooting-tpu-metrics-monitoring",
+	"gke-ai-troubleshooting-tpu-partition-overlap",
 	"gke-ai-troubleshooting-tpu-vbar-oom",
 	"fleet-audit",
 	"fleet-audit-reports",
