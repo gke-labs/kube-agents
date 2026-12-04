@@ -540,6 +540,11 @@ type adapter struct {
 	// harnessModel is the model the harness named at init, carried onto
 	// each turn's usage part.
 	harnessModel string
+	// progressTail is the end of a streamed progress piece held back
+	// because it may still become a step line (chatanswer.HeldStepTail): it
+	// goes in front of the next piece, or out on its own at the turn's next
+	// tool call or result, or the stream's end (flushProgressTail).
+	progressTail string
 	// costSeen is the last result line's total_cost_usd, and costKnown
 	// whether one has been read: the harness reports a running total for
 	// the process, so a turn's cost is the difference from the line before
@@ -1568,6 +1573,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			case evs, ok := <-events:
 				if !ok {
 					events = nil
+					// A stream that ends with no result, a crash say, still
+					// shows the prose its last piece held back; a refused or
+					// abandoned one publishes none.
+					if refused == nil && !a.abandoned() {
+						a.flushProgressTail(ctx)
+					}
 					continue
 				}
 				// An abandoned task's stdout is drained, not published: the
@@ -1638,15 +1649,22 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						// last text block repeats on progress, where a reader
 						// takes its last line, so it goes there without it
 						// (chatanswer.VisibleText), as the result's text does.
-						if text := chatanswer.VisibleText(a.scrub(ev.Text)); text != "" {
-							a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+						// A streamed piece can end partway into a step line
+						// that the next piece finishes, so an open one at its end
+						// waits for it.
+						piece := ev.Text
+						if ev.Delta {
+							piece, a.progressTail = chatanswer.HeldStepTail(a.progressTail + piece)
 						}
+						a.publishProgress(ctx, piece)
 					case EventActivity:
+						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
+						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
 						// one all read tokens.
@@ -2241,6 +2259,29 @@ func (a *adapter) publishArtifactChunk(ctx context.Context, name string, part li
 	a.publishArtifactChunks(ctx, name, []lib.Part{part}, last)
 }
 
+// publishProgress publishes a piece of the model's prose as progress,
+// scrubbed and without a step line at its end (chatanswer.VisibleText), as
+// the result's text is: the step line is the result's button, and a reader
+// of progress takes its last line.
+func (a *adapter) publishProgress(ctx context.Context, piece string) {
+	if piece == "" {
+		return
+	}
+	if text := chatanswer.VisibleText(a.scrub(piece)); text != "" {
+		a.publishArtifactChunks(ctx, lib.ArtifactProgress, progressParts(text, a.askKind), false)
+	}
+}
+
+// flushProgressTail publishes a held progress tail on its own, at the turn's
+// next tool call or result, or when the stream ends: a step line held whole
+// comes off there (chatanswer.VisibleText), since nothing followed it, and
+// any other line goes out as it was written.
+func (a *adapter) flushProgressTail(ctx context.Context) {
+	tail := a.progressTail
+	a.progressTail = ""
+	a.publishProgress(ctx, tail)
+}
+
 // publishArtifactChunks is publishArtifactChunk for a chunk of several parts
 // in one artifact-update: a progress line's text and the chat message that
 // marks it.
@@ -2290,6 +2331,28 @@ func (a *adapter) publishArtifactPart(ctx context.Context, name string, part lib
 // publishArtifactParts is publishArtifactPart for several parts in one
 // update.
 func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts []lib.Part, appendChunk, last bool) error {
+	env, err := a.artifactEnvelope(name, parts, appendChunk, last)
+	if err != nil {
+		return err
+	}
+	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
+// publishArtifactPartsAcked is publishArtifactParts for an update the task
+// cannot end without, a chunk of its result: the envelope is built once and
+// published through publishAcked, so an ack lost to a dropped connection is
+// answered by a resend of the same envelope, which the stream stores once.
+func (a *adapter) publishArtifactPartsAcked(ctx context.Context, name string, parts []lib.Part, appendChunk, last bool) error {
+	env, err := a.artifactEnvelope(name, parts, appendChunk, last)
+	if err != nil {
+		return err
+	}
+	return a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
+// artifactEnvelope builds one artifact-update envelope for this task: parts
+// on the named artifact, under a fresh envelopeId.
+func (a *adapter) artifactEnvelope(name string, parts []lib.Part, appendChunk, last bool) (*lib.Envelope, error) {
 	update := lib.ArtifactUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2303,13 +2366,13 @@ func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts [
 	}
 	payload, err := json.Marshal(update)
 	if err != nil {
-		return fmt.Errorf("marshal: %w", err)
+		return nil, fmt.Errorf("marshal: %w", err)
 	}
 	env, err := lib.NewArtifactUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
 	if err != nil {
-		return fmt.Errorf("envelope: %w", err)
+		return nil, fmt.Errorf("envelope: %w", err)
 	}
-	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+	return env, nil
 }
 
 // publishDelegate publishes the session's delegate request as the reserved
@@ -2391,11 +2454,13 @@ func (a *adapter) publishResult(text string, layout bool) error {
 		if last {
 			parts = append(parts, chat...)
 		}
-		err := a.publishArtifactParts(ctx, lib.ArtifactResult, parts, i > 0, last)
+		// Acked: the result is a publish the task cannot end without, so a
+		// chunk whose ack is lost is sent again (publishAcked).
+		err := a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts, i > 0, last)
 		var refused *lib.A2AError
 		if err != nil && len(parts) > 1 && errors.As(err, &refused) && refused.Code == lib.CodeInvalidParams {
 			a.log.Warn("result too large with its chat message; published as text", "err", err)
-			err = a.publishArtifactParts(ctx, lib.ArtifactResult, parts[:1], i > 0, last)
+			err = a.publishArtifactPartsAcked(ctx, lib.ArtifactResult, parts[:1], i > 0, last)
 		}
 		if err != nil {
 			return err
@@ -2529,44 +2594,16 @@ func (a *adapter) recordTerminal(err error) {
 }
 
 // publishTerminal publishes the terminal status-update and logs its outcome.
+// The envelope is built once and published through publishAcked, so an ack
+// lost to a dropped connection is answered by a resend of the same envelope
+// and not by a wait for the whole budget.
 func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
 	defer cancel()
 
-	var err error
-	if reason == "" {
-		err = a.exec.PublishStatus(ctx, state, true)
-	} else {
-		text := reason
-		if answerscrub.OpensWithUnstructuredReasoning(evidence) {
-			// The same rule as the result: withheld, not attached.
-			evidence = ""
-		}
-		if evidence = a.scrub(evidence); evidence != "" {
-			text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
-		}
-		update := lib.StatusUpdate{
-			TaskID:    a.taskID,
-			ContextID: a.contextID,
-			Status: lib.TaskStatus{
-				State: state,
-				Message: &lib.Message{
-					Role:      "agent",
-					MessageID: "msg-" + nuid.Next(),
-					Parts:     []lib.Part{{Kind: "text", Text: text}},
-				},
-			},
-			Final: true,
-		}
-		var payload []byte
-		payload, err = json.Marshal(update)
-		if err == nil {
-			var env *lib.Envelope
-			env, err = lib.NewStatusUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
-			if err == nil {
-				err = a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
-			}
-		}
+	env, err := a.terminalEnvelope(state, reason, evidence)
+	if err == nil {
+		err = a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
 	}
 	if err != nil {
 		// The supervisor (the gateway for session pods) sweeps tasks whose
@@ -2579,6 +2616,41 @@ func (a *adapter) publishTerminal(state lib.TaskState, reason, evidence string) 
 	}
 	a.clearSeen()
 	return err
+}
+
+// terminalEnvelope builds the terminal status-update envelope: the bare state
+// when there is no reason, otherwise the reason as the status message, with
+// the scrubbed evidence (partial output) after it when there is any.
+func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string) (*lib.Envelope, error) {
+	if reason == "" {
+		return a.exec.StatusEnvelope(state, true)
+	}
+	text := reason
+	if answerscrub.OpensWithUnstructuredReasoning(evidence) {
+		// The same rule as the result: withheld, not attached.
+		evidence = ""
+	}
+	if evidence = a.scrub(evidence); evidence != "" {
+		text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
+	}
+	update := lib.StatusUpdate{
+		TaskID:    a.taskID,
+		ContextID: a.contextID,
+		Status: lib.TaskStatus{
+			State: state,
+			Message: &lib.Message{
+				Role:      "agent",
+				MessageID: "msg-" + nuid.Next(),
+				Parts:     []lib.Part{{Kind: "text", Text: text}},
+			},
+		},
+		Final: true,
+	}
+	payload, err := json.Marshal(update)
+	if err != nil {
+		return nil, err
+	}
+	return lib.NewStatusUpdateEnvelope(a.from, a.taskID, a.contextID, a.correlationID, payload)
 }
 
 // scrub is what of a model-written text this task publishes: the task's seen

@@ -209,6 +209,12 @@ type taskWatch struct {
 	// finalUnfolded is a final status-update taken since ended last folded.
 	finalUnfolded bool
 	dropped       int
+	// lastFold is what foldOnChange last folded, and lastFoldEvents how many
+	// events it folded; lastFoldDone says one was made, since a fold of
+	// events that do not make a task is nil.
+	lastFold       *lib.Task
+	lastFoldEvents int
+	lastFoldDone   bool
 }
 
 func (b *NATSBus) watchTask(ctx context.Context, ref TaskRef) (*taskWatch, error) {
@@ -329,6 +335,25 @@ func (w *taskWatch) nextWait(ctx context.Context, maxWait time.Duration) error {
 }
 
 func (w *taskWatch) fold() (*lib.Task, error) { return lib.FoldTask(w.ref.TaskID, w.events) }
+
+// foldOnChange is fold for a caller that looks at the task again and again
+// (a streamed poll): it folds only when the watch has taken an event since
+// its last fold, and answers that fold otherwise, nil where the fold failed.
+// The watch only ever appends events, so the same count is the same events.
+// A fold parses every payload read so far, so folding a task near
+// readMaxBytes on each look cost a streamed poll seconds per look on a loaded
+// runner, and the task it reads again unchanged was most of them.
+func (w *taskWatch) foldOnChange() *lib.Task {
+	if w.lastFoldDone && w.lastFoldEvents == len(w.events) {
+		return w.lastFold
+	}
+	t, err := w.fold()
+	if err != nil {
+		t = nil
+	}
+	w.lastFold, w.lastFoldEvents, w.lastFoldDone = t, len(w.events), true
+	return t
+}
 
 // ended reports a final task, one time for each final status-update taken: it
 // folds only when one has been taken since the last fold, because nothing
