@@ -150,7 +150,8 @@ SKILL_LISTING_KEYS = ("linked_files", "available_files")
 # order="modified" is newest-first, which means something.
 SEARCH_FILES_TOOL = "search_files"
 SEARCH_TARGET_ARG = "target"
-SEARCH_TARGET_FILES = "files"
+# Hermes' _handle_search_files maps the alias "find" to "files" (tools/file_tools.py).
+SEARCH_TARGETS_FILES = ("files", "find")
 SEARCH_ORDER_ARG = "order"
 SEARCH_DISCOVERY_ORDER = "discovery"
 SEARCH_FILES_KEY = "files"
@@ -1455,7 +1456,7 @@ class Normalizer:
                 arguments = json.loads(function[ARGUMENTS_FIELD])
             except ValueError:
                 continue
-            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) == SEARCH_TARGET_FILES
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) in SEARCH_TARGETS_FILES
                     and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
                 self.file_search_calls.add(call[ID_KEY])
 

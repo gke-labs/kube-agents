@@ -409,6 +409,12 @@ class FileSearchOrderTest(unittest.TestCase):
         self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES, "\n\nanother notice")))
         self.assertNotEqual(fp(with_notice(REPO_FILES)), fp(with_notice(REPO_FILES[:2])))
 
+    def test_the_find_alias_is_a_file_search(self):
+        # Hermes maps target "find" to "files" before searching.
+        self.assertEqual(fp(file_search(REPO_FILES, target="find")), fp(file_search(REPO_FILES[::-1], target="find")))
+        self.assertNotEqual(fp(file_search(REPO_FILES, target="grep", output_mode="files_only")),
+                            fp(file_search(REPO_FILES[::-1], target="grep", output_mode="files_only")))
+
     def test_a_different_set_of_files_keys_differently(self):
         self.assertNotEqual(fp(file_search(REPO_FILES)), fp(file_search(REPO_FILES[:2])))
         other = REPO_FILES[:2] + ["/opt/data/scratch/repo/clusters/seeded-a/checkout-gateway.yaml"]
