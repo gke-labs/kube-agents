@@ -537,12 +537,21 @@ func main() {
 	}
 }
 
+// ownPodNameEnv names this pod (the kubelet sets HOSTNAME to it),
+// serviceAccountNamespaceFile is where the pod's namespace is mounted, and
+// managerContainerName is the operator's container in it.
+const (
+	ownPodNameEnv               = "HOSTNAME"
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace" // #nosec G101 -- a path, not a credential
+	managerContainerName        = "manager"
+)
+
 // discoverOwnImage is the image of this pod's manager container (or its only
 // container), read through the API from the pod named by HOSTNAME in the
 // service account's namespace, or "" when any of that can't be read.
 func discoverOwnImage(reader client.Reader) string {
-	podName := os.Getenv("HOSTNAME")
-	nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	podName := os.Getenv(ownPodNameEnv)
+	nsBytes, err := os.ReadFile(serviceAccountNamespaceFile)
 	if err != nil || podName == "" {
 		return ""
 	}
@@ -552,7 +561,7 @@ func discoverOwnImage(reader client.Reader) string {
 		return ""
 	}
 	for _, c := range pod.Spec.Containers {
-		if (c.Name == "manager" || len(pod.Spec.Containers) == 1) && c.Image != "" {
+		if (c.Name == managerContainerName || len(pod.Spec.Containers) == 1) && c.Image != "" {
 			return c.Image
 		}
 	}

@@ -393,7 +393,7 @@ func TestTheRunClaimsSwitchChecksOperatorImageAgainstTheRunningImage(t *testing.
 		},
 		{
 			name: "a running image pinned by digest alone", running: "ghcr.io/gke-labs/kube-agents/k8s-operator" + digest,
-			names: []string{"the operator runs ghcr.io/gke-labs/kube-agents/k8s-operator" + digest},
+			names: []string{"the operator runs ghcr.io/gke-labs/kube-agents/k8s-operator" + digest, "pinned by digest alone"},
 		},
 		{
 			name: "unreadable", running: "",
@@ -423,5 +423,24 @@ func TestTheRunClaimsSwitchChecksOperatorImageAgainstTheRunningImage(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// A running image pinned by digest alone is refused even when OPERATOR_IMAGE
+// is :latest, which the derivation would otherwise read the digest as.
+func TestTheRunClaimsSwitchRefusesADigestOnlyRunningImageAgainstLatest(t *testing.T) {
+	latest := "ghcr.io/gke-labs/kube-agents/k8s-operator:latest"
+	runClaimsTestEnv(t, latest)
+	setRunningOperatorImage(t, "ghcr.io/gke-labs/kube-agents/k8s-operator@sha256:"+strings.Repeat("3", 64))
+	agent := runClaimsTestAgent(ptr.To(true))
+	v := runClaimsDecide(agent)
+	if v.on || v.reason != runClaimsReasonVersionUnknown {
+		t.Fatalf("verdict %+v, want refused, %s", v, runClaimsReasonVersionUnknown)
+	}
+	if !strings.Contains(v.message, "pinned by digest alone") {
+		t.Errorf("message %q doesn't say the running image is pinned by digest alone", v.message)
+	}
+	if _, set := gatewayMintEnv(t, agent); set {
+		t.Error("A2A_MINT_RUN_CLAIMS rendered for a digest-only running operator")
 	}
 }

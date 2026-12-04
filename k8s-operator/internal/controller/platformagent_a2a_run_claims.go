@@ -179,6 +179,14 @@ func runClaimsDecide(agent *agentv1alpha1.PlatformAgent) runClaimsVerdict {
 			"spec.harness.tuning.runClaims is refused: the operator couldn't read the image its own pod runs, so it can't confirm that OPERATOR_IMAGE %s is that image and the gateway image %s and broker image %s are its release; check that the operator may get its own pod, or %s",
 			opImg, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
 	}
+	// A running image pinned by digest alone names no release, and the
+	// derivation would read it as :latest, which an OPERATOR_IMAGE of
+	// :latest would then equal.
+	if !imageRefHasTag(running) {
+		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
+			"spec.harness.tuning.runClaims is refused: the operator runs %s, pinned by digest alone, which names no release, so the gateway image %s and broker image %s can't be confirmed as its release; run the operator from a tagged image (a digest beside the tag is fine), or %s",
+			running, gateway, broker, runClaimsAnnotationFix(gateway, broker))}
+	}
 	if deriveImageFromOperator(opImg, a2aKVCompactOperatorRepository) != deriveImageFromOperator(running, a2aKVCompactOperatorRepository) {
 		return runClaimsVerdict{requested: true, reason: runClaimsReasonVersionUnknown, message: fmt.Sprintf(
 			"spec.harness.tuning.runClaims is refused: OPERATOR_IMAGE is %s but the operator runs %s, so the gateway image %s and broker image %s derived from it may be another release; make OPERATOR_IMAGE match the operator's image, or drop it, or %s",
