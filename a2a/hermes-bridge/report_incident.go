@@ -191,8 +191,8 @@ func slackTS(s string) bool {
 }
 
 // hostsIncidentChat reports whether chatID is a channel this install's chat
-// backend serves on platform: its home channel, set on the CR or, on Slack,
-// learned by the gateway and projected into the pod.
+// backend serves on platform: its Slack or Google Chat home channel, set on
+// the CR or learned by the gateway and projected into the pod.
 func (b *Bridge) hostsIncidentChat(platform, chatID string) bool {
 	if chatID == "" {
 		return false

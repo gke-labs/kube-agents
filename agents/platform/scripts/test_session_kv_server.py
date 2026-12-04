@@ -546,6 +546,16 @@ class TestSessionKvServerApi(unittest.TestCase):
                   "source": "a2a-schedule"},
         )
         self.assertEqual(resp.json(), {"status": "stored"})
+        # A second replacing write through the API, as the gateway's second
+        # report of the day sends it, replaces the first the API stored.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "1763100000.000200", "report": "the day's second report",
+                  "replace": True, "source": "a2a-schedule"},
+        )
+        self.assertEqual(resp.json(), {"status": "stored"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=1763100000.000200").json()
+        self.assertEqual(got["report"], "the day's second report")
 
     def test_a_replacing_incident_leaves_another_writers_row(self):
         # A row the relay, the notifier or a triage card stored (source ''),

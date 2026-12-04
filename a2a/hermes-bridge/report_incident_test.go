@@ -187,6 +187,11 @@ func TestAnIncidentOutsideTheServedChannelsIsRefused(t *testing.T) {
 	if err := b.keepIncident(keepRequest(t, learned)); err != nil {
 		t.Fatalf("the learned home was refused: %v", err)
 	}
+	elsewhere := learned
+	elsewhere.ChatID = "C0OTHER"
+	if err := b.keepIncident(keepRequest(t, elsewhere)); err == nil {
+		t.Fatal("kept in a Slack channel that isn't the learned home")
+	}
 	b.cfg.IncidentSlackHomeFile = ""
 	if err := b.keepIncident(keepRequest(t, learned)); err == nil {
 		t.Fatal("kept with no served channel at all")
