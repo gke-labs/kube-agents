@@ -1529,7 +1529,8 @@
 # fleet-audit-scheduled-run-files-the-finding
 # below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
 # drift-outlier. Off the infra lock for the same reason, its stream lock
-# keeping it apart from the other drift cases. Priced as that case; the drift
+# keeping it apart from the other drift cases and the audit-chat-report state
+# lock from the other cases on its stack. Priced as that case; the drift
 # job's run time on the lane is unmeasured.
 # Placed by its name, as a case without a stack is.
 ./tasks/fleet-audit-scheduled-drift-run-files-the-finding/task.yaml
@@ -1562,16 +1563,18 @@
 ./tasks/fleet-audit-scheduled-patch-run-files-the-finding/task.yaml
 
 # A scheduled audit run, started the way the schedule starts it and not by a
-# request, stores the finding of a planted defect. Every other case that
-# grades a finding asks for the audit in its prompt, which is an on-demand
-# run. prebuilt/audit-chat-report moves the compliance-audit stream's stored
+# request, stores the finding of a planted defect. The cases outside the
+# fleet-audit-scheduled-*-run-files-the-finding family that grade a finding
+# ask for the audit in their prompt, which is an on-demand run.
+# prebuilt/audit-chat-report moves the compliance-audit stream's stored
 # report and digest record aside, fires the stream's real cron job and waits
 # for it, so the turn is a one-line answer and the grade reads the store with
 # the stack's fire time as its clock. Fixture: rbac-overgrant. A tofu case
 # off the infra lock (hack/ci-eval-pr.sh, infra_lock_exempt): its stack
 # carries one full compliance audit and waits for it for up to 3000s, past
 # the longest hold the lock plans for, and the stream lock keeps it apart
-# from the other compliance-audit cases. Priced with
+# from the other compliance-audit cases, the audit-chat-report state lock
+# from the other cases on its stack. Priced with
 # compliance-rbac-overgrant's 1000s plus the fire and the wait; the fired
 # run took 11 to 13 minutes on two dev installs, and 329 to 539s on the
 # nightlies of 2026-11-25 and 11-26.

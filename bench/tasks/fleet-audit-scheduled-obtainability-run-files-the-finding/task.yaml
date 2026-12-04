@@ -31,8 +31,9 @@
 # two replicas and no budget, so the audit files a no-pdb finding on it
 # (obtainability-planted-pdb grades it on a requested run, through the
 # ledger). The finding's id is "no-pdb.<cluster>.seeded-reliability.
-# deployment-checkout-gateway"; a long project id shortens the object with a
-# hash suffix, which the second fragment survives. no-pdb is a posture: a
+# deployment-checkout-gateway"; an id over 100 characters loses characters
+# from its cluster segment and gains a hash suffix after the object, which
+# the second fragment survives. no-pdb is a posture: a
 # run whose declared-intent search did not reach every repository withholds
 # it from the document, and this case then fails, as it should.
 #

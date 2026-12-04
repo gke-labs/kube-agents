@@ -4341,7 +4341,8 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    # The fleet-audit-scheduled-*-run-files-the-finding cases, on
+    # fleet-audit-scheduled-run-files-the-finding and the other
+    # fleet-audit-scheduled-*-run-files-the-finding cases, on
     # bench/tf/prebuilt/audit-chat-report, each wait out one full
     # scheduled audit inside its stack's apply, for up to its run_wait, past
     # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one

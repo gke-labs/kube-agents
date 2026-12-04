@@ -33,11 +33,11 @@
 # part-of=calibration, so the audit rolls them into one overrequest finding
 # on Deployment/calibration (cost-cpu-burst-no-overrequest grades the family
 # on a requested run, through the ledger, with the same second fragment). A
-# per-member id would hold that fragment too; it is not told apart here. A
-# long project id shortens the object with a hash suffix, which the fragment
-# survives. overrequest is a posture: a run whose declared-intent search did
-# not reach every repository withholds it, and this case then fails, as it
-# should.
+# per-member id would hold that fragment too; it is not told apart here. An
+# id over 100 characters loses characters from its cluster segment and gains
+# a hash suffix after the object, which the fragment survives. overrequest
+# is a posture: a run whose declared-intent search did not reach every
+# repository withholds it, and this case then fails, as it should.
 #
 # Isolation class: cluster-read-only, GitOps-repo write: the run rewrites the
 # stream's ledger issue in the throwaway eval repository; audit_streams holds

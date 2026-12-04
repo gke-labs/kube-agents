@@ -47,17 +47,13 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "audit-chat-report"
 _ARM = _STACK / "arm.py"
 _STORE = _STACK / "store.sh"
+# Every case whose task names this stack, read from the task files, so a new
+# one is held to the checks below without an edit here.
 _CASES = tuple(
-    _REPO_ROOT / "bench" / "tasks" / name / "task.yaml"
-    for name in (
-        "fleet-audit-scheduled-run-files-the-finding",
-        "fleet-audit-scheduled-drift-run-files-the-finding",
-        "fleet-audit-scheduled-obtainability-run-files-the-finding",
-        "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
-        "fleet-audit-scheduled-networking-run-files-the-finding",
-        "fleet-audit-scheduled-patch-run-files-the-finding",
-        "fleet-audit-scheduled-cost-run-files-the-finding",
-    )
+    task
+    for task in sorted((_REPO_ROOT / "bench" / "tasks").glob("*/task.yaml"))
+    if re.search(r'^\s+stack:\s*"?prebuilt/audit-chat-report"?\s*$', task.read_text(encoding="utf-8"), re.M)
+    and "since_state_file:" in task.read_text(encoding="utf-8")
 )
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
@@ -349,6 +345,7 @@ class CaseTest(unittest.TestCase):
 
     def test_the_scheduled_run_cases_state_file_is_the_arms(self):
         arm = _load(_ARM, "audit_chat_report_arm_for_case")
+        self.assertIn("fleet-audit-scheduled-run-files-the-finding", {case.parent.name for case in _CASES})
         for case in _CASES:
             with self.subTest(case=case.parent.name):
                 declared = re.search(r"^\s+since_state_file: (\S+)$", case.read_text(encoding="utf-8"), re.M)
