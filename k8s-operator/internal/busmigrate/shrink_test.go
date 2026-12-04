@@ -53,6 +53,14 @@ func shutdown(ss ...*server.Server) {
 // The seed is checked exactly at the end, and the check is retried too.
 func seedBus(t *testing.T, url string, replicas int) {
 	t.Helper()
+	seedBusCountingRetries(t, url, replicas)
+}
+
+// seedBusCountingRetries is seedBus, returning how many times a step failed
+// and was retried.
+func seedBusCountingRetries(t *testing.T, url string, replicas int) int {
+	t.Helper()
+	retries := 0
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +77,7 @@ func seedBus(t *testing.T, url string, replicas int) {
 			if err = f(); err == nil {
 				return
 			}
+			retries++
 			time.Sleep(time.Second)
 		}
 		t.Fatalf("seeding the bus: %s: %v", step, err)
@@ -100,12 +109,18 @@ func seedBus(t *testing.T, url string, replicas int) {
 	// retried on the same message: fetching again would hand out the next
 	// ones, and the floor would skip past 2 once the first are redelivered.
 	var unacked []*nats.Msg
-	retry("ack two", func() error {
+	ackAll := func() error {
 		for len(unacked) > 0 {
 			if err := unacked[0].AckSync(); err != nil {
 				return err
 			}
 			unacked = unacked[1:]
+		}
+		return nil
+	}
+	retry("ack two", func() error {
+		if err := ackAll(); err != nil {
+			return err
 		}
 		ci, err := js.ConsumerInfo("TASKS", "worker")
 		if err != nil {
@@ -124,7 +139,16 @@ func seedBus(t *testing.T, url string, replicas int) {
 		if err != nil {
 			return err
 		}
-		return fmt.Errorf("fetched %d, acking them", len(msgs))
+		if err := ackAll(); err != nil {
+			return err
+		}
+		if ci, err = js.ConsumerInfo("TASKS", "worker"); err != nil {
+			return err
+		}
+		if ci.AckFloor.Stream < 2 {
+			return fmt.Errorf("worker acked to %d after the fetch, want 2", ci.AckFloor.Stream)
+		}
+		return nil
 	})
 	var kv nats.KeyValue
 	retry("create cap", func() error {
@@ -176,6 +200,18 @@ func seedBus(t *testing.T, url string, replicas int) {
 		}
 		return nil
 	})
+	return retries
+}
+
+// A seed on a one-server bus has nothing to wait for, so no step retries: a
+// step that reports itself unfinished on success costs every caller a retry's
+// sleep, and on the last attempt fails the seed.
+func TestASeedOnOneServerNeedsNoRetry(t *testing.T) {
+	s := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	defer shutdown(s)
+	if n := seedBusCountingRetries(t, s.ClientURL(), 1); n != 0 {
+		t.Errorf("seeding one server retried %d times, want 0", n)
+	}
 }
 
 func streamConfigs(t *testing.T, url string, names ...string) map[string]nats.StreamConfig {
