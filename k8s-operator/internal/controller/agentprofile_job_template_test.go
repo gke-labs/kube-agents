@@ -1536,3 +1536,61 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 		t.Error("the teardown deleted another agent's budget")
 	}
 }
+
+// A hand-set maxUnavailable on a Job budget would merge with the operator's
+// minAvailable and be refused on every pass, which fails Job mode for the
+// whole agent: the operator clears it first, as for its other budgets.
+func TestAHandSetMaxUnavailableOnAJobBudgetIsCleared(t *testing.T) {
+	withDispatcher(t)
+	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
+	agent := a2aTestAgent()
+	a := unattendedProfile(agent, "a")
+	var name string
+	var tmpl *corev1.PodTemplateSpec
+	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{a}, false, "") {
+		for n, tp := range set {
+			if tp.Labels[agentProfileTierLabel] == agentv1alpha1.AgentProfileTierUnattended {
+				name, tmpl = n, tp
+			}
+		}
+	}
+	if tmpl == nil {
+		t.Fatal("no unattended Job template for the profile")
+	}
+	edited := buildDispatchJobBudget(agent, name, tmpl)
+	withCommonLabels(edited, agent)
+	edited.Spec.MinAvailable = nil
+	edited.Spec.MaxUnavailable = ptr.To(intstr.FromInt32(1))
+	// The fake client's apply replaces the object; the API server merges
+	// it, and refuses a budget that ends up with both fields. This refuses
+	// the same way, so the test fails unless the operator clears the
+	// foreign field before it applies.
+	ssa := fakeServerSideApplyInterceptors()
+	policy, binding := shippedDispatcherJobPolicy(t)
+	scheme := setupScheme()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, chartProfileNamespace(agent), policy, binding, jobTestNATSCABundle(agent), edited).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if want, ok := obj.(*policyv1.PodDisruptionBudget); ok && patch.Type() == types.ApplyPatchType {
+					var live policyv1.PodDisruptionBudget
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(want), &live); err == nil &&
+						(live.Spec.MaxUnavailable != nil && want.Spec.MinAvailable != nil || live.Spec.MinAvailable != nil && want.Spec.MaxUnavailable != nil) {
+						return fmt.Errorf("PodDisruptionBudget %s: minAvailable and maxUnavailable cannot be both set", want.Name)
+					}
+				}
+				return ssa.Patch(ctx, cl, obj, patch, opts...)
+			},
+		}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: scheme}
+	ctx := context.Background()
+	if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, []agentv1alpha1.AgentProfile{a}, true); err != nil || profileErr != nil {
+		t.Fatalf("%v / %v", err, profileErr)
+	}
+	var got policyv1.PodDisruptionBudget
+	if err := c.Get(ctx, types.NamespacedName{Namespace: profileNamespaceName(agent), Name: name}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.MaxUnavailable != nil || got.Spec.MinAvailable == nil {
+		t.Errorf("budget %s: maxUnavailable %v minAvailable %v, want the hand-set maxUnavailable gone and minAvailable set", name, got.Spec.MaxUnavailable, got.Spec.MinAvailable)
+	}
+}

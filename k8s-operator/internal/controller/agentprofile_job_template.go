@@ -782,7 +782,13 @@ func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Contex
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name])); err != nil {
+		pdb := buildDispatchJobBudget(agent, name, want[name])
+		// A hand-set maxUnavailable would merge with minAvailable and the
+		// apply be refused on every pass, failing Job mode for the agent.
+		if err := r.clearForeignPDBBudgetFieldFrom(ctx, r.a2aReader(), pdb); err != nil {
+			return fmt.Errorf("the Job budget %s: %w", name, err)
+		}
+		if err := r.applyManaged(ctx, agent, pdb); err != nil {
 			return fmt.Errorf("apply the Job budget %s: %w", name, err)
 		}
 	}
