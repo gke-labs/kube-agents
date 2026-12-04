@@ -230,9 +230,12 @@ func (p StreamPolicy) CheckSubjectAppend(before, after nats.StreamConfig) error 
 	if before.Duplicates != after.Duplicates {
 		return fmt.Errorf(subjectAppendDuplicatesErrFmt, ErrSubjectAppendRefused, p.Name, before.Duplicates, after.Duplicates)
 	}
-	afterWithoutSubjects := after
+	// The server's own marks aren't changes outside the subjects: 2.11 stamps
+	// _nats.req.level on the first update of a stream created on 2.10, and
+	// reads an empty placement back differently from 2.10.
+	afterWithoutSubjects := withoutServerDefaults(after)
 	afterWithoutSubjects.Subjects = before.Subjects
-	if !reflect.DeepEqual(before, afterWithoutSubjects) {
+	if !reflect.DeepEqual(withoutServerDefaults(before), afterWithoutSubjects) {
 		return fmt.Errorf(subjectAppendOutsideErrFmt, ErrSubjectAppendRefused, p.Name)
 	}
 	livePolicy := p
@@ -310,9 +313,14 @@ func withoutPolicyFields(cfg nats.StreamConfig) nats.StreamConfig {
 	cfg.AllowRollup, cfg.DenyDelete, cfg.DenyPurge, cfg.AllowDirect = false, false, false, false
 	cfg.Replicas = 0
 	cfg.Sources, cfg.Mirror, cfg.RePublish = nil, nil, nil
+	return withoutServerDefaults(cfg)
+}
+
+// withoutServerDefaults is cfg less what the server writes or reads back on
+// its own and so differs by version: its _nats.* metadata keys, and an empty
+// placement, which 2.10 reads back as {"cluster": ""} and 2.11 leaves out.
+func withoutServerDefaults(cfg nats.StreamConfig) nats.StreamConfig {
 	cfg.Metadata = withoutServerMetadata(cfg.Metadata)
-	// An empty placement is the default: 2.10 reads it back as
-	// {"cluster": ""}, 2.11 leaves it out.
 	if p := cfg.Placement; p != nil && p.Cluster == "" && len(p.Tags) == 0 {
 		cfg.Placement = nil
 	}
