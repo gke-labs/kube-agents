@@ -1461,6 +1461,9 @@
                   "minimum": 1,
                   "maximum": 10080
                 },
+                "runClaims": {
+                  "type": "boolean"
+                },
                 "sessionResources": {
                   "type": "object",
                   "additionalProperties": false,

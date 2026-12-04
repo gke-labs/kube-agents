@@ -39,6 +39,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -290,23 +291,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Auto-discover the operator's container image from its own pod spec if not explicitly set
-	if os.Getenv("OPERATOR_IMAGE") == "" && os.Getenv("PLATFORM_AGENT_IMAGE") == "" {
-		podName := os.Getenv("HOSTNAME")
-		if nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil && podName != "" {
-			podNamespace := strings.TrimSpace(string(nsBytes))
-			var pod corev1.Pod
-			if err := mgr.GetAPIReader().Get(context.Background(), types.NamespacedName{Namespace: podNamespace, Name: podName}, &pod); err == nil {
-				for _, c := range pod.Spec.Containers {
-					if c.Name == "manager" || len(pod.Spec.Containers) == 1 {
-						if c.Image != "" {
-							setupLog.Info("Auto-discovered operator container image from pod spec", "image", c.Image)
-							_ = os.Setenv("OPERATOR_IMAGE", c.Image)
-							break
-						}
-					}
-				}
-			}
+	// The operator's own container image, read from its pod spec. It fills
+	// OPERATOR_IMAGE when neither image env var is set, and the run claims'
+	// version guard compares it with OPERATOR_IMAGE when that is set
+	// (controller.SetRunningOperatorImage): an env var left behind by an
+	// image bump would otherwise derive the gateway and broker of an older
+	// release. Unread (off the cluster, or the GET failed), the guard refuses.
+	if runningImage := discoverOwnImage(mgr.GetAPIReader()); runningImage != "" {
+		controller.SetRunningOperatorImage(runningImage)
+		if os.Getenv("OPERATOR_IMAGE") == "" && os.Getenv("PLATFORM_AGENT_IMAGE") == "" {
+			setupLog.Info("Auto-discovered operator container image from pod spec", "image", runningImage)
+			_ = os.Setenv("OPERATOR_IMAGE", runningImage)
 		}
 	}
 
@@ -540,4 +535,26 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// discoverOwnImage is the image of this pod's manager container (or its only
+// container), read through the API from the pod named by HOSTNAME in the
+// service account's namespace, or "" when any of that can't be read.
+func discoverOwnImage(reader client.Reader) string {
+	podName := os.Getenv("HOSTNAME")
+	nsBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil || podName == "" {
+		return ""
+	}
+	var pod corev1.Pod
+	if err := reader.Get(context.Background(), types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}, &pod); err != nil {
+		setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused", "error", err.Error())
+		return ""
+	}
+	for _, c := range pod.Spec.Containers {
+		if (c.Name == "manager" || len(pod.Spec.Containers) == 1) && c.Image != "" {
+			return c.Image
+		}
+	}
+	return ""
 }
