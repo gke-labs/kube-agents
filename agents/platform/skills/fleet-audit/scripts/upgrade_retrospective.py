@@ -6680,7 +6680,35 @@ def _listing_error(project: str, failed_reads: list[str]) -> str:
     return line.split(": ", 1)[-1]
 
 
-def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: datetime | None = None, max_workers: int | None = None, discovery: tuple[list[str], list[str], str | None] | None = None, clock: Callable[[], float] = time.monotonic, started: float | None = None, session: SessionFn | None = None, session_factory: Callable[[], SessionFn] | None = None) -> dict:
+class Reads(NamedTuple):
+    """Every read `collect_fleet` makes of a cluster, a project or GKE, by
+    the function that makes it: the live functions for a run that reads
+    (`live_reads`), a recording of them in a cluster child, and a replay of
+    the children's records in the profile parent, which reaches no cluster
+    (`cluster_review`, `merge_reviews`)."""
+
+    enumerate_clusters: Callable[..., tuple[list[dict], str | None]]
+    list_operations: Callable[..., tuple[list[dict], str | None]]
+    fetch_server_config: Callable[..., tuple[dict | None, str | None]]
+    review: Callable[..., dict]
+    recheck: Callable[..., dict]
+    reread_gate: Callable[..., dict]
+
+
+def live_reads() -> Reads:
+    """The live reads, each looked up when it is called, so a test that
+    patches the module's function is honoured."""
+    return Reads(
+        enumerate_clusters=lambda *a, **k: enumerate_clusters(*a, **k),
+        list_operations=lambda *a, **k: list_operations(*a, **k),
+        fetch_server_config=lambda *a, **k: fetch_server_config(*a, **k),
+        review=lambda *a, **k: _safe_review(*a, **k),
+        recheck=lambda *a, **k: _safe_recheck(*a, **k),
+        reread_gate=lambda *a, **k: reread_gate(*a, **k),
+    )
+
+
+def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: datetime | None = None, max_workers: int | None = None, discovery: tuple[list[str], list[str], str | None] | None = None, clock: Callable[[], float] = time.monotonic, started: float | None = None, session: SessionFn | None = None, session_factory: Callable[[], SessionFn] | None = None, reads_for: Callable[[dict, dict], Reads] | None = None, state: tuple[dict, dict] | None = None, only: str | None = None) -> dict:
     """The run. `max_workers` sizes every pool the run opens (the server
     configs, the reviews, the re-checks); unset, it is what the credential
     broker admits at once, less chat headroom, as for the sibling collectors
@@ -6694,7 +6722,13 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     the gate's Monitoring session, or `session_factory` opens one when a
     cluster needs it (`main` passes `default_monitoring_session`); with
     neither, every gate that needs the read is pending and no read is made,
-    which is what a test without a fake session gets."""
+    which is what a test without a fake session gets.
+    `reads_for`, given the loaded ledger and guards, returns the reads the
+    run makes (`Reads`): the live ones unset, a parent's replay of its
+    children's records under profile work (`merge_reviews`). `state` is a
+    ledger and guards held in memory instead of the store's, and `only` one
+    cluster key the run keeps of its listings: a cluster child's review
+    (`cluster_review`), which runs with `dry_run` and writes nothing."""
     max_workers = max_workers or broker_admission.sweep_width()
     # Resolved at call time, so a test that patches `default_run` is honoured.
     run = run or default_run
@@ -6735,7 +6769,9 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     # `main` decides it once; a caller that didn't (a test, a library use) gets it decided here.
     decided = vars(args) if isinstance(args, argparse.Namespace) else {}
     broker = decided["broker_state"] if "broker_state" in decided else broker_state()
-    for state_path in (ledger_path, guards_path) if broker is None else ():
+    if state is not None:
+        broker = None
+    for state_path in (ledger_path, guards_path) if broker is None and state is None else ():
         if not state_path.exists():
             # Records are named after the file they came from, so a --ledger
             # or --guards path finds its own.
@@ -6746,7 +6782,9 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
                 raise StateUnreadable(CRASH_RECORD_TEXT.format(path=crash_records[-1], name=state_path.name))
     # Before a state file is read: a set-aside would otherwise rename through
     # a planted link, and every write below goes under the same root.
-    if broker is not None:
+    if state is not None:
+        ledger, guards = json.loads(json.dumps(state[0])), json.loads(json.dumps(state[1]))
+    elif broker is not None:
         ledger, guards = load_broker_state(broker)
     else:
         _refuse_symlinked_store_path(data_dir())
@@ -6757,7 +6795,8 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             raise StateUnreadable(GUARDS_ABSENT_TEXT.format(guards=guards_path, ledger=ledger_path, reports=REPORTS_SUBDIR))
         guards = load_json(guards_path, empty_guards(), version=GUARDS_VERSION, now=now, move_aside=not args.dry_run)
     reset_marker_path = data_dir() / RESET_MARKER_FILENAME
-    reset_marker = read_reset_marker(reset_marker_path) if broker is None else None
+    reset_marker = read_reset_marker(reset_marker_path) if broker is None and state is None else None
+    reads = reads_for(ledger, guards) if reads_for is not None else live_reads()
     after_reset = reset_marker is not None
     forced = forced_clusters(args)
     after_upgrade = bool(getattr(args, "after_upgrade", False))
@@ -6798,7 +6837,9 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
 
     not_running: dict[str, str] = {}
     for project in projects:
-        found, list_error = enumerate_clusters(project, run=run)
+        found, list_error = reads.enumerate_clusters(project, run=run)
+        if only is not None:
+            found = [c for c in found if cluster_key(project, c["location"], c["name"]) == only]
         error = list_error
         if error:
             failed_reads.append(f"{project}: {error}")
@@ -6815,7 +6856,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
         # failed operation older than the window is still re-checked.
         guarded = [parse_ts(g.get(OPERATION_GUARD_START_KEY)) for g in guards.get("guards") or [] if g.get("entry") == ENTRY_OPERATION and str(g.get("cluster") or "").split(CLUSTER_KEY_SEPARATOR)[0] == project]
         earliest = min([since] + [k for k in known if k] + [g for g in guarded if g])
-        ops, error = list_operations(project, earliest, run=run)
+        ops, error = reads.list_operations(project, earliest, run=run)
         if error:
             failed_reads.append(f"{project}: {error}")
             operations_unread.add(project)
@@ -6878,7 +6919,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     locations = sorted({(c["project"], c["location"]) for c in clusters})
     server_configs: dict[tuple[str, str], dict | None] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        for (project, location), (config, error) in zip(locations, pool.map(lambda pl: fetch_server_config(pl[0], pl[1], run=run), locations)):
+        for (project, location), (config, error) in zip(locations, pool.map(lambda pl: reads.fetch_server_config(pl[0], pl[1], run=run), locations)):
             server_configs[(project, location)] = config
             if error:
                 failed_reads.append(f"{project}/{location}: {error}")
@@ -6911,7 +6952,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
         # held, untouched in the ledger and the guards, for the next run.
         if not budget_left():
             return None
-        return _safe_review(s, ledger, run=run, seen_at=seen_at, server_config=server_configs.get((s.cluster["project"], s.cluster["location"])), now=now, operations_command=operations_commands.get(s.cluster["project"]), session=session, time_left=lambda: RUN_DEADLINE_S - (clock() - run_started))
+        return reads.review(s, ledger, run=run, seen_at=seen_at, server_config=server_configs.get((s.cluster["project"], s.cluster["location"])), now=now, operations_command=operations_commands.get(s.cluster["project"]), session=session, time_left=lambda: RUN_DEADLINE_S - (clock() - run_started))
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         outcomes = list(pool.map(review_or_defer, selected))
@@ -7067,7 +7108,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     def recheck_or_defer(item: tuple) -> dict | None:
         key, cluster, cluster_guards, refresh = item
         if budget_left():
-            return _safe_recheck(key, cluster, cluster_guards, run=run, refresh=refresh, now=now)
+            return reads.recheck(key, cluster, cluster_guards, run=run, refresh=refresh, now=now)
         return deferred_recheck(key, cluster_guards)
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -7158,7 +7199,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             # again, since the week's log volume was not yet there to read.
             if not record or record.get("after_complete") or row["cluster"] not in by_key or not budget_left():
                 continue
-            gate = reread_gate(record, by_key[row["cluster"]], session, now, timeout=min(MONITORING_TIMEOUT_S, max(MONITORING_MIN_TIMEOUT_S, RUN_DEADLINE_S - (clock() - run_started))))
+            gate = reads.reread_gate(record, by_key[row["cluster"]], session, now, timeout=min(MONITORING_TIMEOUT_S, max(MONITORING_MIN_TIMEOUT_S, RUN_DEADLINE_S - (clock() - run_started))))
             row["gate"] = gates[row["cluster"]] = gate
             row["family"] = family_of(by_key[row["cluster"]])
             new_ledger["clusters"][row["cluster"]][LEDGER_GATE_KEY] = gate_record(gate, seen_at)
