@@ -3869,6 +3869,14 @@ class ClusterRecordVoteTest(unittest.TestCase):
         self.assertEqual(entry["outcome"], "gate-failed")
         self.assertIn("no record", entry["error"])
 
+    def test_a_record_for_a_cluster_not_delegated_is_refused(self):
+        records = [fd.seal_record(self._one("c0")), fd.seal_record(self._one("c1"))]
+        manifest = fd.vote_records(records, expected=[T("c0")], now=NOW)
+        entry = {e["name"]: e for e in manifest["clusters"]}
+        self.assertEqual(entry[T("c0")]["outcome"], "collected")
+        self.assertEqual(entry[T("c1")]["outcome"], "gate-failed")
+        self.assertIn("did not delegate", entry[T("c1")]["error"])
+
     def _resealed(self, body):
         return fd.seal_record(body)
 

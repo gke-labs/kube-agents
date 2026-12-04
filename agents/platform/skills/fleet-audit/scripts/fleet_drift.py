@@ -3001,7 +3001,14 @@ def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | 
     It reads nothing itself. A refused record, a child that sent none
     (`expected` names the clusters the parent delegated), and a record whose
     child could not read its cluster each become a `gate-failed` row named for
-    that cluster, which the document must account for as a coverage gap."""
+    that cluster, which the document must account for as a coverage gap.
+    Given `expected`, a record naming a cluster outside it is refused too: the
+    parent votes only over the clusters it delegated.
+
+    The digest catches a record the relay changed or cut by accident. It is not
+    a signature: the model that relays the records also writes the findings
+    document, so it could misreport a cluster without forging anything, and a
+    key it could not read would have to reach every child."""
     now = now or datetime.now(timezone.utc)
     started_at = time.strftime(TIMESTAMP_FORMAT, time.gmtime())
     good: dict[str, dict] = {}
@@ -3021,6 +3028,10 @@ def vote_records(texts: list[str], *, expected: list[str] = (), now: datetime | 
                 refused[claimed] = "two different records name this cluster"
                 continue
             good[claimed] = body
+    if expected:
+        for target in good:
+            if target not in expected:
+                refused.setdefault(target, "the parent did not delegate this cluster")
     for target in refused:
         good.pop(target, None)
 
