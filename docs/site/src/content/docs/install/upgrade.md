@@ -567,15 +567,17 @@ as `false` or doesn't list it, or when its line printed nothing. The `A2ABusMeta
 reports the same only on a pass that creates the bus's provisioning Job, so its absence doesn't show
 that every server rejoined.
 
-Act only when exactly one server is out and the other two agree on the leader. If that server is
-still out 10 minutes after the roll finished, delete its pod, with `N` its number:
+On a provisioned bus the operator restarts a single stray once on its own, under guards that keep the bus's quorum. A Warning `A2ABusServerRestarted` Event on the PlatformAgent says it did; if a guard held it back, the condition's message says which. So delete a pod by hand only with an
+operator older than that repair, or when the message says a guard held it back and the reason has
+passed. Act only when exactly one server is out and the other two agree on the leader. If that
+server is still out 10 minutes after the roll finished, delete its pod, with `N` its number:
 
 ```bash
 kubectl delete pod platform-agent-a2a-nats-N -n kubeagents-system
 ```
 
 The StatefulSet recreates it on the same volume. Its `Ready` alone doesn't mean it rejoined, so check
-again a minute or two after the pod is `Ready`. Delete it once only. If it is still out, or more
+again a minute or two after the pod is `Ready`. Delete it once only, and not after the operator's own restart of it. If it is still out, or more
 than one server is out, or the servers don't agree on a leader, leave the pods as they are: deleting
 more servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
 one-server bus has no meta group and needs no check.

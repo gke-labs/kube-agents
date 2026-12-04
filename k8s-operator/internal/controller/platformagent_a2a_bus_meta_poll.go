@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"slices"
 	"strings"
 	"time"
@@ -201,7 +202,10 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	}
 	note, err := p.repairBusMeta(ctx, agent, sts, views, v, lagPrev, streak, now)
 	if err != nil {
-		return err
+		// The report doesn't wait on the repair: the server is named all the
+		// same, and the message says the restart couldn't be tried.
+		logf.FromContext(ctx).Error(err, "the A2A bus meta repair failed; trying again next poll", "agent", agent.Name)
+		note = fmt.Sprintf("The operator couldn't try a restart this poll (%v); it tries again next poll.", err)
 	}
 	return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside,
 		Message: busMetaOutsideMessage(agent, v, named, earliest, note)})

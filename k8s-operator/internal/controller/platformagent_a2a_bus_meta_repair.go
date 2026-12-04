@@ -97,6 +97,10 @@ const (
 type a2aBusMetaRepair struct {
 	Revision string `json:"revision"`
 	At       int64  `json:"at"`
+	// DeleteFailed is why the pod delete after the record failed, when it
+	// did. The delete may still have happened, so the restart isn't tried
+	// again, but it isn't reported as one either.
+	DeleteFailed string `json:"deleteFailed,omitempty"`
 }
 
 // a2aBusStreamMember is one replica of a stream, as a server reports it.
@@ -272,6 +276,12 @@ func (p *BusStreamPoller) repairBusMeta(ctx context.Context, agent *agentv1alpha
 	}
 	in.reloadPending = pending
 	refusal := a2aBusRepairRefusal(in)
+	if refusal == a2aBusRepairGuardOnce && len(v.Outside) == 1 {
+		if rec := record[v.Outside[0]]; rec.DeleteFailed != "" {
+			refusal = fmt.Sprintf("it tried a restart at %s but the delete failed (%s); not knowing whether it happened, it doesn't try again for this revision or in 24 hours, so it is left for a person",
+				time.Unix(rec.At, 0).UTC().Format(time.RFC3339), rec.DeleteFailed)
+		}
+	}
 	if refusal == "" {
 		byServer := map[string]map[string]a2aBusStreamCluster{}
 		servers := map[string]bool{}
@@ -303,6 +313,15 @@ func (p *BusStreamPoller) repairBusMeta(ctx context.Context, agent *agentv1alpha
 	if err != nil || restarted {
 		streak.metaRepairHeld = ""
 		return note, err
+	}
+	if note != "" {
+		// The delete deleted nothing, or failed: no restart to report.
+		if streak.metaRepairHeld != note {
+			streak.metaRepairHeld = note
+			p.r.Recorder.Eventf(agent, corev1.EventTypeNormal, a2aBusMetaRepairHeldReason,
+				"Not restarting A2A bus server %s, outside the JetStream meta group: %s", stray, note)
+		}
+		return note, nil
 	}
 	if streak.metaRepairHeld != a2aBusRepairGuardPodGone {
 		streak.metaRepairHeld = a2aBusRepairGuardPodGone
@@ -344,8 +363,27 @@ func (p *BusStreamPoller) restartBusStray(ctx context.Context, agent *agentv1alp
 		uid := pod.UID
 		opts = append(opts, client.Preconditions{UID: &uid})
 	}
-	if err := p.r.Delete(ctx, pod, opts...); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-		return "", false, err
+	if err := p.r.Delete(ctx, pod, opts...); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			// Nothing was deleted: the pod went, or changed since it was
+			// read (the UID precondition). The record entry goes back, so
+			// the next poll judges the server afresh.
+			delete(record, stray)
+			if perr := p.writeBusMetaRepairs(ctx, sts, record); perr != nil {
+				return fmt.Sprintf("The operator didn't restart it: its pod changed or went before the delete, so nothing was restarted, but its restart record couldn't be taken back (%v), so it is left for a person.", perr), false, nil
+			}
+			return "The operator didn't restart it: its pod changed or went before the delete, so nothing was restarted; the next poll looks again.", false, nil
+		}
+		// The delete may still have happened: the record stands, so no
+		// second restart, and says the delete failed.
+		reason := err.Error()
+		if len(reason) > 200 {
+			reason = reason[:200]
+		}
+		record[stray] = a2aBusMetaRepair{Revision: sts.Status.UpdateRevision, At: now.Unix(), DeleteFailed: reason}
+		_ = p.writeBusMetaRepairs(ctx, sts, record)
+		return fmt.Sprintf("The operator tried to restart it at %s, but the delete failed (%s); not knowing whether it happened, it doesn't try again for this revision or in 24 hours, so it is left for a person.",
+			now.UTC().Format(time.RFC3339), reason), false, nil
 	}
 	lag := "not listed by the leader on two polls"
 	if in.haveNow {
@@ -355,6 +393,21 @@ func (p *BusStreamPoller) restartBusStray(ctx context.Context, agent *agentv1alp
 		"Restarted A2A bus server %s once: outside the JetStream meta group led by %s for at least %s, %s, every stream it hosts keeping a quorum without it, and no roll, migration or reload under way.",
 		stray, in.verdict.Leader, busMetaOutsideAfter, lag)
 	return fmt.Sprintf("The operator restarted it once at %s.", now.UTC().Format(time.RFC3339)), true, nil
+}
+
+// writeBusMetaRepairs stores record on the StatefulSet's restart-record
+// annotation with an optimistically locked patch.
+func (p *BusStreamPoller) writeBusMetaRepairs(ctx context.Context, sts *appsv1.StatefulSet, record map[string]a2aBusMetaRepair) error {
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	patch := client.MergeFromWithOptions(sts.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if sts.Annotations == nil {
+		sts.Annotations = map[string]string{}
+	}
+	sts.Annotations[a2aBusMetaRepairAnnotation] = string(raw)
+	return p.r.Patch(ctx, sts, patch)
 }
 
 func a2aBusStrayName(v a2aBusMetaVerdict) string {

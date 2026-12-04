@@ -3,6 +3,9 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"strings"
 	"testing"
 	"time"
@@ -408,5 +411,71 @@ func TestAStaleStrayViewDoesNotDecideTheLeader(t *testing.T) {
 		if a2aBusStreamsKeepQuorum("s2", servers, noLeader) {
 			t.Fatalf("poll %d: allowed with no server leading TASKS by its own report", i)
 		}
+	}
+}
+
+// A delete that failed may still have happened, so it isn't retried (no
+// second restart), but it isn't reported as a restart either: the message
+// says the delete failed, then and on later polls, and no Warning says the
+// server was restarted.
+func TestAFailedDeleteIsReportedAsFailedNotAsARestart(t *testing.T) {
+	rig := newBusRepairRig(t)
+	rig.podDeleteErr = errString("the API server refused the delete")
+	rig.twoPollsOutside()
+	c := rig.metaCondition()
+	if c == nil || !strings.Contains(c.Message, "delete failed") || strings.Contains(c.Message, "restarted it once at") {
+		t.Fatalf("condition %+v, want it to say the delete failed and not that the server was restarted", c)
+	}
+	if ev := strings.Join(rig.events(), "\n"); strings.Contains(ev, a2aBusMetaRepairedReason) {
+		t.Errorf("events %q report a restart whose delete failed", ev)
+	}
+	rig.podDeleteErr = nil
+	rig.views(strayViews(300))
+	rig.poll()
+	if n := rig.strayDeleted(); n != 0 {
+		t.Fatalf("stray deleted %d times after a delete whose outcome is unknown, want none", n)
+	}
+	if c := rig.metaCondition(); c == nil || !strings.Contains(c.Message, "delete failed") || !strings.Contains(c.Message, "left for a person") || strings.Contains(c.Message, "already restarted once") {
+		t.Errorf("condition %+v on the next poll, want the failed delete named and the server left for a person", c)
+	}
+}
+
+// A delete answered Conflict (the UID precondition: the pod changed) or
+// NotFound deleted nothing: no restart is reported, the record entry is taken
+// back, and the next poll judges the server afresh.
+func TestADeleteThatDeletedNothingIsNotARestart(t *testing.T) {
+	rig := newBusRepairRig(t)
+	rig.podDeleteErr = apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, repairStray, errors.New("uid precondition failed"))
+	rig.twoPollsOutside()
+	if ev := strings.Join(rig.events(), "\n"); strings.Contains(ev, a2aBusMetaRepairedReason) {
+		t.Errorf("events %q report a restart, but the delete deleted nothing", ev)
+	}
+	if c := rig.metaCondition(); c == nil || strings.Contains(c.Message, "restarted it once at") || !strings.Contains(c.Message, "nothing was restarted") {
+		t.Errorf("condition %+v, want it to say nothing was restarted", c)
+	}
+	if _, ok := rig.repairRecord()[repairStray]; ok {
+		t.Errorf("repair record %+v kept for a delete that deleted nothing", rig.repairRecord())
+	}
+	rig.podDeleteErr = nil
+	rig.views(strayViews(300))
+	rig.poll()
+	if n := rig.strayDeleted(); n != 1 {
+		t.Fatalf("stray deleted %d times on the next poll, want once", n)
+	}
+}
+
+// An error inside the repair (here the restart record's patch is refused)
+// doesn't hide the report: the condition still names the server, and says
+// the operator couldn't try a restart this poll.
+func TestARepairErrorStillNamesTheServer(t *testing.T) {
+	rig := newBusRepairRig(t)
+	rig.patchFailOn = a2aBusMetaRepairAnnotation
+	rig.twoPollsOutside()
+	c := rig.metaCondition()
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, repairStray) || !strings.Contains(c.Message, "couldn't try a restart") {
+		t.Fatalf("condition %+v, want False naming the server and saying the restart couldn't be tried", c)
+	}
+	if n := rig.strayDeleted(); n != 0 {
+		t.Errorf("stray deleted %d times though its record couldn't be written", n)
 	}
 }
