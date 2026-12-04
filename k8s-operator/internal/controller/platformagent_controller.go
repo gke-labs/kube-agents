@@ -1067,8 +1067,9 @@ type PlatformAgentReconciler struct {
 // a value out of one; stampSecretEnvHash reads the values of the Secret keys a pod consumes as
 // environment and digests them onto the pod template, so rotating one rolls the pod
 // (platformagent_secret_hash.go). `list` and `watch` are escalation prevention only:
-// buildMinimalPlatformRole grants `get`/`list`/`watch` on `secrets` to the agent's audit
-// ClusterRole (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
+// the agent's audit ClusterRole can carry `get`/`list`/`watch` on `secrets` (when
+// spec.security.disallowSecretsRead is false, or an existing install's live role already holds
+// the rule; resolveMinimalRoleSecretsRead) (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
 // `.data`, `.stringData` and `last-applied-configuration`), and the API server refuses a grant
 // the operator does not hold. The operator itself never lists or watches a Secret: every read
 // goes by name through r.APIReader (a2aReader), never the manager's cache, because a cached Get
@@ -4707,7 +4708,10 @@ func (r *PlatformAgentReconciler) resolveMinimalRoleSecretsRead(ctx context.Cont
 	var existing rbacv1.ClusterRole
 	err := r.Get(ctx, client.ObjectKey{Name: minimalRoleName}, &existing)
 	if errors.IsNotFound(err) {
-		return true, nil
+		// A new install defaults to no `secrets` rule. An existing install whose
+		// minimal ClusterRole was deleted or renamed reads as new here and comes
+		// back without the rule; spec.security.disallowSecretsRead: false adds it.
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("failed to read minimal ClusterRole %s: %w", minimalRoleName, err)

@@ -427,6 +427,12 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
     already running. `stdin_path` feeds a file instead of `input`, for a stream
     too large to hold in memory (a seeded cache).
 
+    `input` goes through an unnamed temporary file, never a pipe: the
+    communicate() retry after each slice's timeout writes no more of a pipe's
+    input on Python 3.13 and older and never closes it, so a command that had
+    not read the first pipe buffer within one slice (`gcloud storage cp -I`
+    starting up) waited for EOF until it was killed.
+
     The command runs in a process group of its own, and the kill takes the
     whole group: `gcloud storage cp` copies in worker processes that inherit
     the pipes, so killing the command alone left the read after the kill
@@ -438,10 +444,15 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
         with open(stdin_path, "rb") as stdin:
             proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged,
                                     start_new_session=True)
+    elif input is not None:
+        with tempfile.TemporaryFile() as stdin:
+            stdin.write(input)
+            stdin.seek(0)
+            proc = subprocess.Popen(list(cmd), stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged,
+                                    start_new_session=True)
     else:
-        proc = subprocess.Popen(list(cmd), stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=merged, start_new_session=True)
-    pending = input
+        proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=merged, start_new_session=True)
     while True:
         left = remaining()
         if left <= 0:
@@ -459,11 +470,8 @@ def default_runner(cmd: Sequence[str], input: Optional[bytes] = None,
                 proc.wait()
             raise subprocess.TimeoutExpired(list(cmd), 0)
         try:
-            # Input goes on the first call only; Popen refuses it on a retry
-            # and keeps feeding what it has.
-            out, err = proc.communicate(pending, timeout=min(left, SLEEP_SLICE_SECONDS))
+            out, err = proc.communicate(timeout=min(left, SLEEP_SLICE_SECONDS))
         except subprocess.TimeoutExpired:
-            pending = None
             continue
         return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 

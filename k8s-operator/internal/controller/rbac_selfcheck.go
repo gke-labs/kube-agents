@@ -241,8 +241,8 @@ var requiredPermissions = []requiredPermission{
 	{Group: "", Resources: []string{"resourcequotas"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	// secrets, read, cluster-wide: `get` for checkShellSandboxKeys and
 	// stampSecretEnvHash, by name; `list` and `watch` held only so
-	// buildMinimalPlatformRole, which grants them to the agent's audit
-	// ClusterRole, passes escalation prevention. resolveMinimalRoleSecretsRead
+	// the agent's audit ClusterRole, which carries them when
+	// resolveMinimalRoleSecretsRead allows, passes escalation prevention. resolveMinimalRoleSecretsRead
 	// reads the list and watch denials out of Denied() by their labels
 	// (rbacSecretsListLabel, rbacSecretsWatchLabel), so this tuple stays
 	// cluster-scoped: a namespaced one is labelled with a suffix the match
