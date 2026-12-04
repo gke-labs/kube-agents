@@ -1918,6 +1918,67 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             cp.RULE_REPORT_RUN_START_TASK, cp.report_run_start_permitted(cp.CALLER_ROLE_PROFILE, None, "started-task-7f3a")
         )
 
+    def test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report(self) -> None:
+        # A run's state and report records (#5619) carry an audit's baseline
+        # forward: the next run reviews only what changed against the state,
+        # and readers quote the report. So only the run's own task writes its
+        # records, holding that stream's schedule trigger on the install's
+        # key, and the shell writes only the one-time seed's. A task without
+        # the trigger (an on-demand run) writes none.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, writer))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/upgrade-retrospective/{publish}"
+        grant = types.SimpleNamespace(name="schedule/upgrade-retrospective", origin="builtin", stream="upgrade-retrospective")
+        worker = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                              task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))):
+            for prefix in (cp.REPORT_STATE_PREFIX, cp.REPORT_REPORT_PREFIX):
+                with self.subTest(prefix=prefix):
+                    received.clear()
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}task-7f3a", worker))
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}seed", shell))
+                    # Relayed unstamped: neither record is a report the A2A relay trusts.
+                    self.assertEqual([None, None], [writer for _, _, writer in received])
+                    for principal, path, rule in (
+                        (worker, f"{stream}/runs/{prefix}task-7f3b", cp.RULE_REPORT_RUN_RECORD),
+                        (worker, f"{stream}/runs/{prefix}seed", cp.RULE_REPORT_RUN_RECORD),
+                        (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
+                        (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
+                        (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                    ):
+                        with self.subTest(path=path, role=principal.role):
+                            received.clear()
+                            self.assertEqual([(403, rule)], handle("PUT", path, principal))
+                            self.assertEqual([], received)
+                    # Every reader with the read scope reads every run's record.
+                    self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
+
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
         # only the servers whose tools name no cluster: Developer Knowledge's

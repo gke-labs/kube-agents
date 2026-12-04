@@ -200,7 +200,7 @@ steps:
       - "."
 
   # The two AgentPlugin images the presubmit deploys so the Pub/Sub platform
-  # adapter and the stockout investigator run from this tree: a busybox layer
+  # adapter and the stockout investigator run from this tree: a Debian layer
   # carrying the plugin's files each, seconds to build. Empty URIs make the
   # step a no-op, the a2a convention below; hack/ci-deploy.sh sets both on the
   # pull-request path and none on the release-candidate path, which installs
@@ -243,7 +243,7 @@ steps:
   # The cluster, tse and fleet-audit AgentProfiles' personas
   # (a2a/Dockerfile.persona-cluster, -tse and -fleet-audit, contexts
   # agents/<name>/persona, as docker-publish-ghcr.yml builds them) ride along:
-  # busybox images with one COPY each, so they add seconds, not minutes.
+  # Debian images with one COPY each, so they add seconds, not minutes.
   # Nothing here depends on the platform image, so the step starts at once,
   # like sandbox and operator; the bridge, which does, is the step after.
   #
@@ -266,22 +266,23 @@ steps:
           exit 0
         fi
         set -e
-        build_and_push() { # <Dockerfile suffix> <image URI> <build context>
+        build_and_push() { # <Dockerfile suffix> <image URI> <build context> [extra docker build args...]
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
             --build-arg NODE_IMAGE="$_DOCKER_HUB_MIRROR/library/node" \
+            "$${@:4}" \
             "$$3"
           docker push "$$2"
         }
         build_and_push gateway "$_A2A_GATEWAY_URI" a2a
         build_and_push authcallout "$_A2A_CALLOUT_URI" a2a
-        build_and_push worker "$_A2A_WORKER_URI" .
+        build_and_push worker "$_A2A_WORKER_URI" . --build-arg KUBE_AGENTS_VERSION="$_KUBE_AGENTS_VERSION"
         build_and_push verifier "$_A2A_VERIFIER_URI" a2a
         build_and_push console "$_A2A_CONSOLE_URI" a2a
         build_and_push dispatcher "$_A2A_DISPATCHER_URI" a2a
         # The Teams inbound receiver (#1034), the same shape as the console.
         build_and_push teams-inbound "$_A2A_TEAMS_INBOUND_URI" a2a
-        # The cluster profile's persona: busybox and the persona directory.
+        # The cluster profile's persona: Debian and the persona directory.
         build_and_push persona-cluster "$_PERSONA_CLUSTER_URI" agents/cluster/persona
         # The tse profile's persona, the same shape (#3842).
         build_and_push persona-tse "$_PERSONA_TSE_URI" agents/tse/persona

@@ -11236,7 +11236,8 @@ def report_store_command(
     One JSON list after :data:`_REPORT_STORE_READ`: per repository directory,
     the envelope's ``status``, ``repo`` and ``finished_at``, its ``started_at`` when
     it has one (absent stays absent), each further top-level
-    key named in ``keys`` (a ``required_envelope`` key; absent reads ``null``),
+    key named in ``keys`` (a ``required_envelope`` key, or ``coverage_gaps``
+    for ``required_gap_phrases``; absent reads ``null``),
     and the ids of the findings in its ``document`` (this run's own, never ids it
     only carried), or the ``error`` that kept it unread. With ``excerpts``, also
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
@@ -11497,6 +11498,33 @@ class StoredFindingCheck(BaseModel):
         return found
 
 
+# audit_report.py's envelope key for what a run recorded it did not cover: a
+# list of strings, a withheld posture among them.
+_COVERAGE_GAPS_KEY = "coverage_gaps"
+
+
+def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
+    """Why no one entry of ``gaps`` holds every phrase of ``phrases``, or "" when one does.
+
+    The phrases must share an entry, so a posture withheld for one repository
+    is not met by another gap that names a different one. A phrase in no
+    entry at all is named; otherwise the reason says they were split.
+    """
+    if not phrases:
+        return ""
+    if gaps is not None and not isinstance(gaps, list):
+        return f"its {_COVERAGE_GAPS_KEY} is a {type(gaps).__name__}, not a list, so none holds {phrases}"
+    entries = [str(gap) for gap in gaps or []]
+    if any(all(phrase in entry for phrase in phrases) for entry in entries):
+        return ""
+    if not entries:
+        return f"its {_COVERAGE_GAPS_KEY} is empty or absent, so none holds {phrases}"
+    absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
+    if absent:
+        return f"no entry of its {_COVERAGE_GAPS_KEY} holds {absent}"
+    return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
+
+
 class _StoredReportVerifier(_OnboardingPollVerifier):
     """What ``audit_report_stored`` and ``shadow_report_stored`` share: one stream's store read and its grading.
 
@@ -11504,8 +11532,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     reads (``_store_shells``, with ``_store_where`` naming them for a reason),
     the pod holding ``since_state_file`` (``_state_shell``), and any envelope
     keys it holds every envelope to beyond ``required_envelope``
-    (``_forced_envelope``). The window, the start bound and the finding and
-    evidence rules are the same for both; :class:`AuditReportStoredVerifier`
+    (``_forced_envelope``). The window, the start bound and the finding,
+    evidence and gap rules are the same for both; :class:`AuditReportStoredVerifier`
     documents them.
     """
 
@@ -11513,6 +11541,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     required_finding_phrases: list[str] = Field(default_factory=list)
     forbidden_finding_phrases: list[str] = Field(default_factory=list)
     required_evidence_phrases: list[str] = Field(default_factory=list)
+    # Phrases one entry of the envelope's `coverage_gaps` must hold together:
+    # what the run recorded it did not cover or held back (a withheld posture
+    # and the repositories it did not search), which no finding carries.
+    required_gap_phrases: list[str] = Field(default_factory=list)
     # Top-level envelope keys and the value each must hold on this run's envelope.
     required_envelope: dict[str, Any] = Field(default_factory=dict)
     # A JSON file whose ``fired_at`` (ISO-8601, as the audit-chat-report,
@@ -11523,6 +11555,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # LedgerIssueContainsVerifier's tolerance, for its reason: the runner and
     # the agent pod are two clocks.
     max_clock_skew_sec: float = Field(default=120.0, ge=0)
+
+    @field_validator("required_gap_phrases")
+    @classmethod
+    def _gap_phrases_say_something(cls, value: list[str]) -> list[str]:
+        # An empty phrase is in every gap: the check would pass on any run that recorded one.
+        if any(not phrase.strip() for phrase in value):
+            raise ValueError("required_gap_phrases entries must not be empty")
+        return value
 
     @model_validator(mode="after")
     def _evidence_names_its_findings(self) -> "_StoredReportVerifier":
@@ -11588,12 +11628,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             since = fired
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
+        # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
         for shell in self._store_shells():
             listing, why = self._read_listing(
-                shell, stream, read_timeout, tuple(expected), bool(self.required_evidence_phrases), state
+                shell, stream, read_timeout, keys, bool(self.required_evidence_phrases), state
             )
             if listing is not None:
                 read_any = True
@@ -11636,7 +11678,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     started_early += 1
                     continue
             fresh.append(envelope)
-        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *expected)
+        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *keys)
         raw = {"stored": [{k: e.get(k) for k in shown if k in e or k != _ENVELOPE_STARTED_KEY} for e in envelopes]}
         if not fresh:
             window = "the stack fired the audit" if self.since_state_file else "the run started"
@@ -11662,6 +11704,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             matched = [str(excerpts.get(fid) or "") for fid in ids if any(r in fid for r in self.required_finding_phrases)]
             unevidenced = [p for p in self.required_evidence_phrases if not any(p in text for text in matched)]
             wrong = {key: envelope.get(key) for key, value in expected.items() if envelope.get(key) != value}
+            ungapped = _gap_phrases_missing(envelope.get(_COVERAGE_GAPS_KEY), self.required_gap_phrases)
             if self.status is not None and envelope.get("status") != self.status:
                 failures.append(f"{envelope.get('repo')}: status {envelope.get('status')!r}, not {self.status!r}")
             elif wrong:
@@ -11675,6 +11718,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
+            elif ungapped:
+                failures.append(f"{envelope.get('repo')}: {ungapped}")
             elif lacking := self._envelope_problem(envelope):
                 failures.append(f"{envelope.get('repo')}: {lacking}")
             else:
@@ -11708,7 +11753,11 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     ``required_evidence_phrases`` entry, a finding whose id contains a
     ``required_finding_phrases`` entry and whose ``evidence.excerpt`` contains
     it: what the collector observed and ``finish`` published, read where it was
-    stored rather than from a ledger body that may cut it. ``current_ids`` is not read: it
+    stored rather than from a ledger body that may cut it; and has one entry
+    of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
+    (what the run recorded it did not cover or withheld, which no finding
+    carries: a posture ``finish`` withheld pending the declared-intent search
+    is one). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
     ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).

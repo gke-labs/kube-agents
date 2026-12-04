@@ -13,3 +13,4 @@ aliases:
   # (hack/quarantine-approved.txt, hack/OWNERS).
   security-approvers:
     - bnaylor
+    - dshnayder
