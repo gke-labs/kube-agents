@@ -253,11 +253,15 @@ func TestTerminalCause(t *testing.T) {
 		"reason: error_during_execution - gemini: the streamed answer ended before the model finished it":               "incomplete-stream",
 		"reason: error_during_execution - turn: Error 503, Message: The model is overloaded., Status: UNAVAILABLE":      "api-error-503",
 		"reason: error_during_execution - turn: context deadline exceeded":                                              "timeout",
-		"reason: error_during_execution - something else: password=hunter2-example":                                     "",
+		"reason: error_during_execution - something else: password=hunter2-example":                                     "unknown",
 		"reason: error_during_execution - retry: no response headers within the header timeout (30s): context canceled": "timeout",
 		// The core-agent shapes count on the reason line only.
-		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "",
-		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "",
+		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "unknown",
+		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "unknown",
+		// A detail that matches no shape still says the turn failed for a
+		// reason not classified here (#7966), never the text itself.
+		"reason: error_during_execution - turn: model returned no usable content": "unknown",
+		"reason: error_during_execution":                                          "unknown",
 		// Claude Code's error_during_execution result falls through to its shape.
 		"reason: error_during_execution\npartial output:\nAPI Error: 529 overloaded_error": "api-error-529-overloaded_error",
 		// The type word that comes first on the line wins, whatever the list order.
