@@ -599,7 +599,7 @@ func (e errForeignDispatchJobParam) Error() string {
 // A param is keyed by its name, which follows from its (profile, tier)
 // (dispatchJobParamName). A DispatchJobTemplate under a param's name without
 // this agent's labels stops the pass with an error.
-func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context, agent *agentv1alpha1.PlatformAgent, templates map[string]profileJobTemplates, concurrency map[string]int32) error {
+func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context, agent *agentv1alpha1.PlatformAgent, templates map[string]profileJobTemplates) error {
 	ns := profileNamespaceName(agent)
 	var existing agentv1alpha1.DispatchJobTemplateList
 	if err := r.a2aReader().List(ctx, &existing, client.InNamespace(ns), client.MatchingLabels(dispatchJobParamLabels(agent))); err != nil {
@@ -671,16 +671,7 @@ func (r *PlatformAgentReconciler) reconcileDispatchJobParams(ctx context.Context
 			return fmt.Errorf("delete the stale Job template %s: %w", pt.Name, err)
 		}
 	}
-	return r.reconcileDispatchJobBudgets(ctx, agent, want, concurrency)
-}
-
-// profileConcurrency is each profile's concurrency, by name.
-func profileConcurrency(profiles []agentv1alpha1.AgentProfile) map[string]int32 {
-	out := make(map[string]int32, len(profiles))
-	for i := range profiles {
-		out[profiles[i].Name] = profiles[i].Spec.Concurrency
-	}
-	return out
+	return r.reconcileDispatchJobBudgets(ctx, agent, want)
 }
 
 // dispatchJobBudgetLabel marks a PodDisruptionBudget as one of the
@@ -708,8 +699,7 @@ const jobNameLabel = "batch.kubernetes.io/job-name"
 // beside it in the profile namespace and goes with it. A cross-namespace
 // owner reference to the AgentProfile isn't allowed, so the agent's labels
 // mark it, as they mark the params.
-func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec, concurrency int32) *policyv1.PodDisruptionBudget {
-	budgetFloor := max(concurrency, 1)
+func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmpl *corev1.PodTemplateSpec) *policyv1.PodDisruptionBudget {
 	labels := a2aLabels(agent, "dispatcher")
 	labels[dispatchJobBudgetLabel] = "true"
 	labels[agentProfileNameLabel] = tmpl.Labels[agentProfileNameLabel]
@@ -722,11 +712,17 @@ func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, name string, tmp
 			// pods whose controller has no scale subresource, as a Job has
 			// none: with maxUnavailable the disruption controller can't
 			// count the expected pods and refuses evictions only by
-			// failing closed. The profile's concurrency is the most Job
-			// pods one of its tiers can run (a tier's Jobs count against
-			// the profile's cap), so disruptionsAllowed, the healthy count
-			// less this, is never above 0.
-			MinAvailable: ptr.To(intstr.FromInt32(budgetFloor)),
+			// failing closed. MaxProfileCeiling bounds every install
+			// ceiling, and the ceiling bounds every pod the dispatcher
+			// holds, every kind and tier counted, so the healthy count
+			// never reaches it and disruptionsAllowed stays 0. A
+			// profile's concurrency is no bound: it caps each kind of
+			// task (top-level, children) on its own.
+			MinAvailable: ptr.To(intstr.FromInt32(agentv1alpha1.MaxProfileCeiling)),
+			// A pod that isn't Ready isn't running a task (it hasn't
+			// started one, or it is failing), so a drain may evict it:
+			// the budget holds only pods doing work.
+			UnhealthyPodEvictionPolicy: ptr.To(policyv1.AlwaysAllow),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
 					a2aComponentLabel:     agentProfileWorkerComponent,
@@ -758,16 +754,35 @@ func dispatchJobBudgetIsOurs(pdb *policyv1.PodDisruptionBudget, agent *agentv1al
 	return pdb.Name == dispatchJobTemplatePrefix+profile || pdb.Name == dispatchJobTierTemplatePrefix+profile+"."+tier
 }
 
+// dispatchJobBudgetHoldsPods is whether pdb's selector matches a pod that
+// hasn't finished.
+func (r *PlatformAgentReconciler) dispatchJobBudgetHoldsPods(ctx context.Context, pdb *policyv1.PodDisruptionBudget) (bool, error) {
+	sel, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+	if err != nil {
+		return false, fmt.Errorf("the Job budget %s's selector: %w", pdb.Name, err)
+	}
+	var pods corev1.PodList
+	if err := r.a2aReader().List(ctx, &pods, client.InNamespace(pdb.Namespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
+		return false, fmt.Errorf("list the pods of the Job budget %s: %w", pdb.Name, err)
+	}
+	for i := range pods.Items {
+		if p := pods.Items[i].Status.Phase; p != corev1.PodSucceeded && p != corev1.PodFailed {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // reconcileDispatchJobBudgets writes a budget for every (profile, tier) param
 // in want and deletes this agent's budgets for any other.
-func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec, concurrency map[string]int32) error {
+func (r *PlatformAgentReconciler) reconcileDispatchJobBudgets(ctx context.Context, agent *agentv1alpha1.PlatformAgent, want map[string]*corev1.PodTemplateSpec) error {
 	names := make([]string, 0, len(want))
 	for name := range want {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name], concurrency[want[name].Labels[agentProfileNameLabel]])); err != nil {
+		if err := r.applyManaged(ctx, agent, buildDispatchJobBudget(agent, name, want[name])); err != nil {
 			return fmt.Errorf("apply the Job budget %s: %w", name, err)
 		}
 	}
@@ -785,6 +800,18 @@ func (r *PlatformAgentReconciler) deleteDispatchJobBudgets(ctx context.Context, 
 		pdb := &budgets.Items[i]
 		if keep[pdb.Name] != nil || !dispatchJobBudgetIsOurs(pdb, agent) {
 			continue
+		}
+		// A tier that left Job mode by draining (#5638) or for a tools
+		// problem keeps its running Jobs, so its budget stays until they
+		// end. The teardown (keep nil) deletes the Jobs first.
+		if keep != nil {
+			running, err := r.dispatchJobBudgetHoldsPods(ctx, pdb)
+			if err != nil {
+				return err
+			}
+			if running {
+				continue
+			}
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, pdb)); err != nil {
 			return fmt.Errorf("delete the stale Job budget %s: %w", pdb.Name, err)

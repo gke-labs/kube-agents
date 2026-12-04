@@ -1401,12 +1401,12 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 	other := a2aTestAgent()
 	other.Name = "other-agent"
 	foreign := buildDispatchJobBudget(other, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
-		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "gone", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}}, 1)
+		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "gone", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
 	withCommonLabels(foreign, other)
 	// This agent's labels and the marker, but a name that isn't the param
 	// name its labels stand for: not ours to delete either.
 	mislabelled := buildDispatchJobBudget(agent, dispatchJobParamName(&agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "gone"}}, agentv1alpha1.AgentProfileTierUnattended),
-		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "else", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}}, 1)
+		&corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{agentProfileNameLabel: "else", agentProfileTierLabel: agentv1alpha1.AgentProfileTierUnattended}}})
 	withCommonLabels(mislabelled, agent)
 	mislabelled.Name = mislabelled.Name + "-x"
 	r, c := jobTemplateTestReconciler(t, agent, foreign, mislabelled)
@@ -1440,11 +1440,14 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 			if !ok {
 				t.Fatalf("no budget for %s", name)
 			}
-			// An integer minAvailable at the profile's concurrency, the form a
-			// budget supports for Job-owned pods, never below 1.
-			wantFloor := max(a.Spec.Concurrency, 1)
-			if got.Spec.MinAvailable == nil || got.Spec.MinAvailable.Type != intstr.Int || int32(got.Spec.MinAvailable.IntValue()) != wantFloor || got.Spec.MaxUnavailable != nil {
-				t.Errorf("%s: minAvailable %v maxUnavailable %v, want minAvailable %d alone", name, got.Spec.MinAvailable, got.Spec.MaxUnavailable, wantFloor)
+			// An integer minAvailable, the form a budget supports for
+			// Job-owned pods, at a floor no install's pods can reach; and a
+			// pod that isn't Ready may be evicted.
+			if got.Spec.MinAvailable == nil || got.Spec.MinAvailable.Type != intstr.Int || int32(got.Spec.MinAvailable.IntValue()) != agentv1alpha1.MaxProfileCeiling || got.Spec.MaxUnavailable != nil {
+				t.Errorf("%s: minAvailable %v maxUnavailable %v, want minAvailable %d alone", name, got.Spec.MinAvailable, got.Spec.MaxUnavailable, agentv1alpha1.MaxProfileCeiling)
+			}
+			if got.Spec.UnhealthyPodEvictionPolicy == nil || *got.Spec.UnhealthyPodEvictionPolicy != policyv1.AlwaysAllow {
+				t.Errorf("%s: unhealthyPodEvictionPolicy %v, want AlwaysAllow", name, got.Spec.UnhealthyPodEvictionPolicy)
 			}
 			sel, err := metav1.LabelSelectorAsSelector(got.Spec.Selector)
 			if err != nil {
@@ -1471,7 +1474,36 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 		}
 	}
 
-	pass(a) // b leaves Job mode
+	// b leaves Job mode while one of its Jobs still runs: its budget stays
+	// until that pod is done.
+	var bName string
+	var bLabels map[string]string
+	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{b}, false, "") {
+		for name, tmpl := range set {
+			if tmpl.Labels[agentProfileTierLabel] == agentv1alpha1.AgentProfileTierUnattended {
+				bName, bLabels = name, tmpl.Labels
+			}
+		}
+	}
+	running := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "dispatch-b-x", Namespace: pns, Labels: map[string]string{jobNameLabel: "dispatch-b"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "w"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	for k, v := range bLabels {
+		running.Labels[k] = v
+	}
+	if err := c.Create(ctx, running); err != nil {
+		t.Fatal(err)
+	}
+	pass(a)
+	if _, ok := budgets()[bName]; !ok {
+		t.Fatalf("b left Job mode with a Job still running, and its budget %s went", bName)
+	}
+	running.Status.Phase = corev1.PodSucceeded
+	if err := c.Status().Update(ctx, running); err != nil {
+		if err := c.Update(ctx, running); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pass(a) // b's last Job is done
 	aNames := map[string]bool{}
 	for _, set := range dispatchJobTemplates(agent, []agentv1alpha1.AgentProfile{a}, false, "") {
 		for name := range set {
