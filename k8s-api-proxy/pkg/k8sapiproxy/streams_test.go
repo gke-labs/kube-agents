@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -171,9 +172,11 @@ func TestNilStreams(t *testing.T) {
 	if streams.Len() != 0 || streams.Close(isLimitedCaller) != 0 {
 		t.Error("a nil Streams reports a stream")
 	}
-	ctx, untrack := streams.track(context.Background(), &CallerIdentity{Username: limitedCaller})
+	since, endPending := streams.begin()
+	ctx, untrack, revoked := streams.track(context.Background(), &CallerIdentity{Username: limitedCaller}, since)
 	untrack()
-	if ctx.Err() != nil {
+	endPending()
+	if ctx.Err() != nil || revoked {
 		t.Error("a nil Streams canceled the request's context")
 	}
 	if NewStreams().Close(nil) != 0 {
@@ -192,7 +195,7 @@ func TestNilStreams(t *testing.T) {
 // later match.
 func TestStreamsCloseHandsMatchACopy(t *testing.T) {
 	streams := NewStreams()
-	_, untrack := streams.track(context.Background(), &CallerIdentity{Username: limitedCaller, Groups: []string{"g"}})
+	_, untrack, _ := streams.track(context.Background(), &CallerIdentity{Username: limitedCaller, Groups: []string{"g"}}, 0)
 	defer untrack()
 	streams.Close(func(c *CallerIdentity) bool {
 		c.Username, c.Groups[0] = "someone-else", "changed"
@@ -226,5 +229,143 @@ func TestMetricsRegister(t *testing.T) {
 	var none *Metrics
 	if err := none.Register(gauge); err != nil {
 		t.Errorf("Register on a nil Metrics: %v", err)
+	}
+}
+
+// A Close that runs while a request is past authentication but not yet tracked still reaches
+// it: the request is refused before it reaches the upstream, and nothing is left tracked.
+// The Authorize hook holds the request in that window.
+func TestStreamsCloseReachesARequestBetweenAuthenticationAndTracking(t *testing.T) {
+	streams := NewStreams()
+	inHook, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	h, _, up, sink := newLimitedHandler(t, Config{
+		Streams: streams,
+		Authorize: func(attrs AuthorizeAttributes) error {
+			if attrs.Caller.Username == limitedCaller {
+				once.Do(func() { close(inHook) })
+				<-resume
+			}
+			return nil
+		},
+	})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- getAs(h, limitedCaller, limitWatchPath) }()
+	<-inHook
+	if got := streams.Close(isLimitedCaller); got != 0 {
+		t.Errorf("Close ended %d tracked streams, want 0: the watch is not tracked yet", got)
+	}
+	close(resume)
+	rec := <-done
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("code = %d, want 401 for a watch whose caller was closed before it was tracked", rec.Code)
+	}
+	if got := streams.Len(); got != 0 {
+		t.Errorf("%d streams tracked, want 0", got)
+	}
+	ev := lastEvent(t, sink)
+	if ev.Outcome != OutcomeUnauthenticated || !errors.Is(ev.Err, ErrStreamClosed) {
+		t.Errorf("audit = (%q, %v), want (%q, ErrStreamClosed)", ev.Outcome, ev.Err, OutcomeUnauthenticated)
+	}
+	select {
+	case <-up.entered:
+		t.Error("the refused watch reached the upstream")
+	default:
+	}
+	// Another caller's watch, which the Close did not match, is admitted as usual.
+	other := up.hold(context.Background(), h, unlimitedCaller, limitWatchPath)
+	up.release()
+	if rec := <-other; rec.Code != http.StatusOK {
+		t.Errorf("another caller's watch: code = %d, want 200", rec.Code)
+	}
+}
+
+// A long watch holds no Close record: its pending note ends once it is tracked, and the
+// records are dropped once no request is pending.
+func TestStreamsCloseRecordsDoNotOutliveThePendingRequests(t *testing.T) {
+	streams := NewStreams()
+	h, _, up, _ := newLimitedHandler(t, Config{Streams: streams})
+	watch := up.hold(context.Background(), h, limitedCaller, limitWatchPath)
+	counts := func() (int, int) {
+		streams.mu.Lock()
+		defer streams.mu.Unlock()
+		return len(streams.pending), len(streams.closes)
+	}
+	if pending, records := counts(); pending != 0 || records != 0 {
+		t.Errorf("with one tracked watch: %d pending notes and %d close records, want 0 and 0", pending, records)
+	}
+	_, endPending := streams.begin()
+	streams.Close(func(*CallerIdentity) bool { return false })
+	if _, records := counts(); records != 1 {
+		t.Errorf("%d close records while a request is pending, want 1", records)
+	}
+	endPending()
+	endPending() // a second call is a no-op
+	if pending, records := counts(); pending != 0 || records != 0 {
+		t.Errorf("after the pending request ended: %d pending notes and %d close records, want 0 and 0", pending, records)
+	}
+	up.release()
+	<-watch
+}
+
+// Behind a real server the reverse proxy aborts the copy of a stream Close ends; that is
+// audited as canceled, not as an aborted upstream response.
+func TestStreamsCloseIsAuditedAsCanceledBehindARealServer(t *testing.T) {
+	streams := NewStreams()
+	h, _, up, sink := newLimitedHandler(t, Config{Streams: streams})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	req, err := http.NewRequest(http.MethodGet, srv.URL+limitTestCluster+limitWatchPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(testCallerHeader, limitedCaller)
+	req.Header.Set(testHoldHeader, "1")
+	got := make(chan error, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		got <- err
+	}()
+	<-up.entered
+	deadline := time.Now().Add(streamEndWait)
+	for streams.Len() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := streams.Close(isLimitedCaller); n != 1 {
+		t.Fatalf("Close ended %d streams, want 1", n)
+	}
+	select {
+	case <-got:
+	case <-time.After(streamEndWait):
+		t.Fatal("the client's watch did not end after Close")
+	}
+	deadline = time.Now().Add(streamEndWait)
+	for len(eventsFor(sink, limitedCaller)) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	evs := eventsFor(sink, limitedCaller)
+	if len(evs) != 1 || evs[0].Outcome != OutcomeCanceled || !errors.Is(evs[0].Err, ErrStreamClosed) {
+		t.Errorf("audit events %+v, want one canceled with ErrStreamClosed", evs)
+	}
+}
+
+// unchecked is a collector whose Describe sends nothing.
+type unchecked struct{ prometheus.Gauge }
+
+func (unchecked) Describe(chan<- *prometheus.Desc) {}
+
+// An unchecked collector is refused: a clash it hid would fail every scrape.
+func TestMetricsRegisterRefusesAnUncheckedCollector(t *testing.T) {
+	m := NewMetrics()
+	clash := unchecked{prometheus.NewGauge(prometheus.GaugeOpts{Name: "kubeagents_kube_proxy_long_running_requests", Help: "x"})}
+	if err := m.Register(clash); err == nil {
+		t.Fatal("an unchecked collector was registered")
+	}
+	if !strings.Contains(scrapeMetricsText(t, m), "kubeagents_kube_proxy_long_running_requests") {
+		t.Error("the proxy's own metrics are not served")
 	}
 }

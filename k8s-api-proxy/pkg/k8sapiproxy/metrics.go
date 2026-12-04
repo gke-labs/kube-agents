@@ -348,10 +348,25 @@ func NewMetrics() *Metrics {
 // Register adds an embedder's collector to the registry Handler serves, so a metric the
 // embedder owns is scraped from the same endpoint as the proxy's. A collector that collides
 // with one already registered (the same metric name, or the same collector twice) is the
-// registry's error. A nil Metrics registers nothing and returns nil.
+// registry's error. An unchecked collector, one whose Describe sends nothing, is refused:
+// the registry can't check it, and a name it collides with would surface only when scraped,
+// failing the whole scrape, the proxy's own metrics with it. A nil Metrics registers nothing
+// and returns nil.
 func (m *Metrics) Register(c prometheus.Collector) error {
 	if m == nil {
 		return nil
+	}
+	descs := make(chan *prometheus.Desc)
+	go func() {
+		c.Describe(descs)
+		close(descs)
+	}()
+	described := 0
+	for range descs {
+		described++
+	}
+	if described == 0 {
+		return errors.New("k8sapiproxy: an unchecked collector (its Describe sends nothing) cannot be registered beside the proxy's metrics")
 	}
 	return m.registry.Register(c)
 }

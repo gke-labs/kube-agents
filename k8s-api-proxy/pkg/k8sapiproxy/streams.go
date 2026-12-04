@@ -7,19 +7,34 @@ import (
 )
 
 // ErrStreamClosed is the cause a long-running request's context carries when Streams.Close
-// ends it. The audit event records it as the request's error.
+// ends it, and the error its audit event records. A stream a Close matched before it opened
+// is refused with it instead.
 var ErrStreamClosed = errors.New("k8sapiproxy: the stream was closed because its caller may no longer hold it open")
 
-// Streams tracks the long-running requests a handler serves (watches, log follows, exec,
-// attach and port-forward streams), so an embedder can end the ones a caller may no longer
-// hold open. A caller's admission is checked once, when its request arrives, so a stream
-// opened before the caller lost access would otherwise run until it ends by itself; an
-// embedder that revokes callers at runtime (tokenreview.CallerSet) calls Close after each
-// revocation. The zero value is not usable: use NewStreams. A Streams may be shared by
-// handlers and is safe for concurrent use.
+// Streams tracks the long-running requests a handler serves (every request isLongRunning
+// classifies: a watch, any pod log read, and the exec, attach, port-forward and proxy
+// subresources), so an embedder can end the ones a caller may no longer hold open. A caller
+// is authenticated once, when its request arrives, so a stream opened before the caller
+// lost access would otherwise run until it ends by itself; an embedder that revokes callers
+// at runtime (tokenreview.CallerSet) calls Close after each revocation.
+//
+// A Close also reaches requests that were already past authentication but not yet tracked
+// when it ran: every request notes the Close sequence before it authenticates (begin), and a
+// stream that registers later is held to every Close since (track). So a caller the
+// embedder revoked and then closed never keeps a stream, however its request raced the
+// revocation.
+//
+// The zero value is not usable: use NewStreams. A Streams may be shared by handlers and is
+// safe for concurrent use. Close's match runs under the Streams' lock, so it must not call
+// back into the Streams.
 type Streams struct {
 	mu   sync.Mutex
 	open map[*openStream]struct{}
+	// seq counts Closes; closes holds the ones a pending request may still need, oldest
+	// first; pending counts the requests begun at each seq and not finished.
+	seq     uint64
+	closes  []closeRecord
+	pending map[uint64]int
 }
 
 type openStream struct {
@@ -27,20 +42,75 @@ type openStream struct {
 	cancel context.CancelCauseFunc
 }
 
-// NewStreams returns an empty Streams.
-func NewStreams() *Streams {
-	return &Streams{open: map[*openStream]struct{}{}}
+type closeRecord struct {
+	seq   uint64
+	match func(*CallerIdentity) bool
 }
 
-// track registers a long-running request by caller and returns the context to serve it with
-// and the func that unregisters it, which the caller defers. A nil Streams tracks nothing.
-func (s *Streams) track(ctx context.Context, caller *CallerIdentity) (context.Context, func()) {
+// NewStreams returns an empty Streams.
+func NewStreams() *Streams {
+	return &Streams{open: map[*openStream]struct{}{}, pending: map[uint64]int{}}
+}
+
+// begin notes a request that may become a stream, before its caller is authenticated, and
+// returns the Close sequence it saw and the func that ends the note. The handler ends it as
+// soon as the request is tracked or known not to be long-running, so a stream that runs for
+// hours holds no Close record, and defers it for every other way out; it may be called more
+// than once. A nil Streams notes nothing.
+func (s *Streams) begin() (uint64, func()) {
+	if s == nil {
+		return 0, func() {}
+	}
+	s.mu.Lock()
+	since := s.seq
+	s.pending[since]++
+	s.mu.Unlock()
+	return since, sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.pending[since]--; s.pending[since] == 0 {
+			delete(s.pending, since)
+		}
+		s.pruneLocked()
+	})
+}
+
+// pruneLocked drops the Close records no pending request can still need: those at or before
+// the oldest sequence a pending request began at.
+func (s *Streams) pruneLocked() {
+	if len(s.pending) == 0 {
+		s.closes = nil
+		return
+	}
+	oldest := s.seq
+	for seq := range s.pending {
+		oldest = min(oldest, seq)
+	}
+	keep := 0
+	for keep < len(s.closes) && s.closes[keep].seq <= oldest {
+		keep++
+	}
+	s.closes = s.closes[keep:]
+}
+
+// track registers a long-running request by caller, held to every Close after since (the
+// sequence its begin returned). It returns the context to serve it with, the func that
+// unregisters it, which the caller defers, and whether a Close since begin already matched
+// the caller, in which case the stream is not registered and must be refused. A nil Streams
+// tracks nothing.
+func (s *Streams) track(ctx context.Context, caller *CallerIdentity, since uint64) (context.Context, func(), bool) {
 	if s == nil || caller == nil {
-		return ctx, func() {}
+		return ctx, func() {}, false
+	}
+	s.mu.Lock()
+	for _, c := range s.closes {
+		if c.seq > since && c.match(caller.clone()) {
+			s.mu.Unlock()
+			return ctx, func() {}, true
+		}
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	st := &openStream{caller: *caller.clone(), cancel: cancel}
-	s.mu.Lock()
 	s.open[st] = struct{}{}
 	s.mu.Unlock()
 	return ctx, func() {
@@ -48,19 +118,24 @@ func (s *Streams) track(ctx context.Context, caller *CallerIdentity) (context.Co
 		delete(s.open, st)
 		s.mu.Unlock()
 		cancel(nil)
-	}
+	}, false
 }
 
-// Close ends every tracked stream whose caller match reports true, and returns how many it
-// ended. match gets a copy of the caller as authenticated when the stream opened. Each
-// stream's request context is canceled with ErrStreamClosed: a watch or a log follow stops
-// at the upstream, and an upgraded connection (exec, attach, port-forward) is closed by the
-// reverse proxy. Requests that are not long-running are never tracked; they end on their own.
+// Close ends every tracked stream whose caller match reports true, refuses every stream
+// whose request had begun but was not yet tracked when it ran and whose caller match
+// reports true, and returns how many tracked streams it ended. match gets a copy of the
+// caller as authenticated. Each ended stream's request context is canceled with
+// ErrStreamClosed: a watch or a log follow stops at the upstream, and an upgraded
+// connection (exec, attach, port-forward) is closed by the reverse proxy.
 func (s *Streams) Close(match func(*CallerIdentity) bool) int {
 	if s == nil || match == nil {
 		return 0
 	}
 	s.mu.Lock()
+	s.seq++
+	if len(s.pending) > 0 {
+		s.closes = append(s.closes, closeRecord{seq: s.seq, match: match})
+	}
 	var hit []*openStream
 	for st := range s.open {
 		if match(st.caller.clone()) {

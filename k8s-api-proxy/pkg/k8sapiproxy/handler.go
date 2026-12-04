@@ -338,7 +338,9 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p := recover()
 		switch {
 		case p == nil:
-		case p == http.ErrAbortHandler && r.Context().Err() != nil:
+		case p == http.ErrAbortHandler && (r.Context().Err() != nil || errors.Is(ev.Err, ErrStreamClosed)):
+			// A stream Streams.Close ended aborts the copy too; it is canceled, not an
+			// upstream failure.
 			ev.Outcome = OutcomeCanceled
 		case p == http.ErrAbortHandler:
 			ev.Outcome = OutcomeAborted
@@ -393,6 +395,10 @@ func (h *handler) recordObservability(r *http.Request, info *request.RequestInfo
 func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, infoOut **request.RequestInfo) {
 	// The authenticator's error goes to the audit event, not to the caller, as the transport's
 	// does: it can describe the proxy's own authentication setup.
+	// Before authentication, so a Streams.Close that runs while this request is between its
+	// authentication and its tracking still reaches it (Streams.track).
+	streamsSince, endPending := h.streams.begin()
+	defer endPending()
 	caller, err := h.authenticator.AuthenticateRequest(r)
 	if errors.Is(err, ErrAuthenticationUnavailable) {
 		// The cause can name the host API server; it is not the caller's to read.
@@ -475,6 +481,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	}
 	defer releaseCaller()
 	if !longRunning {
+		endPending()
 		release, ok := h.acquireSlot()
 		if !ok {
 			ev.Outcome = OutcomeThrottled
@@ -488,7 +495,15 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request, ev *AuditEvent, 
 	} else {
 		h.metrics.addLongRunning(1)
 		defer h.metrics.addLongRunning(-1)
-		streamCtx, untrack := h.streams.track(out.Context(), caller)
+		streamCtx, untrack, revoked := h.streams.track(out.Context(), caller, streamsSince)
+		endPending()
+		if revoked {
+			// A Close matched this caller after it was authenticated: refused as a caller
+			// whose authentication no longer holds.
+			ev.Outcome, ev.Err = OutcomeUnauthenticated, ErrStreamClosed
+			writeStatus(w, http.StatusUnauthorized, metav1.StatusReasonUnauthorized, authFailedMessage)
+			return
+		}
 		defer untrack()
 		// Deferred after untrack, so it runs first: a stream Streams.Close ended says so in
 		// its audit event, whatever outcome the reverse proxy left there.

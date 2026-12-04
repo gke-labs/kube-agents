@@ -386,17 +386,22 @@ no limit for that caller whatever the flag says. Its key and group fields are us
 
 `Options.Streams` is `Config.Streams`: a `k8sapiproxy.Streams` the embedder creates with
 `NewStreams` and keeps. The handler registers every long-running request it forwards in it, by
-caller: a `watch`, a log follow, and an `exec`, `attach` or `port-forward` stream. A caller is
-authenticated once, when its request arrives, so a stream opened before the caller lost access
-otherwise runs until it ends by itself. `Streams.Close(match)` ends every tracked stream whose
-caller `match` reports true. A watch or log follow stops at the upstream, and an upgraded connection
-is closed. The audit event of each stream it ends carries `k8sapiproxy.ErrStreamClosed` as its
-error. Requests that aren't long-running are never tracked. Nil tracks nothing, which is what the
-stock binary does.
+caller: a `watch`, any pod log read, and the `exec`, `attach`, `port-forward` and `proxy`
+subresources. A caller is authenticated once, when its request arrives, so a stream opened before
+the caller lost access otherwise runs until it ends by itself. `Streams.Close(match)` ends every
+tracked stream whose caller `match` reports true. A watch or log follow stops at the upstream, and
+an upgraded connection is closed. The audit event records the stream as `canceled`, with
+`k8sapiproxy.ErrStreamClosed` as its error. A `Close` also reaches a request that was already
+authenticated but not yet tracked when it ran: that request is refused with a 401 before it reaches
+the upstream, audited as `unauthenticated` with the same error. So a caller the embedder revokes and
+then closes keeps no stream, however its request raced the revocation. `match` runs under the
+`Streams` lock and must not call back into it. Requests that aren't long-running are never tracked.
+Nil tracks nothing, which is what the stock binary does.
 
 `Options.Collectors` are the embedder's own Prometheus collectors, registered on the metrics
-endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`,
-for example one reusing a metric name the server exports.
+endpoint beside the server's (`Metrics.Register`). A collector the registry refuses stops `Run`:
+one reusing a metric name the server exports, or an unchecked one whose `Describe` sends nothing,
+since a clash it hid would fail every scrape, the server's own metrics included.
 
 `Options.AudienceCallers` maps a TokenReview audience to the caller usernames admitted for it, and
 adds those entries to the audiences the flags and the environment configure. A caller admitted this
