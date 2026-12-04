@@ -6799,6 +6799,10 @@ class ProfileTaskWrites:
 # per PROFILE_IDENTITIES_CHECK_SECONDS, when a caller authenticates, so a
 # binding reaches the broker without a restart.
 PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
+# When set beside the file, the hex SHA-256 the file must have to be loaded.
+# The operator renders it from the map it wrote, so a file edited in place of
+# the operator's is a bad file and the broker keeps the map it runs with.
+PROFILE_IDENTITIES_SHA256_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256"
 PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
 # 1 for the map the profile role is bound to, labelled with its generation:
 # the hex SHA-256 of the file as last loaded, "" before any has loaded, or
@@ -6831,7 +6835,9 @@ class ProfileIdentities:
     or read as loaded: the failure is logged and counted once per distinct
     failure, and the generation stays the old one. One missing or bad at
     startup leaves the map empty, which confers the profile role on nobody.
-    Never a reason to stop the broker.
+    With ``pin`` (PROFILE_IDENTITIES_SHA256_ENV, the operator's hash of the map
+    it wrote), a file with another hash is a failure too, unless it only
+    narrows the map loaded. Never a reason to stop the broker.
 
     Thread safe: one request thread at a time checks the file, and the others
     read the snapshot it last published.
@@ -6842,6 +6848,7 @@ class ProfileIdentities:
         identities: Mapping[str, Any] | None = None,
         *,
         path: str | None = None,
+        pin: str = "",
         check_seconds: float = PROFILE_IDENTITIES_CHECK_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         generation: str = "",
@@ -6852,6 +6859,7 @@ class ProfileIdentities:
         mapped = dict(identities or {})
         self._snapshot = _ProfileIdentitySnapshot(mapped, frozenset(mapped), generation)
         self.path = path
+        self.pin = (pin or "").strip().lower()
         self.check_seconds = check_seconds
         self.clock = clock
         self._check_lock = threading.Lock()
@@ -6933,12 +6941,26 @@ class ProfileIdentities:
         if not raw.strip():
             self._fail("the file is empty; a map with no workers is written {}", raw)
             return
+        generation = hashlib.sha256(raw).hexdigest()
         try:
             identities = dict(task_credential.parse_identity_map(raw.decode("utf-8")))
         except (task_credential.TaskCredentialError, UnicodeDecodeError) as exc:
             self._fail(f"the file is malformed: {exc}", raw)
             return
-        generation = hashlib.sha256(raw).hexdigest()
+        # Pinned, a map other than the operator's loads only if it narrows the
+        # one the broker runs with (every worker it names is already one, with
+        # the same profile and tier): an unbind then takes effect on the reload
+        # rather than waiting for the roll that brings the new pin, and an
+        # edited file can take workers away, which any edit could, but never
+        # add one or change one's profile or tier.
+        if self.pin and generation != self.pin and not self._narrows(identities):
+            self._fail(
+                f"the file's SHA-256 {generation} is not the {PROFILE_IDENTITIES_SHA256_ENV} the broker "
+                f"was rendered with ({self.pin}), and it adds or changes a worker: it is not the map "
+                "the operator wrote",
+                raw,
+            )
+            return
         previous = self._snapshot.callers
         self._snapshot = _ProfileIdentitySnapshot(identities, frozenset(identities), generation)
         self._last_bytes = raw
@@ -6947,6 +6969,11 @@ class ProfileIdentities:
             "the profile identity map was reloaded from %s: generation %s, %d workers, %d removed",
             self.path, generation, len(identities), len(previous - frozenset(identities)),
         )
+
+    def _narrows(self, identities: Mapping[str, Any]) -> bool:
+        """Whether every worker in ``identities`` is one of the loaded map's, unchanged."""
+        loaded = self._snapshot.identities
+        return all(user in loaded and loaded[user] == identity for user, identity in identities.items())
 
     def _fail(self, text: str, raw: bytes) -> None:
         # Once per distinct failure: the same text for the same bytes (a
@@ -8126,7 +8153,9 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
             # never stops the broker; it is loaded once it is good.
             import task_credential  # noqa: F401  (ProfileIdentities parses with it)
 
-            profile_identities = ProfileIdentities.from_file(identities_file)
+            profile_identities = ProfileIdentities.from_file(
+                identities_file, pin=os.getenv(PROFILE_IDENTITIES_SHA256_ENV, "")
+            )
             audience_roles[profile_audience] = CALLER_ROLE_PROFILE
         elif identities_file:
             # Not a reason to stop: that would take down every caller over a

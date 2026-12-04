@@ -203,6 +203,57 @@ class ProfileIdentitiesTest(_FileTest):
         self.assertEqual(frozenset(), unconfigured.callers())
 
 
+class PinTest(_FileTest):
+    """With the operator's hash pinned, only the operator's map loads."""
+
+    def test_only_the_pinned_map_loads(self):
+        operators = doc(**{PROFILE_SA: entry()})
+        self.write(operators)
+        pin = hashlib.sha256(operators.encode()).hexdigest().upper()
+        source = credential_proxy.ProfileIdentities.from_file(str(self.path), pin=pin, clock=self.clock)
+        self.assertEqual(frozenset({PROFILE_SA}), source.callers())
+        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            self.write(doc(**{PROFILE_SA: entry(), OTHER_SA: entry()}))
+            self.tick(source)
+        self.assertEqual(frozenset({PROFILE_SA}), source.callers())
+        self.assertEqual((hashlib.sha256(operators.encode()).hexdigest(), 1), source.reading())
+        self.write(operators)
+        self.tick(source)
+        self.assertEqual(frozenset({PROFILE_SA}), source.callers())
+
+    def test_a_map_that_only_narrows_loads_past_the_pin(self):
+        operators = doc(**{PROFILE_SA: entry(), OTHER_SA: entry()})
+        self.write(operators)
+        pin = hashlib.sha256(operators.encode()).hexdigest()
+        source = credential_proxy.ProfileIdentities.from_file(str(self.path), pin=pin, clock=self.clock)
+        # Re-scoping a worker is refused, as adding one is.
+        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            self.write(doc(**{PROFILE_SA: entry(tier="write"), OTHER_SA: entry()}))
+            self.tick(source)
+        self.assertEqual("read", source.current()[PROFILE_SA].tier)
+        # Taking one away loads, so an unbind is not held to the roll.
+        narrowed = doc(**{OTHER_SA: entry()})
+        self.write(narrowed)
+        self.tick(source)
+        self.assertEqual(frozenset({OTHER_SA}), source.callers())
+        self.assertEqual(hashlib.sha256(narrowed.encode()).hexdigest(), source.reading()[0])
+        self.write("{}")
+        self.tick(source)
+        self.assertEqual(frozenset(), source.callers())
+
+    def test_the_environment_pins_the_file(self):
+        self.write(doc(**{PROFILE_SA: entry()}))
+        env = {
+            **EnvironmentTest.BASE,
+            "CREDENTIAL_PROXY_PROFILE_AUDIENCE": PROFILE,
+            "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE": str(self.path),
+            "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256": hashlib.sha256(b"something else").hexdigest(),
+        }
+        with mock.patch.dict(os.environ, env, clear=True), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            authenticator = credential_proxy.build_authenticator()
+        self.assertEqual(frozenset(), authenticator.profile_callers)
+
+
 class AuthenticatorTest(_FileTest):
     """The per-audience caller table, and the profile binding on every request."""
 
