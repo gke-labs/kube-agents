@@ -258,8 +258,9 @@ type a2aBusGuard struct {
 
 // guardA2ABusVersion applies the guard before the bus StatefulSet is built:
 // it writes a newer image's record on the agent first, so the record is
-// there before the roll that starts it. An unreadable record is an error:
-// the bus isn't applied past it.
+// there before the roll that starts it. An unreadable record is a refusal
+// (a2aBusRecordUnreadable), never an error: the rest of the A2A reconcile
+// goes on and only the bus waits on it.
 func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (a2aBusGuard, error) {
 	rec, recErr := a2aBusVersionRecordOf(agent)
 	want := a2aNATSImage()
@@ -314,7 +315,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 // container, "" when it has none.
 func a2aBusServerImageOf(sts *appsv1.StatefulSet) string {
 	for _, c := range sts.Spec.Template.Spec.Containers {
-		if c.Name == "nats" {
+		if c.Name == a2aNATSServerContainer {
 			return c.Image
 		}
 	}
@@ -330,7 +331,7 @@ func setA2ABusServerImage(sts *appsv1.StatefulSet, image string) {
 	}
 	spec := &sts.Spec.Template.Spec
 	for i := range spec.Containers {
-		if spec.Containers[i].Name == "nats" {
+		if spec.Containers[i].Name == a2aNATSServerContainer {
 			spec.Containers[i].Image = image
 		}
 	}
