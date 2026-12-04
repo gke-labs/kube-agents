@@ -46,7 +46,9 @@ import (
 // that is settled (no roll, no conversion, no provision Job running), also
 // reads each server's view of the meta group and writes A2ABusServersCurrent.
 // A server the agreed leader hasn't listed as current for busMetaOutsideAfter
-// turns it False, which Degraded follows (A2ABusServerOutsideMetaGroup).
+// turns it False, which Degraded follows (A2ABusServerOutsideMetaGroup), and
+// a single stray is then restarted once under guards (repairBusMeta,
+// platformagent_a2a_bus_meta_repair.go).
 // Ready doesn't: every bus stream is created at the bus's replica count, so
 // with one server out the rest still hold each stream's quorum and the bus
 // serves; what is lost is the room for one more failure.
@@ -95,7 +97,7 @@ const (
 func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, streak *busStreamStreak, now time.Time) error {
 	replicas := int(busServers(sts))
 	if replicas < 2 {
-		streak.metaOutside = nil
+		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
 		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
 			return err
 		}
@@ -115,11 +117,11 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	if len(v.Down) > 0 {
 		// A server not running is usually one being restarted: whatever was
 		// outside starts again from its return.
-		streak.metaOutside = nil
+		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
 		return nil
 	}
 	if v.Formed {
-		streak.metaOutside = nil
+		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
 		if err := p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionTrue, Reason: busMetaReasonAllCurrent,
 			Message: fmt.Sprintf("All %d servers agree on the JetStream meta leader %s, which lists every other server as current.", replicas, v.Leader)}); err != nil {
 			return err
@@ -132,6 +134,23 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	if busMetaOutsideCondition(agent) != nil {
 		recorded = busMetaOutsideRecord(agent)
 	}
+	lagPrev := streak.metaLag
+	lags := map[string]uint64{}
+	for _, pod := range v.Outside {
+		if lag, ok := a2aBusStrayLag(views, v.Leader, pod); ok {
+			lags[pod] = lag
+		}
+	}
+	unlisted := map[string]bool{}
+	if v.Leader != "" {
+		for _, pod := range v.Outside {
+			if _, ok := lags[pod]; !ok {
+				unlisted[pod] = true
+			}
+		}
+	}
+	defer func() { streak.metaUnlistedPrev = unlisted }()
+	streak.metaLag = lags
 	seen := map[string]time.Time{}
 	for _, pod := range v.Outside {
 		since, ok := streak.metaOutside[pod]
@@ -179,8 +198,12 @@ func (p *BusStreamPoller) pollBusMeta(ctx context.Context, agent *agentv1alpha1.
 	if err := p.writeBusMetaOutside(ctx, agent, record); err != nil {
 		return err
 	}
+	note, err := p.repairBusMeta(ctx, agent, sts, views, v, lagPrev, streak, now)
+	if err != nil {
+		return err
+	}
 	return p.setCondition(ctx, agent, metav1.Condition{Type: busMetaCurrentConditionType, Status: metav1.ConditionFalse, Reason: busMetaReasonServerOutside,
-		Message: busMetaOutsideMessage(agent, v, named, earliest)})
+		Message: busMetaOutsideMessage(agent, v, named, earliest) + " " + note})
 }
 
 // busMetaOutsideRecord reads busMetaOutsideAnnotation; a missing or

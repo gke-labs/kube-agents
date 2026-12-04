@@ -136,7 +136,8 @@ is restarted on that account. If a running server's view can't be read, or no se
 running at all, the verdict is unknown: nothing is held or restarted, and the condition names
 the unreadable server. The check also runs when the provision Job is re-created on a running bus (its 24 h TTL, or a
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
-has been provisioned. It doesn't repair a server that drops out of a running bus.
+has been provisioned. On a provisioned bus, a server outside the meta group is the bus poller's to report and
+repair (the 12/03 amendment below).
 
 **Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
 upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
@@ -162,6 +163,32 @@ the bus's replica count, so with one server out the others still hold each strea
 lost is the room for one more failure. Measured on a provisioned three-server bus across 27 restarts,
 with and without a `nats.conf` change, a restarted server was listed current within about a second of
 its pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
+The operator then restarts a named stray once, by deleting its pod, under every one of these guards
+(#7907, the maintainers' decision):
+
+- it is the only server outside, and the leader the others agree on lists them as current, so they are
+  a quorum without it;
+- every stream it hosts, and every stream it is a member of on another server's report, keeps a
+  majority of current replicas on the other servers, read from each server's `/jsz?streams=true` only
+  once a candidate exists and judged from each stream's own leader's report, counting only this
+  bus's servers. An R1 stream on it alone, a stream it leads, a member nats-server can't name, or a
+  server whose streams can't be read all refuse;
+- its meta lag at this poll is at least what it was at the last one (or the leader doesn't list it at
+  all, two polls running), so a server catching up is left to finish;
+- the bus isn't rolling (the StatefulSet's revisions agree and every replica is ready and updated),
+  no bus migration holds provisioning, and no config reload is pending, since the reload path can
+  restart a server itself;
+- the StatefulSet's `kubeagents.x-k8s.io/a2a-meta-repaired` annotation doesn't record a restart of it
+  for the current revision or in the last 24 hours.
+
+The record goes on the StatefulSet before the delete, with its own optimistically locked patch, so a
+roll that starts mid-poll leaves no record and no delete, and a failed delete or an operator restart
+never leads to a second one. A record that can't be read refuses, and a server still outside afterwards is left for a
+person. A restart is a Warning `A2ABusServerRestarted` Event naming each guard's reading. A guard that
+holds it back is named in the condition's message and, when it changes, in a Normal
+`A2ABusServerRepairHeld` Event. The repair needs no permission the operator didn't hold: it deletes
+bus pods for the fresh-bus repair already.
 
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
