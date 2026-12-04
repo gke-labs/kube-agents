@@ -71,8 +71,13 @@ def _builds():
             build_args = dict(_BUILD_ARG.findall(line))
             dockerfile = match.group(1)
             if dockerfile == _A2A_TEMPLATE:
-                for suffix in _A2A_CALL.findall(joined):
-                    out.append((step["id"], f"a2a/Dockerfile.{suffix}", build_args))
+                # The template's own args, plus any a call passes after its
+                # context ("$${@:4}"), which docker build gets too.
+                for call in joined.splitlines():
+                    found = _A2A_CALL.match(call)
+                    if found:
+                        per_call = {**build_args, **dict(_BUILD_ARG.findall(call))}
+                        out.append((step["id"], f"a2a/Dockerfile.{found.group(1)}", per_call))
             elif (_REPO_ROOT / dockerfile).is_file():
                 out.append((step["id"], dockerfile, build_args))
     return out
@@ -88,6 +93,13 @@ class CloudBuildDockerHubMirrorTest(unittest.TestCase):
     def test_image_arg_names_may_hold_digits(self):
         self.assertEqual(_IMAGE_ARG.findall("ARG PYTHON3_IMAGE=python\n"), [("PYTHON3_IMAGE", "python")])
         self.assertEqual(_BUILD_ARG.findall('--build-arg "PYTHON3_IMAGE=$_DOCKER_HUB_MIRROR/library/python"'), [("PYTHON3_IMAGE", "$_DOCKER_HUB_MIRROR/library/python")])
+
+    def test_a_calls_own_build_args_are_read(self):
+        # build_and_push hands the arguments after its context to docker
+        # build, so a base one image overrides there counts.
+        builds = {dockerfile: args for _, dockerfile, args in _builds()}
+        self.assertEqual(builds["a2a/Dockerfile.tools-leeway"].get("DEBIAN_IMAGE"), f"${_MIRROR_SUBSTITUTION}/library/debian")
+        self.assertNotIn("DEBIAN_IMAGE", builds["a2a/Dockerfile.gateway"])
 
     def test_the_substitution_points_at_the_mirror(self):
         substitutions = yaml.safe_load(_CLOUDBUILD.read_text())["substitutions"]

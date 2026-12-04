@@ -645,6 +645,34 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
 
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_it_mounts_the_leeway_tools_image_and_no_other_profile_does(self):
+        # leeway-watch's leeway, from its tools image (a2a/Dockerfile.tools-leeway),
+        # on this profile alone: at the release tag by default, mirrored with the
+        # rest, and a tag set for it alone wins.
+        default = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true",
+                                                      "--set", "platformAgent.deployment.image.tag=v2026.12.04").stdout)
+        self.assertEqual(default["spec"]["tools"],
+                         [{"name": "leeway", "image": "ghcr.io/gke-labs/kube-agents/tools-leeway:v2026.12.04"}])
+        mirrored = _helpers_profile(self, self._render(
+            "--set", "profiles.helpers.enabled=true",
+            "--set", "global.imageRegistry=us-docker.pkg.dev/my-proj/my-mirror",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.04",
+            "--set", "profiles.helpers.tools.leeway.image.tag=pinned",
+        ).stdout)
+        self.assertEqual(mirrored["spec"]["tools"],
+                         [{"name": "leeway", "image": "us-docker.pkg.dev/my-proj/my-mirror/tools-leeway:pinned"}])
+        everything = self._render(
+            "--set", "profiles.helpers.enabled=true",
+            "--set", "profiles.cluster.enabled=true",
+            "--set", "profiles.tse.enabled=true",
+            "--set", "profiles.fleetAudit.enabled=true",
+        ).stdout
+        for doc in yaml.safe_load_all(everything):
+            if doc and doc.get("kind") == "AgentProfile" and doc["metadata"]["name"] != "helpers":
+                with self.subTest(profile=doc["metadata"]["name"]):
+                    self.assertNotIn("tools-leeway", yaml.safe_dump(doc))
+
     def test_the_persona_grants_no_tools(self):
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(persona["name"], "helpers")
