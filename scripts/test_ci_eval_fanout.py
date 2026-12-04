@@ -768,17 +768,37 @@ EXEMPT_CASES = (
     "autoops-warning-event-no-action-triage",
     "fleet-audit-scheduled-run-files-the-finding",
     "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
+    "fleet-audit-scheduled-networking-run-files-the-finding",
+    "fleet-audit-scheduled-patch-run-files-the-finding",
+    "fleet-audit-scheduled-cost-run-files-the-finding",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
 # variables, which the case may set.
 EXEMPT_STACK_WAITS = ("own_wait", "chain_wait")
+# The audit job each scheduled-run case on audit-chat-report fires, past the
+# compliance case's default.
+SCHEDULED_RUN_JOBS = {
+    "fleet-audit-scheduled-drift-run-files-the-finding": "fleet-consistency-drift",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": "obtainability-audit",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": "stockout-prevention",
+    "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
+    "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
+    "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+}
 # The stack whose cases share one state file, and the state lock they hold.
 AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
 AUDIT_CHAT_REPORT_LOCK = "audit-chat-report"
 EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-audit-scheduled-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-drift-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
 }
 
 
@@ -1025,11 +1045,10 @@ class StateLockTest(unittest.TestCase):
         self.assertEqual(self.stack_variable(case, "own_wait"), "3600")
         self.assertEqual(self.stack_variable(case, "audit_job"), "compliance-audit")
         self.assertIsNone(self.stack_variable(case, "no_such_variable"))
-        # The drift case sets the job it fires, which the stream test reads.
-        self.assertEqual(
-            self.stack_variable("fleet-audit-scheduled-drift-run-files-the-finding", "audit_job"),
-            "fleet-consistency-drift",
-        )
+        # The other cases set the job they fire, which the stream test reads.
+        for case, job in SCHEDULED_RUN_JOBS.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.stack_variable(case, "audit_job"), job)
 
     def test_an_exempt_stack_that_fires_an_audit_job_holds_that_audits_stream(self):
         # Off the infra lock, the stream lock is what keeps a stack that sets

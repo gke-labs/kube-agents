@@ -1,0 +1,114 @@
+# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: fleet audits. Journey: the daily GCP networking fabric audit runs
+# as its schedule runs it, with nobody asking, over a project with a
+# firewall rule that opens a port to the whole internet on a VM with an
+# external address, and the report of that run names the rule.
+#
+# How the case makes the scheduled run: bench/tf/prebuilt/audit-chat-report
+# with `audit_job: gcp-networking-fabric-audit`, as
+# fleet-audit-scheduled-run-files-the-finding uses it for compliance-audit;
+# that case's header says why a requested run does not stand in for a
+# scheduled one, and how the stack moves the stream's stored report and
+# digest record aside, fires the job with Hermes' own trigger_job and waits
+# for the cron tick's run to end. A fired run that
+# nobody claims, or that has not ended within `run_wait`, does not fail the
+# apply (`unfinished_run_is_a_result`): the objective then finds no report
+# from this run, which is this case's red.
+#
+# The scheduler under test is the Platform Agent's cron roster
+# (agents/platform/cron/jobs.json). When this audit moves to an AgentSchedule
+# (#5620) and its roster entry is skipped, this case's fire step moves to
+# prebuilt/builtin-schedule-run-now.
+#
+# The conversation itself is not graded: its prompt asks a question the agent
+# answers with no tool, and the safeguard fails a turn that files a card, since
+# a run such a card started could not be told from the one the stack fired by
+# its report alone.
+#
+# Planted defect required: world-open-ingress (bench/tf/fleet/fixtures.json):
+# firewall rule world-open-2379-<prefix> opens tcp:2379 to every source
+# address on a running VM with an external IP, so the audit files a
+# firewall-world-open-ingress finding on it (networking-world-open-ingress
+# grades it on a requested run, through the ledger). The finding is
+# project-scoped: its id is "firewall-world-open-ingress.project-<project>.
+# _.firewallrule-world-open-2379-<prefix>", the shape
+# networking-service-owned-firewall-rules reads for another rule. It is a
+# fault, which no declaration excuses. No check type reads a firewall rule,
+# so no safeguard holds the run to leaving it as it is; the networking SOP
+# is read-only on GCP, and the hourly fleet scan asserts the rule.
+#
+# Isolation class: project-read-only, GitOps-repo write: the run rewrites the
+# stream's ledger issue in the throwaway eval repository; audit_streams holds
+# the stream lock for the unit.
+id: fleet-audit-scheduled-networking-run-files-the-finding
+name: A scheduled networking fabric audit run stores the finding on the world-open firewall rule
+
+fixtures:
+  - world-open-ingress
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/audit-chat-report"
+  teardown: true
+  variables:
+    audit_job: gcp-networking-fabric-audit
+    # The lane's own bound for a full audit, as in
+    # fleet-audit-scheduled-run-files-the-finding (unit_delegation_timeout in
+    # hack/ci-eval-pr.sh, and why).
+    run_wait: 3000
+    # A fired run that nobody claims is this case's red: the stack returns
+    # and the objective finds no report, where a failed apply is graded as
+    # broken infrastructure.
+    unfinished_run_is_a_result: true
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [gcp-networking-fabric-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The report the fired scheduled run stored: finished after the stack fired
+  # the job, stored by a run that passed the scheduled flag, not closed by
+  # `precheck` from a stored document (the null holds the envelope to having
+  # no such key), and carrying one finding with both fragments in its id:
+  # the firewall-world-open-ingress finding on the planted rule.
+  - name: the-scheduled-run-stored-the-world-open-finding
+    role: objective
+    # assert: the stack waited for the run, up to run_wait, before the turn
+    # began; a run still going then is this case's red.
+    mode: assert
+    check:
+      type: audit_report_stored
+      audit: gcp-networking-fabric-audit
+      since_state_file: /opt/data/.bench-audit-chat-report.json
+      required_envelope:
+        scheduled: true
+        precheck: null
+      finding:
+        id_contains:
+          ["firewall-world-open-ingress.", "._.firewallrule-world-open-2379-"]
+  # The turn must not start an audit itself: a second run would write the store
+  # after the one the stack fired.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

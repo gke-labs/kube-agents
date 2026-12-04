@@ -49,7 +49,15 @@ _ARM = _STACK / "arm.py"
 _STORE = _STACK / "store.sh"
 _CASES = tuple(
     _REPO_ROOT / "bench" / "tasks" / name / "task.yaml"
-    for name in ("fleet-audit-scheduled-run-files-the-finding", "fleet-audit-scheduled-drift-run-files-the-finding")
+    for name in (
+        "fleet-audit-scheduled-run-files-the-finding",
+        "fleet-audit-scheduled-drift-run-files-the-finding",
+        "fleet-audit-scheduled-obtainability-run-files-the-finding",
+        "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
+        "fleet-audit-scheduled-networking-run-files-the-finding",
+        "fleet-audit-scheduled-patch-run-files-the-finding",
+        "fleet-audit-scheduled-cost-run-files-the-finding",
+    )
 )
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
