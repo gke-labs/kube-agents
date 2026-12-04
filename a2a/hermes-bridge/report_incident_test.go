@@ -191,6 +191,26 @@ func TestAnIncidentOutsideTheServedChannelsIsRefused(t *testing.T) {
 	if err := b.keepIncident(keepRequest(t, learned)); err == nil {
 		t.Fatal("kept with no served channel at all")
 	}
+
+	// A learned Google Chat home, projected the same way.
+	gfile := filepath.Join(t.TempDir(), "gchat_home")
+	if err := os.WriteFile(gfile, []byte("spaces/LEARNED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.cfg.IncidentGchatHome, b.cfg.IncidentGchatHomeFile = "", gfile
+	glearned := lib.IncidentKeep{Platform: lib.NotifyPlatformGchat, ChatID: "spaces/LEARNED", ThreadID: "spaces/LEARNED/threads/t1", Report: "x"}
+	if err := b.keepIncident(keepRequest(t, glearned)); err != nil {
+		t.Fatalf("the learned Google Chat home was refused: %v", err)
+	}
+	other := glearned
+	other.ChatID, other.ThreadID = "spaces/OTHER", "spaces/OTHER/threads/t1"
+	if err := b.keepIncident(keepRequest(t, other)); err == nil {
+		t.Fatal("kept in a Google Chat space that isn't the learned home")
+	}
+	b.cfg.IncidentGchatHomeFile = ""
+	if err := b.keepIncident(keepRequest(t, glearned)); err == nil {
+		t.Fatal("kept a Google Chat write with no served channel")
+	}
 }
 
 // TestTheIncidentRouteAnswersOverTheBus: the gateway's request on

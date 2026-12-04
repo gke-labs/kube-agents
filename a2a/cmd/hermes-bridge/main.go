@@ -301,6 +301,7 @@ func configFromEnv(log *slog.Logger) (hermesbridge.Config, error) {
 		IncidentSlackHome:     os.Getenv(hermesbridge.IncidentSlackHomeEnv),
 		IncidentGchatHome:     os.Getenv(hermesbridge.IncidentGchatHomeEnv),
 		IncidentSlackHomeFile: os.Getenv(hermesbridge.IncidentSlackHomeFileEnv),
+		IncidentGchatHomeFile: os.Getenv(hermesbridge.IncidentGchatHomeFileEnv),
 		// Inject door routes, on an eval install alone (route.go).
 		InjectRoute:    hermesbridge.InjectRouteFromEnv(),
 		ActivitySecret: os.Getenv(hermesbridge.ActivitySecretEnv),
