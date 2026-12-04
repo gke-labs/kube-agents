@@ -60,6 +60,8 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `skipCounts.suspended` | `integer` | yes |  |  | Suspended: the schedule was suspended. |
 | `skipCounts.gatewayUnavailable` | `integer` | yes |  |  | GatewayUnavailable: the gateway did not accept the run within the starting deadline. |
 | `skipCounts.rateLimited` | `integer` | yes |  |  | RateLimited: the gateway refused the run under the trigger's cap. |
+| `skipCounts.creatorUnauthorized` | `integer` | no |  |  | CreatorUnauthorized: the gateway refused a user schedule's run because its creator isn't accepted: the install no longer has an identity for them, or the target profile's allowlist excludes them. |
+| `skipCounts.runClaimsOff` | `integer` | no |  |  | RunClaimsOff: the gateway refused a user schedule's run because it mints no run claims; user schedules need run claims on. |
 | `postFailed` | `integer` | no |  |  | PostFailed counts runs whose report the gateway couldn't post to chat after its redeliveries (Delivery post_failed). |
 | `postUnknown` | `integer` | no |  |  | PostUnknown counts runs whose report post started or timed out with no outcome (Delivery post_unknown): it may be in the channel, and the gateway never posts it again. |
 | `recentRuns` | `[]object` | no |  | max items `10` | RecentRuns are the last ten runs, newest first. |

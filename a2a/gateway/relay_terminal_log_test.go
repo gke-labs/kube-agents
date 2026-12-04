@@ -112,6 +112,11 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 		{name: "failed-core-agent-cut-stream", state: lib.StateFailed,
 			message:    "reason: error_during_execution - gemini: the streamed answer ended before the model finished it\npartial output:\nhalf an answer",
 			wantReason: "error_during_execution", wantCause: "incomplete-stream"},
+		// A core-agent failure whose detail matches no shape logs the
+		// constant, never the detail (#7966).
+		{name: "failed-core-agent-unknown", state: lib.StateFailed,
+			message:    "reason: error_during_execution - turn: something new password=hunter2-example",
+			wantReason: "error_during_execution", wantCause: "unknown"},
 		// Only the executor's own failed terminal gets a cause: a
 		// supervisor's words are the gateway's, and its token says it all.
 		{name: "failed-by-supervisor-no-cause", state: lib.StateFailed, supervisor: true,
@@ -168,6 +173,9 @@ func TestTaskTerminalLogsOneLinePerTerminal(t *testing.T) {
 				t.Errorf("cause = %v, want none (line %v)", c, line)
 			} else if tc.wantCause != "" && c != tc.wantCause {
 				t.Errorf("cause = %v, want %q (line %v)", c, tc.wantCause, line)
+			}
+			if raw, _ := json.Marshal(line); strings.Contains(string(raw), "hunter2") {
+				t.Errorf("the executor's detail reached the line: %v", line)
 			}
 			// The pairing the issue asks for: the same keys as ingress.
 			for _, k := range []string{"taskId", "conversation", "addressee"} {
@@ -253,11 +261,36 @@ func TestTerminalCause(t *testing.T) {
 		"reason: error_during_execution - gemini: the streamed answer ended before the model finished it":               "incomplete-stream",
 		"reason: error_during_execution - turn: Error 503, Message: The model is overloaded., Status: UNAVAILABLE":      "api-error-503",
 		"reason: error_during_execution - turn: context deadline exceeded":                                              "timeout",
-		"reason: error_during_execution - something else: password=hunter2-example":                                     "",
+		"reason: error_during_execution - something else: password=hunter2-example":                                     "unknown",
 		"reason: error_during_execution - retry: no response headers within the header timeout (30s): context canceled": "timeout",
 		// The core-agent shapes count on the reason line only.
-		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "",
-		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "",
+		"reason: error_during_execution - x\npartial output:\nError 503, Message: echoed":                             "unknown",
+		"reason: error_during_execution - x\npartial output:\nthe streamed answer ended before the model finished it": "unknown",
+		// A detail that matches no shape still says the turn failed for a
+		// reason not classified here (#7966), never the text itself.
+		"reason: error_during_execution - turn: model returned no usable content": "empty-response",
+		"reason: error_during_execution":                                          "unknown",
+		// #7966's buckets, each from the error text core-models, ADK or
+		// core-agent writes.
+		"reason: error_during_execution - turn: gemini: model returned no usable content with no finish reason and no error — likely a silent safety filter (model returned no usable content)": "empty-response",
+		"reason: error_during_execution - turn: Error 400, Message: The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)., Status: INVALID_ARGUMENT":          "context-length",
+		"reason: error_during_execution - turn: finish_reason=MAX_TOKENS":                                           "max-tokens",
+		"reason: error_during_execution - turn: context compaction failed: summarize: Error 503, Message: busy":     "compaction",
+		"reason: error_during_execution - panic in agent turn: runtime error: index out of range [3] with length 3": "panic",
+		"reason: error_during_execution - turn: error=SAFETY: blocked":                                              "blocked",
+		// A status code wins over a safety word in its message, and a word
+		// that only contains one isn't one.
+		"reason: error_during_execution - turn: Error 400, Message: check the SAFETY settings, Status: INVALID_ARGUMENT":              "api-error-400",
+		"reason: error_during_execution - turn: UNSAFETY_MARGIN reached":                                                              "unknown",
+		"reason: error_during_execution - turn: Post \"https://example.invalid/v1\": read tcp 10.0.0.1:443: connection reset by peer": "transport",
+		"reason: error_during_execution - turn: unexpected EOF":                                                                       "transport",
+		// A bucket's words count only on the reason line, and never under
+		// another token.
+		"reason: success - model returned no usable content":                               "",
+		"reason: error_during_execution - x\npartial output:\npanic in agent turn: echoed": "unknown",
+		// Claude Code ends a turn with the same token: no API error after its
+		// heading is a miss too.
+		"reason: error_during_execution\npartial output:\nsome text": "unknown",
 		// Claude Code's error_during_execution result falls through to its shape.
 		"reason: error_during_execution\npartial output:\nAPI Error: 529 overloaded_error": "api-error-529-overloaded_error",
 		// The type word that comes first on the line wins, whatever the list order.

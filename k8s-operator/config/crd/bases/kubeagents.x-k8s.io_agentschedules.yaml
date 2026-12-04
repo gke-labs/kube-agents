@@ -444,6 +444,13 @@ spec:
                       description: "AlreadyRunning: the last run was still going (Forbid)."
                       format: int64
                       type: integer
+                    creatorUnauthorized:
+                      description: |-
+                        CreatorUnauthorized: the gateway refused a user schedule's run because
+                        its creator isn't accepted: the install no longer has an identity for
+                        them, or the target profile's allowlist excludes them.
+                      format: int64
+                      type: integer
                     gatewayUnavailable:
                       description: |-
                         GatewayUnavailable: the gateway did not accept the run within the
@@ -460,6 +467,12 @@ spec:
                       description:
                         "RateLimited: the gateway refused the run under the
                         trigger's cap."
+                      format: int64
+                      type: integer
+                    runClaimsOff:
+                      description: |-
+                        RunClaimsOff: the gateway refused a user schedule's run because it
+                        mints no run claims; user schedules need run claims on.
                       format: int64
                       type: integer
                     suspended:

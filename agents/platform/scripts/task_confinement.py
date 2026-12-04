@@ -240,8 +240,11 @@ GCLOUD_CONTAINER_CLUSTER_GROUPS = frozenset({"node-pools"})
 GCLOUD_LOCAL_FLAGS = frozenset({"--help", "-h"})
 # Single-dash gcloud flags, spelt long in the canonical argv.
 GCLOUD_LONG_NAMES = {"-h": "--help", "-z": "--zone", "-q": "--quiet"}
-# The values a boolean flag written `--flag=value` counts as set by. Anything
-# else (`--help=false`) is not the flag, so it doesn't make a command local.
+# The values a boolean flag written `--flag=value` counts as set by. Another
+# value (`--help=false`) does not set the flag. A gcloud command is local when
+# a help flag has one of these values. For kubectl the last value of the help
+# flag decides (_kubectl_asks_for_help), because kubectl takes the last value
+# of a flag that is given more than once.
 TRUE_VALUES = (None, "true")
 
 # How a confined gcloud read names a project, for GCLOUD_CONFINED_COMMANDS.
@@ -518,8 +521,22 @@ def _is_local_only(
     return True
 
 
+def _kubectl_asks_for_help(flags: list[tuple[str, str | None]]) -> bool:
+    """Whether kubectl reads the call as a help query.
+
+    kubectl takes the last value of a flag that is given more than once
+    (measured: ``--help --help=false`` runs the command, and the other order
+    prints help), so the last help flag decides here too. ``-h`` is the same
+    flag, reported by its long name. A value that kubectl alone reads as true
+    (``--help=1``) is not help here (TRUE_VALUES): the call is then held as
+    the command it names, which is the strict side.
+    """
+    values = [value for name, value in flags if name in KUBECTL_HELP_FLAGS]
+    return bool(values) and values[-1] in TRUE_VALUES
+
+
 def _kubectl_is_local(flags: list[tuple[str, str | None]], words: list[str]) -> bool:
-    if words and any(name in KUBECTL_HELP_FLAGS and value in TRUE_VALUES for name, value in flags):
+    if words and _kubectl_asks_for_help(flags):
         return True
     if words[:1] == ["config"]:
         return len(words) > 1 and words[1] in KUBECTL_CONFIG_READ_VERBS
@@ -898,15 +915,21 @@ def check_log_namespaces(argv: list[str], namespaces: frozenset[str] | None) -> 
     is refused. The namespace of a call is each value of ``--namespace`` (``-n``
     is reported by that name), or kubectl's default when the call names none.
     ``--all-namespaces`` is refused in each form. A ``--help`` query reads
-    nothing and passes; so does each other verb: ``describe`` and ``get`` return
+    nothing and passes (_kubectl_asks_for_help, as the local-only decision
+    reads it); so does each other verb: ``describe`` and ``get`` return
     no container log, and the raw-path rule admits no ``/log`` subresource.
+    A call with a flag the walk can't read is not taken as a help query: the
+    walk's read of such a call is not kubectl's, so it is held as a log read
+    here, and confinement refuses the flag after this check.
     """
     if not argv or argv[0] != "kubectl":
         return
     flags, words, _ = _kubectl_walk(argv)
     if words[:1] != [KUBECTL_LOGS_VERB]:
         return
-    if any(name in KUBECTL_HELP_FLAGS and value in TRUE_VALUES for name, value in flags):
+    value_flags, boolean_flags, _ = _kubectl_tables()
+    readable = all(name in value_flags or name in boolean_flags for name, _ in flags)
+    if readable and _kubectl_asks_for_help(flags):
         return
     if not namespaces:
         raise ConfinementRefusal(LOG_NAMESPACES_UNKNOWN, rule=RULE_PROFILE_LOG_READ)
