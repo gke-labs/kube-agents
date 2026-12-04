@@ -6,8 +6,9 @@
 #   hack/licenses/notices.sh save  <module-dir> <out-dir> <package>...
 #
 # check: fails if any dependency of the packages carries a license outside
-#   hack/licenses/allowed-licenses.txt (the module's own packages excepted:
-#   they are this repository's, under its LICENSE).
+#   hack/licenses/allowed-licenses.txt. Packages of this repository's modules
+#   (under github.com/gke-labs/kube-agents, including a sibling module a
+#   replace directive pulls in) are excepted: they are under its LICENSE.
 # save: runs check, then writes <out-dir>/third_party/<module>/ (each
 #   dependency's LICENSE, and its NOTICE where it has one, plus the Go
 #   standard library's under third_party/go/), <out-dir>/LICENSE
@@ -47,8 +48,10 @@ fi
 # The dependency set the images build: no cgo, linux.
 export CGO_ENABLED=0 GOOS=linux
 
+# Every Go module in this repository has a path under this prefix.
+own=github.com/gke-labs/kube-agents
+
 cd "$mod"
-own=$(go list -m)
 "$bin" check "$@" --allowed_licenses="$allowed" --ignore "$own"
 [ "$mode" = save ] || exit 0
 
