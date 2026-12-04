@@ -51,6 +51,8 @@ spec:
 kubectl annotate agentschedule compliance-audit kubeagents.x-k8s.io/run-now="$(date -u +%s)" --overwrite
 ```
 
+On a user schedule (one that names a creator), only the operator or an admin (`system:masters`) may set or change `run-now`, because it runs the schedule at its creator's tier. Anyone may remove it. A user schedule that isn't admitted runs no `run-now`: the operator records the token as handled and leaves a `RunNowIgnored` Warning event saying why.
+
 **Stop the run in flight.** Setting the annotation `kubeagents.x-k8s.io/stop` to a new value ends the schedule's current run through the A2A gateway. A running task is canceled, and one still starting has its Job removed. The run is recorded as `Cancelled`, and the next slot runs as usual:
 
 ```sh

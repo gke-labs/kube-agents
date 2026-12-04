@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1589,6 +1590,56 @@ func TestAnAdmittedUserScheduleIsNotTierCheckedAndStillFiresNothing(t *testing.T
 	}
 	if len(f.gw.sends) != 0 {
 		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// A run-now on a user schedule that isn't admitted (here deferred) doesn't
+// run: the token is marked handled, so it can't fire later once the schedule
+// is admitted, and a Warning names why. A built-in schedule that isn't
+// accepted keeps its token for when it is.
+func TestAUserSchedulesRunNowIsIgnoredWithAWarningWhileNotAdmitted(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	s := f.get(t)
+	if s.Status.LastHandledRunNow != "tok-1" || s.Status.PendingSlot != nil || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	select {
+	case e := <-rec.Events:
+		if !strings.Contains(e, "Warning") || !strings.Contains(e, agentScheduleEventRunNowIgnored) ||
+			!strings.Contains(e, "tok-1") || !strings.Contains(e, agentScheduleReasonUserDeferred) {
+			t.Fatalf("event = %q, want a RunNowIgnored Warning naming the token and why", e)
+		}
+	default:
+		t.Fatal("no Warning for the ignored run-now")
+	}
+	// Once handled it isn't warned about again.
+	f.at(t, hourAt(0, 50))
+	select {
+	case e := <-rec.Events:
+		t.Fatalf("a second Warning for a handled token: %q", e)
+	default:
+	}
+}
+
+func TestANotAcceptedBuiltInSchedulesRunNowIsLeftForLater(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "not a cron"
+		s.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "tok-1"}
+	})
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "" {
+		t.Fatalf("a not-accepted built-in schedule's token was handled: %+v", s.Status)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("events = %d, want none", len(rec.Events))
 	}
 }
 

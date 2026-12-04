@@ -60,6 +60,13 @@ const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 var agentScheduleCreatorPolicyValidations = []string{
 	"variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||\n  (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))",
 	"!variables.specChanged || variables.creatorKeys.all(k, !(k in variables.newAnnotations))",
+	// A user schedule's run-now is held to the operator and admins (#5624):
+	// it fires the schedule at its creator's tier.
+	"'system:masters' in request.userInfo.groups ||\n" +
+		"!variables.creatorKeys.exists(k, k in variables.newAnnotations || k in variables.oldAnnotations) ||\n" +
+		"!('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.newAnnotations) ||\n" +
+		"('" + agentv1alpha1.AgentScheduleRunNowAnnotation + "' in variables.oldAnnotations &&\n" +
+		"  variables.newAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'] == variables.oldAnnotations['" + agentv1alpha1.AgentScheduleRunNowAnnotation + "'])",
 }
 
 // agentScheduleCreatorPolicyVariables are the policy's variables, name and

@@ -29,6 +29,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/robfig/cron/v3"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -72,6 +74,9 @@ const (
 	// the gateway takes user submissions from Track 7's fire path (#5624),
 	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
+	// schedule's run-now token gets (ignoreUserRunNow).
+	agentScheduleEventRunNowIgnored = "RunNowIgnored"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it (a migrated job, or one written around the broker), or a
 	// creator not written under the live creator policy (created-under-policy
@@ -223,6 +228,9 @@ func init() {
 type schedulePass struct {
 	metrics        []prometheus.Counter
 	activeDeadline time.Duration
+	// origin is the schedule's origin (agentScheduleOrigin), once accept()
+	// has read it; "" when accept() stopped before that.
+	origin string
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
 	stored agentv1alpha1.AgentScheduleStatus
@@ -236,7 +244,10 @@ func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metric
 // only on the elected operator leader, as every controller does.
 type AgentScheduleReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
+	Scheme *runtime.Scheme
+	// Recorder emits the schedule's Warnings (a run-now it ignores); nil
+	// emits none.
+	Recorder  record.EventRecorder
 	Submitter ScheduleSubmitter
 	Tracker   ScheduleTaskTracker
 	Stopper   ScheduleTaskStopper
@@ -393,6 +404,12 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	if !accepted {
+		// A user schedule that isn't admitted runs no run-now: its token is
+		// marked handled and a Warning says why (#5624). Left pending, a
+		// token written before the creator policy held it (a creatorless
+		// schedule anyone may annotate, adopted later) would fire at the
+		// creator's tier once the schedule is admitted.
+		r.ignoreUserRunNow(&sched, pass)
 		// Nothing fires; a profile or spec change requeues it. Nothing
 		// watches the creator admission policy, which Helm may apply after
 		// the operator rolls, so a schedule waiting on it is retried.
@@ -480,6 +497,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	agent := &agents.Items[0]
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
+	pass.origin = origin
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -525,6 +543,25 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
+}
+
+// ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
+// token handled, and says so in a Warning naming why the schedule isn't
+// admitted. A built-in schedule's token is left for when it is accepted.
+func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSchedule, pass *schedulePass) {
+	token := sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
+	if pass.origin != agentv1alpha1.AgentScheduleOriginUser || token == "" || token == sched.Status.LastHandledRunNow {
+		return
+	}
+	sched.Status.LastHandledRunNow = token
+	why := "the schedule isn't admitted"
+	if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil && c.Reason != "" {
+		why = "the schedule isn't admitted (" + c.Reason + ")"
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+			"run-now %q ignored: %s, so a run-now on a user schedule doesn't run", token, why)
+	}
 }
 
 // fire is the slot logic. Each claim is written to status before its
