@@ -275,7 +275,18 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 			}
 		}, rule: podLabels},
 		"a pod annotation": {pod: func(p *corev1.PodTemplateSpec) {
-			p.Annotations = map[string]string{"container.apparmor.security.beta.kubernetes.io/worker": "unconfined"}
+			if p.Annotations == nil {
+				p.Annotations = map[string]string{}
+			}
+			p.Annotations["container.apparmor.security.beta.kubernetes.io/worker"] = "unconfined"
+		}, rule: podAnnots},
+		// The template's own safe-to-evict (#8135) is held like any other
+		// annotation: a Job can't drop it, or let the autoscaler evict it.
+		"safe-to-evict dropped": {pod: func(p *corev1.PodTemplateSpec) {
+			delete(p.Annotations, clusterAutoscalerSafeToEvictAnnotation)
+		}, rule: podAnnots},
+		"safe-to-evict true": {pod: func(p *corev1.PodTemplateSpec) {
+			p.Annotations[clusterAutoscalerSafeToEvictAnnotation] = "true"
 		}, rule: podAnnots},
 		"a manual selector": {job: func(j *batchv1.Job) {
 			j.Spec.ManualSelector = ptr.To(true)
