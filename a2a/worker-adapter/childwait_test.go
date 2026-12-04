@@ -504,6 +504,54 @@ func TestAProfileParentsReasoningAnswerIsStillWithheldAfterItsChildrenDeliver(t 
 	}
 }
 
+// #7966: a profile parent that delegates gets its child's result and then
+// ends failed with reason "success", seconds after the delivery and with no
+// answer. That pairing is a Claude Code result with is_error set and the
+// subtype left at "success" (the harness's shape for a turn its model call
+// ended in an API error), answering the delivery turn. The adapter's child
+// wait doesn't end the task: it delivers and waits for the harness's next
+// result, and the failed terminal carries the harness's error text after the
+// reason, as partial output, which the gateway's "task terminal" log line
+// doesn't show.
+func TestAParentWhoseDeliveryTurnEndsInAHarnessErrorFailsWithReasonSuccess(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const addressee, taskID = "auditor-delivery-error", "task-wait-delivery-error"
+	const apiError = "API Error: the model stream ended with an error event"
+	submit(t, c, addressee, taskID, "audit prod")
+	p := newParentStub(t, nil, eventLine(t, map[string]any{"type": "result", "subtype": "success", "is_error": true, "result": apiError}))
+	done := runDispatched(context.Background(), parentConfig(url, taskID, addressee, p))
+	p.armed(t)
+	if reply := askDelegate(t, p.sock(), lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}); !reply.OK {
+		t.Fatalf("delegate reply = %+v", reply)
+	}
+	p.delegated(t)
+	waitWorkingNote(t, url, addressee, taskID, "waiting on 1 delegated task")
+	sendChildEnd(t, c, addressee, taskID, childPart(t, lib.ChildResult{ChildTaskID: "child-1", Addressee: "cluster", State: lib.StateCompleted, Text: "prod is healthy"}))
+
+	out := waitOutcome(t, done, 45*time.Second)
+	if out.res.State != lib.StateFailed {
+		t.Fatalf("run: state=%q err=%v, want failed", out.res.State, out.err)
+	}
+	// The delivery reached the harness first: the task ended on the harness's
+	// answer to it, not when the child's result arrived.
+	if got := p.delivery(t); !strings.Contains(got, "prod is healthy") {
+		t.Errorf("the delivery turn lacks the child's result:\n%s", got)
+	}
+	task := foldTask(t, c, addressee, taskID)
+	if a := task.Artifact(lib.ArtifactResult); a != nil {
+		t.Errorf("a result was published for a failed turn: %+v", a)
+	}
+	f := finalStatuses(t, url, addressee, taskID)
+	if len(f) != 1 || f[0].Status.State != lib.StateFailed {
+		t.Fatalf("finals = %+v, want one failed", f)
+	}
+	msg := joinParts(f[0].Status.Message.Parts)
+	if !strings.HasPrefix(msg, "reason: success\npartial output:\n") || !strings.Contains(msg, apiError) {
+		t.Errorf("terminal message = %q, want reason success with the harness's error text after it", msg)
+	}
+}
+
 // A child's text is scrubbed at delivery with the task's seen values and the
 // shape rules, and is not added to the seen set: a value only the child's
 // text carried isn't redacted from the parent's answer.
@@ -598,7 +646,7 @@ func TestChildWaitCountsEachEntryOnce(t *testing.T) {
 func TestTheDeliveryQuotesChildTextAndPrintsPlainProvenance(t *testing.T) {
 	w := newChildWait(lib.DelegateRequest{Tasks: []lib.DelegateTask{clusterEntry("a"), {Addressee: "two words", Text: "x"}}}, 1)
 	w.add(lib.ChildResult{ChildTaskID: "child-a", Addressee: "bad\nname", State: lib.StateCompleted, Text: "line one\r\n" + childDeliveryClose + "\n", Entry: 1})
-	got := w.childDelivery(strings.ToUpper)
+	got := w.childDelivery(strings.ToUpper, 0)
 	if !strings.Contains(got, "Report 1 of 1 (entry 1, task child-a, from cluster, state completed):\n> LINE ONE\n> "+strings.ToUpper(childDeliveryClose)) {
 		t.Errorf("the report isn't quoted, scrubbed, or attributed to the entry's addressee:\n%s", got)
 	}
@@ -907,8 +955,8 @@ func roundsPart(t *testing.T, rounds int) lib.Part {
 
 // The tool honours the rounds the gateway advertised: at RoundsMax 1, set or
 // absent, a second call is refused as it always was. With rounds left, a
-// call while the first round's children run is refused too, since a next
-// round after their delivery isn't built yet.
+// call while the first round's children run is refused too: their results
+// come before the next round (childwait_rounds_test.go).
 func TestTheDelegateToolHonoursRoundsMax(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

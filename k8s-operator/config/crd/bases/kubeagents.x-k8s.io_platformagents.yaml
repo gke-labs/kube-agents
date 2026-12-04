@@ -1615,8 +1615,8 @@ spec:
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
                         audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca or
-                        <agent>-a2a-task-signing-key -- and
+                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
+                        <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
                         dropped from the render on an install
                         running the A2A surface.
                       items:
@@ -5503,8 +5503,8 @@ spec:
                         ServiceAccount token projection for the "a2a-bus" audience, or a reference
                         to one of the Secrets the operator renders bus credentials into
                         (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key),
-                        as either a secret volume or a projected secret source. The refusal is on
+                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
+                        <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -9922,13 +9922,15 @@ spec:
                         type:
                           description: |-
                             Type is the harness the session worker image runs. Absent is
-                            claude-code. The operator passes it to the gateway as
-                            A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-                            to each session pod as A2A_HARNESS, which the worker adapter's
-                            harness selector reads. It is pod configuration only: no route, bus
-                            subject or permission depends on it. claude-code is the only value
-                            accepted today.
+                            core-agent, the harness the worker image carries. The operator passes
+                            it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+                            gateway passes it to each session pod as A2A_HARNESS, which the worker
+                            adapter's harness selector reads. It is pod configuration only: no
+                            route, bus subject or permission depends on it. claude-code is still
+                            accepted so an existing install validates, but the worker image no
+                            longer carries it.
                           enum:
+                            - core-agent
                             - claude-code
                           type: string
                       type: object
@@ -10518,15 +10520,20 @@ spec:
                             SessionResources are the A2A session pods' CPU and memory requests and
                             limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
                             limits.memory is this field's if set to a positive quantity, else its
-                            default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-                            keeps its default. A request set alone above its default limit raises
-                            the limit to match; otherwise a request above its limit is lowered to
-                            it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-                            storage isn't set here. What it costs: the session cap multiplies the
-                            requests, and on Autopilot the requests are billed (on Autopilot
-                            without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-                            instead). A change rolls the gateway; session pods already running keep
-                            their shape until they respawn.
+                            default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+                            spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+                            session pods admit the cluster-wide kubectl lists that tier charges),
+                            independently; a zero or negative key keeps its default. A request set
+                            alone above its default limit raises the limit to match; otherwise a
+                            request above its limit is lowered to it
+                            (ResolveSessionResourcesForTier). Only cpu and memory are read.
+                            Ephemeral storage isn't set here. What it costs: the session cap
+                            multiplies the requests, and on Autopilot the requests are billed (on
+                            Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+                            apply instead, and each limit follows its request, so the fleet tier's
+                            6Gi takes effect there only with requests.memory set). A change rolls
+                            the gateway; session pods already running keep their shape until they
+                            respawn.
                           properties:
                             claims:
                               description: |-
@@ -11406,7 +11413,12 @@ spec:
                         allowAllUsers:
                           default: false
                           description: |-
-                            AllowAllUsers allows any authenticated tenant user to interact with the bot.
+                            AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+                            Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
+                            channel or a group chat is refused. A guest account of the install's tenant is served, and an
+                            Entra object ID listed in allowedUsers admits one outside person.
+                            On the hermes backend the check is on the conversation's tenant, not each sender's, so there
+                            a member of another organization is admitted too.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
@@ -11749,10 +11761,11 @@ spec:
                     caBundleRef:
                       description: |-
                         CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
-                        The credential broker, the A2A gateway and the Teams inbound receiver
-                        trust them beside the public CAs for every request they make out of the
-                        cluster, and the chart does the same for LiteLLM. The agent container
-                        gets nothing. It needs httpsProxy.
+                        The credential broker, the A2A gateway, the Teams inbound receiver and
+                        kube-proxy trust them beside the public CAs for every request they make
+                        out of the cluster, and the chart does the same for LiteLLM and the
+                        GitHub token minter. The agent container gets nothing. It needs
+                        httpsProxy.
                       properties:
                         key:
                           default: ca.crt
@@ -12002,7 +12015,14 @@ spec:
                             by project number refuses its location and name in any project. A GCP
                             metadata read that names it is refused too (a cluster describe, a
                             node-pool read, the gke MCP server's get_cluster, get_node_pool and
-                            list_node_pools), and a logging read leaves out its entries. A session's
+                            list_node_pools), and a logging read leaves out its entries. Its nodes'
+                            own entries (serial console logs, audit entries about the node) carry no
+                            cluster name and are matched by the node's instance name, which starts
+                            with the cluster's name, or its first 16 characters when longer: the
+                            nodes of a cluster whose name starts with the excluded name and a hyphen,
+                            or with those 16 characters, are left out too. An entry that names a node
+                            by instance id alone stays in. A read of its node's serial port is
+                            refused. A session's
                             or profile task's gcloud container clusters list and operations list
                             leave it out as well (by name, so a same-named cluster elsewhere too).
                             Every other caller's project-wide reads stay allowed (the project's
@@ -12178,9 +12198,10 @@ spec:
                         True omits `secrets` from the ClusterRole.
                         False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
                         strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-                        Absent (nil) grants `secrets` on a new install where the ClusterRole does
-                        not exist yet (when the operator holds `list` and `watch` on `secrets`).
-                        On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+                        Absent (nil) omits `secrets` on a new install where the ClusterRole does
+                        not exist yet. On an existing install, absent preserves the existing
+                        ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+                        renamed reads as new.
                       type: boolean
                     egressAllowlist:
                       description: |-

@@ -344,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -1507,6 +1514,8 @@ SERVICEENTRY_COLLISION_MINIMUM = 2
 # script ships and runs standalone (see the module docstring), and a
 # constant four SOPs already agree on is safer copied once than imported
 # across a module boundary that changes what "the collector" depends on.
+# Config Sync's resource-group-system is the one entry the SOPs do not list
+# yet: a cluster running Config Sync gets it beside config-management-system.
 SYSTEM_NAMESPACES = frozenset(
     {
         "kube-system",
@@ -1523,6 +1532,9 @@ SYSTEM_NAMESPACES = frozenset(
         "anthos-identity-service",
         "gatekeeper-system",
         "composer-system",
+        # Config Sync's ResourceGroup controller, installed beside
+        # config-management-system (which the prefix below covers).
+        "resource-group-system",
     }
 )
 
@@ -4385,13 +4397,13 @@ def check_rollout_drops_traffic(workload: dict, context: dict) -> dict | None:
 _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
-    "This container declares a preStop hook that cannot finish. The grace "
-    "period is the ceiling the hook runs inside, and it expires while the hook "
-    "is still sleeping, so the kubelet sends SIGKILL: the wait never completes "
-    "and the process is never given the SIGTERM it was supposed to delay. "
-    "Every rollout, node drain, and preemption therefore resets the connections "
-    "in flight, which is the failure the hook was added to prevent -- and 3.13 "
-    "is silent on this workload because a preStop hook does exist."
+    "This container declares a preStop hook that cannot finish inside the grace "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
+    "two seconds to drain. Requests, streams or long polls it is still serving at "
+    "that point are cut off on every rollout, node drain and preemption -- and "
+    "3.13 is silent on this workload because a preStop hook does exist."
 )
 
 
@@ -4425,15 +4437,25 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     "do NOT flag" list ends with "any container that already declares a
     `preStop`, whatever it runs -- this check does not grade the hook's
     contents". That is the right scope for 3.13 and it leaves one shape
-    unreported, the shape where the hook is present and does nothing.
+    unreported, the shape where the hook's wait uses up the grace period.
 
     `terminationGracePeriodSeconds` is the ceiling the whole termination runs
     inside, hook included. When the hook's wait reaches that ceiling the
-    kubelet sends SIGKILL with the hook still sleeping, so the delay never
-    happens and the container never even receives the SIGTERM the delay was
-    protecting. The workload is in exactly the state 3.13 describes while
-    carrying the fix for it in its manifest -- and 3.13 is quiet, so the ledger
-    says nothing at all.
+    kubelet stops waiting for the hook and stops the container inside its
+    two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -4444,10 +4466,11 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
 
     Only the two readable spellings of a wait are considered, and only whole
     seconds -- see `_prestop_wait_seconds`. Reaching the ceiling is the
-    predicate, not merely approaching it: at `wait == grace` the hook is
-    provably truncated, while "the hook leaves too little room for the
-    application to shut down" needs a number for how much room an application
-    needs, which this audit cannot know.
+    predicate, not merely approaching it: at `wait >= grace` the manifest says
+    the process gets only the kubelet's two-second floor after SIGTERM. A wait
+    a second or two short leaves about the same window, but saying so needs a
+    number for how much room an application needs, which this audit cannot
+    know; the line is a decision (#7905), not a change in the kubelet.
 
     `>=` rather than `>` is also what keeps the native handler in scope at all.
     The apiserver validates `lifecycle.preStop.sleep.seconds` against the grace
@@ -5090,13 +5113,16 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, the EndpointSlices list them, and
-    `kubectl get endpoints` prints addresses — so every check anyone would
-    think to run says the Service is healthy. But a `targetPort` given as a
-    name is resolved against the pod's `containerPort` names, and when no
-    container declares that name the controller drops the port from the slice
-    rather than guessing. kube-proxy programs nothing, and the Service refuses
-    on that port while looking entirely fine.
+    selector is right, the pods are up, and the EndpointSlices list them (as
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service whose other port resolves it leaves `Endpoints:` empty
+    under the unresolved port). But a `targetPort` given as a name is resolved
+    against the pod's `containerPort` names, and when no container declares
+    that name the controller drops the port from the slice rather than
+    guessing, and the Service refuses on that port. `kubectl get endpoints`
+    reads the v1 Endpoints object, whose controller skips the port the same
+    way, so on a one-port Service it shows no address at all and points the
+    reader at the selector rather than at the port name.
 
     It is a rename that does it: a container port renamed `web` to `http`, a
     chart whose Service and Deployment templates take the name from two
@@ -7378,6 +7404,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7391,10 +7426,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
@@ -12033,10 +12069,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "major",
         None,
         "This Service asks for a port by a name none of its pods declare, so "
-        "the endpoint controller left that port out and kube-proxy programmed "
-        "nothing for it. The pods are up and the Service lists their "
-        "addresses, so every check anyone would run says it is healthy while "
-        "the port refuses.",
+        "the endpoint controller left that port out and the port refuses. The "
+        "pods are up and the EndpointSlices list their addresses, while kubectl "
+        "get endpoints lists them only under the Service's ports that do "
+        "resolve, none on a one-port Service, so reading the addresses does not "
+        "lead to the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",
@@ -12061,12 +12098,12 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "prestop-outlives-grace",
         "workload",
         check_prestop_outlives_grace,
-        # `major`, matching §3.13, because the workload is in the state §3.13
-        # describes -- the hook does not run, so nothing it was added to
-        # prevent is prevented. Rated no lower for having a fix already in the
-        # manifest: a defect with its own remediation applied and inert is
-        # harder to find, not less costly, and §3.13 is not reporting it.
-        "major",
+        # `minor`: the hook's wait still covers §3.13's endpoint race where
+        # the grace period outlasts propagation, and what is lost is the
+        # process's drain after SIGTERM, cut to the kubelet's two-second
+        # minimum window. A process that stops within two seconds loses
+        # nothing, and this audit cannot tell how long one needs.
+        "minor",
         None,
         _IMPACT_PRESTOP_TRUNCATED,
     ),

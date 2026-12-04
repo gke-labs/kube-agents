@@ -345,8 +345,9 @@ A2A surface, because a volume hands a second container far more than the `bridge
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and
 `<agent>-a2a-callout-keys` holds the issuer seed the auth callout signs with. The same
-refusal covers the other three Secrets the bus renders with a key in them:
-`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca` and `<agent>-a2a-task-signing-key`. The
+refusal covers the other four Secrets the bus renders with a key in them:
+`<agent>-a2a-nats-tls`, `<agent>-a2a-nats-ca`, `<agent>-a2a-task-signing-key` and
+`<agent>-a2a-session-signing-key`. The
 agent's own credential is in none of them: under the callout the `agent` principal has
 no shared secret at all, and the `a2a-bus` audience projection is the only route to it
 as a credential. The seed is a way to mint one, which is the other reason that Secret is
@@ -443,10 +444,11 @@ arrives with no link to that report, and nothing else attaches it, since the Her
 `incident_context` hook runs on no turn of the `api` executor. Two sources, in order. First the
 gateway's relay: the A2A gateway keeps the text of each report its notify route posts into a
 console conversation (a card's report, marked `report` by the notifier and naming its task; a
-progress note, which shares the thread and the task, is not kept) and into a chat thread (a Slack
-or Google Chat thread key, `lib.ThreadKeyedConversation`: the same marked report, kept under the
-thread's key with no task named; a post into a whole space or a thread-less DM, a relayed scheduled report
-and an alert's triage report it does not keep, and the lookup still serves them;
+progress note, which shares the thread and the task, is not kept) and into a chat thread (a Slack,
+Google Chat or Teams thread key, `lib.ThreadKeyedConversation`: the same marked report, or a
+scheduled run's report the gateway posted into the home channel itself, kept under the thread's key
+with no task named; a post into a whole space or a thread-less DM, a scheduled report the Hermes cron
+relay posts, and an alert's triage report it does not keep, and the lookup still serves them;
 `docs/designs/spec-chatops-gateway.md`, "Proactive posts") and puts it on a reply's submission as a
 `pushedReport` part (`docs/designs/spec-a2a-payloads.md`) when the reply names the task the report
 was on (a console or MCP client's `replyTo`, the chain's root even when a delegated child filed the

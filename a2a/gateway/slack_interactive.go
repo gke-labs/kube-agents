@@ -133,7 +133,9 @@ type slackQuestion struct {
 // click, with the question it answered and the label it showed; a typed
 // message, which answers the conversation's open question and may title the
 // thread; or a shortcut, whose text is the message it quotes, which may title
-// the thread, and whose responseURL reaches its clicker alone.
+// the thread, and whose responseURL reaches its clicker alone. A shortcut's
+// is kept under its own key (slackShortcutKey) and taken by its own verdict
+// (ShortcutVerified).
 type slackPending struct {
 	conversation, author, text string
 	// homeType is the channel_type of a top-level channel mention, the one
@@ -142,8 +144,11 @@ type slackPending struct {
 	click       bool
 	label       string
 	question    slackQuestion
-	shortcut    bool
 	responseURL string
+	// shortcutID names which use of the shortcut the entry is: the payload's
+	// action_ts (InboundMessage.ShortcutID). "" for a click and a typed
+	// message.
+	shortcutID string
 	// clicker is a shortcut clicker's Slack name, for the credit line.
 	clicker string
 }
@@ -167,7 +172,7 @@ type slackUX struct {
 	questionsOrder []string
 	// credits is each conversation's verified shortcut credit line until the
 	// shortcut's own task starts there (slack_shortcut.go).
-	credits      map[string]string
+	credits      map[string]slackCredit
 	creditsOrder []string
 }
 
@@ -176,7 +181,7 @@ func (s *SlackAdapter) uxLocked() *slackUX {
 	if s.ux == nil {
 		s.ux = &slackUX{pending: map[string]slackPending{}, claims: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{}, questions: map[string]slackQuestion{},
-			credits: map[string]string{}}
+			credits: map[string]slackCredit{}}
 	}
 	return s.ux
 }
@@ -414,10 +419,11 @@ func slackMemberOf(author string) string {
 }
 
 // The first entry under a key stands until the gateway's verdict takes it: a
-// shortcut and the typed message it was used on share one key (the message's
-// ts), and a second writer would take the first's verdict. Nothing else
-// writes a key twice: a redelivered message is dropped by alreadySeen, and a
-// click is keyed by its own action_ts.
+// second writer would take the first's verdict. Nothing writes a key twice:
+// a redelivered message is dropped by alreadySeen, a click is keyed by its
+// own action_ts, and a shortcut, kept apart from the typed message it was
+// used on (slackShortcutKey), is dropped while another shortcut waits on
+// that message (shortcut).
 func (s *SlackAdapter) addPendingLocked(key string, p slackPending) {
 	ux := s.uxLocked()
 	if _, ok := ux.pending[key]; ok {
@@ -570,9 +576,19 @@ func slackClickConversation(p slackClickPayload) (conversation, thread, kind str
 // answered; a verified typed reply answers the conversation's open question
 // and offers the thread its first ask as a title. A dropped click releases
 // its question for the next one. The Slack calls run off the inbox worker.
+// A shortcut's turn is not told here (ShortcutVerified), and its waiting
+// entry is not this verdict's to take, though a typed message can be the
+// one the shortcut was used on.
 func (s *SlackAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	key := slackPendingKey(conversation, messageID)
 	s.mu.Lock()
+	if verified {
+		// Any verified turn in the conversation: a shortcut's credit line
+		// still waiting for its task is not about the task this turn may
+		// start. Before the lookup: a turn parked at the session cap is
+		// handed over again, and its second verdict finds no entry.
+		s.uncreditLocked(conversation)
+	}
 	ux := s.uxLocked()
 	p, ok := ux.pending[key]
 	delete(ux.pending, key)
@@ -583,41 +599,11 @@ func (s *SlackAdapter) InboundVerified(conversation, messageID string, verified 
 		s.mu.Unlock()
 		return
 	}
-	if verified {
-		// Any verified turn in the conversation: a shortcut's credit line
-		// still waiting for its task is not about the task this turn may
-		// start. A shortcut arms its own below.
-		s.uncreditLocked(conversation)
-	}
-	if verified && p.homeType != "" && !p.click && !p.shortcut && !chattext.IsCommand(p.text) {
+	if verified && p.homeType != "" && !p.click && !chattext.IsCommand(p.text) {
 		// A verified ask typed at the top of a channel: the one turn that can
 		// set the home channel (slack_home_channel.go). A command is not an
-		// ask, and a click or a shortcut is not typed there.
+		// ask, and a click is not typed there.
 		s.homeCandidate(conversation, p.homeType, p.author)
-	}
-	if p.shortcut {
-		// A shortcut answers no question: it is an ask about a message, so
-		// it titles the thread after that message and credits the clicker
-		// when its task starts, and a clicker the gateway refused is told so
-		// where only they can see it.
-		if verified {
-			s.creditLocked(conversation, fmt.Sprintf(slackShortcutCredit, p.clicker))
-			s.mu.Unlock()
-			s.noteAsk(conversation, p.text)
-			// The clicker asked, so a question the task posts waits on them
-			// (the Home tab's "waiting on you"), as for a typed ask. The tab
-			// looks the asker up by member id, so a guest's "T…:U…" is cut
-			// to theirs.
-			s.noteAsker(conversation, slackMemberOf(p.author))
-			return
-		}
-		s.mu.Unlock()
-		s.goSession(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), slackShortcutTimeout)
-			defer cancel()
-			s.respondPrivately(ctx, p.responseURL, unverifiedNotice(slackBackend, p.author))
-		})
-		return
 	}
 	var q slackQuestion
 	label := ""

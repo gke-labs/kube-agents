@@ -315,6 +315,18 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		)
 	}
 
+	// The outbound proxy and its CA bundle (spec.proxy): kube-proxy calls the GKE
+	// API, Google's token endpoints and the fleet control planes, all outside
+	// the cluster. The built-in NO_PROXY keeps the local API server, the
+	// metadata server and in-cluster Services off the proxy. The
+	// bundle is read the way the A2A gateway reads it: Go trusts the mounted
+	// directory beside the image's roots, which a cluster's DNS endpoint and
+	// Google's APIs are verified against. A control plane reached by IP address
+	// is verified against the cluster's own CA, bundle or not. Its
+	// NetworkPolicy limits ingress only, so it takes no egress rule.
+	envVars = append(envVars, proxyEnv(agent)...)
+	envVars = append(envVars, outboundCAGoEnv(agent)...)
+
 	volumeMounts := []corev1.VolumeMount{
 		{Name: kubeProxyTLSVolumeName, MountPath: kubeProxyTLSMountPath, ReadOnly: true},
 		{Name: kubeAPITokenVolumeName, MountPath: kubeAPIAccessMountPath, ReadOnly: true},
@@ -429,7 +441,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 				corev1.ResourceMemory: resource.MustParse(kubeProxyMemoryLimit),
 			},
 		},
-		VolumeMounts: volumeMounts,
+		VolumeMounts: append(volumeMounts, outboundCAMounts(agent)...),
 		Lifecycle: &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
 				Sleep: &corev1.SleepAction{Seconds: kubeProxyPreStopSleepSeconds},
@@ -483,7 +495,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 						MatchLabelKeys:    []string{kubeProxySpreadMatchLabelKey},
 					}},
 					Containers: []corev1.Container{container},
-					Volumes:    volumes,
+					Volumes:    append(volumes, outboundCAVolumes(agent)...),
 				},
 			},
 		},
@@ -802,6 +814,9 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 			return none, fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 	}
-	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	state.objects = r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	// Read back only where the answer is used: with a gate, behind the
+	// fence, with the profile namespace's objects applied.
+	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
 	return state, nil
 }

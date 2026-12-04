@@ -724,8 +724,9 @@ func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
 	}
 }
 
-// spec.harness.sessionWorker.type admits only claude-code (or nothing):
-// antigravity is not selectable until its worker isolation lands.
+// spec.harness.sessionWorker.type admits core-agent and claude-code (or
+// nothing): claude-code stays so an existing install validates on upgrade,
+// and antigravity is not selectable until its worker isolation lands.
 func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
 	cfg, scheme := startEnvtestConfig(t)
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
@@ -744,6 +745,7 @@ func TestThePlatformAgentCRDAdmitsOnlyKnownSessionHarnesses(t *testing.T) {
 		{nil, true},
 		{&agentv1alpha1.SessionWorkerSpec{}, true},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "claude-code"}, true},
+		{&agentv1alpha1.SessionWorkerSpec{Type: "core-agent"}, true},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "antigravity"}, false},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "claude"}, false},
 		{&agentv1alpha1.SessionWorkerSpec{Type: "Claude-Code"}, false},

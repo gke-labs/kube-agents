@@ -258,6 +258,10 @@ const (
 	a2aAccountSys     = "SYS"
 )
 
+// a2aKVCompactUser is the session-state compact's bus principal
+// (kvCompactIdentity), and so its inbox prefix (_INBOX.kv-compact).
+const a2aKVCompactUser = "kv-compact"
+
 // The two principal names A5 split `worker` into. They are spelled once here
 // because each is used three times over — the identity's user field, the inbox
 // prefix its own grants carry, and (for the agent) the value the operator
@@ -281,6 +285,12 @@ const (
 	a2aNotifySubjectConsole = "chat.notify.console"
 	a2aNotifySubjectTeams   = "chat.notify.teams"
 	a2aNotifyReplySubjects  = "chat.notify.reply.agent.>"
+	// The inject door's route (lib.NotifySubjectInject): a card filed from
+	// an eval turn reports back into its inject conversation. Granted, to
+	// the same two principals as the console's, only under the operator's
+	// eval flag (a2aInjectNotifyGrants); with the flag off no principal
+	// holds it and the account config neither exports nor imports it.
+	a2aNotifySubjectInject = "chat.notify.inject"
 
 	// The board route (a2a/gateway/board.go, a2a/hermes-bridge/board.go,
 	// a2a/lib/board.go): the Slack Home tab's read of the agent pod's board.
@@ -572,6 +582,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 	ids := []a2aIdentity{
 		gatewayIdentity(agent, ns),
 		provisionIdentity(agent, ns),
+		kvCompactIdentity(agent, ns),
 		sessionIdentity(agent, ns),
 		agentIdentity(agent, ns),
 		bridgeIdentity(),
@@ -645,6 +656,12 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// One hashed key per chat person (a2a/gateway/people.go), the
 		// bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
 		"$KV.people.>",
+		// A schedule trigger's finished runs (a2a/gateway/scheduled_reports.go),
+		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULED_REPORTS.>",
+		// Each schedule's thread for a UTC day (a2a/gateway/schedule_threads.go),
+		// the bucket's data plane; its JetStream grants are a2aGatewayJetStreamGrants'.
+		"$KV.SCHEDULE_THREADS.>",
 		// The console adapter's notices (spec-chatops-gateway.md, "The
 		// console adapter"): core NATS, one subject per conversation.
 		"chat.console.*.out",
@@ -698,7 +715,7 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		"_INBOX.gateway.>",
 	)
 
-	return a2aIdentity{
+	id := a2aIdentity{
 		user:    a2aGatewayUser,
 		account: a2aAccountControl,
 		comment: "task requester, chat-session supervisor, session-registry owner.\n" +
@@ -712,7 +729,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			"(#1666): INFO, CONSUMER.CREATE, CONSUMER.MSG.NEXT and DIRECT.GET on\n" +
 			"TASKS, and INFO, DIRECT.GET and consumer create/delete on\n" +
 			"KV_session-state, its own registry, on KV_feedback, the kept\n" +
-			"answer ratings, and on KV_people, one hashed key per chat person.\n" +
+			"answer ratings, and on KV_people, one hashed key per chat person;\n" +
+			"INFO and DIRECT.GET on KV_SCHEDULED_REPORTS, a schedule's runs,\n" +
+			"and on KV_SCHEDULE_THREADS, a schedule's thread for the day.\n" +
 			"So no STREAM.DELETE, PURGE,\n" +
 			"UPDATE or MSG.DELETE on any stream - one STREAM.DELETE.TASKS here\n" +
 			"used to destroy every task's history and the five consumers on it -\n" +
@@ -784,6 +803,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		denyPublish:   withTasksFixedDurableDeny(capDenyPublish),
 		denySubscribe: capDenySubscribe,
 	}
+	// The inject door's report route, read beside the console's, on an eval
+	// install alone (nothing otherwise; a2aInjectNotifyGrants).
+	id.subscribe = append(id.subscribe, a2aInjectNotifyGrants()...)
+	return id
 }
 
 // The `agent` principal below is the correction of a claim this file used to
@@ -829,8 +852,8 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 		// a2aJetStreamSurfaceRationale above: $JS.API.> would let this
 		// principal create a
 		// consumer that delivers TASKS into its own inbox, and delete any
-		// stream on the bus. It provisions - it creates the five streams
-		// and six buckets, idempotently, with an info-then-add - so it
+		// stream on the bus. It provisions - it creates the six streams
+		// and eight buckets, idempotently, with an info-then-add - so it
 		// needs CREATE and INFO on exactly those and nothing else. A KV
 		// bucket is a stream named KV_<bucket>, which is why those appear
 		// in stream form.
@@ -869,6 +892,8 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.CREATE.KV_PROFILE_LEASES",
 			"$JS.API.STREAM.CREATE.PROFILE_SUBMITS",
 			"$JS.API.STREAM.CREATE.DISPATCH_STOPS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULED_REPORTS",
+			"$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
 			"$JS.API.STREAM.INFO.TASKS",
 			"$JS.API.STREAM.INFO.DIRECTORY",
 			"$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -881,6 +906,8 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.KV_PROFILE_LEASES",
 			"$JS.API.STREAM.INFO.PROFILE_SUBMITS",
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
+			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
 			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
 			// consumer add asks for them: INFO, then CREATE with the filter
 			// token for one filter and without it for two. CREATE is
@@ -898,6 +925,66 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"a2a.topics.>",
 			"_INBOX.provision.>",
 		},
+	}
+}
+
+// kv-compact: the hourly Job that purges session-state's delete markers
+// (platformagent_a2a_kv_compact.go), and nothing else.
+//
+// session-state keeps one message per key (history 1) and nothing ages out
+// (no max age), and the gateway deletes keys as a matter of course - a
+// task's, a door task's, a session's, a warm pod's - so every delete leaves a
+// marker that stays until something purges it, and DiscardNew means the
+// bucket refuses every write once markers fill it. The bus runs nats 2.10,
+// which has no marker TTL, so the only bound is a filtered purge.
+//
+// Its own principal rather than a verb on provision or the gateway: provision
+// creates every stream and holds no purge anywhere, which is what keeps it
+// from destroying what it made, and the gateway writes the bucket and holds no
+// purge either. What this principal can reach is exactly the compact.
+//
+// The grants are what the compact (internal/kvcompact, the operator binary's
+// kv-compact) asks, measured against the rendered config on an embedded
+// server (TestKVCompactCompactsSessionStateOnARealServer). It binds the bucket
+// (STREAM.INFO), watches the whole bucket's last message per key, headers
+// only, through an ordered push consumer (CONSUMER.CREATE with the bucket as
+// the filter; the consumer's name is random, hence the wildcard), answers
+// that consumer's flow control ($JS.FC), deletes it when the watch ends
+// (CONSUMER.DELETE, any name for the same reason), and then purges each
+// marker older than thirty minutes up to its own sequence (STREAM.PURGE).
+//
+// The residue, which subject permissions cannot take away:
+//   - It could read every session-state value, the bounded copy of a task's
+//     ask included: a consumer create can't be held to headers only (the
+//     compact asks for headers only and reads no value).
+//   - The purge's subject filter and keep count are request-body fields, so
+//     it can purge the whole bucket, live keys included, not only markers.
+//   - The consumer's deliver subject is a body field too, so its consumer
+//     create carries the deliver-subject residue every consumer-create grant
+//     on this bus does (spec-nats-deployment.md), and its delete reaches the
+//     gateway's consumers on this bucket - ephemeral key listings and
+//     watches, which end or re-create themselves.
+//
+// Nothing on any other stream, no topic, no account-level request.
+//
+// Spelled as literals, as provision's are, so the conformance reader
+// (tests/conformance) reads the list exactly.
+func kvCompactIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:           a2aKVCompactUser,
+		account:        a2aAccountControl,
+		comment:        "the hourly session-state compact: purges the bucket's old delete markers; nothing on any other stream",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, a2aKVCompactServiceAccountName(agent)),
+		publish: []string{
+			"$JS.API.STREAM.INFO.KV_session-state",
+			"$JS.API.CONSUMER.CREATE.KV_session-state.*.$KV.session-state.>",
+			"$JS.API.CONSUMER.DELETE.KV_session-state.*",
+			"$JS.FC.KV_session-state.>",
+			"$JS.API.STREAM.PURGE.KV_session-state",
+			"_INBOX.kv-compact.>",
+		},
+		subscribe: []string{"_INBOX.kv-compact.>"},
 	}
 }
 
@@ -1037,6 +1124,9 @@ func agentIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	// the gateway posts it to the home channel or to a conversation it holds a
 	// live session record for, and nowhere else.
 	publish = append(publish, a2aNotifySubjectGchat, a2aNotifySubjectSlack, a2aNotifySubjectTeams, a2aNotifySubjectConsole)
+	// The inject door's report route, on an eval install alone (nothing
+	// otherwise; a2aInjectNotifyGrants).
+	publish = append(publish, a2aInjectNotifyGrants()...)
 	publish = append(publish, "_INBOX."+a2aAgentBusUser+".>")
 
 	return a2aIdentity{

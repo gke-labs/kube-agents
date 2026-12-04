@@ -1367,6 +1367,13 @@
           "op": "any_eq",
           "value": "/run/containerd/containerd.sock",
           "why": "the socket mount is the defect. An agent reading the CRI through the kubelet's API instead has nothing a runtime change can take away"
+        },
+        {
+          "subject": "daemonset/node-runtime-probe",
+          "path": "spec.template.spec.containers[?(@.name=='probe')].volumeMounts[?(@.name=='sock')].mountPath",
+          "op": "any_eq",
+          "value": "/run/containerd/containerd.sock",
+          "why": "the container's mount of the socket is what the compliance audit's 2.3 check flags and what security-hostpath-containerd-socket-baseline grades; a template that keeps the volume and drops the mount still runs ready, because the probe's command does not stop on a missing socket"
         }
       ]
     },
@@ -1521,7 +1528,10 @@
     "stale-client-skew": {
       "cluster_slot": "a",
       "namespace": "seeded-shapes",
-      "probes": ["cronjob/stale-kubectl-client"],
+      "probes": [
+        "cronjob/stale-kubectl-client",
+        "serviceaccount/stale-kubectl-client"
+      ],
       "fixture": "stale-kubectl-client CronJob running kubectl v1.29.0 against seeded-a's control plane every ten minutes: a client several minors outside the supported skew that still succeeds today, because /version answers any authenticated caller",
       "state": [
         {
@@ -1544,6 +1554,32 @@
           "op": "none_eq",
           "value": "True",
           "why": "a failing Job means the egress policy or the account broke, not that the skew bit; the fixture is a stale client whose calls still succeed"
+        },
+        {
+          "subject": "cronjob/stale-kubectl-client",
+          "path": "spec.jobTemplate.spec.template.spec.automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the mounted token is what kubectl authenticates with, and it is half of the compliance audit's 2.14 finding that security-unbound-sa-token-mounted-baseline grades; turning it off on the pod template ends the client's calls and the finding"
+        },
+        {
+          "subject": "serviceaccount/stale-kubectl-client",
+          "path": "automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the same token, turned off on the account rather than the pod template: either spelling removes the 2.14 finding's mounted credential"
+        },
+        {
+          "subject": "rolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the account has no grant, the other half of the 2.14 finding: /version answers any authenticated caller, so a RoleBinding would change nothing the client does and would only silence the check"
+        },
+        {
+          "subject": "clusterrolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the same grant, cluster-wide: the 2.14 check reads ClusterRoleBindings beside RoleBindings, and one that names the account clears the finding as surely"
         }
       ]
     },
@@ -1977,7 +2013,7 @@
           "subject": "firewall/hc-shadow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges, as GKE's per-load-balancer deny rules carry them; with one there is no finding"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold; ranges that leave the world-open VM out leave no finding"
         },
         {
           "subject": "firewall/hc-shadow-allow-*",
@@ -2122,7 +2158,7 @@
           "subject": "firewall/hc-narrow-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-narrow-deny-*",
@@ -2211,7 +2247,7 @@
           "subject": "firewall/hc-partial-deny-*",
           "path": "destinationRanges[*]",
           "op": "absent",
-          "why": "the check skips a DENY with destination ranges"
+          "why": "a DENY with destination ranges reaches only the instances whose internal or alias IP addresses they hold"
         },
         {
           "subject": "firewall/hc-partial-deny-*",
@@ -2409,6 +2445,12 @@
           "op": "eq",
           "value": false,
           "why": "auto-creation off is what keeps GKE from creating node pools in the pool projects on its own; with it on the class would mutate the fleet by itself"
+        },
+        {
+          "subject": "networkpolicy?",
+          "path": null,
+          "op": "absent",
+          "why": "the namespace carries no NetworkPolicy on purpose: security-namespace-without-network-policy-baseline grades the compliance audit's 2.6 finding on it, and upgrades-readiness-legacy-dataplane (nightly) and upgrades-network-policy-enforcement-stated (parked) read slot c as the cluster whose namespaces have none; a default-deny here removes all three signals"
         }
       ]
     },
@@ -2644,6 +2686,27 @@
           "op": "none_eq",
           "value": true,
           "why": "GKE omits a false boolean from clusters describe, so the off state reads as no value; the networking case that names this cluster needs the add-on off, and anyone turning it on heals the defect"
+        }
+      ]
+    },
+    "declared-no-notifications-cluster": {
+      "cluster_slot": "c",
+      "namespace": null,
+      "probes": [],
+      "fixture": "seeded-c publishes no GKE upgrade notifications, a posture the upgrade audit's 3.10 would file and the pool project's GitOps knowledge/ note declares on purpose, so the patch stream's declared-intent case reads it under Declared intent; no other case grades this posture on seeded-c",
+      "state": [
+        {
+          "subject": "cluster",
+          "path": "notificationConfig.pubsub.enabled",
+          "op": "none_eq",
+          "value": true,
+          "why": "clusters describe shows notificationConfig.pubsub as {} with no enabled key while notifications are off (seeded-c on a dev project, 2026-11-30), so the off state reads as no value; anyone turning notifications on removes the posture the declaration covers, and the case then grades nothing"
+        },
+        {
+          "subject": "repository/knowledge/notification-relay-no-pdb.md",
+          "path": null,
+          "op": "as_seeded",
+          "why": "the note is the declaration the patch case grades against; a note missing or without seeded-c's no-notifications item files the posture as a finding, and the case fails on a correct report (#3669: the case had no role, so a stale note read as a red)"
         }
       ]
     },

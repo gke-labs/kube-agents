@@ -1385,7 +1385,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		if h.claims.scheduledRun != nil {
 			// Can't happen today (interactive with a scheduled run fails
 			// the grant's own validation), but say so if it ever does.
-			log.Warn("run claims dropped from a claims-only credential", "claims", "scheduledRun")
+			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "tier", h.tier, "pod", pod)
 		}
 		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
 		if err != nil {

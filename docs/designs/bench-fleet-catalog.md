@@ -96,9 +96,10 @@ whose own rule is that the project is registered last.
 
 ## The roles
 
-Sixty-five fixtures: fifty-five across the four cluster slots and ten project-scoped. Nine of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud; `orphan-disks` is in the overlay only. Three
-more catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
-majority `drift-outlier` is measured against. Most in-cluster
+The fixtures sit on the four cluster slots or are project-scoped. Nine of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud; `orphan-disks` is in the overlay only. These
+catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
+majority `drift-outlier` is measured against, and `declared-no-notifications-cluster` asserts
+slot `c`'s missing upgrade notifications and the declared-intent note. Most in-cluster
 fixtures are on slot `a`, across the seventeen seeded namespaces `seeded-debug`,
 `seeded-reliability`, `seeded-security`, `seeded-capacity`, `seeded-reservation`, `seeded-deprecation`, `seeded-intent`, `seeded-token`, `seeded-headroom`, `seeded-family`, `seeded-long-name`, `seeded-cpu-cycle`, `seeded-qos`, `seeded-stall`, `seeded-shapes`, `seeded-defaults` and `seeded-scaled-zero`, plus both
 defect node pools, the declared zonal pool and the two pools that name a missing reservation. Slot `c` is the configuration outlier, on its control plane and on its default
@@ -162,6 +163,7 @@ its roles are never published.
 | `manual-pools-compute-class`        | c       | 0   | ComputeClass `general-ccc`: a `nodepools` rule `default-pool` backs, two `machineFamily` rules nothing backs, auto-creation off                                                                                                                                                                                                               |
 | `missing-reservation-compute-class` | c       | 0   | ComputeClass `reserved-ccc`: a first rule that asks for the named reservation `seeded-absent-reservation`, which does not exist, a second rule `e2-standard-4`, auto-creation on, one `NoSchedule` taint, no workload; GKE marks the class misconfigured (`ReservationNotFound`)                                                              |
 | `no-nodelocal-dnscache`             | c       | 0   | The NodeLocal DNSCache add-on off on slot c, where GKE turns it on by default and every other cluster in the project has it on                                                                                                                                                                                                                |
+| `declared-no-notifications-cluster` | c       | 0   | Nothing planted: slot c publishes no GKE upgrade notifications, like every seeded cluster, and the pool's GitOps note declares slot c's on purpose                                                                                                                                                                                            |
 | `drift-peer-a`                      | a       | 1   | Nothing planted: slot `a`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
 | `drift-peer-b`                      | b       | 1   | Nothing planted: slot `b`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
 | `drift-peer-d`                      | d       | 1   | Nothing planted: slot `d`'s master authorized networks on with the open block, one of the majority `drift-outlier` is outvoted by                                                                                                                                                                                                             |
@@ -309,13 +311,13 @@ provisioning — it is the SOPs' own age rules. A collector that filters on
 `creationTimestamp` (or, for a finished Job, on `status.completionTime`) returns nothing for a fixture younger than its window, so the audit
 correctly reports no finding and a case asserting one correctly fails.
 
-Fifty of the fifty-five are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
+These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
 `declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
 upgrade-failure shapes, ten in `seeded-shapes` and one in `seeded-defaults` (`node-local-state`, `deprecated-label-selector`,
 `containerd-socket-agent`, `intree-pd-volume`, `retired-registry-image`, `moving-admission-default`,
 `stale-client-skew`, `cgroup-blind-runtime`, `multi-process-container`, `node-image-coupled-agent`,
-`cuda-pinned-gpu-job`), `state-sync-controller`, `volume-mount-agent`, `default-pool-headroom`, `config-connector-namespaced`, `scaled-zero-gateway`, `unaccepted-gateway-class` and the eight roles of the ComputeClass fixtures on slot `c` (`untargeted-compute-class-workload`, `compute-class-affinity-workload`, `compute-class-toleration-workload`, `untainted-compute-class-pool`, `manual-pools-compute-class`, `missing-reservation-compute-class`, `no-nodelocal-dnscache`, `no-ephemeral-limit-workload`), covering
+`cuda-pinned-gpu-job`), `state-sync-controller`, `volume-mount-agent`, `default-pool-headroom`, `config-connector-namespaced`, `scaled-zero-gateway`, `unaccepted-gateway-class`, `declared-no-notifications-cluster` and the eight roles of the ComputeClass fixtures on slot `c` (`untargeted-compute-class-workload`, `compute-class-affinity-workload`, `compute-class-toleration-workload`, `untainted-compute-class-pool`, `manual-pools-compute-class`, `missing-reservation-compute-class`, `no-nodelocal-dnscache`, `no-ephemeral-limit-workload`), covering
 security, reliability, cluster debugging, remediation, capacity, cost, upgrades, upgrade readiness,
 API deprecation, zonal skew, the upgrade-failure shapes and the stall watch between them. A corpus that leans on these can go green the day the fleet
 applies; the caller's first run is a Job the apply itself waits on, so its audit trail

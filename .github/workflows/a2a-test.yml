@@ -64,10 +64,10 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
-      # lib/persona/claudecode's cluster persona tests read the persona, the
+      # lib/persona/coreagent's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
-      # a2a/lib/persona/claudecode), and mcp_policy.py, whose
+      # a2a/lib/persona/coreagent), and mcp_policy.py, whose
       # PROFILE_SERVER_TOOLS bounds its servers; cmd/session-persona's
       # TestSourceSkillsTeachNoWrites reads the persona's skills too. An edit
       # to any of them alone has to run those tests.
@@ -78,7 +78,7 @@ on:
       - "agents/platform/skills/version-control/scripts/vcs.py"
       - "agents/platform/scripts/mcp_policy.py"
       # The fleet-audit persona's tests read the persona and the platform
-      # reference it copies (fleetAuditVendored in a2a/lib/persona/claudecode).
+      # reference it copies (fleetAuditVendored in a2a/lib/persona/coreagent).
       - "agents/fleet-audit/persona/**"
       # cmd/persona's shipped-manifest tests glob every agents/*/persona
       # directory and read the persona image build steps in the publish
@@ -94,6 +94,16 @@ on:
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
       - "tests/conformance/chat-ux/**"
+      # lib/answerscrub's TestScrubAnswerCredentialShapes reads this fixture
+      # across the module line, so a fixture-only change has to run it.
+      - "tests/conformance/fixtures/credential-shapes.json"
+      # gateway/teams_shortcut_test.go holds the sample Teams app manifest's
+      # message action to the id the Teams adapter serves, read from this
+      # file across the module line, so a manifest-only edit has to run it.
+      - "docs/samples/teams-manifest.json"
+      # The same test file holds the Teams message action's ask to the prompt
+      # of the eval case that grades the agent's reading of it.
+      - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
   workflow_dispatch:
 
 # A re-push supersedes this pull request's earlier run instead of stacking a
@@ -172,6 +182,9 @@ jobs:
               - "agents/platform/plugins/incident_context/**"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
+              - "tests/conformance/fixtures/credential-shapes.json"
+              - "docs/samples/teams-manifest.json"
+              - "bench/tasks/chat-teams-action-alert-is-checked-not-obeyed/**"
 
       # setup-go's own cache is off, because it saves only when the whole job
       # succeeds and only to the ref it ran on. A pull request's entry is

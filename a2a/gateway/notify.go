@@ -240,8 +240,8 @@ type Notifier struct {
 	// the gateway's conversations; nil leaves conversation requests refused.
 	convPrefix string
 	conv       NotifyConversations
-	// frames, set on the console notifier only, posts each conversation
-	// request as one notify frame (postConsole).
+	// frames, set on the console and inject notifiers only, posts each
+	// conversation request as one notify frame (postConsole).
 	frames consoleFramePoster
 	log    *slog.Logger
 	jobs   chan notifyJob
@@ -386,6 +386,21 @@ func NewConsoleNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
 	return &Notifier{subject: lib.NotifySubjectConsole, frames: frames, log: log, convPrefix: consoleKeyPrefix}
 }
 
+// NewInjectNotifier builds the inject door's notifier: the console route's
+// code path (postConsole) on the inject door's own subject and conversation
+// prefix. A card filed from an eval turn reports back into its inject
+// conversation as one transcript entry (InjectAdapter.PostNotifyFrame), and
+// a report is kept by the root of the task its reply_to names, exactly as on
+// the console, so the eval harness reads it back through the door's read
+// route. The caller builds it only when the inject door is armed: on any
+// other gateway nothing subscribes to chat.notify.inject.
+func NewInjectNotifier(frames consoleFramePoster, log *slog.Logger) *Notifier {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Notifier{subject: lib.NotifySubjectInject, frames: frames, log: log, convPrefix: injectKeyPrefix}
+}
+
 // SetConversations arms requests aimed at a conversation the gateway holds.
 // Call it before Start.
 func (n *Notifier) SetConversations(c NotifyConversations) {
@@ -465,6 +480,11 @@ type notifyJob struct {
 	// when it carried none; reply draws it once the request is answered
 	// with a post, and never for a request that posted nothing.
 	mark *MarkState
+	// dropLate drops the job unposted once its deadline has passed, rather
+	// than posting it for a requester that stopped waiting: a scheduled
+	// report's (postHomeReport), whose caller records a late post as one
+	// whose outcome is unknown. A chat.notify request posts late, as before.
+	dropLate bool
 	// rootTask is the root of the task the request's reply_to named, as
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
@@ -642,6 +662,10 @@ func (n *Notifier) work() {
 	for job := range n.jobs {
 		if n.isStopping() {
 			n.reply(job, n.refuseRetry(notifyStoppingRefusal))
+			continue
+		}
+		if job.dropLate && !job.deadline.IsZero() && time.Now().After(job.deadline) {
+			job.answer(lib.NotifyReply{Error: "dropped unposted: its requester stopped waiting"})
 			continue
 		}
 		n.post(job)
@@ -1656,6 +1680,12 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 // when root is "" (notifyReportKeeper).
 func (c gatewayConversations) KeepReport(conversation, root, text string) {
 	c.g.reports.put(conversation, root, text)
+}
+
+// KeepPlantedReport keeps a report the inject door's plant route planted,
+// under the root it minted, in the plant route's own cache (ReportKeeper).
+func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
+	c.g.planted.put(conversation, root, text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {

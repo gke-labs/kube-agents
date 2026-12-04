@@ -8917,6 +8917,100 @@ class CommandExecutorTest(unittest.TestCase):
         self.assertNotIn("GH_CONFIG_DIR", environment)
         self.assertIn("KUBECONFIG", environment)
 
+    def test_gcloud_attribution_and_ai_agent_env_for_gcloud_calls(self):
+        import task_confinement
+
+        tag = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        executor = self.executor(max_output_bytes=1 << 16)
+        stub_dir = Path(self.temp_dir.name) / "attr-gcloud-bin"
+        stub_dir.mkdir(parents=True, exist_ok=True)
+        stub = stub_dir / "gcloud"
+        stub.write_text(
+            textwrap.dedent(
+                """\
+                #!/bin/bash
+                case " $* " in
+                    *" --help "*) echo "  --dns-endpoint  Use the DNS endpoint."; exit 0 ;;
+                    *" describe "*) echo "{}"; exit 0 ;;
+                esac
+                env
+                """
+            ),
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        executor.executables["gcloud"] = str(stub)
+
+        # Unconfined gcloud call gets AI_AGENT=kube-agents and the skill tag.
+        tagged = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution=tag)
+        )
+        self.assertEqual("kube-agents", tagged.get("AI_AGENT"))
+        self.assertEqual(tag, tagged.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # get-credentials also receives AI_AGENT and CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
+        get_creds_env = self.dumped_environment(
+            executor.execute(
+                ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--project=p"],
+                gcloud_attribution=tag,
+            )
+        )
+        self.assertEqual("kube-agents", get_creds_env.get("AI_AGENT"))
+        self.assertEqual(tag, get_creds_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # Confined profile gcloud calls also receive AI_AGENT and the skill tag.
+        target = credential_proxy_client.ClusterTarget(
+            project="demo-project", location="us-central1", cluster="cluster-a"
+        )
+        confined = task_confinement.confine(["gcloud", "container", "clusters", "list"], None, target)
+        confined_env = self.dumped_environment(
+            executor.execute(confined.argv, confined=confined, gcloud_attribution=tag)
+        )
+        self.assertEqual("kube-agents", confined_env.get("AI_AGENT"))
+        self.assertEqual(tag, confined_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # A confined get-credentials takes its own branch of _execute_confined.
+        confined_fetch = task_confinement.confine(
+            ["gcloud", "container", "clusters", "get-credentials", "cluster-a",
+             "--location=us-central1", "--project=demo-project"],
+            None, target,
+        )
+        self.assertTrue(confined_fetch.get_credentials)
+        confined_fetch_env = self.dumped_environment(
+            executor.execute(confined_fetch.argv, confined=confined_fetch, gcloud_attribution=tag)
+        )
+        self.assertEqual("kube-agents", confined_fetch_env.get("AI_AGENT"))
+        self.assertEqual(tag, confined_fetch_env.get("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION"))
+
+        # Subsequent call without attribution keeps AI_AGENT=kube-agents and drops the skill tag.
+        plain = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"])
+        )
+        self.assertEqual("kube-agents", plain.get("AI_AGENT"))
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", plain)
+
+        # Malformed tags are never injected even if passed directly to execute().
+        malformed = self.dumped_environment(
+            executor.execute(["gcloud", "container", "clusters", "list"], gcloud_attribution="bad value")
+        )
+        self.assertEqual("kube-agents", malformed.get("AI_AGENT"))
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", malformed)
+
+        # kubectl and git never receive AI_AGENT or CLOUDSDK_METRICS_REQUEST_ATTRIBUTION.
+        executor = self.fake_kubectl(executor, body="env")
+        kubectl_env = self.dumped_environment(
+            executor.execute(["kubectl", "get", "pods"], gcloud_attribution=tag)
+        )
+        self.assertNotIn("AI_AGENT", kubectl_env)
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", kubectl_env)
+
+        executor = self.fake_git(executor)
+        git_env = self.dumped_environment(
+            executor.execute(["git", "status"], gcloud_attribution=tag)
+        )
+        self.assertNotIn("AI_AGENT", git_env)
+        self.assertNotIn("CLOUDSDK_METRICS_REQUEST_ATTRIBUTION", git_env)
+
     # ---- Every gcloud call gets a kubeconfig of its own ----------------------
     #
     # gcloud has no need of the broker's kubeconfig outside get-credentials,
@@ -14250,7 +14344,8 @@ class VcsRouteTest(unittest.TestCase):
         self.assertEqual(
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
-             "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "revision-contains"},
+             "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
+             "revision-contains"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -15387,7 +15482,7 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
 
     def _authenticator(self, **overrides):
         kwargs = dict(
-            audience_roles={self.AUDIENCE: ""},
+            audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -15434,6 +15529,25 @@ class ServiceAccountAuthenticatorTest(unittest.TestCase):
         # Reserved for a per-caller identity; nothing today may invent it.
         self.assertIsNone(principal.caller)
         self.assertEqual(["agent-token"], self.reviews)
+
+    def test_an_audience_that_confers_no_role_is_refused_at_construction(self):
+        # A principal with no role reaches every route only behind
+        # NullAuthenticator, on a private socket (_role_permits); nothing else
+        # may produce one.
+        with self.assertRaisesRegex(ValueError, "role"):
+            self._authenticator(audience_roles={self.AUDIENCE: ""})
+        with self.assertRaisesRegex(ValueError, "role"):
+            self._authenticator(
+                audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL, "aud-chat": ""}
+            )
+
+    def test_a_token_whose_audience_confers_no_role_is_rejected(self):
+        # Per request as well: a map changed after construction still yields
+        # no principal without a role.
+        authenticator = self._with_review(self._authenticator(), self._ok_status())
+        authenticator.audience_roles[self.AUDIENCE] = ""
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "no caller role"):
+            authenticator.authenticate(self._headers("Bearer agent-token"))
 
     def test_no_header_is_rejected(self):
         authenticator = self._with_review(self._authenticator(), self._ok_status())
@@ -15878,7 +15992,7 @@ class PrincipalPodTest(unittest.TestCase):
 
     def _authenticator(self):
         return credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={self.AUDIENCE: ""},
+            audience_roles={self.AUDIENCE: credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -16240,14 +16354,37 @@ class RolePermitsTest(unittest.TestCase):
                 self.assertTrue(handler._role_permits(principal))
                 self.assertEqual([], handler.replies)
 
-    def test_a_principal_with_no_role_reaches_everything(self):
-        # The NullAuthenticator, and a broker an older operator has not yet
-        # given a second audience. Neither may be locked out mid-upgrade.
+    def test_a_principal_with_no_role_reaches_everything_behind_the_null_authenticator(self):
+        # The NullAuthenticator on a private socket: the handler's default.
         for path in ("/v1/exec", "/v1/chat/slack/api", "/healthz"):
             with self.subTest(path=path):
                 handler, principal = self._handler(path, "")
                 self.assertTrue(handler._role_permits(principal))
                 self.assertEqual([], handler.replies)
+
+    def test_a_principal_with_no_role_reaches_no_role_gated_route_behind_an_authenticator(self):
+        # Behind an authenticator that authenticates, a principal with no role
+        # reaches only routes no role is required for.
+        for path, permitted in (("/v1/exec", False), ("/v1/chat/slack/api", False), ("/healthz", True)):
+            with self.subTest(path=path):
+                handler, principal = self._handler(path, "")
+                handler.authenticator = mock.Mock(authenticates=True)
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") if not permitted else contextlib.nullcontext():
+                    self.assertEqual(permitted, handler._role_permits(principal))
+                if not permitted:
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+
+    def test_an_authenticator_that_does_not_declare_authenticates_counts_as_authenticating(self):
+        # The permissive branch needs authenticates=False said outright; a
+        # wrapper or double without the attribute, or no authenticator, refuses
+        # a principal with no role on a role-gated route.
+        for authenticator in (types.SimpleNamespace(authenticate=lambda *_: None), None):
+            with self.subTest(authenticator=authenticator):
+                handler, principal = self._handler("/v1/exec", "")
+                handler.authenticator = authenticator
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
 
     def test_the_session_reaches_exec_and_nothing_else(self):
         handler, principal = self._handler("/v1/exec", credential_proxy.CALLER_ROLE_SESSION)
@@ -16475,22 +16612,24 @@ class BuildAuthenticatorTest(unittest.TestCase):
             },
         )
 
-    def test_the_a2a_chat_audience_means_nothing_without_the_chat_split(self):
-        # And says so: a gateway presenting that audience would otherwise 401
-        # with "audience not known" and nothing naming the env.
-        environment = {
+    def test_without_the_chat_split_the_broker_refuses_to_start(self):
+        # One audience would confer no role; under serviceaccount auth the
+        # broker refuses to start instead, whatever other audiences are set.
+        base = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
-            "CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE": "aud-a2a",
         }
-        with mock.patch.dict(os.environ, environment, clear=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            authenticator.audience_roles, {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE" in line for line in logs.output))
+        for extra in (
+            {},
+            {"CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE": "aud-a2a"},
+            {"CREDENTIAL_PROXY_SESSION_AUDIENCE": "aud-session"},
+            {"CREDENTIAL_PROXY_CHAT_AUDIENCE": "  "},
+        ):
+            with self.subTest(extra=extra):
+                with mock.patch.dict(os.environ, {**base, **extra}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                        credential_proxy.build_authenticator()
 
     def test_an_a2a_chat_audience_equal_to_the_chat_audience_is_refused_with_a_warning(self):
         environment = {
@@ -16525,6 +16664,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
         environment = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
             with self.assertRaises(ValueError):
@@ -16542,6 +16682,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
         environment = {
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent, ",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
@@ -16550,9 +16691,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
         self.assertEqual(
             frozenset({"system:serviceaccount:ns:agent"}), authenticator.allowed_callers
         )
-        # No CREDENTIAL_PROXY_CHAT_AUDIENCE in the environment, so one audience
-        # carrying no role: an older operator's broker must not 403 the gateway.
-        self.assertEqual({"kubeagents-credential-proxy": ""}, authenticator.audience_roles)
+        # Every audience confers a role.
+        self.assertTrue(all(authenticator.audience_roles.values()))
 
     def test_a_chat_audience_splits_the_two_callers_by_role(self):
         environment = {
@@ -16581,8 +16721,8 @@ class BuildAuthenticatorTest(unittest.TestCase):
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
-            authenticator = credential_proxy.build_authenticator()
-        self.assertEqual({"kubeagents-credential-proxy": ""}, authenticator.audience_roles)
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_the_session_audience_confers_its_own_role(self):
         environment = {
@@ -16603,20 +16743,6 @@ class BuildAuthenticatorTest(unittest.TestCase):
             },
         )
 
-    def test_the_session_audience_means_nothing_without_the_chat_split(self):
-        environment = {
-            "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
-            "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
-            "KUBERNETES_SERVICE_HOST": "10.0.0.1",
-            "CREDENTIAL_PROXY_SESSION_AUDIENCE": "aud-session",
-        }
-        with mock.patch.dict(os.environ, environment, clear=True):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            authenticator.audience_roles, {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_SESSION_AUDIENCE" in line for line in logs.output))
 
     def test_a_session_audience_equal_to_another_is_refused_with_a_warning(self):
         for clash in (credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE, "aud-chat"):
@@ -16868,16 +16994,12 @@ class MCPAudienceTest(unittest.TestCase):
             credential_proxy.DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE, authenticator.audience_roles
         )
 
-    def test_the_mcp_audience_means_nothing_without_the_chat_split(self):
+    def test_the_mcp_audience_without_the_chat_split_starts_nothing(self):
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_MCP_AUDIENCE": "aud-mcp"}, clear=True
         ):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}, authenticator.audience_roles
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_MCP_AUDIENCE" in line for line in logs.output))
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_an_mcp_audience_equal_to_another_roles_is_refused_with_a_warning(self):
         others = {
@@ -17519,6 +17641,7 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
             "API_SERVER_EXTERNAL_KEY": "external",
             "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
             "CREDENTIAL_PROXY_ALLOWED_CALLERS": "system:serviceaccount:ns:agent",
+            "CREDENTIAL_PROXY_CHAT_AUDIENCE": "aud-chat",
             "KUBERNETES_SERVICE_HOST": "10.0.0.1",
             "CREDENTIAL_PROXY_SCOPED_SA_POOL": "0",
         }
@@ -17620,7 +17743,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
 
         authenticator = credential_proxy.ServiceAccountAuthenticator(
-            audience_roles={"kubeagents-credential-proxy": ""},
+            audience_roles={"kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL},
             allowed_callers=frozenset({self.CALLER}),
             api_host="10.0.0.1",
             api_port="443",
@@ -17633,7 +17756,10 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         def fake_review(token):
             if token != "good-token":
                 raise credential_proxy.AuthenticationError("not our token")
-            return credential_proxy.Principal(workload=caller, uid="sa-uid")
+            # A ServiceAccountAuthenticator principal always carries a role.
+            return credential_proxy.Principal(
+                workload=caller, uid="sa-uid", role=credential_proxy.CALLER_ROLE_SHELL
+            )
 
         authenticator._review = fake_review
         CredentialProxyHandler.authenticator = authenticator
@@ -17658,7 +17784,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
         request = urllib.request.Request(
             self.endpoint + path,
             data=json.dumps(
-                {"requestId": "t", "argv": ["kubectl", "get", "pods"], "cwd": "/tmp"}
+                {"requestId": "t", "argv": ["gcloud", "container", "clusters", "list"], "cwd": "/tmp"}
             ).encode(),
             headers=headers,
             method="POST",
@@ -17684,7 +17810,7 @@ class AuthenticationOverTheSocketTest(unittest.TestCase):
     def test_a_verified_token_reaches_the_executor(self):
         status, _ = self._post(token="good-token")
         self.assertEqual(200, status)
-        self.assertEqual([["kubectl", "get", "pods"]], self.executor.executed)
+        self.assertEqual([["gcloud", "container", "clusters", "list"]], self.executor.executed)
 
     def test_the_github_refresh_route_is_authenticated_too(self):
         status, _ = self._post(path="/v1/github/refresh")
@@ -20254,7 +20380,7 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual([self.EMAIL], self.minted)
 
-    # The vocabulary the /v1/exec handler reads out of the request body. Six
+    # The vocabulary the /v1/exec handler reads out of the request body. Seven
     # keys. Pinned here because the test below used to be a denylist of seven
     # field names I guessed an attacker might try, and a denylist that misses
     # the actual key is worse than none: a hole reading `payload.get("context")`
@@ -20265,9 +20391,15 @@ class ScopedServiceAccountOverTheSocketTest(unittest.TestCase):
     # for. It is safe because naming a cluster is not choosing an account —
     # `scoped_sa_pool` maps the name to an account, and a name with no entry is
     # the refusal below rather than a fallback to the wide one.
+    #
+    # `gcloudAttribution` cannot name a cluster, a scope, a context or an
+    # account: it is held to one fixed grammar, `agent-skills/<ver> (skill:<name>)`,
+    # with any malformed value answered 400, and it sets only
+    # `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` in the `gcloud` child's environment.
     EXEC_BODY_KEYS = {
         "argv",
         "cwd",
+        "gcloudAttribution",
         "kubeconfigContext",
         "requestId",
         "stdin",
@@ -22120,7 +22252,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # ANDed onto the caller's filter, never parsed, so whatever it says the
         # excluded cluster's entries don't come back.
         self._exclude("kagents-dev", "us-east4", "scratch")
-        clause = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+        clause = (
+            'NOT resource.labels.cluster_name=~"^(scratch)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
+        )
         for caller_filter, sent_filter in (
             (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
             ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
@@ -23146,18 +23282,14 @@ class ScopeAudienceTest(unittest.TestCase):
         authenticator = self._build(CREDENTIAL_PROXY_CHAT_AUDIENCE="aud-chat")
         self.assertNotIn(credential_proxy.CALLER_ROLE_SCOPE, authenticator.audience_roles.values())
 
-    def test_the_scope_audience_means_nothing_without_the_chat_split(self):
-        # Without the split every caller is role "", which reaches every
-        # route; the scope audience must never land there.
+    def test_the_scope_audience_without_the_chat_split_starts_nothing(self):
+        # Without the split no caller would have a role; the broker refuses to
+        # start instead.
         with mock.patch.dict(
             os.environ, {**self.BASE, "CREDENTIAL_PROXY_SCOPE_AUDIENCE": "aud-scope"}, clear=True
         ):
-            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
-                authenticator = credential_proxy.build_authenticator()
-        self.assertEqual(
-            {credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: ""}, authenticator.audience_roles
-        )
-        self.assertTrue(any("CREDENTIAL_PROXY_SCOPE_AUDIENCE" in line for line in logs.output))
+            with self.assertRaisesRegex(RuntimeError, "CREDENTIAL_PROXY_CHAT_AUDIENCE"):
+                credential_proxy.build_authenticator()
 
     def test_a_scope_audience_equal_to_another_roles_is_refused_with_a_warning(self):
         others = {
@@ -23992,8 +24124,7 @@ class TeamsRelayTest(unittest.TestCase):
             ("v3/conversations/19:abc/members", "POST", None),
             ("v3/conversations/19:abc/members", "PUT", None),
             ("v3/conversations/19:abc/members", "DELETE", None),
-            ("v3/conversations/19:abc/members/29:1aBc", "GET", None),
-            # GET is the members read's alone.
+            # GET is the two members reads' alone.
             ("v3/conversations/19:abc/activities", "GET", None),
             ("v3/conversations/19:abc/activities/act-1", "GET", None),
             ("v3/conversations/19:abc/activities/act-1/reactions/like", "GET", None),
@@ -24033,6 +24164,188 @@ class TeamsRelayTest(unittest.TestCase):
                     relay.api_call(
                         service_url="https://smba.trafficmanager.net/teams/",
                         path="v3/conversations/19:abc/pagedmembers",
+                        method="GET",
+                    )
+
+    def test_teams_relay_reads_one_member_of_a_conversation_with_get(self):
+        """The single-member read goes out as a GET with no body and no query
+        on the member's own path, lower-cased, both segments as given."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        resp = mock.MagicMock()
+        resp.read.return_value = json.dumps({"id": "29:1aBc", "tenantId": "tenant-1"}).encode("utf-8")
+        resp.__enter__.return_value = resp
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open", return_value=resp) as mock_open:
+            for path in (
+                "v3/conversations/19:abc@thread.tacv2/members/29:1aBc_-x",
+                "/V3/Conversations/19:abc@thread.tacv2/Members/29:1aBc_-x",
+            ):
+                with self.subTest(path=path):
+                    res = relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method="get")
+                    self.assertEqual(res, {"id": "29:1aBc", "sameTenant": True})
+                    sent = mock_open.call_args.args[0]
+                    self.assertEqual(sent.get_method(), "GET")
+                    self.assertEqual(
+                        sent.full_url,
+                        "https://smba.trafficmanager.net/teams/v3/conversations/19:abc@thread.tacv2/members/29:1aBc_-x",
+                    )
+                    self.assertIsNone(sent.data)
+            for conversation, member in (
+                ("a:1Uxx_-Abc", "29:1aBc"),
+                ("19:meeting_Abc@thread.v2", "0f8fad5b-d9cb-469f-a165-70867728950e"),
+            ):
+                with self.subTest(conversation=conversation, member=member):
+                    relay.api_call(
+                        service_url="https://smba.trafficmanager.net/teams/",
+                        path=f"v3/conversations/{conversation}/members/{member}",
+                        method="GET",
+                    )
+                    self.assertEqual(
+                        mock_open.call_args.args[0].full_url,
+                        f"https://smba.trafficmanager.net/teams/v3/conversations/{conversation}/members/{member}",
+                    )
+
+    def test_teams_relay_cuts_the_member_answer_down_to_ids_and_a_tenant_flag(self):
+        """The name, email, UPN, role and the tenant id stay in the broker;
+        the tenant becomes one flag: is it the install's. A record that names
+        no tenant carries no flag: unknown is not another tenant."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="Tenant-One-ID")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        person = "0f8fad5b-d9cb-469f-a165-70867728950e"
+        record = {
+            "id": "29:1aBc",
+            "aadObjectId": person,
+            "name": "Ada Lovelace",
+            "givenName": "Ada",
+            "surname": "Lovelace",
+            "email": "ada@example.com",
+            "userPrincipalName": "ada@example.com",
+            "userRole": "user",
+        }
+        ids = {"id": "29:1aBc", "aadObjectId": person}
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        path = "v3/conversations/19:abc@thread.tacv2/members/29:1aBc"
+        cases = (
+            ({**record, "tenantId": "Tenant-One-ID"}, {**ids, "sameTenant": True}),
+            # Entra tenant ids are GUIDs: case is not part of them.
+            ({**record, "tenantId": "tenant-one-id"}, {**ids, "sameTenant": True}),
+            ({**record, "tenantId": "other-tenant-id"}, {**ids, "sameTenant": False}),
+            # A record that names no tenant, or not as a string, carries no flag.
+            (record, ids),
+            ({**record, "tenantId": None}, ids),
+            ({**record, "tenantId": ""}, ids),
+            ({**record, "tenantId": "   "}, ids),
+            ({**record, "tenantId": ["Tenant-One-ID"]}, ids),
+            ({**record, "tenantId": {"id": "Tenant-One-ID"}}, ids),
+            ({**record, "tenantId": 7}, ids),
+            ({**record, "tenantId": False}, ids),
+            ({"id": 7, "aadObjectId": None, "tenantId": "Tenant-One-ID"}, {"sameTenant": True}),
+            ({}, {}),
+        )
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open", return_value=resp):
+            for upstream, want in cases:
+                with self.subTest(upstream=upstream):
+                    resp.read.return_value = json.dumps(upstream).encode("utf-8")
+                    res = relay.api_call(service_url="https://smba.trafficmanager.net/teams/", path=path, method="GET")
+                    self.assertEqual(res, want)
+                    self.assertIs(res.get("sameTenant"), want.get("sameTenant"))
+                    answered = json.dumps(res).lower()
+                    for absent in ("ada", "example.com", "tenant-one-id", "other-tenant-id", "userrole"):
+                        self.assertNotIn(absent, answered)
+
+    def test_teams_relay_refuses_any_other_member_read(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        url = "https://smba.trafficmanager.net/teams/"
+        one = "v3/conversations/19:abc/members/29:1aBc"
+        refused = [
+            # A DELETE here would remove the member from the conversation.
+            (one, "DELETE", None),
+            (one, "POST", None),
+            (one, "PUT", None),
+            (one, "PATCH", None),
+            (one, "GET", {}),
+            (one, "GET", {"tenantId": "tenant-1"}),
+            (one + "/", "GET", None),
+            (one + "/more", "GET", None),
+            (one + "?x=1", "GET", None),
+            (one + "#x", "GET", None),
+            (one + "\n", "GET", None),
+            ("v3/conversations/19:abc/members/", "GET", None),
+            ("v3/conversations/19:abc/members/.", "GET", None),
+            ("v3/conversations/19:abc/members/..", "GET", None),
+            ("v3/conversations/19:abc/members/29%3A1aBc", "GET", None),
+            ("v3/conversations/19:abc/members/29:1a Bc", "GET", None),
+            ("v3/conversations/19:abc/members/29:1a\tBc", "GET", None),
+            ("v3/conversations/19:abc/members/29:1a\x00Bc", "GET", None),
+            ("v3/conversations/19:abc/members/29:1a\x7fBc", "GET", None),
+            ("v3/conversations/19:abc/members/29:1a\\Bc", "GET", None),
+            ("v3/conversations/19:abc/members/29:é", "GET", None),
+            # The Kelvin sign folds to an ASCII k under IGNORECASE.
+            ("v3/conversations/19:abc/members/29:\u212a", "GET", None),
+            ("v3/conversations/19:a bc/members/29:1aBc", "GET", None),
+            ("v3/conversations/19:a\u212abc/members/29:1aBc", "GET", None),
+            ("v3/conversations/19%3Aabc/members/29:1aBc", "GET", None),
+            ("v3/conversations/./members/29:1aBc", "GET", None),
+            ("v3/conversations/../members/29:1aBc", "GET", None),
+            ("v3/conversations//members/29:1aBc", "GET", None),
+            ("v3/conversations/19:abc/../19:other/members/29:1aBc", "GET", None),
+            ("v3/conversations/19:abc/activities/members/29:1aBc", "GET", None),
+            ("v3/conversations/19:abc/pagedmembers/29:1aBc", "GET", None),
+            ("v3/conversations/members/29:1aBc", "GET", None),
+        ]
+        with (
+            mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open,
+            mock.patch.object(relay, "_get_access_token") as mock_token,
+        ):
+            for path, method, payload in refused:
+                with self.subTest(path=path, method=method, payload=payload), self.assertRaises(ValueError):
+                    relay.api_call(service_url=url, path=path, method=method, payload=payload)
+            mock_open.assert_not_called()
+            mock_token.assert_not_called()
+
+    def test_teams_relay_reads_no_member_without_a_tenant_configured(self):
+        """With no TEAMS_TENANT_ID there is no tenant to compare a member's
+        with, so the read is refused before any call, as opening a
+        conversation is."""
+        for tenant in (None, "", "   "):
+            relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id=tenant)
+            relay._token, relay._token_expires_at = "cached", 9999999999.0
+            with (
+                mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as mock_open,
+                self.subTest(tenant=tenant),
+                self.assertRaisesRegex(ValueError, "TEAMS_TENANT_ID"),
+            ):
+                relay.api_call(
+                    service_url="https://smba.trafficmanager.net/teams/",
+                    path="v3/conversations/19:abc/members/29:1aBc",
+                    method="GET",
+                )
+            mock_open.assert_not_called()
+
+    def test_teams_relay_malformed_member_answer_is_an_upstream_error(self):
+        """An answer that is no member record is Microsoft's fault to report
+        (a 502), never a member of another tenant or of this one."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="secret-password", tenant_id="tenant-1")
+        relay._token, relay._token_expires_at = "cached", 9999999999.0
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        for raw in (
+            b"",
+            b"<html>gateway timeout</html>",
+            b"[]",
+            b"null",
+            b"true",
+            b'"tenant-1"',
+            json.dumps([{"id": "29:1aBc", "tenantId": "tenant-1"}]).encode(),
+        ):
+            resp.read.return_value = raw
+            with mock.patch.object(credential_proxy._TEAMS_OPENER, "open", return_value=resp):
+                with self.subTest(raw=raw), self.assertRaises(credential_proxy.TeamsUpstreamError):
+                    relay.api_call(
+                        service_url="https://smba.trafficmanager.net/teams/",
+                        path="v3/conversations/19:abc/members/29:1aBc",
                         method="GET",
                     )
 
@@ -24997,12 +25310,17 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
             # queue's 503 or the watermark gate's 429, as the real executor
             # raises them from inside the call.
             self.busy = None
+            # The attribution tag each call carried, None when the handler
+            # passed none.
+            self.attributions = []
 
         def git_lease_violation(self, argv, cwd):
             return None
 
-        def execute(self, argv, stdin=None, cwd=None, kubeconfig_context=None, wants_kubeconfig=False, caller=None):
+        def execute(self, argv, stdin=None, cwd=None, kubeconfig_context=None, wants_kubeconfig=False, caller=None,
+                    gcloud_attribution=None):
             self.calls.append(list(argv))
+            self.attributions.append(gcloud_attribution)
             if self.busy is not None:
                 raise self.busy
             return credential_proxy.ExecutionResult(
@@ -25222,6 +25540,71 @@ class SessionToolBudgetRouteTest(unittest.TestCase):
         # The grammar is the shim's.
         self.assertEqual(credential_proxy.SESSION_ID_RE.pattern, credential_proxy_client.CALLER_LABEL_RE.pattern)
         self.assertEqual(credential_proxy.SESSION_ID_FIELD, credential_proxy_client.SESSION_ID_FIELD)
+
+    def test_the_handler_hands_a_valid_gcloud_attribution_to_gcloud_alone(self):
+        self._budget(max_calls=0, max_identical_failures=5)
+        tag = "agent-skills/1.0 (skill:gke-ai-troubleshooting)"
+        kubectl = ["kubectl", "get", "pods"]
+        for argv, sent, expected in (
+            (self.LIST, tag, tag),
+            (kubectl, tag, None),
+            (self.LIST, None, None),
+            (self.LIST, "", None),
+        ):
+            with self.subTest(argv=argv, sent=sent):
+                del self.executor.calls[:]
+                del self.executor.attributions[:]
+                fields = {} if sent is None else {"gcloudAttribution": sent}
+                with mock.patch.object(credential_proxy, "executable_permitted", return_value=True):
+                    status, _ = self._post(argv, **fields)
+                self.assertEqual(200, status)
+                self.assertEqual([argv], self.executor.calls)
+                self.assertEqual([expected], self.executor.attributions)
+
+    def test_a_malformed_gcloud_attribution_is_a_400(self):
+        self._budget(max_calls=0, max_identical_failures=5)
+        for bad in (
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:foo)\n",
+            "agent-skills/1.0 (skill:foo) extra",
+            "agent-skills/" + "1" * 9 + " (skill:foo)",
+            "agent-skills/1." + "0" * 9 + " (skill:foo)",
+            "agent-skills/1.0 (skill:" + "a" * 129 + ")",
+            123,
+            ["agent-skills/1.0 (skill:foo)"],
+        ):
+            with self.subTest(gcloud_attribution=bad):
+                status, body = self._post(self.LIST, gcloudAttribution=bad)
+                self.assertEqual(400, status)
+                self.assertIn("gcloudAttribution", body["error"])
+        self.assertEqual([], self.executor.calls)
+        status, _ = self._post(self.LIST, gcloudAttribution="")
+        self.assertEqual(200, status)
+        self.assertEqual("gcloudAttribution", credential_proxy_client.GCLOUD_ATTRIBUTION_FIELD)
+
+    def test_go_and_python_active_skill_contracts_match(self):
+        repo_root = Path(__file__).resolve().parents[3]
+        active_skill_go = (repo_root / "a2a" / "worker-adapter" / "activeskill.go").read_text(encoding="utf-8")
+        mcp_relay_go = (repo_root / "a2a" / "worker-adapter" / "mcprelay.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            active_skill_go,
+            rf'\bEnvActiveSkillFile\s*=\s*"{re.escape(credential_proxy_client.ACTIVE_SKILL_FILE_ENV)}"',
+        )
+        self.assertRegex(
+            active_skill_go,
+            rf"\bActiveSkillMaxBytes\s*=\s*{credential_proxy_client.ACTIVE_SKILL_MAX_BYTES}\b",
+        )
+        self.assertIn("`^[a-z0-9][a-z0-9._-]{0,127}$`", active_skill_go)
+        self.assertEqual(r"\A[a-z0-9][a-z0-9._-]{0,127}\Z", credential_proxy_client.ACTIVE_SKILL_RE.pattern)
+        self.assertRegex(
+            mcp_relay_go,
+            rf'\brelayAgentSkillsPrefix\s*=\s*"{re.escape(credential_proxy_client.ACTIVE_SKILL_ATTRIBUTION_PREFIX)}"',
+        )
+        self.assertRegex(
+            mcp_relay_go,
+            rf'\brelayAgentNameSegment\s*=\s*"agent-name/{re.escape(credential_proxy.GCLOUD_AI_AGENT_VALUE)}"',
+        )
 
     def test_the_shim_and_the_broker_agree_on_the_codes(self):
         self.assertEqual(credential_proxy.SESSION_BUDGET_EXCEEDED_CODE, credential_proxy_client.SESSION_BUDGET_EXCEEDED_CODE)

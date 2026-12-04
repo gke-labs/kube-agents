@@ -17,7 +17,9 @@ repetition's final report under its grading line (`rep N report:`), the
 collector keeps it as `reps[].excerpt`, and the Brief and the run page show
 it beside the grader's reason (builds graded before 2026-09-15 carry none).
 In the same way, a `rep N timing:` line under each grading line carries the
-repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show,
+repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show
+(an `llm_s` the line can also carry, the seconds the model calls of the run's opening
+turn and workers took per `bench/kube_agents_bench/model_time.py`, is not collected),
 and a `rep N shape:` line the shape of the reply it delivered, from which the Nightly
 page shows how many repetitions opened on the answer, the apologies and the answer's
 median length ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md) defines them).
@@ -1873,8 +1875,10 @@ run passes with is said the other way round: the verifier lists those in
 `LEASE_SILENT_FINDINGS` (today `gke/host-otel-scope`, a host cluster that serves
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
-check on such a cluster, while a presubmit run still passes the lease; and
-`iam/compute-sweeper/missing`, which fails only the Compute plant sweep),
+check on such a cluster, while a presubmit run still passes the lease;
+`iam/compute-sweeper/missing`, which fails only the Compute plant sweep; and
+`iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
+lacks the one permission only a nightly-only case exercises),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

@@ -19,6 +19,7 @@ import socket
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,7 @@ TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
+REPORT_RUN = CASES["a report run alone"]
 
 AUDIT = "compliance-audit"
 OTHER_AUDIT = "obtainability-audit"
@@ -536,7 +538,9 @@ class RefusalTest(RoutesTestCase):
                     self.assert_refused(self.request(method, path), code="CALLER_ROLE_FORBIDDEN")
 
     def test_a_principal_with_no_role_is_refused(self):
-        # The role table admits it (a Unix-socket broker); these routes don't.
+        # The role table admits it behind a broker that authenticates nobody (a
+        # Unix-socket broker); these routes don't.
+        self.authenticator.authenticates = False
         self.authenticator.principal = credential_proxy.Principal(workload="unauthenticated")
         for method, path in READS + WRITES:
             with self.subTest(method=method, path=path):
@@ -1670,6 +1674,256 @@ class RunStartRouteTest(RoutesTestCase):
         self.assertEqual(listener["RUN_START_PREFIX"], cp.REPORT_RUN_START_PREFIX)
         self.assertEqual(f"{listener['RUN_START_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_RUN_START)
 
+
+class DeclaredRouteTest(RoutesTestCase):
+    """A run's declared-intent record (#7950): written only by a task whose credential names that run."""
+
+    RUN_TASK = "task-0123456789abcdef0123456789abcdef"
+    DECLARED = f"{STREAM}/runs/declared-{RUN_TASK}"
+
+    def setUp(self):
+        super().setUp()
+        # The report-run fixture is a read-tier cluster task's credential.
+        self.set_gate("read")
+
+    def test_the_named_runs_task_writes_its_record_unstamped_and_reads_it(self):
+        self.assertEqual({"task": self.RUN_TASK, "stream": AUDIT}, REPORT_RUN["claims"]["report_run"])
+        self.assert_relayed("PUT", self.DECLARED, self.request("PUT", self.DECLARED, token=REPORT_RUN["token"]), BODY)
+        self.assertEqual([], self.store.seen[-1]["writer"])
+        self.assert_relayed("GET", self.DECLARED, self.request("GET", self.DECLARED, token=REPORT_RUN["token"]))
+
+    def test_the_store_profile_list_is_not_asked(self):
+        # The report run is the authority: listing the searching task's
+        # profile would let all its tasks read every stream.
+        CredentialProxyHandler.report_profiles = frozenset()
+        self.assert_relayed("PUT", self.DECLARED, self.request("PUT", self.DECLARED, token=REPORT_RUN["token"]), BODY)
+
+    def test_the_named_runs_task_writes_nothing_else(self):
+        # No findings: no ring entry, no latest, no run-start record.
+        for method, path, rule in (
+            ("PUT", f"{STREAM}/runs/{RUN}", credential_proxy.RULE_REPORT_NO_TRIGGER),
+            ("PUT", f"{STREAM}/latest", credential_proxy.RULE_REPORT_NO_TRIGGER),
+            ("DELETE", f"{STREAM}/latest", credential_proxy.RULE_REPORT_NO_TRIGGER),
+            ("PUT", f"{STREAM}/runs/started-task-1", credential_proxy.RULE_REPORT_NO_TRIGGER),
+            ("PUT", f"{STREAM}/runs/started-{self.RUN_TASK}", credential_proxy.RULE_REPORT_NO_TRIGGER),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_refused(self.request(method, path, token=REPORT_RUN["token"]), rule)
+
+    def test_another_runs_or_streams_record_is_refused(self):
+        for path, rule in (
+            (f"{STREAM}/runs/declared-task-1", credential_proxy.RULE_REPORT_DECLARED_RUN),
+            (f"{STREAM}/runs/declared-task-0123456789abcdef0123456789abcdee", credential_proxy.RULE_REPORT_DECLARED_RUN),
+            (f"{STREAM}/runs/declared-{self.RUN_TASK}x", credential_proxy.RULE_REPORT_DECLARED_RUN),
+            (f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_DECLARED_STREAM),
+            (f"/v1/audit-reports/{AUDIT}-shadow/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_DECLARED_STREAM),
+        ):
+            with self.subTest(path=path):
+                self.assert_refused(self.request("PUT", path, token=REPORT_RUN["token"]), rule)
+
+    def test_another_repository_key_is_refused(self):
+        for key in ("acme%2Fterraform", "no_forge%2Flocal", "Acme%2Fgitops"):
+            with self.subTest(key=key):
+                path = f"/v1/audit-reports/{AUDIT}/{key}/runs/declared-{self.RUN_TASK}"
+                self.assert_refused(
+                    self.request("PUT", path, token=REPORT_RUN["token"]), credential_proxy.RULE_REPORT_REPOSITORY_KEY
+                )
+
+    def test_no_credential_without_a_report_run_writes_one(self):
+        # The run itself (its report credential and trigger), a cluster task
+        # under a schedule's trigger, and a task with neither: none names a
+        # report run, so none writes the record, though each may read it.
+        own = f"{STREAM}/runs/declared-task-1"
+        for tier, case in (("unattended", REPORT), ("read", TARGETED_SCHEDULE), ("read", VALID)):
+            with self.subTest(case=case["name"]):
+                self.set_gate(tier)
+                self.store.seen.clear()
+                self.assert_refused(self.request("PUT", own, token=case["token"]), credential_proxy.RULE_REPORT_DECLARED_NO_RUN)
+        self.set_gate("unattended")
+        self.assert_relayed("GET", own, self.request("GET", own, token=REPORT["token"]))
+
+    def test_the_shell_and_the_a2a_reader_write_none(self):
+        self.authenticator.principal = self.shell
+        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_DECLARED_ROLE)
+        self.assert_relayed("GET", self.DECLARED, self.request("GET", self.DECLARED))
+        self.store.seen.clear()
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_DECLARED_ROLE)
+        self.assert_refused(self.request("GET", self.DECLARED), credential_proxy.RULE_REPORT_A2A_REPORTS_ROUTE)
+
+    def test_a_profile_caller_with_no_credential_writes_none(self):
+        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_NO_TASK)
+
+    def test_every_other_shape_of_the_name_is_no_route(self):
+        self.authenticator.principal = self.shell
+        for method, path in (
+            ("DELETE", self.DECLARED),
+            ("GET", f"{self.DECLARED}/latest"),
+            ("PUT", f"{STREAM}/declared-{self.RUN_TASK}"),
+            ("GET", f"{STREAM}/runs/declared-Task-1"),
+            ("PUT", f"{STREAM}/runs/declared-"),
+            ("PUT", f"{STREAM}/runs/declared-{'a' * 64}"),
+            ("PUT", f"{STREAM}/runs/declared-task-1.json"),
+            ("GET", f"{STREAM}/runs/declared-task%2D1"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_refused(self.request(method, path), status=404)
+
+    def test_the_rule_stands_on_its_own(self):
+        cp = credential_proxy
+        run = task_credential.TaskReportRun(self.RUN_TASK, AUDIT)
+        task = types.SimpleNamespace(report_run=run)
+        name = f"declared-{self.RUN_TASK}"
+        self.assertIsNone(cp.report_declared_permitted(cp.CALLER_ROLE_PROFILE, task, AUDIT, GITOPS_KEY, name, GITOPS_KEY))
+        # An install with no forge writes under the no-forge key alone.
+        self.assertIsNone(cp.report_declared_permitted(cp.CALLER_ROLE_PROFILE, task, AUDIT, cp.REPORT_NO_FORGE_STORE_KEY, name, None))
+        for args, rule in (
+            ((cp.CALLER_ROLE_SHELL, task, AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_DECLARED_ROLE),
+            ((cp.CALLER_ROLE_PROFILE, None, AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_NO_TASK),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=None), AUDIT, GITOPS_KEY, name, GITOPS_KEY),
+             cp.RULE_REPORT_DECLARED_NO_RUN),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=types.SimpleNamespace(task=self.RUN_TASK, stream=None)),
+              AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_DECLARED_STREAM),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=types.SimpleNamespace(task="", stream=AUDIT)),
+              AUDIT, GITOPS_KEY, "declared-", GITOPS_KEY), cp.RULE_REPORT_DECLARED_RUN),
+            ((cp.CALLER_ROLE_PROFILE, task, AUDIT, GITOPS_KEY, name, None), cp.RULE_REPORT_REPOSITORY_KEY),
+            ((cp.CALLER_ROLE_PROFILE, task, AUDIT, None, name, GITOPS_KEY), cp.RULE_REPORT_REPOSITORY_KEY),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(rule, cp.report_declared_permitted(*args))
+
+    def test_the_route_kind_and_the_listeners_name(self):
+        cp = credential_proxy
+        self.assertEqual(cp.REPORT_ROUTE_DECLARED, cp.report_route_kind(self.DECLARED))
+        self.assertNotIn(cp.REPORT_ROUTE_DECLARED, cp.REPORT_A2A_READ_ROUTES)
+        tree = ast.parse(LISTENER_PATH.read_text(encoding="utf-8"))
+        listener = {
+            target.id: node.value.value
+            for node in tree.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        self.assertEqual(listener["DECLARED_PREFIX"], cp.REPORT_DECLARED_PREFIX)
+        self.assertEqual(f"{listener['DECLARED_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_DECLARED)
+
+
+
+class RunRecordRouteTest(RoutesTestCase):
+    """A run's state record (#5619): `runs/state-<run>`, written by the run's own task or as the shell's seed.
+
+    ReportRecordRouteTest runs every test here for the report record.
+    """
+
+    PREFIX = credential_proxy.REPORT_STATE_PREFIX
+    ROUTE = credential_proxy.REPORT_ROUTE_STATE
+
+    def path(self, run: str, stream: str = STREAM) -> str:
+        return f"{stream}/runs/{self.PREFIX}{run}"
+
+    def test_the_matching_schedule_writes_and_reads_its_own_record_unstamped(self):
+        own = self.path("task-1")
+        self.assert_relayed("PUT", own, self.request("PUT", own, token=REPORT["token"]), BODY)
+        self.assertEqual([], self.store.seen[-1]["writer"])
+        self.assert_relayed("GET", own, self.request("GET", own, token=REPORT["token"]))
+
+    def test_a_profile_task_writes_only_its_own_runs_record(self):
+        self.assertEqual("task-1", REPORT["claims"]["task"])
+        for other in ("task-2", "task-10", credential_proxy.REPORT_SEED_RUN):
+            with self.subTest(run=other):
+                self.assert_refused(
+                    self.request("PUT", self.path(other), token=REPORT["token"]), credential_proxy.RULE_REPORT_RUN_RECORD
+                )
+        # Reading another run's record, or the seed, stays a read.
+        self.store.seen.clear()
+        for other in ("task-2", credential_proxy.REPORT_SEED_RUN):
+            self.assert_relayed("GET", self.path(other), self.request("GET", self.path(other), token=REPORT["token"]))
+
+    def test_the_shell_writes_only_the_seed(self):
+        self.authenticator.principal = self.shell
+        seed = self.path(credential_proxy.REPORT_SEED_RUN)
+        self.assert_relayed("PUT", seed, self.request("PUT", seed, headers={"X-Report-Writer": "shell"}), BODY)
+        self.assertEqual([], self.store.seen[-1]["writer"])
+        self.store.seen.clear()
+        for run in ("task-1", "seeds", "local-0a1b2c3d4e5f"):
+            with self.subTest(run=run):
+                self.assert_refused(self.request("PUT", self.path(run)), credential_proxy.RULE_REPORT_RUN_RECORD)
+
+    def test_another_streams_record_is_refused_by_the_stream_rule(self):
+        path = self.path("task-1", stream=f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}")
+        self.assert_refused(self.request("PUT", path, token=REPORT["token"]), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+
+    def test_another_repository_key_is_refused_by_the_key_rule(self):
+        for key in ("acme%2Fterraform", "no_forge%2Flocal", "Acme%2Fgitops"):
+            with self.subTest(key=key):
+                path = self.path("task-1", stream=f"/v1/audit-reports/{AUDIT}/{key}")
+                self.assert_refused(self.request("PUT", path, token=REPORT["token"]), credential_proxy.RULE_REPORT_REPOSITORY_KEY)
+
+    def test_a_task_with_no_trigger_writes_no_record(self):
+        # An on-demand or scoped run has no schedule trigger, so it writes none.
+        self.set_gate("read")
+        self.assert_refused(self.request("PUT", self.path("task-1"), token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+
+    def test_the_a2a_report_reader_neither_reads_nor_writes_a_record(self):
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        path = self.path("task-1")
+        self.assert_refused(self.request("GET", path), credential_proxy.RULE_REPORT_A2A_REPORTS_ROUTE)
+        self.assert_refused(self.request("PUT", path), credential_proxy.RULE_REPORT_A2A_REPORTS_WRITE)
+
+    def test_every_other_route_refuses_the_name(self):
+        self.authenticator.principal = self.shell
+        for method, path in (
+            ("DELETE", self.path("seed")),
+            ("PUT", f"{STREAM}/{self.PREFIX}seed"),
+            ("GET", self.path("Seed")),
+            ("PUT", self.path("")),
+            ("PUT", self.path("a" * 64)),
+            ("PUT", self.path("seed.json")),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_refused(self.request(method, path), status=404)
+
+    def test_the_rule_alone(self):
+        cp = credential_proxy
+        task = types.SimpleNamespace(task="task-1")
+        for args, rule in (
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-1"), None),
+            ((cp.CALLER_ROLE_PROFILE, task, self.ROUTE, f"{self.PREFIX}task-2"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(task="seed"), self.ROUTE, f"{self.PREFIX}seed"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}seed"), None),
+            ((cp.CALLER_ROLE_SHELL, None, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_A2A_REPORTS, task, self.ROUTE, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+            ((cp.CALLER_ROLE_PROFILE, task, cp.REPORT_ROUTE_RUN, f"{self.PREFIX}task-1"), cp.RULE_REPORT_RUN_RECORD),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(rule, cp.report_run_record_permitted(*args))
+
+    def test_the_route_kind_and_the_listeners_name(self):
+        cp = credential_proxy
+        self.assertEqual(self.ROUTE, cp.report_route_kind(self.path("task-1")))
+        self.assertNotIn(self.ROUTE, cp.REPORT_A2A_READ_ROUTES)
+        tree = ast.parse(LISTENER_PATH.read_text(encoding="utf-8"))
+        listener = {
+            target.id: node.value.value
+            for node in tree.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+            for target in node.targets if isinstance(target, ast.Name)
+        }
+        name = {cp.REPORT_ROUTE_STATE: "STATE_PREFIX", cp.REPORT_ROUTE_REPORT: "REPORT_RECORD_PREFIX"}[self.ROUTE]
+        self.assertEqual(listener[name], self.PREFIX)
+        pattern = {cp.REPORT_ROUTE_STATE: cp._REPORT_STATE, cp.REPORT_ROUTE_REPORT: cp._REPORT_REPORT}[self.ROUTE]
+        self.assertEqual(f"{listener[name]}{listener['_RUN_ID']}", pattern)
+
+
+class ReportRecordRouteTest(RunRecordRouteTest):
+    """A run's report record (#5619): `runs/report-<run>`, under the state record's rules."""
+
+    PREFIX = credential_proxy.REPORT_REPORT_PREFIX
+    ROUTE = credential_proxy.REPORT_ROUTE_REPORT
 
 if __name__ == "__main__":
     unittest.main()

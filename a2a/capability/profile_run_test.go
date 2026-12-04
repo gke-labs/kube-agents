@@ -42,7 +42,7 @@ func TestPermitsProfile(t *testing.T) {
 		{"a tier whose set lacks profile.run", Entry{Tier: TierPlatform, Scope: profileGrantScope, Delegate: podA, Profile: "tse"}, "tse", TierPlatform, targetInScope, "does not permit the verb"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := PermitsProfile(tc.e, tc.profile, tc.tier, tc.target, nil, RunClaims{})
+			_, err := PermitsProfile(tc.e, tc.profile, tc.tier, tc.target, nil, RunClaims{})
 			if tc.refuse == "" {
 				if err != nil {
 					t.Fatalf("refused: %v", err)

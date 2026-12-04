@@ -204,16 +204,30 @@ def _headline(text: Any) -> str:
     return _presenter._clip(_line(_presenter._plain(str(text or ""))), _presenter.HEADLINE_MAX)
 
 
+def _button_text(text: Any) -> str:
+    """``text`` without its Unicode format characters (category Cf: zero-width marks,
+    bidirectional controls, the tag block), as ``chatmsg.ButtonText``. A button shows what
+    a click sends, and the validator refuses a label or reply that holds one."""
+    return "".join(c for c in str(text or "") if unicodedata.category(c) != FORMAT_CATEGORY)
+
+
+#: A run of spaces or tabs, which a removed format character can leave doubled.
+_HORIZONTAL_RUN = re.compile(r"[ \t]{2,}")
+
+
 def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool = False) -> dict | None:
     """One choice, or None when it cannot be one: empty, too long to reply, or a command word.
 
     ``next_step`` marks it ``next``: a finished answer's optional follow-up, which a typed
     reply never answers.
     """
-    text = _presenter._clip(_line(label), _presenter.BUTTON_TEXT_MAX)
+    text = _presenter._clip(_line(_button_text(label)), _presenter.BUTTON_TEXT_MAX)
     if not text:
         return None
-    reply = str(reply or "")
+    # The label's whitespace is collapsed (_line), so the reply's is too, line by line:
+    # a format character removed from between two spaces leaves them doubled in both,
+    # and the reply must still contain the label.
+    reply = _HORIZONTAL_RUN.sub(" ", _button_text(reply))
     if reply and (text not in reply or len(reply) > REPLY_MAX):
         return None
     if command_word(text) or (reply and command_word(reply)):
@@ -258,7 +272,7 @@ def _links(pairs: Iterable[Any], primary_first: bool = False) -> list[dict]:
     """
     out = []
     # The check reads the label as sent, clipped, since that is what the validator reads.
-    sent = ((_presenter._clip(_line(label), _presenter.BUTTON_TEXT_MAX), url) for label, url in _presenter._link_pairs(pairs))
+    sent = ((_presenter._clip(_line(_button_text(label)), _presenter.BUTTON_TEXT_MAX), url) for label, url in _presenter._link_pairs(pairs))
     kept = [(text, url) for text, url in sent if not _label_misnames_host(text, url)]
     for text, url in kept[:LINKS_MAX]:
         link: dict = {"text": text, "url": url}
@@ -536,20 +550,20 @@ def _evidence(url: str, number: str, line: str) -> str:
     return _presenter._clip(_line(shortened), _moments.EVIDENCE_MAX)
 
 
-def pr_message(url: str, repo: str, number: str, line: str) -> dict:
+def pr_message(url: str, repo: str, number: str, line: str, state: str = "") -> dict:
     """:func:`slack_moments.pr_opened`'s card: the headline, the worker's line, Open PR (Open MR) primary."""
-    headline_format, _, _, open_label, files_path = _pr_layout(url)
+    _, _, _, open_label, files_path = _pr_layout(url)
     return message(
-        headline=headline_format.format(number=number, repo=repo),
+        headline=_moments.pr_headline(url, repo, number, state=state),
         note=_evidence(url, number, line),
         tone=TONE_SUCCESS,
         links=_links([(open_label, url), (_moments.FILES_CHANGED, url + files_path)], primary_first=True),
     )
 
 
-def pr_text(url: str, repo: str, number: str, line: str) -> str:
+def pr_text(url: str, repo: str, number: str, line: str, state: str = "") -> str:
     """The PR card's fallback: the headline, the worker's line, the url."""
-    headline = _pr_layout(url)[0].format(number=number, repo=repo)
+    headline = _moments.pr_headline(url, repo, number, state=state)
     return "\n".join(part for part in (headline, line.strip(), url) if part)
 
 

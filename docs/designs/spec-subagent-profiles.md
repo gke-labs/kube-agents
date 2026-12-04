@@ -138,7 +138,7 @@ spec:
     image: <registry>/kube-agents/agent-worker:2026.08 # headless-contract runner + adapter
     model: model-default # via LiteLLM, as today
     maxTurns: 250
-    # type: claude-code # optional; absent is claude-code
+    # type: core-agent # optional; absent is core-agent
   tools: # each mounted read-only at /opt/tools/<name>, bin/ on PATH
     - name: helm
       image: <registry>/kube-agents/tools-helm:3.17 # /files/bin/helm
@@ -165,7 +165,7 @@ spec:
 | `persona.image`                         | OCI artifact holding the persona (the neutral layout of #3656: `persona.yaml`, `instructions.md`, `skills/`, `mcp.yaml`) under the image's `/files` directory, mounted read-only at `/persona`. Image volume (with `subPath: files`), the `AgentPlugin` mechanism, including its fallback: where image volumes are unavailable (GKE Autopilot, Kubernetes below 1.35) an init container copies `/files` into an emptyDir, so the image must also ship `/bin/sh`. One image works in both modes. Rendered by `k8s-operator/internal/profilepod`. (Decided 8/24: OCI-only, no `configMapRef` variant.) |
 | `harness.image`                         | The worker image: a harness speaking the headless CLI contract, wrapped by the bus adapter (below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `harness.model`, `maxTurns`             | Model routing and the turn budget, as in profile config today.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `harness.type`                          | Optional: the harness the worker image runs, passed to the worker as `A2A_HARNESS` only when set. Absent is `claude-code`, the only value accepted today. Pod configuration only: not on the card, and no bus subject or permission depends on it. A type the operator doesn't render refuses the profile (`IdentityReady` False, `HarnessNotSupported`).                                                                                                                                                                                                                                            |
+| `harness.type`                          | Optional: the harness the worker image runs, passed to the worker as `A2A_HARNESS` only when set. Absent is `core-agent`, the harness the worker image carries; `claude-code` is still accepted so an existing profile validates, and the operator refuses it with a condition. Pod configuration only: not on the card, and no bus subject or permission depends on it. A type the operator doesn't render refuses the profile (`IdentityReady` False, `HarnessNotSupported`).                                                                                                                      |
 | `tools`                                 | Optional list of `{name, image, imagePullPolicy}` (name at most 24 characters): OCI images of command-line tools, each with its payload under `/files` mounted read-only at `/opt/tools/<name>` (same mechanism and fallback as `persona.image`), and `/opt/tools/<name>/bin` put on `PATH` in list order, so one tools image serves every harness. A tools image holds no credentials; a tool that needs them gets them from the broker, per task. Rendered by `k8s-operator/internal/profilepod`.                                                                                                  |
 | `bus.publishTopics` / `subscribeTopics` | Topic grants beyond the task subjects every executor gets. The operator renders these into the auth callout's identity-to-permissions map; the deny-by-default posture is the deployment spec's.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `identity.serviceAccountName`           | The KSA the pod runs as. Optional. Absent means the operator creates a KSA with **zero** RBAC bindings, which is the default posture - the token exists to authenticate to NATS, not to talk to the API server.                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -190,7 +190,7 @@ above and the platform worked profile below are design sketches from before the 
 
 ## How a profile becomes a pod
 
-**Amended 10/22 (#3655, #3660):** profile pods and their ServiceAccounts run in their own namespace, `<agent-ns>-profiles`, not the CR's, so profile work never takes a session slot. The chart creates it, and the operator renders its pod quota (the warm workers, a surge pod per warm pool, and `spec.harness.tuning.profiles.ceiling` for Jobs) and a fence that lets its pods reach DNS, the bus, LiteLLM and the credential broker's credentialed port only. The rest of this section describes the Job-per-task path and changes with the dispatcher PRs, as #3660's "Changes to companion specs" lists.
+**Amended 10/22 (#3655, #3660):** profile pods and their ServiceAccounts run in their own namespace, `<agent-ns>-profiles`, not the CR's, so profile work never takes a session slot. The chart creates it, and the operator renders its pod quota (the warm workers, a surge pod per warm pool, and `spec.harness.tuning.profiles.ceiling` for Jobs) and a fence that lets its pods reach DNS, the bus, LiteLLM and the credential broker's credentialed port only (and `<agent>-kube-proxy`'s port once that proxy admits profile workers). The rest of this section describes the Job-per-task path and changes with the dispatcher PRs, as #3660's "Changes to companion specs" lists.
 
 **Submission is a message, not an API call.** An orchestrator delegates by publishing a
 `kind: message` envelope to `a2a.tasks.{profile}.{taskId}.in` - the profile is the
@@ -286,7 +286,10 @@ minted it under, and because a mixed-version install has to relax both halves to
 or the gateway mints nothing while the executor insists on a capability. A profile pod
 also needs `A2A_POD_NAME` from the downward API and `A2A_PROFILE_EXECUTOR=true`, which
 tells the adapter it is a profile pod rather than a session pod that lost its session
-name. Everything else -
+name. A session pod with the cluster view also gets `CREDENTIAL_PROXY_SESSION_TOKEN_FILE`, naming a file on a
+memory-backed emptyDir the spawner mounts at `/var/run/kube-agents/task-token`, where the worker
+writes a turn's own credential for that turn only (#5624; `spec-a2a-payloads.md`, "Session turn
+credential"). Everything else -
 prompt, correlation, context - is in the task message, which the adapter fetches by the
 stream sequence `A2A_ORIGIN_SEQ` names rather than by scanning the subject. The spawner
 knows that sequence because it publishes the submission before it spawns the pod, and the
@@ -362,13 +365,16 @@ What the operator renders per profile, as built (amended 10/6):
   first PR adds the task connection, and the pod connection keeps its profile-wide task
   reach. The worker PR moves the worker onto the task connection and removes that reach, and
   it has to land before #3659's tiers stronger than Read go live.
-- Proxy confinement (#3889). A worker's `kubectl` and `gcloud` are the credential-proxy
-  shim, and they reach the shared broker, not a proxy in the worker's pod (one there could
+- Proxy confinement (#3889). A worker's `gcloud` is the credential-proxy shim, and so is
+  its `kubectl` until the operator routes it through `<agent>-kube-proxy`. The shim reaches
+  the shared broker, not a proxy in the worker's pod (one there could
   ask the metadata server for the broker's Workload Identity token). `worker-adapter` also
   carries a loopback proxy that sends `kubectl` to `<agent>-kube-proxy`; it holds no
   upstream credential, and it starts only when the worker pod has `KUBE_PROXY_URL`, which
-  no install sets ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
-  The operator already renders `<agent>-kube-proxy`'s side of that path from the values
+  the operator sets once `<agent>-kube-proxy`'s side below is applied and rolled out, unless its
+  `A2A_PROFILE_KUBE_PROXY` is set to anything but `true`; `kubectl` then goes through that proxy and `gcloud`
+  stays on the broker ([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)).
+  The operator renders `<agent>-kube-proxy`'s side of that path from the values
   below: the audience, the identity map, the signing key and the max lifetime on its
   Deployment (the workers on neither of its own caller lists), the profile namespace on its
   fence, its pod read in the profile namespace and a copy of its CA bundle there. The broker gives the
@@ -479,7 +485,11 @@ What the operator renders per profile, as built (amended 10/6):
     the argv rebuilt from that parse (the command words, then each flag as one
     `--name=value` token, then positionals), and its executor reads the parse for the
     kubeconfig, isolation and `get-credentials`, never parsing the argv again. The shim honours no
-    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. Profile calls hold at most
+    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. The one exception is on a worker
+    routed through kube-proxy, whose stock `kubectl` reads `KUBECONFIG`: there a `get-credentials`
+    files its loopback kubeconfig where `KUBECONFIG` names it, if that path is directly in the
+    kubeconfig directory and isn't a symlink. The file names the cluster the broker chose and
+    carries no credential (#7965). Profile calls hold at most
     `CREDENTIAL_PROXY_PROFILE_SLOTS` (default 4) of the broker's command slots, clamped to the
     background share: profile work is background, which holds at most the admitted count less two,
     so on a pod that admits three or more, interactive work keeps two admissions ([`credential-broker-exec-tier.md`](credential-broker-exec-tier.md) §4.2).
@@ -547,15 +557,15 @@ chatter.
 
 **`artifact-update` carries the streams, as named artifacts.** Seven reserved names:
 
-| Artifact name | Content                                                                                   | Producer                                               | Default consumer                                                                              |
-| ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `result`      | The deliverable, chunked per A2A chunking rules                                           | harness output                                         | posted to the requester verbatim, as `kanban_complete`'s `result` field is today              |
-| `thinking`    | Thinking/reasoning deltas                                                                 | adapter, from the harness stream                       | debug views only                                                                              |
-| `activity`    | Tool-call trace: one entry per tool invocation                                            | adapter                                                | debug views; always in the audit replay                                                       |
-| `progress`    | Agent-authored milestones - the heartbeat-note replacement                                | an explicit progress tool exposed to the agent         | rendered to chat at zero model cost                                                           |
-| `delegate`    | A session's request to hand a task on: one data part (`lib.DelegateRequest`)              | adapter, from the harness's delegate tool              | the gateway, which mints the child or refuses; never rendered to chat                         |
-| `turn`        | One finished turn's answer on a task with more turns queued, chunked like `result`        | an executor that queues follow-ups (the hermes-bridge) | renderers post it as it completes; never the deliverable - the last turn's answer is `result` |
-| `notice`      | A post of its own, mid-task, optionally with a chat message (payload spec, Chat messages) | the executor                                           | the gateway, which posts it once                                                              |
+| Artifact name | Content                                                                                   | Producer                                               | Default consumer                                                                                                                            |
+| ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `result`      | The deliverable, chunked per A2A chunking rules                                           | harness output                                         | posted to the requester, laid out as a chat message where it has one (payload spec, Chat messages), with the step line left out of the text |
+| `thinking`    | Thinking/reasoning deltas                                                                 | adapter, from the harness stream                       | debug views only                                                                                                                            |
+| `activity`    | Tool-call trace: one entry per tool invocation                                            | adapter                                                | debug views; always in the audit replay                                                                                                     |
+| `progress`    | Agent-authored milestones - the heartbeat-note replacement                                | an explicit progress tool exposed to the agent         | rendered to chat at zero model cost                                                                                                         |
+| `delegate`    | A session's request to hand a task on: one data part (`lib.DelegateRequest`)              | adapter, from the harness's delegate tool              | the gateway, which mints the child or refuses; never rendered to chat                                                                       |
+| `turn`        | One finished turn's answer on a task with more turns queued, chunked like `result`        | an executor that queues follow-ups (the hermes-bridge) | renderers post it as it completes; never the deliverable - the last turn's answer is `result`                                               |
+| `notice`      | A post of its own, mid-task, optionally with a chat message (payload spec, Chat messages) | the executor                                           | the gateway, which posts it once                                                                                                            |
 
 This maps one-to-one onto what exists. Kanban heartbeat notes become `progress` updates:
 the gateway's notifier can render them into a rolling chat line without waking any model,
@@ -610,7 +620,8 @@ GC - replay is not tied to the pod's existence.
 
 **Stopped at a write refusal.** A profile task's adapter stops the harness at the first
 definitive write refusal the credential broker made, as the in-pod broker client recorded
-it, and never on a tool's output. The client appends a record to the task's
+it, or at the first write attempt the kubectl wrapper recorded on a worker routed through
+`<agent>-kube-proxy` (below), and never on a tool's output. The client appends a record to the task's
 `write-refusals` file (on the task token's tmpfs, named in `CREDENTIAL_PROXY_REFUSAL_FILE`)
 when the broker's 403 carries `write_refusal: true`;
 [the dispatch design](spec-profiles-dispatch.md) states which refusals those are. The
@@ -638,6 +649,12 @@ reached the proxy at all, so the reason says a change was attempted and not made
 writes are refused here, not that a server refused it. On a session pod the adapter counts
 only the wrapper's own rule, with a verb of one or two lowercase words, since the reason's
 verb is shown in chat and the record file is the harness's to write. A writable kube-proxy mode, or none, records nothing.
+A profile task's adapter counts the wrapper's rule too, beside the broker's two, and its
+reason then says the task stopped. The operator gives a worker pod `KUBE_PROXY_MODE` when it
+routes the worker's `kubectl` through `<agent>-kube-proxy`
+([the kube-proxy design](kube-proxy.md#11-deployment-topology-in-kube-agents)), so the wrapper
+records there and the rule stops a routed worker's task; an unrouted worker's `kubectl` is
+the broker's, under its two rules.
 
 **Evicted.** Node drains, spot preemptions, and GKE upgrades deliver `SIGTERM` with a
 grace period, and the adapter MUST trap it: flush the pending output buffer, publish

@@ -211,10 +211,12 @@ shorten it; a release URL fetched any other way, such as a wget loop, an `ADD` o
 fails it.
 
 `docker-build.yml` also retries whole steps: the buildx setup and each image build that fetches
-from the network run once more, after a pause, when the first attempt fails. The in-image gate
+from the network run once more, after a pause, when the first attempt fails. The buildx retry pulls the same builder
+image from Docker Hub, because the `mirror.gcr.io` throttle outlasts the pause;
+every other retry repeats its first attempt. The in-image gate
 check runs once, because its failure is a test verdict. A new `docker/setup-buildx-action` or
 `docker/build-push-action` step there takes the same id, pause and retry steps, or joins
-`_EXEMPT_STEPS` with a reason. `python3 -m unittest tests.test_docker_build_retry` checks the
+`_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
@@ -962,7 +964,12 @@ between the attempts, so the code was not the cause; the issue is where the occu
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.

@@ -137,9 +137,9 @@ const (
 	teamsCreateMembersKey       = "members"
 	teamsCreateMemberIDKey      = "id"
 	// teamsMembersSuffix ends Bot Framework's Get Conversation Paged
-	// Members, v3/conversations/<id>/pagedmembers: the one GET the
-	// passthrough relays. The broker writes the query and answers member
-	// ids only.
+	// Members, v3/conversations/<id>/pagedmembers: one of the two GETs the
+	// passthrough relays (teamsMemberSegment is the other's). The broker
+	// writes the query and answers member ids only.
 	teamsMembersSuffix = "/pagedmembers"
 	// The keys of the envelope a passthrough call posts to the broker.
 	teamsEnvelopeServiceURLKey = "serviceUrl"
@@ -198,6 +198,9 @@ type teamsRosterEntry struct {
 type teamsActivity struct {
 	Type string `json:"type"`
 	ID   string `json:"id"`
+	// Name is an invoke's name: the one the adapter serves is a message
+	// action's (teams_shortcut.go).
+	Name string `json:"name"`
 	// Timestamp is read for the ingress lag alone and kept raw, so a
 	// timestamp of an unexpected JSON type cannot fail the decode and drop
 	// the turn.
@@ -277,6 +280,9 @@ type TeamsAdapter struct {
 	// rosterTimeout bounds one members read (teamsRosterTimeout; a test
 	// shortens it).
 	rosterTimeout time.Duration
+	// tenantTimeout bounds one read of a sender's member record
+	// (teamsSenderTenantTimeout; a test shortens it).
+	tenantTimeout time.Duration
 	// metrics counts each pull by outcome, times each passthrough call and
 	// observes each turn's ingress lag (SetMetrics; nil counts nothing).
 	metrics *Metrics
@@ -300,6 +306,16 @@ type TeamsAdapter struct {
 	rosters     map[string]teamsRosterEntry
 	rosterOrder []string
 	now         func() time.Time
+	// senderTenants keeps, per conversation and sender, whether the sender's
+	// member record names the install's tenant, for teamsSenderTenantTTL;
+	// senderTenantOrder is its eviction queue. foreignNoticed is the senders
+	// of another tenant already told why they are refused, and noticing
+	// counts those notices in flight, for a test to wait on
+	// (teams_tenant.go).
+	senderTenants     map[string]teamsSenderTenant
+	senderTenantOrder []string
+	foreignNoticed    map[string]bool
+	noticing          sync.WaitGroup
 	// recorder is the gateway's feedback desk, nil until it is handed over
 	// (SetFeedbackRecorder): without one no rating controls are drawn.
 	// rated remembers each message posted with them, by its id, so a press
@@ -365,10 +381,12 @@ func NewTeamsAdapter(relayURL, tokenPath, tenantID string, adaptiveCards bool, l
 		messageMarks:   true,
 		client:         newRelayHTTPClient(teamsRelayTimeout),
 		rosterTimeout:  teamsRosterTimeout,
+		tenantTimeout:  teamsSenderTenantTimeout,
 		log:            log,
 		seen:           map[string]bool{},
 		serviceURLs:    map[string]string{},
 		rosters:        map[string]teamsRosterEntry{},
+		senderTenants:  map[string]teamsSenderTenant{},
 		now:            time.Now,
 		rated:          map[string]teamsRated{},
 		editing:        map[string]*teamsEditLock{},
@@ -469,7 +487,7 @@ func teamsStripBotMentions(a *teamsActivity) string {
 
 // classify turns one activity into a turn, or names why it is not one.
 func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
-	if act.Type != teamsActivityMessage {
+	if act.Type != teamsActivityMessage && act.Type != teamsActivityInvoke {
 		return InboundMessage{}, "not a message activity (" + act.Type + ")"
 	}
 	conversation := strings.TrimSpace(act.Conversation.ID)
@@ -489,9 +507,26 @@ func (a *TeamsAdapter) classify(act *teamsActivity) (InboundMessage, string) {
 	if strings.EqualFold(act.Conversation.ConversationType, teamsConversationPerson) {
 		kind = sessionKindDM
 	}
+	// A click on the app's message action arrives as an invoke that carries
+	// the picked message (teams_shortcut.go); no other invoke is a turn.
+	if act.Type == teamsActivityInvoke {
+		// The click takes the sender's tenant check a message does
+		// (teams_tenant.go). The receiver has already answered it, so a
+		// refused clicker is told nothing, as on a Stop press.
+		if reason := a.senderTenantRefused(act, conversation, kind, false); reason != "" {
+			return InboundMessage{}, reason
+		}
+		return a.classifyShortcut(act, conversation, kind)
+	}
 	// A press of a button the adapter drew arrives as a message whose value
 	// is the button's data and whose text is empty (teams_press.go).
-	if press := teamsCardPress(act.Value); press.Action != "" {
+	press := teamsCardPress(act.Value)
+	// Where every user is allowed, a sender of another tenant is refused
+	// before the activity is read as anything (teams_tenant.go).
+	if reason := a.senderTenantRefused(act, conversation, kind, press.Action == "" || press.Action == teamsPressActionChoice); reason != "" {
+		return InboundMessage{}, reason
+	}
+	if press.Action != "" {
 		return a.classifyPress(act, press, conversation, kind)
 	}
 	text := teamsStripBotMentions(act)

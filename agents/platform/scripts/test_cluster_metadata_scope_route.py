@@ -39,7 +39,11 @@ del _Route
 
 SHELL_SA = "system:serviceaccount:kubeagents-system:platform-agent"
 OTHER = "other-cluster"
-CLAUSE = f'NOT resource.labels.cluster_name=~"^({OTHER})$"'
+CLAUSE = (
+    f'NOT resource.labels.cluster_name=~"^({OTHER})$"'
+    f' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-({OTHER}-)"'
+    f' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-({OTHER}-)"'
+)
 # The namespace of the profile caller's ServiceAccount (profile_tests.PROFILE_SA)
 # and the one the tests render as the platform namespace.
 PROFILE_NAMESPACE = "kubeagents-profiles"
@@ -303,6 +307,43 @@ class ProfileLogReadRouteTest(_RouteHarness):
                 self.executor.calls.clear()
                 status, body = self.post({"argv": argv})
                 self.assertEqual(200, status, body)
+
+    def test_a_kubectl_logs_with_the_help_flag_given_two_times_is_read_by_its_last_value(self):
+        # kubectl takes the last value of a flag that is given more than once
+        # (#7794). A last value that is not true makes the call a log read.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for flags in (["--help", "--help=false"], ["-h", "--help=false"], ["--help=true", "--help=false"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.assert_withheld(["kubectl", "logs", "web-1", "-n", namespace, *flags])
+            for flags in (["--help=false", "--help"], ["--help=false", "-h"], ["--help=false", "--help=true"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["kubectl", "logs", "web-1", "-n", namespace, *flags]})
+                    self.assertEqual(200, status, body)
+                    (_, kwargs), = self.executor.calls
+                    # A help read: it runs isolated, with no kubeconfig.
+                    self.assertTrue(kwargs["confined"].isolated)
+
+    def test_a_help_value_that_only_kubectl_reads_as_true_is_refused_in_those_namespaces(self):
+        # kubectl reads `--help=1` and `--help=True` as a help query. The check
+        # reads a bare flag and `=true` only (TRUE_VALUES), so it refuses the
+        # call in a withheld namespace: it errs to the strict side.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for value in ("1", "True"):
+                with self.subTest(namespace=namespace, value=value):
+                    self.assert_withheld(["kubectl", "logs", "web-1", "-n", namespace, f"--help={value}"])
+
+    def test_a_kubectl_logs_with_a_flag_the_broker_can_not_read_does_not_run_in_those_namespaces(self):
+        # A short flag with `=value` is a form that the broker's walks do not
+        # read. The route refuses the call before the log check, whatever the
+        # help flag beside it says, and nothing reaches the executor.
+        for namespace in (PLATFORM_NAMESPACE, PROFILE_NAMESPACE):
+            for flags in (["-h=false"], ["--help", "-h=false"]):
+                with self.subTest(namespace=namespace, flags=flags):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["kubectl", "logs", "web-1", "-n", namespace, *flags]})
+                    self.assertEqual(403, status, body)
+                    self.assertEqual([], self.executor.calls)
 
     def test_each_log_read_is_refused_when_the_broker_can_not_name_the_platform_namespace(self):
         for value in (None, "", "   ", "Not_A_Namespace"):

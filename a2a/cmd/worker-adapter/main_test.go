@@ -358,6 +358,8 @@ func TestOriginSeqReadsThePodEnv(t *testing.T) {
 // an unset variable fail-open. configFromEnv exists so this reaches the real
 // mapping.
 func TestTheWorkerBinaryRequiresACapabilityUnlessExactlyFalse(t *testing.T) {
+	keepActiveHarness(t)
+	useTestHarness(t)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -400,6 +402,8 @@ func TestTheWorkerBinaryRequiresACapabilityUnlessExactlyFalse(t *testing.T) {
 // the two executors sharing a security parser but not a validation is how the
 // pair drifts. Unset stays legitimate.
 func TestAMalformedAuthorityScopeRefusesToStart(t *testing.T) {
+	keepActiveHarness(t)
+	useTestHarness(t)
 	for _, tc := range []struct {
 		scope  string
 		wantOK bool
@@ -450,6 +454,8 @@ func TestAMalformedAuthorityScopeRefusesToStart(t *testing.T) {
 // A2A_AUTHORITY_SCOPE — and why the rows below describe a hand-run harness
 // or a Deployment the operator did not render.
 func TestAMalformedPodNamespaceRefusesToStart(t *testing.T) {
+	keepActiveHarness(t)
+	useTestHarness(t)
 	for _, tc := range []struct {
 		namespace string
 		wantOK    bool
@@ -669,6 +675,8 @@ func TestAProfileWorkersBaseArgvLeavesToolsToThePersona(t *testing.T) {
 // its harness argv is the persona's, which carries no delegate MCP server, so
 // a listener would serve a tool the harness is never told of.
 func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
+	keepActiveHarness(t)
+	useTestHarness(t)
 	t.Setenv("TASK_ID", "task-profile")
 	t.Setenv("PROFILE", "chat")
 	t.Setenv("NATS_URL", "nats://127.0.0.1:1")
@@ -694,6 +702,7 @@ func TestAProfileWorkerBindsNoDelegateSocket(t *testing.T) {
 // predates the opt-in turns the tool off on every profile pod, and a pod with
 // the opt-in alone (the tool switched off by hand) gets no tool either.
 func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *testing.T) {
+	keepActiveHarness(t)
 	for _, tc := range []struct {
 		name, delegates, tool string
 		want                  bool
@@ -782,6 +791,36 @@ func TestSessionWriteRefusalDir(t *testing.T) {
 				t.Fatalf("sessionWriteRefusalDir(%q) = %q, want %q", tc.session, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSessionTurnCredentialFile: only a session pod writes a per-turn
+// credential, at the absolute path the gateway names; a profile pod's worker
+// keeps its own task token there.
+func TestSessionTurnCredentialFile(t *testing.T) {
+	const path = "/var/run/kube-agents/turn-credential/token"
+	for _, tc := range []struct {
+		name, session, profileWorker, file, want string
+	}{
+		{"session with the file", "chat-a", "", path, path},
+		{"session without the file", "chat-a", "", "", ""},
+		{"a relative path", "chat-a", "", "token", ""},
+		{"an unclean path", "chat-a", "", "/var/run/../token", ""},
+		{"no session (a profile pod)", "", "", path, ""},
+		{"a profile worker", "chat-a", "true", path, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				lib.EnvProfileWorker:                         tc.profileWorker,
+				workeradapter.EnvCredentialProxySessionToken: tc.file,
+			}
+			if got := sessionTurnCredentialFile(tc.session, func(k string) string { return env[k] }); got != tc.want {
+				t.Fatalf("sessionTurnCredentialFile = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	if got := profileModeConfig(workeradapter.Config{TurnCredentialFile: path}).TurnCredentialFile; got != "" {
+		t.Errorf("profileModeConfig kept the turn credential file %q", got)
 	}
 }
 
@@ -897,6 +936,7 @@ func TestTheClusterViewSessionHandsAChangeRequiringAskToPlatformWhole(t *testing
 // seconds, and the pod's ready file. Without the warm switch an empty TASK_ID
 // still refuses to start. The readiness subcommand answers from the file.
 func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
+	keepActiveHarness(t)
 	quiet := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	t.Setenv("TASK_ID", "")
 	t.Setenv("PROFILE", "chat")
@@ -935,5 +975,27 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 	}()
 	if warmReady(url, 10*time.Second) != 0 {
 		t.Error("the readiness probe failed while the endpoint was on its way")
+	}
+}
+
+// A session pod with a turn credential places its active-skill file beside
+// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
+// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
+// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
+	if got := sessionActiveSkillFile(""); got != "" {
+		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)
+	}
+	got := sessionActiveSkillFile("/var/run/kube-agents/task-token/session-token")
+	want := "/var/run/kube-agents/task-token/" + workeradapter.ActiveSkillFileName
+	if got != want {
+		t.Fatalf("sessionActiveSkillFile = %q, want %q", got, want)
+	}
+	cfg := profileModeConfig(workeradapter.Config{
+		TurnCredentialFile: "/var/run/kube-agents/task-token/session-token",
+		ActiveSkillFile:    want,
+	})
+	if cfg.ActiveSkillFile != "" {
+		t.Fatalf("profileModeConfig left ActiveSkillFile = %q, want empty", cfg.ActiveSkillFile)
 	}
 }

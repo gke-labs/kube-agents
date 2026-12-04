@@ -73,7 +73,10 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// password or the token, so the two are keyed apart and neither path
 	// can be taken by the other's credential. Its static user goes a
 	// release after the flip; this entry stays.
-	want := map[string]bool{"provision": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true}
+	//
+	// `kv-compact`, the hourly session-state compact Job: the one principal
+	// holding a purge, on that one bucket.
+	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
 			t.Errorf("the operator renders a principal this package did not expect: %q", id.User)

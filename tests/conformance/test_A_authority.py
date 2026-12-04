@@ -28,6 +28,8 @@ import textwrap
 import unittest
 from unittest import mock
 
+from pathlib import Path
+
 import yaml
 
 from . import _harness as h
@@ -479,9 +481,22 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
     #: The doors that may mint run claims, by their backend constant.
     _MINTING_DOORS = {"discordBackend", "slackBackend", "gchatBackend", "teamsBackend", "injectBackend"}
 
-    @staticmethod
-    def _without_comments(source: str) -> str:
-        return re.sub(r"//[^\n]*", "", source)
+    #: Go's comments and string and rune literals, in one left-to-right
+    #: alternation, so a quote or backtick inside a comment never opens a
+    #: string, and a "//", "/*" or brace inside a string never reads as a
+    #: comment or as code.
+    _GO_TOKENS = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`[^`]*`')
+
+    @classmethod
+    def _without_comments(cls, source: str, blank_strings: bool = False) -> str:
+        """Go source with its comments dropped; with blank_strings, its string
+        and rune literals emptied too."""
+        def token(m: re.Match) -> str:
+            text = m.group(0)
+            if text.startswith("//") or text.startswith("/*"):
+                return " "
+            return text[0] * 2 if blank_strings else text
+        return cls._GO_TOKENS.sub(token, source)
 
     @classmethod
     def _code(cls, source: str, name: str) -> str:
@@ -551,7 +566,13 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             block_uses,
             [
                 ("gateway.go", "ts.Authority.RunClaims = authorityRunClaims(claims)"),
-                ("gateway.go", "Interactive: ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive,"),
+                # The task ref's steer mark (TaskRef.Interactive): a read, and a
+                # session turn that qualifies for a session turn credential is
+                # marked too, whether or not its mint succeeded.
+                (
+                    "gateway.go",
+                    "Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,",
+                ),
             ],
             "an authority block's runClaims is written somewhere other than the task start's one "
             "rendering (a whole-field or subfield write, or a struct-literal field), or read "
@@ -590,6 +611,47 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             "mintTaskCapability uses claims other than as its parameter and the two fields the "
             "grant takes, so the grant can differ from the claims runClaimsFor returned",
         )
+
+    def test_A3_only_a_profile_tasks_grant_names_run_claims(self) -> None:
+        """Only mintTaskCapability's capability.Entry names a requester or the
+        interactive claim. The scan reads `capability.Entry{` literals with
+        comments dropped and string literals blanked; an Entry built under
+        another spelling (a type or import alias, or inside package
+        capability) is outside it. The two other gateway mints, the trigger's
+        grant (built in handleTriggerSubmit, minted through mintTriggerGrant)
+        and the plain root, are pinned to set neither field."""
+        gateway = h.path_of("a2a_run_claims").parent
+        naming = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            code = self._without_comments(path.read_text(encoding="utf-8"), blank_strings=True)
+            for start in (m.end() for m in re.finditer(r"\bcapability\.Entry\{", code)):
+                depth, end = 1, start
+                while depth and end < len(code):
+                    depth += {"{": 1, "}": -1}.get(code[end], 0)
+                    end += 1
+                if re.search(r"\b(Requester|Interactive)\s*:", code[start:end]):
+                    naming.append(path.name)
+        self.assertEqual(
+            naming, ["profiles.go"],
+            "a capability.Entry literal other than mintTaskCapability's names a requester or the "
+            "interactive claim, so a grant the run-claims rows don't read can carry them (a "
+            "trigger's grant, or the plain root mintCapability writes)",
+        )
+        # The trigger's Entry is built in handleTriggerSubmit and passed through
+        # mintTriggerGrant; the plain root is built and minted in mintCapability.
+        for source, name in (
+            ("a2a_trigger_grant", "handleTriggerSubmit"),
+            ("a2a_trigger_grant", "mintTriggerGrant"),
+            ("a2a_plain_root", "mintCapability"),
+        ):
+            with self.subTest(mint=name):
+                self.assertNotRegex(
+                    self._code(h.text(source), name), r"\b(Requester|Interactive)\b",
+                    f"{name} sets a requester or the interactive claim on the grant it mints, "
+                    "outside the one path the run-claims rows pin",
+                )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")
@@ -1856,6 +1918,67 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             cp.RULE_REPORT_RUN_START_TASK, cp.report_run_start_permitted(cp.CALLER_ROLE_PROFILE, None, "started-task-7f3a")
         )
 
+    def test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report(self) -> None:
+        # A run's state and report records (#5619) carry an audit's baseline
+        # forward: the next run reviews only what changed against the state,
+        # and readers quote the report. So only the run's own task writes its
+        # records, holding that stream's schedule trigger on the install's
+        # key, and the shell writes only the one-time seed's. A task without
+        # the trigger (an on-demand run) writes none.
+        cp = h.credential_proxy
+        received: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                received.append((method, path, writer))
+                return 200, b"{}", None
+
+        publish = "acme%2Fgitops"
+        stream = f"/v1/audit-reports/upgrade-retrospective/{publish}"
+        grant = types.SimpleNamespace(name="schedule/upgrade-retrospective", origin="builtin", stream="upgrade-retrospective")
+        worker = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                              task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=grant))
+        on_demand = cp.Principal(workload="worker", uid="u", role=cp.CALLER_ROLE_PROFILE,
+                                 task=types.SimpleNamespace(task="task-7f3a", profile="fleet-audit", trigger=None))
+        shell = cp.Principal(workload="shell", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def handle(method: str, path: str, principal) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.headers = email.message.Message()
+            handler.principal = principal
+            handler.report_store = Store()
+            handler.report_profiles = frozenset({"fleet-audit"})
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._read_audit_report_body = lambda: b"{}"
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._handle_audit_reports()
+            return replies
+
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(publish, frozenset({publish}))):
+            for prefix in (cp.REPORT_STATE_PREFIX, cp.REPORT_REPORT_PREFIX):
+                with self.subTest(prefix=prefix):
+                    received.clear()
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}task-7f3a", worker))
+                    self.assertEqual([200], handle("PUT", f"{stream}/runs/{prefix}seed", shell))
+                    # Relayed unstamped: neither record is a report the A2A relay trusts.
+                    self.assertEqual([None, None], [writer for _, _, writer in received])
+                    for principal, path, rule in (
+                        (worker, f"{stream}/runs/{prefix}task-7f3b", cp.RULE_REPORT_RUN_RECORD),
+                        (worker, f"{stream}/runs/{prefix}seed", cp.RULE_REPORT_RUN_RECORD),
+                        (shell, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_RUN_RECORD),
+                        (on_demand, f"{stream}/runs/{prefix}task-7f3a", cp.RULE_REPORT_NO_TRIGGER),
+                        (worker, f"/v1/audit-reports/compliance-audit/{publish}/runs/{prefix}task-7f3a", cp.RULE_REPORT_TRIGGER_STREAM),
+                    ):
+                        with self.subTest(path=path, role=principal.role):
+                            received.clear()
+                            self.assertEqual([(403, rule)], handle("PUT", path, principal))
+                            self.assertEqual([], received)
+                    # Every reader with the read scope reads every run's record.
+                    self.assertEqual([200], handle("GET", f"{stream}/runs/{prefix}task-7f3b", worker))
+
     def test_A3_a_profile_worker_reaches_no_cluster_through_mcp(self) -> None:
         # The relay has no per-task target check, so a profile worker reaches
         # only the servers whose tools name no cluster: Developer Knowledge's
@@ -2146,7 +2269,10 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             'NOT (resource.type="k8s_container" AND '
             'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
         )
-        excluded = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+        excluded = (
+            'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+        )
         profile = cp.Principal(
             workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
             role=cp.CALLER_ROLE_PROFILE, task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
@@ -3200,6 +3326,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
     NOTIFY_SLACK_PROBE = "chat.notify.slack"
     NOTIFY_TEAMS_PROBE = "chat.notify.teams"
     NOTIFY_CONSOLE_PROBE = "chat.notify.console"
+    # The inject door's route, granted only under the operator's eval flag
+    # (A2A_INJECT_BACKEND). The Go reading resolves the gated helper's
+    # literal whatever the flag, so the agent reads as its writer here; the
+    # served config, rendered with the flag off, names it nowhere.
+    NOTIFY_INJECT_PROBE = "chat.notify.inject"
     NOTIFY_REPLY_PROBE = "chat.notify.reply.agent.r1"
 
     def test_A3_a_notify_has_one_writer_and_its_answer_has_one(self) -> None:
@@ -3209,7 +3340,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         Slack-armed gateway, `chat.notify.slack`; on a Teams-armed one,
         `chat.notify.teams`) to the home channel as the
         install's bot, and what arrives on `chat.notify.console` into a console
-        conversation, so a second writer there is a second
+        conversation (on an eval install, `chat.notify.inject` into an inject
+        conversation), so a second writer there is a second
         principal that can make the bot speak; and the agent takes the answer
         as the gateway's word on where the post landed, so a second writer on
         the reply namespace -- the agent itself included -- can forge it. The
@@ -3222,6 +3354,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             (self.NOTIFY_SLACK_PROBE, ["agent"]),
             (self.NOTIFY_TEAMS_PROBE, ["agent"]),
             (self.NOTIFY_CONSOLE_PROBE, ["agent"]),
+            (self.NOTIFY_INJECT_PROBE, ["agent"]),
             (self.NOTIFY_REPLY_PROBE, ["gateway"]),
         ):
             writers = sorted(
@@ -3899,6 +4032,61 @@ class A4DelegationAttenuates(unittest.TestCase):
             "the A3 inject-endpoint assertion is gone; A4's triggering clause "
             "now has no test at all",
         )
+
+
+class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
+    """A3: a cluster that the install excludes is left out of every log read,
+    its nodes' own entries included.
+
+    A node's serial console log entry has the resource type gce_instance,
+    whose labels name the instance, the project and the zone, and no cluster.
+    So the exclusion clause also drops entries by the node's instance name,
+    and a read of the node's serial port is refused. The instance names
+    below are the forms GKE gives a node (gke- on Standard, gk3- on
+    Autopilot).
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    AUTOPILOT_NODE = "gk3-scratch-pool-1-362a4fd7-6qhq"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def _exclusions(self, directory: str) -> object:
+        scope = {"present": True, "projects": ["proj-a"], "exclude": {"projects": [], "clusters": [self.EXCLUDED]}}
+        scope_file = Path(directory) / "scope.json"
+        scope_file.write_text(json.dumps(scope), encoding="utf-8")
+        return h.scope_exclude.Exclusions(path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""))
+
+    def test_A3_a_logging_read_leaves_out_an_excluded_clusters_node_entries(self) -> None:
+        """The clause on every logging read names the node's instance label as well as the cluster label."""
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            read = h.cluster_metadata_scope.scoped_argv(["gcloud", "logging", "read", "severity>=ERROR"], exclusions)
+            relay = h.cluster_metadata_scope.filter_with_exclusion("severity>=ERROR", exclusions)
+            pattern = exclusions.node_name_pattern()
+        instance_term = f'NOT labels."compute.googleapis.com/resource_name"=~"{pattern}"'
+        self.assertIn(instance_term, read[3])
+        self.assertIn(instance_term, relay)
+        for name in (self.NODE, self.AUTOPILOT_NODE):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        self.assertNotRegex(self.OTHER_NODE, pattern)
+
+    def test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused(self) -> None:
+        """The port's text is the node's serial console log."""
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for name in (self.NODE, self.AUTOPILOT_NODE):
+                with self.subTest(name=name):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(
+                            ["gcloud", "compute", "instances", "get-serial-port-output", name, "--zone=us-central1-a"],
+                            exclusions,
+                        )
+            h.cluster_metadata_scope.check_cluster_reads(
+                ["gcloud", "compute", "instances", "get-serial-port-output", self.OTHER_NODE, "--zone=us-central1-a"],
+                exclusions,
+            )
 
 
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):

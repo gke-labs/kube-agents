@@ -121,6 +121,7 @@ A2A_WORKLOADS = (
     ("a2aDispatcher", "Profile dispatcher", "Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it"),
     ("a2aMcp", "MCP server", "Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it"),
     ("a2aProvision", "Bus provisioning Job", "At install, again whenever its spec changes, and about daily"),
+    ("a2aKvCompact", "Session-state compact Job", "Hourly, for at most five minutes, once the bus is provisioned"),
 )
 FLAGGED_LABELS = {
     "curator": "OKF memory curator",
@@ -389,6 +390,11 @@ def _session_share_sentence() -> str:
         f" limits equal to requests: {cpu(a['sessionRequestsCpu'])} CPU and"
         f" {memory(a['sessionRequestsMemory'])} memory at the same cap, the figures the quota preflight"
         " uses on Autopilot (the Autopilot profile's row above carries them)."
+        f" On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit"
+        f" defaults to {memory(_session_pod()['memoryBytesLimitFleet'])} instead, with the request unchanged,"
+        " so its cluster-wide `kubectl` lists fit the kubectl admission"
+        " ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight"
+        " counts that limit."
     )
 
 

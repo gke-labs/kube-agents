@@ -33,7 +33,11 @@ PROJECT = "payments-staging"
 EXCLUDED = {"projectId": PROJECT, "location": "us-central1", "clusterName": "scratch"}
 HELD = {"projectId": PROJECT, "location": "us-east1", "clusterName": "paused"}
 NUMBERED = {"projectId": "123456789012", "location": "europe-west1", "clusterName": "legacy"}
-EXCLUDED_CLAUSE = 'NOT resource.labels.cluster_name=~"^(scratch)$"'
+EXCLUDED_CLAUSE = (
+    'NOT resource.labels.cluster_name=~"^(scratch)$"'
+    ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
+    ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
+)
 
 
 def scope(*clusters: dict) -> dict:
@@ -324,14 +328,133 @@ class MetadataScopeTest(unittest.TestCase):
         # One regex term on the name, however many clusters are excluded: Cloud
         # Logging refuses a filter with too many AND/OR terms. A number-spelled
         # entry is just its name; a held cluster isn't in it.
-        self.assertEqual(out[3], '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"')
+        self.assertEqual(
+            out[3],
+            '(\nseverity>=ERROR\n) AND NOT resource.labels.cluster_name=~"^(legacy|scratch)$"'
+            ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(legacy-|scratch-)"'
+            ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(legacy-|scratch-)"',
+        )
 
-    def test_many_exclusions_still_make_one_term(self):
+    def test_many_exclusions_still_make_three_terms(self):
         many = [{"projectId": PROJECT, "location": "us-central1", "clusterName": f"c{i}"} for i in range(40)]
         clause = self.exclusions(*many).log_exclusion_clause()
         self.assertNotIn(" OR ", clause)
-        self.assertNotIn(" AND ", clause)
-        self.assertEqual(clause.count("=~"), 1)
+        self.assertEqual(clause.count(" AND "), 2)
+        self.assertEqual(clause.count("=~"), 3)
+
+    def test_the_clause_leaves_out_audit_entries_about_an_excluded_clusters_node(self):
+        """An audit entry about a node (an insert, a disk attach) names it in its
+        resource name, not in the instance name label."""
+        clause = self.exclusions(EXCLUDED).log_exclusion_clause()
+        term = clause.split(" AND ")[-1]
+        self.assertTrue(term.startswith("NOT protoPayload.resourceName=~"), term)
+        regex = term.split("=~", 1)[1].strip('"')
+        for resource in (
+            "projects/payments-staging/zones/us-central1-a/instances/gke-scratch-default-pool-87211b12-yw3r",
+            "projects/payments-staging/zones/us-central1-a/disks/gk3-scratch-pool-1-362a4fd7-6qhq",
+            "projects/payments-staging/global/firewalls/gke-scratch-9d3b8e42-all",
+            "projects/payments-staging/regions/us-central1/addresses/gk3-scratch-9d3b8e42-pe",
+        ):
+            with self.subTest(resource=resource):
+                self.assertRegex(resource, regex)
+        self.assertNotRegex("projects/payments-staging/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r", regex)
+        # A cluster's own audit entry about a managed component named gke-<word>.
+        self.assertNotRegex(
+            "apis/apps/v1/namespaces/kube-system/deployments/gke-scratch-filestorecsi", regex
+        )
+
+    def test_a_cluster_named_with_the_time_word_leaves_the_reads_time_bound_on(self):
+        """gcloud adds no --freshness bound to a filter that holds the word
+        timestamp; the clause matches the same names without it."""
+        import logging_reads
+        import datetime as _dt
+
+        named = {"projectId": PROJECT, "location": "us-central1", "clusterName": "prod-timestamp-authority"}
+        exclusions = self.exclusions(named)
+        clause = exclusions.log_exclusion_clause()
+        self.assertNotIn("timestamp", clause)
+        self.assertIn('timestamp>=', logging_reads.freshness_filter(f"severity>=ERROR AND {clause}", _dt.timedelta(hours=1)))
+        pattern = exclusions.node_name_pattern()
+        self.assertRegex("gke-prod-timestamp-a-default-pool-87211b12-yw3r", pattern)
+        cluster_regex = clause.split("=~", 1)[1].split('"')[1]
+        self.assertRegex("prod-timestamp-authority", cluster_regex)
+
+    def test_a_short_name_also_matches_a_cluster_that_starts_with_it_and_a_hyphen(self):
+        """A node name can't tell cluster scratch with pool dev-pool from cluster
+        scratch-dev with pool pool: more than the exclusion, never less."""
+        pattern = self.exclusions(EXCLUDED).node_name_pattern()
+        self.assertRegex("gke-scratch-dev-default-pool-87211b12-yw3r", pattern)
+
+    def test_the_clause_leaves_out_the_serial_console_of_an_excluded_clusters_nodes(self):
+        """A node's serial console entry (resource type gce_instance) carries no
+        cluster label, only the instance name. These are the labels of a live
+        entry (GKE Standard, 2026-12-01)."""
+        clause = self.exclusions(EXCLUDED).log_exclusion_clause()
+        self.assertIn('labels."compute.googleapis.com/resource_name"', clause)
+        pattern = self.exclusions(EXCLUDED).node_name_pattern()
+        for name in ("gke-scratch-default-pool-87211b12-yw3r", "gk3-scratch-pool-1-362a4fd7-6qhq", "gke-scratch-p-0a1b2c3d-abcd"):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        for name in ("gke-scratchpad-default-pool-87211b12-yw3r", "gke-other-default-pool-87211b12-yw3r", "scratch-vm-1", "gke-scratc-pool-0a1b2c3d-abcd"):
+            with self.subTest(name=name):
+                self.assertNotRegex(name, pattern)
+
+    def test_a_long_cluster_name_is_matched_on_the_characters_every_node_name_keeps(self):
+        """Node names read on 2026-12-01: GKE cut cluster agent-harness-dev-cluster to
+        16, 20 or 21 characters by the length of the pool's name."""
+        long_name = {"projectId": PROJECT, "location": "us-central1", "clusterName": "agent-harness-dev-cluster"}
+        pattern = self.exclusions(long_name).node_name_pattern()
+        for name in (
+            "gke-agent-harness-de-batch-processing-9d3b8e42-6sfr",
+            "gke-agent-harness-dev-cl-default-pool-28db1083-iczk",
+            "gke-agent-harness-dev-clu-gvisor-pool-182f4b72-fq07",
+        ):
+            with self.subTest(name=name):
+                self.assertRegex(name, pattern)
+        self.assertNotRegex("gke-agent-harness-pool-1-28db1083-iczk", pattern)
+        # More than the exclusion, never less: a node of cluster agent-harness in
+        # a pool whose name starts with "de" shares the 16 characters.
+        self.assertRegex("gke-agent-harness-default-pool-28db1083-iczk", pattern)
+
+    def test_nothing_excluded_matches_no_node(self):
+        self.assertIsNone(self.exclusions().node_name_pattern())
+
+    def test_an_excluded_nodes_serial_port_read_is_refused(self):
+        exclusions = self.exclusions(EXCLUDED)
+        for argv in (
+            ["gcloud", "compute", "instances", "get-serial-port-output", "gke-scratch-default-pool-87211b12-yw3r", "--zone", "us-central1-a"],
+            ["gcloud", "--project", PROJECT, "compute", "instances", "get-serial-port-output", "gk3-scratch-pool-1-362a4fd7-6qhq", "--port=1"],
+        ):
+            with self.subTest(argv=argv):
+                with self.assertRaises(ExcludedCluster) as caught:
+                    check_cluster_reads(argv, exclusions)
+                self.assertEqual(caught.exception.rule, RULE_EXCLUDED_CLUSTER)
+
+    def test_a_serial_port_read_by_url_or_resource_name_is_held_as_by_name(self):
+        exclusions = self.exclusions(EXCLUDED)
+        node = "gke-scratch-default-pool-87211b12-yw3r"
+        for spelling in (
+            f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/{node}",
+            f"projects/{PROJECT}/zones/us-central1-a/instances/{node}",
+        ):
+            with self.subTest(spelling=spelling):
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", spelling], exclusions)
+        other = f"projects/{PROJECT}/zones/us-central1-a/instances/gke-other-default-pool-87211b12-yw3r"
+        check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", other], exclusions)
+
+    def test_a_serial_port_read_of_an_unreadable_name_is_refused_while_anything_is_excluded(self):
+        for instance in ("projects/p/zones/z/instances/Bad_Name", "4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
+            with self.subTest(instance=instance):
+                argv = ["gcloud", "compute", "instances", "get-serial-port-output", instance]
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                check_cluster_reads(argv, self.exclusions())
+
+    def test_another_instances_serial_port_read_passes(self):
+        argv = ["gcloud", "compute", "instances", "get-serial-port-output", "gke-other-default-pool-87211b12-yw3r", "--zone", "us-central1-a"]
+        check_cluster_reads(argv, self.exclusions(EXCLUDED))
+        check_cluster_reads(["gcloud", "compute", "instances", "get-serial-port-output", "gke-scratch-default-pool-87211b12-yw3r"], self.exclusions())
 
     def test_filter_is_appendable(self):
         for text, want in (
@@ -446,6 +569,20 @@ class NamespaceLogClauseTest(unittest.TestCase):
 
     def test_the_clause_is_one_term_that_names_each_namespace_in_order(self):
         self.assertEqual(self.CLAUSE, cluster_metadata_scope.namespace_log_clause(self.NAMESPACES))
+
+    def test_a_namespace_named_with_the_time_word_leaves_the_reads_time_bound_on(self):
+        """gcloud adds no --freshness bound to a filter that holds the word
+        timestamp; the clause matches the same namespaces without it."""
+        namespaces = frozenset({"timestamp-ops", "kubeagents-system"})
+        clause = cluster_metadata_scope.namespace_log_clause(namespaces)
+        self.assertNotIn("timestamp", clause)
+        out = self.rewrite(["gcloud", "logging", "read", "severity>=ERROR"], namespaces)
+        self.assertNotIn("timestamp", out[3])
+        regex = clause.split("=~", 1)[1].split('"')[1]
+        for name in namespaces:
+            with self.subTest(name=name):
+                self.assertRegex(name, regex)
+        self.assertNotRegex("timestam-ops", regex)
 
     def test_a_filter_gets_the_clause_anded_on(self):
         out = self.rewrite(["gcloud", "logging", "read", "severity>=ERROR", "--limit=5"])

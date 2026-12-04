@@ -27,6 +27,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -331,10 +332,50 @@ func buildA2AConsoleNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkin
 	}
 }
 
+// networkPolicyEnforcementAnnotation is the record an install leaves on its
+// PlatformAgent of whether the cluster enforces NetworkPolicy: the Terraform
+// composition (which install.sh runs) stamps absent-accepted from what it read
+// of the cluster when the install proceeded onto one that enforces none, and a
+// direct Helm install can set it through platformAgent.annotations.
+const (
+	networkPolicyEnforcementAnnotation = "kubeagents.x-k8s.io/network-policy-enforcement"
+	networkPolicyAbsentAccepted        = "absent-accepted"
+)
+
+// a2aConsoleCondition says on the PlatformAgent why the A2A console isn't
+// run; absent while it is.
+const (
+	a2aConsoleCondition                   = "A2AConsole"
+	a2aConsoleReasonNetworkPolicyRequired = "NetworkPolicyNotEnforced"
+)
+
+// a2aConsoleRefused is whether the install is recorded as running on a
+// cluster that enforces no NetworkPolicy. The A2A console requires
+// NetworkPolicy enforcement, so on such an install the operator runs no
+// console server and the bus accepts no console login (consoleLoginWithheld;
+// the name stays reserved). The
+// value is read trimmed and case-blind, as the operator reads its other
+// annotations.
+func a2aConsoleRefused(agent *agentv1alpha1.PlatformAgent) bool {
+	return strings.EqualFold(strings.TrimSpace(agent.Annotations[networkPolicyEnforcementAnnotation]), networkPolicyAbsentAccepted)
+}
+
+// a2aConsoleRefusedMessage is the A2AConsole condition's message.
+func a2aConsoleRefusedMessage() string {
+	return fmt.Sprintf("the A2A console requires NetworkPolicy enforcement, and this PlatformAgent records %s: %s, so the console isn't run; "+
+		"enforce NetworkPolicy on the cluster (Dataplane V2 or Calico) and re-run the installer, which clears the record, to run it again",
+		networkPolicyEnforcementAnnotation, networkPolicyAbsentAccepted)
+}
+
 // reconcileA2AConsole applies the console server. Its fence is applied by
 // reconcileA2ANetworkFences with the bus's and the sessions', so that it
-// holds through the skew freeze like they do.
+// holds through the skew freeze like they do. On an install that enforces no
+// NetworkPolicy (a2aConsoleRefused) it removes the console server it owns
+// instead, and applies none.
 func (r *PlatformAgentReconciler) reconcileA2AConsole(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	if a2aConsoleRefused(agent) {
+		return r.removeA2AConsole(ctx, agent)
+	}
 	for _, obj := range []client.Object{
 		buildA2AConsoleDeployment(agent),
 		buildA2AConsoleService(agent),
@@ -345,6 +386,47 @@ func (r *PlatformAgentReconciler) reconcileA2AConsole(ctx context.Context, agent
 		if err := r.applyManaged(ctx, agent, obj); err != nil {
 			return fmt.Errorf("failed to apply A2A console %T: %w", obj, err)
 		}
+	}
+	return nil
+}
+
+// removeA2AConsole deletes the console server's Deployment and Service when
+// this PlatformAgent controls them; one it doesn't control is left alone
+// (deleteA2AObjectIfOwned).
+func (r *PlatformAgentReconciler) removeA2AConsole(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	key := metav1.ObjectMeta{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}
+	for _, obj := range []client.Object{&appsv1.Deployment{ObjectMeta: key}, &corev1.Service{ObjectMeta: key}} {
+		if err := r.deleteA2AObjectIfOwned(ctx, agent, obj, r.Client, nil); err != nil {
+			return fmt.Errorf("failed to remove A2A console %T: %w", obj, err)
+		}
+	}
+	return nil
+}
+
+// syncA2AConsole writes the A2AConsole condition: False, with the reason,
+// while the console is refused (a2aConsoleRefused), and removed otherwise. A
+// Warning event goes out once, when the condition is first stored.
+func (r *PlatformAgentReconciler) syncA2AConsole(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	if !a2aConsoleRefused(agent) {
+		if meta.RemoveStatusCondition(&agent.Status.Conditions, a2aConsoleCondition) {
+			return r.Status().Update(ctx, agent)
+		}
+		return nil
+	}
+	msg := a2aConsoleRefusedMessage()
+	prior := meta.FindStatusCondition(agent.Status.Conditions, a2aConsoleCondition)
+	first := prior == nil || prior.Reason != a2aConsoleReasonNetworkPolicyRequired || prior.Message != msg
+	if !meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+		Type: a2aConsoleCondition, Status: metav1.ConditionFalse, Reason: a2aConsoleReasonNetworkPolicyRequired,
+		Message: msg, ObservedGeneration: agent.Generation,
+	}) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, agent); err != nil {
+		return err
+	}
+	if first {
+		r.recordEvent(agent, "Warning", a2aConsoleReasonNetworkPolicyRequired, msg)
 	}
 	return nil
 }

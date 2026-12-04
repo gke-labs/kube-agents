@@ -271,6 +271,10 @@ class BrokerFieldsTest(_BrokerWithJsonLog):
 
     def post_as(self, role, request_id):
         authenticator = mock.Mock()
+        # These tests read the audit record's fields, not authentication: the
+        # authenticator stands in for the private-socket broker's, which
+        # authenticates nobody, so a principal with no role reaches the route.
+        authenticator.authenticates = False
         authenticator.authenticate.return_value = credential_proxy.Principal(
             workload="system:serviceaccount:ns:caller", role=role
         )
