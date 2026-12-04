@@ -28,7 +28,8 @@ type conditionDoc struct {
 // degradedConditionReasons are the reasons the Degraded condition carries,
 // for its row, in the order updateStatusReady ranks them. A parked pass reads
 // this order (degradedRanksAbove) when following poller-owned Degraded reasons
-// (A2ABusStreamsMissing and SlackConnectionFailed), so a new reason goes where
+// (A2ABusStreamsMissing, SlackConnectionFailed and
+// A2ABusServerOutsideMetaGroup), so a new reason goes where
 // the chain puts it. Listed by constant, so a renamed reason fails to compile;
 // a new reason has to be added here by hand (the writer passes it as a value,
 // which the completeness test cannot follow).
@@ -39,6 +40,7 @@ var degradedConditionReasons = []string{
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,
+	conditionReasonA2ABusServerOutsideMetaGroup,
 	conditionReasonInvalidCredentialProxyResources,
 	conditionReasonInvalidAgentAPIAuthResources,
 	conditionReasonInvalidShellSandboxResources,
@@ -134,6 +136,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    busStreamsPresentConditionType,
 		Written: "Once `BusProvisioned` is True",
 		Meaning: "Whether the streams and KV buckets the provisioning Job creates are still on the bus, read every five minutes from the bus's metrics exporter on port 7777. `True`, `AllPresent`: every one was seen. `False`, `StreamsMissing`: three polls in a row found the ones the message names missing, and the operator deletes the completed provisioning Job so it runs again and recreates them (`Reprovisioning` while it runs); once `TASKS` is back after a loss, however it came back, the operator restarts the A2A gateway and the agent pod whose client container has been running since before the loss, because their `TASKS` consumers don't come back on their own (`A2ABusClientsRestarted`); one that started since binds by itself, and a restart that fails is retried on every poll, with `Reprovisioning` saying so. A loss of `TASKS` counts once three polls in a row saw it, or once the operator re-runs the Job while it's missing. It's kept in the `kubeagents.x-k8s.io/a2a-bus-tasks-lost` annotation, so removing the re-run record doesn't clear an owed restart; removing that annotation does. Re-runs are at most one per 15 minutes and three per 6 hours, recorded in the `kubeagents.x-k8s.io/a2a-bus-reprovision` annotation. A re-run that completed without bringing some of them back stops the re-runs for exactly those names (`ReprovisionDidNotRestore`), each lifted on its own once seen back or all of them when the annotation is removed. A loss of any other stream is still confirmed and re-run while a stop holds, and its message names the stopped ones. A failed Job is not re-run. While `False`, `Degraded` reads `A2ABusStreamsMissing`. `Unknown`, `DetectionUnavailable`: the bus runs without its exporter ([`A2A_NATS_EXPORTER_IMAGE`](/kube-agents/deploy/docker-images/)). `Unknown`, `ExporterUnreachable`: three polls in a row had no usable answer. No verdict is taken while the bus rolls, converts or provisions, and the condition keeps its last one meanwhile, however long that lasts; the bus's own conditions report the rollout.",
+	},
+	{
+		Type:    busMetaCurrentConditionType,
+		Written: "Once `BusProvisioned` is True on a bus of more than one server, by the five-minute bus poll while the bus is settled (no roll, conversion or provisioning Job running). Removed on a one-server bus, and while the operator doesn't know its own namespace and service account (it then can't reach the servers)",
+		Meaning: "Whether every bus server is in the JetStream meta group, read from each server's `/jsz` on its monitor port (with or without the metrics exporter). `True`, `AllCurrent`: the servers agree on a meta leader that lists every other server as current. `False`, `ServerOutsideMetaGroup`: a server has been outside the meta group for at least 5 minutes, either not listed as current by the leader the others agree on, or with no leader agreed at all. For one stray, the other servers still hold every stream's quorum, so the bus serves but one more server down stops it, and the message names the server, the leader, since when, and the `kubectl delete pod` that usually brings it back. With more than one server outside under an agreed leader, it says to leave the pods as they are. With no leader agreed, the message says the bus can't place or change streams and that it isn't one stray to restart. `Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`; `Ready` doesn't. `True`, `NoneOutsideLong`: a server named earlier has rejoined while another has been outside less than 5 minutes. A healthy server is listed current within seconds of its pod turning Ready, so one still outside after 5 minutes is stuck, not slow. A poll that can't read a server leaves the condition and the clock as they stand; a server not running (usually one being restarted) restarts the clock. A server the condition already names stays named while it's still outside, across an operator restart or a roll, from the time kept in the `kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. `A2ABusMetaGroup` is the provisioning Job's own check and is separate.",
 	},
 	{
 		Type:    a2aVerifierConditionType,

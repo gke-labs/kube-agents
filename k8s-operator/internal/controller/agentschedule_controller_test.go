@@ -168,7 +168,13 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	// controlled one runs as built-in.
 	builtin := sched.Name
 	f.r = &AgentScheduleReconciler{Client: c, Scheme: c.Scheme(), Submitter: f.gw, Tracker: f.tracker, Stopper: f.stopper, Now: func() time.Time { return f.clock },
-		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} }}
+		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} },
+		// The creator admission policy in place, as the chart ships it, so a
+		// user schedule that passes everything else is admitted.
+		CreatorPolicySignalled: func() bool { return true },
+		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
+	policy, binding := shippedCreatorPolicy(t)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
 	return f
 }
 
@@ -1501,8 +1507,9 @@ func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
 		s.OwnerReferences = nil
 		if stamped {
 			s.Annotations = map[string]string{
-				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "slack",
-				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: testPolicyUID,
 			}
 		}
 	}
@@ -1708,6 +1715,9 @@ func TestTheCapCountsOnlyUserSchedulesThatWouldRun(t *testing.T) {
 		{"unadopted", func(s *agentv1alpha1.AgentSchedule) { s.Annotations = nil }},
 		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}},
+		{"a creator not written under the live policy", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-reinstalled-policy-uid"
 		}},
 		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"

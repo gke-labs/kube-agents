@@ -5644,6 +5644,16 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonSlackConnectionFailed
 		degradedMsg = slackFailed.Message
+	} else if outside := busMetaOutsideCondition(agent); outside != nil {
+		// Degraded only, as the poller reasons above: the bus-stream poller
+		// owns A2ABusServersCurrent (platformagent_a2a_bus_meta_poll.go).
+		// Lost redundancy rather than lost function, since the other
+		// servers hold every stream's quorum, so it ranks below the reasons
+		// above and above the resource refusals, which leave workloads on
+		// defaults that still serve.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonA2ABusServerOutsideMetaGroup
+		degradedMsg = outside.Message
 	} else if reason, msg := specResourceDegraded(agent); reason != "" {
 		// The spec's resource, exec-tier, and admission refusals, last: the
 		// resource and exec checks leave workloads at the operator's defaults,
@@ -7042,8 +7052,9 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		!credentialProxyExecReadyCurrent(agent, execReady) {
 		return false
 	}
-	// Degraded following poller-owned conditions (BusStreamsPresent and
-	// SlackConnected) on a park (#5707): read from the agent itself, so the
+	// Degraded following poller-owned conditions (BusStreamsPresent,
+	// SlackConnected and A2ABusServersCurrent) on a park (#5707): read from
+	// the agent itself, so the
 	// live re-check below judges the live object.
 	if edit, _ := parkBusStreamsDegraded(agent); edit != busStreamsDegradedKeep {
 		return false
@@ -7178,8 +7189,9 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
-	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing
-	// and SlackConnected / SlackConnectionFailed) follow their pollers here
+	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
+	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
+	// A2ABusServerOutsideMetaGroup) follow their pollers here
 	// through a park (parkBusStreamsDegraded).
 	edit, busStreams := parkBusStreamsDegraded(agent)
 	applyParkBusStreamsDegraded(agent, edit, busStreams, now)
