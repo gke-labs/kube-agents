@@ -1633,7 +1633,7 @@ def _posted_run(posts: list[str], text: str, taken: set[int] = frozenset()) -> r
             if end in taken:
                 break
             post = posts[end]
-            rejoined = _rejoin_chunk(rejoined, post) if raw else post
+            rejoined = _likeliest(want, _rejoin_chunk(rejoined, post)) if raw else post
             raw += post
             plain, undone = _one_space(raw), _one_space(rejoined)
             if want in (plain, undone):
@@ -1646,18 +1646,38 @@ def _posted_run(posts: list[str], text: str, taken: set[int] = frozenset()) -> r
     return range(0)
 
 
-def _rejoin_chunk(head: str, post: str) -> str:
+def _likeliest(want: str, readings: list[str]) -> str:
+    """The first of ``readings`` that is still ``want`` or a start of it
+    (a trailing chunk-fence close aside), else the first."""
+    for reading in readings:
+        got = _one_space(reading.removesuffix(_CHUNK_FENCE_CLOSE))
+        if want.startswith(got) or _one_space(reading) == want:
+            return reading
+    return readings[0]
+
+
+def _rejoin_chunk(head: str, post: str) -> list[str]:
     """``head`` followed by ``post`` with what the chunker added at the cut
     between them taken back out: a fence it closed and reopened, or a table
-    head it carried into ``post``."""
+    head it carried into ``post``. Most likely reading first.
+
+    A fence reopened after a cut that left no line break (a hard cut, mid
+    word) is the fence and a line break the chunker added; after a cut on a
+    line break it is the fence alone, and the break is the text's. A post
+    can't say which, so both readings are offered (:func:`_posted_run` keeps
+    the one that still matches)."""
     if head.endswith(_CHUNK_FENCE_CLOSE) and post.startswith(_CHUNK_FENCE):
-        return head[: -len(_CHUNK_FENCE_CLOSE)] + post[len(_CHUNK_FENCE) :]
+        kept = head[: -len(_CHUNK_FENCE_CLOSE)]
+        readings = [kept + post[len(_CHUNK_FENCE) :]]
+        if post.startswith(_CHUNK_FENCE + "\n"):
+            readings.append(kept + post[len(_CHUNK_FENCE) + 1 :])
+        return readings
     lines = post.split("\n", 2)
     if len(lines) >= 2 and "|" in lines[0] and _TABLE_DELIMITER_ROW.match(lines[1]):
         table_head = lines[0] + "\n" + lines[1]
         if table_head in head:
-            return head + post[len(table_head) :]
-    return head + post
+            return [head + post[len(table_head) :]]
+    return [head + post]
 
 
 def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:

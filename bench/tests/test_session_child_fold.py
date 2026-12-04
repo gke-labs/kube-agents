@@ -246,3 +246,23 @@ def test_two_children_with_the_same_answer_each_take_their_own_post() -> None:
     posts = ["On it.", "ok", "ok", "Both fine."]
     sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, kids))
     assert len(sections) == 2 and lifted == {1, 2}
+
+
+def test_a_fence_hard_cut_mid_word_still_matches() -> None:
+    """A fenced line with no break to cut on is cut at a byte offset, mid
+    word, and the chunker reopens the fence with a line break of its own
+    ("```\\n"). That break isn't the text's, so the halves of the word join
+    back up; a cut that fell on the text's own line break keeps it."""
+    blob = "x" * 40
+    result = f"Payload:\n```\n{blob}\n```"
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result=result)
+    hard_cut = [f"Payload:\n```\n{blob[:25]}\n```", f"```\n{blob[25:]}\n```"]
+    assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, hard_cut, [child])) == [
+        f"Result of delegated task kid-1:\n{result}"
+    ]
+    two_lines = f"Log:\n```\nline one\nline two\n```"
+    kid = inject.ProbeChild("kid-2", state="completed", final=True, result=two_lines)
+    line_cut = ["Log:\n```\nline one\n```", "```\nline two\n```"]
+    assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, line_cut, [kid])) == [
+        f"Result of delegated task kid-2:\n{two_lines}"
+    ]
