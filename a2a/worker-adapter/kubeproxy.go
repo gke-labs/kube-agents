@@ -120,6 +120,7 @@ const (
 	// message.
 	kubeProxyNoTaskMessage        = "worker-adapter: this pod is running no task, so there is no cluster to read. kubectl works only while a task runs."
 	kubeProxyNoClusterMessage     = "worker-adapter: this task was given no cluster, so kubectl has nothing to read. This is the task's scope, not an error to work around."
+	kubeProxyProjectTargetMessage = "worker-adapter: this task reads a project, not a cluster, so kubectl has nothing to read. This is the task's scope, not an error to work around."
 	kubeProxyUnaddressedMessage   = "worker-adapter: this task has a cluster, but one this path can't address, so kubectl can't reach it from here. Retrying won't change that; say so in the task's report."
 	kubeProxyNotProxyMessage      = "worker-adapter: this listener serves kubectl on this pod only."
 	kubeProxyNotFoundMessage      = "worker-adapter: only paths under " + kubeProxyPathPrefix + " are served, in their plain form: a cluster with no percent-encoding, and no . or .. segment."
@@ -663,7 +664,8 @@ func (p *KubeProxyLoopback) newTask(id, credential, target, refusal string) *kub
 // the task. credential is the task's cluster credential as the dispatcher's
 // confirm carried it. An empty one, or one whose claims name no cluster (a
 // report credential), leaves the task with none, and its requests are told
-// so. One that isn't shaped like a credential, whose claims can't be read,
+// so; one naming a project alone (#6667) is told it reads a project. One
+// that isn't shaped like a credential, whose claims can't be read,
 // or whose cluster doesn't fit a context name also leaves the task with
 // none, but that task has a cluster: it is logged once here, by task and
 // never by credential, and its requests are told the cluster can't be
@@ -677,6 +679,10 @@ func (p *KubeProxyLoopback) BeginTask(id, credential string) (string, func()) {
 	case len(credential) > maxTaskCredentialBytes || !taskCredentialShape.MatchString(credential):
 		p.log.Warn("kube-proxy loopback: the task's cluster credential isn't shaped like one; the task's kubectl will be refused", "task", id)
 		refusal = kubeProxyUnaddressedMessage
+	case taskTargetsProject(credential):
+		// A project target (#6667) has no cluster: its kubectl is told so,
+		// and nothing is logged, since nothing is wrong with the credential.
+		refusal = kubeProxyProjectTargetMessage
 	default:
 		var targeted bool
 		if target, targeted = taskTargetContext(credential); target == "" && targeted {
@@ -796,6 +802,14 @@ func writeKubeProxyStatus(w http.ResponseWriter, code int, message string) {
 	w.Header().Set(kubeProxyContentTypeHeader, kubeProxyContentType)
 	w.WriteHeader(code)
 	_, _ = w.Write(append(body, '\n'))
+}
+
+// taskTargetsProject is whether a task's credential names a project and no
+// cluster (#6667), read without verifying it, as taskTargetContext reads it.
+// It chooses only which refusal the task's kubectl hears.
+func taskTargetsProject(credential string) bool {
+	target, err := taskcred.UnverifiedTarget(credential)
+	return err == nil && target != nil && target.IsProject()
 }
 
 // taskTargetContext is the kubeconfig context of the cluster a task's

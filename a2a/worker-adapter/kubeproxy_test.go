@@ -812,8 +812,8 @@ func TestATasksHarnessIsPointedAtTheLoopback(t *testing.T) {
 // task with no cluster: the placeholder context the harness was given.
 const kubeTestBarePath = "/clusters/" + kubeProxyNoTargetContext + "/api?timeout=32s"
 
-// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, and
-// one whose target can't be addressed, each get their own message on the
+// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, one
+// whose target names a project alone, and one whose target can't be addressed, each get their own message on the
 // placeholder context's path, on any other cluster's path and on a bent
 // one, with nothing sent upstream. So does a pod running no task. A task
 // that has a target is refused the placeholder like any cluster but its own,
@@ -841,6 +841,7 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 	for _, tc := range []struct{ when, credential, message string }{
 		{"a task given no cluster", "", kubeProxyNoClusterMessage},
 		{"a report task", reportCredential(), kubeProxyNoClusterMessage},
+		{"a task reading a project", sharedFixtureToken(t, "a project target"), kubeProxyProjectTargetMessage},
 		{"a task whose cluster can't be addressed", claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"alpha"}}}`), kubeProxyUnaddressedMessage},
 		{"a task with a misshapen credential", "not a credential", kubeProxyUnaddressedMessage},
 	} {
