@@ -2884,13 +2884,12 @@ profile tier's ServiceAccount to its (profile, tier), and that account may prese
 profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no
 entry in `CREDENTIAL_PROXY_ALLOWED_CALLERS`, and an entry there doesn't widen who may present the profile audience.
 The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`), so it changes without a restart.
-Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates.
+Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
 It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
 worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
 the map last loaded; it is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
-and one missing at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
-map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without
-`CREDENTIAL_PROXY_PROFILE_AUDIENCE` the broker still starts: it confers no profile role, logs an error and reports
+and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
+map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
 the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in
 `X-Kube-Agents-Task-Credential`, bound to the caller's pod, and is confined to that
 credential's cluster and project. Profile calls together hold at most

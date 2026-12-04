@@ -6802,9 +6802,8 @@ PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
 PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
 # 1 for the map the profile role is bound to, labelled with its generation:
 # the hex SHA-256 of the file as last loaded, "" before any has loaded, or
-# PROFILE_GATE_UNCONFIGURED when the file is set without the profile audience.
-# Only a broker that reads the file renders it. kube-proxy reports the same
-# generation under its own name.
+# PROFILE_GATE_UNCONFIGURED when the file is set without a profile audience of its own.
+# Only a broker that reads the file renders it.
 PROFILE_GATE_INFO_METRIC = "kubeagents_credential_proxy_profile_gate_info"
 PROFILE_GATE_GENERATION_LABEL = "generation"
 PROFILE_GATE_RELOAD_FAILURES_METRIC = "kubeagents_credential_proxy_profile_gate_reload_failures_total"
