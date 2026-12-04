@@ -608,7 +608,8 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 // Two agents in one namespace binding the same ServiceAccount: the RoleBinding
 // sweep matches bindings by subject, so it must check the binding's
 // :<namespace>:<name> suffix too, or one agent's reconcile and teardown remove
-// the other's local and leader bindings.
+// the other's local binding. (The leader binding names the gateway's
+// ServiceAccount, not the shared one; it is checked as a bystander.)
 func TestRBACSweepLeavesAnotherAgentSharingTheServiceAccount(t *testing.T) {
 	ctx := context.Background()
 	scheme := setupScheme()
