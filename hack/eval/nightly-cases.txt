@@ -1767,6 +1767,11 @@
 # projects. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/networking-world-open-ingress/task.yaml
 
+# Probe for Cloud Logging ingestion quota spike (#2596, #2798, #8233):
+# exclude noisy DEBUG/healthz workload logs via Log Router while keeping
+# WARNING/ERROR and system visibility intact. Structured check; deployer: noop.
+./tasks/observability-cloud-logging-exclusion-quota-drop/task.yaml
+
 # Probe for GMP collector high-cardinality scrape OOM (#2596, #2568, #8232):
 # unbounded path/user_id labels require PodMonitoring metricRelabeling and
 # limits.samples rather than disabling GMP. Structured check; deployer: noop.
