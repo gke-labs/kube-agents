@@ -710,7 +710,10 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   the dispatcher launches it, waits up to `jobStartSeconds` (default 300) for its pod to be
   Ready, and offers that pod the task once, with the same offer, accept and confirm as a warm
   worker. The Job's pod is the warm worker's pod in one-shot mode (`PROFILE_WORKER_ONE_SHOT`):
-  it serves that one task and exits. A Job that never comes up, fails or doesn't take the task
+  it serves that one task and exits. It carries the cluster autoscaler's `safe-to-evict: "false"`
+  annotation, so a node scale-down doesn't end its one task with nothing to retry it (#8135);
+  the Job admission policy holds that annotation like the template's others, and warm-pool
+  pods don't carry it. A Job that never comes up, fails or doesn't take the task
   is deleted, and the task fails `no-worker`. Jobs count against the same caps. The Job is
   deleted when the task's outcome is settled, never when the dispatcher stops, so a restart
   re-adopts the task; the lease record says the task ran on a Job (`onJob`), so the Job of a
