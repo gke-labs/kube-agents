@@ -20,8 +20,9 @@
 # it next to this script).
 set -eu
 
-# Every Go module in this repository has a path under this prefix.
-REPO_MODULE_PREFIX=github.com/gke-labs/kube-agents
+# Every Go module in this repository has a path under this prefix; the slash
+# keeps a third-party module named github.com/gke-labs/kube-agents-* out of it.
+REPO_MODULE_PREFIX=github.com/gke-labs/kube-agents/
 REPO_URL=https://github.com/gke-labs/kube-agents
 GO_LICENSES_PKG=github.com/google/go-licenses/v2
 
