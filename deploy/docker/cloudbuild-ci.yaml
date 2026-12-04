@@ -266,16 +266,17 @@ steps:
           exit 0
         fi
         set -e
-        build_and_push() { # <Dockerfile suffix> <image URI> <build context>
+        build_and_push() { # <Dockerfile suffix> <image URI> <build context> [extra docker build args...]
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
             --build-arg NODE_IMAGE="$_DOCKER_HUB_MIRROR/library/node" \
+            "$${@:4}" \
             "$$3"
           docker push "$$2"
         }
         build_and_push gateway "$_A2A_GATEWAY_URI" a2a
         build_and_push authcallout "$_A2A_CALLOUT_URI" a2a
-        build_and_push worker "$_A2A_WORKER_URI" .
+        build_and_push worker "$_A2A_WORKER_URI" . --build-arg KUBE_AGENTS_VERSION="$_KUBE_AGENTS_VERSION"
         build_and_push verifier "$_A2A_VERIFIER_URI" a2a
         build_and_push console "$_A2A_CONSOLE_URI" a2a
         build_and_push dispatcher "$_A2A_DISPATCHER_URI" a2a

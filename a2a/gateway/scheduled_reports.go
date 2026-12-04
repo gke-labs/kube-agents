@@ -81,6 +81,11 @@ const (
 	// batch's own budget (turnTimeout) has less left, less
 	// scheduledKVReserve for the outcome's write.
 	scheduledPostTimeout = 20 * time.Second
+	// scheduledPostStale is the age past which a post started with no
+	// outcome recorded, or a day's thread claim never filled in, is read
+	// as dead: the post's own time, plus the reserve its thread and
+	// outcome writes run in.
+	scheduledPostStale = scheduledPostTimeout + scheduledKVReserve
 	// scheduledKVReserve is what a post leaves of the batch's budget for
 	// the record writes after it.
 	scheduledKVReserve = 10 * time.Second
@@ -124,7 +129,7 @@ type ScheduledReport struct {
 	Attempts  int    `json:"attempts,omitempty"`
 	// PostStartedAt is when the post in flight began, written before it
 	// and cleared with its outcome: a record still posting with one older
-	// than scheduledPostTimeout lost its outcome, and is post_unknown.
+	// than scheduledPostStale lost its outcome, and is post_unknown.
 	PostStartedAt time.Time `json:"postStartedAt,omitzero"`
 }
 
@@ -198,9 +203,8 @@ type homePost struct {
 // homeReporter posts a report to the install's home channel through the
 // chat.notify route (Notifier): homeChannel is the channel a home post goes
 // to now, "" for none (the route's notifyNoHome), and postHomeReport posts
-// text there. thread is "" for a new message; one thread per schedule per UTC
-// day (the design's SCHEDULE_THREADS) passes the day's thread here in a
-// later change.
+// text there. thread is "" for a new message, or the schedule's thread for
+// the UTC day (postScheduledReport, schedule_threads.go).
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string) (homePost, error)
@@ -266,7 +270,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 	text, silent := scheduledReportFrom(s.Status.State, result, reason)
 	report := ScheduledReport{
-		TaskID: taskID, Profile: ref.Addressee, FinishedAt: time.Now().UTC(),
+		TaskID: taskID, Profile: ref.Addressee, FinishedAt: g.scheduleClock().UTC(),
 		State: s.Status.State, Silent: silent, Text: truncateReport(text),
 	}
 	if ref.Requester != nil {
@@ -310,7 +314,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		report = *have
 		if !report.PostStartedAt.IsZero() {
 			// A post began and its outcome never came back.
-			if time.Since(report.PostStartedAt) < scheduledPostTimeout && try.redeliverable {
+			if g.scheduleClock().Sub(report.PostStartedAt) < scheduledPostStale && try.redeliverable {
 				// It may still be in flight: look again later.
 				return true
 			}
@@ -350,14 +354,16 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 		return try.redeliverable
 	}
 	// The record first, saying a post is starting.
-	report.PostStartedAt = time.Now().UTC()
+	report.PostStartedAt = g.scheduleClock().UTC()
 	if rev, err = store.put(key, report, rev); err != nil {
 		return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
 	}
 
-	// One message per run; the thread is the day's in a later change.
+	// Into the schedule's thread for the UTC day, or a new one
+	// (schedule_threads.go).
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	post, postErr := reporter.postHomeReport(postCtx, home, "", report.Text)
+	canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
+	post, postErr := g.postScheduledReport(postCtx, reporter, home, report, canWait)
 	cancel()
 	report.Attempts++
 	report.PostStartedAt = time.Time{}
@@ -382,7 +388,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 	if _, err := store.put(key, report, rev); err != nil {
 		// The record still says a post started: a redelivery reads it as
-		// post_unknown once scheduledPostTimeout has passed, and posts
+		// post_unknown once scheduledPostStale has passed, and posts
 		// nothing.
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 	}
@@ -415,28 +421,53 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 	return false
 }
 
-// scheduledStore reads and writes SCHEDULED_REPORTS records, each operation
-// on its own scheduledKVTimeout off ctx's values but not its cancellation,
-// retried as the relay's record writes are.
+// scheduledStore reads and writes a bucket's records, each operation on its
+// own scheduledKVTimeout inside ctx, retried as the relay's record writes
+// are while ctx lasts. The records' store takes ctx's values without its
+// cancellation, so an outcome is written after the post used the batch's
+// time; a thread store's ctx is the slice of the post's budget it may spend.
 type scheduledStore struct {
-	g   *Gateway
-	ctx context.Context
+	g      *Gateway
+	ctx    context.Context
+	bucket string
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
-	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx)}
+	return scheduledStore{g: g, ctx: context.WithoutCancel(ctx), bucket: lib.ScheduledReportsBucket}
 }
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
-	return withRetry(kvRetryAttempts, func() error {
+	var err error
+	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+		if attempt > 0 {
+			// withRetry's linear backoff, cut short by the store's own
+			// deadline when it has one.
+			select {
+			case <-st.ctx.Done():
+				return err
+			case <-time.After(time.Duration(attempt) * kvRetryPause):
+			}
+		}
+		if st.g.scheduledKVHook != nil {
+			st.g.scheduledKVHook(st.bucket)
+		}
 		ctx, cancel := context.WithTimeout(st.ctx, scheduledKVTimeout)
-		defer cancel()
-		kv, err := st.g.client.KV(ctx, lib.ScheduledReportsBucket)
-		if err != nil {
+		var kv jetstream.KeyValue
+		if kv, err = st.g.client.KV(ctx, st.bucket); err == nil {
+			err = f(ctx, kv)
+		}
+		cancel()
+		// A create on a key that exists and an update of a revision that
+		// moved are answers, not outages: trying again changes nothing. A
+		// fenced write is withRetry's one stop, kept here.
+		if err == nil || errors.Is(err, ErrFenced) || errors.Is(err, jetstream.ErrKeyExists) || isMintedAlready(err) {
 			return err
 		}
-		return f(ctx, kv)
-	})
+		if st.ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
 }
 
 // get reads key's record and its revision, nil when there is none.
@@ -550,6 +581,14 @@ func (n *Notifier) homeChannel() string {
 // owns the route's state.
 func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
+	// A thread is held to the home channel and put in the form the poster
+	// takes, as validate does for a chat.notify request's.
+	if thread != "" && n.threadOK != nil && !n.threadOK(thread, home) {
+		return homePost{}, fmt.Errorf("thread %q is not a thread of the home channel", thread)
+	}
+	if thread != "" && n.threadTS != nil {
+		thread = n.threadTS(thread)
+	}
 	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread}, home: home, dropLate: true,
 		answer: func(r lib.NotifyReply) { answers <- r }}
 	if dl, ok := ctx.Deadline(); ok {

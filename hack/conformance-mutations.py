@@ -618,6 +618,16 @@ MUTATIONS: list[Mutation] = [
         "that died reads as never started",
     ),
     Mutation(
+        "A3-report-run-record-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])\n",
+         "                pass\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "let a scheduled task write any run's state or report record, since the run "
+        "write's stream and key rules already hold it to its own stream -- a task "
+        "then overwrites the baseline the next run starts from, or the seed",
+    ),
+    Mutation(
         "A3-report-run-start-any-task",
         "agents/platform/scripts/credential_proxy.py",
         ("                rule = report_run_start_permitted(role, task, segments[-1])\n",
