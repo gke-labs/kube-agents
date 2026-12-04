@@ -429,7 +429,8 @@ on `pods` in the caller's namespace. The audiences themselves are fixed at start
 Breaking any of these is an `*AudienceCallersError` at startup. Because a set can change, the rule
 that a caller is admitted for one audience is checked on every request instead of at startup: a
 caller that `--allowed-callers`, the session callers, `Options.AudienceCallers` or another
-reloadable set admits is refused for a reloadable audience. An empty set admits no one.
+reloadable set admits is refused for a reloadable audience. An empty set admits no one. So does one
+set bound to two reloadable audiences: each audience's check finds the caller in the other's set.
 
 `proxyserver.NewHandler` returns the handler `Run` would serve for the same arguments and options,
 with the flags registered on a `flag.FlagSet` the caller passes and nothing started. It is for a
