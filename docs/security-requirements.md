@@ -95,13 +95,13 @@ The broker authenticates every caller. A caller presents an audience-bound proje
 token (one hour; the audience is per pod: `kubeagents-credential-proxy` for the sandbox,
 `kubeagents-credential-proxy-chat` for the gateway, `kubeagents-credential-proxy-watcher` for the
 watchers in the gateway Pod's `agent-api-auth` container, `kubeagents-credential-proxy-a2a-chat` for
-the A2A gateway when it consumes Google Chat, `kubeagents-credential-proxy-a2a-reports` for the A2A gateway on every install, `kubeagents-credential-proxy-mcp` for the A2A MCP server's pod unless `A2A_MCP_DOOR=false` (while the `PlatformAgent` controls its ServiceAccount), `kubeagents-credential-proxy-teams-inbound` for the Teams inbound receiver when it is enabled, and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), `kubeagents-credential-proxy-session` for the session pods,
+the A2A gateway when it consumes Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-reports` for the A2A gateway on every install, `kubeagents-credential-proxy-mcp` for the A2A MCP server's pod unless `A2A_MCP_DOOR=false` (while the `PlatformAgent` controls its ServiceAccount), `kubeagents-credential-proxy-teams-inbound` for the Teams inbound receiver when it is enabled, and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), `kubeagents-credential-proxy-session` for the session pods,
 bound to their ServiceAccount as [spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next) describes,
 and, with an `AgentProfile` bound, `kubeagents-credential-proxy-profile`
 for each profile tier's ServiceAccount, as [spec-subagent-profiles.md](designs/spec-subagent-profiles.md) describes)
 as a bearer header, and the broker verifies
 it with a `TokenReview` before serving any path on that listener but `/healthz`;
-`CREDENTIAL_PROXY_ALLOWED_CALLERS` names the ServiceAccounts allowed to call. Up to two other
+`CREDENTIAL_PROXY_ALLOWED_CALLERS` names the ServiceAccounts allowed to call, except the profile audience's, whose callers are the profile identity map's keys. Up to two other
 TCP listeners in the pod are the runtime's own, both unauthenticated like `/healthz`, and Envoy
 opens a third: its health listener on 8768 serves the Pod's readiness probe, routes `/healthz`
 alone to the runtime through a cluster with its own small circuit breaker, and is opened to no

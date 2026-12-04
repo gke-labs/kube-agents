@@ -211,10 +211,12 @@ shorten it; a release URL fetched any other way, such as a wget loop, an `ADD` o
 fails it.
 
 `docker-build.yml` also retries whole steps: the buildx setup and each image build that fetches
-from the network run once more, after a pause, when the first attempt fails. The in-image gate
+from the network run once more, after a pause, when the first attempt fails. The buildx retry pulls the same builder
+image from Docker Hub, because the `mirror.gcr.io` throttle outlasts the pause;
+every other retry repeats its first attempt. The in-image gate
 check runs once, because its failure is a test verdict. A new `docker/setup-buildx-action` or
 `docker/build-push-action` step there takes the same id, pause and retry steps, or joins
-`_EXEMPT_STEPS` with a reason. `python3 -m unittest tests.test_docker_build_retry` checks the
+`_EXEMPT_STEPS` with a reason; a retry that changes an input is named in `_RETRY_INPUT_OVERRIDES`. `python3 -m unittest tests.test_docker_build_retry` checks the
 shape.
 
 `docs-deploy.yml` retries its `actions/deploy-pages` step with the same pause and retry steps,
@@ -244,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -326,6 +328,14 @@ above. The before run has to reproduce the alert at `main`'s line, and the SARIF
 names the source the flagged line was reached from; the after run reports none. Quote both under
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
+
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. The header of the workflow says what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under
@@ -871,6 +881,37 @@ The follow-up that drops that lever sets `EVAL_REVALIDATION_NOT_BEFORE` on the j
 as the variable, so step 0 never reuses a green first reported before it, however long its pull
 request sat.
 
+On-demand smoke triggering in [`auto-enqueue.yml`](../.github/workflows/auto-enqueue.yml) is wired
+through [`scripts/smoke_trigger.py`](../scripts/smoke_trigger.py) and defaults to
+`SMOKE_TRIGGER_MODE=off` (inert for minting and posting; runs on `main` only and never on
+`merge-queue-dry-run`). It shares `auto-enqueue.yml`'s `vars.MERGE_QUEUE == 'on'` gate and its
+`lgtm`/`approved`/`do-not-merge*` label fast path, so `push` mode, `ok-to-test`, eager/sample runs,
+and `hold-unresolved-threads.yml` unholds wait up to five minutes for the scheduled sweep. When
+switched on (`approval` or `push`), the sweep posts a deduplicated
+`/test pull-kube-agents-smoke-test` comment using a separate `permission-pull-requests: write`-only
+token minted from the merge-queue App (`SMOKE_TRIGGER_TOKEN`), skipping pull requests already in the
+merge queue or already carrying a smoke status (re-checked via REST right before posting). Optional
+repository variables `SMOKE_EAGER_RE` (regex matching high-signal paths) and `SMOKE_SAMPLE_PCT`
+(`0`–`100` deterministic bucket) trigger earlier on unheld trusted pull requests in `approval` mode.
+Before enabling on-demand mode, verify two runtime assumptions against the live repository: (a) that
+`GITHUB_TOKEN` sees `OWNER`/`MEMBER` in GraphQL `authorAssociation` for private org members (see
+[`pr-comment-conversation.md`](designs/pr-comment-conversation.md) — installation tokens without org
+`members: read` can return `CONTRIBUTOR`), and (b) that one real comment post succeeds under the
+`permission-pull-requests: write`-only App token. To switch the blocking job to on-demand: (1) list
+the posting App under `trusted_apps` in `GoogleCloudPlatform/oss-test-infra`'s
+`prow/oss/plugins.yaml`, (2) set `SMOKE_TRIGGER_MODE=approval` (and
+`SMOKE_TRIGGER_ALLOW_EXTERNAL=true` only after `trusted_apps` is live, otherwise approved external
+pull requests without `ok-to-test` wait), and (3) remove `skip_if_only_changed` (leaving explicit
+`always_run: false` with no path trigger or YAML merge) from `pull-kube-agents-smoke-test` in
+`oss-test-infra` alongside flipping `PROW_JOB_EXPECTED_MODE` to `PROW_MODE_ON_DEMAND` in
+[`scripts/test_smoke_skip_paths.py`](../scripts/test_smoke_skip_paths.py). To revert immediately
+without waiting on `oss-test-infra`, set `SMOKE_TRIGGER_MODE=push`; once `skip_if_only_changed` is
+restored in `oss-test-infra` (and `PROW_JOB_EXPECTED_MODE` is back to `PROW_MODE_SKIP_LIST`), set
+`SMOKE_TRIGGER_MODE=off`. Invalid trigger variable values (even while `SMOKE_TRIGGER_MODE=off`), a
+token-mint failure, or a missing `SMOKE_TRIGGER_TOKEN` skip only the trigger so auto-merge and
+dequeue keep running; scheduled and manually dispatched runs exit non-zero (red), while
+`pull_request_target` runs log the error and continue.
+
 **To see what a pull request is waiting for,** read the two gates and the smoke on its head, then
 its labels and whether auto-merge is on. The gates are posted only when green; the log of a
 `Merge Gate` run names the reason for one that is not (a run that a smoke status started is listed
@@ -931,7 +972,12 @@ between the attempts, so the code was not the cause; the issue is where the occu
 until someone
 reads them together. It never closes an issue, because every green run of a flaky check looks like a
 fix from the outside; close it when the cause is fixed, and a recurrence opens a new one that links
-back. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
+back. The issue list can trail a write by more than an hour, so the tracker does not find its
+issues through the list alone: it keeps their numbers in an index file that the workflow carries
+between runs in the Actions cache, and reads each indexed issue by number, which is current. Two
+issues for one class can still happen while the list trails, for example when a `run_id` dispatch
+runs beside a sweep; the script and the workflow comments list the other cases. Close the later
+issue as a duplicate. `scripts/notify_flaky_check.py` holds the reasoning and the watched list, and says why
 `Validate PR Title` and `Security Scanning` are left off. The sweep reads runs created in the last
 few days (`SWEEP_WINDOW_DAYS` in the script); a re-run later than that is recorded by dispatching
 the workflow with the run's id and `dry_run` off.

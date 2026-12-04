@@ -2881,7 +2881,17 @@ label name, is refused under `caller.vcs-query`. A profile `identity` with no re
 managed repositories' names, read-only, and nothing else. The shell is held to none of this. No
 other write is the profile role's. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
 profile tier's ServiceAccount to its (profile, tier), and that account may present only the
-profile audience. Each call also carries the dispatcher's signed task credential in
+profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no
+entry in `CREDENTIAL_PROXY_ALLOWED_CALLERS`, and an entry there doesn't widen who may present the profile audience.
+The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`), so it changes without a restart.
+Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
+It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
+worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
+the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, which the operator renders from the map it wrote, unless it only takes workers away.
+An unbind thus takes effect on the reload, and a file edited in place of the operator's can't add a worker or change one's tier. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
+and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
+map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
+the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in
 `X-Kube-Agents-Task-Credential`, bound to the caller's pod, and is confined to that
 credential's cluster and project. Profile calls together hold at most
 `CREDENTIAL_PROXY_PROFILE_SLOTS` of the command slots
@@ -3210,9 +3220,9 @@ its own and take the annotation off the gateway's. Neither ships today.
 its callers, but `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount and
 nothing varies on which one presented the token. What separates them is the audience and
 the role table it feeds ([Caller authentication](#caller-authentication)), and that rests
-entirely on the operator projecting a distinct audience per Pod: an install whose broker
-has no `CREDENTIAL_PROXY_CHAT_AUDIENCE` is back to one role for every caller. Federation
-does not fix this one.
+entirely on the operator projecting a distinct audience per Pod: a service-account broker
+with no `CREDENTIAL_PROXY_CHAT_AUDIENCE`, or one equal to the shell's, refuses to start
+rather than give every caller one role. Federation does not fix this one.
 
 ---
 

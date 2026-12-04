@@ -93,6 +93,12 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	credentialProxyWithPlugins := buildCredentialProxyDeploymentForPlugins(agent, "p", nil, allBrokerCallersOwned, credentialProxyProfileConfig{}, false)
 	credentialProxyExecTier := buildCredentialProxyExecTierDeployment(agent, credentialProxy)
 	kubeProxy := buildKubeProxyDeployment(agent, "", true, "t")
+	// With the task credential gate an install with AgentProfiles renders,
+	// through the wrapper that takes a profile configuration and the render
+	// the reconciler calls with the gate's environment. All three are
+	// pod-bearing builders, so all three pods reach the assertion.
+	kubeProxyGated := buildKubeProxyDeploymentForProfiles(agent, "", true, "t", profileBrokerConfig())
+	kubeProxyWithGateEnv := buildKubeProxyDeploymentWithGateEnv(agent, "", true, "t", kubeProxyProfileEnv(profileBrokerConfig()))
 	a2aGateway := buildA2AGatewayDeployment(agent)
 	a2aCallout := buildA2ACalloutDeployment(agent, "", 1)
 	a2aVerifier := buildA2AVerifierDeployment(agent)
@@ -110,6 +116,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	nats := buildA2ANATSStatefulSet(agent, "c")
 	provision := buildA2AProvisionJob(agent)
 	provisionThird := a2aProvisionJobForm(agent, true)
+	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
 	// The bus migration's pin and unpin Jobs share one builder, its
 	// snapshot, restore and rollback pods another, and its hashing pod a
 	// third; none mounts the agent's claim.
@@ -125,6 +132,8 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildCredentialProxyDeploymentForPlugins", credentialProxyWithPlugins.Name, credentialProxyWithPlugins.Spec.Template.Spec},
 		{"buildCredentialProxyExecTierDeployment", credentialProxyExecTier.Name, credentialProxyExecTier.Spec.Template.Spec},
 		{"buildKubeProxyDeployment", kubeProxy.Name, kubeProxy.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentForProfiles", kubeProxyGated.Name, kubeProxyGated.Spec.Template.Spec},
+		{"buildKubeProxyDeploymentWithGateEnv", kubeProxyWithGateEnv.Name, kubeProxyWithGateEnv.Spec.Template.Spec},
 		{"buildA2AGatewayDeployment", a2aGateway.Name, a2aGateway.Spec.Template.Spec},
 		{"buildA2ACalloutDeployment", a2aCallout.Name, a2aCallout.Spec.Template.Spec},
 		{"buildA2AVerifierDeployment", a2aVerifier.Name, a2aVerifier.Spec.Template.Spec},
@@ -136,6 +145,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildA2ATeamsInboundDeployment", teamsInbound.Name, teamsInbound.Spec.Template.Spec},
 		{"buildA2AProvisionJob", provision.Name, provision.Spec.Template.Spec},
 		{"a2aProvisionJobForm", provisionThird.Name, provisionThird.Spec.Template.Spec},
+		{"buildA2ASessionStateCompactJob", kvCompact.Name, kvCompact.Spec.Template.Spec},
 		{"buildBusMigrationJob", busPin.Name, busPin.Spec.Template.Spec},
 		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
 		{"buildBusHashPod", busHash.Name, busHash.Spec},

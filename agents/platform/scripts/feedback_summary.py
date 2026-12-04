@@ -53,7 +53,7 @@ import subprocess
 import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, TextIO, Tuple
 
-# Independent of the gateway's usageSummaryMaxLines: this block has lines the
+# Independent of the chat block's usageSummaryMaxLines (a2a/lib/feedbacksummary): this block has lines the
 # gateway's lacks.
 SUMMARY_MAX_LINES = 61
 SUMMARY_TITLE = "kube-agents usage & feedback summary"
@@ -228,7 +228,7 @@ BROKER_SUBCOMMANDS: Mapping[str, frozenset] = {
     "gcloud": frozenset({
         "artifacts", "asset", "auth", "billing", "components", "compute", "config",
         "container", "iam", "info", "init", "logging", "monitoring", "projects",
-        "resource-manager", "services", "version",
+        "recommender", "resource-manager", "services", "version",
     }),
     "git": frozenset({
         "add", "am", "apply", "archive", "blame", "branch", "bundle", "cat-file",

@@ -91,7 +91,7 @@ up), and frames the report ahead of the user's words with the hook's
 notice and token list.
 
 With `KAGE_SLACK_UX` on, the Slack leg of a fleet-audit job's report, and the Google Chat
-leg, sends a
+and Microsoft Teams legs, send a
 headline in place of the report (`slack_audit_report.py`, called from
 `relay_cron_report`), provided a chat id or a Slack
 home channel is known (or the leg is one the gateway routes, which holds its home channel), the job's `skills` (a list or one string, or the legacy `skill`) include
@@ -117,13 +117,22 @@ reach seeded-c, so this run didn't check it." when every reason says the cluster
 was unreachable, "Didn't check seeded-c this run." otherwise, or a count past
 three names), or, when the body has no such table, gives the relayed line's own
 words for what was not scanned, since a silent gap reads as clean; then the
-ledger link. The relayed line itself, which carries the resolved count and any
-remediation pull requests, is left off the headline and is not posted under it either: every headline links the ledger issue, whose delta comment lists the resolved findings and which the remediation pull requests link back to. The relayed line is the report's last line; when that line is only the ledger link,
+ledger link. When the relayed report lists fix pull requests this run opened in
+the ledger's repository (`- Pull requests opened: <url>, ...`), the card leads
+with them directly under the headline and above the findings (`Opened 4 fix pull
+requests: #101, #102, #103, #104`, capped at five with an `and N more` tail),
+with a `Fix PR #N ↗` link button for each ahead of the ledger button (and inline
+`[PR #N](url)` links in the markdown text and fallback). When a run opened no
+fix pull requests, the card stays unchanged. The relayed line itself, which
+carries the resolved count, is left off the headline and is not posted under it
+either: every headline links the ledger issue, whose delta comment lists the
+resolved findings. The relayed line is the report's last line; when that line is only the ledger link,
 the last unindented, non-list line above it that reads as the audit line (its coverage, a
 findings total or a change count) stands in for it, else the last such line with any count. A closed issue is a clean run, which closes the ledger and then retitles it to
 0 findings above its old body, so the headline is "<Name>: clean. Ledger closed."
 and the link, unless the relayed line counts a finding. When the issue cannot be read or does not parse,
-the leg posts the relayed line in bold with the link. Not parsing includes a title
+the leg posts the relayed line in bold (with the opened fix PRs line beneath it
+when any were opened) and the ledger link. Not parsing includes a title
 of 0 findings, a body listing no finding, a "<n> new" above the
 title's count, a title whose count disagrees with the finding total the relayed
 line states, an issue that disagrees with the count the line leads with (fleet-audit's own
@@ -161,9 +170,10 @@ headline beside the scheduler's raw copy.
 
 When the credential proxy's Slack relay is also in the environment and the issue
 parses, the headline goes out as Block Kit instead of text. `_post_audit_blocks`
-builds it with `slack_audit_report.blocks_from_issue` (the same headline, rows and
-lines, a "Look at the first one" button when a finding is listed, and a link button
-to the ledger; nothing folds) and posts it once through `slack_blocks_post`
+builds it with `slack_audit_report.blocks_from_issue` (the same headline, opened
+fix PRs line when any, rows and lines, a "Look at the first one" button when a
+finding is listed, and link buttons for up to five opened fix PRs ahead of the
+ledger link button; nothing folds) and posts it once through `slack_blocks_post`
 to the relay's `chat.postMessage`, because `hermes send` takes text only. A click on
 a choice button runs as the clicker's turn in the thread, carrying the button's
 label, which is also its value. The leg posts the text headline
@@ -184,7 +194,7 @@ which leaves the other half for the sends to every platform: the Block Kit post
 stops short of it with room left for the text send, and when too little is left to
 read the ledger the report goes out as text in one send.
 
-The gateway holds the chat platforms (Google Chat and Slack, either or both) and the
+The gateway holds the chat platforms (Google Chat, Slack and Microsoft Teams, any of them) and the
 broker's relay is gone, so the same card goes to the gateway, for whichever leg it routes,
 as a `kube-agents.chat/v1` message instead
 (`slack_audit_report.chat_from_issue`, posted with `a2a notify --chat-file`), and the
@@ -206,12 +216,12 @@ of the ledger card.
 says: the script leaves its rows, each with the ids of the cards it stands for, in a file
 beside its record, and `_board_health_card` reads that file (`board_health_card.load`)
 only when its text is the report being relayed, with the flag on and a channel known (or the
-leg routed through the gateway), on Slack and on Google Chat.
+leg routed through the gateway), on Slack, on Google Chat and on Microsoft Teams.
 `_post_board_health_card` posts it as Block Kit through the relay (`blocks_from_card`), or
 through the gateway as a chat message whose rows carry `tasks` and `actions`
 (`chat_from_card`), with Retry and Drop under each row on Slack and, on Google Chat, under
-the message and labelled by the row's number (`a2a/gateway/slack_board.go`,
-`a2a/gateway/gchat_board.go`). Its outcomes, and the report going out as text where the card does not post, are the audit
+the message and labelled by the row's number; on Microsoft Teams they sit under each row
+(`a2a/gateway/slack_board.go`, `a2a/gateway/gchat_board.go`, `a2a/gateway/teams_board.go`). Its outcomes, and the report going out as text where the card does not post, are the audit
 card's. A tap on either is no turn:
 it unblocks or archives the row's cards through session-kv's `POST /v1/board/actions` and
 edits the row
@@ -527,6 +537,14 @@ the one that would have to be answered before the flag could graduate, and the
 fix is not in the relay: it is to keep ticking the profiles the gateway no
 longer homes to.
 
+## A second report the same day, where the home has no threads
+
+A job's later report on the same UTC day replies into the thread its first report opened. A
+Microsoft Teams personal or group chat has no threads: the gateway names the chat itself as where
+the first report landed (`chat_notify.names_thread`). The relay sends the later report there as it
+sent the first, with no thread, so the gateway draws it as a report of its own, rating controls
+included, rather than as a reply.
+
 ## When the follow-up arrives outside the thread
 
 Context comes from the thread, so a follow-up that does not carry the thread gets
@@ -669,7 +687,7 @@ booleans and therefore settles it outright on a deployed pod), then `CONFIG_PATH
 — `/opt/data/config.yaml`, the front door's own writable file rather than a named
 profile's — then per-platform environment signals for an install neither file
 describes. Microsoft Teams is route-only (`ROUTE_ONLY_PLATFORMS`): the gateway's
-Teams backend, armed by the operator's `A2A_TEAMS_BACKEND` switch, is a
+Teams backend, which serves Teams unless `spec.integration.teams.backend` is `hermes`, is a
 destination; the Hermes Teams platform never was one here (its cron delivery is
 `deliver: teams`), and no file or environment signal makes it one.
 

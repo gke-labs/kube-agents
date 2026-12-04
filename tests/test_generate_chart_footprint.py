@@ -586,10 +586,13 @@ class A2AStackFootprintTest(unittest.TestCase):
         self.assertEqual(storage["dataClaims"], 2)
 
     def test_the_standing_delta_is_the_documented_figure(self):
-        """The A2A stack's standing requests, provisioning Job aside: 1680m and 3024Mi,
+        """The A2A stack's standing requests, the provisioning and session-state compact
+        Jobs aside: 1680m and 3024Mi,
         with the default three NATS servers, each with the JetStream metrics exporter
         beside it (#4477), the MCP server and the profile dispatcher (1060m and 1776Mi with one server)."""
-        standing = [k for k in self.following if k.startswith("a2a") and k != "a2aProvision"]
+        standing = [
+            k for k in self.following if k.startswith("a2a") and k not in ("a2aProvision", "a2aKvCompact")
+        ]
         bridge = self.following["agentPod"]["hermesBridge"]
         cpu = sum(self.following[k]["cpuMillisRequest"] for k in standing) + bridge["cpuMillisRequest"]
         memory = sum(self.following[k]["memoryBytesRequest"] for k in standing) + bridge["memoryBytesRequest"]
@@ -1041,6 +1044,21 @@ class SessionPodFootprintTest(unittest.TestCase):
             (api / "a.go").write_text("package v1alpha1\n")
             with self.assertRaises(ValueError):
                 gcf._session_ephemeral_storage(api)
+
+    def test_the_fleet_memory_limit_is_read_from_its_constant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = pathlib.Path(tmp)
+            (api / "a.go").write_text('package v1alpha1\n\nconst DefaultSessionMemoryLimitFleet = "6Gi"\n')
+            self.assertEqual(gcf._session_fleet_memory_limit(api), "6Gi")
+            (api / "a.go").write_text("package v1alpha1\n")
+            with self.assertRaises(ValueError) as caught:
+                gcf._session_fleet_memory_limit(api)
+            self.assertIn("DefaultSessionMemoryLimitFleet", str(caught.exception))
+
+    def test_the_session_pod_carries_the_fleet_memory_limit(self):
+        entry = gcf.extract_footprint()["operatorRenderedPerReplica"]["sessionPod"]
+        self.assertEqual(entry["memoryBytesLimitFleet"], gcf.parse_bytes(gcf._session_fleet_memory_limit()))
+        self.assertGreater(entry["memoryBytesLimitFleet"], entry["memoryBytesLimit"])
 
     def test_the_ephemeral_constant_matches_the_gateways(self):
         """The gateway still sets the pod's ephemeral storage from its own constant."""

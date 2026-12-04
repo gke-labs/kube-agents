@@ -3941,6 +3941,13 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// no pod; the agent's readers follow the file within a kubelet sync.
 		volumes = append(volumes, homeChannelProjectionVolume(agent))
 	}
+	if scheduleDestinationsMounted(agent) {
+		// The schedule destinations table, for the bridge sidecar alone
+		// (platformagent_schedule_destinations.go). In the pod whether the
+		// operator renders the bridge or the CR declares its own, as the
+		// home-channel projection is, so a declared bridge can mount it by name.
+		volumes = append(volumes, scheduleDestinationsVolume(agent))
+	}
 	volumes = append(volumes, a2aBusTokenVolumeSource())
 	// Optional here and only here: on a first pass the bus, and so the
 	// bundle, may not have rendered yet, and a required ConfigMap volume
@@ -5054,10 +5061,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ENVOY_ADDRESS", Value: "0.0.0.0"},
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_AUTH_MODE", Value: "serviceaccount"},
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_AUDIENCE", Value: credentialProxyAudience},
-		// The gateway's audience. Its absence is what an older operator looks
-		// like to this broker, and the broker treats that as "no split" rather
-		// than as "the gateway has the shell's role" — so the two can roll in
-		// either order without chat answering 403 in between.
+		// The gateway's audience, distinct from the shell's. A serviceaccount
+		// broker refuses to start without it: one audience would confer no
+		// caller role.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_CHAT_AUDIENCE", Value: credentialProxyChatAudience},
 		// The profile workers' ServiceAccounts join the list only with a
 		// profile caller to confer the role on; the broker holds each to the
@@ -5082,6 +5088,20 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 			// may present it.
 			corev1.EnvVar{Name: "CREDENTIAL_PROXY_SESSION_CALLERS", Value: a2aSessionBrokerCaller(agent)},
 		)
+		// And the session-signing public key the session role's credential
+		// is verified against (platformagent_a2a_sessionsigningkey.go).
+		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// And the revocation process that refuses a session credential once
+		// its turn has ended (credential_proxy_session_revocations.go).
+		if credentialProxySessionRevocationsEnabled(agent, profiles) {
+			envVars = append(envVars, credentialProxySessionRevocationsEnv(agent)...)
+		}
+		// The session gate holds a session credential to the same lifetime
+		// ceiling as a task credential. The profile env carries it when there
+		// are profile callers; without them, render it here, once.
+		if profiles.SessionSigningPublic != "" && !(profiles.enabled() && profiles.MaxLifetime.Name != "") {
+			envVars = append(envVars, a2aTaskCredentialMaxLifetimeEnv(agent))
+		}
 	}
 	// The MCP server's audience, under its flag on a mode-next install only
 	// (a2aMCPBrokerEnabled), so an install without it confers no mcp role.
@@ -5226,8 +5246,20 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 	// configs (platformagent_pubsub_relay.go). Absent when no plugin configures
 	// a Pub/Sub platform, and the broker refuses every relayed Pub/Sub call.
 	envVars = append(envVars, platformPubsubEnv(pluginPubsubSubscriptions(agent, agentPlugins))...)
+	// The outbound proxy (spec.proxy). With one set, no literal proxy entry
+	// of spec.deployment.env passes, whichever of the six names it has: a
+	// literal HTTP_PROXY beside spec.proxy's HTTPS pair would be a second
+	// proxy, with spec.proxy's NO_PROXY applied to it.
+	envVars = append(envVars, proxyEnv(agent)...)
+	// The proxy's CA bundle (spec.proxy.caBundleRef): the one file that holds
+	// the public roots and the bundle, which an init container writes.
+	envVars = append(envVars, outboundCABrokerEnv(agent)...)
 	if agent.Spec.Deployment != nil {
-		envVars = mergeCredentialProxyEnv(envVars, agent.Spec.Deployment.Env)
+		custom := agent.Spec.Deployment.Env
+		if proxyConfigured(agent) {
+			custom = withoutProxyEnv(custom)
+		}
+		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
 	return envVars
 }
@@ -5295,8 +5327,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_AUDIENCE",
 		"CREDENTIAL_PROXY_AUTH_MODE",
 		// And one that could set CREDENTIAL_PROXY_CHAT_AUDIENCE to the shell's
-		// audience would collapse the two roles into one, which is how the
-		// broker spells "no split".
+		// audience would collapse the two roles into one, which the broker
+		// refuses to start on.
 		"CREDENTIAL_PROXY_CHAT_AUDIENCE",
 		// The A2A gateway's audience and subscription are reserved for the
 		// same reason: one that could set the
@@ -5365,6 +5397,23 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// The dispatcher's seed path, which no broker-side container
 		// reads; reserved so a CR can't hand one a seed file of its choosing.
 		a2aTaskSigningSeedFileEnvVar,
+		// The session role's two: one that could set the public keys would
+		// choose whose session credentials the broker trusts, and the
+		// gateway's seed path is reserved for the dispatcher's seed path's
+		// reason.
+		credentialProxySessionSigningKeysEnvVar,
+		a2aSessionSigningSeedFileEnvVar,
+		// One that could set the revocation switch would start the
+		// revocation process on a broker the operator did not arm for it.
+		credentialProxySessionRevocationsEnvVar,
+		// The revocation process's bus client reads these too: one that
+		// could set the TLS server name would point its certificate check at
+		// a name the bus does not carry, and one that could set the token
+		// file would choose the bearer token it presents (the plugin env
+		// drops both for the same reason). NATS_URL and NATS_CA_FILE are
+		// already reserved through SensitiveEnvVars.
+		a2aNATSTLSServerNameEnv,
+		a2aBusTokenFileEnv,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;
@@ -6574,12 +6623,13 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 	return vols
 }
 
-// agentAllowsSecretsRead returns false when spec.security.disallowSecretsRead is true.
+// agentAllowsSecretsRead returns true only when spec.security.disallowSecretsRead
+// is set to false; unset matches the new-install default of no `secrets` rule.
 func agentAllowsSecretsRead(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent != nil && agent.Spec.Security != nil && agent.Spec.Security.DisallowSecretsRead != nil {
 		return !*agent.Spec.Security.DisallowSecretsRead
 	}
-	return true
+	return false
 }
 
 // buildMinimalPlatformRole generates the minimal read-only audit ClusterRole manifest

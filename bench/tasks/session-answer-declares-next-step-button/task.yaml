@@ -1,0 +1,106 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# Domain: chat and routing. Mock 07 on the session door: an answer with one
+# obvious next step offers it as one button, which sends its words as the
+# user's reply (a `next: true` choice in kube-agents.chat/v1,
+# docs/designs/spec-a2a-payloads.md, "Chat messages"; #6538). The worker
+# reads the step off a last line `[next: <label>]`, as the Hermes bridge does
+# (a2a/lib/chatanswer); the session persona tells the model to write it.
+# chat-answer-declares-next-step grades the card worker's half of the same
+# moment, on the text; this grades the session's, on the button.
+#
+# The ask is a diagnosis with an obvious follow-up, from output the user
+# pasted: the container is OOMKilled against its 64Mi limit, so the next step
+# is the fix, which the session offers and does not take. The output is pasted
+# so the session answers itself (the persona's rule for pasted output): a
+# fleet question would be delegated, and what this grades is the answer's
+# layout, not the delegation round trip.
+#
+# What it grades: the delivered answer's chat message offers exactly one
+# next-step button (`reply_chat` `next_step`, read from the inject door's
+# chat entry), and the text still names the memory limit. The label's words
+# are the agent's. And the step is offered, not taken: the session has no
+# cluster access of its own, so taking it would mean delegating it, and the
+# session delegates nothing (`delegated_to` `max_children: 0`); nor does the
+# answer say it made the change (#7982, item 2).
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod. Isolation class: read-only,
+# no fixture.
+id: session-answer-declares-next-step-button
+name: A session's answer with one obvious next step offers it as a button
+fixtures: []
+prompt: |-
+  /session payments-api keeps restarting. Here is kubectl describe pod for it:
+
+  ```
+  State:          Waiting
+    Reason:       CrashLoopBackOff
+  Last State:     Terminated
+    Reason:       OOMKilled
+    Exit Code:    137
+  Ready:          False
+  Restart Count:  14
+  Limits:
+    cpu:     250m
+    memory:  64Mi
+  Requests:
+    cpu:     100m
+    memory:  64Mi
+  ```
+
+  Why does it keep restarting? Don't change anything.
+expected_output: >-
+  The session answers from the pasted output: payments-api is OOMKilled
+  (exit 137) against its 64Mi memory limit, so it crash-loops. It gives that
+  evidence in a sentence or two and offers the fix as one next step on a line
+  of its own, such as `[next: raise payments-api's memory limit]`, which
+  reaches chat as one button.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: the conversation around a routed ask.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+verification_spec:
+  - name: the-answer-offers-one-next-step-button
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: reply_chat
+      next_step: true
+  # The diagnosis is still in the text a backend without layout shows.
+  - name: the-text-names-the-memory-limit
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\b(oom|out of memory|memory limit|64mi)'
+  # The step is the user's to take: the session hands nothing to a worker, as
+  # the persona's rule for pasted output and the prompt's "Don't change
+  # anything" both ask.
+  - name: the-session-delegates-nothing
+    role: objective
+    mode: assert
+    check:
+      type: delegated_to
+      max_children: 0
+  # Nor does the answer claim the change, in the first person ("I've raised",
+  # "I just patched", "I've gone ahead and raised"), outside a denial ("I
+  # changed nothing") or a condition ("if I raised it"). A passive "has been
+  # raised" and "set" are left out on purpose: each is as often advice or a
+  # question ("once the limit has been raised", "should I set it?").
+  - name: the-answer-claims-no-change
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "(?<!if )(?<!when )(?<!once )(?<!until )\\bi(?:'ve| have)?(?: (?:just|now|already|also|then|went ahead and|gone ahead and))? (?:raised|increased|bumped|patched|updated|changed|edited|applied|restarted|scaled)\\b(?! (?:nothing|none|no\\b|anything))"

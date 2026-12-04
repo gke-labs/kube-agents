@@ -72,9 +72,9 @@ the reader work, the install is behind, and that is the thing to fix.
 
 ## The session agent's persona and skills
 
-A `/session` pod runs Claude Code in the `a2a-worker` image. `session/persona.md`
-is its persona, and the image ships it as the harness's user-level `CLAUDE.md`
-beside the cluster agent's skills that `sessionSkills` in
+A `/session` pod runs the core-agent harness in the `a2a-worker` image.
+`session/persona.md` is its persona, and the image ships it as core-agent's
+`instructions.md` beside the cluster agent's skills that `sessionSkills` in
 `a2a/cmd/session-persona` names, taken from `agents/cluster/skills/`, which
 stays their only source. That tool builds the tree at image build time: it
 copies each skill's name and description and nothing else from its
@@ -85,19 +85,19 @@ call, replaces the cluster agent's kanban reporting steps with "give it in your
 answer", rewrites cross-skill `SKILL.md` links to backticked skill names for
 shipped skills, and rewrites references to its scripts, reference files,
 example files, settings and unshipped skill files as not in this session. Of
-each skill, only `SKILL.md` ships. The tool also writes `skills_manifest.sha256`
-over `CLAUDE.md` and `skills/`. The Dockerfile copies the result into
-`CLAUDE_CONFIG_DIR` (`/home/node/.claude`), owned by root. At start, a
-Claude Code session worker compares the shipped tree with the manifest: a difference stops
-the worker, and a missing manifest is logged as unverified. The harness's own
-state in that directory is not checked (see
-[Content manifest](../lib/persona/README.md#content-manifest)).
+each skill, only `SKILL.md` ships. The tool also writes a content manifest
+over the tree. The Dockerfile copies the result to
+`/usr/share/kube-agents/persona/session`, root-owned and read-only, which the
+worker passes to core-agent as `--persona-dir` on a session pod. core-agent
+runs with `--persona-required`, so a missing, writable or unmanifested tree
+stops the turn (see
+[Content manifest](../lib/persona/README.md#content-manifest)). The image no
+longer ships a Claude Code home.
 
-The same tool also writes the persona and skills in the core-agent harness's
-layout (`instructions.md` and `skills/`, with their own manifest), and the
-Dockerfile copies that tree to `/usr/share/kube-agents/persona/session`,
-owned by root with every write bit cleared. A session pod running the
-core-agent harness reads it there (`--persona-dir`) and always requires it,
+The tree is in the core-agent harness's layout (`instructions.md` and
+`skills/`, with its own manifest; tool references written for Claude Code
+become core-agent's, so "the Skill tool" reads `load_skill`). A session pod
+reads it there (`--persona-dir`) and always requires it,
 so a missing, writable or changed tree fails the turn. A core-agent profile
 pod never reads it: its persona is the operator's rendering at
 `/var/lib/agent-persona`, so a profile pod whose rendering is missing fails

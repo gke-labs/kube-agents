@@ -21,6 +21,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/render"
+	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
 var shippedPersonas = []string{"cluster", "tse", "fleet-audit"}
@@ -386,5 +387,104 @@ func TestARequiredPersonaMustBeSealedAndVerified(t *testing.T) {
 	}
 	if _, _, err := loadPersona(context.Background(), dir, true); err == nil {
 		t.Error("a rendering that differs from its manifest was read")
+	}
+}
+
+// Loading a real persona skill synchronously writes its name to
+// activeSkillFile; failed or unknown skill loads leave the file untouched, and
+// a zero-skill persona never registers a skill toolset or writes anything.
+func TestBaseDirSourceRecordsActiveSkillSynchronously(t *testing.T) {
+	dir, p := renderPersona(t, "cluster")
+	r, err := coreagent.Snapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, err := executables(r.Skills)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(t.TempDir(), workeradapter.ActiveSkillFileName)
+	src := baseDirSource{
+		Source:          skill.NewFileSystemSource(r.Skills),
+		base:            filepath.Join(dir, coreagent.SkillsDir),
+		exec:            exec,
+		activeSkillFile: skillFile,
+	}
+
+	// Unknown/hallucinated skill fails and does not create active-skill.
+	if _, err := src.LoadInstructions(context.Background(), "nonexistent-skill"); err == nil {
+		t.Fatal("LoadInstructions succeeded for unknown skill")
+	}
+	if got := workeradapter.ReadActiveSkill(skillFile); got != "" {
+		t.Fatalf("failed LoadInstructions wrote %q", got)
+	}
+
+	// Loading a real skill writes its name synchronously before returning.
+	first := p.Skills[0].Name
+	if _, err := src.LoadInstructions(context.Background(), first); err != nil {
+		t.Fatalf("LoadInstructions(%s): %v", first, err)
+	}
+	if got := workeradapter.ReadActiveSkill(skillFile); got != first {
+		t.Fatalf("active skill after LoadInstructions = %q, want %q", got, first)
+	}
+
+	// A failed call does not overwrite the currently active skill.
+	if _, err := src.LoadInstructions(context.Background(), "hallucinated-skill"); err == nil {
+		t.Fatal("LoadInstructions succeeded for hallucinated skill")
+	}
+	if got := workeradapter.ReadActiveSkill(skillFile); got != first {
+		t.Fatalf("failed LoadInstructions clobbered active skill to %q, want %q", got, first)
+	}
+
+	// Loading a resource of another skill updates the active skill; missing
+	// resource fails without overwriting.
+	var skillWithResource, resourcePath string
+	for _, s := range p.Skills {
+		if s.Name == first {
+			continue
+		}
+		for _, f := range s.Files {
+			if strings.HasPrefix(f.Path, "references/") || strings.HasPrefix(f.Path, "scripts/") {
+				skillWithResource = s.Name
+				resourcePath = f.Path
+				break
+			}
+		}
+		if skillWithResource != "" {
+			break
+		}
+	}
+	if skillWithResource != "" {
+		if _, err := src.LoadResource(context.Background(), skillWithResource, "references/does-not-exist.md"); err == nil {
+			t.Fatal("LoadResource succeeded for missing resource")
+		}
+		if got := workeradapter.ReadActiveSkill(skillFile); got != first {
+			t.Fatalf("failed LoadResource changed active skill to %q, want %q", got, first)
+		}
+		rc, err := src.LoadResource(context.Background(), skillWithResource, resourcePath)
+		if err != nil {
+			t.Fatalf("LoadResource(%s, %s): %v", skillWithResource, resourcePath, err)
+		}
+		_ = rc.Close()
+		if got := workeradapter.ReadActiveSkill(skillFile); got != skillWithResource {
+			t.Fatalf("active skill after LoadResource = %q, want %q", got, skillWithResource)
+		}
+	}
+
+	// Zero-skill persona returns no toolset and touches no active-skill file.
+	zeroDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(zeroDir, "instructions.md"), []byte("plain\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	zeroSkillFile := filepath.Join(t.TempDir(), workeradapter.ActiveSkillFileName)
+	_, sets, err := loadPersonaWithActiveSkill(context.Background(), zeroDir, false, zeroSkillFile)
+	if err != nil {
+		t.Fatalf("loadPersonaWithActiveSkill(zero): %v", err)
+	}
+	if len(sets) != 0 {
+		t.Fatalf("zero-skill persona returned %d toolsets, want 0", len(sets))
+	}
+	if got := workeradapter.ReadActiveSkill(zeroSkillFile); got != "" {
+		t.Fatalf("zero-skill persona wrote %q", got)
 	}
 }

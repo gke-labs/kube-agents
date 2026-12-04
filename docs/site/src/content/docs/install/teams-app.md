@@ -58,7 +58,7 @@ TF_VAR_extra_helm_values='{platformAgent={integration={teams={enabled=true,tenan
 
 - `tenantId` limits the bot to your tenant. The receiver below needs it.
 - `allowedUsers` lists who may talk to the bot. A message from anyone else gets a refusal.
-- `homeChannel` is the conversation the agent's own posts go to, by its Teams conversation id: a channel's starts with `19:` and ends in `@thread.tacv2`, a group chat's ends in `@thread.v2`, and a personal chat's starts with `a:`. By default only a scheduled job whose `deliver` names `teams` posts there. Alerts and the built-in scheduled reports reach it once Teams runs on the chat gateway (below). Leave it out and Teams gets replies only.
+- `homeChannel` is the conversation the agent's own posts go to, by its Teams conversation id: a channel's starts with `19:` and ends in `@thread.tacv2`, a group chat's ends in `@thread.v2`, and a personal chat's starts with `a:`. Alerts and the built-in scheduled reports reach it while Teams runs on the chat gateway (below). On the Planning Agent's adapter only a scheduled job whose `deliver` names `teams` posts there. Leave it out and Teams gets replies only.
 - `inbound.enabled` runs the receiver that takes messages from Teams.
 
 ## Give Teams an address
@@ -76,10 +76,21 @@ If your ingress can restrict sources, Microsoft publishes Bot Framework's addres
 2. Rename it `manifest.json` and zip it with two icons, `color.png` (192x192) and `outline.png` (32x32).
 3. In Teams, open **Apps**, then **Manage your apps**, then **Upload an app**, and add the bot to the team or chat.
 
+The sample declares one message action, "Ask Kage about this message", which only the chat gateway serves. Where the Planning Agent serves Teams, remove the `composeExtensions` block before you upload: a click there shows the "sent" dialog and is never answered.
+
+An app uploaded from an earlier sample has no such entry, and Teams no longer accepts that sample's manifest. Teams currently refuses an upload without the `supportsChannelFeatures` line, which its manifest schema marks optional. The refusal reads "Update your manifest to include `supportsChannelFeatures=tier1`": the earlier sample at version 1.16, and manifests at 1.24 and 1.30 without the line, were each refused that way. To add the action, copy the sample's `$schema`, `manifestVersion` and `supportsChannelFeatures` line, remove `packageName`, spell the scope `groupchat` as `groupChat` wherever it appears, and put the sample's `composeExtensions` block in your manifest. Then raise its `version` and upload the package again.
+
+The `supportsChannelFeatures` line also lets the app be added to shared and private channels, and a shared channel can hold members of other organizations. On the chat gateway, with `allowAllUsers` on and `tenantId` set, the gateway reads each sender's member record in a channel or a group chat. A sender whose record names another tenant gets no answer and is told once. A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a group chat, with an older credential broker, every sender whose Entra object id is not in `allowedUsers` gets no answer.
+
+A guest account of your own tenant is still served. To admit one outside person, add their Entra object id to `allowedUsers`.
+
+Where the Planning Agent serves Teams, the tenant check is on the conversation, not on each sender, so with `allowAllUsers` on a member of another organization can use the agent. There, keep `allowedUsers` to a list, or keep the app out of shared channels.
+
 ## Talk to the bot
 
 - In a personal chat, every message reaches the bot.
 - In a channel or a group chat, Teams delivers only messages that mention the bot. Type `@` and pick the bot from the list so its name becomes a mention. A reply inside a thread needs its own mention.
+- On the chat gateway, **…** on any message, then **More actions**, then **Ask Kage about this message** asks the bot about that message ([what it does](/kube-agents/concepts/chatops/#which-messages-it-answers)).
 
 ## Verify
 
@@ -89,9 +100,10 @@ If nothing comes back:
 
 - An accepted message leaves no line in the receiver's log, so a quiet log does not tell you whether Teams reached the address. The receiver counts every request that reaches it in `kubeagents_teams_inbound_requests_total`, by `outcome`, with `accepted` for the ones it took; the install's metrics collection scrapes it with the other pods. If no outcome has moved, Teams did not reach the address: check the messaging endpoint, the certificate and the route.
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
-- A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the default path the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
+- A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
+- With `allowAllUsers` on, a person in a channel or a group chat gets no reply when their member record could not be read or names no tenant. The gateway's log has a line for each.
 
 ## The chat gateway
 
-Teams runs through the Planning Agent's adapter by default. An operator can move it to the A2A chat gateway, which also serves Slack and Google Chat, with `A2A_TEAMS_BACKEND=true` in the operator's environment (`operator.extraEnv` in the chart). A running task then shows its status on one line that updates in place. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.
+Teams runs through the A2A chat gateway, which also serves Slack and Google Chat. A running task shows its status on one line that updates in place. To keep Teams on the Planning Agent's adapter, set `platformAgent.integration.teams.backend: hermes` in the chart values, which renders `spec.integration.teams.backend` on the PlatformAgent. `A2A_TEAMS_BACKEND=false` in the operator's environment (`operator.extraEnv` in the chart) does the same for every PlatformAgent that names no backend. [ChatOps](/kube-agents/concepts/chatops/#microsoft-teams) describes both paths.

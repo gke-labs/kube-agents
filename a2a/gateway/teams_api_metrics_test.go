@@ -21,7 +21,20 @@ func TestTeamsAPIMethodLabelNamesTheOperationFromTheVerbAndEndpoint(t *testing.T
 		{http.MethodPost, conv + "/1794603936403", metricsLabelOther}, // a POST under an activity is not a create
 		{http.MethodPut, conv, metricsLabelOther},                     // a PUT on the collection is nothing
 		{http.MethodGet, conv, metricsLabelOther},
-		{http.MethodPost, "v3/conversations", metricsLabelOther},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMembersSuffix, teamsAPIMethodMembers},
+		{http.MethodPost, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMembersSuffix, metricsLabelOther},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMembersSuffix + "/29:1abc", metricsLabelOther},
+		{http.MethodGet, conv + teamsMembersSuffix, metricsLabelOther},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2/members", metricsLabelOther},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMemberSegment + "29:1abc", teamsAPIMethodMember},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMemberSegment, metricsLabelOther},
+		{http.MethodGet, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMemberSegment + "29:1abc/x", metricsLabelOther},
+		{http.MethodGet, conv + teamsMemberSegment + "29:1abc", metricsLabelOther},
+		{http.MethodDelete, teamsConversationsPath + "19:abc@thread.tacv2" + teamsMemberSegment + "29:1abc", metricsLabelOther},
+		{http.MethodGet, conv + "/1794603936403", metricsLabelOther},
+		{http.MethodGet, teamsCreateConversationPath, metricsLabelOther},
+		{http.MethodPost, teamsCreateConversationPath, teamsAPIMethodOpen},
+		{http.MethodPut, teamsCreateConversationPath, metricsLabelOther},
 		{http.MethodPost, "v3/teams/x/activities", metricsLabelOther},
 	} {
 		if got := teamsAPIMethodLabel(c.method, c.endpoint); got != c.want {

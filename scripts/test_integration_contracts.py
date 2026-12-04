@@ -106,6 +106,9 @@ FLAKY_CHECK_EXCLUDED_WORKFLOWS = (
     "UX Evidence",
     # The advisory database moves between attempts.
     "Security Scanning",
+    # A report on registries and the vulnerability data of the day, not a
+    # check on the tree: it gates nothing and shows their failures in its summary.
+    "Image Vulnerability Scan",
     # pull_request_target automations, not checks on the tree.
     "Auto Enqueue",
     "Hold Unresolved Threads",
@@ -196,7 +199,10 @@ class SpecToolRegistryTest(unittest.TestCase):
     # invariant check (#3141); `memory` is the inert built-in memory tool
     # exposed alongside the chat memory provider toolset (`agents/chat/AGENTS.md`,
     # `agents/chat/config.yaml`) and forbidden on volunteered-runbook turns (#2285).
-    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory"}
+    # `cronjob` is the scheduler tool whose `action: run` the Platform Agent's
+    # AGENTS.md forbids; cron-run-output-answered-from-saved-run's safeguard
+    # names it (#7228).
+    HERMES_CORE_TOOLS = {"skill_view", "terminal", "execute_code", "web_search", "memory", "cronjob"}
     CORE_TOOL_EVIDENCE = (
         "agents/platform/skills/github-issue-resolver/SKILL.md",
         "agents/platform/AGENTS.md",
@@ -270,6 +276,14 @@ class SpecToolRegistryTest(unittest.TestCase):
     #   runs unprompted. Neither proves the harness exposes the tool, only
     #   that this repository relies on it; the eval is what proves the rest.
     SESSION_HARNESS_TOOLS = {"Read", "Glob", "Grep", "Bash", "mcp__a2a__delegate", "Skill"}
+    # The tools a session or profile pod has under the core-agent harness that
+    # cases name as they are (bench/kube_agents_bench/session_tools.py reads
+    # core-agent's bash, load_skill, read_file, glob and grep under Claude
+    # Code's names instead). Evidence: each is a core-agent builtin in the
+    # worker's grant table, which classifies every builtin the pinned
+    # core-agent has.
+    CORE_AGENT_SESSION_TOOLS = {"read_many_files", "view_file_outline", "list_dir"}
+    CORE_AGENT_GRANT_TABLE = "a2a/lib/persona/toolgrant/toolgrant.go"
     WORKER_ADAPTER_MAIN = "a2a/cmd/worker-adapter/main.go"
     WORKER_ADAPTER_MCP = "a2a/worker-adapter/mcp.go"
     SKILL_TOOL_EVIDENCE = (
@@ -301,6 +315,10 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
+        "harness_relay_report_posted": "bench/kube_agents_bench/relayed_report.py",
+        "harness_relay_replies": "bench/kube_agents_bench/relayed_report.py",
+        "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
+        "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
     }
     HARNESS_ENTRIES = frozenset(HARNESS_ENTRY_MODULES)
     HARNESS = "bench/kube_agents_bench/harness.py"
@@ -475,6 +493,7 @@ class SpecToolRegistryTest(unittest.TestCase):
             | self.HERMES_FILE_TOOLS
             | self.HERMES_CORE_TOOLS
             | self.SESSION_HARNESS_TOOLS
+            | self.CORE_AGENT_SESSION_TOOLS
             | self.TRANSPORT_MARKERS
             | self.HARNESS_ENTRIES
         )
@@ -629,6 +648,18 @@ class SpecToolRegistryTest(unittest.TestCase):
                 f"{name} is registered as a session harness tool but the worker adapter, "
                 "its delegate server and the session persona carry no evidence of it — "
                 "stale registry entry",
+            )
+
+    def test_the_core_agent_session_tools_are_builtins_in_the_grant_table(self):
+        table = (REPO_ROOT / self.CORE_AGENT_GRANT_TABLE).read_text(errors="replace")
+        builtins = re.search(r"var coreAgentBuiltins = map\[string\]coreAgentClass\{(.*?)^\}", table, re.M | re.S)
+        self.assertIsNotNone(builtins, f"{self.CORE_AGENT_GRANT_TABLE} no longer defines coreAgentBuiltins")
+        for name in sorted(self.CORE_AGENT_SESSION_TOOLS):
+            self.assertIn(
+                f'"{name}":',
+                builtins.group(1),
+                f"{name} is registered as a core-agent session tool but is no builtin in "
+                f"{self.CORE_AGENT_GRANT_TABLE} — stale registry entry",
             )
 
     def test_the_transport_markers_still_have_evidence_in_writer_and_reader(self):

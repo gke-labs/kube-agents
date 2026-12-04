@@ -53,6 +53,12 @@ readonly CHANNEL_FANOUT=64
 readonly CHANNEL_BARRIER_TIMEOUT_SECONDS=60
 readonly CHANNEL_SESSION_TIMEOUT_SECONDS=$((CHANNEL_BARRIER_TIMEOUT_SECONDS * 2))
 readonly SMOKE_MASTER_PERSIST_SECONDS=60
+# Section 4: the remote commands that write a one-template chart under a scratch
+# directory `$d`, for the helm checks. Expanded in the sandbox, not here.
+readonly SMOKE_CHART_SETUP='d=$(mktemp -d) && mkdir -p "$d/c/templates" &&
+  printf "apiVersion: v2\nname: c\nversion: 0.1.0\n" >"$d/c/Chart.yaml" &&
+  printf "replicaCount: 2\n" >"$d/c/values.yaml" &&
+  printf "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-from-helm\n" >"$d/c/templates/cm.yaml"'
 
 IMAGE="${1:-agent-sandbox:latest}"
 PORT="${2:-12222}"
@@ -445,8 +451,37 @@ check "python3 exists (execute_code probes for it)" "python3" \
   "$("${SSH[@]}" 'command -v python3' 2>&1)"
 check "tar exists (file sync is tar over ssh, not sftp)" "tar" \
   "$("${SSH[@]}" 'command -v tar' 2>&1)"
-check "leeway exists (topology drift CLI)" "v0.1.7" \
+check "leeway exists (topology drift CLI)" "v0.1.9" \
   "$("${SSH[@]}" 'leeway version' 2>&1)"
+# The other utility CLIs, each by the one thing the agents do with it rather
+# than by its version, so a bump in the Dockerfile fails here only when it
+# changes that. All of them run as the agent, whose home is unwritable, in a
+# scratch directory, with no cluster and no network.
+check "yq reads a YAML document" "from-yq" \
+  "$("${SSH[@]}" 'printf "a:\n  b: from-yq\n" | yq ".a.b"' 2>&1)"
+check "helm reads a chart's default values (the SOPs' helm show values)" "replicaCount: 2" \
+  "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm show values "$d/c"; rm -rf "$d"' 2>&1)"
+check "helm renders a local chart" "name: smoke-from-helm" \
+  "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm template smoke "$d/c"; rm -rf "$d"' 2>&1)"
+check "tofu fmt accepts formatted HCL (gcp-terraform's syntax check)" "formatted" \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "locals {\n  a = 1\n}\n" >"$d/main.tf" &&
+    tofu fmt -check -diff "$d/main.tf" && echo formatted; rm -rf "$d"' 2>&1)"
+check "and reports HCL that does not parse" "Error" \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "locals {\n" >"$d/main.tf" &&
+    tofu fmt -check -diff "$d/main.tf"; rm -rf "$d"' 2>&1)"
+check "python3 imports the two baked packages" "{'a': 1} requests" \
+  "$("${SSH[@]}" 'python3 -c "import yaml, requests; print(yaml.safe_load(\"a: 1\"), requests.__name__)"' 2>&1)"
+# pip is removed in the image build: nothing installs a package here at run
+# time, and its vendored libraries were what scanners reported.
+check "pip is not in the image" "No module named pip" \
+  "$("${SSH[@]}" 'python3 -m pip --version' 2>&1)"
+check "nor on PATH" "no pip" \
+  "$("${SSH[@]}" 'command -v pip pip3 || echo no pip' 2>&1)"
+# dnsutils' three lookup tools, each by its version flag, which needs no
+# resolver: present and able to load their bind9 libraries.
+check "dig runs" "DiG " "$("${SSH[@]}" 'dig -v' 2>&1)"
+check "nslookup runs" "nslookup " "$("${SSH[@]}" 'nslookup -version' 2>&1)"
+check "host runs" "host " "$("${SSH[@]}" 'host -V' 2>&1)"
 # tar run as root keeps the owner an archive records unless told
 # --no-same-owner, and the helm and leeway archives both record uid 1001, which
 # is hermes here. -L tests what a link resolves to, so a tool put on PATH by a

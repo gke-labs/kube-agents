@@ -43,6 +43,7 @@ their own copies:
 | `DEFAULT_GKE_DB_KMS_KEYRING`                                              | Cloud KMS key ring for GKE database encryption (`platform-agent-keyring`)                                                                              |
 | `DEFAULT_GKE_DB_KMS_KEY`                                                  | Cloud KMS key for GKE database encryption (`k8s-secret-encryption-key`)                                                                                |
 | `DEFAULT_ENABLE_PUBSUB_PLATFORM` / `DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR` | The optional AgentPlugins (`false`; interactive `install.sh` prompts for the stockout investigator and defaults `y` with an enabled chat home channel) |
+| `DEFAULT_ENABLE_CALENDAR_MODE_ADVICE`                                     | The one-permission `compute.advice.calendarMode` custom role (`false`)                                                                                 |
 | `DEFAULT_ENABLE_DRIFT_DETECTOR`                                           | Out-of-band change detection: the audit-log ingress and its consumer (`true`)                                                                          |
 | `DEFAULT_KUBE_AGENTS_STATE_BUCKET`                                        | The `KUBE_AGENTS_STATE_BUCKET` sentinel (`auto`) that derives the state bucket                                                                         |
 | `DEFAULT_TF_STATE_BUCKET_SUFFIX` / `DEFAULT_TF_STATE_PREFIX_ROOT`         | The derived bucket `<PROJECT_ID><suffix>` and prefix `<root>/<CLUSTER_NAME>`                                                                           |
@@ -256,7 +257,8 @@ refuses an apply that would destroy a gVisor pool unless `KUBEAGENTS_ALLOW_NODE_
 `write_tfvars_from_state` finds a live Hindsight deployment (`hindsight-postgresql` or
 `hindsight-api`) on the target cluster, in which case `kube_agents_memory` is preserved
 (`--memory=file` or `MEMORY=file` is required to tear it down);
-`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_STOCKOUT_INVESTIGATOR`
+`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_CALENDAR_MODE_ADVICE` absent
+deletes the calendar-mode advice custom role and its binding; `ENABLE_STOCKOUT_INVESTIGATOR`
 absent destroys the stockout log sink, its alerts topic and subscription, and their IAM
 grants; `ENABLE_PUBSUB_PLATFORM` absent removes
 the adapter plugin from the release (the
@@ -280,7 +282,7 @@ provisions rather than destroys. Two things have to hold for that, and most keys
 them: `write_tfvars_from_state` has to resolve the key against `install.defaults.env` rather
 than against a literal `false`, and the default there has to be `true`. `ENABLE_GVISOR` is
 outside the rule: it reads the live install instead of any default (above). `ENABLE_GKE_BACKUP_PLAN`,
-`ENABLE_PUBSUB_PLATFORM` and `ENABLE_STOCKOUT_INVESTIGATOR` clear the first and fail the
+`ENABLE_PUBSUB_PLATFORM`, `ENABLE_STOCKOUT_INVESTIGATOR` and `ENABLE_CALENDAR_MODE_ADVICE` clear the first and fail the
 second (`install.sh` still warns when a run passes `--enable-stockout-investigator` or answers the interactive prompt with `ENABLE_STOCKOUT_INVESTIGATOR=true` over an `install.env` that omits or disagrees with it). `VERTEX_MANAGE_SERVING_PROJECT` and `CHAT_MANAGE_PROJECT` are the only other keys where both hold: absent, `VERTEX_MANAGE_SERVING_PROJECT`
 re-enables `aiplatform.googleapis.com` and re-grants `roles/aiplatform.user` in the serving
 project, and `CHAT_MANAGE_PROJECT` (when `GOOGLE_CHAT_ENABLED` is `true`) enables the Chat, Workspace Add-ons and Pub/Sub APIs and provisions the Pub/Sub topic, subscription and (when `CHAT_PROJECT_ID` differs from `PROJECT_ID`) the dedicated Chat service account in the Chat project. A full
@@ -512,7 +514,7 @@ when Terraform plans (the `kube-agents-scope-resolver` module), with the same re
 makes each run (the Compute API for a host's service projects, the Monitoring API for a scope's
 monitored projects, Resource Manager to name each of those by ID) made with the google provider's
 own token, and the IAM module binds the read roles in each and in the scoping project, and
-`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups read. A
+`roles/compute.viewer` alone in a host not otherwise in scope, which the reconcile's lookups and the networking audit's Compute reads use. A
 read that identity cannot make fails
 the plan, before anything is applied, naming the selector, the status and the API's message: it
 needs `compute.projects.get` on a host, to read the Metrics Scope in its scoping project with the

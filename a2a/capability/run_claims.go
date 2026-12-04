@@ -42,9 +42,20 @@ func (s *ScheduledRun) equal(o *ScheduledRun) bool {
 
 // RunClaims are the run claims a profile.run request names, each of which
 // must equal the grant's, as the request's Trigger must. The zero value names
-// none, which only a grant binding none permits.
+// none: against a grant binding none it is checked equal, and against a grant
+// binding some it is permitted unchecked (PermitsProfile's downgrade).
 type RunClaims struct {
 	Requester    *Requester
 	Interactive  bool
 	ScheduledRun *ScheduledRun
+}
+
+// none reports whether c names no run claim at all.
+func (c RunClaims) none() bool {
+	return c.Requester == nil && !c.Interactive && c.ScheduledRun == nil
+}
+
+// runClaims are the run claims e binds.
+func (e Entry) runClaims() RunClaims {
+	return RunClaims{Requester: e.Requester, Interactive: e.Interactive, ScheduledRun: e.ScheduledRun}
 }

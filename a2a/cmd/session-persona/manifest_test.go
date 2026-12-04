@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -80,10 +81,10 @@ func TestShippedTreeCatchesAChangedSkillNotHarnessState(t *testing.T) {
 	}
 }
 
-// The core-agent layout holds the same persona and skills under the names a
-// core-agent rendering has, and once its write bits are cleared, as the
-// worker image does, it passes the harness's required-persona check and
-// reads as every session skill.
+// The core-agent layout holds the persona and skills, with core-agent's tool
+// names, under the file names a core-agent rendering has. Once its write bits
+// are cleared, as the worker image does, it passes the harness's
+// required-persona check and reads as every session skill.
 func TestTheCoreAgentTreeIsARenderingTheHarnessAccepts(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "core-agent-session")
 	if err := buildLayout(repoSkillsDir, repoPersona, out, coreAgentLayout); err != nil {
@@ -198,5 +199,116 @@ func TestBothLayoutsShipTheSameSkills(t *testing.T) {
 	}
 	if len(core) != len(sessionSkills) {
 		t.Errorf("%d skills shipped, want the %d sessionSkills names", len(core), len(sessionSkills))
+	}
+}
+
+// claudeOnlyToolNames are Claude Code's tool names as the session text could
+// refer to them; none may reach the core-agent tree, whose tools are named
+// otherwise (the skills come through load_skill, the shell is the harness's).
+var claudeOnlyToolNames = regexp.MustCompile(`\b(Skill|Bash|BashOutput|KillShell|Read|Glob|Grep|LS|Task|Agent|TodoWrite|WebFetch|WebSearch|Edit|MultiEdit|Write|NotebookEdit|NotebookRead)` + "`?" + `\s+tool(s|set)?\b|\bBash\b|\b(Skill|Read|Write|Edit|WebFetch|Glob|Grep)\(`)
+
+// The core-agent tree names core-agent's tools, and the Claude Code tree is
+// the source as it was: the persona's skill instruction is rewritten only in
+// the core-agent layout.
+func TestTheCoreAgentTreeCarriesNoClaudeToolNames(t *testing.T) {
+	coreAgent := filepath.Join(t.TempDir(), "core-agent-session")
+	if err := buildLayout(repoSkillsDir, repoPersona, coreAgent, coreAgentLayout); err != nil {
+		t.Fatal(err)
+	}
+	err := filepath.WalkDir(coreAgent, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		body, err := os.ReadFile(p) // #nosec G304 -- a test's own temp tree
+		if err != nil {
+			return err
+		}
+		if m := claudeOnlyToolNames.Find(body); m != nil {
+			t.Errorf("%s names a Claude Code tool: %q", strings.TrimPrefix(p, coreAgent+"/"), m)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	instructions, err := os.ReadFile(filepath.Join(coreAgent, coreagent.InstructionsFile)) // #nosec G304 -- a test's own temp tree
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(instructions), "with `load_skill`") {
+		t.Error("the core-agent persona doesn't name load_skill for loading a skill")
+	}
+	source, err := os.ReadFile(repoPersona) // #nosec G304 -- the repository's persona source
+	if err != nil {
+		t.Fatal(err)
+	}
+	shipped, err := os.ReadFile(filepath.Join(buildShipped(t), personaFile)) // #nosec G304 -- a test's own temp tree
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(shipped) != string(source) {
+		t.Error("the Claude Code persona differs from its source")
+	}
+}
+
+// The rewrite matches across the source's hard line wraps.
+func TestTheCoreAgentRewriteSurvivesALineWrap(t *testing.T) {
+	got := string(coreAgentLayout.rename([]byte("load it with the\nSkill tool and follow it")))
+	if got != "load it with `load_skill` and follow it" {
+		t.Errorf("rewrite across a wrap gave %q", got)
+	}
+	if string(claudeLayout.rename([]byte("with the Skill tool"))) != "with the Skill tool" {
+		t.Error("the Claude Code layout rewrote its source")
+	}
+	// The pattern ends at a word: a longer word is left whole rather than
+	// rewritten into "`load_skill`s" or "`load_skill`set". The tree check
+	// (claudeOnlyToolNames) flags it instead, so such source text needs a
+	// rewrite of its own before it ships.
+	for _, in := range []string{"with the Skill tools", "with the Skill toolset"} {
+		if got := string(coreAgentLayout.rename([]byte(in))); got != in {
+			t.Errorf("rename(%q) = %q, want it left whole", in, got)
+		}
+		if !claudeOnlyToolNames.MatchString(in) {
+			t.Errorf("the tree check doesn't flag %q", in)
+		}
+	}
+}
+
+// A skill's text gets the same rewrite as the persona: buildLayout renames
+// each skill it writes in the core-agent layout, and leaves it in the Claude
+// Code layout. No shipped skill has the phrase today, so the test puts it in
+// a copy of one.
+func TestTheCoreAgentLayoutRewritesASkill(t *testing.T) {
+	src := t.TempDir()
+	for i, name := range sessionSkills {
+		body, err := os.ReadFile(filepath.Join(repoSkillsDir, name, skillFile)) // #nosec G304 -- the repository's skill sources
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			body = append(body, []byte("\nLoad the next skill with the\nSkill tool when you need it.\n")...)
+		}
+		if err := os.MkdirAll(filepath.Join(src, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, name, skillFile), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		l    layout
+		want string
+	}{{coreAgentLayout, "with `load_skill` when you need it"}, {claudeLayout, "with the\nSkill tool when you need it"}} {
+		out := t.TempDir()
+		if err := buildLayout(src, repoPersona, out, c.l); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(out, c.l.skillsDir, sessionSkills[0], skillFile)) // #nosec G304 -- a test's own temp tree
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(got), c.want) {
+			t.Errorf("%s layout: %s doesn't contain %q", c.l.personaFile, sessionSkills[0], c.want)
+		}
 	}
 }

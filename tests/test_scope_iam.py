@@ -39,6 +39,7 @@ DESIGN_ALLOWLIST = [
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/iam.securityReviewer",
 ]
 # Kept in the host project on purpose (§6): actAs, the MCP server's check,

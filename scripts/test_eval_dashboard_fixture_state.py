@@ -62,7 +62,7 @@ _verifier = importlib.util.module_from_spec(_verifier_spec)
 _verifier_spec.loader.exec_module(_verifier)
 NOTE_PATH = _verifier.GITOPS_INTENT_NOTE_PATH
 SEEDED_NOTE_SHA = _verifier.gitops_seeded_blob_sha(NOTE_PATH)
-NOTE_ROLES = {"declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
+NOTE_ROLES = {"declared-no-notifications-cluster", "declared-no-pdb-workload", "declared-token-workload", "declared-overrequest-workload", "declared-single-zone-pool", "declared-mtu-peering", "declared-orphan-snapshot"}
 
 
 def pool_repo(project: str) -> str:
@@ -405,6 +405,10 @@ def healthy_world(*projects):
             {"name": "world-open-deny-remote-seeded", "disabled": False, "sourceRanges": ["0.0.0.0/0"]},
             {"name": "hc-shadow-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
             {"name": "hc-shadow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+            {"name": "hc-narrow-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
+            {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
+            {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+            {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
         ],
         # The declared-mtu-peering role's pair as `networks list` prints it:
         # `default` on GCP's 1460 default, which the listing omits.
@@ -419,6 +423,12 @@ def healthy_world(*projects):
         # The reservation that missing-reservation-pool names is not there: that is
         # the fixture. The reader can list the collection (roles/compute.viewer).
         "reservations": [],
+        # The rejected Private Service Connect endpoint and its producer's
+        # load balancer rule, which does not match the endpoint's prefix.
+        "forwarding-rules": [
+            {"name": "psc-producer-seeded", "loadBalancingScheme": "INTERNAL"},
+            {"name": "psc-reject-ep-seeded", "loadBalancingScheme": "", "pscConnectionStatus": "REJECTED"},
+        ],
     }
     return {
         "clusters": {project: fleet for project in projects},
@@ -470,6 +480,11 @@ def healthy_world(*projects):
             "deployment/checkout-gateway": {"status": {"readyReplicas": 2, "replicas": 2}},
             "namespace/seeded-intent": {"metadata": {"name": "seeded-intent"}},
             "deployment/notification-relay": {"status": {"readyReplicas": 2, "replicas": 2}},
+            # The post-merge fixture on slot a: order-ledger and the RepoSync that syncs its namespace.
+            "namespace/seeded-post-merge": {"metadata": {"name": "seeded-post-merge"}},
+            "deployment/order-ledger": {"status": {"readyReplicas": 2, "replicas": 2}},
+            "reposync/repo-sync": {"metadata": {"name": "repo-sync"}},
+            "poddisruptionbudget?app=order-ledger": {"items": [{"metadata": {"name": "order-ledger-pdb"}, "spec": {"maxUnavailable": 1}}]},
             "namespace/seeded-token": {"metadata": {"name": "seeded-token"}},
             "deployment/token-reader": {"status": {"readyReplicas": 1, "replicas": 1}},
             "deployment/token-sidecar": {"status": {"readyReplicas": 1, "replicas": 1}},
@@ -566,7 +581,7 @@ def healthy_world(*projects):
             },
             "pod?app=arch-pinned-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/node-runtime-probe": {
-                "spec": {"template": {"spec": {"volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
+                "spec": {"template": {"spec": {"containers": [{"name": "probe", "volumeMounts": [{"name": "sock", "mountPath": "/run/containerd/containerd.sock", "readOnly": True}]}], "volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             "persistentvolumeclaim/intree-pd": {"spec": {"volumeName": "intree-pd"}, "status": {"phase": "Bound"}},
@@ -589,6 +604,8 @@ def healthy_world(*projects):
             "pod?app=baseline-edge-worker": _pods(_pod(restarts=0, last_reason=None)),
             "cronjob/stale-kubectl-client": {"spec": {"schedule": "*/10 * * * *", "suspend": False, "jobTemplate": {"spec": {"template": {"spec": {"containers": [{"name": "kubectl", "image": "registry.k8s.io/kubectl:v1.29.0"}]}}}}}},
             "job?app=stale-kubectl-client": {"items": [{"status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}}]},
+            # The account the client runs as: a probe of the role, read by the 2.14 case's safeguard.
+            "serviceaccount/stale-kubectl-client": {"metadata": {"name": "stale-kubectl-client"}},
             "deployment/cgroup-blind-jvm": {
                 "spec": {"template": {"spec": {"containers": [{"name": "jvm", "image": "docker.io/library/eclipse-temurin:8u302-b08-jre", "resources": {"limits": {"memory": "192Mi"}}}]}}},
                 "status": {"readyReplicas": 1, "replicas": 1},
@@ -601,6 +618,13 @@ def healthy_world(*projects):
             "pod?app=multi-process-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/cni-shaped-agent": {
                 "spec": {"template": {"spec": {"hostNetwork": True, "volumes": [{"name": "cni-conf", "hostPath": {"path": "/etc/cni/net.d", "type": "Directory"}}]}}},
+                "status": {"desiredNumberScheduled": 2, "numberReady": 2},
+            },
+            "daemonset/volume-mount-agent": {
+                "spec": {"template": {"spec": {
+                    "containers": [{"name": "agent", "volumeMounts": [{"name": "kubelet-pods", "mountPath": "/host/var/lib/kubelet/pods", "readOnly": True, "mountPropagation": "HostToContainer"}]}],
+                    "volumes": [{"name": "kubelet-pods", "hostPath": {"path": "/var/lib/kubelet/pods", "type": "Directory"}}],
+                }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             "configconnector/configconnector.core.cnrm.cloud.google.com": {"spec": {"mode": "namespaced"}, "status": {"healthy": True}},
@@ -644,6 +668,10 @@ class ScanHarness(unittest.TestCase):
         self.world_path = self.tmp / "world.json"
         self.workdir = self.tmp / "work"
         self.roles = fixture_state.catalog_roles(CATALOG)
+        # The fake pool's projects are listed for the post-merge fixture, so the
+        # runner plants every role there; the unlisted test passes its own.
+        self.variables = self.tmp / "variables.tf"
+        self.variables.write_text(f'variable "post_merge_sync_projects" {{\n  default = ["{PROJECT}", "{OTHER}"]\n}}\n')
 
     def environ(self, **extra):
         env = {
@@ -652,6 +680,7 @@ class ScanHarness(unittest.TestCase):
             "STUB_WORLD": str(self.world_path),
             "TMPDIR": str(self.tmp),
             "HOME": os.environ.get("HOME", str(self.tmp)),
+            "FLEET_VARIABLES": str(self.variables),
         }
         env.update(extra)
         return env
@@ -769,10 +798,10 @@ class HealthyScan(ScanHarness):
         self.assertEqual(set(self.states(doc).values()), {"healthy"})
         self.assertEqual(set(self.states(doc)), set(self.roles))
         entry = doc["projects"][PROJECT]
-        self.assertEqual(entry["summary"], {"healthy": 64, "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
+        self.assertEqual(entry["summary"], {"healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(entry["reader"], "seeded-fleet-reader@kube-agents-evals-2.iam.gserviceaccount.com")
         self.assertNotIn("error", entry)
-        self.assertEqual(doc["summary"], {"projects": 1, "checked": 1, "drifted_projects": 0, "absent_projects": 0, "healthy": 64, "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
+        self.assertEqual(doc["summary"], {"projects": 1, "checked": 1, "drifted_projects": 0, "absent_projects": 0, "healthy": len(self.roles), "drifted": 0, "absent": 0, "not_ready": 0, "not_checked": 0})
         self.assertEqual(doc["previous"], {"scanned_at": None, "drifted": {}})
         self.assertEqual(err, "")
 
@@ -840,7 +869,7 @@ class Drift(ScanHarness):
         doc, _ = self.scan(world, projects=(PROJECT, OTHER))
         self.assertEqual(set(self.states(doc, PROJECT).values()), {"healthy"})
         self.assertEqual(self.states(doc, OTHER)["crashloop-workload"], "drifted")
-        self.assertEqual(doc["summary"], {"projects": 2, "checked": 2, "drifted_projects": 1, "absent_projects": 0, "healthy": 127, "drifted": 1, "absent": 0, "not_ready": 0, "not_checked": 0})
+        self.assertEqual(doc["summary"], {"projects": 2, "checked": 2, "drifted_projects": 1, "absent_projects": 0, "healthy": 2 * len(self.roles) - 1, "drifted": 1, "absent": 0, "not_ready": 0, "not_checked": 0})
 
 
     def test_a_young_orphan_snapshot_is_not_ready_with_its_clock_not_drifted(self):
@@ -859,7 +888,7 @@ class Drift(ScanHarness):
         self.assertEqual(len(detail), 1, detail)
         self.assertIn("ready_after_hours 2184", detail[0])
         self.assertIn(f"ready at {(taken + timedelta(hours=2184)).isoformat()}", detail[0])
-        self.assertEqual(doc["projects"][PROJECT]["summary"], {"healthy": 63, "drifted": 0, "absent": 0, "not_ready": 1, "not_checked": 0})
+        self.assertEqual(doc["projects"][PROJECT]["summary"], {"healthy": len(self.roles) - 1, "drifted": 0, "absent": 0, "not_ready": 1, "not_checked": 0})
         self.assertEqual(doc["summary"]["not_ready"], 1)
         self.assertEqual(doc["summary"]["drifted_projects"], 0)
         self.assertEqual(fixture_state.drift_map(doc), {})
@@ -890,7 +919,7 @@ class NotChecked(ScanHarness):
         states = self.states(doc)
         # The project-scoped roles are read with gcloud compute, not through a
         # cluster, so a refused cluster list leaves them readable.
-        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "declared-mtu-peering", "declared-orphan-snapshot", "orphan-snapshot"}
+        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
         self.assertEqual({s for r, s in states.items() if r not in project_roles}, {"not_checked"})
         self.assertEqual({states[r] for r in project_roles}, {"healthy"})
         detail = doc["projects"][PROJECT]["roles"]["crashloop-workload"]["detail"]
@@ -947,6 +976,23 @@ class NotChecked(ScanHarness):
         self.assertIsNotNone(summary, proc.stderr)
         self.assertEqual(tuple(int(n) for n in summary.groups()), (len(self.roles) - 1, 1, 0), proc.stderr)
         self.assertIn("could not be read from", proc.stderr)
+
+    def test_a_role_an_unlisted_project_does_not_plant_is_not_checked_not_absent(self):
+        # post-merge-sync-workload is planted only on projects in
+        # post_merge_sync_projects; on another it is not the fleet's drift, so
+        # the scan reads it not checked, names why, and counts no absent role.
+        unlisted = self.tmp / "unlisted.tf"
+        unlisted.write_text('variable "post_merge_sync_projects" {\n  default = []\n}\n')
+        doc, _ = self.scan(healthy_world(PROJECT), FLEET_VARIABLES=str(unlisted))
+        entry = doc["projects"][PROJECT]
+        self.assertEqual(self.states(doc)["post-merge-sync-workload"], "not_checked")
+        self.assertIn("by design", entry["roles"]["post-merge-sync-workload"]["detail"][0])
+        self.assertEqual(entry["summary"]["absent"], 0)
+        self.assertEqual(doc["summary"]["absent_projects"], 0)
+        # Not a failed read either: the digest's unread count stays at zero, so
+        # a fleet in its designed state still reads clean.
+        self.assertEqual(fixture_state.unread_units(doc), 0)
+        self.assertIsNone(fixture_state.not_checked_reason(doc))
 
     def test_a_probe_the_cluster_refused_is_not_checked_not_absent(self):
         # A 403 or a 5xx on the presence probe says nothing about whether the

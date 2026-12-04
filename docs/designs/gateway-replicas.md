@@ -33,8 +33,8 @@ The code assumes one process in four places, each of which would misbehave on it
   conversation lock).
 
 The HTTP doors (inject and A2A) keep their conversations in memory too, so a request and its
-follow-up have to reach the same replica. (The A2A door reads a task back from its record after
-a handover, but not a turn in flight.)
+follow-up have to reach the same replica. (Both doors read a conversation back from its record
+after a handover, but not a turn in flight.)
 
 ## Decision: active-standby first
 
@@ -203,10 +203,18 @@ Process memory doesn't move, and the bus doesn't hold what nobody was subscribed
   it doesn't hold from its conversation's session record and the task's stream, through a
   `doortasks.<id>` index entry the record bounds, so `tasks/get`, `tasks/cancel` and a
   follow-up reach a task the old replica accepted. A task past that (out of its record's 50-task
-  history, its session reaped, or its end off the stream) still reads as not found, with the reason `not-held-since-serving`, the new replica's `servingSince` and `mayHaveRun: true`. The
-  `messageId` dedupe doesn't survive a handover, so a client that resubmits should expect
-  possible duplicate work, and the inject door's transcripts are lost. Both are follow-ups
-  under #4206.
+  history, its session reaped, or its end off the stream) still reads as not found, with the reason `not-held-since-serving`, the new replica's `servingSince` and `mayHaveRun: true`. A send
+  retried with the same `messageId` and text is answered with the task the first attempt
+  started, from a hash of the three on the task's record entry; a steer retried across a
+  handover can still reach its running task twice. The inject door rebuilds a conversation it
+  doesn't hold from the same record and streams: a task entry for each task the door started,
+  and for each that has ended, its result and its terminal. A task with no terminal on its stream
+  that isn't the record's active task is left out rather than shown running. The posts and edits
+  the old replica made aren't rebuilt. Each conversation's entries are numbered from the
+  replica's serving start in Unix milliseconds, and its message ids count on from the same base,
+  so a caller's `after` cursor from the old replica reads on with no client change. A POST
+  retried with the same `messageId` is answered with the first task, from a hash over the
+  conversation, the id, the intent, the profile and the text.
 
 ### Reaching the active replica over HTTP
 
@@ -238,7 +246,8 @@ that from being a trap:
 - **Every caller is updated in the same change as the standby's 503:** the bench harness's
   inject transport (`bench/kube_agents_bench/harness.py` and `inject_transport.py`), which
   drives the required smoke gate, resolves the holder and re-resolves on a 503 or a dropped
-  tunnel; and `bench/README.md` and the docs that show a door port-forward. That change lands before the
+  tunnel (the planted-report plant retries only a standby's 503, since a lost answer may mean it
+  was planted already); and `bench/README.md` and the docs that show a door port-forward. That change lands before the
   operator renders a second replica, so the gate never sees a standby it can't route around.
 
 Two surfaces aren't affected. The console page's port-forward goes to the console server, its own
@@ -392,4 +401,4 @@ door conversations in KV. Fenced writes (step 1) are the one piece phase one alr
   task across a failover: a task the new active replica doesn't hold is reported with a reason,
   when that replica started serving, and `mayHaveRun: true`, because the task may have finished
   or may still be running (#5633). The new active replica now reads the task from its record and
-  stream while the record lists it; the rest of #4206 adds the dedupe and the inject door.
+  stream while the record lists it, and a retried send with the same `messageId` is answered with its first task. The inject door rebuilds its conversations from the same record and dedupes a retried POST the same way (#7456).

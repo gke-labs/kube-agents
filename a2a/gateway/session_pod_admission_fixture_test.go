@@ -26,12 +26,13 @@ var sessionPodFixture = filepath.Join("..", "..", "k8s-operator", "internal", "c
 
 // TestSpawnedSessionPodsMatchTheAdmissionFixture spawns the session pod in
 // each shape Spawn has (plain, with the bus CA, reused for its conversation,
-// with the cluster view, with a named harness) and the warm pool's (SpawnWarm)
-// under the namespace and account names the envtest uses, and compares them
-// with the fixture. Run with -update-session-pods to rewrite it, then run the
-// operator's TestTheGatewayPodPolicy envtest.
+// with the cluster view, with a named harness, under gVisor) and the warm
+// pool's (SpawnWarm) under the namespace and account names the envtest uses,
+// and compares them with the fixture. Run with -update-session-pods to rewrite
+// it, then run the operator's TestTheGatewayPodPolicy envtest.
 func TestSpawnedSessionPodsMatchTheAdmissionFixture(t *testing.T) {
 	const ns = "a2a-pod-policy"
+	const gvisorRuntimeClass = "gvisor"
 	base := Config{Namespace: ns, WorkerImage: "worker", SessionServiceAccount: "pa-a2a-session", TaskDeadline: 15 * time.Minute}
 	shapes := []struct {
 		name   string
@@ -54,7 +55,8 @@ func TestSpawnedSessionPodsMatchTheAdmissionFixture(t *testing.T) {
 			c.KubeProxyCAConfigMap = "pa-kube-proxy-ca-bundle"
 			c.KubeProxyHostContext = "in-cluster"
 		}},
-		{"harness", func(c *Config, _ *SessionRecord) { c.SessionHarness = "claude-code" }},
+		{"harness", func(c *Config, _ *SessionRecord) { c.SessionHarness = "core-agent" }},
+		{"gvisor", func(c *Config, _ *SessionRecord) { c.SessionRuntimeClass = gvisorRuntimeClass }},
 	}
 	var pods []corev1.Pod
 	for _, shape := range shapes {

@@ -57,7 +57,7 @@ matches. Lower is worse.
 | 5   | Expected-fail passed    | `expected_fail: true` and every rep passed                                                           | all reps | no               |
 | 6   | Judged regression       | judged mean below main's by more than the margin                                                     | all reps | **yes**          |
 | —   | Green                   | none of the above                                                                                    | —        | —                |
-| —   | Not graded on transport | every objective check set aside as not applicable on the record's transport (the inject lane, below) | all reps | non-blocking     |
+| —   | Not graded on transport | all objective checks, or all case safeguards on a would-be pass, set aside as not applicable (below) | all reps | non-blocking     |
 | —   | Infra                   | no rep produced a gradeable record                                                                   | all reps | non-blocking     |
 
 Green, not-graded and infra are outcomes rather than rungs, and carry enum values `7`, `98` and
@@ -183,7 +183,7 @@ can carry the delegated workers' tagged entries and token counts. The scorer tre
 `worker_commands`, `worker_agents`, `worker_budget`, `report_times_in_window`, a `tool_called` in the `workers` or `all` scope, and a
 `tool_called` with a `result` pattern (the trace records no results) as blind on
 such a record unless it carries the workers (or, for a `workers`-scope `tool_called` with no `result` pattern, the harness's `harness_no_worker_calls` entry), with the exceptions below; any other router-scope `tool_called` is blind only when the
-door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`: a stopped ask's, and a pushed-report replay's plant entry) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
+door showed no trace or a trace that lost calls, and one naming only entries the harness writes itself (`cases.HARNESS_WRITTEN_ENTRIES`: a stopped ask's, a pushed-report replay's plant entry, and a relayed or planted report's entries) is never blind: the first matrix run through the door (#2007, 2026-09-25) collapsed
 `agent-kanban-smoke` with a correct answer in every repetition. `classify_rep()` therefore
 re-reads such a record before the rungs. The condition is the record's, not the environment's: the
 trajectory carries the transport's task marker (`_inject_record()` in `scoring.py`), and for the
@@ -203,7 +203,14 @@ passes or fails on the checks the transport can see, with the set-aside names in
 no objective check remains the repetition is `not_applicable` — a fifth outcome beside `infra`,
 `blocked`, `pass` and `fail`, outside every rate — and a case with no scored repetition and at
 least one such is **not graded on transport** (the `Rung` member and the verdict word are both
-`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. Three edges: a scoreless
+`NOT_GRADED_ON_TRANSPORT`), never a collapse and never infrastructure. The same holds for a
+repetition whose objectives would pass but whose every safeguard the case declares was set aside
+(`CaseSpec.declared_safeguards`: the task file's own, not the `github_writes` entry the inject lane
+appends to every case): nothing the case asked to guard was graded, so it's `not_applicable`
+rather than a pass. A declared safeguard missing from the report counts as set aside. Only a
+pass is withheld. A failed objective still fails, and a graded safeguard that failed, the lane's
+included, still blocks or counts as before. A safeguard a rule set aside, failed or not (the
+input-absent rule sets aside a positive safeguard that failed), is not graded. A relayed-report run whose inject read route reports the platform front door (`route`) carries `harness_relay_no_session_pod`, and on it every objective is set aside, so the case reads not graded on transport; the safeguards stay as the rules above leave them (#7653). A case that declares `requires_route` (`session` or `platform`, [`bench-case-format.md`](bench-case-format.md)) is held to it the same way. Each inject turn whose result the harness builds from the door's reads (`_inject_result`, a session-cap case's queued turn included), and whose door reported its front door, carries `harness_door_route` with the route; a burst-read run, a session-cap refusal (no task started) and a delegation wait's status turns record none yet. A record whose turns all report the other front door has every objective set aside, and the reason says the case requires one front door and the door reported the other, so the repetition is not graded on this door. Safeguards stay graded. A record whose turns report different front doors is `infra` (after rung 1, so a tripped safeguard still blocks), and one with no route reported grades as before (#7741). Three edges: a scoreless
 record is not re-read, and without the marker it is a crashed scoring pass on any transport; a record on the api
 transport never carries the marker, and `test_scoring.py` grades every captured api record, under
 every mutation the suite uses, identically with the rule present and removed; and an inject record
@@ -234,7 +241,16 @@ objective is set aside this way, every other objective of the repetition that pa
 the repetition can't pass on what remains (an uncertain safeguard alone sweeps nothing, and an entry
 another rule already set aside makes nothing uncertain); an objective that failed or errored outside that set stays
 graded, since the empty args can't have flipped it, and with nothing left the repetition reports not
-graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. The worker
+graded on the transport. Safeguards the empty args can't flip still grade. #7453 tracks a precise version that re-grades the entry instead. An entry that can fire only on a
+session or profile pod's call (`CaseSpec.session_only_checks`: a lone router-scope
+`tool_called`, or a `none` of only such leaves, naming only tools no Hermes turn has) is set aside
+on a vouched trace that holds no call the worker adapter published, when it passed or, not being a
+`none`, failed. So a `none` over tools nothing could have called does not pass, and a `none` that
+failed, having seen the call, stays graded. A call is the worker adapter's when the hermes bridge did
+not label it as the router's (`origin` on the entry). The bridge's cli executor leaves its calls
+unlabelled too; such a call is then read as a session pod's, so the check grades as it did before
+this rule. A leaf like these nested in an
+`any` or `all` keeps grading, since a case can use one as a switch beside a check on the answer. The worker
 half is keyed on what the record carries (`_inject_workers_carried()`). The delegation wait for
 this path reads the workers' calls from the pod and puts them on the trajectory tagged with their
 profile, and the harness writes a `harness_worker_capture_gaps` entry when that read could not

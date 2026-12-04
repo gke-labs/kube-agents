@@ -4317,12 +4317,38 @@ if release is None:
     sys.exit(0)
 values = (release["instances"][0].get("attributes") or {}).get("values") or []
 # The composition\x27s own document is the first; a later one is
-# extra_helm_values, where a runtimeClassName can belong to something else
-# (the shell sandbox). Within it, only the one under availability counts, and
-# the match stops at the next top-level key.
-pattern = re.compile(r"availability[\"\x27]?\s*:(?:(?!\n\S).)*?runtimeClassName[\"\x27]?\s*:\s*[\"\x27]?gvisor\b", re.S)
+# extra_helm_values, which is intentionally ignored here. Within values[0],
+# accept runtimeClassName: gvisor under shellSandbox (current layout) or under
+# availability (pre-fix Autopilot states upgrading to the new layout), strictly
+# scoped by YAML indentation so keys cannot bleed across sibling blocks.
+GVISOR_RUNTIME_CLASS = "gvisor"
+SANDBOX_BLOCK_KEYS = ("shellSandbox", "availability")
+RUNTIME_CLASS_RE = re.compile(
+    r"^\s*[\"\x27]?runtimeClassName[\"\x27]?\s*:\s*([\"\x27]?)"
+    + re.escape(GVISOR_RUNTIME_CLASS)
+    + r"\1(?:\s*(?:#.*)?)?$"
+)
+
+def block_has_gvisor(text, block_key):
+    lines = text.splitlines()
+    block_re = re.compile(r"^(\s*)[\"\x27]?" + re.escape(block_key) + r"[\"\x27]?\s*:")
+    for idx, line in enumerate(lines):
+        m = block_re.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        for child in lines[idx + 1:]:
+            stripped = child.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if len(child) - len(child.lstrip()) <= indent:
+                break
+            if RUNTIME_CLASS_RE.match(child):
+                return True
+    return False
+
 first = values[0] if values and isinstance(values[0], str) else ""
-print("true" if pattern.search(first) else "false")
+print("true" if any(block_has_gvisor(first, key) for key in SANDBOX_BLOCK_KEYS) else "false")
 '
 }
 
@@ -6148,6 +6174,10 @@ write_tfvars_from_state() {
     if [ "${PLATFORM_AGENT_PERMISSION_SET:-}" = "custom" ]; then
       echo "project_roles  = $(hcl_csv_list "${PLATFORM_AGENT_CUSTOM_ROLES:-}")"
     fi
+    # Beside the set, not in it: the one-permission compute.advice.calendarMode
+    # custom role (ENABLE_CALENDAR_MODE_ADVICE in install.env). Always written,
+    # like enable_gke_backup_plan, so the key absent destroys the role.
+    echo "enable_calendar_mode_advice = $(hcl_bool "${ENABLE_CALENDAR_MODE_ADVICE:-$DEFAULT_ENABLE_CALENDAR_MODE_ADVICE}")"
     echo ""
     echo "# The projects, folders, organisations, Shared VPC hosts and Metrics Scopes"
     echo "# beyond project_id whose GKE clusters get a Cluster Agent, and what to leave"

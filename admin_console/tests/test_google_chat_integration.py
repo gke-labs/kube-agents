@@ -267,6 +267,36 @@ class GoogleChatIntegrationServiceTest(unittest.TestCase):
         self.assertEqual(snapshot["status"], "Disabled")
         self.assertEqual(cloud.calls, [])
 
+    def test_names_that_are_not_resource_names_reach_no_cloud_call(self):
+        for field, value in (
+            ("projectId", "--flags-file=/tmp/x"),
+            ("projectId", "-p"),
+            ("topicName", "--impersonate-service-account=x"),
+            ("subscriptionName", "-s"),
+            ("topicName", "ab"),
+            ("subscriptionName", "a b"),
+        ):
+            with self.subTest(field=field, value=value):
+                agents = platform_agents()
+                agents["items"][0]["spec"]["integration"]["googleChat"][field] = value
+                cloud = FakeCloud()
+                snapshot = GoogleChatIntegrationService(
+                    TARGET,
+                    kube=FakeKube(agents),
+                    cloud=cloud,
+                    runtime=FakeRuntime(),
+                ).inspect()
+
+                self.assertEqual(cloud.calls, [])
+                check = next(
+                    item
+                    for item in snapshot["checks"]
+                    if item["id"] == "chat_configured"
+                )
+                self.assertEqual(check["status"], "failed")
+                self.assertIn("not a valid Google Cloud resource name", check["detail"])
+                self.assertNotIn(value, check["detail"])
+
     def test_conditional_publisher_binding_is_not_claimed(self):
         snapshot = GoogleChatIntegrationService(
             TARGET,

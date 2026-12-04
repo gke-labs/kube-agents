@@ -192,8 +192,15 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	// binding stays, holding the gateway's account to its own audiences.
 	credentialProxyA2AReportsAudienceEnvVar: true,
 	// The Teams caller word gates the Teams relay routes, which an exec pod
-	// refuses anyway; flipping the Teams switch must not roll every exec replica.
+	// refuses anyway; moving Teams between the gateway and Hermes must not roll
+	// every exec replica.
 	credentialProxyTeamsA2ACallerEnvVar: true,
+	// The broker's revocation process (credential_proxy_session_revocations.go):
+	// start-services.sh runs it in the broker role only, and an exec pod
+	// carries no bus token for it.
+	credentialProxySessionRevocationsEnvVar: true,
+	credentialProxyNATSURLEnvVar:            true,
+	a2aNATSCAFileEnv:                        true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -315,7 +322,11 @@ func credentialProxyExecTierLimitBytes(size string) string {
 //   - no Secret: no Secret-backed volume (forge credentials and CA bundles
 //     included) and no env read from one (chat, Teams and plugin credentials),
 //     dropped by source rather than by name so a Secret the broker gains later
-//     does not reach N exec pods; and no forge, relay or workspace settings;
+//     does not reach N exec pods; and no forge, relay or workspace settings.
+//     The one Secret volume kept, by name, is the outbound proxy's CA bundle
+//     (outboundCAVolumeName): it holds public certificates, the exec pod
+//     keeps the proxy variables, and a brokered command sent through a proxy
+//     that re-signs HTTPS fails on the certificate without it;
 //   - no github-token-minter token, which is projected rather than a Secret.
 func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, broker *appsv1.Deployment) *appsv1.Deployment {
 	dep := broker.DeepCopy()
@@ -348,9 +359,12 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 	// The audit-report store's token goes too: a projected ServiceAccount
 	// token, which the by-source filter keeps, and an exec pod runs brokered
 	// commands and never calls the store.
-	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true}
+	// So do the bus token and CA of the broker's revocation process
+	// (credential_proxy_session_revocations.go): an exec pod runs none.
+	dropped := map[string]bool{brokerMinterVolume: true, auditReportStoreTokenVolume: true,
+		a2aBusTokenVolume: true, a2aNATSCABundleVolumeName: true}
 	for _, v := range dep.Spec.Template.Spec.Volumes {
-		if volumeHoldsSecret(v) {
+		if volumeHoldsSecret(v) && v.Name != outboundCAVolumeName {
 			dropped[v.Name] = true
 		}
 	}

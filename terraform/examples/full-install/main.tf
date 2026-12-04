@@ -5,6 +5,21 @@ locals {
   # operator's default, which holds a running bus at its count.
   bus_single_server = var.create_cluster && var.cluster_mode == "standard" && can(regex("^[a-z]+-[a-z]+[0-9]+-[a-z]$", var.location))
 
+  # RuntimeClass for model-executing workloads (<agent>-shell, AgentProfile
+  # workers, and A2A session pods). Defaults to "gvisor" when creating an
+  # Autopilot cluster (which ships the gvisor RuntimeClass natively) and
+  # whenever a Standard gVisor node pool is enabled, aligning bare
+  # `terraform apply` with install.defaults.env and charts/kube-agents/values.yaml.
+  # Standard without a gVisor pool, and adopted clusters (create_cluster = false,
+  # where var.cluster_mode is not authoritative), default to "" unless
+  # agent_runtime_class is set explicitly (install.sh always writes it explicitly).
+  sandbox_runtime_class = (
+    var.agent_runtime_class != null && var.agent_runtime_class != "" ? var.agent_runtime_class :
+    var.enable_gvisor_node_pool ? "gvisor" :
+    var.agent_runtime_class != null ? "" :
+    var.create_cluster && var.cluster_mode == "autopilot" ? "gvisor" : ""
+  )
+
   # iam, monitoring, and logging are here because Terraform must enable every
   # API its own resources call, where gcloud enables them implicitly.
   base_apis = [
@@ -22,6 +37,11 @@ locals {
     # project's RolloutSequences on the GKE Hub role granted below; the API has
     # to be on for the grant to buy anything.
     "gkehub.googleapis.com",
+    # The cost and upgrade-readiness audits corroborate findings with Cloud
+    # Recommender recommendations and GKE DiagnosisInsights on the Recommender
+    # viewer role granted below; the API has to be on for the grant to buy
+    # anything.
+    "recommender.googleapis.com",
     # Unconditional: the cluster is created with the Backup for GKE agent
     # enabled whether or not a BackupPlan follows, and the addon cannot be
     # enabled without the API.
@@ -214,6 +234,7 @@ locals {
     "roles/monitoring.viewer",
     "roles/logging.viewer",
     "roles/gkehub.viewer",
+    "roles/recommender.viewer",
     "roles/cloudtrace.user",
     "roles/iam.serviceAccountUser",
     "roles/iam.securityReviewer",
@@ -620,7 +641,10 @@ module "kube_agents_iam" {
   project_id    = var.project_id
   namespace     = var.namespace
   project_roles = local.agent_project_roles
-  scope         = var.scope
+  # Beside the permission set, not in it: the one-permission calendar-mode
+  # advice role, off unless asked for.
+  calendar_mode_advice_enabled = var.enable_calendar_mode_advice
+  scope                        = var.scope
   # The scoped service account pool, derived in the module from the same
   # scope object: armed by the switch alone, never by the scope.
   scoped_pool_enabled      = var.scoped_pool_enabled
@@ -1207,6 +1231,14 @@ locals {
           clusterName = module.gke_cluster.cluster_name
           location    = module.gke_cluster.cluster_location
           projectId   = var.project_id
+          experimental = {
+            shellSandbox = {
+              # Sandboxes the model-executing pods (<agent>-shell, AgentProfile
+              # workers, and A2A session pods) under gVisor by default on
+              # Autopilot and whenever a Standard gVisor pool is enabled.
+              runtimeClassName = local.sandbox_runtime_class
+            }
+          }
           # null leaves a field out of the CR so the CRD default applies — the
           # chart's compactFields drops nulls and empty strings.
           hermes = {
@@ -1251,12 +1283,12 @@ locals {
             tag = var.image_tag
           }
           availability = {
-            # The gVisor pool only exists to run the agent sandboxed, so the
-            # pool and the runtimeClass move together. That derivation covers
-            # Standard only: Autopilot has the gvisor RuntimeClass and no pool,
-            # so enable_gvisor_node_pool is false there by force and
-            # agent_runtime_class is what asks for the sandbox.
-            runtimeClassName = var.agent_runtime_class != "" ? var.agent_runtime_class : (var.enable_gvisor_node_pool ? "gvisor" : "")
+            # The agent gateway pod (<agent>-gateway) does not execute
+            # model-authored shell commands and holds SQLite databases whose
+            # WAL mode gVisor corrupts on the gofer mount; leave its
+            # RuntimeClass empty here so gVisor sandboxes the model-executing
+            # pods via harness.experimental.shellSandbox instead.
+            runtimeClassName = ""
           }
         },
         # Empty leaves the chart/operator default (small) in effect cleanly; the
