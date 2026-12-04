@@ -215,6 +215,19 @@ true
 {{- end }}
 
 {{/*
+Whether the chart renders the AgentSchedule creator admission policy
+(templates/agentschedule-creator-admission-policy.yaml): the admissionPolicy
+values gate, on Kubernetes >= 1.30, where ValidatingAdmissionPolicy is v1. The
+operator Deployment sets A2A_AGENTSCHEDULE_CREATOR_POLICY from the same helper,
+and the operator admits no user schedule without it (CreatorPolicyMissing).
+*/}}
+{{- define "kube-agents.agentScheduleCreatorPolicyEnabled" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the chart renders the A2A dispatcher's Job admission policy
 (templates/a2a-dispatcher-job-admission-policy.yaml): the same condition, and
 on an upgrade, its param kind's CRD (DispatchJobTemplate) already installed.
@@ -4141,7 +4154,28 @@ true
        would refuse at start) keeps its default. Negative is read off the sign before
        parsing, since the quantity parsers take no sign. */ -}}
 {{- $set := dict -}}
-{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" ($pod.memoryBytesLimit | int64) -}}
+{{- /* The memory limit's default follows the install's kubectl cost tier (#6988): the
+       operator's kubectlCostTier reads spec.deployment.env's first literal
+       KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and lowercased, and on "fleet" the session
+       pod's limit defaults to the footprint's memoryBytesLimitFleet
+       (ResolveSessionResourcesForTier). An entry with a valueFrom is never read; an empty
+       valueFrom counts as none, since the CR template drops it. */ -}}
+{{- $memoryLimit := $pod.memoryBytesLimit | int64 -}}
+{{- $tier := "" -}}
+{{- $tierSeen := false -}}
+{{- range $e := (((.Values.platformAgent | default dict).deployment | default dict).env | default list) -}}
+  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (index $e "valueFrom")) -}}
+    {{- $tierSeen = true -}}
+    {{- $tier = lower (trim (toString (index $e "value" | default ""))) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $tier "fleet" -}}
+  {{- if not (hasKey $pod "memoryBytesLimitFleet") -}}
+    {{- fail "quota preflight: footprint.yaml's sessionPod has no memoryBytesLimitFleet, so a fleet-tier install's session pods cannot be sized. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." -}}
+  {{- end -}}
+  {{- $memoryLimit = $pod.memoryBytesLimitFleet | int64 -}}
+{{- end -}}
+{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" $memoryLimit -}}
 {{- range $side, $sideOverride := dict "requests" $oReq "limits" $oLim -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $raw := index $sideOverride $resource -}}

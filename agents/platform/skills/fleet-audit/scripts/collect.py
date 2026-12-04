@@ -344,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -5107,7 +5114,9 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
 
     The near miss of §3.16, and the one that survives review more easily. The
     selector is right, the pods are up, and the EndpointSlices list them (as
-    does `kubectl describe svc` from kubectl 1.31, which reads them). But a `targetPort` given as a name is resolved
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service whose other port resolves it leaves `Endpoints:` empty
+    under the unresolved port). But a `targetPort` given as a name is resolved
     against the pod's `containerPort` names, and when no container declares
     that name the controller drops the port from the slice rather than
     guessing, and the Service refuses on that port. `kubectl get endpoints`
@@ -7395,6 +7404,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7408,10 +7426,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
