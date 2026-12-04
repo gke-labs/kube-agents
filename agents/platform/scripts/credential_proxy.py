@@ -4103,6 +4103,9 @@ RULE_REPORT_NO_TRIGGER = "audit-report.no-trigger"
 RULE_REPORT_TRIGGER_ORIGIN = "audit-report.trigger-origin"
 RULE_REPORT_TRIGGER_STREAM = "audit-report.trigger-stream"
 RULE_REPORT_REPOSITORY_KEY = "audit-report.repository-key"
+# A profile outside the allowlist reads only its own schedule's stream
+# (report_read_permitted), never the list of every stream.
+RULE_REPORT_OWN_STREAM_ROUTE = "audit-report.own-stream-route"
 # A profile task's PUT of a run-start record named for any run but its own
 # task (#6812): it may write its own record alone (report_run_start_permitted).
 RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
@@ -4253,19 +4256,58 @@ def report_a2a_reports_read_permitted(route: Any, key: Any) -> str | None:
     return None
 
 
+def report_schedule_stream_refusal(trigger: Any, audit_id: Any) -> str | None:
+    """The rule ``trigger`` breaks as the grant for stream ``audit_id``, or None.
+
+    It must be of origin builtin and named ``schedule/<stream>``, with that
+    stream ``audit_id``: so only that schedule's own grant reaches that
+    stream. A missing trigger is RULE_REPORT_NO_TRIGGER, not read as one of
+    the wrong origin.
+    """
+    if trigger is None:
+        return RULE_REPORT_NO_TRIGGER
+    if getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_REPORT_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or stream != audit_id
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_REPORT_TRIGGER_STREAM
+    return None
+
+
+def _report_install_key(gitops_key: str | None) -> str:
+    """The one store key a profile task may use: the install's publish key, or no_forge's."""
+    return gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+
+
 def report_read_permitted(
     role: Any,
     profile: Any,
     allowlist: frozenset[str],
     route: Any = None,
     key: Any = None,
+    trigger: Any = None,
+    audit_id: Any = None,
+    install_key: Callable[[], str | None] | None = None,
 ) -> str | None:
     """The rule a read of the store breaks, or None when the caller may read.
 
     - The shell reads every stream: it reads today's file store directly.
-    - A profile caller reads with a task credential whose profile is in
-      ``allowlist`` (REPORT_PROFILES_ENV); ``profile`` is that credential's,
-      None when the caller presented none.
+    - A profile caller reads every stream with a task credential whose profile
+      is in ``allowlist`` (REPORT_PROFILES_ENV); ``profile`` is that
+      credential's, None when the caller presented none.
+    - A profile caller outside ``allowlist`` reads only its own schedule's
+      stream (#5622): its credential's ``trigger`` passes
+      report_schedule_stream_refusal for ``audit_id`` (the route's stream),
+      ``route`` is one of that stream's routes, never REPORT_ROUTE_LIST, and
+      ``key`` is the install's publish key, which ``install_key`` returns
+      (report_install_store_keys' first; it is asked only here, and its
+      ReportStoreUnavailable is the caller's to answer). With no trigger it is
+      refused as before, RULE_REPORT_PROFILE.
     - The a2a-reports role reads what report_a2a_reports_read_permitted allows
       of ``route`` and ``key``; left at their defaults, nothing.
     - Every other role is refused.
@@ -4276,11 +4318,37 @@ def report_read_permitted(
         if profile is None:
             return RULE_REPORT_NO_TASK
         if not _report_profile_permitted(profile, allowlist):
-            return RULE_REPORT_PROFILE
+            return report_own_stream_read_refusal(route, key, trigger, audit_id, install_key)
         return None
     if role == CALLER_ROLE_A2A_REPORTS:
         return report_a2a_reports_read_permitted(route, key)
     return RULE_REPORT_ROLE
+
+
+def report_own_stream_read_refusal(
+    route: Any,
+    key: Any,
+    trigger: Any,
+    audit_id: Any,
+    install_key: Callable[[], str | None] | None,
+) -> str | None:
+    """The rule a read by a profile outside the allowlist breaks, or None (#5622).
+
+    See report_read_permitted. The route is checked before the key, so a
+    refused read costs no ConfigMap read.
+    """
+    if trigger is None:
+        return RULE_REPORT_PROFILE
+    if route is None or route == REPORT_ROUTE_LIST:
+        return RULE_REPORT_OWN_STREAM_ROUTE
+    rule = report_schedule_stream_refusal(trigger, audit_id)
+    if rule is not None:
+        return rule
+    if install_key is None or not isinstance(key, str):
+        return RULE_REPORT_REPOSITORY_KEY
+    if key != _report_install_key(install_key()):
+        return RULE_REPORT_REPOSITORY_KEY
+    return None
 
 
 def report_write_permitted(
@@ -4309,10 +4377,13 @@ def report_write_permitted(
     - The shell may write any stream, to the install's key or to the key of any
       repository in ``registered_keys`` (managed_repos as audit_report reads
       it, gitops_workspace.get_managed_repos; never the request): what `finish --repo` writes to the file store today.
-    - A profile caller needs all of: a task credential whose profile is in
-      ``allowlist``; a trigger of origin builtin, named ``schedule/<stream>``,
-      whose stream is ``audit_id`` (so only that schedule's grant writes that
-      audit's baseline); and the install's key.
+    - A profile caller needs all of: a task credential; a trigger of origin
+      builtin, named ``schedule/<stream>``, whose stream is ``audit_id`` (so
+      only that schedule's grant writes that audit's baseline,
+      report_schedule_stream_refusal); and the install's key. A profile in
+      ``allowlist`` needs nothing more. One outside it needs nothing more
+      either (#5622: a scheduled task writes its own stream), but with no
+      trigger it is refused as before, RULE_REPORT_PROFILE.
     - The a2a-reports role (the A2A gateway's report reader, #5618) writes nothing.
     - Every other role is refused.
     """
@@ -4325,21 +4396,12 @@ def report_write_permitted(
     else:
         if profile is None:
             return RULE_REPORT_NO_TASK
-        if not _report_profile_permitted(profile, allowlist):
+        if trigger is None and not _report_profile_permitted(profile, allowlist):
             return RULE_REPORT_PROFILE
-        if trigger is None:
-            return RULE_REPORT_NO_TRIGGER
-        if getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
-            return RULE_REPORT_TRIGGER_ORIGIN
-        stream = getattr(trigger, "stream", None)
-        if (
-            not isinstance(stream, str)
-            or not stream
-            or stream != audit_id
-            or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
-        ):
-            return RULE_REPORT_TRIGGER_STREAM
-    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
+        rule = report_schedule_stream_refusal(trigger, audit_id)
+        if rule is not None:
+            return rule
+    writable = _report_install_key(gitops_key)
     if not isinstance(key, str) or not isinstance(writable, str) or not writable:
         return RULE_REPORT_REPOSITORY_KEY
     if key == writable:
@@ -19413,7 +19475,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         else:
             route = report_route_kind(path)
             key = segments[REPORT_STORE_KEY_SEGMENT] if len(segments) > REPORT_STORE_KEY_SEGMENT else None
-            rule = report_read_permitted(role, profile, self.report_profiles, route, key)
+            try:
+                rule = report_read_permitted(
+                    role,
+                    profile,
+                    self.report_profiles,
+                    route,
+                    key,
+                    getattr(task, "trigger", None) if task is not None else None,
+                    segments[3] if len(segments) > 3 else None,
+                    lambda: report_install_store_keys()[0],
+                )
+            except ReportStoreUnavailable as exc:
+                LOGGER.warning("audit-report read refused: %s", exc)
+                self._log_audit_report(HTTPStatus.SERVICE_UNAVAILABLE, "gitops-repo-unavailable")
+                self._refuse_audit_report(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    {
+                        "error": "the install's repositories could not be read, so no read is checked",
+                        "code": "GITOPS_REPO_UNAVAILABLE",
+                    },
+                )
+                return
             # The a2a-reports reader's REPORT_A2A_PUBLISH_KEY becomes the
             # install's publish key here, once the read is permitted, so a
             # refused read costs no ConfigMap read. No other role's key is
