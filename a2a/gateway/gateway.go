@@ -3819,17 +3819,6 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
 	claims := g.runClaimsFor(ts)
-	// Below a user schedule's run (#5624), a profile task that would carry no
-	// scheduledRun claim isn't started: the claim is the marker the broker's
-	// scheduled-work rule reads, so a task that dropped it (the switch turned
-	// off mid-run, or a requester that no longer validates) would run
-	// unmarked. Refused, whatever the switch says.
-	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
-		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
-			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
-		g.post(rec.Key, noticeProfileNoCapability)
-		return "", false
-	}
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
 	if err != nil {
@@ -3851,6 +3840,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		g.log.Warn("A2A_CAPABILITY_REQUIRED=false; sending this task with no capability",
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
+	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
 	}
 
 	// A turn for the conversation's own session pod carries the agents its

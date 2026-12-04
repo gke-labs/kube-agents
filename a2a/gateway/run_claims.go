@@ -40,25 +40,24 @@ func (g *Gateway) runClaimsFor(ts taskStart) capability.RunClaims {
 	if !g.cfg.MintRunClaims || ts.Route == nil {
 		return capability.RunClaims{}
 	}
+	if ts.ScheduledRun == "" && (ts.Scheduled || !capability.IsInteractiveProfileTier(ts.Route.Tier)) {
+		return capability.RunClaims{}
+	}
+	if !mintsRunClaims(ts.Requester.Backend) || lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil {
+		return capability.RunClaims{}
+	}
 	// A task below a user schedule's run (#5624): the schedule's claims, the
 	// creator as requester and the schedule it belongs to, never interactive
 	// (no human turn is at its root). The run itself mints them at ingress
 	// (handleTriggerSubmit); every task below copies the parent's entry.
 	if ts.ScheduledRun != "" {
-		if !mintsRunClaims(ts.Requester.Backend) || lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil ||
-			lib.ValidateScheduledRun(lib.ScheduledRunOriginUser, ts.ScheduledRun) != nil {
+		if lib.ValidateScheduledRun(lib.ScheduledRunOriginUser, ts.ScheduledRun) != nil {
 			return capability.RunClaims{}
 		}
 		return capability.RunClaims{
 			Requester:    &capability.Requester{Backend: ts.Requester.Backend, Subject: ts.Requester.Subject},
 			ScheduledRun: &capability.ScheduledRun{Origin: lib.ScheduledRunOriginUser, Schedule: ts.ScheduledRun},
 		}
-	}
-	if ts.Scheduled || !capability.IsInteractiveProfileTier(ts.Route.Tier) {
-		return capability.RunClaims{}
-	}
-	if !mintsRunClaims(ts.Requester.Backend) || lib.ValidateRequester(ts.Requester.Backend, ts.Requester.Subject) != nil {
-		return capability.RunClaims{}
 	}
 	return capability.RunClaims{
 		Requester:   &capability.Requester{Backend: ts.Requester.Backend, Subject: ts.Requester.Subject},
