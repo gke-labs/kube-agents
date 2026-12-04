@@ -407,8 +407,11 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// A user schedule that isn't admitted runs no run-now: its token is
 		// marked handled and a Warning says why (#5624). Left pending, a
 		// token written before the creator policy held it (a creatorless
-		// schedule anyone may annotate, adopted later) would fire at the
-		// creator's tier once the schedule is admitted.
+		// schedule anyone may annotate, adopted later) could fire at the
+		// creator's tier once the schedule is admitted. A token and an
+		// adoption that land before any reconcile sees the schedule
+		// unadopted aren't caught here: the adopting writer clears run-now
+		// (the schedule tool's change, when it ships).
 		r.ignoreUserRunNow(&sched, pass)
 		// Nothing fires; a profile or spec change requeues it. Nothing
 		// watches the creator admission policy, which Helm may apply after
@@ -547,10 +550,14 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 
 // ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
 // token handled, and says so in a Warning naming why the schedule isn't
-// admitted. A built-in schedule's token is left for when it is accepted.
+// admitted. Only a schedule positively known to be built-in keeps its token
+// for when it is accepted: one accept() stopped on before reading its origin
+// (a bad name or cron, or no PlatformAgent) is treated as a user schedule
+// unless it carries the built-in marks, so a token can't wait out the fault
+// and fire at a creator's tier once it clears.
 func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSchedule, pass *schedulePass) {
 	token := sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
-	if pass.origin != agentv1alpha1.AgentScheduleOriginUser || token == "" || token == sched.Status.LastHandledRunNow {
+	if token == "" || token == sched.Status.LastHandledRunNow || positivelyBuiltin(sched, pass.origin) {
 		return
 	}
 	sched.Status.LastHandledRunNow = token
@@ -562,6 +569,17 @@ func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSch
 		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
 			"run-now %q ignored: %s, so a run-now on a user schedule doesn't run", token, why)
 	}
+}
+
+// positivelyBuiltin is whether a schedule is known to be built-in: its origin
+// as accept() read it, or, when accept() stopped first (origin ""), the marks
+// only the operator may set (the builtin origin label, which the built-in
+// admission policy holds, and a PlatformAgent as its controller).
+func positivelyBuiltin(sched *agentv1alpha1.AgentSchedule, origin string) bool {
+	if origin != "" {
+		return origin == agentv1alpha1.AgentScheduleOriginBuiltin
+	}
+	return sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin && controlledByAPlatformAgent(sched)
 }
 
 // fire is the slot logic. Each claim is written to status before its

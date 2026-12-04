@@ -53,9 +53,9 @@ const agentScheduleCreatorPolicyName = "kube-agents-agentschedule-creator"
 // on the kustomize path or Kubernetes 1.29, no user schedule is admitted.
 const AgentScheduleCreatorPolicyEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY"
 
-// agentScheduleCreatorPolicyValidations are the policy's two rules, as the
+// agentScheduleCreatorPolicyValidations are the policy's three rules, as the
 // source file spells them (agentschedule_creator_policy_test.go holds the
-// two equal). A policy whose rules differ in any way is not in place: a
+// two copies equal). A policy whose rules differ in any way is not in place: a
 // loosened rule could let anyone name a creator.
 var agentScheduleCreatorPolicyValidations = []string{
 	"variables.creatorKeys.all(k, !(k in variables.newAnnotations) ||\n  (k in variables.oldAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k]))",

@@ -226,6 +226,12 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 		s.Spec.Suspend = false
 		delete(s.Annotations, agentv1alpha1.AgentScheduleRunNowAnnotation)
 	}), "a writer clearing a stamped schedule's run-now token")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t9"
+	}), runNowRefusal, "a writer clearing the creator and asking it to run now in one write")
 	allowed(update(admin, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t3"
 	}), "an admin (system:masters) asking a stamped schedule to run now")

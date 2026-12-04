@@ -1627,6 +1627,26 @@ func TestAUserSchedulesRunNowIsIgnoredWithAWarningWhileNotAdmitted(t *testing.T)
 	}
 }
 
+// A user schedule accept() stops on before it reads the origin (here a bad
+// cron) consumes its run-now too: the token can't wait out the fault and fire
+// at its creator's tier once the cron is fixed.
+func TestAUserScheduleStoppedEarlyStillConsumesItsRunNow(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Spec.Schedule = "not a cron"
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	if len(rec.Events) != 1 {
+		t.Fatalf("events = %d, want the RunNowIgnored Warning", len(rec.Events))
+	}
+}
+
 func TestANotAcceptedBuiltInSchedulesRunNowIsLeftForLater(t *testing.T) {
 	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
 		s.Spec.Schedule = "not a cron"

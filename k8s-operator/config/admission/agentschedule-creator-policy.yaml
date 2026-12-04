@@ -24,8 +24,8 @@
 #      change to what a run does needs a new creator, so it clears the old one in the same write
 #      or is refused. Pausing and resuming (spec.suspend) keep the creator, as the design says.
 #   3. On a schedule that names a creator (any of those annotations, before or after the write),
-#      kubeagents.x-k8s.io/run-now isn't added or changed (removing it is fine), except by a member of system:masters
-#      (an admin). A run-now fires the same authority as the spec, at the creator's tier, so it is
+#      kubeagents.x-k8s.io/run-now isn't added or changed (removing it is fine), except by a
+#      member of system:masters (an admin; on GKE, IAM-authenticated users usually aren't one). A run-now fires the same authority as the spec, at the creator's tier, so it is
 #      held the same way; the schedule tool's writer, once it ships, gets its own exception here
 #      with a tool-side check that the requester is the creator. A built-in or creatorless
 #      schedule's run-now is untouched.
