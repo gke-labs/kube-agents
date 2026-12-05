@@ -235,3 +235,112 @@ class HoldsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProjectTargetExclusionTest(unittest.TestCase):
+    """A project target's task (#6667, docs/designs/profile-reads-with-no-cluster.md row 8)."""
+
+    MANAGEMENT = "mgmt-proj"
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.scope = Path(self.temp_dir.name) / "scope.json"
+        self.hold = Path(self.temp_dir.name) / "hold.json"
+        self.write(self.scope, rendered())
+        self.write(self.hold, {})
+
+    @staticmethod
+    def write(path: Path, document) -> None:
+        text = document if isinstance(document, str) else json.dumps(document)
+        path.write_text(text, encoding="utf-8")
+        stamp = path.stat().st_mtime_ns + 1_000_000 * (1 + len(text))
+        os.utime(path, ns=(stamp, stamp))
+
+    def excluding(self, *projects: str, clusters: tuple = ()) -> None:
+        document = rendered(*clusters)
+        document["exclude"]["projects"] = list(projects)
+        self.write(self.scope, document)
+
+    def exclusions(self) -> Exclusions:
+        return Exclusions(path=lambda: str(self.scope), holds=Holds(path=lambda: str(self.hold)))
+
+    def refused(self, project: str, management: str = MANAGEMENT) -> ExcludedCluster:
+        with self.assertRaises(ExcludedCluster) as caught:
+            self.exclusions().check_project(project, management)
+        return caught.exception
+
+    def test_a_project_excluded_by_its_id_or_a_glob_is_refused(self):
+        for entry in ("payments-staging", "payments-*", "pay?ents-staging", "payments-[st]taging"):
+            with self.subTest(entry=entry):
+                self.excluding(entry)
+                exc = self.refused("payments-staging")
+                self.assertEqual(RULE_EXCLUDED_CLUSTER, exc.rule)
+                self.assertIn("exclude.projects", str(exc))
+                self.exclusions().check_project("other-proj", self.MANAGEMENT)
+
+    def test_the_match_is_case_sensitive_as_the_gateways(self):
+        self.excluding("Payments-*")
+        self.exclusions().check_project("payments-staging", self.MANAGEMENT)
+
+    def test_the_management_project_is_never_excluded_by_an_entry(self):
+        self.excluding(self.MANAGEMENT, "mgmt-*")
+        self.exclusions().check_project(self.MANAGEMENT, self.MANAGEMENT)
+
+    def test_with_no_management_project_known_an_entry_matching_it_refuses(self):
+        # Fail closed: the broker gets the management project only while the
+        # scope publisher may run.
+        self.excluding(self.MANAGEMENT)
+        self.refused(self.MANAGEMENT, management="")
+
+    def test_a_number_entry_refuses_every_project_task_but_the_management_projects(self):
+        self.excluding("123456789012")
+        self.assertIn("by its number", str(self.refused("payments-staging")))
+        self.exclusions().check_project(self.MANAGEMENT, self.MANAGEMENT)
+        self.refused(self.MANAGEMENT, management="")
+
+    def test_a_project_named_by_its_number_is_refused_while_anything_is_excluded(self):
+        self.exclusions().check_project("123456789012", self.MANAGEMENT)
+        self.excluding("other-proj")
+        self.refused("123456789012")
+        self.excluding(clusters=(EXCLUDED,))
+        self.refused("123456789012")
+
+    def test_an_excluded_cluster_does_not_refuse_its_project(self):
+        self.excluding(clusters=(EXCLUDED,))
+        self.exclusions().check_project("payments-staging", self.MANAGEMENT)
+
+    def test_a_hold_on_every_cluster_refuses_and_a_hold_on_one_does_not(self):
+        self.write(self.hold, {"clusters": [EXCLUDED], "reason": "INC-42"})
+        self.exclusions().check_project("payments-staging", self.MANAGEMENT)
+        self.write(self.hold, {"all": True, "reason": "INC-42"})
+        exc = self.refused("payments-staging")
+        self.assertIsInstance(exc, HeldCluster)
+        self.assertEqual(RULE_HELD_CLUSTER, exc.rule)
+        self.refused(self.MANAGEMENT)
+
+    def test_an_unreadable_scope_or_hold_file_refuses(self):
+        self.write(self.scope, "{not json")
+        self.assertEqual(RULE_EXCLUDE_UNREADABLE, self.refused("payments-staging").rule)
+        self.write(self.scope, rendered())
+        self.write(self.hold, "{not json")
+        self.assertEqual(RULE_HOLD_UNREADABLE, self.refused("payments-staging").rule)
+
+    def test_a_malformed_projects_list_refuses_project_tasks_and_leaves_cluster_checks(self):
+        document = rendered()
+        document["exclude"]["projects"] = "payments-*"
+        self.write(self.scope, document)
+        self.assertEqual(RULE_EXCLUDE_UNREADABLE, self.refused("payments-staging").rule)
+        self.exclusions().check("payments-staging", "us-central1", "scratch")
+
+    def test_project_excluded_matches_the_gateway_rule(self):
+        for project, patterns, want in (
+            ("proj-a", ("proj-a",), True),
+            ("proj-a", ("proj-*",), True),
+            ("proj-a", ("proj-b",), False),
+            ("123", ("123",), True),
+            ("123", ("1*",), False),
+            ("proj-a", ("123",), False),
+        ):
+            with self.subTest(project=project, patterns=patterns):
+                self.assertEqual(want, scope_exclude.project_excluded(project, patterns))

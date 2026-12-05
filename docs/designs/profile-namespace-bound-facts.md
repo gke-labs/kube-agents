@@ -15,8 +15,10 @@ checked in the code and what was not. Nothing here is a proposal.
   token of a profile worker, and no worker pod gets the proxy's address. The operator's part of
   #7278 turns them on and removes `kubectl` from the profile role on `/v1/exec`; it is not
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
-- The task credential names the target as project, location and cluster. Both verifiers refuse
-  another key, and both need all three.
+- The task credential names the target as project, location and cluster, or as a project alone
+  (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
+  target yet. `kube-proxy` and the worker's loopback refuse one; the broker confines one to its
+  project (rows 5 to 8 of [`profile-reads-with-no-cluster.md`](profile-reads-with-no-cluster.md)).
 - The profile role reaches four routes: `/v1/exec`, the documentation relay, the audit-report
   store and the version-control verbs. The Cloud API relay is closed to the role today.
 - On `/v1/exec` the role runs `kubectl` and `gcloud` only. A flag must be on a fixed list.
