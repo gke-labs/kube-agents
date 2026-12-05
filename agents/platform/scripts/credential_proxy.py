@@ -4090,6 +4090,8 @@ RULE_PROJECT_NO_PLANNER = "project-repo.no-planner-configured"
 RULE_PROJECT_NO_PROFILE = "project-repo.no-profile"
 RULE_PROJECT_NO_TASK = "project-repo.no-task-credential"
 RULE_PROJECT_NOT_PLANNER = "project-repo.not-the-planner"
+# The verbs a project repository serves, each on the read-only credential.
+PROJECT_READ_VERBS = frozenset({"snapshot", "clone"})
 # _project_repository_answer's admission, distinct from every tool status.
 PROJECT_ADMITTED = "project-admitted"
 # Where the store listener is, and the projected token the broker presents to
@@ -4332,21 +4334,22 @@ def _report_install_key(gitops_key: str | None) -> str:
 def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> str | None:
     """The rule a request on a `project_repos` repository breaks, or None.
 
-    - Only `snapshot` is served: a project repository is read, never written.
+    - Only reads are served: a project repository is never written.
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
-    - The curator's snapshot reads one, to index its records under the
+    - The curator's `snapshot` reads one, to index its records under the
       repository's project tag.
-    - A profile caller reads one only with a task credential whose profile is
-      ``planner`` exactly, after the same strip on both sides.
+    - A profile caller reads one with `clone` or `snapshot`, only with a task
+      credential whose profile is ``planner`` exactly, after the same strip on
+      both sides. Either presents the read-only credential.
     - Every other caller, the shell included, is refused.
     """
-    if verb != "snapshot":
+    if verb not in PROJECT_READ_VERBS:
         return RULE_PROJECT_VERB
     want = planner.strip() if isinstance(planner, str) else ""
     if not want:
         return RULE_PROJECT_NO_PLANNER
     if role == CALLER_ROLE_CURATOR:
-        return None
+        return None if verb == "snapshot" else RULE_PROJECT_VERB
     if role != CALLER_ROLE_PROFILE:
         return RULE_PROJECT_NO_PROFILE
     if profile is None:
@@ -19251,16 +19254,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(HTTPStatus.OK, {PROFILE_IDENTITY_MANAGED_KEY: names})
         return TOOL_STATUS_SUCCESS
 
-    def _project_repository_answer(self, verb: str, role: Any, repository: str, forge: Any) -> str | None:
-        """None when ``repository`` is not a project repository, or when the
-        lists cannot be read; PROJECT_ADMITTED when it is one and
-        project_read_refusal admits the caller; else TOOL_STATUS_BLOCKED,
-        having answered the refusal.
+    def _project_repository_answer(
+        self, verb: str, role: Any, repository: str, forge: Any, role_selected: bool = False
+    ) -> str | None:
+        """None when ``repository`` is not a project repository; PROJECT_ADMITTED
+        when it is one and project_read_refusal admits the caller; else the
+        tool status of the refusal or fault this has already answered.
 
-        An unreadable list is left to the paths after this one, as before
-        project repositories existed: a gated verb answers the managed list's
-        503, and a role-selected snapshot clones with no credential, which
-        reads nothing a project's read-only credential would add.
+        An unreadable project list on a gated verb is left to the managed
+        list's gate, which reads the project list too and so answers its own
+        503. On a role-selected verb it is a 503 here: that verb's broker call
+        reads the lists again to choose its credential, and a read that
+        succeeds there would pick the project's credential for a caller this
+        gate never admitted.
 
         A refused caller gets the answer an unregistered repository gets, so
         the refusal does not say which names are project repositories; the
@@ -19269,9 +19275,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         try:
             if not repository_is_project(repository, forge):
                 return None
-        except Exception as exc:  # noqa: BLE001 - the later gates answer an unreadable list
+        except Exception as exc:  # noqa: BLE001 - never a pass: see the docstring
             LOGGER.warning("vcs %s: the project repository list could not be read type=%s", verb, type(exc).__name__)
-            return None
+            if not role_selected:
+                return None
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},
+            )
+            return TOOL_STATUS_ERROR
         principal = self.principal
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
         profile = getattr(task, "profile", None) if task is not None else None
@@ -22435,7 +22447,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         return TOOL_STATUS_BLOCKED if refused else TOOL_STATUS_ERROR
                     if not isinstance(forge, providers.StubForge):
                         self.vcs_provider = forge.name
-                    project = self._project_repository_answer(verb, role, repository, forge)
+                    project = self._project_repository_answer(verb, role, repository, forge, role_selected)
                     if project is not None and project != PROJECT_ADMITTED:
                         return project
                     if project is None and not role_selected and not self._repository_is_permitted(repository, forge):

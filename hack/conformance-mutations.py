@@ -524,12 +524,22 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-gate-not-asked",
         "agents/platform/scripts/credential_proxy.py",
-        ("                    project = self._project_repository_answer(verb, role, repository, forge)\n",
+        ("                    project = self._project_repository_answer(verb, role, repository, forge, role_selected)\n",
          "                    project = None\n"),
         "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
         "drop the project question from the dispatch, since the rule has its own "
         "tests -- the shell's snapshot of a project repository then clones it on "
         "the read-only credential",
+    ),
+    Mutation(
+        "A3-project-unreadable-list-passes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if not role_selected:\n                return None\n",
+         "            if True:\n                return None\n"),
+        "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
+        "leave an unreadable project list to the later gates on every verb, as "
+        "the managed list's gate answers it -- a snapshot then re-reads the list "
+        "and can clone a project repository on its credential unadmitted",
     ),
     Mutation(
         "A3-project-counts-as-managed",

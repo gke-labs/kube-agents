@@ -4513,6 +4513,33 @@ class SnapshotTest(unittest.TestCase):
             self.configs(),
         )
 
+    def test_a_project_repositorys_clone_rides_the_read_credential_never_the_managed_one(self):
+        forge = ContextReadingForge(
+            self.forges, self.refreshed, read_config=(("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        )
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "project")
+        broker.clone({"repository": self.REPOSITORY})
+        self.assertEqual(["acme/infra"], forge.read_ensured)
+        self.assertEqual([], self.refreshed, "the managed credential was made current for a project clone")
+        self.assertEqual(
+            {(self.HELPER_CLEARED, ("http.extraheader", "AUTHORIZATION: basic eA=="))},
+            self.configs(),
+        )
+
+    def test_a_managed_repositorys_clone_still_rides_the_managed_credential(self):
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        for role_of in (lambda forge, repo: "managed", lambda forge, repo: (_ for _ in ()).throw(RuntimeError("lists"))):
+            with self.subTest(role_of=role_of):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge.read_ensured.clear()
+                broker = self.make_broker(forge, repository_role=role_of)
+                broker.clone({"repository": self.REPOSITORY})
+                self.assertEqual(["acme/infra"], self.refreshed)
+                self.assertEqual([], forge.read_ensured)
+
     def test_a_read_credential_that_clears_the_helper_itself_is_not_given_a_second_clear(self):
         config = (("http.extraheader", "x"), self.HELPER_CLEARED)
         forge = ContextReadingForge(self.forges, self.refreshed, read_config=config)

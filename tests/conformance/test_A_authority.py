@@ -3938,6 +3938,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         profile, curator = cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_CURATOR
         self.assertIsNone(rule(profile, self.PLANNER, self.PLANNER, "snapshot"))
         self.assertIsNone(rule(curator, None, self.PLANNER, "snapshot"))
+        # The planner reads with repo_read's `clone` too, on the read-only credential.
+        self.assertIsNone(rule(profile, self.PLANNER, self.PLANNER, "clone"))
         for name, refused in (
             ("another profile", rule(profile, "fleet-audit", self.PLANNER, "snapshot")),
             ("the session or platform agent (no profile)", rule(cp.CALLER_ROLE_SHELL, None, self.PLANNER, "snapshot")),
@@ -3948,6 +3950,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             ("a name differing only in case", rule(profile, "Project-Planner", self.PLANNER, "snapshot")),
             ("a name with a suffix", rule(profile, self.PLANNER + "-2", self.PLANNER, "snapshot")),
             ("a write verb", rule(profile, self.PLANNER, self.PLANNER, "publish")),
+            ("another profile's clone", rule(profile, "fleet-audit", self.PLANNER, "clone")),
+            ("the curator's clone", rule(curator, None, self.PLANNER, "clone")),
         ):
             with self.subTest(name):
                 self.assertIsNotNone(refused)
@@ -4002,6 +4006,15 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
             ran.clear()
             snapshot(cp.CALLER_ROLE_SHELL, "acme/infra")
             self.assertEqual(["https://github.com/acme/infra"], ran, "a repository that is not a project one is served")
+        # An unreadable project list never lets a role-selected snapshot through:
+        # its broker call would read the list again and could pick the
+        # project's credential for a caller the gate never admitted.
+        ran.clear()
+        with mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
+                self.assertLogs(cp.LOGGER, level="WARNING"):
+            self.assertEqual(503, snapshot(cp.CALLER_ROLE_SHELL, "acme/plans"))
+        self.assertEqual([], ran, "a snapshot ran on an unreadable project list")
 
     def test_A3_a_project_repository_is_never_a_managed_one(self) -> None:
         # Every write gate asks repository_is_managed; a repository that

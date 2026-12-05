@@ -26530,7 +26530,10 @@ class ProjectRepositoryTest(unittest.TestCase):
             ("no planner named, the curator", curator, None, "  ", "snapshot", credential_proxy.RULE_PROJECT_NO_PLANNER),
             ("a write verb, the planner", profile, self.PLANNER, self.PLANNER, "publish", credential_proxy.RULE_PROJECT_VERB),
             ("a write verb, the curator", curator, None, self.PLANNER, "commit", credential_proxy.RULE_PROJECT_VERB),
-            ("clone, the planner", profile, self.PLANNER, self.PLANNER, "clone", credential_proxy.RULE_PROJECT_VERB),
+            ("clone, the planner", profile, self.PLANNER, self.PLANNER, "clone", None),
+            ("clone, another profile", profile, "fleet-audit", self.PLANNER, "clone", credential_proxy.RULE_PROJECT_NOT_PLANNER),
+            ("clone, the curator", curator, None, self.PLANNER, "clone", credential_proxy.RULE_PROJECT_VERB),
+            ("clone, no planner named", profile, self.PLANNER, "", "clone", credential_proxy.RULE_PROJECT_NO_PLANNER),
         ]
         for name, role, task_profile, planner, verb, want in cases:
             with self.subTest(name):
@@ -26598,6 +26601,8 @@ class ProjectRepositoryTest(unittest.TestCase):
                 ("another profile", self._handler(profile, "fleet-audit"), "snapshot", credential_proxy.TOOL_STATUS_BLOCKED),
                 ("no planner named", self._handler(curator, planner=""), "snapshot", credential_proxy.TOOL_STATUS_BLOCKED),
                 ("the planner's publish", self._handler(profile, self.PLANNER), "publish", credential_proxy.TOOL_STATUS_BLOCKED),
+                ("the planner's clone", self._handler(profile, self.PLANNER), "clone", credential_proxy.PROJECT_ADMITTED),
+                ("another profile's clone", self._handler(profile, "fleet-audit"), "clone", credential_proxy.TOOL_STATUS_BLOCKED),
             ):
                 with self.subTest(name), self.assertLogs(credential_proxy.LOGGER, level="INFO") if want != credential_proxy.PROJECT_ADMITTED else contextlib.nullcontext():
                     self.assertEqual(want, handler._project_repository_answer(verb, handler.principal.role, "acme/plans", None))
@@ -26615,14 +26620,26 @@ class ProjectRepositoryTest(unittest.TestCase):
             self.assertIsNone(handler._project_repository_answer("snapshot", profile, "acme/gitops", None))
             self.assertEqual([], handler.replies)
 
-    def test_an_unreadable_project_list_is_left_to_the_later_gates(self):
-        # As before project repositories existed: the managed list's own gate
-        # answers a gated verb, and a role-selected snapshot clones with none.
-        handler = self._handler(credential_proxy.CALLER_ROLE_CURATOR)
+    def test_an_unreadable_project_list_fails_closed_on_every_path(self):
+        # A gated verb is left to the managed list's gate, which reads the
+        # project list too and answers its own 503. A role-selected snapshot
+        # is a 503 here, because its broker call would read the list again.
+        handler = self._handler(credential_proxy.CALLER_ROLE_SHELL)
         with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
-                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
-            self.assertIsNone(handler._project_repository_answer("snapshot", handler.principal.role, "acme/plans", None))
-        self.assertEqual([], handler.replies)
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/plans"]):
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                self.assertIsNone(handler._project_repository_answer("publish", handler.principal.role, "acme/plans", None))
+            self.assertEqual([], handler.replies)
+            with self.assertRaises(RuntimeError):
+                credential_proxy.repository_is_managed("acme/plans")
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                self.assertEqual(
+                    credential_proxy.TOOL_STATUS_ERROR,
+                    handler._project_repository_answer("snapshot", handler.principal.role, "acme/plans", None, True),
+                )
+        status, payload = handler.replies[0]
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("REPOSITORY_LISTS_UNAVAILABLE", payload["code"])
 
 
 if __name__ == "__main__":

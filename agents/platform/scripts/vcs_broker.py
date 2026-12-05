@@ -1461,8 +1461,14 @@ class VcsBroker:
                 "shallow boundary. Name a `branch` to fetch one line of "
                 "development instead."
             )
-        bound.ensure()
-        git = bound.git
+        if self._is_project(bound):
+            # The HTTP layer admitted the planner (project_read_refusal); a
+            # project repository is read on its read-only credential, and the
+            # managed one is never made current for it.
+            git = self._read_only_git(bound, "clone")
+        else:
+            bound.ensure()
+            git = bound.git
 
         root = self._scratch("clone")
         bundle = root / f"{root.name}{SCRATCH_BUNDLE_SUFFIX}"
@@ -1774,14 +1780,28 @@ class VcsBroker:
             bound.ensure()
             return role, bound.git
         if role in (ROLE_CONTEXT, ROLE_PROJECT):
-            credential = forge.read_credential(repo)
-            warn_without_read_token(forge, credential, f"snapshot credential repo={repo}")
-            credential.ensure(repo)
-            config = tuple(credential.git_config(repo))
-            if HELPER_CLEARED not in config:
-                config = (HELPER_CLEARED, *config)
-            return role, self._git_with(lambda: config, allow_http)
+            return role, self._read_only_git(bound, "snapshot")
         return ROLE_UNREGISTERED, self._git_with(lambda: (HELPER_CLEARED,), allow_http)
+
+    def _read_only_git(self, bound: Binding, verb: str) -> Callable[..., Any]:
+        """A git runner on the forge's read-only credential, the ambient helper cleared."""
+        forge, repo = bound.forge, bound.repo
+        credential = forge.read_credential(repo)
+        warn_without_read_token(forge, credential, f"{verb} credential repo={repo}")
+        credential.ensure(repo)
+        config = tuple(credential.git_config(repo))
+        if HELPER_CLEARED not in config:
+            config = (HELPER_CLEARED, *config)
+        return self._git_with(lambda: config, forge.scheme == "http")
+
+    def _is_project(self, bound: Binding) -> bool:
+        """Is the bound repository in `project_repos`? An unreadable list is no."""
+        if self._repository_role is None:
+            return False
+        try:
+            return self._repository_role(bound.forge, bound.repo) == ROLE_PROJECT
+        except Exception:  # noqa: BLE001 - the HTTP layer answers an unreadable list
+            return False
 
     @staticmethod
     def _snapshot_revision(git: Callable, clone_dir: Path, target: str) -> str:
