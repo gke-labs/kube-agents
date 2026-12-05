@@ -1731,8 +1731,8 @@
 # (post-kube-agents-fleet-reconcile build 2128231248995291136,
 # 2026-12-02T20:54Z) and the daily reconcile of 2026-12-03 (build
 # 2128406494671015936) converged all 50 pool projects with none failed or
-# unreached, and the fixture-state scan of 2026-12-04T18:08Z reads the role
-# healthy on every project it checked, none drifted or absent.
+# unreached, and the fixture-state scan of 2026-12-05T00:20Z reads the role
+# healthy on all 50 with zero project-level errors, none drifted or absent.
 ./tasks/networking-health-check-shadowed-partial/task.yaml
 
 # Probe for Shared VPC host-project firewall rule correlation with exposed
