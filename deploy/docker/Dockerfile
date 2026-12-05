@@ -49,7 +49,8 @@
 #     --build-arg HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' tags.env)" \
 #     --build-arg HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
 #     --build-arg ENVOY_IMAGE=registry.example.com/mirror/envoy \
-#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang .
+#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang \
+#     --build-arg DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot .
 #
 # The defaults are the upstream references, so an ordinary build is unchanged.
 ARG HERMES_AGENT_TAG
@@ -64,6 +65,23 @@ ARG GOLANG_VERSION=1.27-alpine
 # stage declares. The value and what it is for are documented where the ENV is
 # set, at the end of the `platform` stage.
 ARG KUBE_AGENTS_VERSION=dev
+# The day of the Debian archive that hermes-cleaned upgrades the Hermes base
+# to, as snapshot.debian.org names it. A date, not "today", for two reasons: the
+# same Dockerfile gives the same packages in the base layer on every build, and
+# moving the date is the one edit that takes newer security fixes there, so a
+# cached build cannot hold an old upgrade without the file saying so. That is
+# a claim about the base layer only: the `apt-get install` steps in the later
+# stages read the live archive. Move the date forward to pick up a fix; the
+# stage's own comment says what to check when you do. The form is fixed
+# (YYYYMMDDTHHMMSSZ), and both stages that read it fail the build on any
+# other: hermes-pruned also reads it as the time it gives every file the
+# upgrade wrote.
+ARG DEBIAN_SNAPSHOT=20261204T180000Z
+# Where that day is read from: the root that holds the `debian` and
+# `debian-security` archives by day, over https with the CA bundle the Hermes
+# image ships. A build that cannot reach snapshot.debian.org passes a mirror
+# of it, as it does for the base images.
+ARG DEBIAN_SNAPSHOT_URL=https://snapshot.debian.org/archive
 FROM ${ENVOY_IMAGE}:${ENVOY_VERSION} AS envoy-bin
 
 # Every binary in the final image must match the architecture the image ships
@@ -122,8 +140,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves two packages out: GSAP and
-# python-telegram-bot (below). Hermes' dashboard workspace installs GSAP
+# files instead, because the copy leaves things out: two packages for their
+# licences, GSAP and python-telegram-bot (below), the Playwright Chromium and
+# root's npm cache, and it reads a tree that hermes-cleaned has upgraded and
+# stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
 # (/opt/hermes/node_modules/gsap), which is under Webflow's "no charge" licence
 # rather than an open-source one. Hermes' built dashboard does not contain it
 # and nothing imports it at run time, but an `rm` in a later layer of a shipped
@@ -151,8 +171,11 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # time, and BuildKit's resolv.conf and hosts mounts move /etc's, to the time of
 # the build. The copied layer, about a gigabyte, would then differ on every
 # uncached build, so each release would push it again and each node pull it
-# again. Under /out every entry keeps the time Hermes' build gave it, and the
-# layer changes only when the Hermes pin does.
+# again. Under /out every entry Hermes' build wrote keeps the time that build
+# gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
+# time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
+# names instead. The layer then changes only when the Hermes pin, that day or
+# the cleaning step does.
 #
 # The exclusion names the package, not the one path it sits at today: npm
 # decides where a workspace's dependency lands, so a Hermes bump can move it
@@ -168,18 +191,130 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # copy lands. File capabilities are the only extended
 # attribute carried; the pinned image has none, and copying every attribute
 # would also try to copy a builder's SELinux labels. The mount is on /mnt and
-# the `touch` puts /etc's time back so that this stage's own layer, which a
-# mode=max build cache stores, is the same on every build too (Docker 20.10
-# moves /etc's time once more after the step, so there it is not).
+# the last `touch` sets /etc's time to the same day so that this stage's own
+# layer, which a mode=max build cache stores, is the same on every build too
+# (Docker 20.10 moves /etc's time once more after the step, so there it is
+# not). hermes-cleaned's own layer is not: it holds the upgrade as the build
+# wrote it, and a mode=max cache stores a new copy of it per uncached build.
+#
+# hermes-cleaned comes first and is what the copy reads. The Hermes image is
+# built on a Debian point release that is months old when it is pinned (13.4
+# for v2026.9.14), so the stage upgrades every Debian package to the archive
+# of DEBIAN_SNAPSHOT. It does that here, not in agent-base, because agent-base
+# copies this tree in as its one base layer: a file an upgrade replaces in a
+# later layer stays in the layer under it, and here the old file is never in a
+# pushed image. The credential-proxy image is built on agent-base and gets the
+# same packages. The archive is the pinned snapshot only for this RUN; the
+# image keeps Hermes' own sources, so agent-base's later installs read the live
+# archive as before. Nothing is held and nothing is kept back: the two tests
+# after the upgrade fail the build if either changes. The second one simulates
+# a dist-upgrade, because `upgrade` installs no new package and so reports
+# nothing for an update it left out for needing one. The Python check is the
+# one thing an upgrade here can break without a later step seeing it at once:
+# the venv's interpreter is Debian's, and Hermes points it at its own SQLite
+# through ld.so.conf.d. When moving DEBIAN_SNAPSHOT, read the list of upgraded
+# packages in the build log. The logs and caches the upgrade writes are
+# removed so that they do not reach the copy.
+#
+# The same RUN first purges what Hermes installs and nothing here runs, from
+# dpkg's own state and before the archive is read, so the upgrade fetches
+# nothing for a package that is about to go and the two tests cover only what
+# ships. ffmpeg is
+# for voice: text-to-speech delivery, transcription of an inbound voice note,
+# and the Discord, Telegram, Signal, WhatsApp, Matrix, Feishu and QQ adapters.
+# Every profile disables the tts toolset, no install configures those
+# adapters, and each caller looks for the binary first and goes without it.
+# The compiler set (gcc, g++, make, cmake, the Python, libffi and libolm
+# headers) is there to build a wheel that has no binary for the platform.
+# Every wheel this file installs has one, and the purge is before those
+# installs, so a package that starts to need a compiler fails the build here
+# instead of at run time; at run time Hermes installs nothing, since the image
+# sets HERMES_DISABLE_LAZY_INSTALLS and the operator pins
+# security.allow_lazy_installs to false, and the model's shell is the sandbox
+# image, not this one. The purge takes their dependencies with it, the kernel
+# headers (linux-libc-dev) among them, which carry most of the image's known
+# vulnerabilities and are read only by a compiler. libolm3 stays, marked
+# manual, because the venv's python-olm loads it.
+#
+# The second purge is the browser. Hermes' image runs `playwright install
+# --with-deps chromium --only-shell`: a headless Chromium under
+# /opt/hermes/.playwright, the fonts, X11, Mesa and NSS packages it loads, and
+# the Playwright package itself in root's npx cache. Every profile disables
+# the browser toolset. The image has never held the driver either: Hermes
+# starts a browser through the agent-browser or browser-use CLI and fetches
+# that at run time. So the packages go here and the copy below leaves the
+# browser and that npx cache out. Without a Chromium on disk, Hermes'
+# check_browser_requirements is false and the browser tools are not offered
+# to the model, so a profile that enables the toolset gets no browser tools,
+# not a failing one; an install that wants a browser builds an image with one.
+# PLAYWRIGHT_BROWSERS_PATH stays set in agent-base because that stage's check
+# holds its environment to Hermes'. docker-cli goes with the same purge: it is
+# for Hermes' Docker terminal backend, the operator pins the backend to the
+# ssh sandbox, and the pod has no Docker socket. The loops fail the build if
+# a named package survives, if one of the programs is still on PATH however it
+# was installed (a later Hermes may ship one outside dpkg), or if the purge
+# takes a package the image needs, and the ldd pass fails it if a library the
+# venv, node or uv loads went with them. The last RUN of `platform` and of
+# `credential-proxy` looks for the programs and the browser directory again,
+# since a later `apt-get install` in those stages could bring one back.
+FROM hermes-upstream AS hermes-cleaned
+ARG DEBIAN_SNAPSHOT
+ARG DEBIAN_SNAPSHOT_URL
+RUN set -eu; \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt_config=/tmp/apt-snapshot.conf; \
+    printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
+    printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
+    apt-mark manual libolm3 >/dev/null; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
+      fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
+      libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
+      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2; \
+    export APT_CONFIG="${apt_config}"; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    test -z "$(apt-mark showhold)"; \
+    simulated="$(apt-get -s dist-upgrade)"; \
+    if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
+        echo "still installed after the purge: ${package}" >&2; exit 1; \
+      fi; \
+    done; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "still on PATH after the purge: ${program}" >&2; exit 1; \
+      fi; \
+    done; \
+    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+      dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
+        || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
+    done; \
+    unresolved="$(find /opt/hermes/.venv /usr/local/bin /usr/local/lib -maxdepth 8 -type f \( -name '*.so' -o -name '*.so.*' -o -name node -o -name uv -o -name uvx \) -not -path '*/node_modules/*' -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)"; \
+    test -z "${unresolved}" || { echo "a shared library is missing after the purge: ${unresolved}" >&2; exit 1; }; \
+    node --version >/dev/null; \
+    /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib, olm; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
+
 FROM hermes-upstream AS hermes-pruned
-RUN --mount=type=bind,from=hermes-upstream,source=/,target=/mnt \
+ARG DEBIAN_SNAPSHOT
+RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' && \
+    snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
+    date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
-    touch -r /mnt/etc /etc
+    test ! -e /out/opt/hermes/.playwright && \
+    test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
+    find /out -newermt "${snapshot_time}" -exec touch -h -d "${snapshot_time}" {} + && \
+    test -z "$(find /out -newermt "${snapshot_time}" -print -quit)" && \
+    touch -d "${snapshot_time}" /etc
 
 # A copy of files does not carry the image config, so agent-base re-declares
 # what Hermes' sets. This stage records what the pinned image really has, read
@@ -220,7 +355,11 @@ RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/
     test -z "$(find / -xdev \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort | diff /mnt/env - && \
-    pwd | diff /mnt/workdir -
+    pwd | diff /mnt/workdir - && \
+    test ! -e "${PLAYWRIGHT_BROWSERS_PATH}" && \
+    scratch="$(mktemp -d)" && \
+    HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "from tools import browser_tool_install as b; assert b._chromium_installed() is False, 'a Chromium is on disk'; assert b.check_browser_requirements() is False, 'Hermes would offer the browser tools'" && \
+    rm -rf "${scratch}"
 
 # Licensing: configuring Telegram does not fetch python-telegram-bot. The copy
 # above leaves the package out, but Hermes keeps an allowlist of packages it
@@ -2805,6 +2944,10 @@ RUN set -eu; \
 # moves it has to move the mirror with it rather than leave the preflight to be
 # killed by the tool before it prints its JSON.
 RUN set -eu; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /opt/hermes/.playwright; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
@@ -2981,7 +3124,11 @@ RUN chmod 0755 /opt/defaults
 # The package the Hermes copy leaves out has not come back through an install
 # in agent-base or proxy-tools (see the no-telegram block in agent-base). A RUN
 # of its own: one that also set a mode could not name `/`.
-RUN test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+RUN for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done && \
+    test ! -e /opt/hermes/.playwright && \
+    test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"
 
 # The same set the `platform` stage lays down at /opt/defaults/scripts, with the

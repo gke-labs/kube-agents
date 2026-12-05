@@ -3635,20 +3635,22 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          dashboard it scales with the agent's replicas and adds no pod. The operator sizes it
          from its own env (a2aRenderedBridgeResources), which this chart sets through
          operator.extraEnv. The chart does not re-implement that reader -- its JSON decoding,
-         refusal rules and valueFrom are the operator's -- it bounds it from above. With
-         neither A2A_BRIDGE_EXECUTOR nor A2A_BRIDGE_RESOURCES set, the bridge is the api
-         default (hermesBridge). With either set, in any form, it is counted at no less than
-         the agent container's size (hermesBridgeCli), the operator's fallback under cli; and
-         an A2A_BRIDGE_RESOURCES whose figures read cleanly as quantities can only raise that,
-         per key, never lower it, since a value the operator refuses falls back. Nothing here
+         refusal rules and valueFrom are the operator's -- it bounds it from above. With no
+         A2A_BRIDGE_RESOURCES set, the bridge is the operator's default (hermesBridge). With
+         it set, in any form, the bridge is counted at no less than the agent container's size
+         (hermesBridgeOverrideFloor): a stand-in above the default for an override this
+         cannot read, such as one given by valueFrom. An A2A_BRIDGE_RESOURCES whose figures
+         read cleanly as quantities can only raise that, per key, never lower it. Nothing here
          fails the render: a figure it cannot read is left out, and the agent-size floor
-         stands. Over-counting is this preflight's direction of error. */ -}}
+         stands. Over-counting is this preflight's direction of error. A2A_BRIDGE_EXECUTOR
+         does not change the count: the bridge runs one executor, and the operator sizes it
+         the same whatever that variable says. */ -}}
   {{- $bridge := index $op.agentPod "hermesBridge" -}}
   {{- $overridden := false -}}
   {{- $bridgeResources := "" -}}
   {{- range $e := (.Values.operator.extraEnv | default list) -}}
     {{- $name := toString (index ($e | default dict) "name") -}}
-    {{- if or (eq $name "A2A_BRIDGE_EXECUTOR") (eq $name "A2A_BRIDGE_RESOURCES") -}}
+    {{- if eq $name "A2A_BRIDGE_RESOURCES" -}}
       {{- $overridden = true -}}
     {{- end -}}
     {{- if and (eq $name "A2A_BRIDGE_RESOURCES") (kindIs "string" (index $e "value")) -}}
@@ -3656,7 +3658,7 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- if $overridden -}}
-    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeCli" | default dict) -}}
+    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeOverrideFloor" | default dict) -}}
     {{- with $bridgeResources -}}
       {{- $parsed := fromJson . -}}
       {{- if not (hasKey $parsed "Error") -}}
