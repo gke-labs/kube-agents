@@ -131,6 +131,12 @@ The rules that keep this safe:
   time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
   becomes one token with no unit, since the start time's token already says how long ago in
   equal or coarser steps, and an answer repeating it is not saved.
+- **A table is re-padded to its placeholders.** `kubectl` pads each column to its longest value, so
+  an IP or pod name one character longer in one run moves the spacing of the whole table even after
+  both are swapped. Each table outside the model's own messages is re-padded to the cells as the key
+  writes them, and marked as re-padded so it never keys like a table left as written, but only when
+  every row has a value at each of the header's column positions; a table with a blank cell stays as
+  written, since splitting it on its gaps could move a value under the wrong column.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
@@ -212,7 +218,8 @@ The rules that keep this safe:
   key needs it. Thinking blocks are kept, since a client that sends them back keys on them.
 - **An answer that repeats a number we swapped isn't saved.** Some values are swapped in the
   request but can't safely be put back in an answer: bare numbers like a `pid`, a row `id`, a
-  kanban `comment_id`, `resourceVersion` or `generation`, and epoch timestamps, which become an unnumbered
+  kanban `comment_id`, `resourceVersion` or `generation`, the `build-id` label most bench fixtures
+  put on what they plant (the Prow build id), and epoch timestamps, which become an unnumbered
   how-far-from-now time token. If the model's answer repeats one of those values (say it answers
   `kill 4821` after reading `pid 4821`), a later run would get the old number back. So the proxy checks each answer before
   saving it, and if it repeats any of those values, it doesn't save it. That request just goes to
@@ -306,8 +313,9 @@ The rules that keep this safe:
   `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
   version-control verbs' clone head, published commit and remote branch tip), since each pool
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
-  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
-  and status stay literal. An uppercase or shorter value under either key stays literal, and so does a
+  and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal; and a Cloud Monitoring alert policy or condition id
+  (`alertPolicies/<id>/conditions/<id>`), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
   full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
   placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
@@ -362,7 +370,8 @@ from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
 `submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
 and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
-lane, and the compact UTC stamp from the Dec 3 replay lane. Epoch seconds
+lane, and the compact UTC stamp, the Cloud Monitoring alert policy and condition ids and the
+`build-id` label from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the

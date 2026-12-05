@@ -138,7 +138,7 @@ Sources:
   event-triage and scheduled sessions (`main.go:41-46`).
 - **eval:** `harness.py:775-777` (token counts from the session row) and
   `harness.py:1826,1879-1890,1977` (turns, and status polls with `conversation` = the run id).
-- **ops:** `ci-deploy.sh:2600`, `kind-up.sh:161`,
+- **ops:** `ci-deploy.sh` (the `HEALTH_RESP` connectivity ping), `kind-up.sh:161`,
   `tests/e2e/conftest.py:475,526` (an `/api/sessions?limit=1` liveness probe) and
   `tests/e2e/test_agent_api_health.py:20`.
 

@@ -1234,8 +1234,8 @@ class ResolutionModelTests(unittest.TestCase):
         than a layer of it and has no profile homes, so counting its COPY lines
         would put a second `scripts` entry in the model for a directory the
         entrypoint never sees. The fixture branches the two off a shared
-        agent-base, which is what the real file does: a parser that keyed on the
-        base image rather than on the stage graph would read them as one image.
+        agent-base, which is what the real file once did: a parser that keyed on
+        the base image rather than on the stage graph would read them as one image.
         """
         with TemporaryDirectory() as directory:
             dockerfile = Path(directory) / "Dockerfile"
@@ -1303,8 +1303,8 @@ class ResolutionModelTests(unittest.TestCase):
         credential_proxy.py runs from there, imports gke_endpoint from beside
         it and execs github_token_refresh.py, and the sidecar has no other copy
         of any of them. While it built FROM platform the two directories were
-        the same directory and could not disagree. It builds FROM agent-base
-        now and fills its own, so the only thing holding them together is that
+        the same directory and could not disagree. It builds FROM the python
+        base now and fills its own, so the only thing holding them together is that
         both COPY lists name the same sources -- which is a convention until
         something checks it.
 
@@ -1335,7 +1335,8 @@ class ResolutionModelTests(unittest.TestCase):
     def test_the_sidecar_leaves_opt_defaults_traversable(self):
         """/opt/defaults must be traversable by a uid other than hermes.
 
-        agent-base leaves it 0700 hermes:hermes. Co-located with the shell
+        Built on agent-base the directory arrived 0700 hermes:hermes, and the
+        proxy-tools stage now makes it itself. Co-located with the shell
         sandbox the sidecar runs as uid 1000, the sandbox login, so that the two
         containers can share a working tree -- and 0700 there makes every script
         under it unreachable however permissive the scripts' own modes are.
@@ -1350,8 +1351,7 @@ class ResolutionModelTests(unittest.TestCase):
         order and the last one to decide the bit is the one asserted on. A test
         that only asked whether some line widened the directory would pass on a
         chain that widened it and then narrowed it again -- which is exactly the
-        regression it is here to catch, since the stages below already carry
-        three chmods of this one path.
+        regression it is here to catch.
         """
         dockerfile = REPO / "deploy/docker/Dockerfile"
         traversable = None

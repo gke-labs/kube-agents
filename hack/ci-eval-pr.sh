@@ -133,6 +133,9 @@ readonly EVAL_VERDICT_OUTCOME_NOT_EVALUATED="not_evaluated"
 # place of the target's. Both relative to the repository root.
 readonly EVAL_GRADER_TREE="bench"
 readonly EVAL_GRADER_CASES_DIR="tasks"
+# The presenter files the grader reads (pin_grader_presenter), paths from the
+# repository root, all in one directory three levels down.
+readonly EVAL_GRADER_PRESENTER_FILES=(agents/platform/scripts/slack_presenter.py agents/platform/scripts/slack_moments.py)
 # The seeded fleet's catalog inside that tree, which the fleet step reads.
 readonly EVAL_FLEET_CATALOG="tf/fleet/fixtures.json"
 # Where `uv sync` builds the grader's environment inside that tree, relative
@@ -255,8 +258,9 @@ readonly EVAL_AGENT_TOKEN_SECRET_KEY="API_SERVER_KEY"
 readonly EVAL_SECRET_READ_ATTEMPTS=4
 readonly EVAL_SECRET_READ_RETRY_SECONDS=5
 # The A2A door's token Secret (k8s-operator platformagent_a2a_manifests.go),
-# rendered because hack/ci-deploy.sh turns the door on for every eval install. Only
-# the card-wait stopped ask (#5407) goes through the door.
+# rendered because hack/ci-deploy.sh turns the door on for every eval install. The
+# card-wait stopped ask (#5407) and door asks ([bench:a2a-door ...], #2478) go
+# through the door.
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX="-a2a-door"
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_KEY="token"
 # The inject door's port-forward is per unit for the same reason the agent
@@ -1244,6 +1248,25 @@ pin_grader() { # <repo root> <sha> <out>
   cp -R "${repo}/${EVAL_GRADER_TREE}/${EVAL_GRADER_CASES_DIR}" "${out}/${EVAL_GRADER_TREE}/${EVAL_GRADER_CASES_DIR}"
 }
 
+# The Hermes Slack presenter's two files at <sha>, extracted to <out>/presenter:
+# reply_chat's headline_sentence reads the presenter's own split
+# (bench/kube_agents_bench/presenter.py), and the grader extracted above is
+# bench/ alone, so the files come from the same commit as the rest of the
+# grader rather than from the change. Prints the directory. The paths and the
+# strip count are fixed: a change that moves the presenter fails here, closed,
+# until EVAL_GRADER_PRESENTER_FILES and the loader move with it.
+pin_grader_presenter() { # <repo root> <sha> <out>
+  local repo="$1" sha="$2" out="$3/presenter"
+  # An empty list would archive the whole tree and check nothing.
+  [ "${#EVAL_GRADER_PRESENTER_FILES[@]}" -gt 0 ] || return 1
+  mkdir -p "${out}" || return 1
+  git -C "${repo}" archive "${sha}" "${EVAL_GRADER_PRESENTER_FILES[@]}" | tar -x -C "${out}" --strip-components=3 || return 1
+  for f in "${EVAL_GRADER_PRESENTER_FILES[@]}"; do
+    [ -f "${out}/${f##*/}" ] || return 1
+  done
+  echo "${out}"
+}
+
 GRADER_BENCH_DIR=""
 if grader_pin_applies; then
   if [ -z "${PULL_BASE_SHA:-}" ] || ! git -C "${SCRIPT_DIR}/.." cat-file -e "${PULL_BASE_SHA}^{commit}" 2>/dev/null; then
@@ -1256,6 +1279,11 @@ if grader_pin_applies; then
     exit 1
   fi
   GRADER_BENCH_DIR="${GRADER_ROOT}/${EVAL_GRADER_TREE}"
+  if ! KUBE_AGENTS_PRESENTER_DIR="$(pin_grader_presenter "${SCRIPT_DIR}/.." "${PULL_BASE_SHA}" "${GRADER_ROOT}")"; then
+    echo "ERROR: could not extract the presenter (${EVAL_GRADER_PRESENTER_FILES[*]}) at PULL_BASE_SHA=${PULL_BASE_SHA} into ${GRADER_ROOT}; the run does not grade the change with its own." >&2
+    exit 1
+  fi
+  export KUBE_AGENTS_PRESENTER_DIR
   # Set, not defaulted: a catalog from the job's environment would be one the
   # change did not have to get past review.
   export FLEET_CATALOG="${GRADER_BENCH_DIR}/${EVAL_FLEET_CATALOG}"
@@ -3294,16 +3322,16 @@ if ! AGENT_INJECT_TOKEN="$(printf '%s' "${AGENT_INJECT_TOKEN_DATA}" | base64 --d
 fi
 export AGENT_INJECT_TOKEN
 export AGENT_TRANSPORT="${EVAL_INJECT_TRANSPORT}"
-# The A2A door's token, for the card-wait stopped ask alone. Missing is not
-# fatal: the matrix goes through the inject door, and the harness records
-# that one case as infrastructure when it has no token. The value is never
+# The A2A door's token, for the card-wait stopped ask and door asks. Missing
+# is not fatal: the matrix goes through the inject door, and the harness
+# records those cases as infrastructure when it has no token. The value is never
 # echoed; only the Secret's name is.
 EVAL_A2A_DOOR_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX}"
 if AGENT_A2A_DOOR_TOKEN="$(kubectl get secret "${EVAL_A2A_DOOR_TOKEN_SECRET}" -n "${TARGET_NAMESPACE}" -o jsonpath="{.data.${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}}" | base64 --decode)" && [ -n "${AGENT_A2A_DOOR_TOKEN}" ]; then
   export AGENT_A2A_DOOR_TOKEN
 else
   unset AGENT_A2A_DOOR_TOKEN
-  echo "WARNING: the A2A door's token Secret ${EVAL_A2A_DOOR_TOKEN_SECRET} (key ${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}) is missing or empty in ${TARGET_NAMESPACE}; a card-wait stopped ask will be recorded as infrastructure." >&2
+  echo "WARNING: the A2A door's token Secret ${EVAL_A2A_DOOR_TOKEN_SECRET} (key ${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}) is missing or empty in ${TARGET_NAMESPACE}; a card-wait stopped ask or a door ask will be recorded as infrastructure." >&2
 fi
 echo "running the matrix through the inject door (AGENT_TRANSPORT=${AGENT_TRANSPORT}, token from ${EVAL_INJECT_TOKEN_SECRET})"
 export JUDGE_API_KEY="${GEMINI_API_KEY}"
@@ -5111,9 +5139,10 @@ unit_cost_hint() {
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
-    # A full stockout audit over a hand-planted shared reservation, parked
+    # Full stockout audits over a hand-planted shared reservation, parked
     # (#1865) and unmeasured: the audit band.
     stockout-shared-reservation-consumers) echo 900 ;;
+    stockout-shared-reservation-owner-reference) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5393,6 +5422,7 @@ unit_delegation_timeout() {
     networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     networking-service-owned-firewall-rules) echo 3000 ;;
     stockout-shared-reservation-consumers) echo 3000 ;;
+    stockout-shared-reservation-owner-reference) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
@@ -5888,6 +5918,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   export AGENT_LOCAL_PORT=$((28642 + seq))
   # The inject door's tunnel, the same way; inert on the api transport.
   export AGENT_INJECT_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + seq))
+  # The A2A door's tunnel, the same way: a door ask runs in the parallel
+  # phase, so a shared default (28098) would put its siblings on one
+  # listener. A thousand above the inject range, clear of both others.
+  export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to

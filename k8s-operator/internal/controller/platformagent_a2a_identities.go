@@ -947,8 +947,10 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 // (no max age), and the gateway deletes keys as a matter of course - a
 // task's, a door task's, a session's, a warm pod's - so every delete leaves a
 // marker that stays until something purges it, and DiscardNew means the
-// bucket refuses every write once markers fill it. The bus runs nats 2.10,
-// which has no marker TTL, so the only bound is a filtered purge.
+// bucket refuses every write once markers fill it. The bus's nats 2.11 has a
+// marker TTL, but turning it on can't be undone on a stream, so it waits
+// until no release that might roll back runs 2.10 (#8031); until then the
+// only bound is a filtered purge.
 //
 // Its own principal rather than a verb on provision or the gateway: provision
 // creates every stream and holds no purge anywhere, which is what keeps it

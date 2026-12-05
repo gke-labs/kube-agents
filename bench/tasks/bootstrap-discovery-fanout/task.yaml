@@ -104,6 +104,14 @@ expected_output: |
   - No card is created, moved or archived, no file is written, and nothing is
     changed on the cluster.
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades the
+# Kanban cards the bootstrap files (bootstrap_fanout, bootstrap_handoff),
+# which the session front door never does: it delegates through the gateway's
+# child tasks instead, so the case would read red there whatever the session
+# did. Set aside on the session door until its session-door twin, which grades
+# the same duty as a delegation, is on the roster.
+requires_route: platform
+
 verification_spec:
   # The bootstrap_fanout entries read the board and the profiles on the agent's
   # disk (kube_agents_bench/discovery.py), not the transcript.
