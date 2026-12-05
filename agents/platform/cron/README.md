@@ -1245,11 +1245,13 @@ no conflict there. `deploy/docker/Dockerfile` copies the roster and the SOPs
 into the image and runs the generator with `--fill` on that copy, so the agent
 gets the numbers of the SOP that the image ships. The build stops if a
 placeholder would stay, the generator's `--check` refuses a placeholder that
-the fill does not reach, and the test above grades the filled text. The
-`stockout-prevention` prompt is in this form. A reader of the committed file
-that gives a prompt to an agent outside the image, as
-`hack/eval/unstructured-reasoning-replay/build_fixture.py` does for another
-job, needs the fill before a prompt of this form.
+the fill does not reach or that has another spelling, and the test above grades
+the filled text. `PLACEHOLDER_JOBS` in `scripts/test_generate_sop_geography.py`
+names the prompts in this form, and a test there fails when one of them states
+numbers again. A reader of the committed file that gives a prompt to an agent
+outside the image needs the fill before a prompt of this form: the manual
+install does it by hand (its page has the command), and
+`hack/eval/unstructured-reasoning-replay/build_fixture.py` reads another job.
 
 No prompt is quoted here on purpose. A copy in prose is one more place for the
 same numbers to go stale, and the test above checks the roster against the SOPs

@@ -10,7 +10,8 @@ the fleet-audit suite fails on a stale pin; this script is what makes it
 current again, so an SOP edit is followed by ``make docs-generate`` rather than
 by measuring the file by hand.
 
-Only the digits move. ``jobs.json`` is hand-maintained and does not survive a
+Only the pins move: their digits, or with ``--fill`` the placeholders that
+stand for them. ``jobs.json`` is hand-maintained and does not survive a
 JSON round-trip (key order, one-line prompts, the em dashes), so the roster is
 never parsed and re-serialised: each prompt line is located in the raw text and
 the two pins are rewritten in place by substitution. Every other byte of the
@@ -33,8 +34,10 @@ A prompt may hold a placeholder in place of each number. The committed roster
 then does not change when its SOP does, so two branches that each edit that SOP
 do not conflict in the prompt line. Such a prompt gets its numbers in the image
 build: ``deploy/docker/Dockerfile`` runs ``--fill`` on the roster it copied,
-against the SOPs it copied. A placeholder that ``--fill`` does not replace is
-refused in every mode, so it does not reach an agent as text.
+against the SOPs it copied. A placeholder that ``--fill`` does not replace, or
+one with another spelling, is refused in every mode, so it does not reach an
+agent as text. ``--fill`` needs ``--roster``: the committed roster keeps its
+placeholders.
 
 Usage::
 
@@ -59,8 +62,9 @@ ROSTER = REPO / "agents/platform/cron/jobs.json"
 SOP_DIR = REPO / "agents/platform/governance"
 
 # The three things a prompt says about its SOP. The first names the file the
-# other two describe, in the profile-home form the prompt uses; the patterns
-# are the geography test's, so what this writes is what that reads. A prompt
+# other two describe, in the profile-home form the prompt uses; the number
+# forms of the two patterns are the geography test's, so the numbers this
+# writes are what that reads. A prompt
 # that names two governance files is refused rather than measured: the pins
 # describe one of them, and neither this script nor the test can tell which.
 SOP_REF_RE = re.compile(r"governance/([A-Za-z0-9_-]+\.md)")
@@ -71,6 +75,10 @@ SOP_REF_RE = re.compile(r"governance/([A-Za-z0-9_-]+\.md)")
 TOTAL_PLACEHOLDER = "{sop-line-count}"
 SPAN_PLACEHOLDER = "{section-line-range}"
 PLACEHOLDER_RE = re.compile("|".join(re.escape(p) for p in (TOTAL_PLACEHOLDER, SPAN_PLACEHOLDER)))
+# A name in braces that is still in a prompt after the fill: a placeholder with
+# another spelling, which the two patterns below do not take for a pin. No
+# prompt of the roster holds such a token for another reason.
+BRACE_TOKEN_RE = re.compile(r"\{[A-Za-z0-9_-]+\}")
 TOTAL_RE = re.compile(rf"all (\d+|{re.escape(TOTAL_PLACEHOLDER)}) lines of it")
 SPAN_RE = re.compile(rf"are section (\d+), lines (\d+-\d+|{re.escape(SPAN_PLACEHOLDER)})")
 # A prompt is one line of the roster, so a line carrying the key and an SOP
@@ -197,12 +205,14 @@ def rewrite_roster(text: str, sop_dir: Path = SOP_DIR, fill: bool = False) -> st
     """Return the roster text with every governance prompt's pins current.
 
     ``fill`` is passed to ``rewrite_prompt_line``. In both modes the roster is
-    refused if a placeholder is in a place that ``fill`` does not replace: such
-    a roster would give the agent the placeholder as text.
+    refused if a placeholder is in a place that ``fill`` does not replace, or
+    if a prompt still holds another name in braces after the fill (a
+    placeholder with another spelling): such a roster would give the agent the
+    placeholder as text.
 
     The text is processed line by line and only prompt lines are touched, so
-    the returned string differs from ``text`` in digits inside those lines and
-    nowhere else. Two checks follow. The original is parsed and every prompt
+    the returned string differs from ``text`` in the pins of those lines (their
+    digits, or with ``fill`` their placeholders) and nowhere else. Two checks follow. The original is parsed and every prompt
     that carries a pin is counted against the pinned lines the line rule
     reached: a pinned prompt in a shape the rule does not match is refused,
     since ``--check`` would otherwise print ``ok`` over numbers it never read.
@@ -212,11 +222,14 @@ def rewrite_roster(text: str, sop_dir: Path = SOP_DIR, fill: bool = False) -> st
     """
     out = []
     filled = []
+    other_names = []
     reached = 0
     for line in text.split("\n"):
         if PROMPT_LINE_RE.match(line):
             reached += _pins_an_sop(line)
-            filled.append(rewrite_prompt_line(line, sop_dir, fill=True))
+            filled_line = rewrite_prompt_line(line, sop_dir, fill=True)
+            filled.append(filled_line)
+            other_names += BRACE_TOKEN_RE.findall(filled_line)
             line = rewrite_prompt_line(line, sop_dir, fill=fill)
         else:
             filled.append(line)
@@ -227,6 +240,11 @@ def rewrite_roster(text: str, sop_dir: Path = SOP_DIR, fill: bool = False) -> st
         raise ValueError(
             f"{left} placeholder(s) are in a place that --fill does not replace; a placeholder "
             f"goes only where a prompt states a pin ({TOTAL_PLACEHOLDER!r} and {SPAN_PLACEHOLDER!r})"
+        )
+    if other_names:
+        raise ValueError(
+            f"a prompt holds {', '.join(sorted(set(other_names)))} after the fill; a placeholder is spelled "
+            f"{TOTAL_PLACEHOLDER} or {SPAN_PLACEHOLDER}, and a prompt holds no other name in braces"
         )
     roster = json.loads(text)
     pinned = sum(_pins_an_sop(job.get("prompt", "")) for job in roster["jobs"])
@@ -278,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.check and args.fill:
         ap.error("--check and --fill do not go together")
+    if args.fill and not args.roster:
+        # The committed roster keeps its placeholders: with numbers in it, each
+        # SOP edit changes the prompt line again, and two branches conflict there.
+        ap.error("--fill needs --roster: it writes the numbers into a copy of the roster, not into the committed one")
 
     roster = args.roster or ROSTER
     rel = roster.relative_to(REPO) if roster.is_relative_to(REPO) else roster

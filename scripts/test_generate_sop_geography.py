@@ -9,7 +9,10 @@ prompt that pins nothing is left alone, nothing outside the digits changes, an
 SOP the prompt cannot cite, or names beside a second governance file, is
 refused rather than guessed at, a pinned prompt in a shape the line rule does
 not reach is refused rather than reported current, and the committed tree is
-already current.
+already current. A prompt may hold a placeholder for each pin: the rewrite
+leaves it, ``--fill`` writes the numbers into a copy of the roster, a
+placeholder that the fill does not replace or that has another spelling is
+refused, and the image build runs the fill after its last copy of the roster.
 
 Run:
   python3 -m unittest discover -s scripts -p 'test_generate_sop_geography.py' -v
@@ -20,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import io
+import json
 import re
 import sys
 import tempfile
@@ -71,6 +75,12 @@ ROSTER = """{
   ]
 }
 """
+
+# The prompts of the committed roster that hold placeholders in place of their numbers.
+PLACEHOLDER_JOBS = ("stockout-prevention",)
+# The Dockerfile line that copies the roster into the image, and the step that fills it.
+ROSTER_COPY = "agents/platform/cron/ /opt/platform-template/cron/"
+FILL_STEP = "generate_sop_geography.py --fill"
 
 # The same roster with a placeholder in place of each pin of `sample-audit`.
 HELD_ROSTER = ROSTER.replace("all 999 lines of it", "all {sop-line-count} lines of it").replace(
@@ -352,6 +362,33 @@ class PlaceholderTest(unittest.TestCase):
             gen.main(["--check", "--fill"])
         self.assertEqual(2, stopped.exception.code)
 
+    def test_fill_needs_a_roster(self):
+        # With no --roster the fill would write the numbers into the committed
+        # roster, and every later check would pass over them.
+        committed = gen.ROSTER.read_text(encoding="utf-8")
+        with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(io.StringIO()):
+            gen.main(["--fill"])
+        self.assertEqual(2, stopped.exception.code)
+        self.assertEqual(committed, gen.ROSTER.read_text(encoding="utf-8"))
+
+    def test_a_placeholder_with_another_spelling_is_refused(self):
+        # Neither pattern takes it for a pin, so the line would count as one
+        # that pins nothing, and the braces would reach the agent as text.
+        cases = [
+            HELD_ROSTER.replace("{sop-line-count}", "{sop-lines-count}").replace(
+                "{section-line-range}", "{section-lines-range}"
+            ),
+            HELD_ROSTER.replace("{sop-line-count}", "{SOP-LINE-COUNT}").replace(
+                "{section-line-range}", "{SECTION-LINE-RANGE}"
+            ),
+            ROSTER.replace("and do what it says", "and read all {lines} of it"),
+        ]
+        for roster in cases:
+            for fill in (False, True):
+                with self.subTest(roster=roster[70:150], fill=fill):
+                    with self.assertRaisesRegex(ValueError, "after the fill"):
+                        gen.rewrite_roster(roster, self.sop_dir, fill=fill)
+
 
 class CommittedTreeTest(unittest.TestCase):
     def test_the_committed_roster_is_current(self):
@@ -373,6 +410,30 @@ class CommittedTreeTest(unittest.TestCase):
         filled = gen.rewrite_roster(gen.ROSTER.read_text(encoding="utf-8"), fill=True)
         self.assertIsNone(gen.PLACEHOLDER_RE.search(filled))
         self.assertEqual([], gen.stale_prompts(filled, gen.rewrite_roster(filled)))
+
+    def test_the_prompts_with_placeholders_are_the_named_ones(self):
+        """Numbers in one of these prompts bring back the merge conflict that the placeholders remove.
+
+        The generator and the geography test accept numbers in every prompt, so
+        a rebase that keeps the numbers of its own side passes each other check.
+        """
+        jobs = json.loads(gen.ROSTER.read_text(encoding="utf-8"))["jobs"]
+        held = sorted(job["id"] for job in jobs if gen.PLACEHOLDER_RE.search(job.get("prompt", "")))
+        self.assertEqual(sorted(PLACEHOLDER_JOBS), held)
+
+    def test_the_image_build_fills_the_roster_after_its_last_copy(self):
+        """The image is the one place that writes the numbers; a build without the fill ships the placeholders.
+
+        The fill comes after the last COPY of the roster, and a later step of
+        the build looks for both placeholders in the roster that the image
+        ships, so the build stops if an edit removes the fill.
+        """
+        dockerfile = (gen.REPO / "deploy/docker/Dockerfile").read_text(encoding="utf-8")
+        last_copy = dockerfile.rindex(ROSTER_COPY)
+        fill = dockerfile.index(FILL_STEP)
+        self.assertLess(last_copy, fill)
+        for placeholder in (gen.TOTAL_PLACEHOLDER, gen.SPAN_PLACEHOLDER):
+            self.assertIn(f"-e '{placeholder}'", dockerfile[fill:])
 
 
 if __name__ == "__main__":
