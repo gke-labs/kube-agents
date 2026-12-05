@@ -221,11 +221,6 @@ main() {
 		verified "$work/layer" "$layer" "layer $layer"
 		local listing
 		listing="$(tar -tzf "$work/layer")" || die "layer $layer is not a gzipped tar"
-		# A whiteout of the binary, an opaque whiteout of its directory, or a
-		# whiteout of any parent directory hides what earlier layers carry.
-		if grep -qxE "(\./)?(usr/local/bin/\.wh\.nats-server|usr/local/bin/\.wh\.\.wh\.\.opq|usr/local/\.wh\.bin|usr/\.wh\.local|\.wh\.usr)" <<<"$listing"; then
-			die "layer $layer deletes /$BIN_PATH"
-		fi
 		local member
 		member="$(grep -m1 -xE "(\./)?${BIN_PATH}" <<<"$listing" || true)"
 		if [[ -n "$member" ]]; then
@@ -235,6 +230,14 @@ main() {
 			tar -xzf "$work/layer" -C "$work/x" "$member"
 			found="$work/x/$BIN_PATH"
 			break
+		fi
+		# A layer without the binary that whites it out, opaquely whites out
+		# its directory or any parent (the root included), or whites out a
+		# parent directory hides what earlier layers carry. Checked after the
+		# member: an opaque whiteout beside the recreated binary in the same
+		# layer is legal, and that layer's copy is the one to take.
+		if grep -qxE "(\./)?((usr/local/bin/|usr/local/|usr/)?\.wh\.\.wh\.\.opq|usr/local/bin/\.wh\.nats-server|usr/local/\.wh\.bin|usr/\.wh\.local|\.wh\.usr)" <<<"$listing"; then
+			die "layer $layer deletes /$BIN_PATH"
 		fi
 	done
 	[[ -n "$found" && -f "$found" ]] || die "no layer of $repo@$digest ($platform) carries /$BIN_PATH"

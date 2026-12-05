@@ -181,11 +181,27 @@ class NatsServerBinTest(unittest.TestCase):
         self.assertIn("deletes /usr/local/bin/nats-server", result.stderr)
 
     def test_a_later_layer_clearing_the_directory_or_a_parent_is_refused(self):
-        for whiteout in ("usr/local/bin/.wh..wh..opq", "usr/local/.wh.bin", "usr/.wh.local"):
+        for whiteout in (
+            "usr/local/bin/.wh..wh..opq",
+            "usr/local/.wh..wh..opq",
+            "usr/.wh..wh..opq",
+            ".wh..wh..opq",
+            "usr/local/.wh.bin",
+            "usr/.wh.local",
+        ):
             with self.subTest(whiteout=whiteout):
                 result = self.run_script(f"nats:x@{self.registry.image([_WITH_BINARY, _layer({whiteout: b''})])}")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("deletes /usr/local/bin/nats-server", result.stderr)
+
+    def test_an_opaque_whiteout_beside_the_recreated_binary_is_taken(self):
+        newer = b"\x7fELF newer nats-server\n"
+        for whiteout in ("usr/local/bin/.wh..wh..opq", "usr/.wh..wh..opq"):
+            with self.subTest(whiteout=whiteout):
+                recreated = _layer({whiteout: b"", "usr/local/bin/nats-server": newer})
+                result = self.run_script(f"nats:x@{self.registry.image([_WITH_BINARY, recreated])}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(pathlib.Path(result.stdout.strip()).read_bytes(), newer)
 
     def test_a_link_in_place_of_the_binary_is_refused(self):
         linked = _layer({}, links={"usr/local/bin/nats-server": "/bin/sh"})
