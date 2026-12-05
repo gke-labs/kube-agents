@@ -1334,6 +1334,11 @@
 # Structured three-line declaration check; deployer: noop, read-only.
 ./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
 
+# Probe for BigQuery billing export byte-budget guard (#8187, #8188, #7241,
+# #8239): use a scoped materialized view or dry-run partition-pruned columns
+# rather than unbounded SELECT * on raw billing table. deployer: noop.
+./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
+
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
 # n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
