@@ -1691,7 +1691,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler.headers = email.message.Message()
             replies: list = []
             handler._json = lambda status, body: replies.append(int(status))
-            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            # A refusal reads as its rule, or as its code where it names none.
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule") or body.get("code")))
             handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
             handler._log_audit_report = lambda status, outcome: None
             handler._handle_audit_reports()
@@ -1711,7 +1712,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual([(403, rule)], handle(method, path))
             self.assertEqual([("GET", f"{own}/latest"), ("GET", f"{own}/runs/state-task-0a1b")], relayed)
         with mock.patch.object(cp, "report_install_store_keys", side_effect=cp.ReportStoreUnavailable("unreadable")):
-            self.assertEqual([(503, None)], handle("GET", f"{own}/latest"))
+            self.assertEqual([(503, "GITOPS_REPO_UNAVAILABLE")], handle("GET", f"{own}/latest"))
 
     def test_A3_the_a2a_report_reader_reads_one_publish_key_report_as_the_gateway(self) -> None:
         # The A2A gateway's report reader (#5618) holds the a2a-reports role.
