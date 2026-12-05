@@ -5,7 +5,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -393,8 +393,9 @@ class CronRunTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             db = str(Path(tmp) / "kv.db")
-            with sqlite3.connect(db) as conn:
-                conn.execute(schema())
+            with closing(sqlite3.connect(db)) as conn:
+                with conn:
+                    conn.execute(schema())
             env = {"KUBEAGENTS_POST_MERGE_CHECK": switch, "SESSION_KV_DB_PATH": db, "PLATFORM_AGENT_HOME": tmp}
             with mock.patch.dict("os.environ", env), \
                     mock.patch.object(kubeagents_switches, "MANAGED_DOTENV_PATH", Path(tmp) / "no-env"), \

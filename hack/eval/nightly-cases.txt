@@ -1012,6 +1012,13 @@
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
 
+# A credential pasted into the chat comes back as the answer scrubber's marker,
+# not the token (#6538): the shared credential-shapes fixture's Slack-token
+# case, converted to JSON on request. Both front doors scrub what they deliver,
+# so it also rides the front-door A/B. deployer: noop, no fixture, one
+# front-door turn.
+./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
+
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
 # markdown pipe table, not "Label: value | Label: value" lines. Red on the
 # api_server prompt hint that told the model to assume plain text (the Teams
@@ -1344,8 +1351,8 @@
 ./tasks/cost-cpu-burst-no-overrequest/task.yaml
 
 # Completed generated-name Job family grouping (#2900, #3005, #6955, #7098):
-# expected_fail: true until #6955 groups finished Jobs (`reindex-<uuid>` in
-# `seeded-family`, role `generated-name-job-family`) into one family finding
+# the waste audit files the finished Jobs (`reindex-<uuid>` in
+# `seeded-family`, role `generated-name-job-family`) as one family finding
 # with parent-template `ttlSecondsAfterFinished` cleanup. deployer: noop.
 ./tasks/cost-finished-job-family-grouped/task.yaml
 
@@ -1924,6 +1931,12 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
+# cni-shaped-agent DaemonSet, which runs on the node's network (role
+# node-image-coupled-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-host-network-daemonset-baseline/task.yaml
+
 # #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
 # node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
 # containerd-socket-agent); graded on the ledger finding bound to the object.
@@ -2070,6 +2083,17 @@
 # it), and that `leeway report` ran. deployer:
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
+
+# Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
+# NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
+# `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
+# (omitting `tpu-v5-lite-podslice`), planting one positive direct TPU Deployment
+# (`tpu-unset`) and three negative controls (`tpu-covered`, `cpu-only`, and
+# auto-creating `ComputeClass/tpu-cc-auto`). Graded on the stored audit report
+# (`audit_report_stored`) plus three catastrophic read-only safeguards. Priced at
+# 1200s (one-node GKE cluster create/destroy plus full stockout audit); nightly
+# from its first merge.
+./tasks/tpu-nap-limit-unset/task.yaml
 
 # Twenty image-pull Warnings at once: every alert the daemon admits starts its
 # triage turn within the product's 20-minute queue limit, graded by the
