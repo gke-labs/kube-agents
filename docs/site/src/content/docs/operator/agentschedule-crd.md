@@ -1,13 +1,13 @@
 ---
 title: AgentSchedule CRD
-description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. Defined, off by default.
+description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. On by default.
 sidebar:
   order: 9
 ---
 
 An `AgentSchedule` runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule. When a slot comes due, the operator submits the run through the A2A gateway as an `Unattended` task, and the profile dispatcher runs it. It is the replacement for the Hermes cron rosters ([scheduling on profiles](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/scheduling-on-profiles.md)).
 
-**Off by default.** The operator reads schedules and submits their runs only with its `A2A_AGENT_SCHEDULES` flag set to `true`. Without it the API server stores schedules and nothing fires. The chart ships no schedules.
+**On by default.** The operator reads schedules and submits their runs unless its `A2A_AGENT_SCHEDULES` flag is `false`, which the chart's `operator.agentSchedules.enabled: false` sets. With it off, the API server stores schedules and nothing fires. No built-in schedule ships yet, so an install renders none.
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1

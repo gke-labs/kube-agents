@@ -169,8 +169,8 @@ holds no trigger claim. The proof is a run that a built-in schedule starts.
 - The row. No row ships today. The two rows that the schedule design names (the compliance-audit
   canary, #5620, and the run-now-only onboarding row, #5623) are not write rows, so the proof
   needs a row of its own: row 18.
-- The lane. The proof needs one CI lane that sets `A2A_AGENT_SCHEDULES`. No CI, chart or bench
-  file names that variable today. The lane opts in through the PlatformAgent override of its own
+- The lane. The proof needs one CI lane. Schedules are on by default (#5617), so it sets no
+  flag for them. The lane opts in through the PlatformAgent override of its own
   install, with an entry that has only `writes`;
   no environment variable, chart default or build flag sets `writes`. The stack
   `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; no bench case uses
