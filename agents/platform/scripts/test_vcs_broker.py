@@ -3645,6 +3645,31 @@ class CollaborationTest(unittest.TestCase):
         broker.proposal_view({"repository": "acme/infra", "number": 9})
         self.assertNotIn("--allow-escape-sequences", recorder.calls[-1])
 
+    def test_the_diff_read_alone_lets_gh_print_escape_sequences(self):
+        # `gh api` refuses a raw body that holds a terminal escape sequence
+        # unless told otherwise, and a diff holds one whenever a changed file
+        # does. The flag goes on the raw read and on no JSON read beside it.
+        diff = "diff --git a/x b/x\n+\x1b[31mred\x1b[0m\n"
+        broker, recorder = self.broker({"number": 9}, diff)
+        answer = broker.proposal_view(
+            {"repository": "acme/infra", "number": 9, "diff": True}
+        )
+        self.assertEqual(answer["diff"], diff)
+        api_calls = [call for call in recorder.calls if call[:2] == ["gh", "api"]]
+        flagged = [call for call in api_calls if "--allow-escape-sequences" in call]
+        self.assertEqual(flagged, [api_calls[-1]])
+        self.assertIn("Accept: application/vnd.github.v3.diff", flagged[0])
+        self.assertEqual(flagged[0].count("--allow-escape-sequences"), 1)
+
+    def test_no_json_verb_passes_the_escape_sequence_flag(self):
+        broker, recorder = self.broker({"number": 9}, {"items": []}, {"number": 3})
+        broker.proposal_view({"repository": "acme/infra", "number": 9})
+        broker.issue_list({"repository": "acme/infra", "query": "drift"})
+        broker.issue_view({"repository": "acme/infra", "number": 3})
+        self.assertTrue(recorder.calls)
+        for call in recorder.calls:
+            self.assertNotIn("--allow-escape-sequences", call)
+
     def test_the_forge_s_own_reason_reaches_the_caller(self):
         failed = subprocess.CompletedProcess(
             ["gh"], 1, "", "gh: Validation Failed (HTTP 422)\nno commits between\n"

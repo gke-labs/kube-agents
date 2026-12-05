@@ -393,8 +393,9 @@ Eight KV buckets ride the same JetStream deployment:
   The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
   as routine (a finished task, a door task, an ended session, a released warm pod), so
   every delete leaves a delete marker that stays until something purges it. With
-  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
-  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  `discard: new` a bucket full of markers refuses every write. The bus's nats 2.11 has a
+  marker TTL, but turning it on can't be undone on a stream, so it stays off until no
+  release that might roll back runs 2.10 (#8031). What keeps it bounded is an hourly Job the operator creates for itself
   (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
   migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
   last message, headers only, and purges each marker older than 30 minutes up to the
@@ -1398,7 +1399,8 @@ synced, which can be the old one, so it confirms only when a load time later tha
 arrives, or when it started more than the kubelet's sync window (90 seconds: the sync period
 plus the Secret cache's lag) after the write. A new pod confirms when the API server created
 it after the write, by the operator's own managedFields entry on the live Secret (another manager's later edit doesn't move it). A change to the bus's TLS Secret while a reload is pending (a renewed certificate, which the reloader also acts on) folds every server, so the move that follows re-arms the wait. A reload sent by hand can't be told apart, and is left to whoever sends it. nats-server 2.10 serves no
-config digest to compare instead. A server it can't read, or can't show holds the newest
+config digest to compare instead; 2.11 does, but a rollback can still bring 2.10 back, so the check
+stays on load times until no supported rollback reaches 2.10. A server it can't read, or can't show holds the newest
 write, hasn't loaded the config: the reload stays pending, and so does the profile hold
 below, until every server is confirmed. A pod at an ordinal past what the StatefulSet asks
 for (a scale-down under way), or under a server's name but not the StatefulSet's (a Warning

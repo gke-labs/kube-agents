@@ -385,6 +385,48 @@ class ReportTest(GitRepoCase):
         # Due: old and something newer upstream. Not due: old and current, or behind and young.
         self.assertIn("upstream): `old-behind`, `old-moved`.", text)
 
+    def test_the_tracking_output_holds_the_due_pins_and_the_old_pins_with_a_failed_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            output.write_text("earlier=1\n", encoding="utf-8")
+            code, _ = self.run_report("--tracking-output", str(output))
+            lines = output.read_text(encoding="utf-8").splitlines()
+        # One more line `name=value` behind what the file had.
+        self.assertEqual((code, lines[0], len(lines)), (0, "earlier=1", 2))
+        name, _, value = lines[1].partition("=")
+        self.assertEqual(name, report.TRACKING_OUTPUT)
+        data = json.loads(value)
+        self.assertEqual(sorted(data), ["made_at", "max_age_days", "pins", "pins_sha256"])
+        self.assertEqual(data["made_at"], NOW.strftime(report.TRACKING_TIME_FORMAT))
+        self.assertEqual(data["max_age_days"], report.MAX_AGE_DAYS)
+        self.assertEqual(data["pins_sha256"], report.pins_sha256(report.load_pins(self.repo.root)))
+
+        def pin(name, tag, **fields):
+            base = {"newer_patch": None, "newer_line": None, "digest_moved": None, "not_checked": False}
+            return {"name": name, "pin": tag, "age_days": 100, **base, **fields}
+
+        # The same two pins as the due line, and the old pin whose tag list failed. Not in it:
+        # old and current, old with no version and the same digest, behind and young.
+        self.assertEqual(
+            data["pins"],
+            [
+                pin("old-behind", "1.0.0", newer_patch="1.0.4", newer_line="1.1.0"),
+                pin("old-moved", "3.0.0", digest_moved=True),
+                pin("unreachable", "5.0.0", digest_moved=False, not_checked=True),
+            ],
+        )
+        # The error text of the failed read is in the summary only.
+        self.assertNotIn("busy", value)
+
+    def test_the_sum_over_the_pins_changes_with_a_name_a_tag_or_a_digest(self):
+        pins = [{"name": "a", "repository": "reg.example/a", "tag": "1.0.0", "digest": ""}]
+        base = report.pins_sha256(pins)
+        self.assertRegex(base, r"^[0-9a-f]{64}$")
+        self.assertEqual(base, report.pins_sha256([dict(pins[0], source="images.json", line=3)]))
+        for change in ({"name": "b"}, {"repository": "reg.example/b"}, {"tag": "1.0.1"}, {"digest": DIGEST_A}):
+            self.assertNotEqual(base, report.pins_sha256([dict(pins[0], **change)]), change)
+        self.assertNotEqual(base, report.pins_sha256(pins * 2))
+
     def test_a_pin_at_the_cadence_is_not_old_and_one_day_more_is(self):
         pin = {"name": "p", "repository": "reg.example/p", "tag": "stable", "digest": ""}
         cadence = report.MAX_AGE_DAYS
@@ -517,16 +559,17 @@ class WorkflowTest(unittest.TestCase):
         triggers = self.workflow.get("on") or self.workflow[True]
         self.assertEqual(set(triggers), {"schedule", "workflow_dispatch"})
 
-    def test_the_workflow_can_only_read(self):
-        # The report changes no pin and opens no pull request: no job has a
-        # permission that writes, and the file names no secret.
+    def test_the_report_job_can_only_read(self):
+        # The report changes no pin and opens no pull request: its job has no
+        # permission that writes, and it names no secret. The jobs of the
+        # tracking issue are in test_image_pin_tracking.py.
         self.assertEqual(self.workflow["permissions"], {})
-        for job in self.workflow["jobs"].values():
-            self.assertEqual(job["permissions"], {"contents": "read"})
-        self.assertNotIn("secrets.", WORKFLOW_FILE.read_text(encoding="utf-8"))
+        job = self.workflow["jobs"]["report"]
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", json.dumps(job))
 
     def test_the_checkout_has_the_history_that_the_age_needs(self):
-        steps = [s for job in self.workflow["jobs"].values() for s in job["steps"]]
+        steps = self.workflow["jobs"]["report"]["steps"]
         checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(checkout["with"]["fetch-depth"], 0)
         self.assertTrue(any("scripts/image_pin_report.py" in s.get("run", "") for s in steps))

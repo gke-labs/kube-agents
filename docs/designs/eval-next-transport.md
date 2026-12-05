@@ -439,13 +439,14 @@ repetition that reaches the deadline is infrastructure, not a failed case, but i
 spent its budget waiting. Two pieces of stage-1 work follow from building against the bridge,
 and both are the CI flag's (decided 2026-09-18 by the A2A owner on gke-labs/kube-agents#1661,
 with the conditions below). `a2a/Dockerfile.hermes-bridge` sits beside the other A2A
-Dockerfiles: the platform-agent image plus the bridge binary, built in the same Cloud Build as
-the A2A images (a step of its own, after the platform image) and tagged per pull request into the
+Dockerfiles: the bridge binary on the distroless base, built in the same Cloud Build as
+the A2A images (a step of its own) and tagged per pull request into the
 pool project's registry,
-`FROM` the platform-agent image that build produced by the tag it just pushed and never a
-registry default, so the sidecar and the agent container it shares a pod with are one build.
+under the tag that build gave the platform-agent image, so the sidecar and the agent container
+it shares a pod with come from one checkout. The image was `FROM` that platform-agent image until
+the bridge stopped running Hermes itself.
 The bridge was CI-only until the executor question was settled; the release workflow
-publishes it as `hermes-bridge`, on the same `FROM`-the-same-commit rule, and `images.json`
+publishes it as `hermes-bridge`, under the same commit tag, and `images.json`
 carries it (the bridge doc's provenance paragraph says the same). `hack/ci-deploy.sh` under the flag
 hands that image to the operator as `A2A_BRIDGE_IMAGE`, with `A2A_BRIDGE_CONCURRENCY` set to
 `EVAL_TASK_PARALLELISM`, through the chart's `operator.extraEnv`; the operator renders the bridge

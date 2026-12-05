@@ -1063,7 +1063,9 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
   scheduled. Pod-scoped, so it covers the agent, both injected sidecars, anything in
   `initContainers`/`sidecars`, and the OCI image volumes `AgentPlugin`s mount.
-- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`).
+- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`). The agent
+  image ships no browser and every profile disables the `browser` toolset, so the field takes
+  effect only on an image you build with a browser in it.
 - `availability.replicas` — the gateway's replica count, default 1. The operator runs the gateway
   as a single replica: a value above 1 renders exactly what 1 renders (one replica, `Recreate`, no
   leader election, ReadWriteOnce default claims), and the `ReplicasLimited` condition
@@ -2241,7 +2243,7 @@ Two installs reach `A2AProvisionFailed` from opposite ends:
 
 The script's refusal quotes both numbers, the rule it read the count by, and whether it capped it. Where a sidecar's entry took the bridge's default because the render could not read it as a count (a `valueFrom`, or a reference to one), the condition's message says the count is what the render read rather than what the CR declares, and states that rule. The script also prints a `NOTE:` on every run, refused or not, when an entry took the default or a sidecar carries `envFrom` with no `BRIDGE_CONCURRENCY` in `env`, a key the render does not read, since the budget may then be short for the real count.
 
-A stream edit does not clear it: `max_consumers` is the one limit nats-server will not change on a stream that exists, answering an update that carries a different one with `stream configuration update can not change MaxConsumers`, and the rendered bus is pinned to `nats:2.10`. The message names the ways out that do work, and splits them by how they finish:
+A stream edit does not clear it: `max_consumers` is the one limit nats-server will not change on a stream that exists, answering an update that carries a different one with `stream configuration update can not change MaxConsumers`, and the rendered bus is pinned to `nats:2.11`. The message names the ways out that do work, and splits them by how they finish:
 
 | Way out                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | How it finishes                                                                                                                         | What it costs                                   |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
