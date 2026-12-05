@@ -20,7 +20,7 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
 override GOLANG_VERSION :=
 endif
-BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION
+BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # The sandbox image is built from a different Dockerfile and shares none of

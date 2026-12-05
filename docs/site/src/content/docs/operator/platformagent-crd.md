@@ -1063,7 +1063,9 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
   scheduled. Pod-scoped, so it covers the agent, both injected sidecars, anything in
   `initContainers`/`sidecars`, and the OCI image volumes `AgentPlugin`s mount.
-- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`).
+- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`). The agent
+  image ships no browser and every profile disables the `browser` toolset, so the field takes
+  effect only on an image you build with a browser in it.
 - `availability.replicas` — the gateway's replica count, default 1. The operator runs the gateway
   as a single replica: a value above 1 renders exactly what 1 renders (one replica, `Recreate`, no
   leader election, ReadWriteOnce default claims), and the `ReplicasLimited` condition
