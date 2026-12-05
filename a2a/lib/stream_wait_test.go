@@ -351,8 +351,7 @@ func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
 // window either, because the connection is not connected.
 //
 // The window is longer than one attempt can last (the 5s API timeout plus
-// the bind backoff), and the outage longer than the window plus one attempt.
-// The reconnect is the library's jittered backoff, up to 5s after the server
+// the bind backoff). The reconnect is the library's jittered backoff, up to 5s after the server
 // returns, so it can land just before an attempt that began during the
 // outage times out: that attempt then fails while connected, and counts
 // against the window. A window shorter than one attempt made that a flake
@@ -425,6 +424,8 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 	case <-time.After(20 * time.Second):
 		t.Fatal("the wait never bound the stream after the outage")
 	}
+	// A fresh deadline: the first one began before the outage.
+	ctx = testCtx(t)
 	pub, err := Connect(ctx, clientURL(s2), WithName("pub"))
 	if err != nil {
 		t.Fatalf("Connect publisher: %v", err)
@@ -438,6 +439,30 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 		t.Fatalf("publish: %v", err)
 	}
 	waitFor(t, 15e9, "delivery after the outage", func() bool { return col.count() == 1 })
+}
+
+// A bind attempt is classified by the connection's state when it fails, not
+// when it began. An attempt that began during an outage can fail on its
+// jetstream API timeout just after the reconnect, while connected, and so
+// count against the window (#8150). That is safe only while the window is
+// longer than the most a counted attempt can follow the last deadline
+// reset: one bind backoff (under backoffCap, which the reconnect delay also
+// uses) plus one API timeout. A shorter window would end a first bind at the
+// end of an outage.
+func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
+	s := runJetStreamServer(t, -1, t.TempDir(), nil)
+	c, err := Connect(testCtx(t), clientURL(s), WithName("window"))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer c.Close()
+	apiTimeout := c.currentJS().Options().DefaultTimeout
+	if apiTimeout <= 0 {
+		t.Fatalf("jetstream API timeout %v; the client must bound each attempt", apiTimeout)
+	}
+	if subscribeBindWindow <= backoffCap+apiTimeout {
+		t.Errorf("bind window %v is not longer than the backoff cap %v plus the API timeout %v", subscribeBindWindow, backoffCap, apiTimeout)
+	}
 }
 
 // An outage several times the bind window, mid-wait, ends the wait no more
