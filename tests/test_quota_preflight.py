@@ -1524,27 +1524,40 @@ class PreflightDecisionTest(unittest.TestCase):
         req = self._requirements(values={"operator": {"extraEnv": extra_env}})
         return req["requestsCpu"] - base["requestsCpu"]
 
+    def test_the_executor_setting_does_not_change_the_bridges_count(self) -> None:
+        """The bridge runs one executor, api, and the operator sizes it the same whatever
+        A2A_BRIDGE_EXECUTOR says (the retired cli value is refused and renders the api
+        bridge), so the setting adds nothing to the count. It used to raise the bridge to the
+        agent container's size, which the operator copied onto a cli bridge."""
+        for name, env in (
+            ("the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
+            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._bridge_delta(env), 0)
+
     def test_an_overridden_bridge_is_counted_at_least_at_the_agent_containers_size(self) -> None:
-        """The chart does not re-implement the operator's reader of A2A_BRIDGE_EXECUTOR and
-        A2A_BRIDGE_RESOURCES; with either set, in any form, the bridge is counted at no less
-        than the agent container's size, the operator's fallback under cli."""
+        """The chart does not re-implement the operator's reader of A2A_BRIDGE_RESOURCES;
+        with it set, in any form, the bridge is counted at no less than the agent container's
+        size, a stand-in above the default for an override the chart cannot read."""
         bridge = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]
-        cli = bridge["hermesBridgeCli"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
+        cli = bridge["hermesBridgeOverrideFloor"]["cpuMillisRequest"] - bridge["hermesBridge"]["cpuMillisRequest"]
         self.assertGreater(cli, 0)
         zero_cpu_limit = (
             '{"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "0", "memory": "512Mi"}}'
         )
         for name, env in (
-            ("cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"}]),
-            ("api, set explicitly", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "api"}]),
-            ("by valueFrom", [{"name": "A2A_BRIDGE_EXECUTOR",
-                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "executor"}}}]),
-            ("a smaller override beside cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-                                               {"name": "A2A_BRIDGE_RESOURCES",
-                                                "value": '{"requests": {"cpu": "100m"}}'}]),
-            ("one the operator refuses (zero cpu limit) beside cli",
-             [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
-              {"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
+            ("by valueFrom", [{"name": "A2A_BRIDGE_RESOURCES",
+                               "valueFrom": {"configMapKeyRef": {"name": "x", "key": "resources"}}}]),
+            ("a smaller override", [{"name": "A2A_BRIDGE_RESOURCES",
+                                     "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("a smaller override beside the retired cli", [{"name": "A2A_BRIDGE_EXECUTOR", "value": "cli"},
+                                                           {"name": "A2A_BRIDGE_RESOURCES",
+                                                            "value": '{"requests": {"cpu": "100m"}}'}]),
+            ("one the operator refuses (zero cpu limit)",
+             [{"name": "A2A_BRIDGE_RESOURCES", "value": zero_cpu_limit}]),
             ("not JSON", [{"name": "A2A_BRIDGE_RESOURCES", "value": "big"}]),
             ("a quantity it cannot read", [{"name": "A2A_BRIDGE_RESOURCES",
                                             "value": '{"limits": {"cpu": "1x"}}'}]),
@@ -1771,7 +1784,7 @@ class PreflightDecisionTest(unittest.TestCase):
         # Every spelling the Kubernetes quantity grammar admits raises it, not only the
         # common suffixes: a JSON number (a float that prints with an exponent), a leading
         # "+", an exponent and a Pi suffix, each above the agent container's 4Gi memory.
-        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeCli"][
+        cli_mem = yaml.safe_load(_FOOTPRINT.read_text())["operatorRendered"]["agentPod"]["hermesBridgeOverrideFloor"][
             "memoryBytesRequest"
         ]
         base = self._requirements()
