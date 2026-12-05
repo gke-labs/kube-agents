@@ -216,6 +216,9 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/scripts/collector_run.py \
      agents/platform/scripts/broker_admission.py \
      agents/platform/scripts/declared_intent_search.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
+     agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The compliance audit's collector (collect.py and its closure, #5623): each
 # fan-out child runs it for its one cluster (--project with --cluster),
@@ -224,6 +227,15 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
 # Its webhook check imports the fleet-upgrade-verification readiness modules
 # from parents[2]/fleet-upgrade-verification/scripts, relative to collect.py,
 # so they go there as in the skill's own layout. Same tests and drift check.
+# The fleet consistency drift collector (fleet_drift.py, #5620) needs nothing
+# beyond collect.py's closure: each cluster child prints its cluster's record
+# (--cluster-record) and the parent votes over them (--vote-records), which
+# reads no cluster.
+# The upgrade retrospective's collector (upgrade_retrospective.py, #5620) adds
+# fleet_waste.py, whose Monitoring session it shares: each cluster child
+# reviews its one cluster over the parent's slice of the state
+# (--cluster-review), and the parent runs over the state with every read
+# answered from the children's records (--merge-reviews), reading no cluster.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -241,6 +253,8 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = ['.']; import report_status, manifest_delta, gitops_workspace, repo_ref, gitops_preflight, credential_proxy_client, vcs_client, declared_intent_search, audit_report, collect; assert collect._upgrade_readiness() is not None" \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
+    && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile

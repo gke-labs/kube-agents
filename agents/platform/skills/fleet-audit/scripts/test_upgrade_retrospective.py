@@ -12,14 +12,17 @@ from the same shapes.
 
 import argparse
 import copy
+import base64
 import errno
 import inspect
 import io
 import json
+import secrets
 import shutil
 import os
 import re
 import stat
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -7399,3 +7402,400 @@ class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClusterReviewMergeTest(unittest.TestCase):
+    """Profile work (#5620): each cluster child reviews its one cluster over
+    the parent's slice of the state (`cluster_review`), and the parent runs
+    the collector again with its reads answered from the records
+    (`merge_reviews`). The merge must be the run that reads; a record that is
+    changed, cut, misnamed, over the cap or made over another slice is that
+    cluster's gap, its ledger entry and guards kept."""
+
+    VOLATILE = ("refused_reviews",)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        self.env.start()
+        self.err = redirect_stderr(io.StringIO())
+        self.err.__enter__()
+
+    def tearDown(self):
+        self.err.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def state(self):
+        ledger = ur.load_json(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        guards = ur.load_json(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        return ledger, guards
+
+    def results(self, fleet_factory, now, targets=(SEEDED, GEMMA)):
+        ledger, guards = self.state()
+        flags = ur.run_flags(args())
+        out = []
+        for target in targets:
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            body = ur.cluster_review(target, text, run=fleet_factory(), now=now, session_factory=FakeSession)
+            out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
+        return out
+
+    def slice_for(self, target):
+        ledger, guards = self.state()
+        return ur.slice_digest(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+
+    def both(self, fleet_factory, now):
+        direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
+        merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
+        return direct, merged
+
+    def comparable(self, result):
+        return {k: v for k, v in result.items() if k not in self.VOLATILE}
+
+    def test_a_first_run_from_records_is_the_run_that_reads(self):
+        direct, merged = self.both(FakeFleet, NOW)
+        self.assertTrue(direct["reviews"], "the fleet must have reviews for this to mean anything")
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_later_run_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        direct, merged = self.both(FakeFleet, later)
+        self.assertTrue(direct["unchanged"] or direct["reviews"])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+
+        def upgraded():
+            clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+            clusters[1]["currentMasterVersion"] = "1.36.4-gke.1247000"
+            return FakeFleet(clusters=clusters)
+
+        direct, merged = self.both(upgraded, later)
+        self.assertIn(GEMMA, [r["cluster"] for r in direct["reviews"]])
+        self.assertIn(SEEDED, [u["cluster"] for u in direct["unchanged"]])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_each_record_fits_a_childs_result(self):
+        for _, text in self.results(FakeFleet, NOW):
+            line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            self.assertNotIn("clusterCaCertificate", line)
+            self.assertNotIn('"error":"the review is', line)
+
+    def test_each_slice_fits_a_delegate_task(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        for target in (SEEDED, GEMMA):
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+            self.assertLess(len(text.encode()), ur.STATE_SLICE_MAX_BYTES, target)
+
+    def merged_with(self, results, now=NOW):
+        return ur.merge_reviews(args(dry_run=True), results, now=now)
+
+    def assert_held(self, merged, target, reason):
+        self.assertIn(target, merged["refused_reviews"])
+        self.assertIn(reason, merged["refused_reviews"][target])
+        self.assertNotIn(target, [r["cluster"] for r in merged["reviews"]])
+        self.assertTrue(any(target in line for line in merged["failed_reads"]), merged["failed_reads"])
+
+    def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
+        good = self.results(FakeFleet, NOW)
+        # One character changed on the way: in a sealed field, and in the
+        # encoded reads (which no longer decode, or decode to other reads).
+        at = good[1][1].index('"checks_revision":"') + len('"checks_revision":"')
+        bad_line = good[1][1][:at] + ("0" if good[1][1][at] != "0" else "1") + good[1][1][at + 1:]
+        at = good[1][1].index('"calls":"') + len('"calls":"') + 40
+        bad_reads = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
+        cases = {
+            "changed": ((GEMMA, bad_line), "digest"),
+            "changed reads": ((GEMMA, bad_reads), "the review's reads"),
+            "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
+            "missing": ((GEMMA, "I could not reach it."), "no review"),
+            "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
+            "two reviews": ((GEMMA, good[1][1] + good[1][1]), "2 reviews"),
+        }
+        for name, (pair, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair])
+                self.assert_held(merged, GEMMA, reason)
+                self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_record_over_another_slice_is_refused(self):
+        stale = self.results(FakeFleet, NOW)
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        merged = self.merged_with(stale, now=NOW + timedelta(days=7))
+        self.assert_held(merged, SEEDED, "another state slice")
+
+    def test_a_held_cluster_keeps_its_ledger_entry_and_guards(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        with mock.patch.dict(os.environ, {}):
+            merged = ur.merge_reviews(args(), [good[0], (GEMMA, "no record")], now=later)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        after, after_guards = self.state()
+        self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
+        self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
+
+    def test_a_review_whose_json_is_over_the_cap_fits_encoded_and_round_trips(self):
+        # A live lane cluster's reads came to 66 KB as JSON (12-05); the
+        # listing's node pools and the review repeat their keys.
+        pools = [{"name": f"nap-{i}", "config": {"machineType": "e2-standard-4", "diskSizeGb": 100, "imageType": "COS_CONTAINERD",
+                  "oauthScopes": ["https://www.googleapis.com/auth/cloud-platform"], "shieldedInstanceConfig": {"enableIntegrityMonitoring": True}},
+                  "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
+        calls = {"review": {"cluster": SEEDED, "pools": pools}}
+        self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        self.assertIsNone(sealed["error"])
+        self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_reads_that_dont_decode_are_refused_not_read(self):
+        def encoded(raw: bytes) -> str:
+            return base64.b64encode(raw).decode()
+
+        whole = zlib.compress(b'{"review":{}}')
+        cases = {
+            "not a string": {"review": {}},
+            "not base64": "!!not base64!!",
+            "base64 of nothing compressed": encoded(b"plain text"),
+            "a cut-short stream": encoded(whole[: len(whole) // 2]),
+            "data after the stream": encoded(whole + b"tail"),
+            "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
+            "not JSON": encoded(zlib.compress(b"{not json")),
+            "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+            "nested past the depth cap": encoded(zlib.compress(b'{"a":' * (ur.REVIEW_CALLS_MAX_DEPTH + 1) + b"1" + b"}" * (ur.REVIEW_CALLS_MAX_DEPTH + 1))),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                ur._decode_calls(value)
+        # Through parse_review: a record around a small zlib bomb (a few KB
+        # that inflate past the cap) is refused with the reason, never
+        # truncated and merged.
+        bomb = cases["past the decompressed cap"]
+        self.assertLess(len(bomb), 4096)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": bomb, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("past the cap", reason)
+
+    def test_a_record_nested_deep_is_refused_not_a_crash(self):
+        # Deep enough that re-encoding it for the digest would overflow the
+        # interpreter, small enough to pass the size caps.
+        deep = b"[" * 20000 + b"]" * 20000
+        calls = base64.b64encode(zlib.compress(deep, 9)).decode()
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("nest deeper", reason)
+        # Its peers still merge.
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, "the child said:\n" + ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "target": GEMMA}) + "\n")])
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_the_decode_cap_is_the_parents_own_state_cap(self):
+        import report_status  # noqa: PLC0415
+        self.assertLessEqual(ur.REVIEW_CALLS_DECODED_MAX_BYTES, report_status.STATE_MAX_BYTES)
+
+    def test_the_digest_covers_the_decoded_reads(self):
+        good = self.results(FakeFleet, NOW)
+        line = next(l for l in good[1][1].splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        calls = ur._decode_calls(sealed["calls"])
+        # The same reads compressed another way keep the seal.
+        recompressed = {**sealed, "calls": base64.b64encode(zlib.compress(ur._canonical(calls).encode(), 1)).decode()}
+        self.assertNotEqual(recompressed["calls"], sealed["calls"])
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(recompressed), GEMMA, self.slice_for(GEMMA))
+        self.assertEqual(reason, "")
+        self.assertEqual(parsed["calls"], calls)
+        # Other reads under the same digest are refused.
+        changed = copy.deepcopy(calls)
+        changed["enumerate"][0][0]["status"] = "STOPPING"
+        swapped = {**sealed, "calls": ur._encode_calls(changed)}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(swapped), GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("digest", reason)
+
+    def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
+        # Hex doesn't compress below half its length, so this is over the cap encoded.
+        pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("over the", reason)
+
+    def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
+        ledger, guards = ur.empty_ledger(), ur.empty_guards()
+        flags = ur.run_flags(args())
+        other = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, flags))
+        body = ur.cluster_review(SEEDED, other, run=FakeFleet(), now=NOW)
+        self.assertIn("not " + SEEDED, body["error"])
+        widened = ur.state_slice(SEEDED, ledger, guards, flags)
+        widened["guards"]["guards"] = [{"cluster": GEMMA, "id": "g"}]
+        body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
+        self.assertIn("another cluster", body["error"])
+
+    def test_the_parent_runs_no_command(self):
+        results = self.results(FakeFleet, NOW)
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with mock.patch.object(ur, "default_run", no_commands):
+            merged = self.merged_with(results)
+        self.assertEqual(merged["refused_reviews"], {})
+
+    def test_the_cli_round_trips_slices_reviews_and_the_merge(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
+        slices = dict(line.split(" ", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
+        pairs = []
+        for target in (SEEDED, GEMMA):
+            slice_path = self.home / f"slice-{target.replace('/', '_')}"
+            slice_path.write_text("the parent's slice:\n" + slices[target] + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", str(slice_path)]), 0)
+            result_path = self.home / f"result-{target.replace('/', '_')}"
+            result_path.write_text(out.getvalue())
+            pairs.append(f"{target}={result_path}")
+        out = io.StringIO()
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertIn("unchanged", out.getvalue().lower())
+
+    def test_the_cli_refuses_a_malformed_pair_or_a_stray_slice_file(self):
+        for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
+
+    def _resealed(self, text, mutate):
+        line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        body.pop("digest")
+        body["calls"] = ur._decode_calls(body["calls"])
+        mutate(body["calls"])
+        return ur.seal_review(body)
+
+    def test_a_record_cannot_reach_another_clusters_state(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        _, guards = self.state()
+        gemma_guard = next(g["id"] for g in guards["guards"] if g["cluster"] == GEMMA)
+
+        def clear_a_peers_guard(calls):
+            calls["recheck"]["cleared"] = list(calls["recheck"]["cleared"]) + [gemma_guard]
+
+        def other_server_config(calls):
+            calls["server_config"][0]["defaultClusterVersion"] = "9.9.9-gke.1"
+
+        good = self.results(FakeFleet, later)
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], clear_a_peers_guard)), good[1]], now=later)
+        self.assert_held(merged, SEEDED, "outside its cluster")
+        self.assertIn(gemma_guard, [g["id"] for g in merged["guards"]])
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
+        self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
+        self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))
+
+        def guard_with_a_peers_id(calls):
+            calls["recheck"]["refreshed"] = [gemma_guard]
+
+        def guards_not_a_list(calls):
+            calls["recheck"]["cleared"] = {"x": 1}
+
+        for mutate, reason in ((guard_with_a_peers_id, "outside its cluster"), (guards_not_a_list, "not lists of guard ids")):
+            merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+            self.assert_held(merged, SEEDED, reason)
+
+    def test_a_resealed_record_of_the_wrong_shape_is_held_never_a_crash(self):
+        # A child that recomputes the digest can send any shape. Each one
+        # below broke the merge for every cluster before it was checked: now
+        # it holds its own cluster and its peer merges.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+
+        def setter(part, value):
+            def mutate(calls):
+                calls[part] = value
+            return mutate
+
+        def op_field(calls):
+            calls["operations"] = [[{"name": "op-1", "targetLink": 5}], None]
+
+        shapes = {
+            "enumerate not a pair": setter("enumerate", 5),
+            "enumerate one element": setter("enumerate", [[{"project": PROJECT}]]),
+            "operations an object": setter("operations", {"a": 1}),
+            "operations three elements": setter("operations", [[], None, 1]),
+            "operation link a number": op_field,
+            "enumerate error a number": setter("enumerate", [[], 5]),
+            "server config a number": setter("server_config", 5),
+        }
+        for name, mutate in shapes.items():
+            with self.subTest(shape=name):
+                merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+                self.assertIn(SEEDED, merged["refused_reviews"])
+                self.assertNotIn(GEMMA, merged["refused_reviews"])
+
+    def test_records_that_still_break_the_merge_hold_every_cluster_and_the_manifest_prints(self):
+        # Records that pass every check but still raise inside the run (a
+        # shape no check foresaw): the safety net runs it again with every
+        # record refused. The first run is made to raise here.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real, calls = ur.collect_fleet, []
+
+        def first_raises(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("project")
+            return real(*a, **k)
+
+        with mock.patch.object(ur, "collect_fleet", side_effect=first_raises):
+            merged = self.merged_with(good, now=later)
+        self.assertEqual(len(calls), 2)
+        for cluster in (SEEDED, GEMMA):
+            self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
+        self.assertIn("report", merged)
+
+    def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
+        # Under the line cap, and deep enough that json.loads raises
+        # RecursionError on the interpreters the worker image may carry.
+        deep = ur.CLUSTER_REVIEW_PREFIX + "[" * 30000 + "]" * 30000
+        parsed, reason = ur.parse_review(deep, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertTrue(reason)
+        with mock.patch.object(ur.json, "loads", side_effect=RecursionError):
+            parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + "{}", SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("not JSON", reason)
+
+    def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
+        guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
+        peer_op = {"project": PROJECT, "name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
+        out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
+        self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
+        self.assertIn(guard["id"], [c["id"] for c in out["unlisted"]])

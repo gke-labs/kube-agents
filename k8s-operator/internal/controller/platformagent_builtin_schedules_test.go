@@ -817,23 +817,94 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 	}
 }
 
-// The shipped table holds one row, the compliance-audit canary: a shadow run on the fleet-audit
-// profile, local delivery and dry_run=true forced, at the Hermes job's time.
-func TestTheShippedTableIsTheComplianceAuditCanary(t *testing.T) {
+// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
+// profile, local delivery and dry_run=true forced, at its Hermes job's time
+// (agents/platform/cron/jobs.json).
+func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+	want := map[string]string{
+		"compliance-audit-canary":        "20 6 * * *",
+		"fleet-consistency-drift-canary": "20 8 * * 1",
+		"upgrade-retrospective-canary":   "0 18 * * 0",
+	}
 	rows := builtinSchedules(builtinTestAgent())
-	if len(rows) != 1 {
-		t.Fatalf("shipped rows %d, want 1", len(rows))
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
 	}
-	row := rows[0]
-	if row.Name != "compliance-audit-canary" || !row.Canary || row.RunNowOnly {
-		t.Errorf("row %+v, want the compliance-audit canary, not run-now-only", row)
+	for _, row := range rows {
+		schedule, ok := want[row.Name]
+		if !ok || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %+v, want one of the fleet-audit canaries, not run-now-only", row)
+			continue
+		}
+		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
 	}
-	if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != "20 6 * * *" {
-		t.Errorf("row runs %q at %q, want fleet-audit at the Hermes job's 20 6 * * *", row.Spec.ProfileRef.Name, row.Spec.Schedule)
+}
+
+// The retrospective canary's prompt names the three collector modes the split runs on, the
+// slice's and the record's prefixes, and a collector path the worker image carries.
+func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
+	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"} {
+		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
+			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
+		}
 	}
-	spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
-	if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
-		t.Errorf("rendered delivery %q and dry_run %q, want local and true", spec.Delivery.Mode, spec.Parameters["dry_run"])
+	if len(upgradeRetroCanaryPrompt) > 16384 {
+		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
+	}
+}
+
+// A merge that refuses a review leaves that cluster not reviewed: the prompt says to run it once
+// and never to edit a review file. A record reaches the merge only as the file the worker saved
+// (#8359): never retyped, and a report with no saved path, as on a worker from before that
+// change, is not reviewed. A live run's parent, told nothing, rewrote a refused review by
+// hand and ran the merge again, which a sealed record refuses anyway and the write-once state
+// record refuses as a second save.
+func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
+	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed"} {
+		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
+			t.Errorf("the retrospective canary's prompt doesn't say %q", part)
+		}
+	}
+}
+
+// The drift canary's prompt names the two collector modes the split runs on, and a collector
+// path the worker image carries.
+func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't name %q", part)
+		}
+	}
+}
+
+// A profile worker has no fleet_scope tool and mounts no scope file, so every collector command a
+// built-in prompt gives it names the projects itself (--scope-projects): a collector handed no
+// scope flags on a worker whose pod says the install declares a scope refuses to run. The drift
+// vote reads only its children's records and sweeps nothing, so it takes none.
+func TestEveryBuiltinCollectorCommandNamesItsProjects(t *testing.T) {
+	command := regexp.MustCompile("`python3 (/opt/kube-agents/scripts/fleet-audit/[a-z_]+\\.py)([^`]*)`")
+	for name, prompt := range map[string]string{"drift": fleetDriftCanaryPrompt, "retrospective": upgradeRetroCanaryPrompt} {
+		if strings.Contains(prompt, "fleet_scope") || strings.Contains(prompt, "collector_args") {
+			t.Errorf("the %s canary's prompt names the fleet_scope tool, which a profile worker doesn't have", name)
+		}
+		found := command.FindAllStringSubmatch(prompt, -1)
+		if len(found) == 0 {
+			t.Errorf("the %s canary's prompt gives no collector command", name)
+		}
+		for _, m := range found {
+			if strings.Contains(m[2], "--vote-records") {
+				continue
+			}
+			if !strings.Contains(m[2], "--scope-projects ") {
+				t.Errorf("the %s canary's command %q names no --scope-projects", name, m[0])
+			}
+		}
 	}
 }
 
