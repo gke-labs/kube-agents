@@ -561,6 +561,10 @@ type adapter struct {
 	costSeen       float64
 	costKnown      bool
 	resumedSession bool
+	// reportFramed is the key (framedReports.key) of the pushed report this
+	// task framed into its opening prompt, "" when it framed none, handed
+	// to the session loop on the outcome.
+	reportFramed string
 
 	// delegateWidth is how many children one delegate call from this turn
 	// may ask for, as the gateway advertised it on the submission's
@@ -855,6 +859,10 @@ type turnPlan struct {
 	// instead, is why it can't run: the task is rejected and nothing runs.
 	script        *scriptRun
 	scriptRefusal string
+	// framed is the pushed reports already in the harness session this run
+	// resumes (runSessionLoop); nil, as on a pod's first run or a profile
+	// task, is none.
+	framed *framedReports
 }
 
 // turnOutcome is one task's run, as the session loop needs it: the terminal
@@ -877,6 +885,10 @@ type turnOutcome struct {
 	costKnown bool
 	// task is the task this outcome is for, set by the session loop.
 	task string
+	// reportFramed is the key of the pushed report the run framed into its
+	// opening prompt, "" for none: the session loop notes it as in the
+	// session once the harness reported one (framedReports).
+	reportFramed string
 	// podBroken is a turn refused after working and before its harness ran,
 	// for a reason in the pod's own state (the per-turn socket, the user
 	// settings file, the listener, the harness binary), or a later process
@@ -998,8 +1010,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any primer.
+	// own text, before any report or primer.
 	a.askKind = askkind.Kind(prompt)
+	prompt = a.withPushedReport(origin, prompt, plan.framed)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -1201,7 +1214,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
-	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused}
+	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed}
 }
 
 // respawner is a one-turn-per-process driver's next process: prepare runs
@@ -3238,6 +3251,57 @@ func promptFromOrigin(origin *lib.Envelope) string {
 		return ""
 	}
 	return textFromParts(m.Parts)
+}
+
+// withPushedReport puts the report a reply is under ahead of the reply,
+// framed as untrusted data (lib.FrameReport), when the submission carries
+// one: the gateway attaches a pushedReport part to a human turn under a
+// report its notify route posted into the conversation, on every route.
+// The hermes-bridge frames the same part the same way (attachPushedReport);
+// this executor has no session-kv lookup to fall back on, so a turn without
+// the part, or with one the gateway would not have written
+// (lib.PushedReportOf: no text, text past lib.PushedReportTextCap, a bad
+// task id, or a second part), runs on the person's words alone, and the
+// malformed part is logged. The cap is the part's own: a longer report
+// never reaches the model, since PushedReportOf refuses it.
+//
+// The opening prompt only, as on the bridge: a steer is a correction to a
+// turn that already has the report, and the gateway attaches the part to a
+// submission alone, never to a steer. Not limited to session pods: the
+// gateway writes the part on human turns alone, so a profile task does not
+// carry one, and a part that did reach one would be framed as untrusted all
+// the same.
+//
+// The gateway attaches a session-routed thread's report to every opening
+// turn there, and a reused pod's harness resumes the session that already
+// holds the report it framed before: the one framed there last (framed: the
+// reports framed into the session this run resumes) is not framed again, and
+// the turn runs on the person's words. A reply under an earlier report, after
+// another was framed, is framed again, so the model knows which report it
+// answers. A fresh pod has none, so its first turn frames it.
+func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *framedReports) string {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return prompt
+	}
+	report, found, err := lib.PushedReportOf(m.Parts)
+	if err != nil {
+		a.log.Warn("pushedReport part ignored; the turn runs without the report it answers", "task", a.taskID, "err", err)
+		return prompt
+	}
+	if !found {
+		return prompt
+	}
+	key := framedReportKey(report)
+	if framed.latest(key) {
+		a.log.Debug("pushed report already in the resumed session; not framed again",
+			"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+		return prompt
+	}
+	a.reportFramed = key
+	a.log.Info("pushed report attached from the gateway's relay",
+		"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+	return lib.FrameReport(report.Text, prompt)
 }
 
 func textFromParts(parts []lib.Part) string {
