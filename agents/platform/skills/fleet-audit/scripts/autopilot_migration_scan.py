@@ -1164,7 +1164,7 @@ def discover_projects(
         cleaned = project_override.strip()
         if not cleaned:
             return Discovery(
-                [], fleet_scope_args.EMPTY_PROJECT_OVERRIDE_ERROR, None
+                [], fleet_scope_args.empty_project_override_error(), None
             )
         override_error = scope.override_error(cleaned)
         if override_error:
