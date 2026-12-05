@@ -82,7 +82,7 @@ func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, n
 func podModelEnv(gateway, stray string) map[string]string {
 	return map[string]string{
 		modelBaseURLEnv:                  gateway,
-		modelAPIKeyEnv:                   "sk-pod",
+		"ANTHROPIC_API_KEY":              "sk-pod",
 		coreAgentGatewayURLEnv:           stray,
 		"GOOGLE_API_KEY":                 "AIza-pod",
 		"GEMINI_API_KEY":                 "gem-pod",
@@ -198,9 +198,10 @@ func TestCoreAgentsEnvWithholdsEveryModelRoute(t *testing.T) {
 	}
 }
 
-// TestTheHarnessGatewayFollowsClaudesRule: with no ANTHROPIC_BASE_URL the
-// proxy forwards to the install's inference-gateway.
-func TestTheHarnessGatewayFollowsClaudesRule(t *testing.T) {
+// TestTheHarnessGatewayDefaultsToTheInstallsGateway: with no
+// ANTHROPIC_BASE_URL on the pod the proxy forwards to the install's
+// inference-gateway, the one model destination the session fence admits.
+func TestTheHarnessGatewayDefaultsToTheInstallsGateway(t *testing.T) {
 	var gotGateway string
 	start := func(gateway string, log *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		gotGateway = gateway
@@ -214,8 +215,9 @@ func TestTheHarnessGatewayFollowsClaudesRule(t *testing.T) {
 	}
 }
 
-// TestOtherHarnessesStartNoGatewayProxy: Claude Code reaches the gateway
-// itself, and agy has no wiring here; their env comes back as it went in.
+// TestOtherHarnessesStartNoGatewayProxy: a harness that isn't core-agent
+// (claude-code, refused at selection, and agy, with no wiring here) gets its
+// env back as it went in.
 func TestOtherHarnessesStartNoGatewayProxy(t *testing.T) {
 	start := func(string, *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		t.Fatal("a proxy was started")

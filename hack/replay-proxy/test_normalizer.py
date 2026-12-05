@@ -46,6 +46,25 @@ class IdentifierTest(unittest.TestCase):
     def test_replicaset_pod_keeps_workload_name(self):
         self.assertEqual(norm("pod web-7d4b9c8f6d-x2k9p"), "pod web-⟦POD_1⟧")
 
+    def test_kubelet_pod_namespace_form_keys_as_the_same_pod(self):
+        # Kubelet writes `<pod>_<namespace>(<uid>)`; `_` would defeat `\b`.
+        self.assertEqual(
+            norm("pod/web-7d4b9c8f6d-x2k9p: back-off restarting failed container=api pod=web-7d4b9c8f6d-x2k9p_shop("
+                 "0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)"),
+            "pod/web-⟦POD_1⟧: back-off restarting failed container=api pod=web-⟦POD_1⟧_shop(⟦UID_1⟧)",
+        )
+        self.assertEqual(
+            fp(request("in pod web-7d4b9c8f6d-x2k9p_shop(0f8e2a4c-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+            fp(request("in pod web-5c65f5fdf7-jz8qt_shop(1a2b3c4d-1b3d-4e5f-8a9b-0c1d2e3f4a5b)")),
+        )
+        self.assertEqual(norm("web-7d4b9c8f6d-x2k9p_shop( and web-5c65f5fdf7-jz8qt_shop("),
+                         "web-⟦POD_1⟧_shop( and web-⟦POD_2⟧_shop(")
+
+    def test_pod_shape_joined_by_underscore_without_the_kubelet_parenthesis_stays(self):
+        for text in ("web-7d4b9c8f6d-x2k9p_shop", "web-7d4b9c8f6d-x2k9p_shop ()", "web-7d4b9c8f6d-x2k9p_Shop(",
+                     "web-7d4b9c8f6d-x2k9p_(", "web-7d4b9c8f6d-x2k9p_shop-(", "web-7d4b9c8f6d-x2k9pz_shop("):
+            self.assertEqual(norm(text), text)
+
     def test_word_with_vowels_is_not_a_pod_suffix(self):
         self.assertEqual(norm("kube-proxy-config-server"), "kube-proxy-config-server")
 
@@ -180,7 +199,7 @@ class AgeTest(unittest.TestCase):
 
     def test_last_seen_column(self):
         table = "LAST SEEN   TYPE      REASON\n12m         Warning   BackOff\n"
-        self.assertEqual(norm(table), "LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧         Warning   BackOff\n")
+        self.assertEqual(norm(table), "⟦⟧ LAST SEEN   TYPE      REASON\n⟦AGEm_1⟧    Warning   BackOff\n")
 
     def test_describe_events_age_column(self):
         table = (
@@ -266,6 +285,183 @@ class AgeColumnTest(unittest.TestCase):
         out = norm("\n".join((header, row, line)))
         self.assertIn('"uid":"⟦UID_1⟧"', out)
         self.assertRegex(out, r"⟦AGEm_\d+⟧")
+
+
+class TablePaddingTest(unittest.TestCase):
+    HEADER = "NAME                                READY   STATUS    RESTARTS   AGE   IP{ip_pad}NODE                                      NOMINATED NODE   READINESS GATES"
+    ROW = "checkout-gateway-568bd768b4-{pod}   1/1     Running   {restarts}{restart_pad}37d   {ip}   gke-seeded-a-default-pool-6ce9d765-4dbf   <none>           <none>"
+
+    def wide(self, ip, pod="g7vgx", restarts="0"):
+        width = max(len("IP"), len(ip)) + 3
+        restart_width = max(len("RESTARTS"), len(restarts)) + 3
+        header = self.HEADER.replace("RESTARTS   ", "RESTARTS".ljust(restart_width)).format(ip_pad=" " * (width - len("IP")))
+        row = self.ROW.format(pod=pod, ip=ip, restarts=restarts, restart_pad=" " * (restart_width - len(restarts)))
+        return header + "\n" + row
+
+    def test_ips_of_different_lengths_key_alike(self):
+        self.assertEqual(norm(self.wide("10.4.4.17")), norm(self.wide("10.4.13.170")))
+
+    def test_columns_are_padded_to_the_normalized_cells(self):
+        self.assertEqual(
+            norm("NAME    IP            NODE\nweb-1   10.4.13.170   n1\n"),
+            "⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1\n",
+        )
+
+    def test_cell_text_stays_distinct(self):
+        self.assertNotEqual(norm(self.wide("10.4.4.17", restarts="0")), norm(self.wide("10.4.4.17", restarts="1")))
+        self.assertNotEqual(norm(self.wide("10.4.4.17", pod="g7vgx")), norm(self.wide("10.4.4.17", pod="hbwvd")).replace("POD_1", "POD_2"))
+
+    def test_restarts_with_a_space_inside_realign(self):
+        self.assertEqual(norm(self.wide("10.4.4.17", restarts="5 (2m ago)")), norm(self.wide("10.4.13.170", restarts="5 (9m ago)")))
+
+    def test_a_blank_cell_leaves_the_table_as_written(self):
+        # Which column is blank is the information: re-splitting on gaps would shift cells left.
+        table = "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   10.4.13.170   443"
+        self.assertEqual(norm(table), "NAME    EXTERNAL-IP   PORT\nsvc-a                 80\nsvc-b   ⟦IP_1⟧   443")
+
+    def test_a_blank_cell_beside_a_spaced_message_leaves_the_table_as_written(self):
+        # Split on gaps, this row has three cells too, with `Back-off` moved under STATUS.
+        table = "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting 10.4.13.170"
+        self.assertEqual(norm(table), "NAME    STATUS    MESSAGE\nweb-1             Back-off  restarting ⟦IP_1⟧")
+
+    def test_a_row_off_the_header_columns_leaves_the_table_as_written(self):
+        table = "NAME   STATUS   IP\nweb  1 Running   10.4.13.170"
+        self.assertEqual(norm(table), "NAME   STATUS   IP\nweb  1 Running   ⟦IP_1⟧")
+
+    def test_a_line_after_the_table_that_is_not_a_row_leaves_it_as_written(self):
+        table = "NAME   IP\nweb    10.4.13.170\nerror: something went wrong"
+        self.assertEqual(norm(table), "NAME   IP\nweb    ⟦IP_1⟧\nerror: something went wrong")
+
+    def test_describe_events_keep_their_indent_and_message(self):
+        table = (
+            "  Type     Reason   Age   From     Message\n"
+            "  ----     ------   ----  ----     -------\n"
+            "  Warning  BackOff  2m    kubelet  Back-off  restarting 10.4.13.170"
+        )
+        self.assertEqual(
+            norm(table),
+            "⟦⟧   Type      Reason    Age        From      Message\n"
+            "  ----      ------    ----       ----      -------\n"
+            "  Warning   BackOff   ⟦AGEm_1⟧   kubelet   Back-off  restarting ⟦IP_1⟧",
+        )
+
+    def test_an_all_caps_row_is_read_against_the_header_above(self):
+        # Read as a header of its own, `X` would key alike whether its 2 sat under A or B.
+        under_b = norm("NAME   A   B\nX          2\ny          2")
+        under_a = norm("NAME   A   B\nX      2\ny      2")
+        self.assertNotEqual(under_b, under_a)
+        self.assertEqual(under_b, "NAME   A   B\nX          2\ny          2")
+
+    def test_an_all_caps_letter_row_is_read_against_the_header_above(self):
+        self.assertNotEqual(norm("NAME   A   B\nX          Z\ny          w"), norm("NAME   A   B\nX      Z\ny      w"))
+        out = norm("NAME    IP            NODE\nWEB-A   NONE          N-B\nweb-2   10.4.13.170   n2")
+        self.assertEqual(out, "⟦⟧ NAME    IP       NODE\nWEB-A   NONE     N-B\nweb-2   ⟦IP_1⟧   n2")
+
+    def test_a_numeric_line_is_not_a_header(self):
+        self.assertNotEqual(norm("TOTAL      5\nweb        2"), norm("TOTAL   5\nweb     2"))
+
+    def test_a_header_shaped_row_under_an_unread_header_is_not_a_header(self):
+        # `cpu` keeps the first line from reading as a header; `XY` is its row, not a new header.
+        self.assertNotEqual(norm("Name   cpu   mem\nXY           Z\npq           r"), norm("Name   cpu   mem\nXY     Z\npq     r"))
+
+    def test_a_header_under_a_line_without_gaps_is_read(self):
+        out = norm('  resourceVersion: ""\nNAME    IP            NODE\nweb-1   10.4.13.170   n1')
+        self.assertEqual(out, '  resourceVersion: ""\n⟦⟧ NAME    IP       NODE\nweb-1   ⟦IP_1⟧   n1')
+
+    def test_a_header_alone_stays(self):
+        self.assertEqual(norm("NAME      STATUS"), "NAME      STATUS")
+
+    def test_a_gap_inside_a_cell_leaves_the_table_as_written(self):
+        # Split on gaps, `a  b` would be NAME `a`, STATUS `b`, keying like a real `a`, `b` row.
+        table = "NAME     STATUS    MESSAGE\na  b     Running   Back-off"
+        self.assertEqual(norm(table), table)
+
+    def test_a_cell_running_into_the_next_leaves_the_table_as_written(self):
+        # `web-1 x` runs into STATUS with one space; split on gaps it shifts Back-off under STATUS.
+        table = "NAME   STATUS   MESSAGE\nweb-1 xRunning  Back-off  restarting"
+        self.assertEqual(norm(table), table)
+
+    def test_a_cell_of_other_whitespace_leaves_the_table_as_written(self):
+        # A lone `\r` read as a cell, then stripped, once wrote the name into STATUS too.
+        self.assertNotEqual(norm("NAME   STATUS\nweb-1  \r"), norm("NAME   STATUS\nweb-1  web-1"))
+        self.assertEqual(norm("NAME   STATUS\nweb-1  \r"), "NAME   STATUS\nweb-1  \r")
+        self.assertEqual(norm("NAME   A   B\nweb-1  \r  \t"), "NAME   A   B\nweb-1  \r  \t")
+        self.assertEqual(norm("NAME   STATUS\nweb\t1  Running"), "NAME   STATUS\nweb\t1  Running")
+
+    def test_a_date_in_the_last_cell_re_pads_however_it_is_spaced(self):
+        header = "  Type     Reason   Age   From     Message\n"
+        row = "  Warning  BackOff  2m    kubelet  Back-off since {}"
+        one, two = norm(header + row.format("Oct  9 10:42")), norm(header + row.format("Oct 19 10:42"))
+        self.assertEqual(one, two)
+        self.assertTrue(one.startswith(normalizer.TABLE_MARKER))
+
+    def test_no_rule_reads_across_two_cells(self):
+        # `5m` and `ago` sit in different columns, so `5m` is no age here.
+        self.assertEqual(norm("NAME   WHEN   NOTE\nweb    5m     ago"), "⟦⟧ NAME   WHEN   NOTE\nweb    5m     ago")
+
+    def test_a_line_break_a_rule_takes_leaves_the_table_as_written(self):
+        out = norm("November\n05, 2026\n\nNAME   IP\nweb    10.4.13.170")
+        self.assertEqual(out, "⟦TIME_future_days⟧\n\nNAME   IP\nweb    ⟦IP_1⟧")
+
+    def test_text_holding_the_cell_mark_leaves_the_table_as_written(self):
+        table = "NAME    IP            NODE\nweb\x001   10.4.13.170   n1"
+        self.assertEqual(norm(table), "NAME    IP            NODE\nweb\x001   ⟦IP_1⟧   n1")
+
+    def test_text_holding_the_marker_never_keys_like_a_re_padded_table(self):
+        self.assertNotEqual(norm("⟦⟧ NAME   A\nx      y"), norm("NAME  A\nx     y"))
+        self.assertTrue(norm("⟦⟧ NAME   A\nx      y").startswith(normalizer.TABLE_MARKER_BRACKETS * 2))
+
+    def test_an_attempt_heading_is_not_read_across_two_cells(self):
+        first, second = "### Attempt 1 — x", "y, 2026-12-03 07:38, just now)"
+        out = norm("NAME".ljust(len(first) + 3) + "B\n" + first + "   " + second)
+        self.assertIn("just now)", out)
+
+    def test_an_ls_parent_entry_in_a_table_keeps_its_fixed_token(self):
+        out = norm("MODE         REST\ndrwxr-xr-x   2 root root 4096 Nov  2 10:42 ..")
+        self.assertEqual(out, "⟦⟧ MODE         REST\ndrwxr-xr-x   2 root root 4096 ⟦TIME_ls_parent⟧ ..")
+
+    def test_a_header_a_rule_shortened_leaves_the_table_as_written(self):
+        # No rule changes an all-caps header today; the check keeps a future one from splitting it wrong.
+        regions = [(0, 2, [0, 7])]
+        text = "NAME A\nweb" + normalizer.CELL_START_MARK + " x"
+        self.assertEqual(normalizer.realign_tables(text, regions), "NAME A\nweb  x")
+
+    def test_a_table_left_as_written_never_keys_like_a_re_padded_one(self):
+        # `b` has A blank and B `2   3`, so it stays as written; renamed, it reads
+        # like `a` re-padded (A `2`, B `3`) but for the marker.
+        a = "NAME         A   B\n10.4.1.170   2   3\nabcdefghij   x   y"
+        b = "NAME         A   B\n10.4.1.170       2   3\nabcdefghij   x   y"
+        self.assertNotEqual(norm(a), norm(b))
+        self.assertTrue(norm(a).startswith(normalizer.TABLE_MARKER))
+        self.assertFalse(norm(b).startswith(normalizer.TABLE_MARKER))
+
+    def test_the_marker_is_no_placeholder(self):
+        self.assertEqual(normalizer.PLACEHOLDER_RE.findall(normalizer.TABLE_MARKER), [])
+
+    def test_text_before_the_header_indent_leaves_the_table_as_written(self):
+        table = "  TYPE     REASON\nabWarning  BackOff"
+        self.assertEqual(norm(table), table)
+
+    def test_an_answer_quoting_a_table_keys_alike_once_served(self):
+        # A served answer keeps the recording's spacing with this run's IP, so its
+        # columns no longer line up; re-padding only the recording would split them.
+        def table(ip):
+            width = max(len(ip), len("IP")) + 3
+            return "NAME    " + "IP".ljust(width) + "NODE\nweb-1   " + ip.ljust(width) + "n1"
+
+        def body(ip, answer):
+            b = request("show pods", table(ip), answer, "next")
+            b["messages"][1]["role"] = "tool"
+            b["messages"][2]["role"] = "assistant"
+            return b
+
+        recorded = "Here is the pod:\n" + table("10.4.1.5")
+        served = recorded.replace("10.4.1.5", "10.4.13.170")
+        self.assertEqual(fp(body("10.4.1.5", recorded)), fp(body("10.4.13.170", served)))
+
+    def test_whitespace_outside_tables_stays(self):
+        text = "a  b    c\nnot  A  TABLE"
+        self.assertEqual(norm(text), text)
 
 
 class TimeOccurrenceTest(unittest.TestCase):
@@ -1956,6 +2152,14 @@ class AnswerMappingTest(unittest.TestCase):
         self.assertEqual(restored, "resize gke-seeded-a-idle-pool-67582b84-grp in gke-seeded-a-pods-a82bf1d1; "
                                    "drain gk3-h-nap-clb9504h-20c9515c-bcwb")
         self.assertEqual(missing, [])
+
+    def test_answer_swaps_and_restores_a_kubelet_pod_namespace_form(self):
+        recorded = normalizer.normalize_request(request("pod web-7d4b9c8f6d-x2k9p is crashlooping"), NOW).mapping
+        stored = recorded.apply_to_answer("Back-off in pod web-7d4b9c8f6d-x2k9p_shop(x)")
+        self.assertEqual(stored, "Back-off in pod web-⟦POD_1⟧_shop(x)")
+        self.assertFalse(recorded.identifier_left_literal(stored))
+        replay = normalizer.normalize_request(request("pod web-5c65f5fdf7-jz8qt is crashlooping"), NOW).mapping
+        self.assertEqual(replay.restore(stored), ("Back-off in pod web-5c65f5fdf7-jz8qt_shop(x)", []))
 
     def test_restore_puts_this_requests_values_back(self):
         mapping = normalizer.normalize_request(request("task t_11111111 pod web-7d4b9c8f6d-x2k9p age: 5m"), NOW).mapping

@@ -112,7 +112,7 @@ func TestRunSkipsTheSessionHomeCheckOutsideSessionMode(t *testing.T) {
 		{name: "mcp-relay usage", args: "mcp-relay"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, stderr := runChild(t, tc.args, append(tc.env, claudeConfigDirEnv+"="+home)...)
+			_, stderr := runChild(t, tc.args, append(tc.env, runChildSessionPersonaEnv+"="+home)...)
 			if strings.Contains(stderr, sessionHomeFailure) {
 				t.Errorf("%s ran the session-home check: %q", tc.name, stderr)
 			}

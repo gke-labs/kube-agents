@@ -142,7 +142,8 @@ func jwtFlagsSet(cfg proxyConfig) []string {
 }
 
 // validateAuthFlags refuses flags that belong to an authenticator --auth-mode does not
-// enable, and an embedder's Options.AudienceCallers without token-review: left alone they
+// enable, and an embedder's Options.AudienceCallers or Options.ReloadableAudienceCallers
+// without token-review: left alone they
 // would be ignored, and the operator who set an allowlist or an issuer would believe it
 // applied. The none mode makes its own checks.
 func validateAuthFlags(cfg proxyConfig, modes []string) error {
@@ -165,6 +166,9 @@ func validateAuthFlags(cfg proxyConfig, modes []string) error {
 	}
 	if len(cfg.embedder.AudienceCallers) > 0 {
 		return audienceCallersErrorf("Options.AudienceCallers requires %q in --%s", authModeTokenReview, authModeFlag)
+	}
+	if len(cfg.embedder.ReloadableAudienceCallers) > 0 {
+		return audienceCallersErrorf("Options.ReloadableAudienceCallers requires %q in --%s", authModeTokenReview, authModeFlag)
 	}
 	return nil
 }
