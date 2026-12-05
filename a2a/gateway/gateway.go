@@ -386,6 +386,9 @@ type Gateway struct {
 	// so a scan that hits reapPassTimeout resumes from where it left off
 	// rather than restarting from the beginning.
 	reapCursor string
+	// checkpointCursor is the checkpoint sweep's position across reap
+	// passes (sweepCheckpoints), under mu.
+	checkpointCursor string
 	// waitingPass caches the reap pass's waiting-children counts by profile
 	// and tier (waitingChildren, #7015); reapOnce starts each pass with a
 	// fresh one.
