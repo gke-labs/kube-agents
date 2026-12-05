@@ -3,8 +3,9 @@
 hack/ci-env.sh's extract_rep_forge_rate_limits writes into one repetition's
 run directory the credential proxy's own record of the forge refusing the
 GitHub App installation on its rate limit inside that repetition's window, and
-nothing else from the broker's log. grade_case in hack/ci-eval-pr.sh calls it
-for every repetition with a run directory, before the verdict. The function
+nothing else from the broker's log. run_one_unit in hack/ci-eval-pr.sh calls
+it as each repetition with a run directory finishes, before the grading pass
+can see it. The function
 runs here as lifted from the shipped file, under bash, against a stand-in
 kubectl.
 """
@@ -42,11 +43,17 @@ _FAKE_KUBECTL = textwrap.dedent("""\
 """)
 
 
-def _refusal(stamp, repo="kube-agents-evals-43-infra", secret="installation-detail"):
-    message = (f"github credential refresh exited 1: [x] [SRE-AUTH] Requesting scoped installation token from Minty "
+def _refusal(stamp, repo="kube-agents-evals-43-infra", secret="installation-detail", action="credential refresh",
+             logger="credential-proxy", severity="WARNING"):
+    message = (f"github {action} exited 1: [x] [SRE-AUTH] Requesting scoped installation token from Minty "
                f"for organization gke-agentic (repositories: ['{repo}'], scope: platform-agent-scope)...\n"
                f"[x] FATAL: {secret}: error validating token: HTTP 403: {_MARKER}")
-    return json.dumps({"severity": "WARNING", "timestamp": stamp, "logger": "credential-proxy", "message": message})
+    return json.dumps({"severity": severity, "timestamp": stamp, "logger": logger, "message": message})
+
+
+# A broker line from before the window, so the read covers its start.
+_EARLY = json.dumps({"severity": "INFO", "timestamp": "2026-12-04T20:35:00.000Z", "logger": "credential-proxy",
+                     "message": "listening"})
 
 
 def _lifted():
@@ -95,10 +102,69 @@ class ExtractTest(unittest.TestCase):
         self.assertTrue(record["collected"])
         self.assertEqual(record["window_ms"], [_START_MS, _END_MS])
         self.assertEqual(record["refusals"], [
-            {"timestamp": "2026-12-04T20:37:00.000Z", "repositories": ["evals-a"]},
-            {"timestamp": "2026-12-04T20:37:34.109Z", "repositories": ["evals-b"]},
+            {"timestamp": "2026-12-04T20:37:00.000Z", "action": "credential refresh", "repositories": ["evals-a"]},
+            {"timestamp": "2026-12-04T20:37:34.109Z", "action": "credential refresh", "repositories": ["evals-b"]},
         ])
         self.assertFalse(record["truncated"])
+        self.assertFalse(record["log_truncated"])
+
+    def test_every_helper_mint_counts_and_names_its_action(self):
+        self._run([_refusal("2026-12-04T20:37:10.000Z", action="write credential mint"),
+                   _refusal("2026-12-04T20:37:11.000Z", action="read-only credential mint")])
+        self.assertEqual([r["action"] for r in self._record()["refusals"]],
+                         ["write credential mint", "read-only credential mint"])
+
+    def test_a_marker_echoed_in_another_line_does_not_count(self):
+        echoed = json.dumps({"severity": "WARNING", "timestamp": "2026-12-04T20:37:10.000Z", "logger": "credential-proxy",
+                             "message": "command gh verb=api: github credential refresh exited 1: " + _MARKER})
+        self._run([echoed, _refusal("2026-12-04T20:37:11.000Z", logger="other"),
+                   _refusal("2026-12-04T20:37:12.000Z", severity="INFO")])
+        self.assertEqual(self._record()["refusals"], [])
+
+    def test_coverage_says_whether_the_log_reaches_back_past_the_window(self):
+        self._run([_EARLY, _refusal("2026-12-04T20:37:10.000Z")])
+        self.assertTrue(self._record()["covered"])
+        self._run([_refusal("2026-12-04T20:37:10.000Z")])
+        self.assertFalse(self._record()["covered"])
+        self._run([])
+        self.assertFalse(self._record()["covered"])
+
+    def test_a_timeout_stops_later_reads_when_the_caller_names_the_marker(self):
+        skip = self.tmp / "unreachable"
+        self._run([_refusal("2026-12-04T20:37:10.000Z")], exit_code=124, CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE=str(skip))
+        self.assertTrue(skip.exists())
+        self.assertFalse(self._record()["collected"])
+        self.calls.unlink()
+        self._run([_refusal("2026-12-04T20:37:10.000Z")], CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE=str(skip))
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self._record()["collected"])
+
+    def test_another_failure_does_not_stop_later_reads(self):
+        skip = self.tmp / "unreachable"
+        self._run([], exit_code=1, CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE=str(skip))
+        self.assertFalse(skip.exists())
+
+    def test_a_stale_file_is_removed_and_a_link_is_never_written_through(self):
+        target = self.tmp / "elsewhere"
+        target.write_text("untouched")
+        self.out.symlink_to(target)
+        self._run([_refusal("2026-12-04T20:37:10.000Z")])
+        self.assertEqual(target.read_text(), "untouched")
+        self.assertFalse(self.out.is_symlink())
+        self.assertTrue(self._record()["collected"])
+
+    def test_a_filter_that_fails_leaves_no_file_and_says_so_on_stderr(self):
+        self.out.write_text("stale")
+        broken = self.tmp / "broken"
+        broken.mkdir()
+        python = broken / "python3"
+        python.write_text("#!/bin/sh\nexit 1\n")
+        python.chmod(0o755)
+        proc = self._run([_refusal("2026-12-04T20:37:10.000Z")], PATH=f"{broken}:{self.bindir}:/usr/bin:/bin")
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.run_dir / (self.out.name + ".tmp")).exists())
+        self.assertNotIn("note:", proc.stdout)
+        self.assertIn("note: no credential-proxy rate-limit extract", proc.stderr)
 
     def test_no_message_text_or_other_lines_reach_the_file(self):
         other = json.dumps({"severity": "INFO", "timestamp": "2026-12-04T20:37:10.000Z", "logger": "credential-proxy",
@@ -133,9 +199,11 @@ class ExtractTest(unittest.TestCase):
         self._run([], AGENT_CLUSTER_CONTEXT="gke_p_r_c", TARGET_NAMESPACE="ns-x")
         argv = self.calls.read_text().split()
         self.assertEqual(argv[:4], ["--context", "gke_p_r_c", "logs", "deployment/platform-agent-credential-proxy"])
+        self.assertTrue(any(a.startswith("--limit-bytes=") for a in argv))
         self.assertIn("envoy-credential-proxy", argv)
         self.assertIn("ns-x", argv)
-        self.assertIn("--since-time=2026-12-04T20:37:00Z", argv)
+        # Five minutes before the window, so coverage can be told.
+        self.assertIn("--since-time=2026-12-04T20:32:00Z", argv)
         self.assertTrue(any(a.startswith("--request-timeout=") for a in argv))
 
     def test_entries_are_capped(self):
@@ -158,16 +226,18 @@ class ExtractTest(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
 
-class GradeCaseWiringTest(unittest.TestCase):
-    def test_every_repetition_with_a_run_directory_gets_the_extract_before_the_verdict(self):
+class RunOneUnitWiringTest(unittest.TestCase):
+    def test_each_finished_repetition_gets_the_extract_before_its_state_files(self):
         text = _CI_EVAL.read_text()
-        start = text.index("\ngrade_case() {")
+        start = text.index("\nrun_one_unit() {")
         body = text[start:text.index("\n}\n", start)]
-        call = 'extract_rep_forge_rate_limits "${run_dir}" "${start_ms}" "${end_ms}"'
+        call = 'extract_rep_forge_rate_limits "${dir}" "${start}" "${end}"'
         self.assertIn(call, body)
-        guarded = body.index('if [ -n "${run_dir}" ]; then')
-        self.assertLess(guarded, body.index(call))
-        self.assertLess(body.index(call), body.index("bench-gate case"))
+        self.assertLess(body.index('end="$(_now_ms)"'), body.index(call))
+        self.assertLess(body.index(call), body.index('> "${STATE_DIR}/${name}.rep${rep}.dir"'))
+        self.assertIn('CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE="${STATE_DIR}/', body)
+        grade = text.index("\ngrade_case() {")
+        self.assertNotIn("extract_rep_forge_rate_limits", text[grade:text.index("\n}\n", grade)])
         # ci-eval-pr.sh sources ci-env.sh, which defines it.
         self.assertIn('source "${SCRIPT_DIR}/ci-env.sh"', text)
 
