@@ -1,5 +1,5 @@
 {
-  "version": "88a144043ab586b3",
+  "version": "4d0cf2f543f4d3a5",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -169,6 +169,7 @@
           "a2a.trigger.reply.>",
           "chat.incident",
           "credential.session.turnend",
+          "credential.session.turnreply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -216,6 +217,7 @@
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
           "chat.incident.reply.gateway.>",
+          "credential.session.turn.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [
