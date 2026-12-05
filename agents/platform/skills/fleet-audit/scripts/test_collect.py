@@ -17032,6 +17032,26 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         collect.declared_scope.set(None, None)
         self.assertEqual(collect.discover_fleet("acme-only", run=lambda *a, **k: run_of(1)).projects, ["acme-only"])
 
+    def test_a_profile_task_runs_the_project_it_names_and_discovers_none(self):
+        # A profile worker pod says "profile-task": the compliance fan-out's child command
+        # (--project <its project> --cluster <location>/<cluster>, no scope flags) runs that project
+        # as given, and a run that names none refuses rather than reading the active gcloud
+        # project or the projects listing.
+        def nothing_listed(argv, **kwargs):
+            raise AssertionError(f"a profile task discovers no project: {argv}")
+
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            with mock.patch.object(collect.declared_scope, "set", wraps=collect.declared_scope.set) as handed, self.assertRaises(SystemExit):
+                with mock.patch.object(collect, "discover_fleet", side_effect=SystemExit(0)) as discovered:
+                    collect.main(["compliance-audit", "--project", "payments-prod", "--cluster", "us-central1/lane-a"])
+            handed.assert_called_once_with(None, None, None)
+            self.assertEqual("payments-prod", discovered.call_args.args[0])
+            self.assertEqual(collect.discover_fleet("payments-prod", run=nothing_listed).projects, ["payments-prod"])
+            bare = collect.discover_fleet(None, run=nothing_listed)
+            self.assertEqual(bare.projects, [])
+            self.assertIn("this is a profile task", bare.error)
+            self.assertNotIn("fleet_scope", bare.error)
+
     def test_main_hands_the_flags_to_the_resolver(self):
         # The wiring the SOP relies on: the three flags main parses reach the
         # holder the resolver reads, before anything else runs.
