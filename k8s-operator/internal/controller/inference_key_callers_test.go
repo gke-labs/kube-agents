@@ -210,8 +210,9 @@ func (r callerRender) wantKeys(t *testing.T, agent *agentv1alpha1.PlatformAgent)
 		t.Errorf("agent model.api_key = %q, want %q", r.agentAPIKey, agentInferenceKeyConfigRef)
 	}
 	wantKeyRef(t, "agent", r.agentEnv, agent.Name+"-inference-key-agent")
-	// The bridge is a Hermes caller of the gateway under its cli executor and
-	// reads the same managed config.
+	// The bridge's env is a copy of the agent container's, so it carries the
+	// agent's key reference (it called the gateway itself under the retired
+	// cli executor; under api the agent container makes the call).
 	wantKeyRef(t, "bridge", r.bridgeEnv, agent.Name+"-inference-key-agent")
 	wantKeyRef(t, "curator", r.curatorEnv, agent.Name+"-inference-key-curator")
 	wantKeyRef(t, "warm pool", r.poolEnv, agent.Name+"-inference-key-tier-read")
