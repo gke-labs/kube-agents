@@ -12491,6 +12491,22 @@ class GracefulDrainTest(unittest.TestCase):
                 handler._leave_in_flight()  # what handle_one_request does once answered
                 self.assertEqual(0, in_flight.wait_idle(time.monotonic()))
 
+        # When draining or standby refuses a request, _refused_while_draining
+        # leaves in_flight before answering so a concurrent drain is not held by
+        # the refused request's worker thread after the response reaches the peer.
+        CredentialProxyHandler.draining.set()
+        for method, path in (("POST", "/v1/exec"), ("POST", "/v1/vcs/publish")):
+            with self.subTest(draining=True, method=method, path=path):
+                handler, captured = self._handler(path)
+                in_flight.enter()
+                handler._counted_in_flight = True
+                with mock.patch.object(credential_proxy, "drain_request_body"):
+                    self.assertTrue(handler._refused_while_draining(method))
+                self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, captured["status"])
+                self.assertEqual(0, in_flight.count())
+                handler._leave_in_flight()
+                self.assertEqual(0, in_flight.count())
+
     def test_a_k8s_request_with_a_raw_semicolon_leaves_the_count_and_is_then_refused(self):
         # A request that leaves the count as a long poll and has a raw `;` is
         # refused before it reaches a cluster.

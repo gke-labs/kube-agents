@@ -93,6 +93,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         self._saved = {}
         for attr in (
+            "in_flight",
             "lifecycle",
             "metrics",
             "broker_role",
@@ -110,6 +111,7 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
             self._saved[attr] = (attr in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get(attr))
         self.addCleanup(self._restore_handler_attrs)
 
+        CredentialProxyHandler.in_flight = credential_proxy.InFlight()
         CredentialProxyHandler.draining.clear()
         CredentialProxyHandler.handoff_draining.clear()
         CredentialProxyHandler.shutting_down.clear()
@@ -155,8 +157,8 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         health_server = HealthServer(("127.0.0.1", 0), HealthHandler)
         for srv in (proxy_server, metrics_server, health_server):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
-            self.addCleanup(srv.shutdown)
             self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
 
         proxy_port = proxy_server.server_address[1]
         metrics_port = metrics_server.server_address[1]
@@ -444,8 +446,8 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         metrics_server = MetricsServer(("127.0.0.1", 0), MetricsHandler)
         for srv in (proxy_server, metrics_server):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
-            self.addCleanup(srv.shutdown)
             self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
 
         status, resp = _request(
             proxy_server.server_address[1],
@@ -456,12 +458,14 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
         self.assertEqual("CREDENTIAL_PROXY_BUSY", resp["code"])
         self.assertEqual("draining", resp["bound"])
+        self.assertEqual(0, CredentialProxyHandler.in_flight.count())
 
         large_body = json.dumps({"repository": repo_url, "branch": "platform-agent/big", "bundle": "x" * ((1 << 20) + 4096)}).encode("utf-8")
         large_status, large_resp = _request(proxy_server.server_address[1], "POST", "/v1/vcs/publish", body=large_body)
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, large_status)
         self.assertEqual("CREDENTIAL_PROXY_BUSY", large_resp["code"])
         self.assertEqual("draining", large_resp["bound"])
+        self.assertEqual(0, CredentialProxyHandler.in_flight.count())
 
         a2a_status, a2a_resp = _request(
             proxy_server.server_address[1],
@@ -616,8 +620,8 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
 
         peer_srv = credential_proxy.ThreadingTCPHTTPServer(("127.0.0.1", 0), _PeerHandler)
         threading.Thread(target=peer_srv.serve_forever, daemon=True).start()
-        self.addCleanup(peer_srv.shutdown)
         self.addCleanup(peer_srv.server_close)
+        self.addCleanup(peer_srv.shutdown)
         peer_url = f"http://127.0.0.1:{peer_srv.server_address[1]}/healthz"
 
         activated: list[str] = []

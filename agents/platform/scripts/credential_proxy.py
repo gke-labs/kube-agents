@@ -22869,9 +22869,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         before any route, so a request already past it never sees the drain.
         The Chat reply routes (DRAIN_OPEN_REPLY_ROUTES) stay open and counted.
         The routes that stay open (DRAIN_OPEN_ROUTES, and the relayed Pub/Sub
-        settles) and the long polls (a relayed Pub/Sub pull, the watcher's
-        Kubernetes watch) leave the in-flight count here: a long poll holds its
-        connection for as long as it is let, and the drain would wait it out.
+        settles), the long polls (a relayed Pub/Sub pull, the watcher's
+        Kubernetes watch), and any request refused here in standby or while
+        draining leave the in-flight count before the refusal is sent: a long
+        poll holds its connection for as long as it is let, and a refused
+        request performs no broker work and must not hold a concurrent drain.
         """
         parts = urllib.parse.urlsplit(self.path)
         pubsub = method == "POST" and parts.path.startswith(
@@ -22894,6 +22896,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 return False
         elif open_route or (method, parts.path) in DRAIN_OPEN_REPLY_ROUTES or not self.draining.is_set():
             return False
+        self._leave_in_flight()
         if method == "POST":
             # Read first so 503 answers reach the peer instead of TCP resets,
             # covering larger VCS bundle uploads and Slack event payloads too.
