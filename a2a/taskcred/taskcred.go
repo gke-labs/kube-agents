@@ -784,6 +784,10 @@ func (c Claims) validateRepoRead() error {
 		return fmt.Errorf("a repository-read task credential is interactive or names a scheduled run or a report run")
 	case c.Tier == ReportTier:
 		return fmt.Errorf("a repository-read task credential is at tier %q", ReportTier)
+	case c.ChildScript != "":
+		// A script child is held to its cluster (validateChildScript); a
+		// repository-read credential names none.
+		return fmt.Errorf("a repository-read task credential names a child script")
 	}
 	return nil
 }
@@ -797,14 +801,14 @@ func (c Claims) ReportOnly() bool {
 
 // RepoReadOnly reports whether c is a repository-read credential (#8290): a
 // proxy credential with no target that claims repo_read and carries no
-// permit, trigger, interactive, scheduled run or report run, at any tier but
+// permit, trigger, interactive, scheduled run, report run or child script, at any tier but
 // ReportTier. It confines no cluster; the broker admits it on its
 // version-control read verbs alone and on no other route. Stated in full, as
 // ClaimsOnly is, so a later change to validateRepoRead cannot widen it.
 func (c Claims) RepoReadOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.RepoRead &&
 		len(c.Permits) == 0 && c.Trigger == nil && !c.Interactive && c.ScheduledRun == nil && c.ReportRun == nil &&
-		c.Tier != ReportTier
+		c.ChildScript == "" && c.Tier != ReportTier
 }
 
 // ClaimsOnly reports whether c is a claims-only credential (#5624, Track 7):
@@ -896,6 +900,10 @@ func (c Claims) validateChildScript() error {
 	case c.ReportRun != nil:
 		// A report run stands alone (validateRunClaims).
 		return fmt.Errorf("task credential names both a child script and a report run")
+	case c.RepoRead:
+		// Refused here as well as in validateRepoRead, so neither check
+		// alone decides it.
+		return fmt.Errorf("task credential names both a child script and repo_read")
 	}
 	if err := lib.ValidateChildScript(c.ChildScript); err != nil {
 		return fmt.Errorf("task credential %w", err)

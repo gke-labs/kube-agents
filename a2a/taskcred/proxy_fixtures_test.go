@@ -728,6 +728,9 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		{"a repository-read credential with interactive", repoRead("read", `,`+requesterJSON+`,"interactive":true`)},
 		{"a repository-read credential with a scheduled run", repoRead("read", `,`+scheduledJSON)},
 		{"a repository-read credential with a report run", repoRead("read", `,`+reportRunJSON)},
+		// A script child is held to its cluster; a repository-read
+		// credential names none (#8282, #8290).
+		{"a repository-read credential with a child script", repoRead("read", `,`+childScriptJSON)},
 		{"a repository-read credential at the report tier", repoRead(ReportTier, "")},
 		{"a repository-read credential at the report tier with a trigger", repoRead(ReportTier, `,`+scheduleTriggerJSON)},
 		{"a repository-read credential with a target", withRun(`,"repo_read":true`)},

@@ -358,6 +358,7 @@ class TaskClaims:
             and not self.interactive
             and self.scheduled_run is None
             and self.report_run is None
+            and not self.child_script
             and self.tier != REPORT_TIER
         )
 
@@ -968,6 +969,9 @@ def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, in
     if report_run is not None:
         # A report run stands alone (_report_run_claim).
         raise TaskCredentialError("task credential names both a child script and a report run")
+    if "repo_read" in nats:
+        # Refused here as well as in _repo_read_claim, so neither check alone decides it.
+        raise TaskCredentialError("task credential names both a child script and repo_read")
     if not _is_label(script):
         raise TaskCredentialError("task credential child script is not a dot-free DNS-1123 label")
     return script
@@ -1005,6 +1009,9 @@ def _repo_read_claim(
         )
     if nats.get("tier") == REPORT_TIER:
         raise TaskCredentialError(f"a repository-read task credential is at tier {REPORT_TIER!r}")
+    if "child_script" in nats:
+        # A script child is held to its cluster; a repository-read credential names none.
+        raise TaskCredentialError("a repository-read task credential names a child script")
     return True
 
 
