@@ -1218,7 +1218,8 @@ a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull reque
 runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py` names each
 server and the exact tools it may call; each server in the table today is a Google API host. A
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
-in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md); nothing of it is built.
+in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
+form of such an entry; the table holds none, and the relay serves none.
 
 ### Chat
 
