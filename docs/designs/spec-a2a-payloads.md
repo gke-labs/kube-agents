@@ -988,8 +988,9 @@ mode never switches on for a session task. That variable is withheld from every 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
 it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client doesn't send a credential with no target outside
-the audit-report routes, so it sends none of these yet; the route that reads one will make it.
+it runs exactly as before. Today's broker client sends a credential with no target only on the
+audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
+none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
