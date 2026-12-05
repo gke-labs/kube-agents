@@ -1113,10 +1113,11 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # boilerplate off Slack -- the cron wrapper (other targets, and the Chat relay
 # that routes on it, keep it), the opt-in heartbeat's tool trace (generic
 # phrase instead), the back-online notices, session-database warnings and
-# busy-input hint (not sent), and the restart/shutdown notices, slash-command
-# replies and other system replies (reworded in SlackAdapter.send and
-# edit_message; the steer and auth failure replies are replaced where they
-# are built, so no exception text reaches Slack). See
+# busy-input hint (not sent), and the steer and auth failure replies (replaced
+# where the turn runner builds them; on an operator install that is a card
+# wake's turn, not a user's own turn, which the API server words itself). This
+# patch does not touch Hermes' own SlackAdapter: an operator install does not
+# run it, so Hermes' other system replies keep upstream's wording. See
 # deploy/docker/patches/slack_boilerplate.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
