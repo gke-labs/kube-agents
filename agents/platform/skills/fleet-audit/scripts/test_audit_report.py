@@ -42207,6 +42207,18 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
 
 
 
+def finishes_within(seconds, call, *args):
+    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+
+    A quadratic regression then fails the test by name instead of running
+    until the job's own timeout; the thread it leaves behind is a daemon.
+    """
+    worker = threading.Thread(target=call, args=args, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive()
+
+
 class LinearJwtTokenShapeTest(unittest.TestCase):
     """#8324: the token shapes are redacted in time linear in the text, as `_TOKEN_SHAPE_RE.sub` redacts them."""
 
@@ -42236,10 +42248,8 @@ class LinearJwtTokenShapeTest(unittest.TestCase):
     def test_many_jwt_starts_are_read_in_linear_time(self):
         for text in self.RUNS:
             with self.subTest(text=text[:16]):
-                started = time.monotonic()
-                audit_report._redact_token_shapes(text)
                 # Well under a second on a laptop; the alternation's `sub` ran for minutes.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(finishes_within(4.0, audit_report._redact_token_shapes, text), "not linear")
 
 
 if __name__ == "__main__":

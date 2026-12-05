@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -873,6 +874,18 @@ spec:
 
 
 
+def finishes_within(seconds, call, *args):
+    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+
+    A quadratic regression then fails the test by name instead of running
+    until the job's own timeout; the thread it leaves behind is a daemon.
+    """
+    worker = threading.Thread(target=call, args=args, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    return not worker.is_alive()
+
+
 class LinearJwtRuleTests(unittest.TestCase):
     """#8324: the JWT bearer token rule is searched in time linear in the text, with its pattern's matches."""
 
@@ -891,6 +904,11 @@ class LinearJwtRuleTests(unittest.TestCase):
     def rule(self):
         return dict(k8s_rules._CREDENTIAL_VALUE_PATTERNS)["JWT bearer token"]
 
+    def test_a_negative_pos_reads_as_zero(self):
+        rule = self.rule()
+        text = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q xx"
+        self.assertEqual(rule.regex.search(text, -3).span(), rule.search(text, -3).span())
+
     def test_finds_what_the_pattern_finds(self):
         rule = self.rule()
         for text in self.LAYOUTS:
@@ -902,10 +920,8 @@ class LinearJwtRuleTests(unittest.TestCase):
         rule = self.rule()
         for text in self.RUNS:
             with self.subTest(text=text[:16]):
-                started = time.monotonic()
-                rule.search(text)
                 # Well under a second on a laptop; the plain pattern ran for minutes.
-                self.assertLess(time.monotonic() - started, 4.0)
+                self.assertTrue(finishes_within(4.0, rule.search, text), "not linear")
 
 
 if __name__ == "__main__":

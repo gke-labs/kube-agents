@@ -577,7 +577,9 @@ class _LinearJwtRule:
         self.pattern = regex.pattern
 
     def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
-        at = text.find(_JWT_PREFIX, pos)
+        # A negative `pos` is 0, as `re` reads it; `str.find` would count it
+        # from the end.
+        at = text.find(_JWT_PREFIX, max(pos, 0))
         while at != -1:
             if _WORD_BOUNDARY_BEFORE_JWT.match(text, at) is None:
                 at = text.find(_JWT_PREFIX, at + 1)
