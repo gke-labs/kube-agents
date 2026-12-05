@@ -29,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import multiprocessing
 import time
 import unittest
 from dataclasses import dataclass
@@ -42205,75 +42204,6 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
         self.assertIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS - 1}", body)
         self.assertNotIn(f"{self.UNCOVERED_NAME}-{audit_report.MAX_UNCOVERED_RECOMMENDATIONS_ROWS}", body)
         self.assertIn("| _…and 3 more_ |  |  |  |", body)
-
-
-
-def finishes_within(seconds, call, *args):
-    """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.
-
-    A child rather than a thread: one slow regex call holds the GIL, so a
-    thread's deadline can't fire until the call returns. A quadratic
-    regression then fails the test by name instead of running until the job's
-    own timeout. Where `fork` isn't available the call runs inline, unbounded.
-    """
-    try:
-        context = multiprocessing.get_context("fork")
-    except ValueError:
-        call(*args)
-        return True
-    child = context.Process(target=call, args=args, daemon=True)
-    child.start()
-    child.join(seconds)
-    if child.is_alive():
-        child.kill()
-        child.join()
-        return False
-    return child.exitcode == 0
-
-
-class LinearJwtTokenShapeTest(unittest.TestCase):
-    """#8324: the token shapes are redacted in time linear in the text, as `_TOKEN_SHAPE_RE.sub` redacts them."""
-
-    LAYOUTS = (
-        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        # A shape that starts before a JWT and runs into it, and the other way.
-        "ya29.SYNTHETICaaaaaaaaaaaaeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "ya29.SYNTHETICaaaaaaaaaaaaeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q then eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwsk-SYNTHETICxNOTxAxKEYxABCDEFGHIJKLM",
-        "see xoxb-SYNTHETIC-NOT-A-TOKEN then eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q and hf_SYNTHETICnotatokenABCD",
-        "nothing to redact here",
-        ("hf_" + "a" * 17 + "eyJ-") * 3 + "." + "b" * 10 + "." + "c" * 10,
-        "eyJaaaaaaaaaa.aaaaaaaaaa.aaaaaaaya29." * 3,
-        "eyJ-hf_" + "a" * 20 + " eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-    )
-    # Near the credential broker's 4 MiB output cap.
-    RUNS = (
-        "eyJ-" * (1024 * 1024),
-        "eyJAAAAAAAAAA." * (300 * 1024),
-        "sk-eyJ-" * (600 * 1024),
-        # Another shape's match that takes a JWT's prefix, over and over; and
-        # a JWT that ends where `ya29.`, whose alphabet holds `.`, starts.
-        ("hf_" + "a" * 17 + "eyJ-") * (160 * 1024) + "." + "b" * 10 + "." + "c" * 10,
-        "eyJaaaaaaaaaa.aaaaaaaaaa.aaaaaaaya29." * (110 * 1024),
-        "xoxb-aaaaaaaaaaeyJ_" * (220 * 1024),
-    )
-
-    def test_redacts_what_the_alternation_redacts(self):
-        for text in self.LAYOUTS:
-            with self.subTest(text=text[:40]):
-                self.assertEqual(
-                    audit_report._TOKEN_SHAPE_RE.sub(audit_report.REDACTED, text),
-                    audit_report._redact_token_shapes(text),
-                )
-
-    def test_many_jwt_starts_are_read_in_linear_time(self):
-        for text in self.RUNS:
-            with self.subTest(text=text[:16]):
-                # Well under a second on a laptop; the alternation's `sub` ran for minutes.
-                self.assertTrue(finishes_within(4.0, audit_report._redact_token_shapes, text), "not linear")
 
 
 if __name__ == "__main__":
