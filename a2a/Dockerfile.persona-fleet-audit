@@ -6,13 +6,13 @@
 # The operator mounts an image's /files at /persona in the profile's worker
 # pod (k8s-operator/internal/profilepod). Where the cluster can't mount image
 # volumes, a staging init container copies /files with the image's own /bin/sh
-# and cp, which is why the base is busybox and not scratch.
+# and cp, which is why the base is Debian and not scratch.
 #
 # Build with the persona directory as the context:
 #   docker build -f a2a/Dockerfile.persona-fleet-audit -t <registry>/persona-fleet-audit:<tag> agents/fleet-audit/persona
 #
-# The base is the busybox pin in images.json, spelled out because the
+# The base is the debian pin in images.json, spelled out because the
 # inventory check (hack/check-image-inventory.sh) compares this exact two-line
 # shape to it, the same as the agent plugin images.
-FROM busybox:musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 COPY . /files/

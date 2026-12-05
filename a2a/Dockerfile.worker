@@ -30,6 +30,10 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# go-licenses at the version hack/licenses/go.mod pins, built ahead of the
+# module so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY a2a/go.mod a2a/go.sum ./
 RUN go mod download
 COPY a2a/ .
@@ -46,6 +50,13 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
+# The license and NOTICE of each Go module in the two binaries, and this
+# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
 
 # --- runtime ---
 FROM ${NODE_IMAGE}:${NODE_VERSION}
@@ -77,9 +88,9 @@ WORKDIR /app
 # broker's session role refuses them anyway, and the forge is reached through
 # the version-control verbs. The forwarder itself lives under libexec, off
 # PATH, so the only shim on PATH is gcloud.
-ARG KUBECTL_VERSION=1.35.10
-ARG KUBECTL_SHA256_AMD64=c49a28f1f4efc4d475ed05f47f2ce8e563bf7bef69ed77fe1b924ea6d83b6327
-ARG KUBECTL_SHA256_ARM64=283f1be6a46b3695b625e25030106b8ffe18bd0d3a900f5b65c259ca407f04f5
+ARG KUBECTL_VERSION=1.36.7
+ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
+ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
 COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY deploy/sandbox/kubectl_session_fastpath.py /tmp/kubectl_session_fastpath.py
 # The wrapper below asks this first, and starts Python only when the context is not registered yet.
@@ -127,13 +138,25 @@ RUN python3 -I -B /tmp/kubectl_session_fastpath.py /usr/local/libexec/kubectl-ad
     && chmod 0644 /usr/local/share/kube-agents/kubectl-session-fastpath \
     && test -s /usr/local/share/kube-agents/kubectl-session-fastpath \
     && rm /tmp/kubectl_session_fastpath.py
-# The worker's user reads both files: the admission's table, and the wrapper's
-# fast-path figures. Root reads through any mode, so only this check sees one
-# the user can't (the 0644 directory above).
-RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath'
+# kubectl's preferences file (deploy/sandbox/kubectl-kuberc.yaml), which the wrapper below
+# names in KUBERC on every call: its one entry defaults `describe` to --show-events=true,
+# because kubectl 1.36 prints no Events for a describe that matches more than one object.
+# Root-owned and 0644, so the worker's user reads it and cannot change it. The sandbox
+# image's Dockerfile says what the file may hold and what --kuberc does here.
+COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agents/kubectl-kuberc.yaml
+# The worker's user reads all three files: the admission's table, the wrapper's
+# fast-path figures and kubectl's preferences. Root reads through any mode, so only
+# this check sees one the user can't (the 0644 directory above), or one it can write.
+RUN su node -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-session-fastpath && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents'
 # The kubectl wrapper: deploy/sandbox/session-kubectl.sh says what it does on
 # each kind of pod.
 COPY --chmod=0755 deploy/sandbox/session-kubectl.sh /usr/local/bin/kubectl
+# kubectl exits 1 on every command when the file KUBERC names is missing, unreadable or
+# not a preferences document it knows, so this runs the installed kubectl through the
+# wrapper as the worker's user: `describe --help` needs no server, and fails on a file
+# kubectl cannot decode, an option `describe` does not have, or a value it does not
+# take. Nothing else in this image's build runs kubectl against the installed file.
+RUN su node -s /bin/sh -c '/usr/local/bin/kubectl describe --help >/dev/null'
 # credential-proxy-exec is a launcher that imports the client as a module, so
 # Python loads the client from bytecode compiled here and does not compile its
 # source at every brokered call (deploy/sandbox/Dockerfile says more).
@@ -282,6 +305,14 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+# Licenses for what the image ships: the Go binaries' (from the build stage),
+# then where kubectl's, the Debian packages' and the npm packages' are.
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
+RUN printf '%s\n' \
+      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
+      "Debian packages: /usr/share/doc/<package>/copyright." \
+      "npm packages: the license files in each package under /usr/local/lib/node_modules." \
+      >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the stock node user (UID 1000, matching the spawner's
 # runAsUser); the harness keeps its state under a writable HOME.
@@ -296,11 +327,15 @@ RUN mkdir -p /scratch \
 COPY --from=build /out/core-agent-session/ /usr/share/kube-agents/persona/session/
 RUN chmod -R a-w /usr/share/kube-agents/persona/session
 USER node
+# The build this image came from, carried in worker-adapter mcp-relay's
+# User-Agent header (matching deploy/docker/Dockerfile).
+ARG KUBE_AGENTS_VERSION=dev
 # vcs_client's git and working copies: the image's git, and the worker's
 # scratch volume, which the worker empties after every task (the root
 # filesystem is read-only on a profile worker).
 ENV HOME=/home/node \
     KUBE_AGENTS_LOCAL_GIT=/usr/bin/git \
-    KUBE_AGENTS_VCS_ROOT=/scratch/vcs
+    KUBE_AGENTS_VCS_ROOT=/scratch/vcs \
+    KUBE_AGENTS_VERSION=${KUBE_AGENTS_VERSION}
 
 ENTRYPOINT ["/usr/local/bin/worker-adapter"]

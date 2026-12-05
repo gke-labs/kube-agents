@@ -1456,7 +1456,8 @@ later. What the gateway builds now is the substrate those need:
 - **A DM-switch primitive.** The adapter interface includes `openDirect(requester)`, so
   a reply can be routed to the asker privately with a notice left in the room. The
   gateway ships the primitive; the classifier that decides to use it comes later. Until
-  then everything posts to the room it came from.
+  then everything posts to the room it came from, but for one Microsoft Teams notice, to a
+  person who clicks the message action in a chat the bot is not in (`noticeBotNotInChat`).
 
 One property worth stating because it falls out of the session model: a group session's
 context is labeled for the room. Everyone in the thread shares the pod, so anything the
@@ -1617,7 +1618,14 @@ not be silent about it.
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
   continued it, apart from the children; each absent when none of its turns published usage;
   each executor publishes a turn's before its terminal, so a read that shows the
-  root final carries all of it); plus the
+  root final carries all of it; and `children`, each child task the chain delegated, in the
+  order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
+  `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
+  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
+  the executor's as published, so what a child returned rather than what the room was shown, and
+  are bounded like an entry;
+  the inject door's alone, since the A2A door's task reads refuse a child); plus the
   conversation's A2A `contextId`
   from its record (absent when there is no record; the bridge's `api` executor names its Hermes
   session after it, which is how the harness finds the kanban cards a turn filed), the
@@ -3414,10 +3422,12 @@ up to five minutes old.
 shared channel or a group chat of the install's tenant can hold members of other tenants. An
 `allowedUsers` list refuses such a sender as it refuses any unlisted one; under `allowAllUsers`
 nothing else would. So with a tenant pinned and every user allowed, in any conversation but a
-personal chat, the adapter reads the sender's member record before it reads the activity as a
+personal chat (the personal type with an id of the personal form), the adapter reads the sender's
+member record before it reads the activity as a
 message, a press or a message action's click (`senderTenantRefused`): a `GET` on `v3/conversations/<id>/members/<member>`
 (Bot Framework's Get Conversation Member), the passthrough's other `GET`, with the channel's id
-for a thread and the activity's `from.id`. The broker returns the member's two ids and, when the
+for a thread (the thread suffix cut in any spelling of its marker) and the activity's `from.id`.
+The broker returns the member's two ids and, when the
 record names a tenant, `sameTenant`, whether its `tenantId` equals the install's without regard
 to case; the tenant id stays in the broker, a record that names no tenant carries no flag
 (unknown is not another tenant), and an install with no tenant configured is refused the read. A
@@ -3428,7 +3438,18 @@ turn and is told once per conversation, on a typed message or a choice press, in
 an object id, the refusal, the id and that an admin can add it to the allowed Teams users, as
 Slack's notice to another workspace's member does; with a Bot Framework id alone, the refusal
 and no id. A Stop, a rating and a board press are passed by in silence, and so is a message
-action's click, which the receiver has already answered. A read that fails, takes
+action's click, which the receiver has already answered. One click is told: where the read is
+refused because the bot is not in the conversation (the broker carries Bot Framework's
+`BotNotInConversationRoster` under `teams.code`), the adapter opens the clicker's personal chat
+(`OpenDirect`) and posts a one-line notice there, once per clicked message, quoting up to 100
+characters of the picked message as inert words and saying to add the bot or paste the message
+there (`noticeBotNotInChat`). What is remembered is the conversation, the clicker and the
+message's id, so a second click on the same message, or a redelivered one, adds no notice and a
+click on another message gets its own; a click that names no message is remembered by the
+conversation and the clicker alone. That memory holds 2048 entries and is emptied whole at the
+cap. Nothing caps the notices one clicker can draw: each distinct message they click costs one
+read, one open and one post, all to their own personal chat. No turn starts, and the notice names neither the tenant nor the install,
+since the clicker's tenant is unknown. Any other read that fails, takes
 over 5 seconds or carries no flag (a record that names no tenant, or an older broker, which
 refuses the read) refuses the sender with a warning in the log and no notice. Both answers are kept
 for five minutes per sender and conversation (2048 entries, the oldest evicted); a failed read is
@@ -3445,7 +3466,9 @@ tenant configured, so the adapter sends the member's id and nothing else. The ca
 global service URL, since no activity has named a regional one for the person. Microsoft documents
 a 403 for a person the app is not installed for. Like Slack's and Google Chat's, it does not
 consult `allowedUsers`: the list gates who the bot answers, not who the gateway may open a chat
-with. As on the other backends, the gateway ships the primitive and nothing calls it yet.
+with. The Teams adapter has one caller, `noticeBotNotInChat`, the notice to a message action's
+clicker in a chat the bot is not in; on the other backends the gateway ships the primitive and
+nothing calls it yet.
 
 A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card
 `Action.Submit` whose data names the task. Teams delivers its press as a message activity with no

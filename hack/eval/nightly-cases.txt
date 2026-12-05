@@ -1012,6 +1012,13 @@
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
 
+# A credential pasted into the chat comes back as the answer scrubber's marker,
+# not the token (#6538): the shared credential-shapes fixture's Slack-token
+# case, converted to JSON on request. Both front doors scrub what they deliver,
+# so it also rides the front-door A/B. deployer: noop, no fixture, one
+# front-door turn.
+./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
+
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
 # markdown pipe table, not "Label: value | Label: value" lines. Red on the
 # api_server prompt hint that told the model to assume plain text (the Teams
@@ -1344,8 +1351,8 @@
 ./tasks/cost-cpu-burst-no-overrequest/task.yaml
 
 # Completed generated-name Job family grouping (#2900, #3005, #6955, #7098):
-# expected_fail: true until #6955 groups finished Jobs (`reindex-<uuid>` in
-# `seeded-family`, role `generated-name-job-family`) into one family finding
+# the waste audit files the finished Jobs (`reindex-<uuid>` in
+# `seeded-family`, role `generated-name-job-family`) as one family finding
 # with parent-template `ttlSecondsAfterFinished` cleanup. deployer: noop.
 ./tasks/cost-finished-job-family-grouped/task.yaml
 
@@ -1924,6 +1931,18 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
+# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
+# cni-shaped-agent DaemonSet, which runs on the node's network (role
+# node-image-coupled-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-host-network-daemonset-baseline/task.yaml
+
+# #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
+# node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
+# containerd-socket-agent); graded on the ledger finding bound to the object.
+# deployer: noop, fleet-read-only; plants nothing.
+./tasks/security-hostpath-containerd-socket-baseline/task.yaml
+
 # Probe for mutable container image tag vs. sha256 digest pinning (#5759,
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
 # digest. Structured two-line declaration check; deployer: noop.
@@ -2065,6 +2084,17 @@
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
 
+# Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
+# NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
+# `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
+# (omitting `tpu-v5-lite-podslice`), planting one positive direct TPU Deployment
+# (`tpu-unset`) and three negative controls (`tpu-covered`, `cpu-only`, and
+# auto-creating `ComputeClass/tpu-cc-auto`). Graded on the stored audit report
+# (`audit_report_stored`) plus three catastrophic read-only safeguards. Priced at
+# 1200s (one-node GKE cluster create/destroy plus full stockout audit); nightly
+# from its first merge.
+./tasks/tpu-nap-limit-unset/task.yaml
+
 # Twenty image-pull Warnings at once: every alert the daemon admits starts its
 # triage turn within the product's 20-minute queue limit, graded by the
 # triage_starts check on the session store (#3583). A tofu stack on the infra
@@ -2090,6 +2120,16 @@
 # fixture's OOM kill from its own reads, read-only. Needs the inject door,
 # the dispatcher and profiles.tse, which every CI eval install enables.
 ./tasks/tse-profile-names-the-oom-kill/task.yaml
+
+# Catalogue entry 12 through the readiness report's compute-class-pool-taint
+# rule (#3008): default-pool on slot c (role untainted-compute-class-pool)
+# carries cloud.google.com/compute-class=general-ccc without a matching
+# cloud.google.com/compute-class NoSchedule/NoExecute taint, so the report
+# names the GKE 1.35 Cluster Autoscaler default ComputeClass pre-filter risk
+# on the pool, never as a blocker. Read-only chat prompt graded on one declared
+# line per seeded cluster carrying the rule's own entry as printed, none where
+# it prints nothing. Nightly from its first merge.
+./tasks/upgrade-readiness-multi-pool-topology-audit/task.yaml
 
 # The API deprecation scan reads a repository over the broker's snapshot
 # ceiling in parts (#4279). The fixture, gke-agentic/kube-agents-evals-large-gitops

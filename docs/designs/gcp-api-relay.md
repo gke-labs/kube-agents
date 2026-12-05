@@ -656,6 +656,9 @@ prescribes for a usage check that did not run. Nothing in the sandbox can use `g
 so inside it the relay is the only path. `fleet_waste.py` falls back to Application Default
 Credentials only when `CREDENTIAL_PROXY_URL` is unset, which is a run outside the sandbox.
 
+[`billing-export-queries.md`](billing-export-queries.md) proposes an opt-in BigQuery read for the
+install's billing export, which would be the first route to read resources an install's setting names.
+
 ## Rejected alternatives
 
 - **Keep sampling with proxied `kubectl top`.** Needs nothing new and is already allowed; it
