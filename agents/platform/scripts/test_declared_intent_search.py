@@ -215,6 +215,8 @@ class BrokerRecordTest(unittest.TestCase):
             [member("/etc/passwd")],
             [member("../outside.md")],
             [member("knowledge/../../outside.md")],
+            [member("knowledge/./note.md")],
+            [member("knowledge//note.md")],
             [member("knowledge/", tarfile.DIRTYPE), member("knowledge/hard.md", tarfile.LNKTYPE, linkname="x")],
             [member("dev", tarfile.CHRTYPE)],
             [member("fifo", tarfile.FIFOTYPE)],

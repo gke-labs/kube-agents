@@ -1400,7 +1400,9 @@ def extract_archive(archive: bytes, into: Path) -> None:
             if member.type == tarfile.XGLTYPE or member.name == "pax_global_header":
                 continue
             name = member.name.rstrip("/")
-            parts = PurePosixPath(name).parts
+            # Split by hand: PurePosixPath drops "" and "." segments, which
+            # are refused here, not normalised away.
+            parts = tuple(name.split("/"))
             if not name or name.startswith("/") or any(part in ("", ".", "..") for part in parts):
                 raise UnsafeArchive(f"archive member {member.name!r} is not a plain repository-relative name")
             dest = into.joinpath(*parts)
