@@ -551,7 +551,7 @@ Each frontmatter field serves a specific operational purpose:
 
 A record's `sources` are checked wherever present, and `decision_memory.py validate --project` holds every record to having them. The refusals are `no-source`, `unknown-source-type`, and `unparseable-ref`. The Go and Python checkers share the cases in [`a2a/memory/testdata/record_sources.json`](../../a2a/memory/testdata/record_sources.json).
 
-A project record is tagged `project:<repo>` instead of `scope:shared`, and each source adds a `source:<type>` tag; a ref never becomes a tag. The Curator never retains a project record in `kube-agents-decisions` or returns one from a shared recall. The shared query subject refuses `project:*` and `role:project` tags. An outcome can't target, match, or supersede a project record, and project records never seed a recurrence.
+A project record is tagged `project:<repo>` instead of `scope:shared`, and each source adds a `source:<type>` tag; a ref never becomes a tag. The Curator never retains a project record in `kube-agents-decisions` or returns one from a shared recall. The shared query subject refuses `project:*` and `role:project` tags. An outcome can't target, match, or supersede a project record, and project records never seed a recurrence. Indexing a repository as managed or context never downgrades a record that its file marks `project`, and a sync deletes any earlier shared copy of a project record.
 
 #### 1. How the agent learns across three core operational scenarios
 
