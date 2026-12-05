@@ -142,6 +142,15 @@ MUTATIONS: list[Mutation] = [
         "run then enumerates as if nothing were declared",
     ),
     Mutation(
+        "A3-profile-task-project-refused",
+        "agents/platform/scripts/fleet_scope_args.py",
+        ("        if self.task_scoped:\n            # A profile task's one project", "        if False:\n            # A profile task's one project"),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "refuse a profile task's --project as the sandbox does, since neither carries the "
+        "scope flags -- and the compliance fan-out's child command, which names its one "
+        "project, then never runs",
+    ),
+    Mutation(
         "A3-profile-context-unchecked",
         "agents/platform/scripts/task_confinement.py",
         ("    for value in contexts:\n        if value != target.context_name:\n",

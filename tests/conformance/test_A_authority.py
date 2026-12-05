@@ -778,9 +778,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             scope.set(None, None)
             self.assertTrue(scope.declared and scope.args_missing)
             self.assertEqual([], scope.projects)
-            for refusal in (scope.empty_error(), scope.override_error("proj-a")):
-                self.assertNotIn("fleet_scope", refusal)
-                self.assertIn("--scope-projects", refusal)
+            refusal = scope.empty_error()
+            self.assertNotIn("fleet_scope", refusal)
+            self.assertIn("--scope-projects", refusal)
+            # The task's one project, named, runs as given; the broker confines it.
+            self.assertIsNone(scope.override_error("proj-a"))
 
     def test_A3_a_profile_caller_without_a_task_credential_reaches_no_cluster(self) -> None:
         for argv in (["kubectl", "get", "pods"], ["gcloud", "container", "clusters", "list"]):

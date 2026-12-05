@@ -692,7 +692,7 @@ def get_target_projects(cli_projects: list[str] | None = None, listing_errors: l
     if cli_projects:
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if listing_errors is not None:
                 listing_errors.append(declared_scope.empty_error())
             return []

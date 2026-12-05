@@ -92,17 +92,19 @@ class FleetScopeArgsTest(unittest.TestCase):
             scope.set(None, None)
             self.assertEqual((scope.declared, scope.args_missing, scope.projects), (True, True, []))
             self.assertEqual(fsa.PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR, scope.empty_error())
-            self.assertEqual(fsa.PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR, scope.override_error("proj-a"))
             self.assertNotIn("fleet_scope", scope.empty_error())
+            # The task's one project, named with the collector's own flag, runs as given.
+            self.assertIsNone(scope.override_error("proj-a"))
             # The flags the request passes run as given.
             scope.set("proj-a", None)
             self.assertEqual((scope.declared, scope.args_missing, scope.projects), (True, False, ["proj-a"]))
             self.assertIsNone(scope.override_error("proj-a"))
             self.assertIsNotNone(scope.override_error("proj-b"), "a project outside the one the task names is refused")
-        # The sandbox's "true" keeps its own remedy.
+        # The sandbox's "true" keeps its own remedy, and still refuses a bare override.
         with mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: "true"}):
             scope.set(None, None)
             self.assertEqual(fsa.DECLARED_SCOPE_ARGS_MISSING_ERROR, scope.empty_error())
+            self.assertEqual(fsa.DECLARED_SCOPE_ARGS_MISSING_ERROR, scope.override_error("proj-a"))
 
     def test_the_sweep_counts_as_declared_only_with_the_flags_and_no_override(self):
         scope = fsa.DeclaredScope()
