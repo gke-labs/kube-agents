@@ -3,8 +3,8 @@
 ``the-planted-clusters-line-quotes-the-rules-risk`` folds line decoration,
 and the trail fold strips a line's closing ``)``. The rule's risk text ends
 in a parenthetical, so the pattern takes that closing parenthesis as
-optional. Without that, the line quoted word for word could never pass (the
-first nightly failed every repetition this way, #8379). These run the whole
+optional. Without that, the line quoted word for word could never pass
+(#8379). These run the whole
 check as the verifier grades it, with a runner-shaped fleet record so the
 ``{cluster:<slot>}`` placeholders and ``fixture_roles`` resolve as in a run.
 """
