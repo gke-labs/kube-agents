@@ -1556,6 +1556,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/sessions/sess-1/tasks", None),
         ("POST", "/v1/sessions/sess-1/cards/stop", {"context_id": "c"}),
         ("POST", "/v1/board/actions", {"action": "retry", "tasks": ["t-1"]}),
+        ("POST", "/v1/kanban/session-cards", {"session_id": "a2a-c"}),
         ("GET", "/v1/tasks", None),
         ("GET", "/v1/tasks/t-1", None),
         ("PUT", "/v1/sessions/sess-1/origin", {"origin": "chat", "platform": "slack"}),
@@ -10428,10 +10429,10 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
         import time
 
         crafted_line = "curl " * 20000 + "mysql " * 20000
-        t0 = time.monotonic()
+        t0 = time.process_time()
         cleaned = session_kv_server._scrub_worker_step_text("tool_result", crafted_line)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s, expected < 1s")
+        elapsed = time.process_time() - t0
+        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s CPU, expected < 1s")
         self.assertEqual(cleaned, crafted_line)
 
     def test_secret_read_command_detector_covers_every_output_form(self):

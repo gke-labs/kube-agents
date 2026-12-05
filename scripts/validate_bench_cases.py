@@ -310,6 +310,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
+    # and `unattended` on the cluster profile's card, which no shared CI lane
+    # sets; its red and green runs come from held twin pull requests that set
+    # them. This entry goes when a nightly lane enables the three (#7832).
+    "fleet-audit-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -457,13 +465,6 @@ FIXTURE_NOT_READY = {
     "networking-orphaned-cluster-firewall-rule": (
         "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed-partial across
-    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed-partial": (
-        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
-        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
     # the DENY's destination range taken from the world-open VM's address (#7678).

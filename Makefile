@@ -20,7 +20,7 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
 override GOLANG_VERSION :=
 endif
-BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION
+BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # The sandbox image is built from a different Dockerfile and shares none of
@@ -32,7 +32,7 @@ SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg
 KUBE_PROXY_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
 KUBE_PROXY_IMAGE_ARGS := $(foreach v,$(KUBE_PROXY_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
-HERMES_BRIDGE_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION
+HERMES_BRIDGE_IMAGE_VARS := GOLANG_IMAGE GOLANG_VERSION DISTROLESS_IMAGE
 HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
 # What the image reports as its own version. Hermes interpolates it into the
@@ -80,11 +80,13 @@ docker-build-credential-proxy: ## Build the credential-proxy sidecar image.
 	docker build --platform linux/amd64 $(BASE_IMAGE_ARGS) $(VERSION_ARG) --build-arg HERMES_AGENT_TAG=$(HERMES_AGENT_TAG) --target credential-proxy -t $(REPO)/credential-proxy:latest -f deploy/docker/Dockerfile .
 
 # The operator takes the bridge sidecar's image from a `platform-agent` image:
-# the same registry path and tag, with the name `hermes-bridge`. So the bridge
-# is built FROM the agent image that this run tagged, and the agent build is its
-# prerequisite. The context is the a2a module, as a2a/Dockerfile.hermes-bridge says.
-docker-build-hermes-bridge: docker-build-platform ## Build the Hermes bridge sidecar image from this run's platform-agent image.
-	docker build --platform linux/amd64 $(HERMES_BRIDGE_IMAGE_ARGS) --build-arg PLATFORM_AGENT_IMAGE=$(REPO)/platform-agent:latest -t $(REPO)/hermes-bridge:latest -f a2a/Dockerfile.hermes-bridge a2a
+# the same registry path and tag, with the name `hermes-bridge`. So
+# `docker-build` gives the tag it builds the agent under a bridge too. The
+# bridge image is one Go binary on a distroless base and is not built from the
+# agent image, so this target stands alone. The context is the a2a module, as
+# a2a/Dockerfile.hermes-bridge says.
+docker-build-hermes-bridge: ## Build the Hermes bridge sidecar image.
+	docker build --platform linux/amd64 $(HERMES_BRIDGE_IMAGE_ARGS) -t $(REPO)/hermes-bridge:latest -f a2a/Dockerfile.hermes-bridge a2a
 
 docker-build-kube-proxy: ## Build the kube-proxy image.
 	docker build --platform linux/amd64 $(KUBE_PROXY_IMAGE_ARGS) $(VERSION_ARG) -t $(REPO)/kube-proxy:latest -f deploy/kube-proxy/Dockerfile .

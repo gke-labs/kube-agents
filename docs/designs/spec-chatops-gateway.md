@@ -1621,7 +1621,7 @@ not be silent about it.
   root final carries all of it; and `children`, each child task the chain delegated, in the
   order delegated, as the same reads found its stream: `taskId`, `addressee`, `executorState`,
   `final`, the result artifact's text (`result`), the terminal message's (`reason`), the ask of a
-  child paused input-required (`question`), and `unread` when its stream could not be read; `[]`
+  child paused input-required (`question`), whose word a final child's end is (`terminalSource`: `executor`, from its events subject, which includes an executor that failed on its own account, or `supervisor`, from its supervisor subject, where the gateway or the dispatcher wrote the end, as for an expired lease, a pod that exited without a terminal, or a stop the supervisor completed; read it with `executorState`), and `unread` when its stream could not be read; `[]`
   when nothing was delegated, absent on a read of a task that is not a chain's root; the texts are
   the executor's as published, so what a child returned rather than what the room was shown, and
   are bounded like an entry;
@@ -3456,6 +3456,12 @@ for five minutes per sender and conversation (2048 entries, the oldest evicted);
 not kept. The read runs on the pull loop, so a sender's first message holds the next activity for
 as long as the read takes. Microsoft's schema gives the member record a `tenantId`; no captured
 record of a shared channel's external member has confirmed it yet.
+
+With `backend: hermes`, the Planning Agent's adapter makes the same check on each message
+(`_sender_tenant_refused` in `agents/platform/scripts/teams_relay_patch.py`): the same read, the
+same answers kept for the same time, the same notice text. It reads no presses, so it has none
+to pass by, and it posts the notice on its event loop, as it posts its allowlist refusal, with a
+5-second timeout on the post's request. The broker admits the read from either consumer's role.
 
 `OpenDirect` opens the personal chat between the bot and
 one person through Bot Framework's Create Conversation, which the passthrough admits in one
