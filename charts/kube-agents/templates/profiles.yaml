@@ -329,6 +329,11 @@ harness:
     tag: ""
   model: model-default
   maxTurns: 1
+tools:
+  leeway:
+    image:
+      repository: ghcr.io/gke-labs/kube-agents/tools-leeway
+      tag: ""
 lifecycle:
   activeDeadlineSeconds: 600
   ttlSecondsAfterFinished: 600
@@ -350,7 +355,9 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{- $personaRepo := include "kube-agents.imageRepository" (dict "repository" $hc.persona.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
 {{- $personaTag := ($hc.persona.image.tag | default $defaultTag) | toString -}}
 {{- $harnessRepo := include "kube-agents.imageRepository" (dict "repository" $hc.harness.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
-{{- $harnessTag := ($hc.harness.image.tag | default $defaultTag) | toString }}
+{{- $harnessTag := ($hc.harness.image.tag | default $defaultTag) | toString -}}
+{{- $leewayRepo := include "kube-agents.imageRepository" (dict "repository" $hc.tools.leeway.image.repository "registry" (include "kube-agents.imageRegistry" .)) -}}
+{{- $leewayTag := ($hc.tools.leeway.image.tag | default $defaultTag) | toString }}
 ---
 apiVersion: kubeagents.x-k8s.io/v1alpha1
 kind: AgentProfile
@@ -367,6 +374,13 @@ spec:
     image: {{ printf "%s:%s" $harnessRepo $harnessTag | quote }}
     model: {{ $hc.harness.model | quote }}
     maxTurns: {{ $hc.harness.maxTurns }}
+  {{- /* The helper scripts' leeway, from its tools image
+  (a2a/Dockerfile.tools-leeway): mounted at /opt/tools/leeway with its bin/ on
+  PATH, on this profile's pods only. The fan-out puts leeway's cluster reads in
+  this profile's tasks, so the helpers parent doesn't get it. */}}
+  tools:
+    - name: leeway
+      image: {{ printf "%s:%s" $leewayRepo $leewayTag | quote }}
   identity: {}
   {{- /* Not values: the read tier and scriptsOnly are what the profile is. */}}
   allowedTiers:
