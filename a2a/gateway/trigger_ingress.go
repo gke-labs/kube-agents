@@ -316,6 +316,16 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return lib.TriggerSubmitReply{TaskID: task}
 		}
 	}
+	// A thread delivery posts into a thread the gateway opened, and only
+	// from a source the install trusts for it (notify_threads.go). Checked
+	// after the key's own run is answered: a retry of a run already started
+	// gets its task, whatever the home channel, the source list or the
+	// thread's record say now.
+	if s.Delivery.Mode == lib.ScheduleDeliveryThread && rec.triggerRun(s.IdempotencyKey) == nil {
+		if reason, detail := g.threadDeliveryRefusal(ctx, source, s.Delivery); reason != "" {
+			return g.triggerRefused(s.Trigger.Name, reason, detail)
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -826,8 +836,9 @@ func triggerConversationKey(source string, s lib.ScheduleRef) string {
 // unpostableTrigger reports whether conversation is a trigger's own, which
 // no chat backend owns: the relay posts nothing there (a backend handed the
 // key would refuse it, or worse, read it as one of its own). A schedule's
-// result goes to the home channel, or nowhere, by the record's Delivery
-// (deliverScheduledReport, from relayTerminal).
+// result goes to the home channel, into a thread the gateway opened there,
+// or nowhere, by the record's Delivery (deliverScheduledReport, from
+// relayTerminal).
 func (g *Gateway) unpostableTrigger(conversation string) bool {
 	if !strings.HasPrefix(conversation, triggerConversationPrefix) {
 		return false

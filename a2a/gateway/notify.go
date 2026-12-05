@@ -246,6 +246,11 @@ type Notifier struct {
 	// threadTS turns an admitted thread into the one the poster takes (Slack's
 	// channel-qualified thread to its bare ts); nil leaves it as it is.
 	threadTS func(string) string
+	// threadRecorder, when set, is told the thread every keyed home post
+	// that named no thread opened: the gateway's record of the threads it
+	// opened, which a thread delivery must name (notify_threads.go). Set
+	// before Start.
+	threadRecorder func(platform, chatID, thread string)
 	// convPrefix is the conversation-key prefix of this backend, and conv
 	// the gateway's conversations; nil leaves conversation requests refused.
 	convPrefix string
@@ -969,6 +974,14 @@ func (n *Notifier) post(job notifyJob) {
 		if !answered {
 			answered = true
 			first = message
+			if job.req.Conversation == "" && job.req.Update != "" && job.req.Thread == "" && thread != "" && n.threadRecorder != nil {
+				// A keyed home post too long for postHome opened its
+				// thread with this first chunk: its record write starts
+				// before the reply, as postHome's does, so a later chunk's
+				// failure can't leave a thread the caller was told of
+				// unrecorded. The write itself lands in the background.
+				n.threadRecorder(n.backend, job.home, thread)
+			}
 			n.reply(job, lib.NotifyReply{MessageID: first, ThreadID: thread})
 		}
 	}
@@ -1249,6 +1262,12 @@ func (n *Notifier) postHome(job notifyJob) bool {
 		landed = thread
 	}
 	if landed != "" {
+		if n.threadRecorder != nil && thread == "" {
+			// Only a thread this post opened: a reply into a thread the
+			// request named puts nothing on the record, so no notify
+			// caller can add an existing thread to it.
+			n.threadRecorder(n.backend, home, landed)
+		}
 		n.updates.put(notifyHomeKeyPrefix+landed, key, message)
 		if m.Feedback != "" {
 			// The thread's opening post was rated: its key's later edit
