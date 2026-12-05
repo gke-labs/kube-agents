@@ -741,8 +741,12 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
         for path in sorted(gateway.glob("*.go")):
             if path.name.endswith("_test.go"):
                 continue
-            code = self._without_comments(path.read_text(encoding="utf-8"), blank_strings=True)
-            if re.search(r"\bChildScript\b", code):
+            text = path.read_text(encoding="utf-8")
+            # The field by name (strings blanked), or the wire key in a
+            # string: a struct tag, a map key or a reader call.
+            if re.search(r"\bChildScript", self._without_comments(text, blank_strings=True)) or re.search(
+                r"childScript|child_script", self._without_comments(text), re.IGNORECASE
+            ):
                 naming.append(path.name)
         self.assertEqual(
             naming, [],

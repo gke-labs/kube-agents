@@ -15,10 +15,15 @@ import (
 
 // The child-script claim (#8282) is never inherited down a delegation. A
 // profile task's child is minted a fresh root grant, which no Narrows
-// compares with its parent's, so this pins that the gateway's delegation
-// path names no child script on that root, even when the parent's grant
-// binds one. Nothing on the
-// gateway mints the claim yet; this holds the path that will.
+// compares with its parent's. The gateway reads nothing from the parent's
+// grant on this path today (mintTaskCapability builds the root from the
+// route and the run claims), and nothing on it writes the claim, so this
+// test holds the outcome rather than a check: with the parent's grant
+// rewritten to bind one (a new revision, as a later mint would write), the
+// child's block and root grant name none. A change that copies a claim from
+// the parent's grant, its latest revision, or the block fails it. The
+// conformance row's scan of the gateway's source is the other half: it
+// refuses any gateway code that names the claim.
 func TestChildScript_AChildRootUnderAParentBindingOneCarriesNone(t *testing.T) {
 	t.Parallel()
 	r := startClaimsProfileRig(t, true)

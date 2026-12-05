@@ -3268,10 +3268,10 @@ Mutation(
         "A3-child-script-request-may-omit",
         "a2a/capability/verb.go",
         ("\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, refuse(\"the request names no child script and the grant binds one\")\n",
-         ""),
+         "\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, nil\n"),
         "test_A3_a_hop_carries_the_child_script_unchanged",
         "permit a request naming no child script against a grant binding "
-        "one, as the run claims' downgrade does",
+        "one, unchecked, as the run claims' downgrade does",
     ),
     Mutation(
         "A3-child-script-gateway-copies-parent",

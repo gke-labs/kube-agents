@@ -368,6 +368,7 @@ CHILD_SCRIPT_REFUSED = (
     ("a null child script", "present but empty"),
     ("a child script with a trigger", "both a child script and a trigger|not 'read'"),
     ("a child script with interactive", "interactive and names a child script"),
+    ("a child script with a report run", "both a child script and a report run"),
     ("a child script that is a path", "child script is not a dot-free"),
     ("a dotted child script", "child script is not a dot-free"),
     ("an uppercase child script", "child script is not a dot-free"),

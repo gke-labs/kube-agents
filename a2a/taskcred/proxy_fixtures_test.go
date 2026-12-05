@@ -620,6 +620,7 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		{"a null child script", `,"child_script":null`},
 		{"a child script with a trigger", `,` + childScriptJSON + `,` + scheduleTriggerJSON},
 		{"a child script with interactive", `,` + childScriptJSON + `,` + requesterJSON + `,"interactive":true`},
+		{"a child script with a report run", `,` + childScriptJSON + `,` + reportRunJSON},
 		{"a child script that is a path", `,"child_script":"../drift-record"`},
 		{"a dotted child script", `,"child_script":"drift.record"`},
 		{"an uppercase child script", `,"child_script":"Drift-record"`},

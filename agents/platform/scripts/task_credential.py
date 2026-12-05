@@ -660,7 +660,7 @@ def verify(
     report_run = _report_run_claim(nats, trigger, requester, interactive, scheduled_run)
     if "child_script" in nats and audience != AUDIENCE:
         raise TaskCredentialError(f"task credential child_script may appear only on a {AUDIENCE!r} credential")
-    child_script = _child_script_claim(nats, trigger, interactive)
+    child_script = _child_script_claim(nats, trigger, interactive, report_run)
     if type(audience) is not str or audience != AUDIENCE:
         raise TaskCredentialError(f"task credential is not for {AUDIENCE!r}")
 
@@ -906,7 +906,7 @@ def _report_run_claim(
     return TaskReportRun(task=task, stream=stream)
 
 
-def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, interactive: bool) -> str:
+def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, interactive: bool, report_run: Any) -> str:
     """The nats.child_script claim, checked as taskcred's validateChildScript.
 
     A null, an empty string or anything but a string is refused, not read as
@@ -923,6 +923,9 @@ def _child_script_claim(nats: Mapping[str, Any], trigger: TaskTrigger | None, in
         raise TaskCredentialError("task credential names both a child script and a trigger")
     if interactive:
         raise TaskCredentialError("task credential is interactive and names a child script")
+    if report_run is not None:
+        # A report run stands alone (_report_run_claim).
+        raise TaskCredentialError("task credential names both a child script and a report run")
     if not _is_label(script):
         raise TaskCredentialError("task credential child script is not a dot-free DNS-1123 label")
     return script

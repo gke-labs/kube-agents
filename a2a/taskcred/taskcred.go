@@ -831,6 +831,9 @@ func (c Claims) validateChildScript() error {
 		return fmt.Errorf("task credential names both a child script and a trigger")
 	case c.Interactive:
 		return fmt.Errorf("task credential is interactive and names a child script")
+	case c.ReportRun != nil:
+		// A report run stands alone (validateRunClaims).
+		return fmt.Errorf("task credential names both a child script and a report run")
 	}
 	if err := lib.ValidateChildScript(c.ChildScript); err != nil {
 		return fmt.Errorf("task credential %w", err)

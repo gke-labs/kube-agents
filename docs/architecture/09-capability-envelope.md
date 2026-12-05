@@ -262,7 +262,7 @@ changes. Only that tier carries one, and a hop carries it unchanged, as it does 
 carries it unchanged. A delegation's child is a fresh root, so it never inherits one; nothing mints
 it yet. The
 dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
-optional `trigger` (the one the submission claims), an optional `childScript` (likewise) and the run claims the submission's
+optional `trigger` (the one the submission claims) and the run claims the submission's
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
 mints `requester` and `interactive` into the root grant and the block together, behind its
 default-off `A2A_MINT_RUN_CLAIMS`, and never `interactive` on a profile task's child root), and a
@@ -270,8 +270,10 @@ target scope (`project/P/location/L/cluster/C`, or the install's `namespace/N` f
 target, never empty). The verifier allows it only when the verb is in the grant's tier set, the
 target is inside the grant's scope, `tier` is the grant's own tier and `profile` is the grant's
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
-the grant lacks, or a grant trigger the request omits, is refused). `childScript` must equal the
-grant's the same way, with no downgrade. It answers yes or no, and on a
+the grant lacks, or a grant trigger the request omits, is refused). The verifier also reads an
+optional `childScript` request field, which no dispatcher sends yet. It must equal the grant's
+the same way, with no downgrade, so for now a grant binding a child script is refused. It answers
+yes or no, and on a
 yes says it compared the run claims (`runClaimsChecked`), so the dispatcher puts them on the task's
 credential only past a verifier that checked them; the dispatcher never reads a tier, a trigger or a
 claim out of the grant. One yes comes without `runClaimsChecked`: a request carrying no run claims
