@@ -22,7 +22,10 @@ _ARG_ALLOWED = re.compile(r"^ARG GO_LICENSES_ALLOWED=(\S+)\s*$", re.MULTILINE)
 _INSTALL = "go install github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
 _ANY_INSTALL = re.compile(r"github\.com/google/go-licenses/v2@\S+")
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
-_GO_BUILDER = "FROM ${GOLANG_IMAGE}"
+#: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
+_GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
+#: The images built from a2a/ today, each of which the glob must find.
+_KNOWN_A2A_IMAGES = ("authcallout", "console", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "verifier", "web-console")
 #: Built from the repository root, so it runs hack/licenses/notices.sh instead.
 _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 #: Copies of the root LICENSE that a build context without the root needs.
@@ -36,7 +39,7 @@ def _module_context_dockerfiles() -> list[str]:
     found = []
     for path in sorted((REPO_ROOT / "a2a").glob("Dockerfile.*")):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        if rel in _ROOT_CONTEXT or not path.is_file() or _GO_BUILDER not in path.read_text():
+        if rel in _ROOT_CONTEXT or not path.is_file() or not _GO_BUILDER.search(path.read_text()):
             continue
         found.append(rel)
     return found + list(_OTHER_MODULE_CONTEXT)
@@ -57,7 +60,7 @@ def _allowed() -> str:
 class LicenseNoticesTest(unittest.TestCase):
     def test_the_glob_finds_the_images_built_from_a2a(self):
         found = _module_context_dockerfiles()
-        for name in ("gateway", "console", "hermes-bridge"):
+        for name in _KNOWN_A2A_IMAGES:
             self.assertIn(f"a2a/Dockerfile.{name}", found)
         self.assertNotIn("a2a/Dockerfile.persona-cluster", found)
 
