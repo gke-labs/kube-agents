@@ -656,7 +656,8 @@ collect_credential_proxy_evidence() {
 # kubectl's exit status and nothing else, and a read that timed out stops the
 # job's later reads (the unreachable marker in CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE,
 # when the caller sets it). No file, an unparsable one, or `collected: false`
-# means no corroboration. The file is replaced atomically (os.replace swaps a
+# means no corroboration. Each extract prints one summary line (counts only) for
+# the repetition's log, so a run's artifacts show it ran. The file is replaced atomically (os.replace swaps a
 # link at its name rather than writing through it). Never fails the caller.
 extract_rep_forge_rate_limits() {
   local run_dir="$1" start_ms="$2" end_ms="$3"
@@ -734,6 +735,8 @@ with open(out + ".tmp", "x", encoding="utf-8") as handle:
     json.dump(record, handle, indent=2)
     handle.write("\n")
 os.replace(out + ".tmp", out)
+print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s" % (
+    str(record["collected"]).lower(), len(record.get("refusals", [])), str(record.get("covered", False)).lower()))
 ' "${logs}" "${out}" "${start_ms}" "${end_ms}" "${status}" \
     "${CREDENTIAL_PROXY_RATE_LIMIT_MARKER}" "${CREDENTIAL_PROXY_RATE_LIMIT_MAX}" \
     "${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \

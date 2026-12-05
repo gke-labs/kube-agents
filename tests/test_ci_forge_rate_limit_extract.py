@@ -108,6 +108,14 @@ class ExtractTest(unittest.TestCase):
         self.assertFalse(record["truncated"])
         self.assertFalse(record["log_truncated"])
 
+    def test_each_extract_says_in_one_line_that_it_ran_and_nothing_more(self):
+        proc = self._run([_EARLY, _refusal("2026-12-04T20:37:10.000Z", detail="SENTINEL-DETAIL")])
+        self.assertEqual(proc.stdout.splitlines()[0],
+                         "credential-proxy rate-limit extract: collected=true refusals=1 covered=true")
+        self.assertNotIn("SENTINEL-DETAIL", proc.stdout)
+        proc = self._run([], exit_code=1)
+        self.assertIn("collected=false refusals=0 covered=false", proc.stdout)
+
     def test_every_helper_mint_counts_and_names_its_action(self):
         self._run([_refusal("2026-12-04T20:37:10.000Z", action="write credential mint"),
                    _refusal("2026-12-04T20:37:11.000Z", action="read-only credential mint")])
