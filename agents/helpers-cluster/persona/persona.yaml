@@ -1,0 +1,20 @@
+apiVersion: persona.kube-agents.x-k8s.io/v1alpha1
+name: helpers-cluster
+description: >-
+  Runner for the install's deterministic helper scripts that read one target
+  cluster: each task runs one script the helpers-cluster AgentProfile
+  allowlists in spec.scripts, with no model turn. Grants no tools and has no
+  skills.
+# The cluster target every task on this profile carries (#5622): the gateway
+# confines the task's credential to it, and the script reads it as
+# KA_PARAM_PROJECT, KA_PARAM_CLUSTER and KA_PARAM_LOCATION.
+parameters:
+  - name: project
+    description: The GCP project of the target cluster.
+    required: true
+  - name: cluster
+    description: The target cluster's name.
+    required: true
+  - name: location
+    description: The target cluster's zone or region.
+    required: true
