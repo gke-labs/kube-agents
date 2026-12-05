@@ -469,7 +469,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-any-stream",
         "agents/platform/scripts/credential_proxy.py",
-        ("            or stream != audit_id\n",
+        ("        or stream != audit_id\n",
          ""),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "let any builtin schedule's grant write any audit's baseline, since every "
@@ -479,8 +479,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-no-trigger",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if trigger is None:\n            return RULE_REPORT_NO_TRIGGER\n",
-         "        if False:\n            return RULE_REPORT_NO_TRIGGER\n"),
+        ("    if trigger is None:\n        return RULE_REPORT_NO_TRIGGER\n",
+         "    if False:\n        return RULE_REPORT_NO_TRIGGER\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "let a fleet-audit task with no trigger write the store, so a chat-started "
         "run keeps its report too -- a task anyone can start then rewrites the "
@@ -489,8 +489,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-any-origin",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
-         "        if False:\n"),
+        ("    if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
+         "    if False:\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "leave the origin to the verifier, which admits only builtin today -- "
         "until user schedules land and a user's schedule named like a builtin "
@@ -501,10 +501,12 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    return isinstance(profile, str) and bool(profile) and profile in allowlist\n",
          "    return isinstance(profile, str) and bool(profile)\n"),
-        "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
-        "let every profile's task use the store, since only fleet-audit tasks "
-        "carry a schedule trigger -- any profile a schedule names then writes "
-        "and reads the fleet's audit memory",
+        # A write asks for the stream's own trigger whatever the profile
+        # (#5622), so the allowlist decides reads: every stream, and the list.
+        "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
+        "let every profile's task read the store, since a scheduled task reads "
+        "its own stream anyway -- any profile's task then reads every audit's "
+        "findings and the list of every stream",
     ),
     Mutation(
         "A3-report-write-any-key",
@@ -549,8 +551,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not _report_profile_permitted(profile, allowlist):\n            return RULE_REPORT_PROFILE\n        return None\n",
-         "        if False:\n            return RULE_REPORT_PROFILE\n        return None\n"),
+        ("    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_OWN_STREAM\n",
+         "    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_ALL\n"),
         "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
@@ -558,12 +560,94 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-trigger-any-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("            or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
          ""),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "trust the stream alone, since the verifier pins the name -- until a "
         "verifier change lets a collector trigger carry a stream and write an "
         "audit's baseline",
+    ),
+    # #5622: a profile outside the reports allowlist reaches only its own
+    # schedule's stream.
+    Mutation(
+        "A3-report-own-stream-read-any-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    rule = report_schedule_stream_refusal(trigger, audit_id)\n    if rule is not None:\n        return rule\n    if install_key is None",
+         "    if install_key is None"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "skip the trigger check on reads, since reads change nothing -- every "
+        "helpers run then reads every audit's findings",
+    ),
+    Mutation(
+        "A3-report-own-stream-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if route is None or route == REPORT_ROUTE_LIST:\n        return RULE_REPORT_OWN_STREAM_ROUTE\n",
+         ""),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "let a scheduled task list the streams, since a stream name is no "
+        "finding -- the list names every audit the install runs",
+    ),
+    Mutation(
+        "A3-report-own-stream-read-any-key",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if key != _report_install_key(install_key()):\n        return RULE_REPORT_REPOSITORY_KEY\n    return None\n",
+         "    return None\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "read the stream under any key, since the stream is the task's own -- "
+        "another repository's runs then read as this one's",
+    ),
+    Mutation(
+        "A3-report-own-stream-no-trigger-read",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None:\n        return RULE_REPORT_PROFILE\n    if route is None",
+         "    if trigger is None:\n        return None\n    if route is None"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "admit a profile task with no trigger to read, as the allowlist does -- "
+        "any chat-started task on any profile then reads every audit",
+    ),
+    Mutation(
+        "A3-report-own-stream-no-trigger-write",
+        "agents/platform/scripts/credential_proxy.py",
+        (" or (reach == REPORT_REACH_OWN_STREAM and trigger is None)", ""),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "drop the profile check on writes, since the trigger check follows -- "
+        "the refusal then names a missing trigger, not the profile",
+    ),
+    Mutation(
+        "A3-report-own-stream-allowlist-narrowed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if _report_profile_permitted(profile, allowlist):\n        return REPORT_REACH_ALL\n    if allowlist",
+         "    if allowlist"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "hold every profile to its own stream, the allowlist included -- "
+        "fleet-audit's report_status then loses the cross-stream reads it runs on",
+    ),
+    Mutation(
+        "A3-report-own-stream-empty-allowlist-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if isinstance(profile, str) and profile:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "admit the own-stream rule with the allowlist unset too, since it asks "
+        "no allowlist -- an install that left the store off gains it on upgrade",
+    ),
+    Mutation(
+        "A3-report-own-stream-any-profile-shape",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if allowlist:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "take any profile claim outside the allowlist as a profile, since the "
+        "verifier checks its shape -- until a verifier change passes a list",
+    ),
+    Mutation(
+        "A3-report-own-stream-handler-no-trigger",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                    getattr(task, \"trigger\", None) if task is not None else None,\n                    segments[3] if len(segments) > 3 else None,\n",
+         "                    None,\n                    segments[3] if len(segments) > 3 else None,\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "leave the trigger out of the read call, as before -- helpers runs then "
+        "can't read the records they write",
     ),
     Mutation(
         "A3-report-route-shape-gate",
@@ -905,6 +989,33 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-strip-reads-one-letter-case",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
+         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "compare a query key in the letter case of the caller, so `KEY=` "
+        "reaches the upstream beside the broker's credential",
+    ),
+    Mutation(
+        "A3-relay-strip-splits-at-the-ampersand-only",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
+         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "read one key in each `&` pair, so a credential key behind a `;` "
+        "stays in the query that the relay forwards",
+    ),
+    Mutation(
+        "A3-relay-handler-forwards-the-callers-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        query = strip_credential_query_keys(parts.query)\n',
+         '        query = parts.query\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "forward the query as the caller wrote it and keep the strip itself, "
+        "so each test of the function stays green while no key is removed",
     ),
     Mutation(
         "A3-profile-relay-skips-the-excluded-or-held-target",

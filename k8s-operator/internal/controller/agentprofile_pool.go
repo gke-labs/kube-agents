@@ -51,8 +51,8 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
-	// profileWorkerUID is the worker image's user (a2a-worker, the node base image's
-	// node user), and its FSGroup.
+	// profileWorkerUID is the worker image's user (a2a-worker, the node user
+	// a2a/Dockerfile.worker creates), and its FSGroup.
 	profileWorkerUID = 1000
 	// profileWorkerStatusPort is lib.ProfileWorkerStatusPort: /readyz and
 	// /healthz, pod-local.
