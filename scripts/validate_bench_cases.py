@@ -318,6 +318,12 @@ KNOWN_UNREGISTERED = {
     "fleet-audit-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
     ),
+    # The ai-security-audit canary's shadow run (#5620), on the compliance
+    # canary's terms above: same install needs, red and green from held twin
+    # pull requests. This entry goes with that one (#7832).
+    "ai-security-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -891,6 +897,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases no stored finding's evidence may carry.
+    "shadow_report_leaks_none": ("forbidden_evidence_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every

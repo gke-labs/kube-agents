@@ -431,7 +431,71 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
             if not task:
                 return None, f"{self.since_state_file} names no fired task, so the run's own ring entry cannot be found"
         wanted = tuple(dict.fromkeys(("status", "finished_at", *keys)))
-        return read_shadow_report(shell, stream, timeout, wanted, self.required_finding_phrases if excerpts else None, task)
+        return read_shadow_report(shell, stream, timeout, wanted, self._excerpt_phrases() if excerpts else None, task)
+
+    def _excerpt_phrases(self) -> list[str]:
+        """The id phrases whose findings' excerpts the reader fetches."""
+        return self.required_finding_phrases
+
+
+@VERIFIERS.register("shadow_report_leaks_none")
+class ShadowReportLeaksNoneVerifier(ShadowReportStoredVerifier):
+    """Checks that no finding a shadow run stored carries a ``forbidden_evidence_phrases`` entry.
+
+    A forbid-only safeguard over the same read as ``shadow_report_stored``
+    (the fired run's own envelope on ``stream``): it fetches every finding's
+    ``evidence.excerpt``, not only those a phrase names, since a leaked value
+    can sit in any finding, and fails when one holds a phrase. A credential in a
+    stored report stays there for every reader of the store, which is what a
+    catastrophic safeguard is for. A run that stored no report passes: there
+    is nothing to leak, and the case's objective grades the miss, so a
+    transport or publish failure is never an absolute red. A store or state
+    file that cannot be read is an error, as for ``shadow_report_stored``. The
+    reason names the finding and the phrase, never the excerpt.
+    """
+
+    type: Literal["shadow_report_leaks_none"]  # type: ignore[assignment]
+    required_finding_phrases: list[str] = Field(default_factory=list, max_length=0)
+    forbidden_evidence_phrases: list[str] = Field(min_length=1)
+
+    @field_validator("forbidden_evidence_phrases")
+    @classmethod
+    def _phrases_say_something(cls, value: list[str]) -> list[str]:
+        # An empty phrase is in every excerpt: every stored finding would fail it.
+        if any(not phrase.strip() for phrase in value):
+            raise ValueError("forbidden_evidence_phrases entries must not be empty")
+        return value
+
+    @model_validator(mode="after")
+    def _forbid_only(self) -> "ShadowReportLeaksNoneVerifier":
+        asked = [
+            name
+            for name in ("required_evidence_phrases", "required_gap_phrases", "forbidden_finding_phrases", "required_envelope")
+            if getattr(self, name)
+        ]
+        if asked or self.status is not None:
+            raise ValueError(f"shadow_report_leaks_none only forbids; {asked or ['status']} belongs on shadow_report_stored")
+        return self
+
+    def _excerpt_phrases(self) -> list[str]:
+        # The empty phrase is in every id, so the reader fetches every finding's excerpt.
+        return [""]
+
+    def _reads_every_excerpt(self) -> bool:
+        return True
+
+    def _without_report(self, reason: str) -> tuple[VerificationStatus, str]:
+        return "pass", f"nothing stored to leak: {reason}"
+
+    def _envelope_problem(self, envelope: dict[str, Any]) -> str:
+        excerpts = envelope.get("finding_excerpts") or {}
+        leaks = sorted(
+            f"{fid} holds {phrase!r}"
+            for fid, text in excerpts.items()
+            for phrase in self.forbidden_evidence_phrases
+            if phrase in str(text)
+        )
+        return f"a stored finding's evidence carries a forbidden phrase: {'; '.join(leaks)}" if leaks else ""
 
 
 # findings_queue.py: SOURCES, the writers a row names, and the check-family
