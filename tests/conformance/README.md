@@ -331,6 +331,9 @@ invariant lives; the table says which is which:
 | `::ffff:0.0.0.0/96` normalises to `0.0.0.0/0`              | Go: `TestAControlPlaneCIDRCannotBeTheWholeInternet`, `TestExtraRulesCannotReopenTheMetadataServer`. Python asserts the premise and the wiring — it cannot call the guard. |
 | the checker joins a shell string, the executor runs a list | `test_D15_quoting_does_not_change_the_denylist_verdict` (**KV**, new)                                                                                                     |
 | a refused flag must be refused in any position             | `test_D15_a_refused_flag_is_refused_wherever_it_appears`                                                                                                                  |
+| `--cache_dir` is `--cache-dir` to kubectl                  | `test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag`                                                                                                            |
+| `cluster-info --output=json dump` runs `dump`              | `test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand`                                                                                                    |
+| `cluster-info "" dump` runs `dump`                         | `test_D15_an_empty_argument_is_not_a_verb_word`                                                                                                                           |
 | `argv[0]` means the same thing to both layers              | `test_D15_the_two_layers_agree_on_the_governed_tool`                                                                                                                      |
 | a help flag means the same thing to both layers            | `test_D15_the_two_layers_agree_on_a_help_flag`                                                                                                                            |
 
@@ -341,6 +344,12 @@ no fifth; it is evidence the shape recurs. Where we can, delegate to the thing
 that enforces rather than parsing — the split broker verifying its caller with
 a TokenReview instead of comparing a secret is the model. Where we must parse,
 refuse the ambiguous form rather than normalising it.
+
+One differential is read both ways and not refused outright: kubectl reads an
+underscore in a long flag name as a hyphen, and refusing every underscore
+spelling would refuse spellings of allowed flags that kubectl accepts. The
+policy judges kubectl's reading and the argument vector as written, and a
+refusal of either refuses the command, so no reading is trusted alone.
 
 ## Mutation results
 

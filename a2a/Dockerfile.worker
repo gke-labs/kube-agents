@@ -30,6 +30,10 @@ FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS build
 # fetches a newer one instead of failing the build (#1138).
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# go-licenses at the version hack/licenses/go.mod pins, built ahead of the
+# module so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 COPY a2a/go.mod a2a/go.sum ./
 RUN go mod download
 COPY a2a/ .
@@ -46,6 +50,13 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
+# The license and NOTICE of each Go module in the two binaries, and this
+# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /out/licenses ./cmd/worker-adapter ./cmd/core-agent-harness
 
 # --- runtime ---
 FROM ${NODE_IMAGE}:${NODE_VERSION}
@@ -294,6 +305,14 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
+# Licenses for what the image ships: the Go binaries' (from the build stage),
+# then where kubectl's, the Debian packages' and the npm packages' are.
+COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
+RUN printf '%s\n' \
+      "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
+      "Debian packages: /usr/share/doc/<package>/copyright." \
+      "npm packages: the license files in each package under /usr/local/lib/node_modules." \
+      >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the stock node user (UID 1000, matching the spawner's
 # runAsUser); the harness keeps its state under a writable HOME.

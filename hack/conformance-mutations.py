@@ -2380,7 +2380,7 @@ Mutation(
         "C2-unknown-flag-fail-open",
         "agents/platform/scripts/command_policy.py",
         ("            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
-         "                return None, name\n",
+         "                return None, name, index\n",
          "            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
          "                index += 1\n                continue\n"),
         "test_C2_an_unparseable_argv_is_refused",
@@ -2979,6 +2979,85 @@ Mutation(
         "flag precedes the verb. cobra does not agree: the post-verb spelling "
         "falls through to the identity check and earns a different rule id, so "
         "the verdict now depends on where the flag sits",
+    ),
+    Mutation(
+        "D15-flag-names-read-as-written",
+        "agents/platform/scripts/command_policy.py",
+        ("        canonical = kubectl_canonical_flag_names(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n",
+         "        canonical = list(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "match each flag name as the caller wrote it, since the tables hold "
+        "kubectl's own names. kubectl reads `_` in a name as `-`, so "
+        "`--cache_dir=/x` names no refused flag and runs as `--cache-dir=/x`",
+    ),
+    Mutation(
+        "D15-flag-names-read-kubectls-way-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("        if decision.allowed and canonical != argv:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n",
+         "        if False:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "judge kubectl's reading alone, as the simpler rule. An argv that was "
+        "refused as written, for a flag ahead of the verb that the walk could "
+        "not size, is then allowed: a fix for one spelling that loosens another",
+    ),
+    Mutation(
+        "D15-refused-subcommand-read-from-the-walk-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in ():\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "take the refused pair from the verb walk alone, as the allowlist "
+        "does. The walk stops at a flag it cannot size, cobra does not: "
+        "`cluster-info --output=json dump` reads as the bare, allowed "
+        "`cluster-info` and runs `dump`",
+    ),
+    Mutation(
+        "D15-refused-subcommand-any-later-word",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in argv[2:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "match the second word anywhere in the argv, the simpler rule. A "
+        "word the walk sized as a flag's value is then a subcommand: "
+        "`cluster-info -n dump`, a namespace, is refused, and a gate that "
+        "refuses reads is one that gets switched off",
+    ),
+    Mutation(
+        "D15-empty-argument-read-as-the-second-word",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found a bare word (the subcommand).\n",
+         "        # Found a bare word (the subcommand).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "take any token that is not a flag as the second word, an empty "
+        "string included, as the walk did. cobra drops an empty argument "
+        "when it looks for the subcommand, so `cluster-info '' dump` reads "
+        "as a bare `cluster-info` with a positional and runs `dump`",
+    ),
+    Mutation(
+        "D15-empty-argument-read-as-the-verb",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found the first bare word (the verb).\n",
+         "        if not token:\n"
+         "            index += 1\n"
+         "            continue\n"
+         "        # Found the first bare word (the verb).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "skip an empty argument ahead of the verb, as cobra does, where the "
+        "walk refuses it. The reading is then cobra's, but the argv a "
+        "confinement or a log line rebuilds from it is not the one that was "
+        "judged: refuse the ambiguous form, do not normalise it",
     ),
     Mutation(
         "D15-help-flag-read-by-name",

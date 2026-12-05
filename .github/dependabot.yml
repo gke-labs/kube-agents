@@ -36,6 +36,7 @@ updates:
     directories:
       - "/k8s-operator"
       - "/a2a"
+      - "/hack/licenses"
       - "/k8s-api-proxy"
       - "/kube-proxy"
     schedule:

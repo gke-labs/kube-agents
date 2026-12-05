@@ -162,6 +162,15 @@ func teamsShortcutKey(conversation, messageID string) string {
 	return conversation + teamsShortcutKeySep + messageID
 }
 
+// teamsShortcutValueOf reads a message action's invoke value: the one
+// decoding of a click, for the turn it becomes (classifyShortcut) and for the
+// notice to a clicker in a chat the bot is not in (noticeBotNotInChat).
+func teamsShortcutValueOf(value json.RawMessage) (teamsShortcutValue, error) {
+	var v teamsShortcutValue
+	err := json.Unmarshal(value, &v)
+	return v, err
+}
+
 // classifyShortcut turns a message action's invoke into a turn, or names
 // why it is not one. The checks every activity passes (conversation, service
 // URL, tenant, sender) are classify's and ran before this.
@@ -169,8 +178,8 @@ func (a *TeamsAdapter) classifyShortcut(act *teamsActivity, conversation, kind s
 	if act.Name != teamsInvokeFetchTask {
 		return InboundMessage{}, "an invoke this adapter does not serve (" + act.Name + ")"
 	}
-	var v teamsShortcutValue
-	if err := json.Unmarshal(act.Value, &v); err != nil {
+	v, err := teamsShortcutValueOf(act.Value)
+	if err != nil {
 		return InboundMessage{}, "unreadable message action value"
 	}
 	if v.CommandID != teamsShortcutCommandID {
