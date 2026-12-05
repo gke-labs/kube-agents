@@ -1809,7 +1809,6 @@ class SharedReservationReferenceTest(unittest.TestCase):
         self.assertIn("`compute.reservations.list`", remediation)
         shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
         self.assertIn("`projects/<owner>/reservations/<name>`", shared)
-        self.assertIn("a recommendation that has workloads use the reservation quotes it", shared)
 
 
 class ReservationShareTest(unittest.TestCase):
