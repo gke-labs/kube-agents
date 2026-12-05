@@ -363,6 +363,23 @@ readonly REPLAY_RECORD_JOB_TYPE="periodic"
 # What prepare_replay_lane_cache reports for a Deployment it could not read.
 readonly REPLAY_SHADOW_MODE_UNREADABLE="(unreadable)"
 readonly REPLAY_SHADOW_PULL_REFS=(PULL_NUMBER PULL_BASE_REF PULL_BASE_SHA PULL_PULL_SHA PULL_REFS)
+# EVAL_REPLAY_PROXY_FROM_BASE=true (default false) builds the proxy image from
+# PULL_BASE_SHA's tree instead of the checkout's, so a pull request cannot
+# change the code that decides key equality and what to serve
+# (examples/inference-replay/eval-design.md, "The proxy can't come from the
+# pull request"). Off, the build is what it was. It changes no mode: a
+# presubmit still stays in shadow (stage_replay_proxy_base).
+readonly REPLAY_PROXY_FROM_BASE_DEFAULT="false"
+# Where the base's files are extracted, under the repository root so the
+# Cloud Build upload carries them (cloudbuild-ci.yaml's replay-shadow-proxy
+# step builds from it), and every path hack/replay-proxy/Dockerfile copies.
+readonly REPLAY_PROXY_BASE_CONTEXT_DIR=".replay-proxy-base"
+# What the deploy log names when the base normalizer's version cannot be read.
+readonly REPLAY_PROXY_BASE_VERSION_UNREADABLE="unreadable"
+readonly REPLAY_PROXY_DOCKERFILE="hack/replay-proxy/Dockerfile"
+readonly REPLAY_PROXY_BASE_PATHS=(hack/replay-proxy agents/chat/defaults/plugins/common/redactor.py agents/platform/scripts/worker_transcript.py bench/kube_agents_bench/shell_words.py)
+# The clonerefs remote, fetched from when the base is not in the checkout.
+readonly REPLAY_PROXY_BASE_REMOTE="origin"
 # A bucket name of 3-63 characters (dotted names past 63 are not accepted),
 # and the shapes of the tags that become object paths.
 readonly REPLAY_SHADOW_BUCKET_RE='^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$'
@@ -982,6 +999,61 @@ replay_shadow_helm_args() {
     )
     ;;
   esac
+}
+
+# stage_replay_proxy_base <repo root>: under EVAL_REPLAY_PROXY_FROM_BASE=true,
+# extracts the files the proxy image copies from PULL_BASE_SHA into
+# <repo root>/REPLAY_PROXY_BASE_CONTEXT_DIR and sets
+# REPLAY_SHADOW_CONTEXT_SUBSTITUTION to the Cloud Build substitution that
+# builds from there. Empty otherwise, so the build is what it was. Without
+# PULL_BASE_SHA (a periodic) it is an error rather than a no-op: the switch
+# asks for a base the run does not have, and a job that sets it expecting a
+# pinned proxy must not get the checkout's in silence. A base the checkout
+# lacks (a shallow clone) is fetched from REPLAY_PROXY_BASE_REMOTE; one that
+# cannot be fetched is an error, never a fall-back to the checkout's tree.
+stage_replay_proxy_base() {
+  local repo="$1" sha out version
+  REPLAY_SHADOW_CONTEXT_SUBSTITUTION=""
+  case "${EVAL_REPLAY_PROXY_FROM_BASE:-${REPLAY_PROXY_FROM_BASE_DEFAULT}}" in
+  false) return 0 ;;
+  true) ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PROXY_FROM_BASE='${EVAL_REPLAY_PROXY_FROM_BASE}' must be true or false." >&2
+    return 1
+    ;;
+  esac
+  if [ "${REPLAY_SHADOW_ACTIVE:-false}" != "true" ]; then
+    echo "Replay proxy from base: no proxy is built on this run; EVAL_REPLAY_PROXY_FROM_BASE=true has nothing to pin." >&2
+    return 0
+  fi
+  sha="${PULL_BASE_SHA:-}"
+  if ! [[ "${sha}" =~ ${REPLAY_COMMIT_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PROXY_FROM_BASE=true needs PULL_BASE_SHA, a full commit SHA; got '${sha}'. Unset the switch on a run with no base." >&2
+    return 1
+  fi
+  if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    local depth=()
+    [ "$(git -C "${repo}" rev-parse --is-shallow-repository 2>/dev/null)" != "true" ] || depth=(--depth=1)
+    git -C "${repo}" fetch --quiet --no-tags ${depth[@]+"${depth[@]}"} "${REPLAY_PROXY_BASE_REMOTE}" "${sha}" || true
+    if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+      echo "ERROR: PULL_BASE_SHA=${sha} is not in this checkout and could not be fetched from ${REPLAY_PROXY_BASE_REMOTE}; the proxy is not built from the change under test instead." >&2
+      return 1
+    fi
+  fi
+  out="${repo}/${REPLAY_PROXY_BASE_CONTEXT_DIR}"
+  rm -rf "${out:?}"
+  mkdir -p "${out}"
+  if ! git -C "${repo}" archive "${sha}" "${REPLAY_PROXY_BASE_PATHS[@]}" | tar -x -C "${out}" \
+    || [ ! -f "${out}/${REPLAY_PROXY_DOCKERFILE}" ]; then
+    echo "ERROR: could not extract the replay proxy's files at PULL_BASE_SHA=${sha} into ${out}." >&2
+    return 1
+  fi
+  # The version the base's normalizer keys with, read from its own constant.
+  version="$(python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import normalizer; print(normalizer.NORMALIZER_VERSION)' \
+    "${out}/hack/replay-proxy" 2>/dev/null)" || version="${REPLAY_PROXY_BASE_VERSION_UNREADABLE}"
+  echo "Replay proxy from base: building from PULL_BASE_SHA=${sha} (hack/replay-proxy tree $(git -C "${repo}" rev-parse "${sha}:hack/replay-proxy"), NORMALIZER_VERSION ${version})"
+  # shellcheck disable=SC2034 # read by hack/ci-deploy.sh, which sources this file
+  REPLAY_SHADOW_CONTEXT_SUBSTITUTION=",_REPLAY_SHADOW_PROXY_CONTEXT=${REPLAY_PROXY_BASE_CONTEXT_DIR}"
 }
 
 # The chart value that turns on per-request eval run tags
