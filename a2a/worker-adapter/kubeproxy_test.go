@@ -812,10 +812,10 @@ func TestATasksHarnessIsPointedAtTheLoopback(t *testing.T) {
 // task with no cluster: the placeholder context the harness was given.
 const kubeTestBarePath = "/clusters/" + kubeProxyNoTargetContext + "/api?timeout=32s"
 
-// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, and
-// one whose target can't be addressed, each get their own message on the
-// placeholder context's path, on any other cluster's path and on a bent
-// one, with nothing sent upstream. So does a pod running no task. A task
+// TestABareKubectlInATaskWithNoClusterIsToldWhy: a task with no target, one
+// whose target names a project alone, and one whose target can't be
+// addressed, each get their own message on the placeholder context's path,
+// on any other cluster's path and on a bent one, with nothing sent upstream. So does a pod running no task. A task
 // that has a target is refused the placeholder like any cluster but its own,
 // and a bent path under it is still a 404.
 func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
@@ -841,12 +841,21 @@ func TestABareKubectlInATaskWithNoClusterIsToldWhy(t *testing.T) {
 	for _, tc := range []struct{ when, credential, message string }{
 		{"a task given no cluster", "", kubeProxyNoClusterMessage},
 		{"a report task", reportCredential(), kubeProxyNoClusterMessage},
+		{"a task reading a project", sharedFixtureToken(t, "a project target"), kubeProxyProjectTargetMessage},
+		// Shapes the verifiers refuse are not project targets.
+		{"a project target with an empty location and cluster", sharedFixtureToken(t, "a project target with an empty location and cluster"), kubeProxyUnaddressedMessage},
+		{"a project target with a null location", sharedFixtureToken(t, "a project target with a null location"), kubeProxyUnaddressedMessage},
 		{"a task whose cluster can't be addressed", claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"alpha"}}}`), kubeProxyUnaddressedMessage},
 		{"a task with a misshapen credential", "not a credential", kubeProxyUnaddressedMessage},
 	} {
+		logged := len(f.logs.String())
 		target, end := f.p.BeginTask("task-none", tc.credential)
 		if target != "" {
 			t.Errorf("%s: held to %q, want no context", tc.when, target)
+		}
+		// A credential with nothing wrong in it is not logged.
+		if warned := strings.Contains(f.logs.String()[logged:], "level=WARN"); warned != (tc.message == kubeProxyUnaddressedMessage) {
+			t.Errorf("%s: warned %v; want a warning only for a credential this path can't address", tc.when, warned)
 		}
 		for _, path := range paths {
 			expect(tc.when, http.StatusForbidden, tc.message, path)
@@ -894,6 +903,10 @@ func TestTheTargetContextComesFromTheCredentialsClaims(t *testing.T) {
 		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":"a\nb"}}}`):          {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"","location":"us-central1","cluster":"alpha"}}}`):             {"", true},
 		claimsCredential(`{"nats":{"target":{"project":"example.com:proj","location":"us-central1","cluster":"a"}}}`): {"", true},
+		// A target that names a project alone (#6667) addresses no cluster.
+		claimsCredential(`{"nats":{"target":{"project":"proj"}}}`):                                       {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"","cluster":""}}}`):            {"", true},
+		claimsCredential(`{"nats":{"target":{"project":"proj","location":"us-central1","cluster":""}}}`): {"", true},
 	} {
 		if context, targeted := taskTargetContext(credential); context != want.context || targeted != want.targeted {
 			t.Errorf("taskTargetContext(%q) = %q, %v; want %q, %v", credential, context, targeted, want.context, want.targeted)
