@@ -3344,6 +3344,34 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                     self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
 
+    def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body (role check, report-credential gate,
+        # 404 in do_POST, or 501 in _serve_audit_report_write), it must wait to
+        # drain the framed body so the delayed body write does not land in an
+        # unread receive buffer at socket close and trigger a TCP RST (#8009).
+        body = b"{}"
+        for method, path in (
+            ("POST", "/v1/chat/events/ack"),
+            ("POST", "/v1/findings"),
+            ("PUT", "/v1/exec"),
+            ("PUT", f"{REPORT_STREAM}/runs/{RUN}"),
+        ):
+            for token in (CLAIMS_ONLY["token"], None):
+                with self.subTest(method=method, path=path, token=token is not None):
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    self.addCleanup(connection.close)
+                    connection.putrequest(method, path)
+                    connection.putheader("Content-Type", "application/json")
+                    connection.putheader("Content-Length", str(len(body)))
+                    if token is not None:
+                        connection.putheader(credential_proxy.TASK_CREDENTIAL_HEADER, token)
+                    connection.endheaders()
+                    connection.send(body)
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertIn(response.status, (403, 404, 501, 503))
+
 
 class ReportCredentialRoutesTest(unittest.TestCase):
     """REPORT_CREDENTIAL_ROUTES, pinned: an entry added or widened fails here."""

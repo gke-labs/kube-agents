@@ -18453,6 +18453,8 @@ class KeepAliveTest(_CredentialedUnixServer):
         cases = {
             "401 unknown token": ("POST", "/v1/exec", "not-a-token", body),
             "403 wrong role": ("POST", "/v1/exec", self.WATCHER, body),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL, body),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL, body),
             "413 over the cap": ("POST", "/v1/exec", self.SHELL, b"x" * (self.MAX_REQUEST_BYTES + 1)),
             "200 GET carrying a body": ("GET", "/healthz", None, body),
         }
@@ -18464,6 +18466,32 @@ class KeepAliveTest(_CredentialedUnixServer):
                 self.assertEqual(int(label.split()[0]), status)
                 self.assertEqual("close", headers.get("connection", "").lower(), headers)
                 self.assertTrue(self.closed_by_server(sock), f"{label}: the connection stayed open")
+
+    def test_a_framed_unread_body_within_the_cap_is_drained_before_closing(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body, closing with the delayed body still
+        # in the receive buffer triggers a TCP reset unless the handler drains
+        # the framed body first.
+        body = b'{"argv":["kubectl","get","pods"]}'
+        cases = {
+            "401 unknown token": ("POST", "/v1/exec", "not-a-token"),
+            "403 wrong role": ("POST", "/v1/exec", self.WATCHER),
+            "404 unknown route": ("POST", "/v1/findings", self.SHELL),
+            "501 unsupported method": ("PUT", "/v1/exec", self.SHELL),
+        }
+        for label, (method, path, token) in cases.items():
+            with self.subTest(label):
+                sock = self.connect()
+                head = [f"{method} {path} HTTP/1.1", "Host: broker", f"Content-Length: {len(body)}"]
+                if token:
+                    head.append(f"Authorization: Bearer {token}")
+                sock.sendall(("\r\n".join(head) + "\r\n\r\n").encode("ascii"))
+                time.sleep(_DRIP_INTERVAL_SECONDS)
+                sock.sendall(body)
+                status, headers, _ = self.response(sock)
+                self.assertEqual(int(label.split()[0]), status)
+                self.assertEqual("close", headers.get("connection", "").lower(), headers)
+                self.assertEqual(b"", sock.recv(1), f"{label}: server did not drain and close cleanly")
 
     def test_a_body_the_route_read_leaves_the_connection_open(self):
         # The same POST, admitted: the body is consumed, the answer is framed,
