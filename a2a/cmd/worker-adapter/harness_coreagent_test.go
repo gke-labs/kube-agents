@@ -229,11 +229,14 @@ func coreAgentInstructions(t *testing.T, cfg workeradapter.Config) []string {
 	return env.Instructions
 }
 
-// A core-agent session pod gets the same cluster-access line Claude Code
-// gets on its argv, in each turn's envelope: the view's line with the view
-// on, the no-cluster line without it, neither when an override leaves the
-// view's Bash out. Never the delegate line, with the delegate tool on or
-// off: core-agent has no delegate tool yet. A profile worker gets none.
+// A core-agent session pod gets its cluster-access line in each turn's
+// envelope: the view's line with the view on (an override that names Bash
+// keeps it), the no-cluster line without it, neither when an override leaves
+// the view's Bash out (the pod still holds the view's shims, so it isn't
+// told they're absent) or on an AgentProfile's pod, which reaches clusters
+// its own way. The delegate line isn't among them: it goes with the delegate
+// server, per turn (TestTheDelegateLineGoesWithTheDelegateTool). A profile
+// worker gets none.
 func TestACoreAgentSessionGetsItsClusterPromptInTheEnvelope(t *testing.T) {
 	t.Setenv("TASK_ID", "task-1")
 	t.Setenv("PROFILE", "chat")
@@ -248,16 +251,19 @@ func TestACoreAgentSessionGetsItsClusterPromptInTheEnvelope(t *testing.T) {
 	t.Cleanup(func() { activeHarness = was })
 
 	for _, tc := range []struct {
-		name, view, allowed, delegate string
-		want                          []string
+		name, view, allowed, delegate, executor string
+		want                                    []string
 	}{
-		{"cluster view", "true", "", "", []string{clusterViewPrompt}},
-		{"cluster view, delegate off", "true", "", "off", []string{clusterViewPrompt}},
-		{"no cluster view", "", "", "", []string{noClusterPrompt}},
-		{"no cluster view, delegate off", "", "", "off", []string{noClusterPrompt}},
-		{"view without Bash", "true", "Read,Glob", "", nil},
+		{"cluster view", "true", "", "", "", []string{clusterViewPrompt}},
+		{"cluster view, delegate off", "true", "", "off", "", []string{clusterViewPrompt}},
+		{"cluster view, an override naming Bash", "true", "Read Bash(kubectl:*)", "", "", []string{clusterViewPrompt}},
+		{"no cluster view", "", "", "", "", []string{noClusterPrompt}},
+		{"no cluster view, delegate off", "", "", "off", "", []string{noClusterPrompt}},
+		{"view without Bash", "true", "Read,Glob", "", "", nil},
+		{"an AgentProfile's pod", "", "", "", "true", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(lib.EnvProfileExecutor, tc.executor)
 			t.Setenv(lib.EnvClusterView, tc.view)
 			t.Setenv("A2A_ALLOWED_TOOLS", tc.allowed)
 			t.Setenv("A2A_DELEGATE_TOOL", tc.delegate)
@@ -276,6 +282,97 @@ func TestACoreAgentSessionGetsItsClusterPromptInTheEnvelope(t *testing.T) {
 				t.Errorf("profile worker instructions %q, want none", got)
 			}
 		})
+	}
+}
+
+// The delegate line goes with the delegate tool, as the turn's delegate
+// instructions beside its server, and not without it. A session with the
+// cluster view reads for itself, and that pulls an ask that also needs a
+// change toward reading first: the reads fan out to read delegations and the
+// change never reaches platform (#6859). So the line says to hand such an
+// ask over whole, in the turn it arrives, when platform is listed and the
+// person named no other agent, and rests that on the shorter path, not on a
+// wake turn being unable to delegate, which a later change makes false
+// (#6861); a fix only asked for as a proposal stays in the reply.
+func TestTheDelegateLineGoesWithTheDelegateTool(t *testing.T) {
+	t.Setenv("TASK_ID", "task-1")
+	t.Setenv("PROFILE", "chat")
+	t.Setenv("NATS_URL", "nats://localhost:4222")
+	t.Setenv(lib.EnvProfileWorker, "")
+	t.Setenv(lib.EnvProfileExecutor, "")
+	t.Setenv("A2A_HARNESS_CMD", "")
+	t.Setenv("A2A_ALLOWED_TOOLS", "")
+	t.Setenv(lib.EnvHarness, "core-agent")
+	t.Setenv(lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
+	t.Setenv(lib.EnvClusterView, "true")
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	keepActiveHarness(t)
+
+	t.Setenv(lib.EnvDelegateTool, "")
+	cfg, ok := configFromEnv(log)
+	if !ok {
+		t.Fatal("configFromEnv refused the core-agent session")
+	}
+	if cfg.DelegateMCP == nil || !slices.Equal(cfg.DelegateInstructions, []string{delegatePrompt}) {
+		t.Fatalf("with the tool on: server %+v, instructions %q; want the server and the delegate line", cfg.DelegateMCP, cfg.DelegateInstructions)
+	}
+	for _, want := range []string{
+		"wants a change made",
+		"opened as a pull request",
+		"`platform` is listed",
+		"hand the whole ask to `platform` in the turn it arrives",
+		"with the reads it depends on",
+		"unless they named another agent",
+		"only asked to propose is not a change",
+		// Read-only asks keep the view's latency win.
+		"answer yourself when you can",
+	} {
+		if !strings.Contains(delegatePrompt, want) {
+			t.Errorf("the delegate line lacks %q: %q", want, delegatePrompt)
+		}
+	}
+	for _, never := range []string{"can't delegate again", "cannot delegate again", "only one delegation"} {
+		if strings.Contains(strings.ToLower(delegatePrompt), never) {
+			t.Errorf("the delegate line rests the handoff on %q, which re-delegation on a wake makes false: %q", never, delegatePrompt)
+		}
+	}
+
+	// An A2A_ALLOWED_TOOLS override doesn't take the tool away: its own
+	// switch is the only one.
+	t.Setenv("A2A_ALLOWED_TOOLS", "Read,Grep")
+	if cfg, ok = configFromEnv(log); !ok || cfg.DelegateMCP == nil || cfg.DelegateInstructions == nil {
+		t.Errorf("with an allowlist override: ok %v, server %+v, instructions %q; want the tool still on", ok, cfg.DelegateMCP, cfg.DelegateInstructions)
+	}
+	t.Setenv("A2A_ALLOWED_TOOLS", "")
+
+	t.Setenv(lib.EnvDelegateTool, "off")
+	cfg, ok = configFromEnv(log)
+	if !ok {
+		t.Fatal("configFromEnv refused the core-agent session with the tool off")
+	}
+	if cfg.DelegateMCP != nil || cfg.DelegateInstructions != nil {
+		t.Errorf("with the tool off: server %+v, instructions %q; want neither", cfg.DelegateMCP, cfg.DelegateInstructions)
+	}
+	if got := coreAgentInstructions(t, cfg); !slices.Equal(got, []string{clusterViewPrompt}) {
+		t.Errorf("with the tool off the view's line went too: %q", got)
+	}
+}
+
+// A profile worker's base argv is the harness's fixed flags with the
+// profile's persona directory: no tool, MCP or settings flag, since the
+// persona's rendering supplies those for each task in the envelope, and a
+// second grant here would leave the harness to choose between two.
+func TestAProfileWorkersBaseArgvLeavesToolsToThePersona(t *testing.T) {
+	keepActiveHarness(t)
+	activeHarness = coreAgentBuilder{}
+	t.Setenv("A2A_HARNESS_CMD", "")
+	t.Setenv("A2A_HARNESS_PATH", "")
+	t.Setenv("A2A_HARNESS_EXTRA_ARGS", "")
+	t.Setenv("A2A_MODEL", "m")
+	t.Setenv(lib.EnvProfileWorker, "true")
+	want := []string{coreAgentHarnessPath, "--model", "m", "--persona-dir", coreAgentProfilePersonaDir, "--persona-required"}
+	if got := profileHarnessCommand(); !slices.Equal(got, want) {
+		t.Errorf("profile base argv %q, want %q", got, want)
 	}
 }
 

@@ -66,6 +66,30 @@ SLACK_API_BASE = "https://slack.com/api/"
 STATUS_PLACEHOLDER = "⏳ submitted…"
 STATUS_LINE_PATTERN = re.compile(r"\S+ \*[a-z-]+\*(?: — .*)?", re.DOTALL)
 STATUS_NOTE_PREFIX = "ℹ️ "
+# Block Kit types emitted only by the gateway's live progress message
+# (a2a/gateway/slack_chat.go slackChatPlan), never by a delivered result or
+# question.
+PROGRESS_BLOCK_TYPES = frozenset({"task_card", "plan"})
+# Action ID prefixes for non-choice buttons (external link buttons and board
+# row controls in a2a/gateway/slack_chat.go, slack_board.go, and gchat_board.go)
+# that must not turn a result post into a paused question.
+_NON_CHOICE_ACTION_PREFIXES = ("kage.link.", "kage_board.", "kage.board.")
+# Question-mark boundary immediately before an inline flattened choice list
+# ("Which one? • Option A • Option B"): ignores earlier prose bullets and
+# ignores any "?" appearing inside the choice labels themselves.
+_QUESTION_OPTION_BOUNDARY = re.compile(r"\?(?=[ \t]* • )")
+# Characters that may immediately precede an inner Slack *emphasis* opener
+# inside an outer bold lead (e.g. "*Note: *not* recommended.*" or
+# "*All pods (including *coredns*) are Running.*").
+_INNER_EM_BEFORE = frozenset(" \t([\"'\u2014\u2013")
+_BOLD_CLOSE_SENTENCE_END = frozenset(".!?")
+_BOLD_CLOSE_CLAUSE = frozenset(":\u2014\u2013")
+# The trailing attribution appended to a question post's fallback text
+# (deploy/docker/patches/slack_ux_moments.py QUESTION_CARD_NOTE).
+_QUESTION_CARD_SUFFIX = re.compile(r"\s*\(Question from card [^)]+\.\)\s*$")
+# Inline bullet separator used when a question's choice list is flattened onto
+# one line in Slack fallback text.
+_INLINE_OPTION_BULLET = " • "
 # The id a thread post stands under in a delivered section: Slack shows no
 # task id, so the post's own timestamp names it.
 POST_ID_PREFIX = "slack-"
@@ -204,20 +228,135 @@ def is_bot_message(msg: dict, bot_user: str) -> bool:
     return msg.get("user") == bot_user
 
 
+def _all_blocks(msg: dict) -> list[dict]:
+    """Every Block Kit block on msg: top-level blocks plus any attachment blocks."""
+    blocks: list[dict] = list(msg.get("blocks") or [])
+    for att in msg.get("attachments") or []:
+        if isinstance(att, dict):
+            blocks.extend(att.get("blocks") or [])
+    return [b for b in blocks if isinstance(b, dict)]
+
+
+def _is_choice_button(element: object) -> bool:
+    """Whether a Block Kit actions element is an interactive choice button
+    (excluding external URL link buttons and board action buttons)."""
+    if not isinstance(element, dict) or element.get("type") != "button":
+        return False
+    if element.get("url"):
+        return False
+    action_id = str(element.get("action_id") or "")
+    if action_id.startswith(_NON_CHOICE_ACTION_PREFIXES):
+        return False
+    return True
+
+
 def has_buttons(msg: dict) -> bool:
-    """Whether the message carries an actions block with a button: a question's choices."""
-    for block in msg.get("blocks") or []:
-        if block.get("type") == "actions" and any(e.get("type") == "button" for e in block.get("elements") or []):
+    """Whether the message carries an actions block with a choice button: a question's choices.
+
+    Checks both top-level ``blocks`` and sidebar ``attachments[*].blocks``,
+    since the gateway places a toned question's choice buttons inside its
+    colored sidebar attachment (``a2a/gateway/slack_chat.go``). Excludes
+    external URL link buttons and board row controls.
+    """
+    for block in _all_blocks(msg):
+        if block.get("type") == "actions" and any(_is_choice_button(e) for e in block.get("elements") or []):
             return True
     return False
 
 
 def is_progress(msg: dict) -> bool:
     """Whether a bot post is the gateway's progress rather than content: the
-    status line, its placeholder, or a status note."""
+    status line, its placeholder, a status note, or a Block Kit task_card/plan
+    progress message."""
+    if any(b.get("type") in PROGRESS_BLOCK_TYPES for b in _all_blocks(msg)):
+        return True
     text = msg.get("text", "").strip()
     return (text == STATUS_PLACEHOLDER or text.startswith(STATUS_NOTE_PREFIX)
             or STATUS_LINE_PATTERN.fullmatch(text) is not None)
+
+
+def _is_bold_close_after(line: str, pos: int) -> bool:
+    """Whether ``line[pos:]`` is a valid boundary after a closing Slack bold ``*``."""
+    if pos >= len(line):
+        return True
+    ch = line[pos]
+    if ch.isspace():
+        return True
+    if ch in _BOLD_CLOSE_SENTENCE_END and (pos + 1 >= len(line) or line[pos + 1].isspace()):
+        return True
+    if ch in _BOLD_CLOSE_CLAUSE and pos + 1 < len(line) and line[pos + 1].isspace():
+        return True
+    return False
+
+
+def _normalize_slack_bold_lead(text: str) -> str:
+    """Convert a leading Slack mrkdwn ``*bold*`` span on the first line to ``**bold**``.
+
+    Uses a single linear pass (O(n), zero regex backtracking) so pathological
+    unclosed ``*`` lines cannot stall the grader. Preserves single/double
+    backtick spans, inner ``*emphasis*`` pairs, and bare in-word/path ``*``.
+    """
+    first_line, sep, rest = text.partition("\n")
+    if len(first_line) < 3 or first_line[0] != "*" or first_line[1] in ("*", " ", "\t"):
+        return text
+    in_inner_em = False
+    i = 1
+    n = len(first_line)
+    while i < n:
+        if first_line.startswith("``", i):
+            end = first_line.find("``", i + 2)
+            if end >= 0:
+                i = end + 2
+                continue
+        elif first_line[i] == "`":
+            end = first_line.find("`", i + 1)
+            if end >= 0:
+                i = end + 1
+                continue
+        elif first_line[i] == "*":
+            prev_ch = first_line[i - 1]
+            next_ch = first_line[i + 1] if i + 1 < n else ""
+            if (
+                not in_inner_em
+                and prev_ch in _INNER_EM_BEFORE
+                and next_ch
+                and not next_ch.isspace()
+                and next_ch != "*"
+            ):
+                in_inner_em = True
+                i += 1
+                continue
+            if in_inner_em and not prev_ch.isspace():
+                in_inner_em = False
+                i += 1
+                continue
+            if not in_inner_em and i > 1 and not prev_ch.isspace() and _is_bold_close_after(first_line, i + 1):
+                return f"**{first_line[1:i]}**{first_line[i + 1:]}{sep}{rest}"
+        i += 1
+    return text
+
+
+def card_post_text(msg: dict) -> str:
+    """Normalize a delegated card's Slack fallback text back to the Markdown
+    shape the shared verifiers expect.
+
+    - Question posts (``has_buttons``): strip the trailing ``(Question from
+      card ...)`` fallback attribution and split inline `` • `` choice items
+      after the question mark onto their own bullet lines so the question
+      matches how Slack displays the choice buttons.
+    - Result posts: convert a leading Slack mrkdwn bold span (``*...*``) to
+      Markdown bold (``**...**``) so ``answer_first`` grades what Slack renders
+      as bold without loosening ``answer_first`` on Markdown transports.
+    """
+    text = str(msg.get("text") or "")
+    if has_buttons(msg):
+        text = _QUESTION_CARD_SUFFIX.sub("", text)
+        match = _QUESTION_OPTION_BOUNDARY.search(text)
+        if match is not None:
+            head, tail = text[: match.end()], text[match.end() :]
+            text = head + tail.replace(_INLINE_OPTION_BULLET, "\n• ")
+        return text
+    return _normalize_slack_bold_lead(text)
 
 
 def post_id(msg: dict) -> str:

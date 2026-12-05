@@ -195,8 +195,7 @@ def test_two_facts_one_of_which_carries_the_other_are_refused(fact1, fact2):
 
 def test_a_reply_that_errored_before_any_task_is_graded_as_it_stands():
     """A reply refused before anything was sent (a budget below the gateway's
-    floor, a non-numeric setting) is the run's own error, graded as it stands,
-    as the relayed directive grades its opening."""
+    floor, a non-numeric setting) is the run's own error, graded as it stands."""
 
     @dataclass
     class _Ended(_Fake):
@@ -245,7 +244,7 @@ def test_the_reply_notes_the_conversation_context(monkeypatch):
 
 def test_the_run_cleans_the_conversations_cards_whatever_its_outcome(monkeypatch):
     """The reply skips the delegation wait, so cards the session filed are
-    archived after the run, as the relayed directive does."""
+    archived after the run."""
     cleaned: list[str] = []
     monkeypatch.setenv("AGENT_TRANSPORT", harness.TRANSPORT_INJECT)
     monkeypatch.setattr(harness, "_write_eval_run", lambda record: None)
@@ -387,3 +386,64 @@ def test_an_answered_failure_that_is_not_a_standby_is_not_sent_again(monkeypatch
     with pytest.raises(planted_report.PlantUnavailable):
         t.plant_report("inject:c", "the report")
     assert posts == ["post"]
+
+
+# --- carries: the fact matcher (moved here from the retired relayed-report directive) ---
+
+
+def test_a_fact_matches_as_report_contains_would():
+    assert planted_report.carries("Pool **NP-Quartz-7** is\nfull", "np-quartz-7 is full")
+    assert not planted_report.carries("np-quartz-8", "np-quartz-7")
+    assert not planted_report.carries("anything", "  ")
+
+
+@pytest.mark.parametrize(
+    ("answer", "fact", "found"),
+    [
+        ("it was 42.", "42", True),
+        ("it was 420", "42", False),
+        ("it was 1420", "42", False),
+        ("np-quartz-70 is full", "np-quartz-7", False),
+        ("(np-quartz-7)", "np-quartz-7", True),
+        ("at **92%** of CPU", "92%", True),
+        ("at 92% of CPU", "2%", False),
+    ],
+)
+def test_a_fact_matches_as_a_whole_token(answer, fact, found):
+    assert planted_report.carries(answer, fact) is found
+
+
+@pytest.mark.parametrize(
+    ("answer", "fact", "want"),
+    [
+        ("The pool is gke_proj_np-7.", "gke_proj_np-7", True),
+        ("The pool is **gke_proj_np-7**.", "gke_proj_np-7", True),
+        ("The pool is `gke_proj_np-7`.", "gke_proj_np-7", True),
+        ("The pool is gkeprojnp-7.", "gke_proj_np-7", False),
+        ("The nodepool is full.", "node_pool", False),
+        ("The node_pool is full.", "nodepool", False),
+        ("The pool is gke_proj_np-7.", "np-7", False),
+        ("The pool is _np-7_.", "np-7", True),
+    ],
+)
+def test_an_underscore_inside_an_identifier_is_part_of_it(answer, fact, want):
+    assert planted_report.carries(answer, fact) is want
+
+
+# --- the inject door's access, which the retired relayed-report transport shared ---
+
+
+def test_an_unset_inject_token_makes_the_plant_unavailable(monkeypatch):
+    """Without AGENT_INJECT_TOKEN the door authenticates nothing: infrastructure, before any request."""
+    monkeypatch.delenv("AGENT_INJECT_TOKEN", raising=False)
+    monkeypatch.setattr(inject, "_request", lambda *a, **k: pytest.fail("posted without a token"))
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable, match="AGENT_INJECT_TOKEN is unset"):
+        t.plant_report("inject:c", "the report")
+
+
+def test_the_retired_relayed_report_directive_is_unknown():
+    """A case still opening with the retired directive is refused as a directive this harness does not know,
+    rather than sent to the agent as an ordinary ask."""
+    prompt = "[bench:reply-under-relayed-report]\nopening: Check node pool capacity on seeded-a."
+    assert harness._unknown_directive(prompt) == "[bench:reply-under-relayed-report]"
