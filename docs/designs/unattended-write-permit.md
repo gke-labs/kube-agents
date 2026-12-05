@@ -34,8 +34,8 @@ A run that a schedule starts never has the first: the trigger ingress passes a f
 scheduled audit cannot publish a fix proposal. This is the scheduled-audit part of blocker 12 of
 [`platform-as-profile-inventory.md`](platform-as-profile-inventory.md).
 
-One built-in schedule row ships, the compliance-audit canary (#5620), and it reaches no forge
-write path: its parent's credential is a report-only one the broker takes on the audit-report
+The built-in schedule rows that ship, the fleet-audit canaries (#5620), reach no forge
+write path: each parent's credential is a report-only one the broker takes on the audit-report
 routes alone, and its delegated children run at read with no permit. So no unattended profile run
 reaches a forge write path yet. The audits of today run through the agent's own role, which this design does not change.
 
@@ -168,17 +168,17 @@ gets today's report credential and no permit. Row 17 proposes the three steps wi
 A run that the inject door starts cannot show this permit: its requester is not a trigger, so it
 holds no trigger claim. The proof is a run that a built-in schedule starts.
 
-- The row. The one row that ships, the compliance-audit canary (#5620), is not a write row, and
+- The row. The rows that ship, the fleet-audit canaries (#5620), are not write rows, and
   neither is the run-now-only onboarding row (#5623) that the schedule design also names, so the
   proof needs a row of its own: row 18.
 - The lane. The proof needs one CI lane that sets `A2A_AGENT_SCHEDULES`. No CI, chart or bench
   file names that variable today. The lane opts in through the PlatformAgent override of its own
   install, with an entry that has only `writes`;
   no environment variable, chart default or build flag sets `writes`. The stack
-  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; no bench case uses
-  it yet.
+  `bench/tf/prebuilt/builtin-schedule-run-now` sets the run-now annotation; the fleet-audit
+  canary cases use it.
 - Before the proof. Four things are not there today, and the proof needs each: the row (the
-  table's one row, the canary, is not a write row); the fleet-audit profile on the lane's install (it is off by default);
+  table's rows, the fleet-audit canaries, are not write rows); the fleet-audit profile on the lane's install (it is off by default);
   the schedules switch on the lane; and `unattended` on the card of that install's cluster
   profile, because the child of a scheduled run needs it and the chart's default card lists only
   `read`.
