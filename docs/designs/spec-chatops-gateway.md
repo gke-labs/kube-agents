@@ -1456,7 +1456,8 @@ later. What the gateway builds now is the substrate those need:
 - **A DM-switch primitive.** The adapter interface includes `openDirect(requester)`, so
   a reply can be routed to the asker privately with a notice left in the room. The
   gateway ships the primitive; the classifier that decides to use it comes later. Until
-  then everything posts to the room it came from.
+  then everything posts to the room it came from, but for one Microsoft Teams notice, to a
+  person who clicks the message action in a chat the bot is not in (`noticeBotNotInChat`).
 
 One property worth stating because it falls out of the session model: a group session's
 context is labeled for the room. Everyone in the thread shares the pod, so anything the
@@ -3437,7 +3438,18 @@ turn and is told once per conversation, on a typed message or a choice press, in
 an object id, the refusal, the id and that an admin can add it to the allowed Teams users, as
 Slack's notice to another workspace's member does; with a Bot Framework id alone, the refusal
 and no id. A Stop, a rating and a board press are passed by in silence, and so is a message
-action's click, which the receiver has already answered. A read that fails, takes
+action's click, which the receiver has already answered. One click is told: where the read is
+refused because the bot is not in the conversation (the broker carries Bot Framework's
+`BotNotInConversationRoster` under `teams.code`), the adapter opens the clicker's personal chat
+(`OpenDirect`) and posts a one-line notice there, once per clicked message, quoting up to 100
+characters of the picked message as inert words and saying to add the bot or paste the message
+there (`noticeBotNotInChat`). What is remembered is the conversation, the clicker and the
+message's id, so a second click on the same message, or a redelivered one, adds no notice and a
+click on another message gets its own; a click that names no message is remembered by the
+conversation and the clicker alone. That memory holds 2048 entries and is emptied whole at the
+cap. Nothing caps the notices one clicker can draw: each distinct message they click costs one
+read, one open and one post, all to their own personal chat. No turn starts, and the notice names neither the tenant nor the install,
+since the clicker's tenant is unknown. Any other read that fails, takes
 over 5 seconds or carries no flag (a record that names no tenant, or an older broker, which
 refuses the read) refuses the sender with a warning in the log and no notice. Both answers are kept
 for five minutes per sender and conversation (2048 entries, the oldest evicted); a failed read is
@@ -3454,7 +3466,9 @@ tenant configured, so the adapter sends the member's id and nothing else. The ca
 global service URL, since no activity has named a regional one for the person. Microsoft documents
 a 403 for a person the app is not installed for. Like Slack's and Google Chat's, it does not
 consult `allowedUsers`: the list gates who the bot answers, not who the gateway may open a chat
-with. As on the other backends, the gateway ships the primitive and nothing calls it yet.
+with. The Teams adapter has one caller, `noticeBotNotInChat`, the notice to a message action's
+clicker in a chat the bot is not in; on the other backends the gateway ships the primitive and
+nothing calls it yet.
 
 A running task's line carries a Stop button on its card (`teams_press.go`): one Adaptive Card
 `Action.Submit` whose data names the task. Teams delivers its press as a message activity with no

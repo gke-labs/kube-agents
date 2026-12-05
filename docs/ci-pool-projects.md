@@ -615,6 +615,16 @@ GitLab CE presubmits ran on the deploy's default, Vertex AI, and now follow `gat
 which names `gemini` as of 2026-11-06, so they read the leased project's key (section 3)
 like the blocking lane.
 
+A job whose `MODEL_PROVIDER` is `openai_compatible` also names the model server in its
+environment: `EVAL_OPENAI_COMPATIBLE_API_BASE` (the base URL, required) and, by where the
+server is, `EVAL_OPENAI_COMPATIBLE_TARGET_PORT` or `EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS`
+(IPv4 CIDRs separated by commas);
+[Egress to the server](site/src/content/docs/concepts/inference-gateway.md#egress-to-the-server)
+says which the chart needs, if either. `hack/ci-deploy.sh` refuses a missing base URL and a
+malformed port or CIDR list before the image build, and passes the three to the chart's
+`litellm.openaiCompatible` values. So a switch to this provider takes more than a write to the
+Secret: the job's environment must name the server too.
+
 Switching a model is one write to the Secret by a project owner or editor, which GKE's
 audit log records; a job that starts after the write uses it. The pairs that must agree
 are kept equal by hand: `gate.*` with what the nightlies' record is built on, which is
