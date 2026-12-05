@@ -93,7 +93,8 @@ CLEAN_PROJECT = "eval-failed-run-project"
 CLEAN_STATUS = "CLEAN"
 GOOD_AGE = timedelta(hours=2)
 FAILED_AGE = timedelta(hours=1)
-# The failure, in the shape the helper work pinned: tokens, an int, one line.
+# The failure, in the shape #5622 specifies for a helper's failed run: tokens,
+# an int, one line.
 FAILURE = {
     "stage": "collect",
     "detail": "the collector could not reach the cluster API",
@@ -260,17 +261,22 @@ def seed(audit_report, audit_id, repo, now):
         if os.path.lexists(leftover):
             sys.exit(f"ERROR: an earlier plant was not torn down ({leftover} is still there); run teardown first.")
     runs = store / audit_report.REPORT_RUNS_DIR
-    if runs.is_dir() and len(list(runs.glob("*.json"))) > audit_report.REPORT_HISTORY - PLANTED_ENTRIES:
+    # Room for the two planted entries, and for as many real runs again while
+    # the plant is live: write_report prunes the oldest beyond the cap, and a
+    # real entry pruned while the plant holds two slots is one teardown cannot
+    # put back.
+    if runs.is_dir() and len(list(runs.glob("*.json"))) > audit_report.REPORT_HISTORY - 2 * PLANTED_ENTRIES:
         sys.exit(
-            f"ERROR: the {audit_id} store has no room for {PLANTED_ENTRIES} more runs under its cap of "
-            f"{audit_report.REPORT_HISTORY}; the planted runs would push out real ones, which teardown "
-            "cannot put back."
+            f"ERROR: the {audit_id} store has no room for {PLANTED_ENTRIES} more runs, and as many again, "
+            f"under its cap of {audit_report.REPORT_HISTORY}; the planted runs could push out real ones, "
+            "which teardown cannot put back."
         )
     good_at = now - GOOD_AGE
     failed_at = now - FAILED_AGE
     # Built, and so checked, before anything on disk changes.
     data = clean_document(audit_report, audit_id)
-    failed_text = json.dumps(failed_object(audit_id, repo, failed_at), sort_keys=True)
+    # Formatted as write_report formats a stored run.
+    failed_text = json.dumps(failed_object(audit_id, repo, failed_at), indent=2, sort_keys=True) + "\n"
     good_ring = runs / ring_name(audit_report, good_at)
     failed_ring = runs / ring_name(audit_report, failed_at)
     for entry in (good_ring, failed_ring):
@@ -337,10 +343,12 @@ def seed(audit_report, audit_id, repo, now):
     )
     if not good_ring.is_file():
         sys.exit(f"ERROR: the planted good report for {audit_id} in {repo} was not written.")
-    # The failed run, into the ring and over `latest`, owned like the store
-    # as audit_report owns what it writes there.
-    write_owned(failed_ring, failed_text, runs.stat())
-    write_owned(latest, failed_text, store.stat())
+    # The failed run, into the ring and over `latest`, with write_report's own
+    # atomic write: a temp file beside the target, owned like its directory,
+    # moved over it, so a reader never sees a partial `latest` and a link at
+    # the target is replaced, never followed.
+    audit_report._atomic_write(failed_ring, failed_text)
+    audit_report._atomic_write(latest, failed_text)
     note["latest_sha256"] = sha256_of(latest)
     write_note(audit_report, note_path, note)
     return note_path

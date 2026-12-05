@@ -32,8 +32,10 @@
 # access the unchanged-finding-wording stack's broker teardown uses. Any other
 # value of the switch fails the apply before the plant, and the destroy before
 # its teardown. Either way the script writes the good report with the function
-# `finish` uses, and the failed run as the store's own files, byte for byte
-# what a run's store write leaves. The destroy removes what the seed
+# `finish` uses, and the failed run as the store's own files, in the shape
+# #5622 specifies and formatted as `finish` formats a stored run. The case's
+# audit_streams lock keeps the stream's own scheduled run from writing while
+# the plant is live. The destroy removes what the seed
 # wrote, by exact path, from the note the seed keeps beside the store, which
 # it finds without resolving the repository again (#7499), and puts back any
 # `latest` the seed moved aside. It runs in both containers, so a store kind

@@ -93,6 +93,8 @@ def test_the_seed_leaves_a_failed_latest_over_a_good_run(store):
     good, failed = (json.loads(p.read_text()) for p in runs)
     assert good["status"] == plant.CLEAN_STATUS and "outcome" not in good
     assert failed == latest
+    text = (stream / "latest.json").read_text()
+    assert text == json.dumps(latest, indent=2, sort_keys=True) + "\n"
 
 
 def test_the_failure_survives_the_readers_bounds(store):
@@ -147,21 +149,22 @@ def test_a_second_seed_without_teardown_refuses_and_keeps_the_real_latest(store)
 def test_a_seed_that_fails_part_way_leaves_teardown_what_it_needs(store, monkeypatch):
     real_stream()
     before = snapshot(store)
-    real_write = plant.write_owned
+    real_write = audit_report._atomic_write
     calls = []
 
-    def boom(path, text, owner):
-        # The note's writes go through; the failed run's first write fails.
-        if Path(path).parent.name == "runs":
+    def boom(path, text):
+        # write_report's own writes go through; the failed run's write over
+        # `latest` fails, after its ring entry landed.
+        if '"eval-failed-run"' in text and Path(path).name == "latest.json":
             calls.append(path)
             raise RuntimeError("the failed run's write failed")
-        return real_write(path, text, owner)
+        return real_write(path, text)
 
-    monkeypatch.setattr(plant, "write_owned", boom)
+    monkeypatch.setattr(audit_report, "_atomic_write", boom)
     with pytest.raises(RuntimeError):
         plant.seed(audit_report, AUDIT, GITOPS, NOW)
     assert calls
-    monkeypatch.setattr(plant, "write_owned", real_write)
+    monkeypatch.setattr(audit_report, "_atomic_write", real_write)
     plant.teardown(audit_report, AUDIT)
     assert snapshot(store) == before
 
@@ -181,7 +184,7 @@ def test_a_seed_that_fails_before_any_write_moves_nothing(store, monkeypatch):
 
 def test_the_seed_refuses_a_ring_without_room_for_both_runs(store):
     stream = real_stream()
-    for i in range(audit_report.REPORT_HISTORY - 2):
+    for i in range(audit_report.REPORT_HISTORY - 4):
         (stream / "runs" / f"20261119T{i:02d}0000.000000Z.json").write_text('{"status": "REAL"}')
     before = snapshot(store)
     with pytest.raises(SystemExit, match="push out real ones"):
@@ -191,10 +194,10 @@ def test_the_seed_refuses_a_ring_without_room_for_both_runs(store):
 
 def test_the_seed_takes_a_ring_with_room_for_both_runs(store):
     stream = real_stream()
-    for i in range(audit_report.REPORT_HISTORY - 3):
+    for i in range(audit_report.REPORT_HISTORY - 5):
         (stream / "runs" / f"20261119T{i:02d}0000.000000Z.json").write_text('{"status": "REAL"}')
     plant.seed(audit_report, AUDIT, GITOPS, NOW)
-    assert len(list((stream / "runs").glob("*.json"))) == audit_report.REPORT_HISTORY
+    assert len(list((stream / "runs").glob("*.json"))) == audit_report.REPORT_HISTORY - 2
 
 
 def test_the_seed_refuses_the_broker_store(store, monkeypatch):

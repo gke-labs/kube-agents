@@ -18,7 +18,7 @@
 
 variable "host_cluster_name" {
   type        = string
-  description = "Name of the cluster the kube-agents install runs on; the plant is written from its shell sandbox."
+  description = "Name of the cluster the kube-agents install runs on; the plant is written from its shell sandbox, or from the gateway with the broker store."
 }
 
 variable "host_cluster_location" {
