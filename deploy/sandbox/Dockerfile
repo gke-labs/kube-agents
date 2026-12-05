@@ -59,8 +59,8 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # trixie split it out of util-linux. dnsutils is here alone: the agent image
 # dropped it, since the shell that might run dig or nslookup is this one.
 #
-# Left behind on purpose: apt-transport-https and gnupg exist in the agent
-# image only to add Google's apt repository in the credential-proxy stage, and
+# Left behind on purpose: apt-transport-https and gnupg are in the agent
+# image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is already in the python base.
 #

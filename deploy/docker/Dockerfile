@@ -486,8 +486,9 @@ assert adapter.TELEGRAM_AVAILABLE is False and adapter.check_telegram_requiremen
 # No dnsutils: nothing in this container runs dig, nslookup or host, and the
 # package brought bind9's libraries with it, liblmdb0 and libxml2 among them,
 # which no other package here needs. The model's shell, and the lookup tools it
-# may reach for, are in the sandbox image. `getent hosts <name>` resolves a
-# name here the way the agent's own processes do, search list included.
+# may reach for, are in the sandbox image. `getent ahosts <name>` lists the
+# addresses the agent's own processes get for a name, search list included.
+# The last RUN of `platform` fails if the programs or bind9's libraries are back.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-transport-https \
     ca-certificates \
@@ -3062,6 +3063,12 @@ RUN set -eu; \
 RUN set -eu; \
     for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    for program in dig nslookup host; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "dnsutils was dropped from agent-base and is back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    for package in bind9-libs liblmdb0 libxml2; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
