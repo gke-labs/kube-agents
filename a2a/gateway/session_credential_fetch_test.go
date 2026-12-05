@@ -295,3 +295,88 @@ func TestSessionCredentialAsk_AnsweredOnThePodsOwnReplySubjectAlone(t *testing.T
 		t.Fatalf("the gateway refused the pod's own ask: %q", ans.Refused)
 	}
 }
+
+// A turn the relay has ended is refused, even to an ask whose route lookup
+// resolved before the end (the review's race: the task index read happens
+// outside the session lock), and its end clears the due mark, so nothing is
+// minted after the turn-end revocation ran.
+func TestSessionCredentialAsk_ATurnTheRelayEndedIsRefused(t *testing.T) {
+	t.Parallel()
+	for _, state := range []lib.TaskState{lib.StateCompleted, lib.StateFailed} {
+		t.Run(string(state), func(t *testing.T) {
+			t.Parallel()
+			c := startCredRig(t, nil)
+			key, pod := "discord:g1/t-ask-relayend-"+string(state), "chat-otter-0141"
+			taskID, _ := c.coldTurn(t, key, pod)
+			exec := c.execFor(t, c.submission(t, pod, taskID), pod)
+			if err := exec.PublishStatus(context.Background(), state, true); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "the relay to end the turn", func() bool {
+				rec, err := c.g.reg.Get(context.Background(), key)
+				return err == nil && rec != nil && (rec.ActiveTask == nil || rec.ActiveTask.TaskID != taskID)
+			})
+			if ref := c.taskRef(t, key, taskID); ref.SessionCredentialDue {
+				t.Fatal("the turn's end left it due a credential")
+			}
+			// The lookup that resolved before the end, put back.
+			c.g.mu.Lock()
+			c.g.taskSessions[taskID] = key
+			c.g.mu.Unlock()
+			if ans := c.ask(t, pod, taskID); ans.Token != "" || ans.Refused != "the turn has ended" {
+				t.Fatalf("answer %+v; want the ended-turn refusal", ans)
+			}
+			if ref := c.taskRef(t, key, taskID); ref.SessionCredential != nil {
+				t.Fatal("an ended turn was minted a credential")
+			}
+		})
+	}
+}
+
+// A live turn's ask is still answered: the active-task rule refuses only what
+// has ended or isn't running here.
+func TestSessionCredentialAsk_TheActiveTurnIsAnswered(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-active", "chat-otter-0142"
+	taskID, _ := c.coldTurn(t, key, pod)
+	rec, _ := c.g.reg.Get(context.Background(), key)
+	if rec.ActiveTask == nil || rec.ActiveTask.TaskID != taskID {
+		t.Fatalf("the cold turn is not the active task: %+v", rec.ActiveTask)
+	}
+	if ans := c.ask(t, pod, taskID); ans.Token == "" {
+		t.Fatalf("the active turn's ask was refused: %q", ans.Refused)
+	}
+}
+
+// The credential expires at the turn's own deadline, counted from its start,
+// not from the ask: a slow pod start doesn't lengthen it.
+func TestSessionCredentialAsk_TheExpiryRunsFromTheTurnsStart(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, nil)
+	key, pod := "discord:g1/t-ask-expiry", "chat-otter-0143"
+	taskID, _ := c.coldTurn(t, key, pod)
+	started := time.Now().Add(-10 * time.Minute).UTC()
+	rec, _ := c.g.reg.Get(context.Background(), key)
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == taskID {
+			rec.Tasks[i].StartedAt = started
+		}
+	}
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	ans := c.ask(t, pod, taskID)
+	if ans.Token == "" {
+		t.Fatalf("refused: %q", ans.Refused)
+	}
+	keys, _ := taskcred.ParseSessionKeys(c.pub)
+	claims, err := taskcred.VerifySession(ans.Token, keys, time.Now(), taskcred.DefaultMaxLifetime, taskcred.Skew)
+	if err != nil {
+		t.Fatalf("VerifySession: %v", err)
+	}
+	want := started.Add(c.g.cfg.TaskDeadline).Add(taskcred.Skew)
+	if d := claims.Expires.Sub(want); d > time.Second || d < -time.Second {
+		t.Fatalf("expires %v, want the turn's start plus its deadline and skew, %v", claims.Expires, want)
+	}
+}

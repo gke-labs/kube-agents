@@ -60,14 +60,23 @@ func (g *Gateway) startSessionCredentialAsks(ctx context.Context) {
 					g.log.Info("session credential ask dropped: no reply subject in the pod's own namespace", "subject", m.Subject)
 					return
 				}
-				data, err := lib.MarshalSessionTurnCredentialAnswer(g.handleSessionCredentialAsk(ctx, pod, m.Data))
-				if err != nil {
-					g.log.Warn("session credential answer not encodable", "pod", pod, "err", err)
-					return
-				}
-				if err := m.Respond(data); err != nil {
-					g.log.Warn("session credential answer failed", "pod", pod, "err", err)
-				}
+				// Each ask on its own goroutine: one pod's slow UID read or
+				// record write holds its own session's lock, not every other
+				// pod's ask behind it.
+				go func(m *nats.Msg) {
+					ans := g.handleSessionCredentialAsk(ctx, pod, m.Data)
+					if ans == (lib.SessionTurnCredentialAnswer{}) {
+						return // no answer to give: another gateway term holds the record
+					}
+					data, err := lib.MarshalSessionTurnCredentialAnswer(ans)
+					if err != nil {
+						g.log.Warn("session credential answer not encodable", "pod", pod, "err", err)
+						return
+					}
+					if err := m.Respond(data); err != nil {
+						g.log.Warn("session credential answer failed", "pod", pod, "err", err)
+					}
+				}(m)
 			})
 			if err == nil {
 				select {
@@ -161,7 +170,11 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	switch {
 	case i < 0:
 		return refusedAsk("no conversation holds the task")
-	case rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled:
+	case rec.ActiveTask == nil || rec.ActiveTask.TaskID != ask.Task || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled:
+		// The worker asks before its turn runs, so a turn it may ask for is
+		// the conversation's active task: anything else has ended, or is
+		// not running here. Read under the lock the relay ends a turn under,
+		// not from the task index, which can resolve before the end.
 		return refusedAsk("the turn has ended")
 	case rec.Tasks[i].SessionCredential != nil:
 		return refusedAsk("the turn's credential was already minted")
@@ -170,7 +183,14 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	case rec.Tasks[i].Requester == nil:
 		return refusedAsk("the turn has no requester")
 	}
-	part, cred, ok := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now())
+	// The expiry runs from the turn's own start, as it would have from its
+	// submission, so a slow pod start does not lengthen the credential past
+	// the turn's deadline.
+	start := rec.Tasks[i].StartedAt
+	if start.IsZero() || start.After(time.Now()) {
+		start = time.Now()
+	}
+	part, cred, ok := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now(), start)
 	if !ok {
 		return refusedAsk("the credential could not be minted")
 	}
@@ -182,6 +202,11 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	rec.Tasks[i].SessionCredentialDue = false
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
 		g.log.Warn("session credential ask refused: the turn's credential could not be recorded, so its end could not revoke it", "taskId", ask.Task, "err", err)
+		if errors.Is(err, ErrFenced) {
+			// A newer gateway term holds the record: it answers, and a
+			// refusal from here could reach the pod first.
+			return lib.SessionTurnCredentialAnswer{}
+		}
 		return refusedAsk("the credential could not be recorded")
 	}
 	g.log.Info("session turn credential minted on the pod's ask", "taskId", ask.Task, "pod", pod, "expires", cred.Expires)

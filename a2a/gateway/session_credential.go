@@ -87,14 +87,18 @@ func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool
 // gateway between turns. The token is never logged: the mint is logged by
 // its jti, read back with the key's public half before it is used.
 func (g *Gateway) sessionTurnCredential(ctx context.Context, rec *SessionRecord, ts taskStart, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
-	return g.sessionTurnCredentialFor(ctx, rec, ts.Requester, taskID, addressee, now)
+	return g.sessionTurnCredentialFor(ctx, rec, ts.Requester, taskID, addressee, now, now)
 }
 
 // sessionTurnCredentialFor is sessionTurnCredential given the turn's
 // requester alone, which is all of the turn it reads: the mint at submission
 // and the mint a session pod asks for once it runs (#7878,
 // handleSessionCredentialAsk) are one code path.
-func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now time.Time) (lib.Part, SessionCredentialRef, bool) {
+//
+// The expiry runs from start, the turn's start; now is the time the minted
+// token is read back at. They are one instant at submission, and differ when
+// a pod asks after it started.
+func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionRecord, requester TaskRequester, taskID, addressee string, now, start time.Time) (lib.Part, SessionCredentialRef, bool) {
 	pod := sessionTurnCredentialPod(rec, addressee)
 	if pod == "" {
 		g.log.Info("no session turn credential: the turn's session pod is started after its submission, so there is no pod UID to bind",
@@ -128,8 +132,8 @@ func (g *Gateway) sessionTurnCredentialFor(ctx context.Context, rec *SessionReco
 	if deadline <= 0 {
 		deadline = defaultTaskDeadline
 	}
-	expires := now.Add(deadline).Add(taskcred.Skew)
-	if limit := now.Add(maxLifetime); expires.After(limit) {
+	expires := start.Add(deadline).Add(taskcred.Skew)
+	if limit := start.Add(maxLifetime); expires.After(limit) {
 		expires = limit
 	}
 	credRequester := taskcred.Requester{Backend: requester.Backend, Subject: requester.Subject}
@@ -213,8 +217,15 @@ type SessionCredentialRef struct {
 func (g *Gateway) publishSessionTurnEnd(rec *SessionRecord, taskID string) {
 	for i := range rec.Tasks {
 		ref := &rec.Tasks[i]
-		if ref.ID != taskID || ref.SessionCredential == nil {
+		if ref.ID != taskID {
 			continue
+		}
+		// An ended turn is due nothing: a pod's late ask for it is refused
+		// (handleSessionCredentialAsk), so nothing minted after this end
+		// escapes it (#7878).
+		ref.SessionCredentialDue = false
+		if ref.SessionCredential == nil {
+			return
 		}
 		cred := *ref.SessionCredential
 		if g.client == nil {

@@ -231,3 +231,45 @@ func TestATurnCredentialAnswerReachesItsOwnPodAlone(t *testing.T) {
 		}
 	}
 }
+
+// The round trip as the worker and the gateway make it, across the APP and
+// TRUSTED accounts under the callout's grants: the pod asks with its own reply
+// subject, the gateway answers with Respond, and the answer arrives. Proves
+// the reply survives the cross-account import and the gateway may answer.
+func TestATurnCredentialAskIsAnsweredAcrossTheAccounts(t *testing.T) {
+	p := connectForTurnCredential(t)
+	if _, err := p.gateway.Subscribe(lib.SessionTurnCredentialAskWildcard, func(m *nats.Msg) {
+		pod, err := lib.ParseSessionTurnCredentialAskSubject(m.Subject)
+		if err != nil || !lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply) {
+			return
+		}
+		_ = m.Respond([]byte("answer-for-" + pod))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.gateway.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	reply := lib.SessionTurnCredentialReplySubject(p.podA.name, "r1")
+	sub, err := p.podA.nc.SubscribeSync(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.podA.nc.PublishRequest(lib.SessionTurnCredentialAskSubject(p.podA.name), reply, []byte(`{"task":"t-1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	m, err := sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatalf("the pod never heard the gateway's answer: %v", err)
+	}
+	if string(m.Data) != "answer-for-"+p.podA.name {
+		t.Fatalf("the pod heard %q", m.Data)
+	}
+	select {
+	case err := <-p.gatewayV:
+		t.Fatalf("the gateway's answer was refused: %v", err)
+	case err := <-p.podA.v:
+		t.Fatalf("the pod's ask was refused: %v", err)
+	default:
+	}
+}
