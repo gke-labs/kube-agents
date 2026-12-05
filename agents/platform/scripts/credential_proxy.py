@@ -3957,11 +3957,51 @@ _REPORT_RUN_STAMP = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z"
 REPORT_RUN_START_PREFIX = "started-"
 _REPORT_RUN_START = rf"{REPORT_RUN_START_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
 # The other is a run's declared-intent record (#7950), `declared-<run id>`
-# (REPORT_DECLARED_PREFIX): the result of the declared-intent search a task
-# below a scheduled built-in run ran for it, written only by a task whose
-# credential names that run (report_declared_permitted) and read under the
-# read rules. Mirrored from audit_report_store.DECLARED_PREFIX.
+# (REPORT_DECLARED_PREFIX): the result of the declared-intent search the
+# broker runs itself for a scheduled built-in run, asked for only by that run
+# (report_declared_permitted) and read under the read rules. Mirrored from
+# audit_report_store.DECLARED_PREFIX.
 REPORT_DECLARED_PREFIX = "declared-"
+# The listener's cap on one declared-intent record (audit_report_store.DECLARED_MAX_BYTES,
+# held equal by test_audit_report_routes.py): a record over it is not stored, so
+# it is refused here before the store is asked.
+REPORT_DECLARED_MAX_BYTES = 256 * 1024
+_declared_record_locks: dict[str, list] = {}
+_declared_record_locks_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _declared_record_lock(path: str) -> Iterator[None]:
+    """One declared-intent search per record path at a time, in this process.
+
+    Each entry is `[lock, holders]`, dropped when its last holder leaves, so
+    the table holds only records being asked for now.
+    """
+    with _declared_record_locks_guard:
+        entry = _declared_record_locks.setdefault(path, [threading.Lock(), 0])
+        entry[1] += 1
+    try:
+        with entry[0]:
+            yield
+    finally:
+        with _declared_record_locks_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _declared_record_locks.pop(path, None)
+
+
+def _route_declared_intent_log() -> None:
+    """Send the declared-intent search's log lines to the broker's log, sanitised.
+
+    The lines carry repository paths and parser text, which a repository's
+    author chooses; on stderr unsanitised a name with a newline would forge
+    a broker log line.
+    """
+    import declared_intent_search
+
+    declared_intent_search.set_log(
+        lambda msg: LOGGER.info("declared-intent search: %s", _sanitize_for_logging(msg, max_length=500))
+    )
 _REPORT_DECLARED = rf"{REPORT_DECLARED_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?"
 # A run's state and report records (#5619): an audit's run-over-run state and
 # the report a reader reads, for an audit that keeps them (the upgrade
@@ -4010,9 +4050,9 @@ REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
     # start's run-start record, and finish's done mark on it.
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_START}")),
-    # A run's declared-intent record (#7950): finish reads its own run's back;
-    # the PUT is decided by report_declared_permitted alone, which no report
-    # credential passes (it names no report run).
+    # A run's declared-intent record (#7950): start asks the broker to compute
+    # its own run's with an empty PUT (report_declared_permitted alone decides
+    # it), and finish reads it back.
     ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
     ("PUT", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_DECLARED}")),
     # A run's state and report records (#5619): the next run and readers read
@@ -4120,11 +4160,9 @@ RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
 # A state or report record (#5619) that is not the caller's to write: a profile
 # task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
 RULE_REPORT_RUN_RECORD = "audit-report.run-record"
-# A PUT of a declared-intent record (#7950) by a caller whose credential names
-# no report run, names another stream, or names another run than the path's.
+# A PUT of a declared-intent record (#7950) by a role that runs no scheduled
+# run, or naming another run than the caller's own.
 RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
-RULE_REPORT_DECLARED_NO_RUN = "audit-report.declared-no-report-run"
-RULE_REPORT_DECLARED_STREAM = "audit-report.declared-stream"
 RULE_REPORT_DECLARED_RUN = "audit-report.declared-run"
 # The A2A gateway's report reader (#5618): a write, a route other than one
 # report, and a key segment other than REPORT_A2A_PUBLISH_KEY are each their
@@ -4402,8 +4440,8 @@ def report_write_permitted(
     (decided here exactly as a ring entry, nothing here reads the route;
     report_run_start_permitted or report_run_record_permitted then binds a
     profile task to its own record), latest, or dropping latest. A
-    declared-intent record is not decided here: report_declared_permitted alone
-    decides it. ``key`` is the
+    declared-intent record is decided by report_declared_permitted, which asks
+    this first. ``key`` is the
     request's raw store-key segment, compared whole with the install's own:
     ``gitops_key``, the key `finish` publishes to (report_publish_store_key),
     or, when that rule yields no repository (``gitops_key`` None),
@@ -4494,39 +4532,40 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
 
 
 def report_declared_permitted(
-    role: Any, task: Any, audit_id: Any, key: Any, run_name: Any, gitops_key: str | None
+    role: Any,
+    profile: Any,
+    task: Any,
+    audit_id: Any,
+    key: Any,
+    run_name: Any,
+    gitops_key: str | None,
+    allowlist: frozenset[str],
 ) -> str | None:
-    """The rule a PUT of a declared-intent record (#7950) breaks, or None when the caller may write it.
+    """The rule a PUT of a declared-intent record (#7950) breaks, or None when the caller may ask for it.
 
-    The record is the result of the declared-intent search a task below a
-    scheduled built-in run ran for that run. Only a profile caller whose
-    verified task credential names a report run may write one, and only that
-    run's: ``audit_id`` (the path's stream) must be the report run's stream,
-    ``run_name`` (the path's last segment) `declared-<its task>`, and ``key``
-    the install's own (``gitops_key``, else REPORT_NO_FORGE_STORE_KEY), as a
-    ring write's. Nothing else decides it: report_write_permitted is not
-    asked, so a trigger holder (the run itself) writes none, and a report run
-    reaches no other write. REPORT_PROFILES_ENV is not asked either: the
-    report run, which only a verified grant chain carries, is the authority,
-    and listing the searching task's profile there would let all its tasks
-    read every stream. The shell and the a2a-reports role write none.
+    The record is the declared-intent search the broker runs itself for one
+    scheduled built-in run (`_handle_declared_intent`); the caller asks for
+    it and sends nothing. The caller must be the run: a profile task that may
+    write the stream's ring (report_write_permitted: the stream's builtin
+    schedule trigger, a profile that reaches the store, the install's key),
+    asking under its
+    own task id, ``run_name`` (the path's last segment) `declared-<its task>`.
+    So a run asks for its own record once, and for no other run's. The shell
+    runs no scheduled run and the a2a-reports role writes nothing: neither
+    asks for one.
     """
     if role != CALLER_ROLE_PROFILE:
         return RULE_REPORT_DECLARED_ROLE
     if task is None:
         return RULE_REPORT_NO_TASK
-    report_run = getattr(task, "report_run", None)
-    if report_run is None:
-        return RULE_REPORT_DECLARED_NO_RUN
-    stream = getattr(report_run, "stream", None)
-    if not isinstance(stream, str) or not stream or stream != audit_id:
-        return RULE_REPORT_DECLARED_STREAM
-    run_task = getattr(report_run, "task", None)
-    if not isinstance(run_task, str) or not run_task or run_name != f"{REPORT_DECLARED_PREFIX}{run_task}":
+    rule = report_write_permitted(
+        role, profile, getattr(task, "trigger", None), audit_id, key, gitops_key, allowlist
+    )
+    if rule is not None:
+        return rule
+    task_id = getattr(task, "task", None)
+    if not isinstance(task_id, str) or not task_id or run_name != f"{REPORT_DECLARED_PREFIX}{task_id}":
         return RULE_REPORT_DECLARED_RUN
-    writable = gitops_key if gitops_key is not None else REPORT_NO_FORGE_STORE_KEY
-    if not isinstance(key, str) or not isinstance(writable, str) or not writable or key != writable:
-        return RULE_REPORT_REPOSITORY_KEY
     return None
 
 
@@ -4587,18 +4626,33 @@ def report_publish_store_key_for(managed: Sequence[str], gitops_repo: str | None
     returns for a name in ``managed``. Raises ReportStoreUnavailable for a name
     no store key can be made of.
     """
-    if not managed:
+    repo = report_publish_repository_for(managed, gitops_repo)
+    if repo is None:
         return None
-    if len(managed) == 1:
-        repo: str | None = managed[0]
-    else:
-        repo = gitops_repo or None
-        if repo is None:
-            return None
     key = report_store_key(repo)
     if key is None:
         raise ReportStoreUnavailable("the install's publish repository has no store key")
     return key
+
+
+def report_publish_repository_for(managed: Sequence[str], gitops_repo: str | None) -> str | None:
+    """The repository report_publish_store_key_for makes its key of, on the same rule; None for no_forge."""
+    if not managed:
+        return None
+    if len(managed) == 1:
+        return managed[0]
+    return gitops_repo or None
+
+
+def report_publish_repository() -> str | None:
+    """The install's publish repository, as `finish` resolves it; None for no_forge.
+
+    The repository a run's declared-intent record is searched in (#7950): the
+    one whose key the run writes under. Read as _report_publish_store_key_and_managed
+    reads it, and raises ReportStoreUnavailable as it does.
+    """
+    managed, gitops_repo = _report_publish_inputs()
+    return report_publish_repository_for(managed, gitops_repo)
 
 
 def report_registered_store_keys(managed: Sequence[str]) -> frozenset[str]:
@@ -4643,6 +4697,16 @@ def _report_publish_store_key_and_managed() -> tuple[str | None, tuple[str, ...]
     resolves it. Raises ReportStoreUnavailable when either cannot be read: a
     write is then refused, rather than checked against a guess.
     """
+    managed, gitops_repo = _report_publish_inputs()
+    return report_publish_store_key_for(managed, gitops_repo), managed
+
+
+def _report_publish_inputs() -> tuple[tuple[str, ...], str | None]:
+    """(the managed repository names, the gitops_repo name or None), as resolve_repo reads them.
+
+    The gitops_repo key is read only with more than one managed repository,
+    where it decides. Raises ReportStoreUnavailable when either cannot be read.
+    """
     import gitops_workspace
 
     try:
@@ -4656,7 +4720,7 @@ def _report_publish_store_key_and_managed() -> tuple[str | None, tuple[str, ...]
         except Exception as exc:  # noqa: BLE001 - every failure is the one answer
             raise ReportStoreUnavailable(f"the gitops_repo key could not be read ({type(exc).__name__})") from None
         gitops_repo = gitops_workspace.get_gitops_repo(list(managed)) if text else None
-    return report_publish_store_key_for(managed, gitops_repo), managed
+    return managed, gitops_repo
 
 
 def report_profiles_from_env() -> frozenset[str]:
@@ -19498,7 +19562,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if report_route_kind(path) == REPORT_ROUTE_DECLARED:
                 # Its own rule alone (report_declared_permitted), relayed
                 # unstamped like a run-start record: it is no report.
-                rule = report_declared_permitted(role, task, segments[3], segments[4], segments[-1], gitops_key)
+                rule = report_declared_permitted(
+                    role, profile, task, segments[3], segments[4], segments[-1], gitops_key, self.report_profiles
+                )
             else:
                 rule = report_write_permitted(
                     role,
@@ -19589,13 +19655,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "the audit-report store is not configured on this broker", "code": "AUDIT_REPORT_STORE_UNCONFIGURED"},
             )
             return
+        if method == "PUT" and report_route_kind(path) == REPORT_ROUTE_DECLARED:
+            self._handle_declared_intent(store, path, segments[3], getattr(task, "task", None), role)
+            return
         body: bytes | None = None
         if method == "PUT":
             body = self._read_audit_report_body()
             if body is None:
                 return
+        relayed = self._relay_audit_report(store, method, path, body, writer)
+        if relayed is None:
+            return
+        status, payload, answered_writer = relayed
+        if not write:
+            # A report is agent-written text a profile caller reads back as
+            # tool output, and the a2a-reports relay posts to chat
+            # (REDACTED_REPORT_READ_ROLES); the writer stamp still names who
+            # wrote the stored one.
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+            if redacted:
+                LOGGER.info("audit-report read redacted shapes=%d", redacted)
+        self._log_audit_report(status, "relayed")
+        self._write_audit_report_answer(status, payload, answered_writer)
+
+    def _relay_audit_report(
+        self, store: "ReportStoreRelay", method: str, path: str, body: bytes | None, writer: str | None = None
+    ) -> tuple[int, bytes, str | None] | None:
+        """The listener's (status, body, writer) for one relayed request, or None once a failure is answered."""
         try:
-            status, payload, answered_writer = store.relay(method, path, body, writer=writer)
+            return store.relay(method, path, body, writer=writer)
         except ReportStoreUnavailable as exc:
             LOGGER.warning("audit-report store unavailable: %s", exc)
             self._log_audit_report(HTTPStatus.SERVICE_UNAVAILABLE, "store-unavailable")
@@ -19635,17 +19723,113 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 HTTPStatus.BAD_GATEWAY,
                 {"error": "the audit-report store failed", "code": "AUDIT_REPORT_STORE_FAILED"},
             )
+            return None
+
+    def _handle_declared_intent(
+        self, store: "ReportStoreRelay", path: str, audit_id: str, run_id: Any, role: Any
+    ) -> None:
+        """Compute a run's declared-intent record here and store it once (#7950).
+
+        Asked by the run itself (report_declared_permitted has passed) with an
+        empty body: the record is the broker's own search of the install's
+        publish repository (VcsBroker.declared_intent_record), so nothing a
+        task says reaches it, and a body is refused (400). A record the store
+        already holds is answered as it is and not searched again. A search
+        that fails writes nothing, so the run's `finish` finds no record and
+        withholds every declarable posture. The answer is the stored record.
+        """
+        body = self._read_audit_report_body()
+        if body is None:
             return
-        if not write:
-            # A report is agent-written text a profile caller reads back as
-            # tool output, and the a2a-reports relay posts to chat
-            # (REDACTED_REPORT_READ_ROLES); the writer stamp still names who
-            # wrote the stored one.
-            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
-            if redacted:
-                LOGGER.info("audit-report read redacted shapes=%d", redacted)
-        self._log_audit_report(status, "relayed")
-        self._write_audit_report_answer(status, payload, answered_writer)
+        if body:
+            self._log_audit_report(HTTPStatus.BAD_REQUEST, "declared-body-refused")
+            self._json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "error": "a declared-intent record is computed by the broker; send no body",
+                    "code": "DECLARED_INTENT_BODY_REFUSED",
+                },
+            )
+            return
+        # The run's own concurrency share, as a vcs read takes it (the clone
+        # below is one), and one search per record at a time: a duplicate
+        # request waits for the first and is answered with what it stored.
+        role_slot = self._session_slot(role) if role == CALLER_ROLE_PROFILE else contextlib.nullcontext()
+        try:
+            with role_slot, self._request_slot(admission_class(role)), _declared_record_lock(path):
+                self._declared_intent_admitted(store, path, audit_id, run_id, role)
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("audit-report declared %s: %s", _busy_phrase(exc), exc)
+            self._busy(exc, before_admission=True)
+
+    def _declared_intent_admitted(
+        self, store: "ReportStoreRelay", path: str, audit_id: str, run_id: Any, role: Any
+    ) -> None:
+        """_handle_declared_intent's work, inside the run's slot and the record's lock."""
+        existing = self._relay_audit_report(store, "GET", path, None)
+        if existing is None:
+            return
+        if existing[0] != HTTPStatus.NOT_FOUND:
+            self._answer_declared_intent(existing[0], existing[1], role, "declared-existing")
+            return
+        refusal: tuple[HTTPStatus, str, str] | None = None
+        record: dict[str, Any] | None = None
+        repo: str | None = None
+        try:
+            repo = report_publish_repository()
+        except ReportStoreUnavailable as exc:
+            LOGGER.warning("declared-intent search refused: %s", exc)
+            refusal = (HTTPStatus.SERVICE_UNAVAILABLE, "GITOPS_REPO_UNAVAILABLE", "the install's repositories could not be read")
+        if refusal is None and repo is None:
+            refusal = (HTTPStatus.CONFLICT, "DECLARED_INTENT_NO_REPOSITORY", "the install has no repository to search")
+        if refusal is None and report_store_key(repo) != path.split("/")[REPORT_STORE_KEY_SEGMENT]:
+            # The repositories changed between the write check and this read:
+            # a record searched in one repository is never stored under another's key.
+            refusal = (HTTPStatus.SERVICE_UNAVAILABLE, "GITOPS_REPO_UNAVAILABLE", "the install's repositories changed; retry")
+        if refusal is None and self.vcs is None:
+            refusal = (HTTPStatus.SERVICE_UNAVAILABLE, "DECLARED_INTENT_UNAVAILABLE", "version control is not configured")
+        if refusal is None and not isinstance(run_id, str):
+            refusal = (HTTPStatus.FORBIDDEN, "DECLARED_INTENT_NO_RUN", "the caller names no run")
+        if refusal is None:
+            try:
+                _route_declared_intent_log()
+                record = self.vcs.declared_intent_record(repo, audit_id, run_id)
+            except Exception as exc:  # noqa: BLE001 - every failure writes nothing
+                # The type alone: git's and the forge's text can carry a URL.
+                LOGGER.warning("declared-intent search failed audit=%s type=%s", audit_id, type(exc).__name__)
+                refusal = (HTTPStatus.BAD_GATEWAY, "DECLARED_INTENT_SEARCH_FAILED", "the declared-intent search failed")
+        data = b""
+        if refusal is None:
+            data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if len(data) > REPORT_DECLARED_MAX_BYTES:
+                refusal = (HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "DECLARED_INTENT_TOO_LARGE", "the record is over the store's size cap")
+        if refusal is not None:
+            status, code, message = refusal
+            self._log_audit_report(status, code.lower())
+            self._json(status, {"error": message, "code": code})
+            return
+        written = self._relay_audit_report(store, "PUT", path, data)
+        if written is None:
+            return
+        if written[0] == HTTPStatus.CONFLICT:
+            # Another request for the same run stored its record first: that
+            # one stands, and is the answer.
+            again = self._relay_audit_report(store, "GET", path, None)
+            if again is not None:
+                self._answer_declared_intent(again[0], again[1], role, "declared-existing")
+            return
+        if 200 <= written[0] < 300:
+            self._answer_declared_intent(HTTPStatus.OK, data, role, "declared-computed")
+            return
+        self._answer_declared_intent(written[0], written[1], role, "relayed")
+
+    def _answer_declared_intent(self, status: int, payload: bytes, role: Any, outcome: str) -> None:
+        # Redacted as a read is: the record carries note excerpts.
+        payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+        if redacted:
+            LOGGER.info("audit-report declared redacted shapes=%d", redacted)
+        self._log_audit_report(status, outcome)
+        self._write_audit_report_answer(status, payload)
 
     def _read_audit_report_body(self) -> bytes | None:
         """A PUT's body, whole and within AUDIT_REPORT_MAX_BYTES, or None once answered."""

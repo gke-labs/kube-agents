@@ -386,6 +386,9 @@ def max_bundle_bytes() -> int:
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
 # it back: the kind is a word, then this process's pid, then its counter.
+# The directory `.kube-agents/intent.yaml` lives in (declared_intent_search.INTENT_FILE),
+# read first by declared_intent_record.
+DECLARED_INTENT_DIR = ".kube-agents"
 SCRATCH_NAME_FORMAT = "{kind}-{pid}-{sequence}"
 SCRATCH_NAME_RE = re.compile(r"^(?P<kind>[a-z]+)-(?P<pid>\d+)-(?P<sequence>\d+)$")
 # The bundle a clone writes or a publish reads lives inside the verb's scratch
@@ -1655,6 +1658,87 @@ class VcsBroker:
             "archiveBase64": blob,
             "history": SNAPSHOT_HISTORY,
         }
+
+    def declared_intent_record(self, repository: str, audit_id: str, run_id: str) -> dict[str, Any]:
+        """A run's declared-intent record (#7950), computed here from the install's GitOps repository.
+
+        The broker's own read, for the report store's declared route
+        (credential_proxy), in the order the harness's own copy takes
+        (audit_report._clone_for_search): `.kube-agents/` first, through
+        `snapshot`, then only the paths its `intent.yaml` bounds the search to,
+        so a repository that vendors charts or renders manifests is not
+        refused for files the search never opens. Each read is a bare clone
+        one revision deep, never checked out, held to the clone and tar
+        ceilings `snapshot` holds every caller to; the HTTP layer runs this
+        inside the caller's request slot. With no bound, a bound naming
+        nothing at this commit, or more paths than one snapshot names, the
+        whole tree is read instead, and the search still applies the bound it
+        reads from the copy. Both reads must be of one commit: a repository
+        that moved between them raises. Only a managed repository is read.
+
+        The tars are written into one scratch directory of this broker's
+        (`declared_intent_search.extract_archive`) and searched by the code
+        `start` runs on a checkout. Raises on any failure, and nothing is
+        recorded: a run with no record has its declarable postures withheld.
+        """
+        import declared_intent_search
+
+        root = self._scratch("declared")
+        try:
+            tree = root / "tree"
+            tree.mkdir()
+            intent = self._declared_snapshot(repository, [DECLARED_INTENT_DIR])
+            revision = str(intent.get("revision") or "") if intent is not None else ""
+            prefixes: list[str] = []
+            if intent is not None:
+                declared_intent_search.extract_archive(base64.b64decode(intent["archiveBase64"], validate=True), tree)
+                prefixes = declared_intent_search.read_intent_paths(tree, repository)
+            copy = None
+            if prefixes and len(prefixes) <= MAX_SNAPSHOT_PATHS:
+                copy = self._declared_snapshot(repository, prefixes)
+            if copy is None:
+                # The whole tree, written over a fresh directory: the bound is
+                # read again from this copy by the search itself.
+                _remove_tree(tree)
+                tree.mkdir()
+                copy = self._declared_snapshot(repository, None)
+                if copy is None:
+                    raise WorkspaceError(f"{repository} has no tree to search", status=502, code="GIT_FAILED")
+            if revision and str(copy.get("revision") or "") != revision:
+                raise WorkspaceError(
+                    f"{repository} moved between its copies; its declared intent is not read",
+                    status=409,
+                    code="DECLARED_INTENT_MOVED",
+                )
+            declared_intent_search.extract_archive(base64.b64decode(copy["archiveBase64"], validate=True), tree)
+            return declared_intent_search.broker_record(
+                tree,
+                repo=repository,
+                revision=str(copy.get("revision") or ""),
+                audit_id=audit_id,
+                run_id=run_id,
+            )
+        finally:
+            self._discard_scratch(root)
+
+    def _declared_snapshot(self, repository: str, paths: list[str] | None) -> dict[str, Any] | None:
+        """`snapshot` of `paths` (None: the whole tree) of a managed repository, or None when a path names nothing."""
+        payload: dict[str, Any] = {"repository": repository}
+        if paths:
+            payload["paths"] = paths
+        try:
+            answer = self.snapshot(payload)
+        except WorkspaceError as exc:
+            if paths and exc.fields.get("code") == "PATH_NOT_FOUND":
+                return None
+            raise
+        if answer.get("role") != ROLE_MANAGED:
+            raise WorkspaceError(
+                f"{repository} is not a repository this install manages; its declared intent is not read",
+                status=403,
+                code="DECLARED_INTENT_NOT_MANAGED",
+            )
+        return answer
 
     def _snapshot_too_large(
         self,

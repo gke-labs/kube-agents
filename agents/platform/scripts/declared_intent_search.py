@@ -1357,3 +1357,105 @@ def strip_fenced_blocks(text: str) -> str:
             continue
         out.append(line)
     return "\n".join(out)
+
+
+# The credential broker's half (#7950): a run's declared-intent record, computed
+# from one revision of the install's GitOps repository by the search above, so
+# no task's words reach it. The record's keys are the ones the fleet-audit
+# harness's `finish` reads back when it folds a delegated search (#7950).
+RECORD_RUN_ID_KEY = "run_id"
+RECORD_REPO_KEY = "repo"
+RECORD_SEARCHED_KEY = "searched"
+RECORD_DECLARATIONS_KEY = "declarations"
+RECORD_PATHS_KEY = "paths"
+RECORD_COMPUTED_BY_KEY = "computed_by"
+RECORD_COMPUTED_BY_BROKER = "broker"
+# A commit id, as `git rev-parse` prints it: SHA-1 or SHA-256.
+_REVISION_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# What an archived symlink becomes in the copy: a link to a name that is in no
+# repository, so it is still a link to every reader above (which never follows
+# one) and names nothing if some later reader did. Its own target is never
+# written, so no link in the copy points out of it.
+INERT_LINK_TARGET = ".declared-intent-inert-link"
+
+
+class UnsafeArchive(ValueError):
+    """An archive member whose name would land outside the copy, or a type the copy refuses."""
+
+
+def extract_archive(archive: bytes, into: Path) -> None:
+    """Write a `git archive --format=tar` of one revision into the empty directory `into`.
+
+    Regular files and directories as they are; a symlink as a link to
+    INERT_LINK_TARGET, so the readers see a link where the checkout has one
+    and nothing it pointed at is reachable. Any other member type, and any
+    name that is absolute, holds `..` or an empty part, or passes through a
+    link, raises UnsafeArchive: the record is then not computed at all.
+    """
+    import io
+    import tarfile
+
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+        for member in tar:
+            if member.type == tarfile.XGLTYPE or member.name == "pax_global_header":
+                continue
+            name = member.name.rstrip("/")
+            # Split by hand: PurePosixPath drops "" and "." segments, which
+            # are refused here, not normalised away.
+            parts = tuple(name.split("/"))
+            if not name or name.startswith("/") or any(part in ("", ".", "..") for part in parts):
+                raise UnsafeArchive(f"archive member {member.name!r} is not a plain repository-relative name")
+            dest = into.joinpath(*parts)
+            if _symlinked_component(into, PurePosixPath(*parts[:-1]).as_posix() if len(parts) > 1 else "") is not None:
+                raise UnsafeArchive(f"archive member {member.name!r} passes through a link")
+            if member.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if member.issym():
+                os.symlink(INERT_LINK_TARGET, dest)
+            elif member.isreg():
+                source = tar.extractfile(member)
+                if source is None:
+                    raise UnsafeArchive(f"archive member {member.name!r} has no content")
+                with source, open(dest, "xb") as out:
+                    out.write(source.read())
+            else:
+                raise UnsafeArchive(f"archive member {member.name!r} is not a file, directory or link")
+
+
+def broker_record(tree: Path, *, repo: str, revision: str, audit_id: str, run_id: str) -> dict:
+    """The declared-intent record for `run_id`, from the copy of `repo` at `revision` in `tree`.
+
+    The same search `start` runs on a checkout (`search_tree`), on the same
+    rules: a stream with no declared-intent step searches nothing, and a copy
+    with a note under the bound the search could not read is not searched.
+    `searched` then holds nothing, `declarations` nothing, and `finish`
+    withholds every declarable posture for the run, as it does when its own
+    search fails.
+    """
+    record = {
+        RECORD_RUN_ID_KEY: run_id,
+        RECORD_REPO_KEY: repo,
+        RECORD_SEARCHED_KEY: [],
+        RECORD_DECLARATIONS_KEY: [],
+        RECORD_PATHS_KEY: [],
+        RECORD_COMPUTED_BY_KEY: RECORD_COMPUTED_BY_BROKER,
+    }
+    declarable = declarable_checks(audit_id)
+    if not declarable:
+        return record
+    if not _REVISION_RE.fullmatch(revision or ""):
+        log(f"WARNING: {repo}: no commit id for the copy; not searched.")
+        return record
+    found, prefixes, unread = search_tree(tree, repo=repo, declarable=declarable)
+    if unread:
+        log(
+            f"WARNING: {repo}: {len(unread)} path(s) under the searched paths could not be read "
+            f"({', '.join(unread[:5])}); not searched."
+        )
+        return record
+    record[RECORD_SEARCHED_KEY] = [f"{repo}@{revision}"]
+    record[RECORD_DECLARATIONS_KEY] = found
+    record[RECORD_PATHS_KEY] = prefixes
+    return record
