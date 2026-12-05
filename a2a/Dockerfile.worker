@@ -101,7 +101,9 @@ COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexe
 # deploy/sandbox/kubectl-admit.py: its state in a directory the node user owns, the guard as a
 # library (nothing starts it as a daemon here; the worker adapter is PID 1), and a command that
 # finds the pod busy run as before, never refused, so its only refusal is a read larger than
-# the pod can ever hold. No limit file is written, so the limit is the cgroup's memory.max.
+# the pod can ever hold. No limit file is written: the limit is SANDBOX_MEMORY_LIMIT_BYTES, which
+# the gateway sets from the container's limit through the Downward API, else the cgroup's
+# memory.max, else (under gVisor with neither) a fail-closed figure (#8100).
 COPY --chmod=0644 deploy/sandbox/kubectl-admit.py /usr/local/libexec/kubectl-admit
 COPY --chmod=0644 deploy/sandbox/shell-memory-guard.py /usr/local/libexec/shell-memory-guard
 # The table's directory first, so it's 0755: a COPY --chmod creates every
