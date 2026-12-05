@@ -95,13 +95,11 @@ KUBEBUILDER_ASSETS="$(make -C k8s-operator -s envtest-path)" go test ./...
 from `a2a/` before believing a security change in that module. A fourth tier,
 `a2a/worker-adapter/live_test.go` and `a2a/gateway/live_test.go`, needs a real install and is
 gated on `A2A_LIVE_NATS_URL`; nothing automatic runs it. A fifth,
-`a2a/cmd/worker-adapter/harness_isolation_canary_test.go`, runs a real Claude Code binary with
-the adapter's argv against a fake model endpoint and is gated on `A2A_HARNESS_CANARY_CLAUDE`
-(the binary's path; the worker image no longer carries one). Its core-agent half,
-`a2a/worker-adapter/canary_coreagent_test.go`, is gated on `A2A_HARNESS_CANARY_COREAGENT` (a
-`core-agent-harness` binary) and runs its guarded leg only as a container's pid 1;
+`a2a/worker-adapter/canary_coreagent_test.go`, runs a `core-agent-harness` binary with the
+adapter's turn against a fake model endpoint and is gated on `A2A_HARNESS_CANARY_COREAGENT` (the
+binary's path). It runs its guarded leg only as a container's pid 1;
 `A2A_HARNESS_CANARY_RUNTIME` (`runc`, the default, or `gvisor`) names the runtime whose
-`/proc` behaviour it expects. Nothing automatic runs either.
+`/proc` behaviour it expects. Nothing automatic runs it.
 
 **`tests/e2e/` is not manual-only.** `rc-scheduler.yml` runs on `cron: "17 */3 * * *"` and
 dispatches `rc-release-pipeline.yml` whenever a new candidate exists, and

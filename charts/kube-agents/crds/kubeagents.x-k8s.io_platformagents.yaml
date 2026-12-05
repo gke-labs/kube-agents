@@ -10625,8 +10625,11 @@ spec:
                             spare runs without a warm pod (status.effectiveWarmSessions) rather
                             than losing a session, and a new stream is created with room for
                             them. On the platform route, which an unset defaultRoute means, no
-                            warm pod runs and nothing is rendered for one. A change rolls the
-                            gateway on the session route.
+                            warm pod runs and nothing is rendered for one. Once the gateway keeps
+                            no pool (the platform route, 0, or a cap or TASKS with room for none),
+                            its sweep deletes the unclaimed warm pods nothing was sent to, about a
+                            minute after it takes over. A change rolls the gateway on the session
+                            route.
                           maximum: 100
                           minimum: 0
                           type: integer
