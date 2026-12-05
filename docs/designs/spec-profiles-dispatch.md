@@ -412,6 +412,13 @@ leave open:
   a child (#5624). The broker binds it to the pod,
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
+  They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
+  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  `requester` may come with it (#8290). The broker binds it as any other and then admits it to
+  seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
+  `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. Nothing
+  mints it yet: the readers ship a release ahead of the dispatcher's mint.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half

@@ -59,6 +59,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import cluster_metadata_scope  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
+import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
@@ -306,6 +307,7 @@ SOURCES: dict[str, Source] = {
             "shellSandboxServiceAccountName",
             "iam.gke.io/gcp-service-account",
             "func shellSandboxRuntimeClassName(",
+            "profileWorkerScopeDeclared = ",
         ),
     ),
     "agentprofile_pool_go": Source(
