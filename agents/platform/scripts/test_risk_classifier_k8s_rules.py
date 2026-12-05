@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-import threading
+import multiprocessing
 import time
 import unittest
 from pathlib import Path
@@ -875,15 +875,26 @@ spec:
 
 
 def finishes_within(seconds, call, *args):
-    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+    """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.
 
-    A quadratic regression then fails the test by name instead of running
-    until the job's own timeout; the thread it leaves behind is a daemon.
+    A child rather than a thread: one slow regex call holds the GIL, so a
+    thread's deadline can't fire until the call returns. A quadratic
+    regression then fails the test by name instead of running until the job's
+    own timeout. Where `fork` isn't available the call runs inline, unbounded.
     """
-    worker = threading.Thread(target=call, args=args, daemon=True)
-    worker.start()
-    worker.join(seconds)
-    return not worker.is_alive()
+    try:
+        context = multiprocessing.get_context("fork")
+    except ValueError:
+        call(*args)
+        return True
+    child = context.Process(target=call, args=args, daemon=True)
+    child.start()
+    child.join(seconds)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        return False
+    return child.exitcode == 0
 
 
 class LinearJwtRuleTests(unittest.TestCase):

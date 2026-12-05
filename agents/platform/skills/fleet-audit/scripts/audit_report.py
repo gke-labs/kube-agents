@@ -3711,53 +3711,53 @@ _TOKEN_SHAPES = (
     r"nvapi-[A-Za-z0-9_\-]{32,}",
 )
 _TOKEN_SHAPE_RE = re.compile("(?:" + "|".join(_TOKEN_SHAPES) + ")")
-# The JWT shape is searched apart from the rest (`_redact_token_shapes`), in
-# time linear in the text (#8324). No other shape starts with `e`, so at any
-# position at most one of the two can match, and taking the leftmost of the
-# two is what the alternation's `sub` takes.
+# The JWT shape is tried apart from the rest (`_redact_token_shapes`), so
+# the pass is linear in the text (#8324). One search finds the leftmost of
+# another shape's match and an `eyJ`; no other shape starts with `e`, so at
+# any position at most one of the two can start, and the JWT is tried only
+# where `eyJ` is leftmost, which is what the alternation's `sub` does.
 _JWT_SHAPE_RE = re.compile(next(shape for shape in _TOKEN_SHAPES if shape.startswith("eyJ")))
-_OTHER_TOKEN_SHAPE_RE = re.compile("(?:" + "|".join(shape for shape in _TOKEN_SHAPES if not shape.startswith("eyJ")) + ")")
+_OTHER_SHAPE_OR_JWT_PREFIX_RE = re.compile(
+    "(?:" + "|".join(shape for shape in _TOKEN_SHAPES if not shape.startswith("eyJ")) + ")|(?P<jwt>eyJ)"
+)
 # A JWT's first segment as _JWT_SHAPE_RE reads it, up to its first `.` or
 # other character outside the segment's alphabet.
 _JWT_FIRST_SEGMENT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]*")
 
 
-def _search_jwt(text: str, pos: int) -> re.Match[str] | None:
-    """`_JWT_SHAPE_RE.search(text, pos)`, in time linear in the text.
-
-    The compiled search tries every `eyJ` in turn, and each try reads the rest
-    of its run before it fails, so a long run of `eyJ-eyJ-...` with no `.` took
-    quadratic time. A start that fails skips the rest of its first segment:
-    every later `eyJ` in that segment reaches the same `.` with a shorter first
-    segment and the same segments after it, so it fails too.
-    """
-    at = text.find("eyJ", pos)
-    while at != -1:
-        match = _JWT_SHAPE_RE.match(text, at)
-        if match is not None:
-            return match
-        at = text.find("eyJ", _JWT_FIRST_SEGMENT_RE.match(text, at).end())
-    return None
-
-
 def _redact_token_shapes(text: str) -> str:
-    """`_TOKEN_SHAPE_RE.sub(REDACTED, text)`, with the JWT shape searched in linear time."""
+    """`_TOKEN_SHAPE_RE.sub(REDACTED, text)`, in time linear in the text.
+
+    The alternation's `sub` tries the JWT shape at every `eyJ`, and each try
+    reads the rest of its run before it fails, so a long run of `eyJ-eyJ-...`
+    with no `.` took quadratic time. Here a JWT that fails at an `eyJ` makes
+    the later `eyJ`s in its first segment skip the try: each reaches the same
+    `.` with a shorter first segment and the same segments after it, so it
+    fails too. The other shapes are still found inside that segment, by the
+    same single search, which reads each position once.
+    """
     pieces: list[str] = []
-    kept_from = 0
-    other = _OTHER_TOKEN_SHAPE_RE.search(text)
-    jwt = _search_jwt(text, 0)
+    kept_from = position = 0
+    # Where the first segment of the last JWT that failed ends.
+    jwt_fails_until = 0
     while True:
-        if other is not None and other.start() < kept_from:
-            other = _OTHER_TOKEN_SHAPE_RE.search(text, kept_from)
-        if jwt is not None and jwt.start() < kept_from:
-            jwt = _search_jwt(text, kept_from)
-        found = [match for match in (other, jwt) if match is not None]
-        if not found:
+        found = _OTHER_SHAPE_OR_JWT_PREFIX_RE.search(text, position)
+        if found is None:
             break
-        match = min(found, key=lambda candidate: candidate.start())
+        if found.group("jwt") is None:
+            match = found
+        elif found.start() < jwt_fails_until:
+            position = found.start() + 1
+            continue
+        else:
+            match = _JWT_SHAPE_RE.match(text, found.start())
+            if match is None:
+                jwt_fails_until = _JWT_FIRST_SEGMENT_RE.match(text, found.start()).end()
+                position = found.start() + 1
+                continue
         pieces.append(text[kept_from : match.start()])
         pieces.append(REDACTED)
-        kept_from = match.end()
+        kept_from = position = match.end()
     if not pieces:
         return text
     pieces.append(text[kept_from:])

@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import multiprocessing
 import time
 import unittest
 from dataclasses import dataclass
@@ -42208,15 +42209,26 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
 
 
 def finishes_within(seconds, call, *args):
-    """Whether `call(*args)` returns within `seconds`, run on a daemon thread.
+    """Whether `call(*args)` returns within `seconds`, run in a child process killed at the deadline.
 
-    A quadratic regression then fails the test by name instead of running
-    until the job's own timeout; the thread it leaves behind is a daemon.
+    A child rather than a thread: one slow regex call holds the GIL, so a
+    thread's deadline can't fire until the call returns. A quadratic
+    regression then fails the test by name instead of running until the job's
+    own timeout. Where `fork` isn't available the call runs inline, unbounded.
     """
-    worker = threading.Thread(target=call, args=args, daemon=True)
-    worker.start()
-    worker.join(seconds)
-    return not worker.is_alive()
+    try:
+        context = multiprocessing.get_context("fork")
+    except ValueError:
+        call(*args)
+        return True
+    child = context.Process(target=call, args=args, daemon=True)
+    child.start()
+    child.join(seconds)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        return False
+    return child.exitcode == 0
 
 
 class LinearJwtTokenShapeTest(unittest.TestCase):
@@ -42233,9 +42245,21 @@ class LinearJwtTokenShapeTest(unittest.TestCase):
         "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwsk-SYNTHETICxNOTxAxKEYxABCDEFGHIJKLM",
         "see xoxb-SYNTHETIC-NOT-A-TOKEN then eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q and hf_SYNTHETICnotatokenABCD",
         "nothing to redact here",
+        ("hf_" + "a" * 17 + "eyJ-") * 3 + "." + "b" * 10 + "." + "c" * 10,
+        "eyJaaaaaaaaaa.aaaaaaaaaa.aaaaaaaya29." * 3,
+        "eyJ-hf_" + "a" * 20 + " eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     )
     # Near the credential broker's 4 MiB output cap.
-    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." * (300 * 1024), "sk-eyJ-" * (600 * 1024))
+    RUNS = (
+        "eyJ-" * (1024 * 1024),
+        "eyJAAAAAAAAAA." * (300 * 1024),
+        "sk-eyJ-" * (600 * 1024),
+        # Another shape's match that takes a JWT's prefix, over and over; and
+        # a JWT that ends where `ya29.`, whose alphabet holds `.`, starts.
+        ("hf_" + "a" * 17 + "eyJ-") * (160 * 1024) + "." + "b" * 10 + "." + "c" * 10,
+        "eyJaaaaaaaaaa.aaaaaaaaaa.aaaaaaaya29." * (110 * 1024),
+        "xoxb-aaaaaaaaaaeyJ_" * (220 * 1024),
+    )
 
     def test_redacts_what_the_alternation_redacts(self):
         for text in self.LAYOUTS:
