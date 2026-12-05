@@ -240,14 +240,26 @@ class RecordSourceTests(unittest.TestCase):
             with self.subTest(type=c["type"], ref=c["ref"]):
                 self.assertEqual(dm.source_refusal({"type": c["type"], "ref": c["ref"]}), c["want"])
 
-    def test_every_source_must_pass_and_none_is_no_source(self):
-        good = {"type": "pr", "ref": "acme/gitops#297"}
-        self.assertEqual(dm.sources_refusal(None), dm.SOURCE_REFUSAL_NONE)
-        self.assertEqual(dm.sources_refusal([]), dm.SOURCE_REFUSAL_NONE)
-        self.assertEqual(dm.sources_refusal([good]), "")
-        self.assertEqual(dm.sources_refusal([good, {"type": "pr", "ref": "acme/gitops"}]), dm.SOURCE_REFUSAL_BAD_REF)
-        self.assertEqual(dm.sources_refusal([good, "acme/gitops#1"]), dm.SOURCE_REFUSAL_UNKNOWN_TYPE)
-        self.assertEqual(dm.sources_refusal("acme/gitops#1"), dm.SOURCE_REFUSAL_UNKNOWN_TYPE)
+    def test_record_sources_agree_with_the_shared_fixture(self):
+        # Each sources list is read from frontmatter as written, validated and
+        # tagged, as a2a/memory's TestRecordSourcesAgreeWithTheSharedFixture does.
+        cases = json.loads(SOURCES_FIXTURE.read_text())["records"]
+        self.assertGreaterEqual(len(cases), 15)
+        for c in cases:
+            with self.subTest(c["name"]):
+                role = "project" if c["role"] == "project" else "managed"
+                fm = ("id: LES-2026-150\ntype: lesson\nstatus: proposed\ntitle: Checkout crash loop\n"
+                      f"date: \"2026-12-01\"\nrepo: acme/plans\nrole: {role}\nscope:\n  paths: [apps/checkout/**]\n")
+                if "sources" in c:
+                    fm += "sources: " + json.dumps(c["sources"]) + "\n"
+                rec = dm.parse_record("---\n" + fm + "---\n\n## Summary\nx\n", "knowledge/lessons/LES-2026-150.md")
+                got = [e[len("sources: "):] for e in dm.validate_record(rec) if e.startswith("sources: ")]
+                self.assertEqual(got[0] if got else "", c["want"])
+                tags = sorted(t[len("source:"):] for t in rec.tags() if t.startswith("source:"))
+                self.assertEqual(tags, c["tags"])
+                # Written back and read again, the sources are unchanged.
+                again = dm.parse_record(dm.render_record(rec.meta, rec.body), rec.path)
+                self.assertEqual(again.meta.get("sources"), rec.meta.get("sources"))
 
     def test_a_project_record_needs_sources(self):
         path = "knowledge/lessons/LES-2026-020-checkout.md"
@@ -267,11 +279,16 @@ class RecordSourceTests(unittest.TestCase):
         for errs in out["problems"].values():
             self.assertIn("sources: no-source", errs)
 
-    def test_any_records_sources_are_checked(self):
+    def test_a_shared_records_okf_sources_validate_and_project_mode_refuses_them(self):
+        # OKF v0.2 lets any entry list free-form sources; a shared record keeps
+        # them, and only validate --project holds it to a typed source.
         path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
         text = (self.r.path / path).read_text()
-        self.r.write(path, text.replace("---\n", "---\nsources:\n  - {type: ticket, ref: X-1}\n", 1))
+        self.r.write(path, text.replace(
+            "---\n", "---\nsources:\n  - https://example.com/postmortem\n  - {type: url, ref: https://example.com/x}\n", 1))
         rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
         self.assertEqual(rc, 1, out)
         self.assertIn("sources: unknown-source-type", out["problems"][path])
 
@@ -314,6 +331,39 @@ class RecordSourceTests(unittest.TestCase):
         self.assertIn("LES-2026-001", calls)
         # --role context stamps every record context, but never a project one.
         self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
+
+    def test_index_deletes_an_earlier_shared_copy_of_a_project_record_whatever_its_status(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        other = {"id": f"okf:{repo_id}:LES-2026-099", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale, other]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        # The project record's proposed copy goes; another proposed document
+        # with no git record is kept, as before.
+        self.assertEqual(deleted, [stale["id"]])
 
     def test_index_never_retains_a_project_record_from_an_extra_repo(self):
         extra = self.r.path.parent / "extra-project"
