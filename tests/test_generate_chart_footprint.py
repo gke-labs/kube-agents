@@ -1045,6 +1045,21 @@ class SessionPodFootprintTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gcf._session_ephemeral_storage(api)
 
+    def test_the_fleet_memory_limit_is_read_from_its_constant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = pathlib.Path(tmp)
+            (api / "a.go").write_text('package v1alpha1\n\nconst DefaultSessionMemoryLimitFleet = "6Gi"\n')
+            self.assertEqual(gcf._session_fleet_memory_limit(api), "6Gi")
+            (api / "a.go").write_text("package v1alpha1\n")
+            with self.assertRaises(ValueError) as caught:
+                gcf._session_fleet_memory_limit(api)
+            self.assertIn("DefaultSessionMemoryLimitFleet", str(caught.exception))
+
+    def test_the_session_pod_carries_the_fleet_memory_limit(self):
+        entry = gcf.extract_footprint()["operatorRenderedPerReplica"]["sessionPod"]
+        self.assertEqual(entry["memoryBytesLimitFleet"], gcf.parse_bytes(gcf._session_fleet_memory_limit()))
+        self.assertGreater(entry["memoryBytesLimitFleet"], entry["memoryBytesLimit"])
+
     def test_the_ephemeral_constant_matches_the_gateways(self):
         """The gateway still sets the pod's ephemeral storage from its own constant."""
         spawn = (gcf._ROOT / "a2a" / "gateway" / "spawn.go").read_text()

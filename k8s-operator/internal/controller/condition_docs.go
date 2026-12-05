@@ -28,7 +28,8 @@ type conditionDoc struct {
 // degradedConditionReasons are the reasons the Degraded condition carries,
 // for its row, in the order updateStatusReady ranks them. A parked pass reads
 // this order (degradedRanksAbove) when following poller-owned Degraded reasons
-// (A2ABusStreamsMissing and SlackConnectionFailed), so a new reason goes where
+// (A2ABusStreamsMissing, SlackConnectionFailed and
+// A2ABusServerOutsideMetaGroup), so a new reason goes where
 // the chain puts it. Listed by constant, so a renamed reason fails to compile;
 // a new reason has to be added here by hand (the writer passes it as a value,
 // which the completeness test cannot follow).
@@ -39,6 +40,7 @@ var degradedConditionReasons = []string{
 	conditionReasonA2ABusStreamsMissing,
 	conditionReasonA2AGatewayWaitingForTasks,
 	conditionReasonSlackConnectionFailed,
+	conditionReasonA2ABusServerOutsideMetaGroup,
 	conditionReasonInvalidCredentialProxyResources,
 	conditionReasonInvalidAgentAPIAuthResources,
 	conditionReasonInvalidShellSandboxResources,
@@ -78,7 +80,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	{
 		Type:    sessionHarnessCondition,
 		Written: "While spec.harness.sessionWorker.type names a harness this operator doesn't render",
-		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `claude-code`. Removed once the value is supported or unset.",
+		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",
 	},
 	{
 		Type:    dispatcherCeilingCondition,
@@ -99,6 +101,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    a2aCalloutStalledConditionType,
 		Written: "While the auth callout Deployment's rollout is past its progress deadline",
 		Meaning: "`status: True`, `Reason: ProgressDeadlineExceeded`. The bus applies a config change without waiting for every callout replica to load the current identity map, so until the rollout finishes some connections may be placed by the previous map. Check the `<agent>-a2a-callout` Deployment's rollout (`kubectl rollout status`) and its pods' events. Removed once the rollout completes.",
+	},
+	{
+		Type:    a2aBusImageHeldConditionType,
+		Written: "While the bus version guard keeps the bus off the server image the operator would render",
+		Meaning: "`status: True`, `Reason: OlderBusImageRefused`. The operator records the newest NATS server version it has rendered for the bus in the `kubeagents.x-k8s.io/a2a-bus-server-version` annotation, before the roll that starts it; with no record, the version the bus StatefulSet runs counts as one. It never applies an older server than that, or an image whose tag doesn't start with a server version, because an older server isn't promised to read a newer one's stores. It keeps the image the StatefulSet already runs if that is the operator's own image repository with a version at or above the record; otherwise it doesn't apply the StatefulSet, and the running bus is left as it is. An annotation that can't be read is treated the same way. This follows an operator rollback to a release with an older bus image, or a bus image (`A2A_NATS_IMAGE`, the chart's `a2aBus.images.nats`) set to an older version or to a reference without a version tag. A digest alone counts as versioned when it is one of the NATS images this operator has pinned; for any other, put the version tag in front of the digest (`<repository>:2.11.17-alpine@sha256:...`), which pins the same image. The record holds only a version, so it can't choose an image. The message names both images and what to do, and a Warning event with the same reason is sent when the message changes. Upgrade the operator, or set a bus image whose tag starts with the recorded version or a later one. Removing the annotation clears the guard; do that only for a bus whose data you can lose. Removed once the operator's image has a versioned tag at or above the record. Only operators from this release on read the record, so it protects rollbacks to this release and later.",
 	},
 	{
 		Type:    a2aProvisionRetryingConditionType,
@@ -129,6 +136,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Type:    busStreamsPresentConditionType,
 		Written: "Once `BusProvisioned` is True",
 		Meaning: "Whether the streams and KV buckets the provisioning Job creates are still on the bus, read every five minutes from the bus's metrics exporter on port 7777. `True`, `AllPresent`: every one was seen. `False`, `StreamsMissing`: three polls in a row found the ones the message names missing, and the operator deletes the completed provisioning Job so it runs again and recreates them (`Reprovisioning` while it runs); once `TASKS` is back after a loss, however it came back, the operator restarts the A2A gateway and the agent pod whose client container has been running since before the loss, because their `TASKS` consumers don't come back on their own (`A2ABusClientsRestarted`); one that started since binds by itself, and a restart that fails is retried on every poll, with `Reprovisioning` saying so. A loss of `TASKS` counts once three polls in a row saw it, or once the operator re-runs the Job while it's missing. It's kept in the `kubeagents.x-k8s.io/a2a-bus-tasks-lost` annotation, so removing the re-run record doesn't clear an owed restart; removing that annotation does. Re-runs are at most one per 15 minutes and three per 6 hours, recorded in the `kubeagents.x-k8s.io/a2a-bus-reprovision` annotation. A re-run that completed without bringing some of them back stops the re-runs for exactly those names (`ReprovisionDidNotRestore`), each lifted on its own once seen back or all of them when the annotation is removed. A loss of any other stream is still confirmed and re-run while a stop holds, and its message names the stopped ones. A failed Job is not re-run. While `False`, `Degraded` reads `A2ABusStreamsMissing`. `Unknown`, `DetectionUnavailable`: the bus runs without its exporter ([`A2A_NATS_EXPORTER_IMAGE`](/kube-agents/deploy/docker-images/)). `Unknown`, `ExporterUnreachable`: three polls in a row had no usable answer. No verdict is taken while the bus rolls, converts or provisions, and the condition keeps its last one meanwhile, however long that lasts; the bus's own conditions report the rollout.",
+	},
+	{
+		Type:    busMetaCurrentConditionType,
+		Written: "Once `BusProvisioned` is True on a bus of more than one server, by the five-minute bus poll while the bus is settled (no roll, conversion or bus migration; a provisioning Job held or running doesn't stop it, since a roll that re-creates the Job holds it until the meta group forms). Removed on a one-server bus, and while the operator doesn't know its own namespace and service account (it then can't reach the servers)",
+		Meaning: "Whether every bus server is in the JetStream meta group, read from each server's `/jsz` on its monitor port (with or without the metrics exporter). `True`, `AllCurrent`: the servers agree on a meta leader that lists every other server as current. `False`, `ServerOutsideMetaGroup`: a server has been outside the meta group for at least 5 minutes, either not listed as current by the leader the others agree on, or with no leader agreed at all. For one stray, the other servers still hold every stream's quorum, so the bus serves but one more server down stops it, and the message names the server, the leader, since when, and the `kubectl delete pod` that usually brings it back. With more than one server outside under an agreed leader, it says to leave the pods as they are. With no leader agreed, the message says the bus can't place or change streams and that it isn't one stray to restart. `Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`; `Ready` doesn't. `True`, `NoneOutsideLong`: a server named earlier has rejoined while another has been outside less than 5 minutes. A healthy server is listed current within seconds of its pod turning Ready, so one still outside after 5 minutes is stuck, not slow. A poll that can't read a server leaves the condition and the clock as they stand; a server not running (usually one being restarted) restarts the clock. A server the condition already names stays named while it's still outside, across an operator restart or a roll, from the time kept in the `kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. `A2ABusMetaGroup` is the provisioning Job's own check and is separate.",
 	},
 	{
 		Type:    a2aVerifierConditionType,
@@ -197,8 +209,8 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    scopeResolvedConditionType,
-		Written: "While `spec.scope` declares a folder, organization, Shared VPC host or Metrics Scope",
-		Meaning: "A Job named `<agent>-scope-publisher-<suffix>` (shortened for long names) resolves those members into the `<agent>-resolved-scope` ConfigMap 15 minutes after each start, or at once for a new membership when no run is active. `True`, `Resolved`: a lookup answered within twice the sum of 15 minutes and 5 minutes per started 100 of `maxProjects` (40 minutes at the default). `False` reasons: `Missing`, no readable result yet. `Stale`, no lookup answered within that bound. `HashMismatch`, the result predates the membership. `TooLarge`, the members did not fit. `Error`, read the Job's log. `UnownedServiceAccount`, somebody else owns `<agent>-scope-publisher`; delete it; it clears within 15 minutes. `ScopeRoleNotConferred`, the install has no `kube-agents-a2a-gateway-pod` admission policy from the chart, which the broker's scope role needs. `Ready` is unaffected.",
+		Written: "While a scope publisher may run (the chart renders the `kube-agents-a2a-gateway-pod` admission policy and `<agent>-scope-publisher` is this PlatformAgent's), for any `spec.scope`; and while `spec.scope` declares a folder, organization, Shared VPC host or Metrics Scope, also when one can't",
+		Meaning: "A Job named `<agent>-scope-publisher-<suffix>` (shortened for long names) resolves the scope's folders, organizations, Shared VPC hosts and Metrics Scopes, and lists the clusters of the management project and the explicit projects, into the `<agent>-resolved-scope` ConfigMap 15 minutes after each start, or at once for a new membership when no run is active. `True`, `Resolved`: a lookup answered within twice the sum of 15 minutes and 5 minutes per started 100 of `maxProjects` (40 minutes at the default). `False` reasons: `Missing`, no readable result yet. `Stale`, no lookup answered within that bound. `HashMismatch`, the result predates the membership. `TooLarge`, the members did not fit. `Error`, read the Job's log. `UnownedServiceAccount`, somebody else owns `<agent>-scope-publisher`; delete it; it clears within 15 minutes. `ScopeRoleNotConferred`, the install has no `kube-agents-a2a-gateway-pod` admission policy from the chart, which the broker's scope role needs. `ScopeBrokerNotReady`, there's no current result and the credential broker hasn't finished rolling out the template that grants the publisher the scope role; the message gives its replica counts, and no publisher Job starts until it has. `Ready` is unaffected.",
 	},
 	{
 		Type:    builtinSchedulesConditionType,

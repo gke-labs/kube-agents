@@ -162,12 +162,13 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:        route.Tier,
-		Scope:       route.Scope,
-		Profile:     route.Profile,
-		Delegate:    profileGrantDelegate,
-		Requester:   claims.Requester,
-		Interactive: claims.Interactive,
+		Tier:         route.Tier,
+		Scope:        route.Scope,
+		Profile:      route.Profile,
+		Delegate:     profileGrantDelegate,
+		Requester:    claims.Requester,
+		Interactive:  claims.Interactive,
+		ScheduledRun: claims.ScheduledRun,
 	})
 	if err != nil {
 		return nil, err
@@ -770,7 +771,7 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 	if rec.ActiveTask == nil || rec.ActiveTask.TaskID == child.ID {
 		rec.ActiveTask = &ActiveTask{TaskID: parent.ID, CorrelationID: parent.CorrelationID,
 			Capability: parent.Capability, SubmittedAt: parent.StartedAt, Ask: truncateRunes(parent.Request, askCap),
-			StatusMsgID: parent.StatusMsgID}
+			StatusMsgID: parent.StatusMsgID, LineNote: parent.LineNote}
 		setParentLine(rec, parent.ID, "")
 		rec.Addressee = parent.Addressee
 	}

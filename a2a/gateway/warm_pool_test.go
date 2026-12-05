@@ -490,6 +490,41 @@ func TestAWarmPodIsASessionPodWithNoTaskOrConversation(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("ns").UpdateStatus(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+
+	// A warm pod whose harness stamp isn't the gateway's (a pod from before
+	// the stamp counts as claude-code) is neither ready nor current, so the
+	// pool replaces it at once instead of letting it hold a slot. The spec,
+	// and so its warm shape, is the same either way.
+	for _, tc := range []struct {
+		name    string
+		stamp   string
+		current bool
+	}{
+		{"stamped with the gateway's harness", "core-agent", true},
+		{"no stamp, from before the stamp", "", false},
+		{"stamped with another harness", "antigravity", false},
+	} {
+		got, err := cs.CoreV1().Pods("ns").Get(context.Background(), name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.stamp == "" {
+			delete(got.Annotations, annoSessionHarness)
+		} else {
+			got.Annotations[annoSessionHarness] = tc.stamp
+		}
+		if _, err := cs.CoreV1().Pods("ns").Update(context.Background(), got, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		pods, err := s.WarmPods(context.Background())
+		if err != nil || len(pods) != 1 {
+			t.Fatalf("%s: WarmPods = %v, %v", tc.name, pods, err)
+		}
+		if pods[0].Current != tc.current || pods[0].Ready != tc.current {
+			t.Errorf("%s: Current %v Ready %v, want both %v", tc.name, pods[0].Current, pods[0].Ready, tc.current)
+		}
+	}
+
 	live, err := s.SessionPods(context.Background())
 	if err != nil || len(live) != 1 || live[0].SessionKey != "" || !live[0].Warm {
 		t.Errorf("SessionPods = %+v, %v; want the warm pod, marked, with no session key", live, err)
@@ -598,6 +633,8 @@ func TestAConfigChangeRetiresTheWarmPodsMadeUnderTheOldOne(t *testing.T) {
 		"scope":        func() { cfg.AuthorityScope = "namespace/team-b" },
 		"capability":   func() { cfg.CapabilityOptional = true },
 		"deadline":     func() { cfg.TaskDeadline = 45 * time.Minute },
+		// The install names a session harness: the pod's A2A_HARNESS moves.
+		"session harness": func() { cfg.SessionHarness = "core-agent" },
 	} {
 		saved := *cfg
 		change()
@@ -622,6 +659,39 @@ func TestAConfigChangeRetiresTheWarmPodsMadeUnderTheOldOne(t *testing.T) {
 			t.Fatalf("%d warm pods created, want a replacement", n)
 		}
 	})
+}
+
+// A warm pod is built from the same session pod spec as a cold spawn, so it
+// runs the same harness: none named, the worker's default (core-agent), and
+// one the install names, as A2A_HARNESS. A gateway with a harness it doesn't
+// render (claude-code, which the worker image no longer carries) names none.
+func TestAWarmPodRunsTheSessionHarness(t *testing.T) {
+	for _, c := range []struct{ harness, want string }{
+		{"", ""},
+		{"core-agent", "core-agent"},
+		{"claude-code", ""},
+	} {
+		cfg := &Config{Namespace: "ns", WorkerImage: "worker:1", SessionServiceAccount: "sa", TaskDeadline: 30 * time.Minute,
+			SessionReuse: true, SessionHarness: c.harness}
+		cs := k8sfake.NewSimpleClientset()
+		s := &podSpawner{cfg: cfg, client: cs, log: slog.Default()}
+		if err := s.SpawnWarm(context.Background(), "chat-otter-wharness"); err != nil {
+			t.Fatal(err)
+		}
+		pod, err := cs.CoreV1().Pods("ns").Get(context.Background(), "chat-otter-wharness", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, set := "", false
+		for _, e := range pod.Spec.Containers[0].Env {
+			if e.Name == lib.EnvHarness {
+				got, set = e.Value, true
+			}
+		}
+		if got != c.want || set != (c.want != "") {
+			t.Errorf("harness %q: the warm pod's A2A_HARNESS is set=%v %q, want %q", c.harness, set, got, c.want)
+		}
+	}
 }
 
 // The claim index is not all that keeps a pod to one conversation: a pod
@@ -993,5 +1063,51 @@ func TestAClaimReleasesTheTurnsCapHold(t *testing.T) {
 	}
 	if holds := r.g.capHoldSnapshot("", time.Now()); len(holds) != 0 {
 		t.Fatalf("the turn's cap hold outlived its claim (%d held), so the cap counts the conversation twice", len(holds))
+	}
+}
+
+// #8101: a gateway with no pool deletes the unclaimed warm pods an earlier
+// gateway's pool left, on its sweep, rather than leaving each to wait out
+// its idle exit. The route back to platform is the case that found it, and
+// a session route with warmSessions at 0 is the same. A claimed pod, a pod
+// something was published to, and one already going are left alone, and a
+// gateway that keeps a pool leaves its own pods to its pool.
+func TestAGatewayWithNoPoolSweepsTheWarmPodsAnEarlierPoolLeft(t *testing.T) {
+	const idle, claimed, used, going = "chat-otter-widle", "chat-otter-wclaimed", "chat-otter-wused", "chat-otter-wgoing"
+	for _, tc := range []struct {
+		name  string
+		start func(t *testing.T) (*rig, *fakeSpawner)
+		swept bool
+	}{
+		{"the platform route", func(t *testing.T) (*rig, *fakeSpawner) {
+			return startRigWithSpawnerCap(t, "platform", 4, warmOn(0, 4))
+		}, true},
+		{"the platform route with a warm count left set", func(t *testing.T) (*rig, *fakeSpawner) {
+			return startRigWithSpawnerCap(t, "platform", 4, warmOn(1, 4))
+		}, true},
+		{"the session route with warmSessions 0", startReuseRig, true},
+		{"the session route keeping a pool", startWarmRig, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, spawn := tc.start(t)
+			ctx := context.Background()
+			if err := r.g.reg.ClaimWarmPod(ctx, claimed, "discord:g1/t-claimed"); err != nil {
+				t.Fatal(err)
+			}
+			publishTaskTo(t, r, used, "task-lost-claim")
+			gone := readyWarm(going)
+			gone.Gone = true
+			spawn.setWarm(readyWarm(idle), readyWarm(claimed), readyWarm(used), gone)
+			r.g.sweepOnce(ctx)
+			deleted := spawn.deleted()
+			if got := slices.Contains(deleted, idle); got != tc.swept {
+				t.Fatalf("idle warm pod deleted = %v, want %v (deleted %v)", got, tc.swept, deleted)
+			}
+			for _, kept := range []string{claimed, used, going} {
+				if slices.Contains(deleted, kept) {
+					t.Errorf("the sweep deleted %s (deleted %v)", kept, deleted)
+				}
+			}
+		})
 	}
 }

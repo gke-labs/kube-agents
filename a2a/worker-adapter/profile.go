@@ -186,7 +186,11 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 			return err
 		}
 		logPersonaWarnings(cfg.Logger, w.persona)
-		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" {
+		// A harness that takes its delegate tool from the persona render
+		// (Claude Code) gets a second rendering with it. core-agent takes it
+		// from the per-turn delegate server instead (Config.DelegateMCP), so
+		// it needs none.
+		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" && pw.Harness != persona.CoreAgent {
 			if w.personaDelegate, _, err = renderPersona(pw, pw.Delegate, nil); err != nil {
 				return err
 			}
@@ -243,7 +247,8 @@ type profileWorker struct {
 	// the pod names none.
 	kubeProxy *KubeProxyLoopback
 	// personaDelegate is the same persona rendered with the delegate tool,
-	// for a profile that delegates; nil otherwise.
+	// for a profile that delegates on a harness whose render carries it; nil
+	// otherwise, and always on core-agent (Config.DelegateMCP carries it).
 	personaDelegate *persona.Output
 }
 
@@ -708,6 +713,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
 	removeRefusals := w.makeWriteRefusalFile(&cfg)
+	removeActiveSkill := w.makeActiveSkillFile(&cfg)
 	// The worker stops short of the dispatcher's deadline, so its own
 	// terminal and final renewal land first.
 	cfg.TaskDeadline = time.Until(h.offer.Deadline) - w.pw.deadlineMargin
@@ -753,6 +759,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		removeConfig()
 		removeToken()
 		removeRefusals()
+		removeActiveSkill()
 		closeTaskBus()
 		h.done <- out
 	}()
@@ -890,6 +897,20 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 	cfg.WriteRefusalFile = path
 	cfg.HarnessEnv = append(cfg.HarnessEnv, EnvWriteRefusalFile+"="+path, EnvWriteRefusalTask+"="+cfg.TaskID)
 	return func() { _ = os.Remove(path) }
+}
+
+// makeActiveSkillFile binds the per-task active-skill file beside
+// TaskTokenFile (outside the model's writable workdir) so core-agent-harness
+// can record loaded skills for mcp-relay and credential_proxy_client. Any
+// leftover file from an earlier task is removed first and again on task exit.
+func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
+	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
+	if path == "" {
+		return func() {}
+	}
+	ClearActiveSkill(path)
+	cfg.ActiveSkillFile = path
+	return func() { ClearActiveSkill(path) }
 }
 
 // finish sends the final renewal for a task whose terminal went out. A task

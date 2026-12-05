@@ -77,10 +77,12 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   it publishes one `activity` entry on the bus (the tool's name and input, and the call's id
   where the driver reads one). The publish is best-effort. The event for a tool result of the
   Antigravity driver carries no field: no id, no error flag, no result, no duration. The event of
-  the core-agent driver carries the tool, the text and a failed flag, and not the call's id.
+  the core-agent driver carries the tool, the text, a failed flag and the call's id.
   Since row 2 was built, the event of the Claude Code driver carries the call's id and the error
   flag, and the adapter writes the log lines of [The per-tool record](#the-per-tool-record) for
-  the tool calls of a profile task. The adapter writes no file for a tool call.
+  the tool calls of a profile task. The adapter writes no audit log file for a tool call
+  (`core-agent-harness` writes only the per-task `active-skill` attribution file when a persona
+  skill loads).
 - The broker's records. An `/v1/exec` call leaves a start record and an outcome record, each
   with the task id and the credential's id in its principal and with no argument. An MCP relay
   call leaves two lines. A `/v1/vcs/` call that succeeds leaves a metric and the HTTP request
@@ -94,11 +96,12 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   renders a `notice` artifact ("a PR it opened"); nothing produces one.
 - Telemetry. A worker pod emits no trace and no metric. Its one structured per-tool log is the
   record of row 2.
-- The second harness. The AgentProfile accepts the harness type `claude-code` only, and the
-  persona format has no Antigravity adapter. So a hook can be rendered for one harness of a
-  profile worker today. [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that
-  nothing can require one harness's feature, so a record that the platform needs cannot depend
-  on a persona hook.
+- The second harness. The harness type of an AgentProfile is `core-agent` when it is absent, the
+  operator refuses a profile whose type is `claude-code`, and the persona format has no
+  Antigravity adapter. The core-agent harness reads no configuration directory, so a hook can be
+  rendered for no harness that runs a profile worker today.
+  [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that nothing can require one
+  harness's feature, so a record that the platform needs cannot depend on a persona hook.
 - Skills from AgentPlugins. No persona holds the stockout investigator's skill.
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) plans shared skill packs that mount
   as plugins (#1726). No code does that.
@@ -152,8 +155,8 @@ The adapter's per-tool line is the one line for a tool call. The hooks design
 This line is the trail of the telemetry design, and the adapter copies no activity entry to
 stderr.
 
-What the drivers get. The Claude Code driver and the adapter have it; the two other drivers do
-not have it today:
+What the drivers get. The Claude Code driver, the core-agent driver and the adapter have it; the
+Antigravity driver does not have it today:
 
 - The Claude Code driver reads the call's id on the tool call, and the same id and the error
   flag on the tool result. The result event carries them to the adapter.
@@ -165,9 +168,10 @@ not have it today:
   fields. Until it reads the end state, each end line under that driver would say `status: ok`,
   also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
   in the list of denied actions at the end. Antigravity cannot run a profile task today.
-- The core-agent driver has more today: its result event carries the tool and a failed flag,
-  and its wire has the call's id, which the driver does not pass on. The AgentProfile does not
-  accept that harness type today.
+- The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
+  and a failed flag on the tool result. The result event carries them to the adapter. Its skill
+  call is a call of `load_skill`, and the skill's name is the `name` key of that call's input. A
+  profile task runs on that harness type.
 
 Limits of the record:
 
@@ -175,8 +179,7 @@ Limits of the record:
   harness, a cancel, a deadline) leaves its start line only. Events that the adapter drains
   after an abandon, or after it stops the harness at a write refusal, leave no line. An end line
   has no duration when its call id was cut for the line, when more than 1024 calls wait for a
-  result, or when the driver reads no call id on the result. The core-agent driver reads none
-  there, so none of its end lines has a duration.
+  result, or when the driver reads no call id on the result.
 - The harness reports it. The harness and each tool run as one user, so treat a line as one
   that a process in the worker can omit or forge. For a `/v1/exec` call and an MCP relay call,
   the broker's record is the one that counts. For a `/v1/vcs/` call the broker's record is the
@@ -312,7 +315,8 @@ that commit and was read at `ca2fe48e4`); the fields of a tool step in
 the recorded Antigravity stream; the broker's records for `/v1/exec` and the MCP relay; the
 broker's in-memory record and the claim token at `proposal-create`; that the worker image's
 client prints the token and that no worker code removes it; the profile's relay tools; the
-harness type that the AgentProfile accepts and the missing Antigravity adapter; that no profile
+harness type that the AgentProfile accepts (read again at `eedfe6622`, after the operator began
+to refuse `claude-code`) and the missing Antigravity adapter; that no profile
 controller names an AgentPlugin; that the worker's code names no trace or log shipper; that
 nothing in the bus code produces a `notice` artifact.
 

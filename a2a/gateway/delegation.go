@@ -470,6 +470,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		ProfileChain:         childProfileChain(parent, profileParent),
 		BatchRound:           mintRound(parent, profileParent),
 		Scheduled:            profileParent && parent.belowSchedule(),
+		ScheduledRun:         parent.ScheduledRun,
 		SteerAuthors:         parent.SteerAuthors,
 		SteerAuthorsOverflow: parent.SteerAuthorsOverflow,
 		RootTaskID:           parent.rootID(),
@@ -725,6 +726,7 @@ func (g *Gateway) mintBatch(ctx context.Context, rec *SessionRecord, taskID stri
 			// Below a scheduled run, as a single child is: the mark is what
 			// holds this child's own delegation to the unattended card check.
 			Scheduled:            profileParent && parent.belowSchedule(),
+			ScheduledRun:         parent.ScheduledRun,
 			SteerAuthors:         parent.SteerAuthors,
 			SteerAuthorsOverflow: parent.SteerAuthorsOverflow,
 			RootTaskID:           parent.rootID(),
@@ -1317,11 +1319,16 @@ func (g *Gateway) liveChild(ctx context.Context, rec *SessionRecord) string {
 }
 
 // setParentLine records (or, given "", clears) the delegating turn's
-// rolling-line message on its history entry.
+// rolling-line message on its history entry, and backfills LineNote from
+// the active task if missing on the entry.
 func setParentLine(rec *SessionRecord, taskID, statusMsgID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == taskID {
 			rec.Tasks[i].StatusMsgID = statusMsgID
+			if statusMsgID != "" && rec.ActiveTask != nil && rec.ActiveTask.TaskID == taskID &&
+				rec.ActiveTask.LineNote != "" && rec.Tasks[i].LineNote == "" {
+				rec.Tasks[i].LineNote = rec.ActiveTask.LineNote
+			}
 		}
 	}
 }
@@ -1559,7 +1566,8 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		// A wake continues its parent's chain, so it carries the schedule
 		// mark too (belowSchedule reads the task's own field, not a walk):
 		// a delegation from it is checked as one below a schedule.
-		Scheduled: parent.belowSchedule(),
+		Scheduled:    parent.belowSchedule(),
+		ScheduledRun: parent.ScheduledRun,
 	})
 	if !ok {
 		// startTaskWith has said why. A wake that never reached the bus

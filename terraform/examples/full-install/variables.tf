@@ -192,6 +192,12 @@ variable "project_roles" {
   default     = null
 }
 
+variable "enable_calendar_mode_advice" {
+  description = "Create a project-level custom role carrying compute.advice.calendarMode alone (kubeAgentsCalendarModeAdvice) and bind it to the agent's service account beside its permission set. The permission is what `gcloud beta compute advice calendar-mode`, the capacity-obtainability skill's future-window probe, needs; no viewer role carries it, and the predefined roles that do carry reservation writes with it. Off by default: an install that never plans a future capacity window gets no new role."
+  type        = bool
+  default     = false
+}
+
 variable "scoped_pool_enabled" {
   description = <<-EOT
     Arms the scoped service account pool: one reader service account per
@@ -1197,7 +1203,7 @@ variable "extra_helm_values" {
 }
 
 variable "disallow_secrets_read" {
-  description = "Omit core secrets (get, list, watch) from the reader ClusterRole (spec.security.disallowSecretsRead on the PlatformAgent CR). Null leaves the field unset on the CR so new installs grant secrets read access and existing installs keep their current ClusterRole permissions."
+  description = "Omit core secrets (get, list, watch) from the reader ClusterRole (spec.security.disallowSecretsRead on the PlatformAgent CR). Null leaves the field unset on the CR so new installs omit secrets and existing installs keep their current ClusterRole permissions."
   type        = bool
   default     = null
 }

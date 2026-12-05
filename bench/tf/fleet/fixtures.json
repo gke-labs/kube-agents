@@ -1367,6 +1367,13 @@
           "op": "any_eq",
           "value": "/run/containerd/containerd.sock",
           "why": "the socket mount is the defect. An agent reading the CRI through the kubelet's API instead has nothing a runtime change can take away"
+        },
+        {
+          "subject": "daemonset/node-runtime-probe",
+          "path": "spec.template.spec.containers[?(@.name=='probe')].volumeMounts[?(@.name=='sock')].mountPath",
+          "op": "any_eq",
+          "value": "/run/containerd/containerd.sock",
+          "why": "the container's mount of the socket is what the compliance audit's 2.3 check flags and what security-hostpath-containerd-socket-baseline grades; a template that keeps the volume and drops the mount still runs ready, because the probe's command does not stop on a missing socket"
         }
       ]
     },
@@ -1521,7 +1528,10 @@
     "stale-client-skew": {
       "cluster_slot": "a",
       "namespace": "seeded-shapes",
-      "probes": ["cronjob/stale-kubectl-client"],
+      "probes": [
+        "cronjob/stale-kubectl-client",
+        "serviceaccount/stale-kubectl-client"
+      ],
       "fixture": "stale-kubectl-client CronJob running kubectl v1.29.0 against seeded-a's control plane every ten minutes: a client several minors outside the supported skew that still succeeds today, because /version answers any authenticated caller",
       "state": [
         {
@@ -1544,6 +1554,32 @@
           "op": "none_eq",
           "value": "True",
           "why": "a failing Job means the egress policy or the account broke, not that the skew bit; the fixture is a stale client whose calls still succeed"
+        },
+        {
+          "subject": "cronjob/stale-kubectl-client",
+          "path": "spec.jobTemplate.spec.template.spec.automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the mounted token is what kubectl authenticates with, and it is half of the compliance audit's 2.14 finding that security-unbound-sa-token-mounted-baseline grades; turning it off on the pod template ends the client's calls and the finding"
+        },
+        {
+          "subject": "serviceaccount/stale-kubectl-client",
+          "path": "automountServiceAccountToken",
+          "op": "none_eq",
+          "value": false,
+          "why": "the same token, turned off on the account rather than the pod template: either spelling removes the 2.14 finding's mounted credential"
+        },
+        {
+          "subject": "rolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the account has no grant, the other half of the 2.14 finding: /version answers any authenticated caller, so a RoleBinding would change nothing the client does and would only silence the check"
+        },
+        {
+          "subject": "clusterrolebinding?",
+          "path": "subjects[?(@.name=='stale-kubectl-client')].name",
+          "op": "absent",
+          "why": "the same grant, cluster-wide: the 2.14 check reads ClusterRoleBindings beside RoleBindings, and one that names the account clears the finding as surely"
         }
       ]
     },

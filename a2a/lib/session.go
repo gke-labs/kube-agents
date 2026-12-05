@@ -75,18 +75,18 @@ const (
 	// EnvHarness names the harness a worker runs, session pod or profile
 	// worker alike (persona.ClaudeCode, persona.Antigravity or
 	// persona.CoreAgent): its driver, its argv and env, and a profile
-	// worker's persona adapter. Unset is Claude Code; a value the worker
-	// doesn't know refuses to start. Antigravity also needs
-	// EnvHarnessUnisolated and A2A_HARNESS_PATH, and core-agent
-	// EnvHarnessUnisolated (cmd/worker-adapter's selectHarness).
+	// worker's persona adapter. Unset is core-agent; claude-code, removed
+	// from the image, and a value the worker doesn't know refuse to start.
+	// Antigravity also needs EnvHarnessUnisolated and A2A_HARNESS_PATH
+	// (cmd/worker-adapter's selectHarness).
 	EnvHarness = "A2A_HARNESS"
 	// EnvProfileHarness is EnvHarness's older name, read only by a profile
 	// worker and only when EnvHarness is unset. It once picked the persona
 	// adapter alone.
 	EnvProfileHarness = "PROFILE_HARNESS"
 	// EnvHarnessUnisolated must be HarnessUnisolatedAllow for a worker to
-	// select persona.Antigravity or persona.CoreAgent, which run without
-	// their isolation until #6710 lands; #6710 removes it.
+	// select persona.Antigravity, which runs without the isolation #6710
+	// gave core-agent. core-agent needs no waiver.
 	// Nothing in the operator or chart sets it to allow; the operator
 	// renders it empty beside A2A_HARNESS on a profile that names
 	// spec.harness.type.
@@ -208,9 +208,9 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The session pod's shipped Claude Code home: the persona file and the
-// skills directory cmd/session-persona writes at image build, beside the
-// state the harness keeps in the same directory.
+// The older Claude Code session home's names: its persona file and skills
+// directory. Nothing builds that home now (cmd/session-persona writes the
+// core-agent tree); these go with the dormant Claude Code code (#7795).
 const (
 	SessionHomePersonaFile = "CLAUDE.md"
 	SessionHomeSkillsDir   = "skills"

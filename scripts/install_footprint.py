@@ -133,8 +133,7 @@ FLAGGED_WHEN = {
 TRANSIENT_LABELS = {
     "scopePublisher": (
         "Scope publisher Job",
-        "One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder,"
-        " organization, Shared VPC host or Metrics Scope",
+        "One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on",
     ),
 }
 
@@ -390,6 +389,11 @@ def _session_share_sentence() -> str:
         f" limits equal to requests: {cpu(a['sessionRequestsCpu'])} CPU and"
         f" {memory(a['sessionRequestsMemory'])} memory at the same cap, the figures the quota preflight"
         " uses on Autopilot (the Autopilot profile's row above carries them)."
+        f" On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit"
+        f" defaults to {memory(_session_pod()['memoryBytesLimitFleet'])} instead, with the request unchanged,"
+        " so its cluster-wide `kubectl` lists fit the kubectl admission"
+        " ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight"
+        " counts that limit."
     )
 
 

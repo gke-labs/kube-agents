@@ -53,6 +53,8 @@ readonly DISPATCHER_JOB_VAP_SRC=k8s-operator/config/admission/a2a-dispatcher-job
 readonly DISPATCHER_JOB_VAP_TPL=charts/kube-agents/templates/a2a-dispatcher-job-admission-policy.yaml
 readonly SCHEDULE_BUILTIN_VAP_SRC=k8s-operator/config/admission/agentschedule-builtin-policy.yaml
 readonly SCHEDULE_BUILTIN_VAP_TPL=charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml
+readonly SCHEDULE_CREATOR_VAP_SRC=k8s-operator/config/admission/agentschedule-creator-policy.yaml
+readonly SCHEDULE_CREATOR_VAP_TPL=charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
 readonly WEBHOOK_SRC_DIR=k8s-operator/config/webhook
 readonly WEBHOOK_TPL=charts/kube-agents/templates/operator-webhooks.yaml
 readonly WEBHOOK_CHECK=hack/check_chart_webhooks.py
@@ -218,6 +220,28 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$SCHEDULE_BUILTIN_VAP_TPL"
+fi
+
+# The AgentSchedule creator policy: under its helper, because the operator Deployment's
+# A2A_AGENTSCHEDULE_CREATOR_POLICY is rendered from that helper too, and with one substitution:
+# the release's operator in place of the kustomize path's, the one identity it exempts.
+[[ -f "$SCHEDULE_CREATOR_VAP_SRC" ]] || fail "admission policy source missing: $SCHEDULE_CREATOR_VAP_SRC"
+tmp=$(mktemp)
+{
+  echo '{{- if include "kube-agents.agentScheduleCreatorPolicyEnabled" . }}'
+  echo "# GENERATED from $SCHEDULE_CREATOR_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# Rendered where kube-agents.agentScheduleCreatorPolicyEnabled (_helpers.tpl) holds: the'
+  echo '# admissionPolicy values gate, on Kubernetes >= 1.30. The operator'"'"'s A2A_AGENTSCHEDULE_CREATOR_POLICY'
+  echo '# is set from the same helper.'
+  sed "s|'system:serviceaccount:kubeagents-system:kubeagents-controller'|'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'|" "$SCHEDULE_CREATOR_VAP_SRC"
+  echo '{{- end }}'
+} >"$tmp"
+
+if $check; then
+  diff -u "$SCHEDULE_CREATOR_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $SCHEDULE_CREATOR_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$SCHEDULE_CREATOR_VAP_TPL"
 fi
 
 # The gateway's pod policy: the same shape, under the helper rather than an inline gate,

@@ -215,6 +215,19 @@ true
 {{- end }}
 
 {{/*
+Whether the chart renders the AgentSchedule creator admission policy
+(templates/agentschedule-creator-admission-policy.yaml): the admissionPolicy
+values gate, on Kubernetes >= 1.30, where ValidatingAdmissionPolicy is v1. The
+operator Deployment sets A2A_AGENTSCHEDULE_CREATOR_POLICY from the same helper,
+and the operator admits no user schedule without it (CreatorPolicyMissing).
+*/}}
+{{- define "kube-agents.agentScheduleCreatorPolicyEnabled" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
 Whether the chart renders the A2A dispatcher's Job admission policy
 (templates/a2a-dispatcher-job-admission-policy.yaml): the same condition, and
 on an upgrade, its param kind's CRD (DispatchJobTemplate) already installed.
@@ -1141,7 +1154,7 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
   `thought`, where nothing downstream can tell it from the answer; asking for
   the thoughts gives them a channel of their own. Of the
   settings LiteLLM maps to includeThoughts, this is the one that changes
-  nothing else: with no budget_tokens, LiteLLM v1.108.6
+  nothing else: with no budget_tokens, LiteLLM v1.108.18
   (VertexGeminiConfig._map_thinking_param) sends includeThoughts alone on
   Gemini 3.x, no thinkingLevel, so the model keeps its own depth; on 2.5 it
   sends no thinkingBudget either.
@@ -1245,7 +1258,7 @@ callbacks is the formatted list of LiteLLM callbacks, built by the caller.
 {{- /*
   The spend ceiling, as router_settings.provider_budget_config for the one
   provider every alias routes to. LiteLLM's router budget limiter
-  (litellm/router_strategy/budget_limiter.py, v1.108.6) adds each response's
+  (litellm/router_strategy/budget_limiter.py, v1.108.18) adds each response's
   cost to a per-provider counter in the router's cache, filters the provider's
   deployments out once the counter reaches budget_limit, and lets the counter
   expire time_period after the window opened (at router start for the first
@@ -1343,7 +1356,7 @@ litellm_settings:
   callbacks: {{ .callbacks }}
   {{- /*
     /metrics stays open to the scrape, as it was while the gateway had no
-    master key: LiteLLM v1.108.6 runs its auth on /metrics unless this is
+    master key: LiteLLM v1.108.18 runs its auth on /metrics unless this is
     false (litellm/__init__.py, prometheus_auth_middleware.py), and the
     managed-Prometheus scrape sends no key. Set as an attribute of the
     litellm module, like every other key here (proxy_server.py, load_config).
@@ -3400,6 +3413,13 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
 {{- /* The surge pods every chart workload's rollout can add (kube-agents.surgePods), the figure
        kube-agents.chartQuotaPods stamps. */ -}}
 {{- $chartSurgePods := 0 -}}
+{{- /* The scope publisher's Job pods in the totals, for the refusal's note. */ -}}
+{{- $spPods := 0 -}}
+{{- $spCountedBefore := false -}}
+{{- $spReqCpu := 0 -}}
+{{- $spLimCpu := 0 -}}
+{{- $spReqMem := 0 -}}
+{{- $spLimMem := 0 -}}
 {{- $surgeCpuReq := 0 -}}
 {{- $surgeCpuLim := 0 -}}
 {{- $surgeMemReq := 0 -}}
@@ -3920,19 +3940,15 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- /* The scope publisher's Job pod (files/transient-pods.yaml, #4816): the operator
-         starts one every 15 minutes, never two at once, where the gateway pod policy is on
-         and the scope names something to resolve. No golden declares such a scope, so
-         footprint.yaml has no entry for it. The policy is on where the chart renders it, or
+         starts one every 15 minutes, never two at once, where the gateway pod policy is on,
+         whatever the scope declares (#7106). No golden renders the Job, so footprint.yaml
+         has no entry for it. The policy is on where the chart renders it, or
          where operator.extraEnv sets A2A_GATEWAY_POD_POLICY to "true" or in a form the chart
          cannot read. extraEnv overrides the chart's entry, so one setting it off would turn the
-         publisher off; this counts the pod anyway, an over-count by design. A list declared on
-         the PlatformAgent by hand, outside platformAgent.scope, is not seen here. */ -}}
+         publisher off; this counts the pod anyway, an over-count by design. */ -}}
   {{- $transientFile := .Files.Get "files/transient-pods.yaml" | fromYaml -}}
   {{- $sp := index $transientFile "scopePublisher" -}}
-  {{- $spOK := and (kindIs "map" $sp) (kindIs "slice" (index $sp "scopeMembers")) -}}
-  {{- range $field := (ternary (index ($sp | default dict) "scopeMembers") list $spOK) -}}
-    {{- $spOK = and $spOK (kindIs "string" $field) -}}
-  {{- end -}}
+  {{- $spOK := kindIs "map" $sp -}}
   {{- range $key := list "pods" "cpuMillisRequest" "cpuMillisLimit" "memoryBytesRequest" "memoryBytesLimit" "ephemeralStorageBytesRequest" "ephemeralStorageBytesLimit" -}}
     {{- $spOK = and $spOK (or (kindIs "float64" (index ($sp | default dict) $key)) (kindIs "int64" (index ($sp | default dict) $key)) (kindIs "int" (index ($sp | default dict) $key))) -}}
   {{- end -}}
@@ -3946,17 +3962,19 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       {{- $policy = or $policy (hasKey $e "valueFrom") (and (hasKey $e "value") (not (kindIs "string" $v)) (not (kindIs "invalid" $v))) (and (kindIs "string" $v) (or (eq $v "true") (contains "$(" $v))) -}}
     {{- end -}}
   {{- end -}}
-  {{- $scope := .Values.platformAgent.scope -}}
-  {{- $members := false -}}
-  {{- if kindIs "map" $scope -}}
-    {{- range $field := $sp.scopeMembers -}}
-      {{- if gt (len (index $scope $field | default list)) 0 -}}
-        {{- $members = true -}}
+  {{- if $policy -}}
+    {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spPods = $n -}}
+    {{- /* Before #7106 the pod counted only for a scope naming one of these; the
+           refusal says what changed only where this release changed it. */ -}}
+    {{- $scope := .Values.platformAgent.scope -}}
+    {{- if kindIs "map" $scope -}}
+      {{- range $field := list "folders" "organizations" "sharedVpcHosts" "metricsScopes" -}}
+        {{- if gt (len (index $scope $field | default list)) 0 -}}
+          {{- $spCountedBefore = true -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
-  {{- end -}}
-  {{- if and $policy $members -}}
-    {{- $n := $sp.pods | default 1 | int64 -}}
     {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
     {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
     {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
@@ -3973,6 +3991,10 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
       {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
     {{- end -}}
+    {{- $spReqCpu = mul $n $spCpuReq -}}
+    {{- $spLimCpu = mul $n $spCpuLim -}}
+    {{- $spReqMem = mul $n $spMemReq -}}
+    {{- $spLimMem = mul $n $spMemLim -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
     {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
     {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
@@ -4070,6 +4092,10 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       "surgeRequestsMemory" $surgeMemReq "surgeLimitsMemory" $surgeMemLim
       "surgeRequestsEphemeral" $surgeEphReq "surgeLimitsEphemeral" $surgeEphLim
       "chartSurgePods" $chartSurgePods
+      "scopePublisherPods" $spPods
+      "scopePublisherCountedBefore" $spCountedBefore
+      "scopePublisherRequestsCpu" $spReqCpu "scopePublisherLimitsCpu" $spLimCpu
+      "scopePublisherRequestsMemory" $spReqMem "scopePublisherLimitsMemory" $spLimMem
       "maxSessions" (include "kube-agents.clampInt64" ($session.maxSessions | default 0) | int64)
       "sessionPods" (include "kube-agents.clampInt64" ($session.pods | default 0) | int64)
       "sessionRequestsCpu" (include "kube-agents.clampInt64" ($session.requestsCpu | default 0) | int64) "sessionLimitsCpu" (include "kube-agents.clampInt64" ($session.limitsCpu | default 0) | int64)
@@ -4141,7 +4167,28 @@ true
        would refuse at start) keeps its default. Negative is read off the sign before
        parsing, since the quantity parsers take no sign. */ -}}
 {{- $set := dict -}}
-{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" ($pod.memoryBytesLimit | int64) -}}
+{{- /* The memory limit's default follows the install's kubectl cost tier (#6988): the
+       operator's kubectlCostTier reads spec.deployment.env's first literal
+       KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and lowercased, and on "fleet" the session
+       pod's limit defaults to the footprint's memoryBytesLimitFleet
+       (ResolveSessionResourcesForTier). An entry with a valueFrom is never read; an empty
+       valueFrom counts as none, since the CR template drops it. */ -}}
+{{- $memoryLimit := $pod.memoryBytesLimit | int64 -}}
+{{- $tier := "" -}}
+{{- $tierSeen := false -}}
+{{- range $e := (((.Values.platformAgent | default dict).deployment | default dict).env | default list) -}}
+  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (index $e "valueFrom")) -}}
+    {{- $tierSeen = true -}}
+    {{- $tier = lower (trim (toString (index $e "value" | default ""))) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $tier "fleet" -}}
+  {{- if not (hasKey $pod "memoryBytesLimitFleet") -}}
+    {{- fail "quota preflight: footprint.yaml's sessionPod has no memoryBytesLimitFleet, so a fleet-tier install's session pods cannot be sized. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." -}}
+  {{- end -}}
+  {{- $memoryLimit = $pod.memoryBytesLimitFleet | int64 -}}
+{{- end -}}
+{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" $memoryLimit -}}
 {{- range $side, $sideOverride := dict "requests" $oReq "limits" $oLim -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $raw := index $sideOverride $resource -}}
@@ -4409,6 +4456,13 @@ true
           {{- $sessionScale = "platformAgent.harness.tuning.maxSessions, warmSessions and sessionResources scale them" -}}
         {{- end -}}
         {{- $ephNote = printf "%s\n(required includes %s: %d pods, %dm CPU and %dMi memory requested%s; %s)" $ephNote $sessionWhat (include "kube-agents.clampInt64" $r.sessionPods | int64) (include "kube-agents.clampInt64" $r.sessionRequestsCpu | int64) (div (include "kube-agents.clampInt64" $r.sessionRequestsMemory | int64) 1048576) (ternary ", at GKE Autopilot's per-Pod minimums (250m and 512Mi without Pod bursting) where those exceed the configured request" "" (eq (include "kube-agents.gkeAutopilot" $ctx) "true")) $sessionScale -}}
+      {{- end -}}
+      {{- /* The scope publisher's Job pod, counted on every scope since #7106 (only for a
+             scope naming a folder, organization, Shared VPC host or Metrics Scope before), so
+             a quota that fit the release before reads what changed. */ -}}
+      {{- if gt (int64 ($r.scopePublisherPods | default 0)) 0 -}}
+        {{- $spSince := ternary "" ", for every scope since this release; before, only for a scope naming a folder, organization, Shared VPC host or Metrics Scope" (eq (toString $r.scopePublisherCountedBefore) "true") -}}
+        {{- $ephNote = printf "%s\n(required includes the scope publisher's Job pod, which the operator starts every 15 minutes wherever the gateway pod policy is on%s: %d pod, %dm CPU and %dMi memory requested, %dm CPU and %dMi memory limit)" $ephNote $spSince (int64 $r.scopePublisherPods) (int64 $r.scopePublisherRequestsCpu) (div (int64 $r.scopePublisherRequestsMemory) 1048576) (int64 $r.scopePublisherLimitsCpu) (div (int64 $r.scopePublisherLimitsMemory) 1048576) -}}
       {{- end -}}
       {{- $report := printf "ResourceQuota %q in namespace %q has insufficient capacity for release %q:\n%s\n\nRemediation: increase the quota with:\n  %s\n(those values leave room for one rollout surge Pod, except for claim counts and storage, which a surge Pod does not add to)%s" $qName $ctx.Release.Namespace $ctx.Release.Name (join "\n" $shortfalls) $patchCmd $ephNote -}}
       {{- $quotaReports = append $quotaReports $report -}}

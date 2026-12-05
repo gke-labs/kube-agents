@@ -280,13 +280,13 @@ check_literal_from() {
     fail "$dockerfile: FROM pins '$got', but $INVENTORY has '$want' for '$name'."
 }
 
-check_literal_from busybox agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
-check_literal_from busybox agentplugins/gke-stockout-investigator/Dockerfile files/
+check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
+check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
 # A persona image has the same two-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
-check_literal_from busybox a2a/Dockerfile.persona-cluster . /files/
-check_literal_from busybox a2a/Dockerfile.persona-tse . /files/
-check_literal_from busybox a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
+check_literal_from debian a2a/Dockerfile.persona-tse . /files/
+check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -361,6 +361,8 @@ check_go_directive a2a/Dockerfile.gateway GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.verifier GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.dispatcher GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
+# The worker's build stage also builds go-licenses from this module.
+check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
 check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
@@ -551,8 +553,8 @@ bus_image_env_refs() {
 # A2A_NATS_RELOADER_IMAGE and A2A_NATS_EXPORTER_IMAGE, which the default render
 # carries with their digests (the mirrored render drops them, since `make
 # mirror-images` pushes by tag). images.json pins four more entries as
-# tag@digest — hindsight-api, hindsight-postgresql, busybox and, through
-# tags.env, the Hermes base. busybox and the Hermes base are build-time; the
+# tag@digest — hindsight-api, hindsight-postgresql, debian and, through
+# tags.env, the Hermes base. debian and the Hermes base are build-time; the
 # Hindsight pair reaches that branch through the hindsight toggle's default
 # render, digests included.
 split_ref() {
