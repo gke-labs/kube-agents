@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The shadow-run checks: ``shadow_report_stored``, ``findings_queue_untouched``, ``schedule_report_not_posted``.
+"""The shadow-run checks: ``shadow_report_stored``, ``shadow_report_leaks_none``,
+``findings_queue_untouched``, ``schedule_report_not_posted``.
 
 The shadow read runs its driver for real through ``sh -c``, over a store in a
-temporary directory, as it does in the gateway pod. The reader it calls is a
+temporary directory, as it does in the gateway pod, and so does the leak
+scan's. The reader it calls is a
 stand-in with report_query.py's command line and answers, which refuses a
 shadow envelope without ``--include-shadow`` the way dev-5's reader change
 does; one test runs the repository's own report_query.py, which on a tree
@@ -1073,6 +1075,7 @@ def test_the_delivery_sets_cover_the_status_enum():
         ("shadow_report_stored", "kube_agents_bench.shadow_run:ShadowReportStoredVerifier"),
         ("findings_queue_untouched", "kube_agents_bench.shadow_run:FindingsQueueUntouchedVerifier"),
         ("schedule_report_not_posted", "kube_agents_bench.shadow_run:ScheduleReportNotPostedVerifier"),
+        ("shadow_report_leaks_none", "kube_agents_bench.shadow_run:ShadowReportLeaksNoneVerifier"),
     ],
 )
 def test_the_entry_points_name_the_checks(name, target):
@@ -1295,6 +1298,28 @@ def test_leaks_none_fails_on_a_leak_beside_an_unreadable_file(root):
         assert _leaks().status == "fail"
     finally:
         entry.chmod(0o644)
+
+
+def test_leaks_none_skips_a_fifo_without_blocking(root):
+    _store(root, CANARY, _report(_finding(CREDENTIAL_ID, LEAK)))
+    os.mkfifo(root / CANARY / INSTALL_KEY[0] / INSTALL_KEY[1] / "planted.fifo")
+    # The leak in the readable files still fails; the FIFO neither blocks nor errors.
+    assert _leaks(budget=20.0).status == "fail"
+
+
+@pytest.mark.parametrize("where", ["stream", "kept"])
+def test_leaks_none_reports_a_linked_tree_instead_of_reading_it(root, tmp_path, where):
+    elsewhere = tmp_path / "elsewhere" / INSTALL_KEY[0] / INSTALL_KEY[1]
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "latest.json").write_text(json.dumps({"note": "clean"}), encoding="utf-8")
+    if where == "stream":
+        (root / CANARY).symlink_to(tmp_path / "elsewhere")
+    else:
+        (root / "_state").mkdir()
+        (root / "_state" / CANARY).symlink_to(tmp_path / "elsewhere")
+    result = _leaks()
+    assert result.status == "error", result.reason
+    assert "a link, not read through" in result.reason
 
 
 def test_leaks_none_reads_only_what_was_written_since_the_fire(root):

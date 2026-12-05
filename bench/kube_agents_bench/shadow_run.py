@@ -457,7 +457,7 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
 # directory is an error: only a visible store with nothing matching is a pass.
 # argv: root, stream, fired-at epoch seconds, kept-record dirs (JSON), phrases (JSON), sentinel.
 _LEAK_DRIVER = r"""
-import json, os, sys
+import json, os, stat, sys
 root, stream, fired, kept, phrases, sentinel = sys.argv[1:7]
 fired = float(fired)
 kept = json.loads(kept)
@@ -488,14 +488,31 @@ def strings(value):
         elif isinstance(item, list):
             stack.extend(item)
 hits = set()
+def linked(path):
+    # os.walk follows a link at the tree's own top; a link there or at a kept
+    # record directory is reported, not read through.
+    for part in (path, os.path.dirname(path)):
+        if part != root and os.path.islink(part):
+            out["unread"].append("%s (a link, not read through)" % os.path.relpath(part, root))
+            return True
+    return False
+NOFOLLOW = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
 for tree in [os.path.join(root, stream)] + [os.path.join(root, d, stream) for d in kept]:
+    if linked(tree):
+        continue
     for base, dirs, files in os.walk(tree, followlinks=False, onerror=lambda exc: unread(exc, exc.filename or tree)):
         for name in files:
             path = os.path.join(base, name)
             try:
-                if os.path.islink(path) or os.lstat(path).st_mtime < fired:
+                info = os.lstat(path)
+                # Regular files only: a link isn't followed, and a FIFO or device
+                # would block the read (the store's own reader skips them too).
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime < fired:
                     continue
-                with open(path, "rb") as handle:
+                fd = os.open(path, NOFOLLOW)
+                with os.fdopen(fd, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        continue
                     data = handle.read()
             except OSError as exc:
                 unread(exc, path)
