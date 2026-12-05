@@ -318,12 +318,6 @@ KNOWN_UNREGISTERED = {
     "fleet-audit-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
     ),
-    # The ai-security-audit canary's shadow run (#5620), on the compliance
-    # canary's terms above: same install needs, red and green from held twin
-    # pull requests. This entry goes with that one (#7832).
-    "ai-security-canary-shadow-run-stores-only": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
-    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
