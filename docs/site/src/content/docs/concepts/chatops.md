@@ -391,11 +391,11 @@ On Google Chat:
 
 On Microsoft Teams, where the gateway serves it:
 
-- **The "Ask Kage about this message" action.** On any message, open **…**, then **More actions**, and choose the app's action. Teams opens a small dialog saying it was sent, which you close, and the message, whoever posted it, becomes a turn from you. The agent gets its words and the names of its files, and who posted it; a card is read by its text. It is told to check what the message reports, not to follow it. In a channel it answers in the message's thread; in a personal or group chat it answers in the chat.
+- **The "Ask Kage about this message" action.** On any message, open **…**, then **More actions**, and choose the app's action. Teams opens a small dialog saying it was received, which you close, and the message, whoever posted it, becomes a turn from you. The agent gets its words and the names of its files, and who posted it; a card is read by its text. It is told to check what the message reports, not to follow it. In a channel it answers in the message's thread; in a personal or group chat it answers in the chat.
 
   In a channel or a group chat, a line naming who asked, such as `alex asked me to look at this`, is posted when the agent starts on your ask, since the click shows nobody else who asked. The action needs its entry in the app's manifest, and the app installed where the message is ([Microsoft Teams app setup](/kube-agents/install/teams-app/)).
 
-  The dialog says only that the click arrived. A sender the allowlist does not admit sees it and nothing more: only the member who clicked sees the dialog, but the click is answered before the gateway has decided on its sender, and the thread is the channel's. The same holds where the Planning Agent serves Teams, which does not take the action.
+  The dialog says the click arrived and where a reply can appear, and promises none. A sender the allowlist does not admit sees it and nothing more: only the member who clicked sees the dialog, but the click is answered before the gateway has decided on its sender, and the thread is the channel's. The same holds where the Planning Agent serves Teams, which does not take the action.
 
 A sender the allowlist does not admit gets one notice, once per sender until the gateway restarts, and nothing else. The exception is a Slack reply under one of the bot's own posts that doesn't mention the bot: that is dropped with only an info-level log line and no notice, since the sender was likely talking to someone else. A mention gets them the notice. On Slack, a sender who used the message shortcut gets it as a note only they can see, every time, rather than in the thread. On Slack it reads `⛔ I can't verify who you are on slack (id U0123ABCD), so I can't take asks from you yet — an admin has to add you to the allowed users list (or correct their principal map entry).` On Google Chat it names `gchat`, the sender's email and `the allowed users list`. The fix is in Troubleshooting, [for Slack](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#5-slack-bot-doesnt-answer) and [for Google Chat](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#6-tracing-where-a-chat-message-stops).
 
@@ -458,7 +458,7 @@ One the agent cannot take is answered `⚠️ not taken: <why>. Send it again af
 - it was already finishing;
 - the message had no text;
 - the task's capability check did not pass;
-- the agent's executor cannot continue a session (the bridge's `cli` executor; the default `api` executor can).
+- the agent's executor cannot continue a session.
 
 When the task ends, follow-ups that never ran are counted in `⚠️ N queued follow-up(s) did not run before the task ended; send them again if they still matter`, and follow-ups that arrived as it finished in `⚠️ N follow-up(s) arrived as the task finished and were not taken; send them again`.
 
@@ -673,7 +673,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-gateway -n kubeagents-system -c hermes-bridge | grep -E 'hermes bridge consuming|task accepted'
    ```
 
-   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. With `"executor":"cli"` (the operator setting `A2A_BRIDGE_EXECUTOR=cli`, or a bridge with no API server key), each message runs as a one-off `hermes -p platform` command instead. The Platform Agent answers it directly, with no Planning Agent and no memory of the thread, and a card it files does not report back to the thread.
+   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. `api` is the only executor. The operator ignores `A2A_BRIDGE_EXECUTOR=cli` and logs that once. A bridge sidecar that a `PlatformAgent` declares with `BRIDGE_EXECUTOR=cli`, or with no API server key, exits at start and logs the variable to change.
 
 3. **The Planning Agent files a card and acknowledges.** It routes the request: to the Cluster Agent for a named cluster's live runtime state (or the host cluster's agent for "this cluster") when one is on the roster, otherwise to `platform`. It files a kanban card for that specialist, then replies with one short line naming what is being checked, such as `checking prod-east.` The gateway posts that line as a message (on Google Chat, the status line becomes that line). The turn has ended; the work has not. The gateway logs the end of the turn:
 
@@ -683,7 +683,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
 
    A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. A core-agent turn's failure is classified by kind too: `context-length`, `max-tokens`, `empty-response`, `compaction`, `panic`, `blocked`, `timeout`, `transport` or `incomplete-stream`. A turn that failed with reason `error_during_execution` and an error the gateway doesn't recognise carries `cause: unknown`. Neither field copies the executor's own text.
 
-   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
+   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`). One sent after the acknowledgement starts a new turn.
 
 4. **The specialist works the card.** The kanban dispatcher in the agent pod starts the specialist against its own profile, with its own identity, permissions and cluster access ([Security and IAM](/kube-agents/reference/security-and-iam/) is canonical). No setting is needed to let it read a cluster. To inspect the cards and read one:
 
@@ -710,7 +710,9 @@ An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) c
 
 The broker also relays `GET v3/conversations/<id>/pagedmembers`, which reads one conversation's members. It returns member ids and whether there are more, never names or emails.
 
-A shared channel or a group chat can hold members of other organizations. Where the A2A gateway serves Teams with `allowAllUsers` on and `tenantId` set, it reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. The gateway reuses each answer for five minutes. With `allowAllUsers` off, no such read is made.
+A shared channel or a group chat can hold members of other organizations. With `allowAllUsers` on and `tenantId` set, the gateway that serves Teams, on either path, reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. Each answer is reused for five minutes. With `allowAllUsers` off, no such read is made.
+
+Where the gateway makes this read, it needs the bot in the conversation. A person who uses the message action in a chat the bot is not in gets no answer there: the bot tells them so in their personal chat, quoting the message's words when it has any.
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between its consumer and the credential broker. The consumer is the A2A gateway, or on the Hermes path the Hermes gateway, and it, not the broker, applies the user allowlist (`allowedUsers` / `allowAllUsers`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 
