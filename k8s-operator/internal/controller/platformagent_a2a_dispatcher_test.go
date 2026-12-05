@@ -272,6 +272,27 @@ func TestTheDispatchConfigCarriesAProfilesScripts(t *testing.T) {
 	}
 }
 
+// spec.scriptsOnly reaches the dispatch config as written, so the dispatcher
+// refuses a submission naming no script even when the gateway that sent it
+// read no card saying so (#5622). It isn't inferred from spec.scripts either
+// way: a profile with scripts and no opt-in takes prompts too.
+func TestTheDispatchConfigCarriesScriptsOnly(t *testing.T) {
+	agent := a2aTestAgent()
+	helpers := testAgentProfile(agent.Namespace, "helpers", func(p *agentv1alpha1.AgentProfile) { p.Spec.ScriptsOnly = true })
+	scripted := testAgentProfile(agent.Namespace, "tse", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-watch", Path: agentv1alpha1.AgentProfileScriptRoot + "stall_watch.py", TimeoutSeconds: 120}}
+	})
+	cfg, err := desiredDispatchConfig(agent, []agentv1alpha1.AgentProfile{helpers, scripted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		if want := p.Name == "helpers"; p.ScriptsOnly != want {
+			t.Errorf("%s: scriptsOnly %v; want %v", p.Name, p.ScriptsOnly, want)
+		}
+	}
+}
+
 // The cross-module fixtures: the identity map with the dispatcher in it,
 // which the callout suite runs a real server against, and the dispatch
 // config, which lib decodes and validates.
@@ -287,6 +308,7 @@ func TestRenderedDispatcherFixtures(t *testing.T) {
 	tse := testAgentProfile(agent.Namespace, "tse", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Parameters = []agentv1alpha1.AgentProfileParameter{{Name: "project", Required: true}, {Name: "location", Required: true}, {Name: "cluster", Required: true}}
 		p.Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-watch", Path: agentv1alpha1.AgentProfileScriptRoot + "stall_watch.py", TimeoutSeconds: 300}}
+		p.Spec.ScriptsOnly = true
 	})
 	cm, _ := singleA2AAuthMapShard(t, agent, []agentv1alpha1.AgentProfile{tse})
 	checkFixture(t, dispatcherMapFixturePath, cm.Data[a2aAuthMapKey])
