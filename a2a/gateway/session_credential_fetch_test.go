@@ -380,3 +380,25 @@ func TestSessionCredentialAsk_TheExpiryRunsFromTheTurnsStart(t *testing.T) {
 		t.Fatalf("expires %v, want the turn's start plus its deadline and skew, %v", claims.Expires, want)
 	}
 }
+
+// The in-flight bound: one ask per pod at a time, and no more than the cap
+// across pods; a released slot is reusable.
+func TestSessionCredentialAsks_BoundsAsksPerPodAndOverall(t *testing.T) {
+	s := newSessionCredentialAsks(2)
+	if !s.take("pod-a") {
+		t.Fatal("a first ask was refused a slot")
+	}
+	if s.take("pod-a") {
+		t.Fatal("a second ask from the same pod got a slot while its first was in hand")
+	}
+	if !s.take("pod-b") {
+		t.Fatal("another pod's ask was refused a free slot")
+	}
+	if s.take("pod-c") {
+		t.Fatal("an ask past the bound got a slot")
+	}
+	s.release("pod-a")
+	if !s.take("pod-c") || !func() bool { s.release("pod-c"); return s.take("pod-a") }() {
+		t.Fatal("a released slot was not reusable")
+	}
+}

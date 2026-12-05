@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -32,12 +33,56 @@ const sessionCredentialAskRetry = 10 * time.Second
 // pod UID read, the mint and the record write.
 const sessionCredentialAskTimeout = 10 * time.Second
 
+// sessionCredentialAsksInFlight caps the asks the gateway handles at once,
+// across every pod. An ask past it, or a second ask from a pod whose first is
+// still being handled, is dropped unanswered: the worker asks again within
+// its window, and a pod flooding its own subject costs one slot, not a
+// goroutine per message.
+const sessionCredentialAsksInFlight = 32
+
+// sessionCredentialAsks is the in-flight bound: one slot per ask being
+// handled, and the pods that hold one.
+type sessionCredentialAsks struct {
+	mu    sync.Mutex
+	slots chan struct{}
+	pods  map[string]bool
+}
+
+func newSessionCredentialAsks(n int) *sessionCredentialAsks {
+	return &sessionCredentialAsks{slots: make(chan struct{}, n), pods: map[string]bool{}}
+}
+
+// take reserves a slot for pod's ask, or reports false when the gateway is at
+// its bound or pod already has an ask in hand.
+func (s *sessionCredentialAsks) take(pod string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pods[pod] {
+		return false
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		return false
+	}
+	s.pods[pod] = true
+	return true
+}
+
+func (s *sessionCredentialAsks) release(pod string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pods, pod)
+	<-s.slots
+}
+
 var errSessionCredentialAskRefused = errors.New("the server refused the session credential ask subscription (permissions violation)")
 
 // startSessionCredentialAsks subscribes to every session pod's ask on the
 // elected gateway, and answers each only on the asking pod's own reply
 // namespace: an ask naming any other reply subject is dropped unanswered.
 func (g *Gateway) startSessionCredentialAsks(ctx context.Context) {
+	inFlight := newSessionCredentialAsks(sessionCredentialAsksInFlight)
 	denied := make(chan struct{}, 1)
 	remove := g.client.OnAsyncError(func(err error) {
 		if isSessionCredentialAskRefusal(err) {
@@ -63,7 +108,12 @@ func (g *Gateway) startSessionCredentialAsks(ctx context.Context) {
 				// Each ask on its own goroutine: one pod's slow UID read or
 				// record write holds its own session's lock, not every other
 				// pod's ask behind it.
+				if !inFlight.take(pod) {
+					g.log.Info("session credential ask dropped: the pod's last ask is still in hand, or the gateway is at its bound", "pod", pod)
+					return
+				}
 				go func(m *nats.Msg) {
+					defer inFlight.release(pod)
 					ans := g.handleSessionCredentialAsk(ctx, pod, m.Data)
 					if ans == (lib.SessionTurnCredentialAnswer{}) {
 						return // no answer to give: another gateway term holds the record
