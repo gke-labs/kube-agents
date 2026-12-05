@@ -1,0 +1,11 @@
+[
+  "channel_refused",
+  "credential_refused",
+  "rate_limited",
+  "platform_unavailable",
+  "route_unavailable",
+  "no_answer",
+  "outcome_lost",
+  "record_unavailable",
+  "other"
+]
