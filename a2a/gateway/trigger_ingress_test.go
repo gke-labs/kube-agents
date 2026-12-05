@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,17 +45,24 @@ type triggerRig struct {
 
 func startTriggerRig(t *testing.T, tweak func(*Config)) *triggerRig {
 	t.Helper()
+	return startTriggerRigWithLogger(t, tweak, nil)
+}
+
+// startTriggerRigWithLogger is startTriggerRig with the gateway's logger
+// supplied, for the cases that assert on what it logs.
+func startTriggerRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *triggerRig {
+	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
 	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := startRigWith(t, func(c *Config) {
+	r := startRigWithLogger(t, func(c *Config) {
 		c.Namespace = "kubeagents-system"
 		c.ScopeFile = scope
 		if tweak != nil {
 			tweak(c)
 		}
-	})
+	}, logger)
 	// fleet-audit delegates (spec.delegates, #6789), so a scheduled run of it
 	// may fan out (#6744).
 	r.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"read", "unattended"}, Delegates: true})
