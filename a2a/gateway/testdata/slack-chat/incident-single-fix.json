@@ -156,7 +156,7 @@
               "type": "plain_text"
             },
             "type": "button",
-            "value": "Lower the node pool max — apply"
+            "value": "apply"
           }
         ],
         "type": "actions"

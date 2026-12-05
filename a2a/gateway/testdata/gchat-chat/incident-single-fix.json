@@ -14,7 +14,7 @@
                   "parameters": [
                     {
                       "key": "reply",
-                      "value": "Lower the node pool max — apply"
+                      "value": "apply"
                     },
                     {
                       "key": "choice",
