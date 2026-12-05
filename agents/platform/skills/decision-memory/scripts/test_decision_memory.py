@@ -257,6 +257,9 @@ class RecordSourceTests(unittest.TestCase):
                 self.assertEqual(got[0] if got else "", c["want"])
                 tags = sorted(t[len("source:"):] for t in rec.tags() if t.startswith("source:"))
                 self.assertEqual(tags, c["tags"])
+                # Written back and read again, the sources are unchanged.
+                again = dm.parse_record(dm.render_record(rec.meta, rec.body), rec.path)
+                self.assertEqual(again.meta.get("sources"), rec.meta.get("sources"))
 
     def test_a_project_record_needs_sources(self):
         path = "knowledge/lessons/LES-2026-020-checkout.md"

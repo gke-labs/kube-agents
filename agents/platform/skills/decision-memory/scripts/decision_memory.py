@@ -723,17 +723,24 @@ _SOURCE_INCIDENT_REF = re.compile(
 ROLE_PROJECT = "project"
 
 
+# Go's strings.TrimSpace: str.strip() also strips \x1c-\x1f, which Go keeps.
+_GO_EDGE_SPACE = re.compile(r"^[^\S\x1c-\x1f]+|[^\S\x1c-\x1f]+$")
+
+
+def _go_trim(value: Any) -> str:
+    """A string field as Go reads and trims it, else "" (a non-string never decodes)."""
+    return _GO_EDGE_SPACE.sub("", value) if isinstance(value, str) else ""
+
+
 def _source_type(src: Any) -> str:
-    """An entry's type as Go reads it: a string ``type`` key, stripped, else ""."""
-    stype = src.get("type") if isinstance(src, dict) else None
-    return stype.strip() if isinstance(stype, str) else ""
+    """An entry's type as Go reads it: a string ``type`` key, trimmed, else ""."""
+    return _go_trim(src.get("type")) if isinstance(src, dict) else ""
 
 
 def source_refusal(src: Any) -> str:
     """Why one source can't be checked as a typed entry, or "" when it parses."""
     stype = _source_type(src)
-    ref = src.get("ref") if isinstance(src, dict) else None
-    ref = ref.strip() if isinstance(ref, str) else ""
+    ref = _go_trim(src.get("ref")) if isinstance(src, dict) else ""
     if stype in ("pr", "issue"):
         return "" if _SOURCE_FORGE_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
     if stype == "incident":

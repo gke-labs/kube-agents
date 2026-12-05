@@ -1472,9 +1472,12 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	if err != nil {
 		return OutcomeProcessResult{}, err
 	}
-	// An event's sources need no check: every record it writes is shared, so
-	// an entry that isn't a passing typed one is kept as free-form and is
-	// never tagged (Record.Tags).
+	// An event's sources are checked before anything is written: an entry
+	// OKF doesn't allow would fail the repository's OKF check, and a failing
+	// typed entry would replace the record's good sources (firstSources).
+	if why := OutcomeSourcesRefusal(ev.Sources); why != "" {
+		return OutcomeProcessResult{}, fmt.Errorf("outcome sources: %s", why)
+	}
 	// Project records are read-only to the curator: an outcome may not target,
 	// match, or supersede one, or the rebuilt record would lose its role and
 	// land in the shared bank.
