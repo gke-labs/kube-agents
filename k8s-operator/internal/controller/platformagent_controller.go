@@ -1200,6 +1200,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		r.recordIntegrationWarnings(instance)
 	}
+	r.recordRetiredBridgeExecutor(instance)
 
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {

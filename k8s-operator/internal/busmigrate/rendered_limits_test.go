@@ -306,10 +306,16 @@ func TestARestoreFreesANameHeldByAnUnfinishedRestore(t *testing.T) {
 	var logged bytes.Buffer
 	restoreLog = &logged
 	defer func() { restoreLog = os.Stderr }()
+	checks := recordRestoredChecks(t)
 
 	start := time.Now()
 	if _, _, err := restoreAll(context.Background(), nc, []string{"TASKS"}, dir, run, 1); err != nil {
 		t.Fatalf("restore onto a held name: %v", err)
+	}
+	// The failed attempt's restore may still be open on a clustered server:
+	// the run checks its streams once that window has passed.
+	if len(*checks) != 1 || len((*checks)[0].streams) != 1 || (*checks)[0].streams[0] != "TASKS" || (*checks)[0].until.IsZero() {
+		t.Errorf("post-restore checks %+v, want one of TASKS with a window to wait out", *checks)
 	}
 	if took := time.Since(start); took > 15*time.Second {
 		t.Errorf("the restore took %v; the held name was retried rather than freed", took)
