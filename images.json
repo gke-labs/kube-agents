@@ -94,7 +94,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-cluster",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the cluster AgentProfile, when the chart's profiles.cluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The cluster agent's persona (agents/cluster/persona) as a persona image (a2a/Dockerfile.persona-cluster): the manifest, instructions, MCP servers and skills under /files, on busybox for the staging copy."
+      "description": "The cluster agent's persona (agents/cluster/persona) as a persona image (a2a/Dockerfile.persona-cluster): the manifest, instructions, MCP servers and skills under /files, on Debian for the staging copy."
     },
     {
       "name": "persona-tse",
@@ -102,7 +102,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-tse",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the tse AgentProfile, when the chart's profiles.tse.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The GKE Support Agent's persona (agents/tse/persona) as a persona image (a2a/Dockerfile.persona-tse): the manifest, instructions, MCP servers and skill under /files, on busybox for the staging copy."
+      "description": "The GKE Support Agent's persona (agents/tse/persona) as a persona image (a2a/Dockerfile.persona-tse): the manifest, instructions, MCP servers and skill under /files, on Debian for the staging copy."
     },
     {
       "name": "persona-fleet-audit",
@@ -110,7 +110,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/persona-fleet-audit",
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the fleet-audit AgentProfile, when the chart's profiles.fleetAudit.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
-      "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on busybox for the staging copy."
+      "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on Debian for the staging copy."
     },
     {
       "name": "a2a-authcallout",
@@ -187,7 +187,7 @@
       "name": "fluent-bit",
       "origin": "third-party",
       "repository": "docker.io/fluent/fluent-bit",
-      "tag": "5.1.5",
+      "tag": "5.2.1",
       "override": "FLUENT_BIT_IMAGE",
       "pulledBy": "The logging sidecar the operator injects into every agent pod.",
       "description": "Ships agent container logs off the pod."
@@ -198,7 +198,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927",
       "override": "A2A_NATS_IMAGE",
-      "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags.",
+      "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`<repository>:<version>-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin.",
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
     },
     {
@@ -232,7 +232,7 @@
       "name": "k8s",
       "origin": "third-party",
       "repository": "docker.io/alpine/k8s",
-      "tag": "1.36.6",
+      "tag": "1.36.7",
       "pulledBy": "The chart's pre-delete cleanup hook Job.",
       "description": "alpine/k8s — kubectl plus a shell, for the hook that deletes the PlatformAgent CR before Helm removes the operator. The name is the trailing path segment because the chart renders this one: kube-agents.imageRepository rewrites onto <prefix>/<trailing name>, which has to be the destination mirror_images.sh writes (<prefix>/<name>)."
     },
@@ -361,12 +361,12 @@
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
     },
     {
-      "name": "busybox",
+      "name": "debian",
       "origin": "build-time",
-      "repository": "docker.io/library/busybox",
-      "tag": "musl@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6",
+      "repository": "docker.io/library/debian",
+      "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images.",
-      "description": "Minimal userland (sh, cp, ls) base image for plugin and persona images to support staging init containers."
+      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image."
     }
   ]
 }

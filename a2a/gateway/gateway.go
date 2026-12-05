@@ -251,6 +251,19 @@ type Gateway struct {
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.
 	scheduledRetry time.Duration
+	// scheduleClock is a scheduled run's finish time, which names its
+	// thread's day (schedule_threads.go): time.Now, unless a test steps it.
+	scheduleClock func() time.Time
+	// claimClock is what a day's thread claim is aged by against the time
+	// the server stored it: time.Now, unless a test skews it.
+	claimClock func() time.Time
+	// scheduledKVHook, when a test sets it, runs before each scheduled
+	// record or thread operation, with the bucket's name: a slow store.
+	scheduledKVHook func(bucket string)
+	// reportIncidents keeps each posted report against the thread it
+	// landed in, for a reply there to be answered with it
+	// (schedule_threads.go); nil keeps nothing.
+	reportIncidents reportIncidentWriter
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -500,6 +513,10 @@ type Gateway struct {
 	termWaitBus atomic.Bool
 	// which the provision Job creates, so Readiness names that wait.
 	termWaiting atomic.Bool
+	// heartbeatEvery paces the session turn end heartbeat
+	// (sessionTurnEndHeartbeatLoop); zero is
+	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
+	heartbeatEvery time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -725,6 +742,8 @@ func New(o Options) (*Gateway, error) {
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
 		scheduledRetry:   scheduledPostRetryDelay,
+		scheduleClock:    time.Now,
+		claimClock:       time.Now,
 		peopleRetry:      peopleRetryInterval,
 		peoplePurgeList:  listPeopleKeys,
 		log:              log,
@@ -1094,6 +1113,17 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	if g.warmPoolOn() {
 		go g.warmPoolLoop(ctx)
 	}
+	// The heartbeat stops with the run, before RunWith returns, so a
+	// replica that lost its lease has published its last one by then.
+	heartbeatStopped := make(chan struct{})
+	if g.heartbeatsSessionTurnEnds() {
+		go func() {
+			defer close(heartbeatStopped)
+			g.sessionTurnEndHeartbeatLoop(ctx)
+		}()
+	} else {
+		close(heartbeatStopped)
+	}
 
 	// The adapter's delivery goroutines only enqueue (or refuse a console
 	// turn whose queue is full); per-conversation order is the queue's job,
@@ -1105,6 +1135,7 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	cancel(nil)
 	<-bound
 	<-watched
+	<-heartbeatStopped
 	// The adapter's own failure wins over a give-up that raced it.
 	if busErr != nil && (err == nil || errors.Is(err, context.Canceled)) {
 		return busErr
@@ -2666,7 +2697,9 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 		if terr != nil {
 			readTask = nil
 		}
-		state.Usage, state.ChildUsage, state.UsagePartial = g.chainUsage(ctx, rec, taskID, read, readTask)
+		// terminalSubject is "" when the read found nothing (a transport
+		// failure returned above).
+		state.Usage, state.ChildUsage, state.UsagePartial, state.Children = g.chainUsage(ctx, rec, taskID, read, readTask, terminalSubject)
 	}
 	state.ChildAddressees = chainChildAddressees(rec, taskID)
 	state.SessionPod = turnSessionPod(rec, taskID)
@@ -2704,12 +2737,18 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 // them). Either is nil when none of its turns published usage. partial
 // reports that a link's stream could not be read, so the sums leave out
 // whatever that link cost. The stream the probe already folded (read,
-// readTask; nil when it found no events) is not read twice.
-func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task) (front, children *lib.Usage, partial bool) {
+// readTask, and the subject its terminal arrived on, readSubject; nil and ""
+// when it found no events) is not read twice. kids is each
+// child link as its stream reads (ConversationState.Children), from the same
+// reads: empty when the chain minted no child, and nil only when taskID is
+// not a chain's root (a child or wake read as itself has no children of its
+// own here).
+func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, read string, readTask *lib.Task, readSubject string) (front, children *lib.Usage, partial bool, kids []ChildState) {
 	links := []TaskRef{{ID: taskID}}
 	if ref, ok := rec.TaskRefFor(taskID); ok {
 		links[0] = ref
 		if ref.Role != taskRoleChild && ref.rootID() == taskID {
+			kids = []ChildState{}
 			for _, other := range rec.Tasks {
 				if other.ID != taskID && other.rootID() == taskID {
 					links = append(links, other)
@@ -2719,18 +2758,24 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 	}
 	var frontTurns, childTurns []lib.Usage
 	for i, link := range links {
-		folded := readTask
+		folded, subject := readTask, readSubject
 		if link.ID != read {
-			t, _, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
+			t, s, err := g.client.TasksGetAttributed(ctx, link.Addressee, link.ID)
 			switch {
 			case err == nil:
-				folded = t
+				folded, subject = t, s
 			case isTaskNotFound(err):
 				folded = nil
 			default:
 				partial = true
+				if i > 0 && link.Role == taskRoleChild {
+					kids = append(kids, ChildState{TaskID: link.ID, Addressee: link.Addressee, Unread: true})
+				}
 				continue
 			}
+		}
+		if i > 0 && link.Role == taskRoleChild {
+			kids = append(kids, childStateOf(link, folded, subject))
 		}
 		if folded == nil {
 			continue
@@ -2747,7 +2792,35 @@ func (g *Gateway) chainUsage(ctx context.Context, rec *SessionRecord, taskID, re
 			}
 		}
 	}
-	return usageSum(frontTurns), usageSum(childTurns), partial
+	return usageSum(frontTurns), usageSum(childTurns), partial, kids
+}
+
+// childStateOf is a child link as its folded stream reads (ChildState):
+// folded nil is a stream with no events yet. subject is the one its terminal
+// arrived on, which says whose word the end is, as the root's read says it
+// (TerminalSource).
+func childStateOf(link TaskRef, folded *lib.Task, subject string) ChildState {
+	kid := ChildState{TaskID: link.ID, Addressee: link.Addressee}
+	if folded == nil {
+		return kid
+	}
+	kid.State, kid.Final = folded.State, folded.Final
+	if folded.Final {
+		kid.TerminalSource = TerminalFromExecutor
+		if lib.IsTaskSupervisorSubject(subject, link.Addressee, link.ID) {
+			kid.TerminalSource = TerminalFromSupervisor
+		}
+	}
+	if art := folded.Artifact(lib.ArtifactResult); art != nil {
+		kid.Result = joinTextParts(art.Parts)
+	}
+	if folded.FinalMessage != nil {
+		kid.Reason = joinTextParts(folded.FinalMessage.Parts)
+	}
+	if folded.State == lib.StateInputRequired && folded.AskMessage != nil {
+		kid.Question = joinTextParts(folded.AskMessage.Parts)
+	}
+	return kid
 }
 
 // chainChildAddressees is whom the delegation chain rooted at taskID's root
@@ -3301,6 +3374,9 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 // rewrite is here rather than at each caller so no path can log the raw
 // end; it reads the record, so a caller logs after settleHandOff.
 func (g *Gateway) logTaskTerminal(rec *SessionRecord, addressee, taskID string, state lib.TaskState, source TerminalSource, reason string) {
+	// Every terminal path logs the task's own end here, so this is where a
+	// session turn's credential is ended too.
+	g.publishSessionTurnEnd(rec, taskID)
 	if replaced, why, handOff := rec.handOffEnd(taskID, state); handOff {
 		state, reason = replaced, why
 	}
@@ -3343,8 +3419,17 @@ var (
 //     error on the reason line: core-models' cut stream gives
 //     "incomplete-stream" (a core-models release after v0.16.1 adds it),
 //     a genai.APIError gives "api-error-<status>", and an expired
-//     deadline or core-models' header timeout gives "timeout". Otherwise
-//     the next shape is tried, since Claude Code uses the token too.
+//     deadline or core-models' header timeout gives "timeout". So that a
+//     late failure in a long turn names its kind (#7966), these come first:
+//     "context-length" (a refusal of an over-long request), "max-tokens",
+//     "empty-response" (llm.ErrEmptyResponse), "compaction" (ADK's
+//     compaction failing mid-turn), "panic" (core-agent's recovered panic)
+//     and "blocked" (a content finish reason, after the status code); a
+//     failing connection gives "transport". The adapter collapses the
+//     detail's whitespace and cuts it at 200 runes before it reaches the
+//     reason line, so a marker that comes late in a long chain of wrapped
+//     errors is cut off and reads "unknown". Otherwise the next shape is
+//     tried, since Claude Code uses the token too.
 //   - Claude Code (the worker adapter puts the result text after a
 //     "partial output:" heading): if the first non-blank line after the
 //     reason line starts "API Error", the cause is "api-error", then the
@@ -3352,18 +3437,87 @@ var (
 //     comes first on the line; "Request timed out" and "Connection error"
 //     give "api-error-timeout" and "api-error-connection".
 //
-// Anything else gives no cause.
+// Anything else under error_during_execution (core-agent's token, which
+// Claude Code also uses) gives "unknown" (#7966). A failed turn whose detail
+// matches no shape here still says so: no cause at all would read the same
+// as a line from before the cause existed. Any other token with no match
+// gives no cause.
 func terminalCause(message string) string {
+	if c := knownTerminalCause(message); c != "" {
+		return c
+	}
+	first, _, _ := strings.Cut(message, "\n")
+	if reasonToken(first) == coreAgentFailedReason {
+		return unknownTerminalCause
+	}
+	return ""
+}
+
+var (
+	// contextLengthWords are the phrases a model API uses to refuse a
+	// request longer than its context window (Gemini's 400, and the
+	// OpenAI- and Anthropic-shaped servers core-models also speaks to).
+	contextLengthWords = []string{"exceeds the maximum number of tokens", "input token count",
+		"context length", "context_length_exceeded", "prompt is too long", "too many tokens"}
+	// blockedFinishReason matches a Gemini finish reason that stops an
+	// answer for its content, as core-models and core-agent name them, as a
+	// whole word.
+	blockedFinishReason = regexp.MustCompile(`\b(SAFETY|RECITATION|PROHIBITED_CONTENT|BLOCKLIST|SPII)\b`)
+	// transportErrorWords are a connection failing under a model call.
+	transportErrorWords = []string{"connection reset by peer", "unexpected EOF", "broken pipe",
+		"TLS handshake timeout", "no such host", "connection refused", "http2: ", "i/o timeout"}
+)
+
+// containsAny is whether s contains one of words.
+func containsAny(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownTerminalCause is terminalCause's answer for an error_during_execution
+// detail that matches none of knownTerminalCause's shapes.
+const unknownTerminalCause = "unknown"
+
+// knownTerminalCause is terminalCause's classification of the shapes it
+// knows, and "" for anything else.
+func knownTerminalCause(message string) string {
 	first, rest, _ := strings.Cut(message, "\n")
 	if reasonToken(first) == coreAgentFailedReason {
 		switch {
 		case strings.Contains(first, "streamed answer ended before the model finished it"):
 			return "incomplete-stream"
+		// Before the status code: Gemini answers an over-long request with
+		// a 400 whose message says so, and the bucket names more than the
+		// code does.
+		case containsAny(first, contextLengthWords):
+			return "context-length"
+		case strings.Contains(first, "MAX_TOKENS"):
+			return "max-tokens"
+		// llm.ErrEmptyResponse, which core-models' gemini dialect wraps.
+		case strings.Contains(first, "model returned no usable content"):
+			return "empty-response"
+		// ADK's compaction.ErrCompaction, from a summary run mid-turn.
+		case strings.Contains(first, "context compaction failed"):
+			return "compaction"
+		// core-agent's recovered panic in a turn.
+		case strings.Contains(first, "panic in agent turn"):
+			return "panic"
 		case genaiErrorStatus.MatchString(first):
 			return "api-error-" + genaiErrorStatus.FindStringSubmatch(first)[1]
+		// After the status code: a 400's message may name a safety
+		// setting, and the status says more than "blocked" would. Whole
+		// words only, so a word that merely contains one doesn't count.
+		case blockedFinishReason.MatchString(first):
+			return "blocked"
 		case strings.Contains(first, "context deadline exceeded"),
 			strings.Contains(first, "no response headers within the header timeout"):
 			return "timeout"
+		case containsAny(first, transportErrorWords):
+			return "transport"
 		}
 		// Claude Code also ends a turn with this token; its error, if any,
 		// is after the heading as below.
@@ -3669,6 +3823,9 @@ type taskStart struct {
 	// Scheduled goes onto the task's history entry (TaskRef.Scheduled): a
 	// profile task's below a scheduled run, or a wake's continuing one.
 	Scheduled bool
+	// ScheduledRun is the user schedule the task's chain runs for, copied
+	// from the parent's entry (TaskRef.ScheduledRun).
+	ScheduledRun string
 	// Role, ParentTaskID and Depth go onto the history entry as the
 	// delegation chain; all zero for a human turn.
 	Role         string
@@ -3843,6 +4000,19 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			"taskId", taskID, "addressee", addressee)
 		capRef = nil
 	}
+	// Below a user schedule's run (#5624), a profile task that would carry no
+	// scheduledRun claim isn't started (checked after the mint, so nothing runs between
+	// runClaimsFor and the mint but the block's rendering; its unused grant
+	// is left to expire): the claim is the marker the broker's
+	// scheduled-work rule reads, so a task that dropped it (the switch turned
+	// off mid-run, or a requester that no longer validates) would run
+	// unmarked. Refused, whatever the switch says.
+	if ts.ScheduledRun != "" && ts.Route != nil && claims.ScheduledRun == nil {
+		g.log.Error("a task below a user schedule's run would carry no scheduledRun claim; not started",
+			"taskId", taskID, "addressee", addressee, "scheduledRun", ts.ScheduledRun)
+		g.post(rec.Key, noticeProfileNoCapability)
+		return "", false
+	}
 
 	// A turn for the conversation's own session pod carries the agents its
 	// requester may delegate to, which the pod's delegate tool names. Per
@@ -3887,10 +4057,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// alone and doesn't vary with a transient failure (a cold pod, an
 	// unreadable seed).
 	credentialed := false
+	var sessionCredential *SessionCredentialRef
 	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
 		credentialed = true
-		if part, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
+		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
+			sessionCredential = &cred
 		}
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
@@ -4023,6 +4195,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		// onto, or a qualifying session turn's (with or without its
 		// credential): only this task's, never inherited.
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
+		// The credential the submission carries, whose end the turn's
+		// terminal publishes (publishSessionTurnEnd).
+		SessionCredential: sessionCredential,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4063,6 +4238,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// scheduled run, and a wake continuing such a chain, which has no route
 	// (startWake), so a delegation from it is refused as one below a schedule.
 	ref.Scheduled = ts.Scheduled
+	ref.ScheduledRun = ts.ScheduledRun
 	if ts.SubmissionKey != "" && ref.rootID() == taskID {
 		ref.SubmissionKey = ts.SubmissionKey
 	}
@@ -4080,7 +4256,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		rec.addTurnToSession(requester, ref.SteerAuthors, ref.SteerAuthorsOverflow)
 	}
 	rec.LastTaskActivity = time.Now().UTC()
+	held := sessionCredentialsHeld(rec)
+	untrimmed := rec.Tasks
 	trimmed := rec.trimHistory()
+	trimmed = rec.keepUnpublished(untrimmed, trimmed, g.publishTrimmedSessionTurnEnds(held, trimmed, time.Now()))
 	g.mu.Lock()
 	g.taskSessions[taskID] = rec.Key
 	g.relays[taskID] = &relayState{local: true}

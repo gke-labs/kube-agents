@@ -1054,7 +1054,9 @@ reason.
 Nothing is estimated at run time. The table is measured ahead of time by
 [`scripts/dev/profile_kubectl_costs.py`](../../scripts/dev/profile_kubectl_costs.py), which runs
 each command alone, with the Linux `kubectl` the image pins, against a reference cluster and records
-its peak. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
+its peak. Each column records the `kubectl` it was measured with, and a test holds that equal to the
+pin; the pin runs ahead of the table only as the one pair that test names, until the table is
+measured again. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
 67 MiB on a cluster of about 80 Pods and at 14,307 MiB on one of 104,944. So the table has one
 column per sizing tier, and the install picks one with `KUBEAGENTS_KUBECTL_COST_TIER` in
 `spec.deployment.env` (`default` when unset). The charge comes from the tier, not from the cluster
@@ -1952,7 +1954,7 @@ explicit allowlist: `sandbox_exec.py`, `forge.py`, `pr_triggers.py`,
 `github_token_refresh.py`, `gitops_workspace.py`, `gke_endpoint.py`, `cluster_preflight.sh`,
 `stall_report.py`, `audit_cluster.sh`, the four Cluster Agent domain collectors (`audit_storage.py`, `audit_networking.py`,
 `audit_certificates.py`, `kcc_fleet_audit.py`) and `inventory_findings.py` — the entry points an agent is told to run,
-plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`). `inventory_findings.py extract` and `select`
+plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`, and `declared_intent_search.py`, which fleet-audit's `audit_report.py` imports when it loads). `inventory_findings.py extract` and `select`
 work there, and `select` chooses the report's items from the scores file alone. `register` calls
 the Session KV server on the agent pod's loopback and exits 13 from the sandbox, and the
 prioritization SOP answers that exit by going on to `select` and writing the report.
@@ -2881,7 +2883,17 @@ label name, is refused under `caller.vcs-query`. A profile `identity` with no re
 managed repositories' names, read-only, and nothing else. The shell is held to none of this. No
 other write is the profile role's. It is bound the same way: `CREDENTIAL_PROXY_PROFILE_IDENTITIES` maps each
 profile tier's ServiceAccount to its (profile, tier), and that account may present only the
-profile audience. Each call also carries the dispatcher's signed task credential in
+profile audience. The profile audience's callers are the map's keys alone, so a profile ServiceAccount needs no
+entry in `CREDENTIAL_PROXY_ALLOWED_CALLERS`, and an entry there doesn't widen who may present the profile audience.
+The map can come from a file instead (`CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE`), so it changes without a restart.
+Set, the file is the only source of the map. The broker checks it at most once a second, when a caller authenticates or `/metrics` is scraped.
+It binds the profile role to the map as it is now on every request, cached `TokenReview` answers included, so a
+worker a reload takes out is refused on its next request. A file that can't be read or parsed, or is blank, keeps
+the map last loaded. So does one whose SHA-256 is not `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, which the operator renders from the map it wrote, unless it only takes workers away.
+An unbind thus takes effect on the reload, and a file edited in place of the operator's can't add a worker or change one's tier. A failure is logged and counted in `kubeagents_credential_proxy_profile_gate_reload_failures_total`,
+and one missing or bad at startup leaves the map empty. `kubeagents_credential_proxy_profile_gate_info` carries the loaded
+map's generation, the SHA-256 of the file's bytes, which a bad file never changes. Without `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, or with it equal to another role's audience, the broker still starts: it confers no profile role, logs an error and reports
+the generation as `unconfigured`. Each call also carries the dispatcher's signed task credential in
 `X-Kube-Agents-Task-Credential`, bound to the caller's pod, and is confined to that
 credential's cluster and project. Profile calls together hold at most
 `CREDENTIAL_PROXY_PROFILE_SLOTS` of the command slots

@@ -20,6 +20,7 @@ hop replaced by `sh -c`.
 import importlib.util
 import io
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -521,6 +522,49 @@ class RemoveProfileOnDisk(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.sandbox / "profiles" / "cluster-gone"))
         self.assertEqual((precious / "kubeconfig").read_text(), "live")
 
+    def test_remove_profile_homes_batches_large_profile_sets_under_argument_limit(self):
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = [
+            f"profiles/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            for i in range(260)
+        ]
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        self.assertEqual([], left)
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_remove_profile_homes_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            test_homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c")]
+            for h in test_homes:
+                (self.sandbox / h).mkdir(parents=True, exist_ok=True)
+            left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), test_homes)
+            self.assertEqual([], left)
+            for h in test_homes:
+                self.assertFalse((self.sandbox / h).exists())
+
+    def test_remove_profile_homes_batches_survivor_mapping_across_batches(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            test_homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c", "d")]
+
+            def mock_remote(ssh, command, **kwargs):
+                stdout = "left 1\n" if "profiles/cluster-c" in command else ""
+                return subprocess.CompletedProcess(ssh, 0, stdout, "")
+
+            with unittest.mock.patch.object(sm, "remote", mock_remote):
+                left = sm.remove_profile_homes(["sh", "-c"], str(self.sandbox), test_homes)
+            self.assertEqual(["profiles/cluster-c"], left)
+
 class Candidates(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -955,6 +999,36 @@ class Skeleton(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sm.push_skeleton(["sh", "-c"], "/proc/nonexistent-and-unwritable", [""])
 
+    def test_push_skeleton_batches_large_profile_sets_under_argument_limit(self):
+        # Linux limits a single process argument to MAX_ARG_STRLEN (128 KiB).
+        # An install with ~260 cluster homes must not fail with E2BIG (gke-labs#8116).
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = [
+            f"profiles/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            for i in range(260)
+        ]
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            self.push(homes=homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_push_skeleton_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            homes = [f"profiles/cluster-{n}" for n in ("a", "b", "c", "d", "e")]
+            self.push(homes=homes)
+            for h in homes:
+                for name in sm.SKELETON_DIRS:
+                    self.assertTrue((self.root / h / name).is_dir(), f"{h}/{name} missing")
+
 
 class ClusterIdentities(unittest.TestCase):
     """The one file AGENT_POD_ONLY holds back and a Cluster Agent still needs.
@@ -1084,6 +1158,36 @@ class ClusterIdentities(unittest.TestCase):
             sm.push_cluster_identities(
                 ["sh", "-c"], self.agent_home, "/proc/nonexistent-and-unwritable", [home]
             )
+
+    def test_push_cluster_identities_batches_large_profile_sets_under_argument_limit(self):
+        calls = []
+
+        def record_remote(ssh, command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(ssh, 0, "", "")
+
+        homes = []
+        for i in range(260):
+            h = f"{sm.PROFILES_DIR}/cluster-project-test-long-name-domain-us-central1-b-cl-{i}"
+            (self.agent_home / h).mkdir(parents=True)
+            (self.agent_home / h / sm.CLUSTER_IDENTITY_FILE).write_text("cluster metadata info\n" * 20)
+            homes.append(h)
+
+        with unittest.mock.patch.object(sm, "remote", record_remote):
+            self.push(homes)
+
+        expected_batches = math.ceil(260 / sm.HOMES_BATCH_SIZE)
+        self.assertEqual(expected_batches, len(calls))
+        for cmd in calls:
+            self.assertLess(len(cmd), 131072, "command argument exceeds MAX_ARG_STRLEN")
+            self.assertLess(len(cmd), 50000, "command argument exceeded safe margin")
+
+    def test_push_cluster_identities_batches_across_batch_boundaries(self):
+        with unittest.mock.patch.object(sm, "HOMES_BATCH_SIZE", 2):
+            homes = [self.profile(f"cluster-{n}", f"identity {n}\n") for n in ("a", "b", "c")]
+            self.push(homes)
+            for h in homes:
+                self.assertEqual(f"identity {h.split('-')[-1]}\n", self.landed(h))
 
 
 class MirrorExitCodes(unittest.TestCase):

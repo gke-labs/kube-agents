@@ -1200,15 +1200,20 @@ type TuningSpec struct {
 	// SessionResources are the A2A session pods' CPU and memory requests and
 	// limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
 	// limits.memory is this field's if set to a positive quantity, else its
-	// default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-	// keeps its default. A request set alone above its default limit raises
-	// the limit to match; otherwise a request above its limit is lowered to
-	// it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-	// storage isn't set here. What it costs: the session cap multiplies the
-	// requests, and on Autopilot the requests are billed (on Autopilot
-	// without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-	// instead). A change rolls the gateway; session pods already running keep
-	// their shape until they respawn.
+	// default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+	// spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+	// session pods admit the cluster-wide kubectl lists that tier charges),
+	// independently; a zero or negative key keeps its default. A request set
+	// alone above its default limit raises the limit to match; otherwise a
+	// request above its limit is lowered to it
+	// (ResolveSessionResourcesForTier). Only cpu and memory are read.
+	// Ephemeral storage isn't set here. What it costs: the session cap
+	// multiplies the requests, and on Autopilot the requests are billed (on
+	// Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+	// apply instead, and each limit follows its request, so the fleet tier's
+	// 6Gi takes effect there only with requests.memory set). A change rolls
+	// the gateway; session pods already running keep their shape until they
+	// respawn.
 	// +kubebuilder:validation:XValidation:rule="!has(self.requests) || self.requests.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.requests may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.limits) || self.limits.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.limits may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.claims) || size(self.claims) == 0",message="sessionResources may not set claims"
@@ -1265,8 +1270,11 @@ type TuningSpec struct {
 	// spare runs without a warm pod (status.effectiveWarmSessions) rather
 	// than losing a session, and a new stream is created with room for
 	// them. On the platform route, which an unset defaultRoute means, no
-	// warm pod runs and nothing is rendered for one. A change rolls the
-	// gateway on the session route.
+	// warm pod runs and nothing is rendered for one. Once the gateway keeps
+	// no pool (the platform route, 0, or a cap or TASKS with room for none),
+	// its sweep deletes the unclaimed warm pods nothing was sent to, about a
+	// minute after it takes over. A change rolls the gateway on the session
+	// route.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional

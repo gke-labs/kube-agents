@@ -264,6 +264,14 @@ type Config struct {
 	// rendered without the mount: the adapter then touches no file.
 	TurnCredentialFile string
 
+	// ActiveSkillFile is the per-task (profile worker) or per-session (session
+	// pod) file where core-agent-harness synchronously records the most
+	// recently loaded persona skill so mcp-relay and credential_proxy_client
+	// can attach standard agent-skills attribution (activeskill.go). Sits
+	// beside TaskTokenFile or TurnCredentialFile outside the model's writable
+	// workdir; empty disables active-skill propagation.
+	ActiveSkillFile string
+
 	// TaskDeadline bounds the harness wall clock below the pod's own
 	// activeDeadlineSeconds so the failure is ours to report, not the
 	// enforcer's.
@@ -678,6 +686,8 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 	// A file an earlier process of this pod left goes before anything waits
 	// or runs.
 	removeTurnCredential(cfg.TurnCredentialFile, cfg.Logger)
+	ClearActiveSkill(cfg.ActiveSkillFile)
+	defer ClearActiveSkill(cfg.ActiveSkillFile)
 	if cfg.Warm {
 		return runWarm(ctx, cfg, b)
 	}
@@ -1124,6 +1134,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 			}
 			env = append(slices.Clone(base), EnvWriteRefusalFile+"="+path, EnvWriteRefusalTask+"="+a.taskID)
 		}
+	}
+
+	if cfg.ActiveSkillFile != "" {
+		base := env
+		if base == nil {
+			base = os.Environ()
+		}
+		env = append(slices.Clone(base), EnvActiveSkillFile+"="+cfg.ActiveSkillFile)
 	}
 
 	// The listener is up before the harness starts, so the tool can never
