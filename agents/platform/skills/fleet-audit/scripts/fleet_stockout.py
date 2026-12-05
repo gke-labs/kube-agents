@@ -896,6 +896,15 @@ SHARED_CONSUMERS_REJECTED = (
 SHARED_WITH_ORGANIZATION = (
     "shareType=ORGANIZATION: any project in the organization can consume it, and the API lists no consumer projects for this share type"
 )
+# The clause that follows the idle count of a flagged shared reservation's
+# excerpt, ahead of its consumers, when a project besides the owner may
+# consume it. A node pool or ComputeClass in another project cannot find it
+# by its bare name: GKE's node pool takes
+# `--reservation=projects/<owner>/reservations/<name>` and a ComputeClass's
+# `reservations.specific[]` entry takes `name` plus `project` ("To use a shared
+# reservation from a different project, this field is required"), so the
+# excerpt names it by this reference.
+SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -3448,14 +3457,20 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
 
 
 def check_reservation(
-    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None
+    reservation: dict,
+    scope_projects: frozenset[str] | None = None,
+    scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    owner: str | None = None,
 ) -> dict | None:
     """§3.10(c): a reservation at most half used with at least
     `RESERVATION_IDLE_MIN_INSTANCES` idle. A shared one's excerpt also names
     who may consume it (`shared_reservation_clause`), split against
     `scope_projects`, the install's declared scope, when the run has one.
     `scope_numbers` is called only for a flagged reservation with a numeric
-    consumer to match; the hit then carries `NUMBERS_READ_KEY`."""
+    consumer to match; the hit then carries `NUMBERS_READ_KEY`. `owner` is
+    the project whose `reservations list` holds it: when a project besides
+    the owner may consume it, the excerpt carries the reference that
+    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
@@ -3475,6 +3490,12 @@ def check_reservation(
         excerpt = f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)"
         wanted = _needs_scope_numbers(reservation, scope_projects)
         numbers = scope_numbers(wanted) if scope_numbers and wanted else None
+        share = reservation_share(reservation)
+        consumed_elsewhere = share is not None and (
+            share.share_type == SHARE_TYPE_ORGANIZATION or (share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and bool(share.consumers or share.rejected))
+        )
+        if owner and consumed_elsewhere:
+            excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared
@@ -6308,7 +6329,7 @@ def collect_project(
             # §3.10 does not flag non-production.
             if is_non_production(reservation.get("name", ""), reservation.get("resourceLabels")):
                 continue
-            for hit in [check_reservation(reservation, scope_projects, scope_numbers)]:
+            for hit in [check_reservation(reservation, scope_projects, scope_numbers, owner=project)]:
                 if hit:
                     if hit.pop(NUMBERS_READ_KEY, False):
                         hit["command"] = f"{shlex.join(res_argv)}{CHAIN_SEPARATOR}{PROJECT_NUMBER_READ_SHOWN}"
