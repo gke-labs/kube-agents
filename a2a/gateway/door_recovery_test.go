@@ -356,7 +356,7 @@ func TestADelegatingTaskCancelledMidChainKeepsItsCancelAcrossAHandover(t *testin
 	before := startA2ARigOpts(t, func(d *A2ADoor) Adapter {
 		return WithSideDoors(newFakeAdapter(), []DoorSpec{A2ADoorSpec(d)}, nil)
 	}, spawn, func(c *Config) {
-		c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {a2aBackend: {a2aTestCaller}}}
+		c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {a2aTestCaller}}
 	})
 	ctx := context.Background()
 	root := taskOf(t, before.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("/session how is the fleet?", "m-chain-cancel", "", false)))
