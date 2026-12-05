@@ -101,7 +101,7 @@ LAZY_DEPS_MODULE = "tools.lazy_deps"
 LAZY_DEPS_TABLE = "LAZY_DEPS"
 LAZY_DEPS_PRESENT = "_installed_version"
 LAZY_DEPS_SATISFIED = "_is_satisfied"
-GOOGLE_CHAT_OAUTH_MODULE = "plugins.platforms.google_chat.oauth"
+GOOGLE_CHAT_SIGN_IN_MODULE = "plugins.platforms.google_chat.oauth"
 GOOGLE_CHAT_MISSING = "_missing_required_packages"
 
 # `uv pip check` prints one line per conflict in one of these two forms.
@@ -371,8 +371,8 @@ def gates(overrides: dict[str, str], root: Path, pip_check: str, installed: dict
     problems.extend(
         f"Hermes would report this feature as not installed: {line}" for line in refused_installed_pins(lazy_deps)
     )
-    oauth = importlib.import_module(GOOGLE_CHAT_OAUTH_MODULE)
-    missing = getattr(oauth, GOOGLE_CHAT_MISSING)()
+    sign_in = importlib.import_module(GOOGLE_CHAT_SIGN_IN_MODULE)
+    missing = getattr(sign_in, GOOGLE_CHAT_MISSING)()
     if missing:
         problems.append(f"the Google Chat sign-in helper would try to install: {', '.join(missing)}")
     if problems:

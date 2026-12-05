@@ -32,7 +32,10 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
     "platform.telegram": ("python-telegram-bot[webhooks]==22.8",),
 }
 '''
-OAUTH = '''\
+# Named for what it holds, the source text of Hermes' Google Chat sign-in helper.
+# CodeQL reads `oauth` in an identifier as a password (.agents/rules/core_engineering.md),
+# and this text is written to a file.
+CHAT_SIGN_IN_SOURCE = '''\
 _REQUIRED_PACKAGES = [
     "google-auth==2.55.1",
     "pyasn1==0.6.4",
@@ -141,7 +144,7 @@ class PinsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         sources = {
             "tools/lazy_deps.py": LAZY_DEPS,
-            "plugins/platforms/google_chat/oauth.py": OAUTH,
+            "plugins/platforms/google_chat/oauth.py": CHAT_SIGN_IN_SOURCE,
             "skills/productivity/google-workspace/scripts/setup.py": SETUP,
         }
         sources.update(files or {})
@@ -165,8 +168,8 @@ class PinsTest(unittest.TestCase):
         self.assertEqual(("Pillow==13.0.0",), table["tool.vision"])
         self.assertEqual(("mcp==2.2.0", "httpx2==2.12.0"), table["tool.computer_use"])
         self.assertEqual(("python-telegram-bot[webhooks]==22.8",), table["platform.telegram"])
-        oauth = self.load(root, "plugins/platforms/google_chat/oauth.py")
-        self.assertEqual(["google-auth==2.55.1", "pyasn1==0.6.5"], oauth["_REQUIRED_PACKAGES"])
+        sign_in = self.load(root, "plugins/platforms/google_chat/oauth.py")
+        self.assertEqual(["google-auth==2.55.1", "pyasn1==0.6.5"], sign_in["_REQUIRED_PACKAGES"])
         setup = self.load(root, "skills/productivity/google-workspace/scripts/setup.py")
         self.assertEqual(["httplib2==0.32.0", "pyasn1==0.6.5"], setup["REQUIRED_PACKAGES"])
 
@@ -190,7 +193,7 @@ class PinsTest(unittest.TestCase):
     def test_a_file_with_no_raised_pin_is_left_unmarked(self):
         root = self.tree()
         overrides.apply_pins(root, {"aiohttp": "3.14.4"})
-        self.assertEqual(OAUTH, (root / "plugins/platforms/google_chat/oauth.py").read_text())
+        self.assertEqual(CHAT_SIGN_IN_SOURCE, (root / "plugins/platforms/google_chat/oauth.py").read_text())
 
     def test_a_missing_table_file_fails(self):
         root = self.tree()
