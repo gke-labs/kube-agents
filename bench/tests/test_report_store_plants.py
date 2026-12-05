@@ -42,6 +42,7 @@ PREBUILT = REPO / "bench" / "tf" / "prebuilt"
 WORDING = PREBUILT / "unchanged-finding-wording"
 DIGEST = PREBUILT / "unchanged-manifest-digest"
 UNFINISHED = PREBUILT / "unfinished-audit-run"
+FAILED = PREBUILT / "failed-audit-run"
 HEREDOC_RE = re.compile(r"command\s*=\s*<<-EOT\n(.*?)\n\s*EOT\n", re.S)
 INTERPOLATION_RE = re.compile(r"\$\{(?:var|local|self\.triggers)\.([a-z_0-9]+)\}")
 APPLY, DESTROY = 0, 1
@@ -559,67 +560,78 @@ def test_digest_teardown_store_with_an_unresolvable_stream_removes_only_the_mark
     assert "does not resolve here" in capsys.readouterr().err
 
 
-# --- unfinished-audit-run: main.tf (#6110) -------------------------------------
+# --- unfinished-audit-run and failed-audit-run: main.tf (#6110) ----------------
+#
+# The two stacks share one shape: the same pod choice, seed, teardown on a
+# failed seed, and a destroy in both containers.
+
+RECORD_STACKS = pytest.mark.parametrize("plant", [UNFINISHED, FAILED], ids=lambda p: p.name)
 
 
 def _run_start_steps(commands):
-    """`<pod> <container> <mode>` of each run_start.py exec (`python3 - <mode> ...`)."""
+    """`<pod> <container> <mode>` of each plant script exec (`python3 - <mode> ...`)."""
     return [(words[0], words[1], words[4]) for words in commands if words[2:4] == ["python3", "-"]]
 
 
 @pytest.mark.parametrize("value", ["", "file"])
-def test_unfinished_file_store_plants_and_tears_down_in_the_sandbox(stack, value):
-    status, commands, _ = stack(UNFINISHED, APPLY, store=value)
+@RECORD_STACKS
+def test_record_plant_file_store_plants_and_tears_down_in_the_sandbox(plant, stack, value):
+    status, commands, _ = stack(plant, APPLY, store=value)
     assert status == 0
     assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "seed")]
     assert stack.gets and SWITCH_JSONPATH in stack.gets[0]
-    status, commands, _ = stack(UNFINISHED, APPLY, store=value, fail="seed")
+    status, commands, _ = stack(plant, APPLY, store=value, fail="seed")
     assert status != 0
     assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "seed"), (SANDBOX_POD, "shell", "teardown")]
-    status, commands, _ = stack(UNFINISHED, DESTROY, store=value)
+    status, commands, _ = stack(plant, DESTROY, store=value)
     assert status == 0
     # Both containers, whatever the switch says now: the store kind may have
     # changed since the apply.
     assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown"), (GATEWAY_POD, "platform-agent", "teardown")]
 
 
-def test_unfinished_broker_store_plants_and_tears_down_in_the_gateway(stack):
-    status, commands, _ = stack(UNFINISHED, APPLY, store="broker")
+@RECORD_STACKS
+def test_record_plant_broker_store_plants_and_tears_down_in_the_gateway(plant, stack):
+    status, commands, _ = stack(plant, APPLY, store="broker")
     assert status == 0
     assert _run_start_steps(commands) == [(GATEWAY_POD, "platform-agent", "seed")]
-    status, commands, _ = stack(UNFINISHED, APPLY, store="broker", fail="seed")
+    status, commands, _ = stack(plant, APPLY, store="broker", fail="seed")
     assert status != 0
     assert _run_start_steps(commands) == [
         (GATEWAY_POD, "platform-agent", "seed"),
         (GATEWAY_POD, "platform-agent", "teardown"),
     ]
-    status, commands, _ = stack(UNFINISHED, DESTROY, store="broker")
+    status, commands, _ = stack(plant, DESTROY, store="broker")
     assert status == 0
     assert _run_start_steps(commands) == [(SANDBOX_POD, "shell", "teardown"), (GATEWAY_POD, "platform-agent", "teardown")]
 
 
-def test_unfinished_destroy_fails_when_either_teardown_fails(stack):
-    status, commands, _ = stack(UNFINISHED, DESTROY, store="broker", fail="teardown")
+@RECORD_STACKS
+def test_record_plant_destroy_fails_when_either_teardown_fails(plant, stack):
+    status, commands, _ = stack(plant, DESTROY, store="broker", fail="teardown")
     assert status != 0
 
 
-def test_unfinished_unknown_or_indirect_switch_fails_the_apply_before_any_exec(stack):
+@RECORD_STACKS
+def test_record_plant_unknown_or_indirect_switch_fails_the_apply_before_any_exec(plant, stack):
     for store in ("Broker", *INDIRECT):
-        status, commands, err = stack(UNFINISHED, APPLY, store=store)
+        status, commands, err = stack(plant, APPLY, store=store)
         assert status != 0, store
         assert _run_start_steps(commands) == [], store
         assert "FLEET_AUDIT_REPORT_STORE" in err
 
 
-def test_unfinished_teardown_is_called_without_the_repository():
+@RECORD_STACKS
+def test_record_plant_teardown_is_called_without_the_repository(plant):
     # #7499: teardown finds its notes by path, so it never resolves the
     # repository again.
-    for line in (UNFINISHED / "main.tf").read_text(encoding="utf-8").splitlines():
+    for line in (plant / "main.tf").read_text(encoding="utf-8").splitlines():
         if "- teardown " in line:
             assert "gitops_repo" not in line, line
 
 
-def test_unfinished_stack_uses_only_get_and_exec():
-    text = (UNFINISHED / "main.tf").read_text(encoding="utf-8")
+@RECORD_STACKS
+def test_record_plant_stack_uses_only_get_and_exec(plant):
+    text = (plant / "main.tf").read_text(encoding="utf-8")
     assert set(re.findall(r"\bkubectl\s+(\w+)", text)) == {"get", "exec"}
     assert "secret" not in text.lower()
