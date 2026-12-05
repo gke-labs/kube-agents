@@ -800,6 +800,14 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
+    "upgrade-readiness-node-pool-rows-many-pools": (
+        "#8306: needs the many-node-pools role, a Standard cluster with 20 or more "
+        "node pools of which two carry a cloud.google.com/compute-class label with "
+        "no matching taint (one of them with a node, for the safeguard) and one "
+        "carries the label with the matching taint; no cluster of bench/tf/fleet "
+        "has 20 node pools, so the per-node-pool readiness rows have one unit test "
+        "on a cluster record with 25 node pools until the fixture lands"
+    ),
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
