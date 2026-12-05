@@ -1041,8 +1041,8 @@ def _inject_record(trajectory: list[Any]) -> bool:
 #: The public name for the inject transport's marker.
 is_inject_record = _inject_record
 
-#: The entry a card-wait stopped ask writes when the A2A door takes its send
-#: (``harness._A2A_DOOR_SEND_ENTRY``, #5407). Duplicated rather than imported,
+#: The entry a card-wait stopped ask or a door ask writes when the A2A door
+#: takes its send (``harness._A2A_DOOR_SEND_ENTRY``, #5407, #2478). Duplicated rather than imported,
 #: like the inject names above; ``test_card_wait.py`` asserts they agree. A
 #: door record is not an inject record: it keeps the api grading.
 A2A_DOOR_SEND_EVENT = "a2a_door.send"

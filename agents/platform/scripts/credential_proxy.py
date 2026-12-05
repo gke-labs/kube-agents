@@ -247,6 +247,25 @@ KUBECTL_WATCH_FLAGS = ("-w", "--watch", "--watch-only")
 # A caller who named their own bound has already answered the question; honour
 # it rather than overriding it with a shorter one.
 KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
+# kubectl 1.36 prints no Events for a `describe` that matches more than one
+# object (a kind in a namespace, a name prefix, several names) unless
+# `--show-events` is on the command line; 1.35 printed them. The sandbox and
+# worker images restore the default with a preferences file, which cannot help
+# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# So the executor adds the flag to a `describe` whose caller gave no form of
+# it. See `_kubectl_with_describe_events`.
+KUBECTL_DESCRIBE_VERB = "describe"
+KUBECTL_SHOW_EVENTS_FLAG = "--show-events"
+KUBECTL_SHOW_EVENTS_DEFAULT = f"{KUBECTL_SHOW_EVENTS_FLAG}=true"
+# kubectl's help flags. Ahead of the verb they make kubectl run its root
+# command, which does not know `--show-events`.
+KUBECTL_HELP_FLAGS = ("-h", "--help")
+# The values kubectl reads as true on a boolean flag (Go's strconv.ParseBool).
+# A help flag with any other value is not a help request: `--help=false` runs
+# the describe against the cluster.
+KUBECTL_TRUE_VALUES = frozenset({"1", "t", "T", "true", "TRUE", "True"})
+# After it every word is a name, whatever it looks like.
+KUBECTL_ARGS_TERMINATOR = "--"
 # The two endpoint selectors a caller's `get-credentials` may carry; with
 # neither, the broker splices in gke_endpoint's decision (see
 # `_decision_for_callers_fetch`).
@@ -1792,6 +1811,9 @@ RULE_VCS_WRITE_MODE = "vcs.write-mode"
 # The route the autonomy dial's level is reported on (vcs_broker.set_dial_level).
 DIAL_PATH = "/v1/dial"
 DIAL_MAX_REQUEST_BYTES = 1024
+# The route the agent pod reports per-(repo, kind) post-merge track-record counts on.
+TRACK_RECORD_PATH = "/v1/track-record"
+TRACK_RECORD_MAX_REQUEST_BYTES = 256 * 1024
 RULE_GIT_ARGUMENT_REFUSED = "git.argument.refused"
 RULE_GIT_WORKSPACE_LEASE = "git.workspace.lease"
 RULE_SCOPED_SA_UNMAPPED_SCOPE = "gcp.scoped-sa.unmapped-scope"
@@ -3763,6 +3785,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # that token and the sandbox the model drives does not, so no command the
     # model runs can move the dial, in either direction.
     (DIAL_PATH, (CALLER_ROLE_CHAT,)),
+    # Post-merge clean-merge/revert counts per (repo, kind), reported from the
+    # agent pod's Session KV server so the broker stamps fix PR bodies
+    # deterministically without trusting model self-report.
+    (TRACK_RECORD_PATH, (CALLER_ROLE_CHAT,)),
 )
 
 # The failure kind a 5xx on a route family counts under, keyed by the family
@@ -11346,6 +11372,56 @@ def _kubectl_output_is_empty(argv: list[str], stdout: str) -> bool:
     )
 
 
+def _kubectl_with_describe_events(command: list[str], argv: list[str]) -> list[str]:
+    """`command`, with `--show-events=true` added when the caller's `argv` is a describe that names no form of it.
+
+    The decision is read off `argv`, the caller's own words, which command
+    policy has already admitted; `command` is what will run, and may already
+    carry the request timeout this executor added. Four rules:
+
+    - Only `describe`, read through command_policy's verb parser, which steps
+      over a global flag and the value detached from it (`-n describe get
+      pods` is a `get`). An argv whose verb cannot be read is returned as it
+      came.
+    - Never when the caller asked for help (`-h`, `--help`, bare or with a
+      true value) before a `--` terminator. `--help=false` is not a help
+      request: kubectl runs the describe, so it gets the flag. That parser reads `-h describe` as a describe, but kubectl
+      does not: its command lookup takes the word after a leading `-h` as the
+      flag's value and runs the root command, where `--show-events` is an
+      unknown flag and the help turns into an error. Help prints no Events
+      wherever the flag sits, so every help request is left as written.
+    - Never when the caller wrote the flag, in any spelling, before a `--`
+      terminator: `--show-events=false`, `--show-events=true` and the bare
+      `--show-events` stay as written. A `--show-events` after `--` is a name,
+      not the flag, so it does not count. This is defence in depth: the one
+      role that may run kubectl here is the profile role, and its flag
+      allowlist and its task confinement both refuse `--show-events` before
+      this is reached, so today no request arrives with it.
+    - The flag goes directly after the executable, where the request timeout
+      goes. From there no `--` and no trailing word of the caller's can turn it
+      into a name, and kubectl takes the last value of a repeated flag, so a
+      form of it this scan somehow missed would still win over this one.
+
+    Policy and the memory charge are computed from the caller's argv before
+    `execute` is called; nothing evaluates the rewritten command. If something
+    did, command_policy would refuse it (a describe-only flag ahead of the verb
+    is an unknown global flag there), so a later change that re-evaluated it
+    would fail closed.
+    """
+    verb, _ = command_policy._kubectl_verb_and_flag(argv)
+    if not verb or verb[0] != KUBECTL_DESCRIBE_VERB:
+        return command
+    for argument in argv[1:]:
+        if argument == KUBECTL_ARGS_TERMINATOR:
+            break
+        name, valued, value = argument.partition("=")
+        if name == KUBECTL_SHOW_EVENTS_FLAG:
+            return command
+        if name in KUBECTL_HELP_FLAGS and (not valued or value in KUBECTL_TRUE_VALUES):
+            return command
+    return [command[0], KUBECTL_SHOW_EVENTS_DEFAULT, *command[1:]]
+
+
 def _kubectl_runs_long(argv: list[str]) -> bool:
     """Is this a kubectl that is meant to block, rather than a one-shot read?
 
@@ -14677,6 +14753,8 @@ class CommandExecutor:
                 f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}",
                 *command[1:],
             ]
+        if executable == "kubectl":
+            command = _kubectl_with_describe_events(command, argv)
         command, flag_kubeconfig = self._reroute_kubeconfig_flags(command, scoped=scoped)
         if flag_kubeconfig is not None:
             # The flag beats the environment, because that is the precedence
@@ -14809,6 +14887,7 @@ class CommandExecutor:
             if not _kubectl_runs_long(command):
                 kubectl_deadline = self.kubectl_timeout_seconds
                 command = [command[0], f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *command[1:]]
+            command = _kubectl_with_describe_events(command, argv)
             return self._execute(
                 command,
                 stdin=stdin,
@@ -16617,6 +16696,7 @@ def build_vcs_broker(
         cluster_read=lambda argv, context: _cluster_read(executor, argv, context),
         cluster_exclusions=getattr(executor, "exclusions", None),
         auto_label_risk=True,
+        track_record_reader=vcs_broker.read_track_record,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
@@ -19537,6 +19617,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if self.path == DIAL_PATH:
             self._handle_dial_post(principal)
             return
+        if self.path == TRACK_RECORD_PATH:
+            self._handle_track_record_post(principal)
+            return
         if self.path != "/v1/exec":
             self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
             return
@@ -21534,6 +21617,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             HTTPStatus.OK,
             {"level": level, "writeMode": vcs_broker.write_mode()[0], "automerge": vcs_broker.dial_allows_automerge()},
         )
+
+    def _handle_track_record_post(self, principal: Principal | None) -> None:
+        """`POST /v1/track-record` — the agent pod reports per-(repo, kind) clean-merge counts.
+
+        Restricted to `CALLER_ROLE_CHAT`, matching `_handle_dial_post`, so no
+        command in the sandbox can fabricate a fix PR's track record.
+        """
+        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+            LOGGER.warning(
+                "refused a track-record report from role=%s",
+                _sanitize_for_logging(getattr(principal, "role", "") or "none"),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "only the agent pod's chat role may report the track record", "code": "CALLER_ROLE_FORBIDDEN"},
+            )
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length <= 0 or content_length > TRACK_RECORD_MAX_REQUEST_BYTES:
+                raise ValueError("invalid request size")
+            payload = json.loads(self.rfile.read(content_length))
+            if not isinstance(payload, dict):
+                raise ValueError("request body must be an object")
+            stored = vcs_broker.set_track_record(payload.get("counts"))
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        self._json(HTTPStatus.OK, {"entries": len(stored)})
 
     def _handle_forge_refresh(self, provider: str = "") -> None:
         """`POST /v1/forge/refresh` — make a credential current before it is spent.

@@ -59,6 +59,16 @@ readonly SMOKE_CHART_SETUP='d=$(mktemp -d) && mkdir -p "$d/c/templates" &&
   printf "apiVersion: v2\nname: c\nversion: 0.1.0\n" >"$d/c/Chart.yaml" &&
   printf "replicaCount: 2\n" >"$d/c/values.yaml" &&
   printf "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}-from-helm\n" >"$d/c/templates/cm.yaml"'
+# Section 5: kubectl's preferences file as the image installs it; a describe of a
+# kind in a namespace, sent to a closed loopback port so nothing leaves the
+# container; the line kubectl logs at -v=5 with the command as it runs it, the
+# preferences' defaults appended; and a file a session might write to turn the
+# default off.
+readonly KUBERC_FILE=/usr/local/share/kube-agents/kubectl-kuberc.yaml
+readonly KUBERC_PROBE='kubectl --kubeconfig=/dev/null --server=http://127.0.0.1:9 --request-timeout=2s describe pods -n smoke -v=5'
+readonly KUBERC_COMMAND_LINE='original command: '
+readonly KUBERC_SESSION_FILE=/tmp/smoke-kuberc.yaml
+readonly KUBERC_SESSION_BODY='apiVersion: kubectl.config.k8s.io/v1beta1\nkind: Preference\ndefaults:\n  - command: describe\n    options:\n      - name: show-events\n        default: "false"\n'
 
 IMAGE="${1:-agent-sandbox:latest}"
 PORT="${2:-12222}"
@@ -1006,6 +1016,30 @@ with tempfile.TemporaryDirectory() as d:
 srv.shutdown()
 print('request path', ' '.join(seen), '(exit %d)' % r.returncode, r.stderr.strip())
 PY" 2>&1)"
+# kubectl 1.36 prints no Events for a describe that matches more than one object
+# unless --show-events is given, so the wrapper names a preferences file in
+# KUBERC whose one entry defaults `describe` to --show-events=true
+# (kubectl-kuberc.yaml). Proved on the installed binary through the installed
+# wrapper, with no server: `kuberc view` prints the file kubectl resolved, and
+# at -v=5 kubectl logs the command as it runs it, defaults appended. A wrapper
+# that stopped exporting the variable, a file that moved, or a kubectl that no
+# longer reads either fails here.
+check "the preferences file is root's and read-only to the session" "644 root root read-only" \
+  "$("${SSH[@]}" "stat -c '%a %U %G' $KUBERC_FILE; [ -w $KUBERC_FILE ] && echo writable || echo read-only" 2>&1 | tr '\n' ' ')"
+check "kubectl reads it through the wrapper" "command: describe" \
+  "$("${SSH[@]}" 'kubectl kuberc view' 2>&1)"
+check "a describe of several objects runs with --show-events=true" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "$KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check "a KUBERC the session exports does not replace it" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "printf '$KUBERC_SESSION_BODY' >$KUBERC_SESSION_FILE; KUBERC=$KUBERC_SESSION_FILE $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'; rm -f $KUBERC_SESSION_FILE" 2>&1)"
+# kubectl reads no preferences at all when KUBECTL_KUBERC is false, and looks there
+# before it looks at KUBERC; the wrapper unsets it.
+check "nor does a KUBECTL_KUBERC=false the session exports turn it off" "describe pods -n smoke -v=5 --show-events=true" \
+  "$("${SSH[@]}" "KUBECTL_KUBERC=false $KUBERC_PROBE 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check_absent "an explicit --show-events=false still wins" "--show-events=true" \
+  "$("${SSH[@]}" "$KUBERC_PROBE --show-events=false 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
+check "and it is the command kubectl ran" "describe pods -n smoke -v=5 --show-events=false" \
+  "$("${SSH[@]}" "$KUBERC_PROBE --show-events=false 2>&1 | grep -o '$KUBERC_COMMAND_LINE.*'" 2>&1)"
 check "the wrappers are on PATH" "/opt/credential-proxy/bin:" \
   "$("${SSH[@]}" 'echo "$PATH"' 2>&1)"
 # A login shell runs /etc/profile, which overwrites PATH wholesale; profile.d is

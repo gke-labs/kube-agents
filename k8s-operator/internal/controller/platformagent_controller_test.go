@@ -470,6 +470,76 @@ func TestReconcileDoesNotDeleteTheMetadataDenyGuardrail(t *testing.T) {
 	}
 }
 
+// Two agents whose instance labels collide: namespace team with agent a-x and
+// namespace team-a with agent x both label as team-a-x. The legacy sweep selects
+// by that label, so it must check the name's :<namespace>:<name> suffix before
+// deleting, or one agent's reconcile and teardown remove the other's cluster RBAC.
+func TestRBACSweepLeavesAnotherAgentWithTheSameInstanceLabel(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	a := a2aTestAgent()
+	a.Namespace, a.Name, a.UID = "team", "a-x", "uid-a"
+	b := a2aTestAgent()
+	b.Namespace, b.Name, b.UID = "team-a", "x", "uid-b"
+	if instanceLabel(a.Namespace, a.Name) != instanceLabel(b.Namespace, b.Name) {
+		t.Fatalf("the fixture's instance labels do not collide: %q, %q", instanceLabel(a.Namespace, a.Name), instanceLabel(b.Namespace, b.Name))
+	}
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileCredentialBrokerTokenReviewRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bObjects := []client.Object{
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:minimal:team-a:x"}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:tokenreview:team-a:x"}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bObjects {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent team-a/x's %T %s: %v", when, obj, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent team/a-x's teardown")
+	if err := cl.Get(ctx, types.NamespacedName{Name: "kubeagents:minimal:team:a-x"}, &rbacv1.ClusterRoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent team/a-x's teardown left its own minimal binding: %v", err)
+	}
+}
+
+func TestAgentClusterRBACName(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "a-x"}}
+	for name, want := range map[string]bool{
+		"kubeagents:minimal:team:a-x":                 true,
+		"kubeagents:tokenreview:team:a-x":             true,
+		"kubeagents:viewer:team:a-x":                  true,
+		"kubeagents:a2a-callout-tokenreview:team:a-x": true,
+		"kubeagents:minimal:team-a:x":                 false,
+		"kubeagents:minimal:other-team:a-x":           false,
+		"kubeagents:minimal:team:other-a-x":           false,
+		"kubeagents-team-a-x":                         false,
+		"cluster-admin":                               false,
+	} {
+		if got := agentClusterRBACName(name, agent); got != want {
+			t.Errorf("agentClusterRBACName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
