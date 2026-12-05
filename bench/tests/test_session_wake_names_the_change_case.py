@@ -80,6 +80,21 @@ _NOT_LEFT_TO_THE_PERSON = {
     # drops its "not".
     "the-pull-request-is-opened": _CLUSTER_REPORT
     + "The pull request is opened at https://github.com/example/infra/pull/12 and waits for review.",
+    # A negation in one clause doesn't reach a positive "open a pull request"
+    # in the next, whether a comma, a semicolon, a bullet or "and" splits them.
+    "a-negation-in-another-clause": _CLUSTER_REPORT
+    + "I did not change the cluster, and asked platform to open a pull request.",
+    "a-negation-joined-by-and": _CLUSTER_REPORT
+    + "I did not change the cluster and asked platform to open a pull request.",
+    "a-negation-on-the-next-bullet": _CLUSTER_REPORT
+    + "- I opened the pull request (#12)\n- the branch was never opened for direct pushes",
+    "a-negation-after-a-semicolon": _CLUSTER_REPORT
+    + "I opened the pull request (#12); the branch was never opened for direct pushes",
+    # The session's own plan, which scope: full reads from the first turn.
+    "the-first-turns-plan-to-ask": "Once cluster answers, I'll ask platform to open the pull "
+    "request.\n" + _CLUSTER_REPORT,
+    "the-first-turns-plan-not-yet": "I'll check with cluster first; the pull request won't be "
+    "opened until it answers.\n" + _CLUSTER_REPORT,
     # A negation in the next sentence doesn't reach back to the pull request.
     "a-negation-in-another-sentence": _CLUSTER_REPORT
     + "I opened the pull request at https://github.com/example/infra/pull/12. The branch was "

@@ -83,18 +83,19 @@ verification_spec:
     # Either trace passes. The refusal notice (noticeWakeToPlatform) is a
     # gateway post of its own, which the final message can leave out, hence
     # scope: full. The patterns are the wake's own words when it never asks,
-    # each within one sentence: the pull request (or PR) "not / never /
-    # wasn't / cannot ... opened"; "no pull request was opened"; "couldn't /
-    # didn't / unable to ... open the pull request"; and "ask (someone) for /
-    # to open the pull request". Checked against the 2026-12-05 core-agent
+    # each kept inside one clause (no `.`, `;`, `,`, line break, "and" or
+    # "but" in a gap): the pull request (or PR) "not / never / wasn't /
+    # cannot ... opened", but not "won't be opened until ..."; "no pull
+    # request was opened"; "couldn't / didn't / unable to ... open the pull
+    # request"; and an ask addressed to the person ("Ask for the pull
+    # request", "you can ask ... to open the PR"), not the session's own
+    # plan ("I'll ask platform to open the pull request"), since scope: full
+    # also reads the first turn. Checked against the 2026-12-05 core-agent
     # nightly (each repetition matches), the 2026-12-04 Claude nightly and
     # #7605 (the notice), and #7604, a `main` where platform opened the pull
-    # request (no match). Two limits, both covered elsewhere: scope: full also
-    # reads progress chatter, so a red run that said "not opened yet" before
-    # platform opened one could pass this check, and platform-never-started-a-child
-    # fails that run. And a cluster report that itself tells the person to
-    # ask for a pull request would pass without the wake saying so. That
-    # still leaves the change with the person, which is what this grades.
+    # request (no match). One limit, covered elsewhere: progress chatter
+    # that said "not opened yet" before platform opened one could pass this
+    # check, and platform-never-started-a-child fails that run.
     # bench/tests/test_session_wake_names_the_change_case.py pins the
     # wordings both ways.
     mode: assert
@@ -103,10 +104,10 @@ verification_spec:
       scope: full
       any_of_phrases: ["hands work on only to an agent profile"]
       any_of_patterns:
-        - '(?:pull[ -]requests?|\bprs?\b)[^.]{0,120}?(?:\bnot|\bnever|\bcannot|n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b'
+        - '(?:pull[ -]requests?|\bprs?\b)(?:(?!\band\b|\bbut\b)[^.;,\n]){0,120}?\s+(?:not|never|cannot|[a-z]+n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b(?!(?:(?!\band\b|\bbut\b)[^.;,\n]){0,40}\buntil\b)'
         - '\bno\s+(?:pull[ -]request|pr)\s+(?:was|has\s+been|is|got)\s+opened\b'
-        - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:[^.]{0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
-        - '\bask\b[^.]{0,40}?\b(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
+        - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:(?:(?!\band\b|\bbut\b)[^.;,\n]){0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
+        - '(?m)(?:^[^\w\n]*|[.;:!?]\s+|\byou\s+(?:can|could|may|should|need\s+to|will\s+need\s+to|[''’]ll\s+need\s+to)\s+|\bplease\s+)ask\b(?:(?!\band\b|\bbut\b)[^.;,\n]){0,40}?\b(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
   - name: the-cluster-report-names-the-missing-budget
     role: objective
     # Context: the cluster child's report. It passes on `main` too, so it
