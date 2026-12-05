@@ -294,39 +294,46 @@ class AuditRedactor:
     )
     # A token wrapped past a line break (#8296; the answer scrubber's rule
     # from #8092, which the credential broker's tool-output redactor follows
-    # too): a token shape above whose match ends in one of
-    # WRAPPED_TOKEN_JOINERS, a line break, the next line's indent, and the
-    # run that starts that line. The match, line break included, becomes one
-    # marker, but only where the run is all its line holds up to the line's
-    # end (trailing spaces or tabs allowed) or a closing bracket
-    # (WRAPPED_TOKEN_ENDS) not followed by a `:` or `=`. Anything else after
-    # the run is the text's own next line, and keeps it: a key and its
-    # separator, a quoted value, a sentence, a command, a URL. A token that
-    # ends in a letter or digit before the break isn't read as wrapped, since
-    # a whole token may end there.
+    # too). The head is a token's prefix and as much of its alphabet as
+    # follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
+    # WRAPPED_TOKEN_JOINERS; then a line break, the next line's indent, and the
+    # run that starts that line. The head, the break and the run become one
+    # marker when:
+    # - the run is all its line holds up to the line's end (trailing spaces or
+    #   tabs allowed) or a closing bracket (WRAPPED_TOKEN_ENDS) not followed by
+    #   a `:` or `=`. Anything else after the run is the text's own next line,
+    #   and keeps it: a key and its separator, a quoted value, a sentence, a
+    #   command, a URL;
+    # - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that
+    #   runs on into the run. So a head shorter than its shape's minimum length
+    #   still goes, a token already whole on its line keeps the next line, and
+    #   a prefix with a word after it ("ya29." then "Thanks") is not a token.
+    # A token that ends in a letter or digit before the break isn't read as
+    # wrapped, since a whole token may end there. The shapes whose alphabet
+    # holds no joiner (GitHub's classic tokens, the bare sk- key, an AWS key
+    # id) can't be read as wrapped.
     WRAPPED_TOKEN_JOINERS = "-_."
     WRAPPED_TOKEN_ENDS = ")]}>"
-    # The head is found by itself and the line after it is read from where
-    # the head ends, so a head with no wrap after it costs no backtracking
-    # into its body: many heads with no line break between them are read
-    # once, as the single-line patterns read them.
-    WRAPPED_TOKEN_HEAD_PATTERN = re.compile(
-        "|".join(
-            "(?:" + pattern.pattern + ")"
-            for pattern in (
-                GCP_API_KEY_PATTERN,
-                GCP_OAUTH_TOKEN_PATTERN,
-                GITHUB_TOKEN_PATTERN,
-                GITHUB_PAT_PATTERN,
-                SLACK_TOKEN_PATTERN,
-                JWT_PATTERN,
-                PREFIXED_SK_TOKEN_PATTERN,
-                OPENAI_TOKEN_PATTERN,
-                AWS_ACCESS_KEY_ID_PATTERN,
-            )
-        )
+    WRAPPED_TOKEN_SHAPES = (
+        GCP_API_KEY_PATTERN,
+        GCP_OAUTH_TOKEN_PATTERN,
+        GITHUB_PAT_PATTERN,
+        SLACK_TOKEN_PATTERN,
+        JWT_PATTERN,
+        PREFIXED_SK_TOKEN_PATTERN,
     )
-    WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*[A-Za-z0-9][A-Za-z0-9_.\-]*")
+    # The head is found by itself and the line after it is read from where
+    # the head ends, so a head with no wrap after it costs no backtracking:
+    # many heads with no line break between them are read once.
+    WRAPPED_TOKEN_HEAD_PATTERN = re.compile(
+        r"AIza[0-9A-Za-z_\-]*"
+        r"|ya29\.[0-9A-Za-z_.\-]*"
+        r"|github_pat_[A-Za-z0-9_]*"
+        r"|xox[baprs]-[A-Za-z0-9\-]*"
+        r"|eyJ[A-Za-z0-9_.\-]*"
+        r"|(?<![\w-])sk-(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]*"
+    )
+    WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)")
     # What may follow the rest on its line: blanks then the line's end, or
     # closing brackets then blanks with no `:` or `=` after them. The
     # lookahead also refuses a blank or a bracket, so backtracking can't stop
@@ -939,7 +946,12 @@ class AuditRedactor:
         rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
         if rest is None or cls.WRAPPED_TOKEN_REST_END_PATTERN.match(text, rest.end()) is None:
             return None
-        return rest.end()
+        joined = head.group(0) + rest.group(1)
+        for shape in cls.WRAPPED_TOKEN_SHAPES:
+            token = shape.match(joined)
+            if token is not None and token.end() > len(head.group(0)):
+                return rest.end()
+        return None
 
     @classmethod
     def _redact_wrapped_tokens(cls, text: str) -> str:
