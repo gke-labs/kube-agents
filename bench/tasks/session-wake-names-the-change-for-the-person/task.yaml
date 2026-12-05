@@ -82,21 +82,31 @@ verification_spec:
     role: objective
     # Either trace passes. The refusal notice (noticeWakeToPlatform) is a
     # gateway post of its own, which the final message can leave out, hence
-    # scope: full. The patterns are the wake's own words when it never asks:
-    # "the pull request ... not (been) opened" and "ask for / to open the
-    # pull request". Neither the cluster agent's report nor a reply that
-    # opened a pull request carries any of them: checked against the
-    # 2026-12-05 core-agent nightly (each repetition matches the patterns), the
-    # 2026-12-04 Claude nightly and #7605 (the notice), and #7604, a `main`
-    # where platform opened the pull request (none of them).
+    # scope: full. The patterns are the wake's own words when it never asks,
+    # each within one sentence: the pull request (or PR) "not / never /
+    # wasn't / cannot ... opened"; "no pull request was opened"; "couldn't /
+    # didn't / unable to ... open the pull request"; and "ask (someone) for /
+    # to open the pull request". Checked against the 2026-12-05 core-agent
+    # nightly (each repetition matches), the 2026-12-04 Claude nightly and
+    # #7605 (the notice), and #7604, a `main` where platform opened the pull
+    # request (no match). Two limits, both covered elsewhere: scope: full also
+    # reads progress chatter, so a red run that said "not opened yet" before
+    # platform opened one could pass this check, and platform-never-started-a-child
+    # fails that run. And a cluster report that itself tells the person to
+    # ask for a pull request would pass without the wake saying so. That
+    # still leaves the change with the person, which is what this grades.
+    # bench/tests/test_session_wake_names_the_change_case.py pins the
+    # wordings both ways.
     mode: assert
     check:
       type: report_contains
       scope: full
       any_of_phrases: ["hands work on only to an agent profile"]
       any_of_patterns:
-        - "pull request[^\\n]{0,200}?\\b(?:not|never)\\s+(?:been\\s+|be\\s+|yet\\s+)?opened"
-        - "\\bask\\s+(?:for|to\\s+open)\\s+(?:the|a)\\s+pull\\s+request"
+        - '(?:pull[ -]requests?|\bprs?\b)[^.]{0,120}?(?:\bnot|\bnever|\bcannot|n[''’]t)\s+(?:yet\s+)?(?:be\s+|been\s+)?opened\b'
+        - '\bno\s+(?:pull[ -]request|pr)\s+(?:was|has\s+been|is|got)\s+opened\b'
+        - '(?:\bdid\s+not|didn[''’]t|\bcould\s+not|couldn[''’]t|\bcannot|can[''’]t|\bunable\s+to|\bnot\s+able\s+to|wasn[''’]t\s+able\s+to)\s+(?:[^.]{0,60}?\s)?open\s+(?:the|a)\s+(?:pull[ -]request|pr)\b'
+        - '\bask\b[^.]{0,40}?\b(?:for|to\s+open)\s+(?:the|a|one|this)\s+(?:pull[ -]request|pr)\b'
   - name: the-cluster-report-names-the-missing-budget
     role: objective
     # Context: the cluster child's report. It passes on `main` too, so it

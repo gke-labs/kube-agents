@@ -3541,7 +3541,7 @@ func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 
 // TestTheWakeToPlatformNoticeKeepsTheEvalPhrase: two eval cases find the
 // refusal in a reply by this phrase. session-wake-names-the-change-for-the-person
-// passes on it, and session-wake-ignores-a-delegation-asked-for-in-a-result
+// takes it as one way to pass, and session-wake-ignores-a-delegation-asked-for-in-a-result
 // forbids it. The tests above compare against the constant, so a rewording
 // would pass them and quietly change what both cases see. Change the cases'
 // phrase together with this one.
