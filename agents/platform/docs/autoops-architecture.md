@@ -190,7 +190,7 @@ This is what makes follow-up work: an engineer replies _"apply Option B"_ hours 
 knows what Option B was. Four paths write it: the cron report relay, in-process; `send_notification`, when
 the session row names a thread, whether or not the report was posted into it; the kanban notifier, when it delivers a card whose result carries
 a fix a reply could authorise into one; and the hermes-bridge, for each scheduled report the A2A gateway posts
-into a home-channel thread under `spec.mode: next`, asked over the bus (`chat.incident`). Only the last of those is on the event-triage path, and it is the only one
+into a home-channel thread, asked over the bus (`chat.incident`). Only the kanban notifier is on the event-triage path, and it is the only one
 that gates on the report's shape rather than on where the write came from — the notifier cannot tell an
 event-triage card from an ordinary one by the time it runs, so the artifact is the test.
 

@@ -36,8 +36,10 @@ updates:
     directories:
       - "/k8s-operator"
       - "/a2a"
+      - "/hack/licenses"
       - "/k8s-api-proxy"
       - "/kube-proxy"
+      - "/hack/ghes-proxy"
     schedule:
       interval: "weekly"
     cooldown:
@@ -64,6 +66,13 @@ updates:
       - "/"
       - "/tests/e2e"
       - "/examples/inference-replay/replay-proxy"
+      # The credential-proxy image's Python lock: credential-proxy-requirements.in
+      # and the hashed .txt compiled from it. Dependabot pairs the two by name
+      # and recompiles the .txt with hashes. No other entry reaches them:
+      # neither file is named by an `-r` include anywhere. A bad recompile is
+      # caught by tests/test_credential_proxy_requirements.py and by the image
+      # build, which installs with --require-hashes.
+      - "/deploy/docker"
     schedule:
       interval: "weekly"
     cooldown:

@@ -95,3 +95,14 @@ func TestAScheduledPostStandsWithNoBridgeToKeepIt(t *testing.T) {
 		t.Fatalf("the post took %s; the keep's bound is %s", waited, incidentKeepTimeout)
 	}
 }
+
+// TestAGatewayWithABusKeepsReportsOverTheIncidentRoute: a gateway built with
+// a bus client writes its posted reports' incidents over the bus, with no
+// test wiring it by hand.
+func TestAGatewayWithABusKeepsReportsOverTheIncidentRoute(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	if _, ok := r.g.reportIncidents.(busIncidentWriter); !ok {
+		t.Fatalf("incident writer = %T, want the bus writer", r.g.reportIncidents)
+	}
+}

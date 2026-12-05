@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/slack-go/slack"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -107,6 +111,10 @@ const (
 	// can't stand in one key token. '_' is in no DNS-1123 name, so a derived
 	// key can't collide with a schedule's own job key.
 	scheduledJobKeyFill = "_"
+	// scheduledOutcomeLostNote is the LastError of a record left saying a
+	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
+	// error, if any, is not why this one's outcome is unknown.
+	scheduledOutcomeLostNote = "a post started and its outcome was never recorded; it may be in the channel"
 )
 
 // ScheduledReport is one finished run's record in SCHEDULED_REPORTS.
@@ -127,6 +135,11 @@ type ScheduledReport struct {
 	// LastError and Attempts are the post's failures so far.
 	LastError string `json:"lastError,omitempty"`
 	Attempts  int    `json:"attempts,omitempty"`
+	// DeliveryReason is LastError's class: a lib.ScheduleReport* reason
+	// token, set and cleared with LastError (scheduledOutcomeLostNote is
+	// the text beside outcome_lost). It is the only part of the failure a
+	// trigger status reply carries.
+	DeliveryReason string `json:"deliveryReason,omitempty"`
 	// PostStartedAt is when the post in flight began, written before it
 	// and cleared with its outcome: a record still posting with one older
 	// than scheduledPostStale lost its outcome, and is post_unknown.
@@ -326,6 +339,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 				return true
 			}
 			report.Status, report.PostStartedAt = scheduledPostUnknown, time.Time{}
+			report.LastError, report.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 			if _, err := store.put(key, report, rev); err != nil {
 				g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
 			}
@@ -383,19 +397,19 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	report.PostStartedAt = time.Time{}
 	switch {
 	case postErr == nil:
-		report.Status, report.LastError = scheduledPosted, ""
+		report.Status, report.LastError, report.DeliveryReason = scheduledPosted, "", ""
 		report.Platform, report.ChatID, report.ThreadID = post.Platform, post.ChatID, post.ThreadID
 		if report.ThreadID == "" {
 			report.ThreadID = post.MessageID
 		}
 	case errors.Is(postErr, errPostOutcomeUnknown):
-		report.Status, report.LastError = scheduledPostUnknown, postErr.Error()
+		report.Status, report.LastError, report.DeliveryReason = scheduledPostUnknown, postErr.Error(), scheduledPostReason(postErr)
 		g.log.Warn("scheduled report post outcome unknown; not posting again", append(logArgs, "err", postErr)...)
 	case !try.redeliverable || report.Attempts >= scheduledPostAttempts || try.delivery >= scheduledPostAttempts:
-		report.Status, report.LastError = scheduledPostFailed, postErr.Error()
+		report.Status, report.LastError, report.DeliveryReason = scheduledPostFailed, postErr.Error(), scheduledPostReason(postErr)
 		g.log.Warn("scheduled report not posted; giving up", append(logArgs, "attempts", report.Attempts, "err", postErr)...)
 	default:
-		report.LastError = postErr.Error()
+		report.LastError, report.DeliveryReason = postErr.Error(), scheduledPostReason(postErr)
 		redeliver = true
 		g.log.Info("scheduled report post failed; the terminal goes back for another try",
 			append(logArgs, "attempts", report.Attempts, "err", postErr)...)
@@ -426,9 +440,10 @@ func (g *Gateway) scheduledRecordFailed(store scheduledStore, key string, try te
 	g.log.Error("scheduled report not recorded; nothing posted", append(logArgs, "status", status, "err", err)...)
 	if have, rev, gerr := store.get(key); gerr == nil && have != nil && have.Status == scheduledPosting {
 		// A post that started and recorded no outcome may have landed.
-		have.Status, have.LastError = scheduledPostFailed, err.Error()
+		have.Status, have.LastError, have.DeliveryReason = scheduledPostFailed, err.Error(), lib.ScheduleReportRecordUnavailable
 		if !have.PostStartedAt.IsZero() {
 			have.Status, have.PostStartedAt = scheduledPostUnknown, time.Time{}
+			have.LastError, have.DeliveryReason = scheduledOutcomeLostNote, lib.ScheduleReportOutcomeLost
 		}
 		_, _ = store.put(key, *have, rev)
 	}
@@ -539,18 +554,113 @@ func putScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string, 
 }
 
 // scheduledReportStatus is the status of jobKey's run taskID in
-// SCHEDULED_REPORTS, "" when there is no record yet: what a trigger status
-// reply carries as the run's delivery.
-func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID string) (string, error) {
+// SCHEDULED_REPORTS, "" when there is no record yet, and the reason token
+// beside a post_failed or post_unknown: what a trigger status reply carries
+// as the run's delivery and delivery reason. The record's error text is
+// never returned.
+func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID string) (status, reason string, err error) {
 	kv, err := g.client.KV(ctx, lib.ScheduledReportsBucket)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	r, _, err := getScheduledReport(ctx, kv, scheduledReportKey(jobKey, taskID))
 	if err != nil || r == nil {
-		return "", err
+		return "", "", err
 	}
-	return r.Status, nil
+	return r.Status, r.replyReason(), nil
+}
+
+// replyReason is the reason token a status reply carries for the record:
+// none unless the post failed or its outcome is unknown, the record's own
+// when it is one of the fixed set, and other for a record with none (one
+// written before the field) or with anything else.
+func (r *ScheduledReport) replyReason() string {
+	if r.Status != scheduledPostFailed && r.Status != scheduledPostUnknown {
+		return ""
+	}
+	if slices.Contains(lib.ScheduleReportReasons(), r.DeliveryReason) {
+		return r.DeliveryReason
+	}
+	return lib.ScheduleReportOther
+}
+
+// scheduledPostReason classes a failed post's error as one of the fixed
+// lib.ScheduleReport* reason tokens, by the error's type or code and never by
+// its text: the notify route's own refusals (errHomeChannelRefused,
+// errNotifyRouteUnavailable, errPostOutcomeUnknown), Slack's error code
+// (homePostChannelErrors, homePostCredentialErrors),
+// rate limit and HTTP status, the Chat API's and Microsoft's status as their
+// relays carry it, and a transport error. Anything else is other.
+//
+// A transport error or a deadline says the platform is unavailable only when
+// the route's poster returned it (homePosterError, set where the worker's
+// post fails): a deadline has no type of its own that names the platform,
+// and the gateway's own waits end in the same error. So a post error that
+// is not the platform's (a record read that ran out of time, a claim that
+// is busy) is other unless it carries a sentinel of this file and a case
+// here; it never becomes platform_unavailable by its shape.
+func scheduledPostReason(err error) string {
+	var (
+		fromPoster   *homePosterError
+		slackRefusal slack.SlackErrorResponse
+		slackLimit   *slack.RateLimitedError
+		slackStatus  slack.StatusCodeError
+		gchatStatus  *gchatAPIError
+		teamsStatus  *teamsUpstreamError
+		transport    net.Error
+	)
+	switch {
+	case errors.Is(err, errPostOutcomeUnknown):
+		return lib.ScheduleReportNoAnswer
+	case errors.Is(err, errHomeChannelRefused):
+		return lib.ScheduleReportChannelRefused
+	case errors.Is(err, errNotifyRouteUnavailable):
+		return lib.ScheduleReportRouteUnavailable
+	case errors.As(err, &slackLimit):
+		return lib.ScheduleReportRateLimited
+	case errors.As(err, &slackRefusal):
+		switch {
+		case slices.Contains(homePostChannelErrors, slackRefusal.Err):
+			return lib.ScheduleReportChannelRefused
+		case slices.Contains(homePostCredentialErrors, slackRefusal.Err):
+			return lib.ScheduleReportCredentialRefused
+		}
+		return lib.ScheduleReportOther
+	case errors.As(err, &slackStatus):
+		// Slack's HTTP status says nothing of the channel or the token: its
+		// refusal of either is an error code on a 200.
+		switch reason := platformStatusReason(slackStatus.Code); reason {
+		case lib.ScheduleReportChannelRefused, lib.ScheduleReportCredentialRefused:
+			return lib.ScheduleReportOther
+		default:
+			return reason
+		}
+	case errors.As(err, &gchatStatus):
+		return platformStatusReason(gchatStatus.Status)
+	case errors.As(err, &teamsStatus):
+		return platformStatusReason(teamsStatus.Status)
+	case errors.As(err, &fromPoster) && (errors.As(err, &transport) || errors.Is(err, context.DeadlineExceeded)):
+		return lib.ScheduleReportPlatformUnavailable
+	}
+	return lib.ScheduleReportOther
+}
+
+// platformStatusReason classes the HTTP status a chat platform answered a
+// post with: 401 is the platform refusing the gateway's credential, 403 and
+// 404 are the platform refusing the channel (the app is not in it, or it is
+// gone), 429 its rate limit, and 5xx its own failure.
+func platformStatusReason(status int) string {
+	switch {
+	case status == http.StatusUnauthorized:
+		return lib.ScheduleReportCredentialRefused
+	case status == http.StatusForbidden, status == http.StatusNotFound:
+		return lib.ScheduleReportChannelRefused
+	case status == http.StatusTooManyRequests:
+		return lib.ScheduleReportRateLimited
+	case status >= http.StatusInternalServerError:
+		return lib.ScheduleReportPlatformUnavailable
+	}
+	return lib.ScheduleReportOther
 }
 
 // scheduledRunJobKey is the job key a run of rec's schedule is recorded
@@ -588,9 +698,10 @@ func scheduledRunTriggerName(ref TaskRef) string {
 }
 
 // scheduledRunStatus is the delivery status of rec's run taskID, "" when no
-// record exists yet: the value a trigger status reply carries (the
-// operator records it on the AgentSchedule's recent runs).
-func (g *Gateway) scheduledRunStatus(ctx context.Context, rec *SessionRecord, taskID string) (string, error) {
+// record exists yet, and its reason token (scheduledReportStatus): the
+// values a trigger status reply carries (the operator records them on the
+// AgentSchedule's recent runs).
+func (g *Gateway) scheduledRunStatus(ctx context.Context, rec *SessionRecord, taskID string) (status, reason string, err error) {
 	return g.scheduledReportStatus(ctx, scheduledRunJobKey(rec, taskID), taskID)
 }
 
@@ -617,18 +728,27 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 	if thread != "" && n.threadTS != nil {
 		thread = n.threadTS(thread)
 	}
+	// cause is the error behind a refusal, written by the route's worker
+	// before it answers and read here only after the answer arrives.
+	var cause error
 	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread}, home: home, dropLate: true,
-		answer: func(r lib.NotifyReply) { answers <- r }}
+		answer: func(r lib.NotifyReply) { answers <- r },
+		failed: func(err error) { cause = err }}
 	if dl, ok := ctx.Deadline(); ok {
 		job.deadline = dl
 	}
 	if err := n.enqueue(job); err != nil {
-		return homePost{}, err
+		return homePost{}, &homePostError{text: err.Error(), cause: errNotifyRouteUnavailable}
 	}
 	select {
 	case r := <-answers:
 		if r.Error != "" {
-			return homePost{}, errors.New(r.Error)
+			if cause == nil && r.Retry {
+				// A refusal that says nothing of the post: the route is
+				// stopping.
+				cause = errNotifyRouteUnavailable
+			}
+			return homePost{}, &homePostError{text: r.Error, cause: cause}
 		}
 		n.keepHomeReport(home, r, text)
 		return homePost{Platform: n.backend, ChatID: home, ThreadID: r.ThreadID, MessageID: r.MessageID}, nil
@@ -636,6 +756,35 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 		return homePost{}, fmt.Errorf("%w: %w", errPostOutcomeUnknown, ctx.Err())
 	}
 }
+
+// homePostError is a home post the notify route refused: its text is the
+// route's answer, as before, and it unwraps to the error behind the answer
+// (the poster's own, or one of this file's sentinels), so scheduledPostReason
+// reads the failure's type rather than its text. cause is nil for a refusal
+// that carried none.
+type homePostError struct {
+	text  string
+	cause error
+}
+
+func (e *homePostError) Error() string { return e.text }
+func (e *homePostError) Unwrap() error { return e.cause }
+
+// homePosterError marks an error the route's poster returned for a post: the
+// chat platform's answer, or the failure to reach it. Its text is the
+// poster's.
+type homePosterError struct{ err error }
+
+func (e *homePosterError) Error() string { return e.err.Error() }
+func (e *homePosterError) Unwrap() error { return e.err }
+
+// errHomeChannelRefused marks a home post the route's own check of the
+// channel refused before posting (Notifier.homeVerify).
+var errHomeChannelRefused = errors.New("the home channel check refused the channel")
+
+// errNotifyRouteUnavailable marks a home post the notify route did not take:
+// it is stopping, not started, or its queue is full.
+var errNotifyRouteUnavailable = errors.New("the notify route did not take the post")
 
 // keepHomeReport keeps a scheduled report that landed for the reply under it,
 // as the notify route keeps a card's report (reply, Report): under the thread

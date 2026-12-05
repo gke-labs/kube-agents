@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -202,6 +203,10 @@ const (
 	// confer the scope role (scopeBrokerRoleEnabled).
 	scopeResolvedReasonUnowned      = "UnownedServiceAccount"
 	scopeResolvedReasonNotConferred = "ScopeRoleNotConferred"
+	// scopeResolvedReasonBrokerNotReady: no current document, and the broker
+	// has not finished rolling out the template that confers the scope role,
+	// so no publisher Job starts (scopeBrokerServesPublisher).
+	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
 	// scopeDocumentQuoteLimit bounds a document value the condition message
 	// quotes: the publisher's ConfigMap is not trusted to keep the message
 	// under the CRD's limit, and a status write over it fails whole.
@@ -242,18 +247,21 @@ func scopeBrokerRoleEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 }
 
 // scopePublisherMayRun is whether a publisher Job may run, and so whether
-// its identity and patch grant render: the scope declares something to
-// resolve, the publisher's ServiceAccount is this PlatformAgent's (owned),
-// and the broker confers the scope role.
+// its identity and patch grant render: the publisher's ServiceAccount is this
+// PlatformAgent's (owned), and the broker confers the scope role. Whatever
+// spec.scope declares (#7106): a scope of explicit projects alone, or no scope
+// block, still gets a document, whose clusters map lists the management
+// project's and the explicit projects' clusters, for the gateway's in-scope
+// cluster page (the helper scripts list those projects live either way).
 func scopePublisherMayRun(agent *agentv1alpha1.PlatformAgent, owned bool) bool {
-	return scopeHasResolvableMembers(agent) && owned && scopeBrokerRoleEnabled(agent)
+	return owned && scopeBrokerRoleEnabled(agent)
 }
 
 // scopeHasResolvableMembers is whether spec.scope declares anything the
-// publisher resolves: a folder, an organization, a Shared VPC host or a
-// Metrics Scope. A scope of explicit projects alone, or no scope block, has
-// nothing to resolve: no Job runs and no condition is set,
-// and the gateway admits from scope.json directly.
+// publisher resolves into projects: a folder, an organization, a Shared VPC
+// host or a Metrics Scope. Without one, a publisher that can't run sets no
+// condition (reconcileScopePublisher), as before #7106: such an install
+// worked without a document, and its status gains nothing to act on.
 func scopeHasResolvableMembers(agent *agentv1alpha1.PlatformAgent) bool {
 	scope := agent.Spec.Scope
 	if scope == nil {
@@ -807,12 +815,11 @@ func scopeBrokerEnv(agent *agentv1alpha1.PlatformAgent, owned bool) []corev1.Env
 }
 
 // scopeBrokerPeers is the publisher's pods as a peer of the broker's ingress
-// fence, on the credentialed port, while the role is conferred and the scope
-// declares something to resolve; nothing otherwise, so the fence admits
-// exactly what it did. Ownership is not read here: the caller list above
+// fence, on the credentialed port, while the role is conferred; nothing
+// otherwise, so the fence admits exactly what it did. Ownership is not read here: the caller list above
 // refuses an account this PlatformAgent does not hold.
 func scopeBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyPeer {
-	if !scopeBrokerRoleEnabled(agent) || !scopeHasResolvableMembers(agent) {
+	if !scopeBrokerRoleEnabled(agent) {
 		return nil
 	}
 	return []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: scopePublisherPodLabels(agent)}}}
@@ -863,7 +870,17 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 			return scopePublisherOutcome{}, fmt.Errorf("failed to apply scope publisher %T: %w", obj, err)
 		}
 	}
-	if !scopeHasResolvableMembers(agent) {
+	// A scope with nothing to resolve worked without a document before
+	// #7106, so where no publisher can run it keeps no condition: an
+	// install without the gateway pod policy, or with a foreign account on
+	// the name, reads as it did.
+	if !mayRun && !scopeHasResolvableMembers(agent) {
+		// And no document: one a publisher wrote while it could run would
+		// otherwise stay, frozen, and the gateway's in-scope cluster page
+		// reads its clusters map with no freshness check.
+		if err := r.clearResolvedScope(ctx, agent); err != nil {
+			return scopePublisherOutcome{}, err
+		}
 		return scopePublisherOutcome{}, nil
 	}
 	// No Job where the broker would refuse it, and the condition says
@@ -888,7 +905,29 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 		}
 	}
 	memberHash := scopeMemberHash(agent)
+	cm := &corev1.ConfigMap{}
+	var data map[string]string
+	if err := r.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err == nil {
+		data = cm.Data
+	} else if !apierrors.IsNotFound(err) {
+		return scopePublisherOutcome{}, fmt.Errorf("failed to read the resolved scope: %w", err)
+	}
+	condition, fresh := scopeResolvedCondition(agent, data, now)
+	_, hasDocument := data[scopeResolvedDataKey]
+
 	decision := decideScopePublish(mine, memberHash, now)
+	// Not before the broker serves the scope role to this publisher, while
+	// there is no current document: a Job that reaches a broker pod from
+	// before the role was conferred is refused as unauthenticated and
+	// publishes an empty clusters map, which stands for 15 minutes. With a
+	// current document the role is already served, so a broker rollout
+	// (a stuck surge pod included) holds no Job.
+	brokerReady, brokerWait := r.scopeBrokerServesPublisher(ctx, agent)
+	documentCurrent := condition.Status == metav1.ConditionTrue
+	if decision.start && scopeBrokerHoldsJob(brokerReady, documentCurrent) {
+		decision.start = false
+		decision.requeue = scopePublisherBrokerWait
+	}
 	if decision.start {
 		job := buildScopePublisherJob(agent, now, memberHash)
 		if err := ctrl.SetControllerReference(agent, job, r.Scheme); err != nil {
@@ -901,19 +940,112 @@ func (r *PlatformAgentReconciler) reconcileScopePublisher(ctx context.Context, a
 	}
 	outcome := scopePublisherOutcome{requeue: decision.requeue}
 
-	cm := &corev1.ConfigMap{}
-	var data map[string]string
-	if err := r.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err == nil {
-		data = cm.Data
-	} else if !apierrors.IsNotFound(err) {
-		return scopePublisherOutcome{}, fmt.Errorf("failed to read the resolved scope: %w", err)
+	jobActive := decision.start
+	for i := range mine {
+		if scopeJobActive(&mine[i], now) {
+			jobActive = true
+		}
 	}
-	condition, fresh := scopeResolvedCondition(agent, data, now)
+	condition = scopeBrokerWaitCondition(agent, condition, brokerReady || jobActive, hasDocument, brokerWait)
 	outcome.condition = &condition
 	if fresh > 0 && fresh < outcome.requeue {
 		outcome.requeue = fresh
 	}
 	return outcome, nil
+}
+
+// clearResolvedScope removes the publisher's data key from the owned
+// resolved-scope ConfigMap, if it holds one. The operator applies the
+// ConfigMap with no data, so server-side apply never resets the key itself.
+func (r *PlatformAgentReconciler) clearResolvedScope(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if _, ok := cm.Data[scopeResolvedDataKey]; !ok || !metav1.IsControlledBy(cm, agent) {
+		return nil
+	}
+	patch := client.RawPatch(types.MergePatchType, []byte(`{"data":{"`+scopeResolvedDataKey+`":null}}`))
+	if err := r.Patch(ctx, cm, patch); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	return nil
+}
+
+// scopeBrokerWaitCondition is condition, except that with no current
+// document (none yet, Stale, or for an earlier membership) while the broker
+// isn't serving the publisher and no publisher Job is running, it says what
+// the publisher waits on rather than only that there is none. A current
+// document keeps its reading: the wait holds no Job then.
+func scopeBrokerWaitCondition(agent *agentv1alpha1.PlatformAgent, condition metav1.Condition, brokerReady, hasDocument bool, brokerWait string) metav1.Condition {
+	if brokerReady {
+		return condition
+	}
+	switch condition.Reason {
+	case scopeResolvedReasonStale, scopeResolvedReasonMismatch:
+	case scopeResolvedReasonMissing:
+		// Only the plain no-document case: a document that is there but
+		// unreadable, or stamped in the future, is a fault the wait mustn't hide.
+		if hasDocument {
+			return condition
+		}
+	default:
+		return condition
+	}
+	return *scopeNotRunCondition(agent, scopeResolvedReasonBrokerNotReady,
+		"waiting for the credential broker to finish rolling out the template that confers the scope role ("+brokerWait+"); no scope publisher Job starts until it does")
+}
+
+// scopeBrokerHoldsJob is whether a due publisher Job waits for the broker:
+// only while the broker isn't serving the publisher and there is no current
+// document. A current document means the role is already served.
+func scopeBrokerHoldsJob(brokerReady, documentCurrent bool) bool {
+	return !brokerReady && !documentCurrent
+}
+
+// scopePublisherBrokerWait is how soon the reconcile looks again while the
+// broker is still rolling onto the template that confers the scope role.
+const scopePublisherBrokerWait = 15 * time.Second
+
+// scopeBrokerServesPublisher is whether the broker Deployment has finished
+// rolling out a template whose scope callers name this publisher: every
+// replica on it and available, none from an older one left. When not, it says
+// what is outstanding, for the ScopeResolved message.
+func (r *PlatformAgentReconciler) scopeBrokerServesPublisher(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, string) {
+	dep := &appsv1.Deployment{}
+	if err := r.Get(ctx, types.NamespacedName{Name: credentialProxyName(agent), Namespace: agent.Namespace}, dep); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, "Deployment " + credentialProxyName(agent) + " not found"
+		}
+		// Read as not serving, so a failed read holds a Job rather than
+		// failing the pass; the message says why.
+		return false, "the broker Deployment could not be read: " + truncateToValidUTF8(err.Error(), scopeDocumentQuoteLimit)
+	}
+	caller := scopePublisherBrokerCaller(agent)
+	named := false
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name != credentialProxyScopeCallersEnvVar {
+				continue
+			}
+			for _, entry := range strings.Split(e.Value, ",") {
+				if strings.TrimSpace(entry) == caller {
+					named = true
+				}
+			}
+		}
+	}
+	if !named {
+		return false, "its template does not name the publisher yet"
+	}
+	if !a2aDeploymentFullyOnTemplate(dep) {
+		desired := int32(1)
+		if dep.Spec.Replicas != nil {
+			desired = *dep.Spec.Replicas
+		}
+		return false, fmt.Sprintf("%d of %d replicas updated, %d available, %d in all", dep.Status.UpdatedReplicas, desired, dep.Status.AvailableReplicas, dep.Status.Replicas)
+	}
+	return true, ""
 }
 
 // removeScopePublisher deletes what reconcileScopePublisher rendered, owned
