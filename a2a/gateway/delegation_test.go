@@ -3539,6 +3539,18 @@ func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 	}
 }
 
+// TestTheWakeToPlatformNoticeKeepsTheEvalPhrase: the eval case
+// session-wake-names-the-change-for-the-person finds the refusal in the reply
+// by this phrase, and the tests above compare against the constant, so a
+// rewording would pass them and quietly stop the case seeing the refusal.
+// Change the case's phrase together with this one.
+func TestTheWakeToPlatformNoticeKeepsTheEvalPhrase(t *testing.T) {
+	const evalPhrase = "hands work on only to an agent profile"
+	if !strings.Contains(noticeWakeToPlatform, evalPhrase) {
+		t.Fatalf("noticeWakeToPlatform %q no longer contains %q, which bench/tasks/session-wake-names-the-change-for-the-person/task.yaml looks for", noticeWakeToPlatform, evalPhrase)
+	}
+}
+
 // TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing: end to
 // end, a granted wake that asks platform anyway gets the refusal posted, and
 // platform has only the first child.
