@@ -1,0 +1,282 @@
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+const testProjectRepo = "acme/project"
+
+func projectRecord(id string, sources ...RecordSource) Record {
+	return Record{
+		Meta: RecordMeta{
+			ID: id, Type: RecordTypeLesson, Status: StatusProposed, Title: "Checkout crash loop fixed by raising memory",
+			Date: "2026-12-01", Repo: testProjectRepo, Role: RoleProject,
+			Scope:   RecordScope{Paths: []string{"apps/checkout/**"}},
+			Sources: sources,
+		},
+		Body: "## Summary\nCheckout crash loop.\n",
+	}
+}
+
+var goodPR = RecordSource{Type: SourceTypePR, Ref: "acme/gitops#297"}
+
+func TestASourceParsesOnlyInItsTypesGrammar(t *testing.T) {
+	cases := []struct {
+		src  RecordSource
+		want string
+	}{
+		{RecordSource{Type: "pr", Ref: "acme/gitops#297"}, ""},
+		{RecordSource{Type: "issue", Ref: "acme/gitops#1"}, ""},
+		{RecordSource{Type: "incident", Ref: "acme-prod/us-central1/web/checkout@INC-42"}, ""},
+		{RecordSource{Type: "incident", Ref: "acme-prod/us-central1-a/web/checkout@2026-12-01T10:00:00Z"}, ""},
+		{RecordSource{Type: "record", Ref: "LES-2026-001"}, SourceRefusalUnknownType},
+		{RecordSource{Type: "", Ref: "acme/gitops#297"}, SourceRefusalUnknownType},
+		{RecordSource{Type: "PR", Ref: "acme/gitops#297"}, SourceRefusalUnknownType},
+		{RecordSource{Type: "pr", Ref: "acme/gitops#0"}, SourceRefusalBadRef},
+		{RecordSource{Type: "pr", Ref: "acme/gitops"}, SourceRefusalBadRef},
+		{RecordSource{Type: "pr", Ref: "https://github.com/acme/gitops/pull/297"}, SourceRefusalBadRef},
+		{RecordSource{Type: "issue", Ref: "acme/gitops#12 and more"}, SourceRefusalBadRef},
+		{RecordSource{Type: "incident", Ref: "web/checkout@INC-42"}, SourceRefusalBadRef},
+		{RecordSource{Type: "incident", Ref: "acme-prod/us-central1/web/checkout"}, SourceRefusalBadRef},
+		{RecordSource{Type: "incident", Ref: "acme-prod/us-central1/web/checkout@has space"}, SourceRefusalBadRef},
+		{RecordSource{Type: "incident", Ref: "acme-prod/us-central1/web/checkout@INC-42/../x"}, SourceRefusalBadRef},
+	}
+	for _, c := range cases {
+		if got := SourceRefusal(c.src); got != c.want {
+			t.Errorf("SourceRefusal(%+v) = %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
+func TestEverySourceMustPassAndNoneIsNoSource(t *testing.T) {
+	if got := SourcesRefusal(nil); got != SourceRefusalNone {
+		t.Errorf("no sources: %q, want %q", got, SourceRefusalNone)
+	}
+	if got := SourcesRefusal([]RecordSource{}); got != SourceRefusalNone {
+		t.Errorf("an empty list: %q, want %q", got, SourceRefusalNone)
+	}
+	if got := SourcesRefusal([]RecordSource{goodPR, {Type: "pr", Ref: "nope"}}); got != SourceRefusalBadRef {
+		t.Errorf("two sources, one failing: %q, want %q", got, SourceRefusalBadRef)
+	}
+	if got := SourcesRefusal([]RecordSource{goodPR, {Type: "issue", Ref: "acme/gitops#3"}}); got != "" {
+		t.Errorf("two good sources refused: %q", got)
+	}
+}
+
+func TestAProjectRecordNeedsSourcesAndAnyRecordsSourcesAreChecked(t *testing.T) {
+	hasErr := func(errs []string, want string) bool {
+		return slices.ContainsFunc(errs, func(e string) bool { return e == "sources: "+want })
+	}
+	if errs := ValidateRecord(projectRecord("LES-2026-101")); !hasErr(errs, SourceRefusalNone) {
+		t.Errorf("a project record with no sources validated: %v", errs)
+	}
+	if errs := ValidateRecord(projectRecord("LES-2026-102", goodPR, RecordSource{Type: "record", Ref: "x"})); !hasErr(errs, SourceRefusalUnknownType) {
+		t.Errorf("a project record with one unknown source validated: %v", errs)
+	}
+	if errs := ValidateRecord(projectRecord("LES-2026-103", goodPR)); len(errs) != 0 {
+		t.Errorf("a sourced project record refused: %v", errs)
+	}
+	shared := projectRecord("LES-2026-104")
+	shared.Meta.Role = RoleManaged
+	if errs := ValidateRecord(shared); len(errs) != 0 {
+		t.Errorf("a shared record with no sources refused: %v", errs)
+	}
+	shared.Meta.Sources = []RecordSource{{Type: "pr", Ref: "not a ref"}}
+	if errs := ValidateRecord(shared); !hasErr(errs, SourceRefusalBadRef) {
+		t.Errorf("a shared record's bad source validated: %v", errs)
+	}
+}
+
+func TestAProjectRecordIsTaggedProjectAndNeverShared(t *testing.T) {
+	tags := projectRecord("LES-2026-105", goodPR, RecordSource{Type: "incident", Ref: "acme-prod/us-central1/web/checkout@INC-1"}).Tags()
+	if slices.Contains(tags, SharedTag) {
+		t.Errorf("project record tags %v carry %s", tags, SharedTag)
+	}
+	for _, want := range []string{"project:" + testProjectRepo, "source:pr", "source:incident", "role:project"} {
+		if !slices.Contains(tags, want) {
+			t.Errorf("project record tags %v lack %q", tags, want)
+		}
+	}
+	for _, tag := range tags {
+		if strings.Contains(tag, "acme/gitops#297") || strings.Contains(tag, "INC-1") {
+			t.Errorf("a source ref reached the tags: %q", tag)
+		}
+	}
+	shared := projectRecord("LES-2026-106", goodPR)
+	shared.Meta.Role = RoleManaged
+	if tags := shared.Tags(); !slices.Contains(tags, SharedTag) || slices.ContainsFunc(tags, func(t string) bool { return strings.HasPrefix(t, ProjectTagPrefix) }) {
+		t.Errorf("shared record tags %v, want scope:shared and no project tag", tags)
+	}
+}
+
+func TestTheConfiguredProjectRoleWinsOverTheFile(t *testing.T) {
+	file := projectRecord("LES-2026-107", goodPR)
+	file.Meta.Role = RoleManaged // what the file declares
+	out := NormalizeRepoRecords(testProjectRepo, RoleProject, []Record{file})
+	if len(out) != 1 || !out[0].IsProject() {
+		t.Fatalf("normalized %+v, want a project record", out)
+	}
+	if out[0].Meta.Untrusted {
+		t.Error("a project record was marked untrusted like a context one")
+	}
+	out[0].Meta.Sources[0].Ref = "changed"
+	if file.Meta.Sources[0].Ref == "changed" {
+		t.Error("normalization shares the sources slice with its input")
+	}
+}
+
+func TestBlueprintDigestLeavesProjectRecordsOut(t *testing.T) {
+	shared := projectRecord("LES-2026-108", goodPR)
+	shared.Meta.Role = RoleManaged
+	digest := BuildBlueprintDigest("acme/gitops", []Record{projectRecord("LES-2026-109", goodPR), shared}, "test", nil)
+	if slices.Contains(digest.ProposedIDs, "LES-2026-109") || digest.Counts.Proposed != 1 {
+		t.Errorf("digest proposed %v (count %d), want the shared record alone", digest.ProposedIDs, digest.Counts.Proposed)
+	}
+	for _, r := range digest.Records {
+		if r.ID == "LES-2026-109" {
+			t.Errorf("project record in digest records: %+v", r)
+		}
+	}
+}
+
+func TestPendingLeavesProjectRecordsOut(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	for _, rec := range []Record{projectRecord("LES-2026-110", goodPR), func() Record {
+		r := projectRecord("LES-2026-111")
+		r.Meta.Role = ""
+		r.Meta.Repo = ""
+		return r
+	}()} {
+		r := rec
+		if err := SaveRecord(repoDir, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.HandleQuery(ctx, MemoryQueryRequest{Action: "pending"})
+	if resp.Error != "" {
+		t.Fatal(resp.Error)
+	}
+	var ids []string
+	for _, r := range resp.Records {
+		ids = append(ids, r.ID)
+	}
+	if !slices.Equal(ids, []string{"LES-2026-111"}) {
+		t.Errorf("pending = %v, want the shared proposed record alone", ids)
+	}
+}
+
+func TestTheSharedQuerySubjectRefusesProjectTags(t *testing.T) {
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"project:" + testProjectRepo, "PROJECT:x", " project:", "role:project", "Role:Project"} {
+		resp := cur.HandleQuery(context.Background(), MemoryQueryRequest{Query: "checkout", Tags: []string{SharedTag, tag}})
+		if !strings.Contains(resp.Error, "is not allowed on shared decision memory queries") || len(resp.Results) != 0 {
+			t.Errorf("tag %q: %+v, want a refusal", tag, resp)
+		}
+	}
+}
+
+func TestASharedQueryNeverReturnsAProjectRecord(t *testing.T) {
+	var recalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/default/banks/kube-agents-decisions/memories/recall", func(w http.ResponseWriter, _ *http.Request) {
+		recalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []HindsightRecallResult{
+			{ID: "LES-2026-120", DocumentID: "okf:" + testProjectRepo + ":LES-2026-120", Text: "project text by doc", Tags: []string{"kind:lesson"}},
+			{ID: "LES-2026-121", DocumentID: "okf:other/repo:LES-2026-121", Text: "project text by tag", Tags: []string{"project:other/repo"}},
+			{ID: "LES-2026-122", DocumentID: "okf:other/repo:LES-2026-122", Text: "project text by role", Tags: []string{"Role:Project"}},
+			{ID: "LES-2026-123", DocumentID: "okf:acme/gitops:LES-2026-123", Text: "shared checkout lesson", Tags: []string{SharedTag, "kind:lesson"}},
+		}})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur.mu.Lock()
+	cur.indexedRepoRecords = map[string][]Record{testProjectRepo: {projectRecord("LES-2026-120", goodPR)}}
+	cur.mu.Unlock()
+	for _, req := range []MemoryQueryRequest{
+		{Query: "checkout"},
+		{Query: "checkout", Tags: []string{"kind:lesson"}},
+		{Query: "checkout", Tags: []string{"kind:lesson", "status:proposed"}, TagsMatch: "any"},
+		{Query: "", Path: "apps/checkout/x.yaml", Tags: []string{"kind:lesson"}},
+	} {
+		resp := cur.HandleQuery(context.Background(), req)
+		for _, r := range resp.Results {
+			if strings.Contains(r.Text, "project text") || strings.HasPrefix(r.ID, "LES-2026-12") && r.ID != "LES-2026-123" {
+				t.Errorf("query %+v returned project result %+v", req, r)
+			}
+		}
+		for _, d := range resp.Records {
+			if d.ID == "LES-2026-120" {
+				t.Errorf("query %+v returned project digest %+v", req, d)
+			}
+		}
+	}
+	if recalls.Load() == 0 {
+		t.Fatal("the bank was never asked, so its filter went untested")
+	}
+}
+
+func TestAProjectRecordIsNeverRetainedInTheSharedBank(t *testing.T) {
+	var retains atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			retains.Add(1)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	if err := NewHindsightClient(srv.URL, DefaultBankID).RetainRecord(context.Background(), testProjectRepo, projectRecord("LES-2026-130", goodPR)); err != nil {
+		t.Fatal(err)
+	}
+	if n := retains.Load(); n != 0 {
+		t.Errorf("a project record reached the shared bank (%d writes)", n)
+	}
+}
+
+func TestAnOutcomeCarriesItsSourcesOntoTheProposedRecord(t *testing.T) {
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcs := []RecordSource{goodPR, {Type: SourceTypeIssue, Ref: "acme/gitops#12"}}
+	if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+		Schema: OutcomeSchema, Kind: OutcomeProposed, RecordID: "LES-2026-140", RecordType: RecordTypeLesson,
+		Repo: "acme/infra", PRNumber: 297, Title: "Raise checkout memory limit", Rule: "Keep checkout memory >= 512Mi.",
+		Sources: srcs,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := LoadRecords(cur.cfg.RepoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Meta.ID == "LES-2026-140" {
+			if !slices.Equal(r.Meta.Sources, srcs) {
+				t.Fatalf("sources on the saved record %+v, want %+v", r.Meta.Sources, srcs)
+			}
+			return
+		}
+	}
+	t.Fatal("LES-2026-140 was not saved")
+}
