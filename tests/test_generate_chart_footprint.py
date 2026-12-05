@@ -511,18 +511,18 @@ class A2AStackFootprintTest(unittest.TestCase):
         ):
             self.assertIn(key, self.following)
         self.assertEqual(
-            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeCli"}
+            set(self.following["agentPod"]), {"base", "dashboard", "hermesBridge", "hermesBridgeOverrideFloor"}
         )
 
-    def test_the_cli_bridge_is_the_agent_containers_size(self):
-        """Under A2A_BRIDGE_EXECUTOR=cli the operator copies the agent container's resources."""
+    def test_the_overridden_bridges_floor_is_the_agent_containers_size(self):
+        """The preflight's stand-in for a bridge whose A2A_BRIDGE_RESOURCES it cannot read."""
         (agent,) = [
             c for c in _gateway_pod_spec(self.docs)["containers"] if c["name"] == "platform-agent"
         ]
-        cli = self.following["agentPod"]["hermesBridgeCli"]
-        self.assertEqual(cli["pods"], 0)
-        self.assertEqual(cli["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
-        self.assertEqual(cli["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
+        floor = self.following["agentPod"]["hermesBridgeOverrideFloor"]
+        self.assertEqual(floor["pods"], 0)
+        self.assertEqual(floor["cpuMillisRequest"], gcf.parse_cpu_millis(agent["resources"]["requests"]["cpu"]))
+        self.assertEqual(floor["memoryBytesLimit"], gcf.parse_bytes(agent["resources"]["limits"]["memory"]))
 
     def test_each_workload_is_its_golden_containers_times_its_replicas(self):
         for key, (kind, name, names) in gcf._A2A_WORKLOADS.items():
