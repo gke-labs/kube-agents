@@ -3,6 +3,7 @@ import base64
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import math
@@ -25,6 +26,7 @@ import time
 import types
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21694,6 +21696,23 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         request_id = opened[0].split()[1]
         self.assertIn(request_id, forwarded[0], "the two lines share one request id")
 
+    def test_a_credential_key_in_another_form_does_not_reach_the_upstream(self):
+        # In another letter case, and after a `;`: the forms that the profile
+        # check reads (strip_credential_query_keys).
+        # Not from the environment of the machine that runs the test.
+        self.addCleanup(
+            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("universe_domain"),
+        )
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        status, _, _ = self._request(
+            f"{self.ALLOWED}?pageSize=5;KEY=AIzaFAKE&Access_Token=x&filter=a;oauth_token=y;view=FULL&BEARER_TOKEN=z"
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(1, len(self.upstream_requests))
+        path, _ = self.upstream_requests[0]
+        self.assertEqual("/v3/projects/kagents-dev/timeSeries?pageSize=5&filter=a;view=FULL", path)
+
     def test_the_upstream_status_and_body_come_back_unchanged(self):
         for status, content_type, body in (
             (403, "application/json; charset=UTF-8", b'{"error":{"code":403,"status":"PERMISSION_DENIED"}}'),
@@ -23006,7 +23025,7 @@ class ApiRelayAuditSubcommandTest(unittest.TestCase):
 
 
 class ApiRelayQueryStrippingTest(unittest.TestCase):
-    """The credential keys go; every other pair is forwarded as written."""
+    """The credential keys go; what stays is forwarded as written."""
 
     def test_the_four_keys_are_removed_wherever_they_sit(self):
         strip = credential_proxy.strip_credential_query_keys
@@ -23027,6 +23046,88 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
             "keyed=1&my_access_token=2&oauth_token_x=3",
             credential_proxy.strip_credential_query_keys("keyed=1&my_access_token=2&oauth_token_x=3"),
         )
+
+    def test_a_key_is_removed_in_any_letter_case(self):
+        strip = credential_proxy.strip_credential_query_keys
+        for key in (
+            "KEY", "Key", "kEy", "ACCESS_TOKEN", "Access_Token", "OAUTH_TOKEN", "OAuth_Token", "BEARER_TOKEN",
+            "Bearer_Token", "K%45Y", "%4Bey",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x&{key}=a"))
+                self.assertEqual("filter=x", strip(f"{key}=a&filter=x"))
+                self.assertEqual("filter=x", strip(f"filter=x&{key}"))
+
+    def test_a_key_after_a_semicolon_is_removed(self):
+        # A front end that takes `;` as a separator must not see a key that the
+        # strip did not see. The pieces that stay keep their own separator.
+        strip = credential_proxy.strip_credential_query_keys
+        for key in ("key", "access_token", "oauth_token", "bearer_token", "KEY", "Access_Token", "k%65y"):
+            with self.subTest(key=key):
+                self.assertEqual("filter=x", strip(f"filter=x;{key}=a"))
+                self.assertEqual("filter=x", strip(f"filter=x;{key}"))
+                self.assertEqual("filter=x;pageSize=5", strip(f"filter=x;{key}=a;pageSize=5"))
+                self.assertEqual("filter=x&pageSize=5", strip(f"filter=x;{key}=a&pageSize=5"))
+                self.assertEqual("filter=x;", strip(f"filter=x;{key}=a;"))
+                self.assertEqual("pageSize=5", strip(f";{key}=a&pageSize=5"))
+                self.assertEqual("", strip(f";{key}=a"))
+
+    def test_only_a_piece_with_a_stripped_key_goes(self):
+        # Also when the stripped key is the first piece of its `&` pair: the
+        # pieces behind it stay, with their `;` between them.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("filter=x&pageSize=5", strip("key=a;filter=x&pageSize=5"))
+        self.assertEqual("filter=x;view=FULL&pageSize=5", strip("KEY;filter=x;view=FULL&pageSize=5"))
+        self.assertEqual(";filter=x", strip("key=a;;filter=x"))
+
+    def test_no_piece_of_the_result_has_a_stripped_key_and_no_piece_is_new(self):
+        # Each query of up to five of these tokens. The result has no piece
+        # with a stripped key; each piece of it is a piece of the query, in
+        # the same order; and a second strip changes nothing.
+        strip = credential_proxy.strip_credential_query_keys
+        stripped_keys = credential_proxy.API_RELAY_STRIPPED_QUERY_KEYS
+
+        def pieces(query):
+            return re.split("[&;]", query) if query else []
+
+        def has_stripped_key(piece):
+            return urllib.parse.unquote_plus(piece.partition("=")[0]).lower() in stripped_keys
+
+        for length in range(6):
+            for tokens in itertools.product(("key", "KEY", "k%65y", "a", "=", "&", ";", "%3B"), repeat=length):
+                query = "".join(tokens)
+                result = strip(query)
+                wrong = None
+                if any(has_stripped_key(piece) for piece in pieces(result)):
+                    wrong = "a piece of the result has a stripped key"
+                elif strip(result) != result:
+                    wrong = "a second strip changes the result"
+                else:
+                    left = iter(pieces(query))
+                    if not all(piece in left for piece in pieces(result)):
+                        wrong = "a piece of the result is not a piece of the query, in order"
+                    elif not any(has_stripped_key(piece) for piece in pieces(query)) and "&&" not in f"&{query}&":
+                        if result != query:
+                            wrong = "a query with no stripped key is not forwarded as written"
+                if wrong:
+                    self.fail(f"{wrong}: {query!r} gives {result!r}")
+
+    def test_a_value_with_a_raw_semicolon_and_then_a_stripped_key_is_cut_there(self):
+        # The cost of reading `;` as a separator: a front end that does not
+        # split at `;` gets a shorter value. A read that needs the value
+        # encodes the `;`, and then it stays.
+        strip = credential_proxy.strip_credential_query_keys
+        self.assertEqual("pageToken=abc", strip("pageToken=abc;key=def"))
+        self.assertEqual("pageToken=abc%3Bkey=def", strip("pageToken=abc%3Bkey=def"))
+
+    def test_a_semicolon_with_no_stripped_key_behind_it_is_byte_for_byte(self):
+        for query in (
+            "filter=a;b", "filter=a;;b=1;", ";a=1", "a=1;", "filter=x;keyed=1;my_access_token=2",
+            # An encoded `;` is a part of the value, not a separator.
+            "a=1%3Bkey=2", "a=1%3BKEY%3D2",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
 
 
 class KubeProxyClientTest(unittest.TestCase):

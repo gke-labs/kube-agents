@@ -3000,6 +3000,9 @@
               "uniqueItems": true,
               "items": { "type": "string", "enum": ["read", "unattended"] }
             },
+            "delegates": {
+              "type": "boolean"
+            },
             "lifecycle": {
               "type": "object",
               "additionalProperties": false,
