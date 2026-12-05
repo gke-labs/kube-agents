@@ -1825,12 +1825,15 @@ turn with no tools.
 `profiles.helpersCluster.enabled` (default `false`) renders
 `AgentProfile/helpers-cluster`, the cluster-target sibling of `helpers`. It runs
 the install's deterministic helper scripts that read one target cluster, as
-script-run tasks: a helper that reads every cluster in scope runs one task here
-per cluster, each confined to the cluster it names. Its parameters are that
+script-run tasks. It is meant for a helper that reads every cluster in scope, as
+one task per cluster, each confined to the cluster it names; nothing sends it
+those tasks yet. Its parameters are that
 target, `project`, `cluster` and `location`, all required. Its one tier is
 `read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
 refuses a prompt task sent to it, and no chat session sees it as a delegate
-target. It ships with an empty allowlist, so it has nothing to run yet. Its
+target. It can't run anything yet: it ships with an empty allowlist, and the
+dispatcher runs a script only at an unattended-mode tier, so a script run at
+`read` waits on later work. As a `scriptsOnly` profile it gets no warm pool. Its
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`

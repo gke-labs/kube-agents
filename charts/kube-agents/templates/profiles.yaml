@@ -291,13 +291,15 @@ spec:
 {{- /*
 The helpers-cluster profile (#5622): the cluster-target sibling of helpers. It
 runs the install's deterministic helper scripts that read one target cluster,
-as script-run tasks: a helper that reads every cluster in scope runs one task
-here per cluster, each confined to the cluster it names (project, cluster and
-location, all required). Its persona is agents/helpers-cluster/persona,
+as script-run tasks. It is meant for a helper that reads every cluster in
+scope, as one task per cluster, each confined to the cluster it names (project,
+cluster and location, all required); nothing sends it those tasks yet. Its persona is agents/helpers-cluster/persona,
 published as the persona-helpers-cluster image, which grants no tools. Its one
 tier is read, and scriptsOnly is always set: the gateway refuses a prompt task
-on it, and no chat session sees it as a delegate target. It ships with no
-scripts, so a task on it has nothing to run yet. Off by default.
+on it, and no chat session sees it as a delegate target. It can't run anything
+yet: it ships with no scripts, and the dispatcher runs a script only at an
+unattended-mode tier, so a script run at read waits on later work. As a
+scriptsOnly profile it gets no warm pool. Off by default.
 
 Tool images mounted on this profile, and on no other, assume every task here
 is a helper script run (the leeway tools image, #5622): if this profile is
