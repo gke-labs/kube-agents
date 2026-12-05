@@ -3183,12 +3183,15 @@ MANIFEST_STARTED_KEY = "started_at"
 ENVELOPE_STARTED_KEY = "started_at"
 # The chat-ready report `finish` stores in the envelope for the A2A gateway's
 # relay, which posts it in place of the run's final message (#5618,
-# scheduling-on-profiles.md §1 item 2): the same words the chat record holds,
+# scheduling-on-profiles.md §4 item 2): the same words the chat record holds,
 # and whether the run was quiet. No `card` yet: its builder
 # (slack_audit_report) is not in the sandbox a profile run uses (#6162). The
 # gateway reads it through the broker and trusts only the broker's writer
 # stamp beside the envelope, never this object, for whose run it is.
 ENVELOPE_REPORT_KEY = "report"
+# STORE_BODY_MAX_BYTES is the report store's cap on one body
+# (audit_report_store.py, REPORT_MAX_BYTES): an envelope over it is refused.
+STORE_BODY_MAX_BYTES = 1 << 20
 ENVELOPE_REPORT_SCHEMA = "kube-agents.report/v1"
 # The bound on what the report adds to the envelope, measured as
 # `write_report` writes it, against the store's 1 MiB cap (the findings
@@ -5660,6 +5663,13 @@ def write_report(
         return False
     try:
         text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
+        if len(text.encode("utf-8")) > STORE_BODY_MAX_BYTES and ENVELOPE_REPORT_KEY in envelope:
+            # The chat report is optional and must never cost the run its
+            # store write: an envelope it would push over the store's body
+            # cap goes without it, and the gateway posts the run's message.
+            log(f"WARNING: the stored envelope for {audit_id} carries no chat report: it would pass the store's size cap")
+            envelope.pop(ENVELOPE_REPORT_KEY)
+            text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
         stamp = now.astimezone(timezone.utc).strftime(REPORT_STAMP_FORMAT)
         store.write_run(f"{stamp}.json", text)
         # A copy, not a symlink: one fewer behaviour to ask of the mount.

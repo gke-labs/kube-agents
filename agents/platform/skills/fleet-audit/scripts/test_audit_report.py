@@ -33304,6 +33304,22 @@ class TestReportStore(HarnessTestCase):
         self.assertEqual(self.stdout_json()["status"], "OPENED")
         self.assert_the_envelope_keeps_its_runs_start(self.stored(), own)
 
+    def test_an_envelope_the_chat_report_would_push_over_the_cap_is_stored_without_it(self):
+        """The chat report is optional: an envelope it would push past the
+        store's body cap is written without it, never refused."""
+        envelope = self.envelope()
+        envelope["ledger_body"] = "x" * (audit_report.STORE_BODY_MAX_BYTES - 1000)
+        envelope[audit_report.ENVELOPE_REPORT_KEY] = audit_report.envelope_chat_report("y" * 4000, False)
+        self.assertTrue(audit_report.write_report(AUDIT, envelope, NOW))
+        stored = self.stored()
+        self.assertNotIn(audit_report.ENVELOPE_REPORT_KEY, stored)
+        self.assertEqual(stored["current_ids"], ["a", "b"])
+        # One under the cap keeps its report.
+        small = self.envelope()
+        small[audit_report.ENVELOPE_REPORT_KEY] = audit_report.envelope_chat_report("short", False)
+        self.assertTrue(audit_report.write_report(AUDIT, small, NOW.replace(minute=31)))
+        self.assertIn(audit_report.ENVELOPE_REPORT_KEY, self.stored())
+
     def test_a_written_report_is_read_back_for_the_same_ledger(self):
         audit_report.write_report(AUDIT, self.envelope(), NOW)
         memory = audit_report.read_report_memory(AUDIT, 42, "acme/fleet")
