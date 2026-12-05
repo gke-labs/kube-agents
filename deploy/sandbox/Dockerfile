@@ -792,6 +792,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          before it asks for a copy. The broker delegates to
 #                          this same file, so the two ends cannot drift into
 #                          disagreeing about what is under `.git`
+#   declared_intent_search.py  the declared-intent search fleet-audit's
+#                          audit_report imports when it loads; the broker
+#                          imports the same file, so the harness and the broker
+#                          read a note the same way (#7950)
 #   gke_endpoint.py        the DNS-endpoint decision gke-networking sends the model
 #                          to read; stdlib only, and nothing in it is agent-pod-bound
 #   cluster_preflight.sh   the Cluster Agent's first command on every kanban task
@@ -883,6 +887,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/logging_reads.py \
      agents/platform/scripts/vcs_client.py \
      agents/platform/scripts/workspace_paths.py \
+     agents/platform/scripts/declared_intent_search.py \
      agents/platform/scripts/gke_endpoint.py \
      agents/platform/scripts/cluster_preflight.sh \
      agents/platform/scripts/stall_report.py \

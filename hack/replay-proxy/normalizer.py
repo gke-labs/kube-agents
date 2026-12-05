@@ -91,8 +91,11 @@ OPAQUE_CLASS = "OPAQUE"
 # comment's `lastrowid` (deploy/docker/patches/kanban_comment_status.py), one
 # counter for the whole install's board, so it counts every comment earlier
 # runs left (the Nov 10 lane trial recorded 41 and replayed 43, 44, 45).
+# `build-id` is the label the bench fixtures put on what they plant (a
+# namespace, the monitoring fixture's alert policy): the Prow build id. The
+# text form (`build-id: "<n>"`) already keys through KEYED_NUMBER_TEXT_RE's `id`.
 KEYED_NUMBER_KEYS = ("pid", "PID", "run_id", "id", "comment_id", "resourceVersion", "generation",
-                     "observedGeneration")
+                     "observedGeneration", "build-id")
 # Any key ending in this is a run id too (`current_run_id`, `parent_run_id`).
 RUN_ID_SUFFIX = "_run_id"
 # Kanban card history: heartbeat entries are liveness pings on a timer, so how
@@ -544,6 +547,9 @@ STAMP_RE = re.compile(
 STAMP_MIN_PREFIX_DIGITS = 8
 DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
 
+# A Cloud Monitoring alert policy or condition id: a decimal uint64.
+ALERT_ID_DIGITS = r"\d{15,20}"
+
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
 # rest of the match stays literal (a pod keeps its workload name).
@@ -572,6 +578,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
+    # Cloud Monitoring alert policy and condition ids, created afresh by
+    # bench/tf/prebuilt/monitoring-alert-policy on every run:
+    # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
+    # policy, so its policy id may already be a placeholder.
+    ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
+                             + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
     (MIG_CLASS, MIG_RE, 1),
     (POD_RANGE_CLASS, POD_RANGE_RE, 1),

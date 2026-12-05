@@ -315,8 +315,6 @@ class SpecToolRegistryTest(unittest.TestCase):
         "harness_idle_wait": "bench/kube_agents_bench/idle_reply.py",
         "harness_burst_reads": "bench/kube_agents_bench/burst_reads.py",
         "harness_session_cap_queued": "bench/kube_agents_bench/session_cap.py",
-        "harness_relay_report_posted": "bench/kube_agents_bench/relayed_report.py",
-        "harness_relay_replies": "bench/kube_agents_bench/relayed_report.py",
         "harness_report_planted": "bench/kube_agents_bench/planted_report.py",
         "harness_planted_reply": "bench/kube_agents_bench/planted_report.py",
     }

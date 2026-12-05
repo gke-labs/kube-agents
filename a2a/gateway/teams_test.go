@@ -407,7 +407,8 @@ type fakeTeamsRelay struct {
 	membersHook func(endpoint string)
 	// member, when set, answers a read of one member of a conversation
 	// (teams_tenant.go) by its endpoint: the status, 0 for 200, and the
-	// response. Unset, such a read is answered as a post is.
+	// response, which is the whole body of an answer with a status, as the
+	// broker's refusal is. Unset, such a read is answered as a post is.
 	member func(endpoint string) (int, map[string]any)
 	// memberStall, when set, holds every such read until it is closed.
 	memberStall chan struct{}
@@ -470,6 +471,8 @@ func newFakeTeamsRelay(t *testing.T, event map[string]any) *fakeTeamsRelay {
 					status, response := f.member(endpoint)
 					if status != 0 {
 						w.WriteHeader(status)
+						_ = json.NewEncoder(w).Encode(response)
+						return
 					}
 					_ = json.NewEncoder(w).Encode(map[string]any{"response": response})
 					return
