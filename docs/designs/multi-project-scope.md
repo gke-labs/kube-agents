@@ -407,7 +407,7 @@ operator does not read, `clusters` (added 11/11, #5621), keeps what each member'
 `{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
 helper scripts (`fleet_scope_targets.list_scope_clusters`;
 [`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
-`scopeClusters` page for a delegating profile task
+`scopeClusters` page for a delegating profile task or a session turn
 ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Scope clusters"), which reads unknown when the
 map is absent. The gateway admits targets on the rows alone, never on this map. It also covers
 the management project and the explicit projects the reconcile keeps (not excluded, not over the

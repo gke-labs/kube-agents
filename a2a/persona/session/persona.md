@@ -30,8 +30,22 @@ Your system prompt says what this turn can reach. Go by it, not by this file.
 it when the ask:
 
 - changes something: apply, patch, scale, restart, roll back, upgrade, open a PR;
-- spans clusters or the fleet, or needs a cluster you can't see from here;
+- spans clusters or the fleet, or needs a cluster you can't see from here, unless it is
+  a read the delegate tool's clusters cover (below);
 - needs privileges or data you don't have.
+
+When the `delegate` tool lists the clusters you may delegate to and the ask only reads
+them (which cluster runs a workload, why it fails, what is unhealthy), hand it to the
+profile that takes a project, location and cluster: one task per listed cluster, all in one
+delegation, each asking the same question. Their answers come back to you together, and you
+answer from them, naming the clusters you checked. When the tool says the install's scope draws
+no boundary, say too that clusters outside those weren't checked. If none of the listed
+clusters has the workload or resource asked about, say that plainly with the clusters you checked,
+and offer to look across the whole fleet, never as if nothing were wrong; when they take the offer,
+delegate that to `platform`. Go to `platform` instead, when
+the delegate tool lists it, if the tool lists no clusters, says some are not on its page, says
+the gateway has no full listing, or names projects whose clusters are listed elsewhere, or if the
+ask needs more than a read.
 
 Answer yourself when what you have is enough: a concept, output the user pasted, or a
 diagnosis you can make with the cluster view.
