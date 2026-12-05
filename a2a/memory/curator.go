@@ -1472,6 +1472,14 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	if err != nil {
 		return OutcomeProcessResult{}, err
 	}
+	// An event's sources are checked as a record's are, before anything is
+	// written: a bad entry would save a record ValidateRecord refuses and tag
+	// the shared bank with its type.
+	if len(ev.Sources) > 0 {
+		if why := SourcesRefusal(ev.Sources); why != "" {
+			return OutcomeProcessResult{}, fmt.Errorf("outcome sources: %s", why)
+		}
+	}
 	// Project records are read-only to the curator: an outcome may not target,
 	// match, or supersede one, or the rebuilt record would lose its role and
 	// land in the shared bank.
@@ -2128,6 +2136,7 @@ func (c *Curator) buildPersistsRecord(ctx context.Context, ev OutcomeEvent, byID
 			ReviewerReason:    reason,
 			RejectedProposals: appendUniqueStr(existing.Meta.Evidence.RejectedProposals, remediationPR),
 		},
+		Sources: firstSources(ev.Sources, existing.Meta.Sources),
 	}
 	body := buildRecordBody(RecordTypeLesson, ev, synth, existing.Body, status, reason)
 	return Record{
@@ -2165,6 +2174,7 @@ func (c *Curator) buildRefusedRecord(ctx context.Context, ev OutcomeEvent, byID,
 		}
 		existing.Meta.Evidence.Outcome = outcomeVal
 		existing.Meta.Evidence.ReviewerReason = reason
+		existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 		if prRef != "" {
 			existing.Meta.Evidence.RejectedProposals = appendUniqueStr(existing.Meta.Evidence.RejectedProposals, prRef)
 		}
@@ -2208,6 +2218,7 @@ func (c *Curator) buildRefusedRecord(ctx context.Context, ev OutcomeEvent, byID,
 			ReviewerReason:    reason,
 			RejectedProposals: appendUniqueStr(nil, prRef),
 		},
+		Sources: firstSources(ev.Sources, nil),
 	}
 	body := buildRecordBody(rtype, ev, synth, "", status, reason)
 	return Record{
@@ -2231,6 +2242,7 @@ func (c *Curator) buildRetiredRecord(ev OutcomeEvent, byID, gitByID map[string]R
 		}
 		existing.Meta.Status = StatusRetired
 		existing.Meta.Evidence.Outcome = string(OutcomeRetired)
+		existing.Meta.Sources = firstSources(ev.Sources, existing.Meta.Sources)
 		if ev.ReviewerReason != "" {
 			existing.Meta.Evidence.ReviewerReason = ev.ReviewerReason
 		}
@@ -2256,6 +2268,7 @@ func (c *Curator) buildRetiredRecord(ev OutcomeEvent, byID, gitByID map[string]R
 				Outcome:        string(OutcomeRetired),
 				ReviewerReason: ev.ReviewerReason,
 			},
+			Sources: firstSources(ev.Sources, nil),
 		},
 		Body: firstNonEmpty(ev.ReviewerReason, ev.Summary, "Closed without a durable policy rejection."),
 	}

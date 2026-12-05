@@ -315,6 +315,39 @@ class RecordSourceTests(unittest.TestCase):
         # --role context stamps every record context, but never a project one.
         self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
 
+    def test_index_deletes_an_earlier_shared_copy_of_a_project_record_whatever_its_status(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        other = {"id": f"okf:{repo_id}:LES-2026-099", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale, other]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        # The project record's proposed copy goes; another proposed document
+        # with no git record is kept, as before.
+        self.assertEqual(deleted, [stale["id"]])
+
     def test_index_never_retains_a_project_record_from_an_extra_repo(self):
         extra = self.r.path.parent / "extra-project"
         p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
