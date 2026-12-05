@@ -4746,14 +4746,14 @@ class WorkerAgentsVerifier(BaseVerifier):
 
 _NO_CHILD_ADDRESSEES_REASON = (
     "the run did not report whom its chain delegated to: the record came through a "
-    "transport other than the inject door, or a door older than its childAddressees "
-    "field, so this check could not be evaluated"
+    "transport that shows no chain (the api transport), or a gateway older than its "
+    "childAddressees field, so this check could not be evaluated"
 )
 
 _NO_CHILD_COUNT_REASON = (
     "the run did not report how many children its chain delegated: the record came "
-    "through a transport other than the inject door, or a door older than its "
-    "childCount field, so min_children/max_children could not be evaluated"
+    "through a transport that shows no chain (the api transport), or a gateway older "
+    "than its childCount field, so min_children/max_children could not be evaluated"
 )
 
 
@@ -4763,7 +4763,8 @@ class DelegatedToVerifier(BaseVerifier):
 
     The inject door's read route names each child task's addressee once, in
     the order delegated (``childAddressees``): an AgentProfile's name, or
-    ``platform``. The harness keeps that on the transcript
+    ``platform``. A door ask (:data:`a2a_door.DIRECTIVE`) reads the same two
+    values from the ended A2A door task's metadata. The harness keeps that on the transcript
     (``TranscriptSnapshot.child_addressees``), and the chain's child-task
     count (``childCount``, ``TranscriptSnapshot.child_count``). This reads
     those and nothing else, so a case can grade which agent a session chose,
@@ -4783,7 +4784,7 @@ class DelegatedToVerifier(BaseVerifier):
     At least one of the four is set.
 
     Fails closed: a run that could not say (the api transport, which no CI
-    lane uses, or a door older than the field) is ``status="error"``, never
+    lane uses, or a gateway older than the field) is ``status="error"``, never
     a pass or a fail. The addressees are needed on every run; the count only
     when a bound is set.
     """
@@ -10225,6 +10226,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "capacity-buffer-not-ready",
         "gpu-pool-missing-taint",
         "nap-multifamily-node-affinity",
+        "tpu-nap-limit-unset",
     ),
     "upgrade-retrospective": (
         "upgrade-operation-failed", "upgrade-broke-workload", "node-broken-after-upgrade",
