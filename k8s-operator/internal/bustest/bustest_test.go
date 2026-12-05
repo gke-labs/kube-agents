@@ -30,7 +30,7 @@ func TestStartFormsAClusterWithOneMetaLeader(t *testing.T) {
 	for i, p := range ports {
 		servers = append(servers, Start(t, Options{
 			Name: fmt.Sprintf("n%d", i), StoreDir: filepath.Join(base, strconv.Itoa(i)),
-			ClusterName: "bus", ClusterPort: p, Routes: routes,
+			ClusterName: "bus-" + strconv.Itoa(ports[0]), ClusterPort: p, Routes: routes,
 		}))
 	}
 	deadline := time.Now().Add(60 * time.Second)
@@ -117,14 +117,19 @@ func TestABinaryReportingAnotherVersionIsRefused(t *testing.T) {
 }
 
 // listen is a fake server body: it writes the ports file the real one
-// writes, naming monitor as its monitoring endpoint, starts a child that
-// records its pid, and waits.
-func listen(monitor, trap string) string {
-	return `dir=$(sed -n 's/^ports_file_dir: "\(.*\)"$/\1/p' "$conf")
+// writes, naming monitor as its monitoring endpoint, optionally starts a
+// child that records its pid, and waits.
+func listen(monitor, trap string, child bool) string {
+	ports := `printf '{"nats":["nats://127.0.0.1:1"],"monitoring":["` + monitor + `"]}' > "$dir/x_$$.ports"`
+	body := `dir=$(sed -n 's/^ports_file_dir: "\(.*\)"$/\1/p' "$conf")
 ` + trap + `
-sleep 300 & echo $! > "$dir/../child"
-printf '{"nats":["nats://127.0.0.1:1"],"monitoring":["` + monitor + `"]}' > "$dir/x_$$.ports"
-wait`
+`
+	if !child {
+		// No child: the server process itself waits, and SIGINT ends it.
+		return body + ports + "\nexec sleep 300"
+	}
+	return body + `sleep 300 & echo $! > "$dir/../child"
+` + ports + "\nwait"
 }
 
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
@@ -163,55 +168,94 @@ func writeConf(t *testing.T, body string) string {
 	return path
 }
 
-// Shutdown takes the whole process group: the server and anything it
-// started. A server that ignores SIGINT is killed after the grace.
-func TestShutdownStopsTheWholeProcessGroup(t *testing.T) {
+// countKills records the SIGKILLs Shutdown sends for the rest of the test.
+func countKills(t *testing.T) *int {
+	t.Helper()
+	kills := 0
+	signalGroup = func(pgid int, sig syscall.Signal) error {
+		if sig == syscall.SIGKILL {
+			kills++
+		}
+		return syscall.Kill(pgid, sig)
+	}
+	t.Cleanup(func() { signalGroup = syscall.Kill })
+	return &kills
+}
+
+// A server that stops on SIGINT is sent no kill: once it is reaped its group
+// id may belong to an unrelated process.
+func TestAGracefulStopSendsNoKill(t *testing.T) {
+	kills := countKills(t)
+	bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), "", false))
+	p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Name() != "fake-0" || p.ClientURL() != "nats://127.0.0.1:1" {
+		t.Errorf("name %q, client URL %q", p.Name(), p.ClientURL())
+	}
+	p.Shutdown()
+	if alive(p.Pid()) {
+		t.Error("the server outlived Shutdown")
+	}
+	if *kills != 0 {
+		t.Errorf("%d SIGKILLs after a graceful stop, want none", *kills)
+	}
+	p.Shutdown() // twice is fine
+}
+
+// A server that ignores SIGINT is killed after the grace, with its whole
+// process group: anything it started goes too.
+func TestAServerIgnoringSIGINTIsKilledWithItsGroup(t *testing.T) {
 	stopGrace = 300 * time.Millisecond
 	t.Cleanup(func() { stopGrace = 10 * time.Second })
-	for name, trap := range map[string]string{"graceful": "", "ignores SIGINT": "trap '' INT"} {
-		t.Run(name, func(t *testing.T) {
-			bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), trap))
-			p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if p.Name() != "fake-0" || p.ClientURL() != "nats://127.0.0.1:1" {
-				t.Errorf("name %q, client URL %q", p.Name(), p.ClientURL())
-			}
-			child := readPid(t, filepath.Join(filepath.Dir(p.logPath), "child"))
-			p.Shutdown()
-			if alive(p.Pid()) {
-				t.Error("the server outlived Shutdown")
-			}
-			deadline := time.Now().Add(2 * time.Second)
-			for alive(child) && time.Now().Before(deadline) {
-				time.Sleep(20 * time.Millisecond)
-			}
-			if alive(child) {
-				_ = syscall.Kill(child, syscall.SIGKILL)
-				t.Error("the server's child outlived Shutdown")
-			}
-			p.Shutdown() // twice is fine
-		})
+	kills := countKills(t)
+	bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), "trap '' INT", true))
+	p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := readPid(t, filepath.Join(filepath.Dir(p.logPath), "child"))
+	p.Shutdown()
+	if alive(p.Pid()) {
+		t.Error("the server outlived Shutdown")
+	}
+	waitGone(t, child)
+	if *kills != 1 {
+		t.Errorf("%d SIGKILLs, want 1", *kills)
+	}
+}
+
+func waitGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for alive(pid) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if alive(pid) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Errorf("process %d outlived Shutdown", pid)
 	}
 }
 
 // A test that ends without calling Shutdown still leaves nothing running:
 // the cleanup StartProcess registers stops the group.
 func TestTheGroupIsStoppedWhenTheTestEnds(t *testing.T) {
+	stopGrace = 300 * time.Millisecond
+	t.Cleanup(func() { stopGrace = 10 * time.Second })
 	var pid, child int
 	t.Run("inner", func(t *testing.T) {
-		bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), ""))
+		bin := fakeServer(t, "2.10.29", listen(monitorNamed(t, "fake-0"), "trap '' INT", true))
 		p, err := StartProcess(t, bin, writeConf(t, "server_name: x\n"), 5*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		pid, child = p.Pid(), readPid(t, filepath.Join(filepath.Dir(p.logPath), "child"))
 	})
-	time.Sleep(100 * time.Millisecond)
-	if alive(pid) || alive(child) {
-		t.Fatalf("after the test: server alive %v, child alive %v", alive(pid), alive(child))
+	if alive(pid) {
+		t.Error("the server outlived its test")
 	}
+	waitGone(t, child)
 }
 
 func TestAServerThatExitsBeforeItListensIsReportedWithItsLog(t *testing.T) {

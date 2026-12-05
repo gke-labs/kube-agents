@@ -26,9 +26,12 @@ var (
 	busPorts   = map[testing.TB][]int{}
 )
 
-// clusterOf returns this test's route port for slot and the routes to all
-// three slots.
-func clusterOf(t *testing.T, slot int) (int, []string) {
+// clusterOf returns this test's cluster name, its route port for slot and
+// the routes to all three slots. The name is the test's own (from its first
+// port), so a route that reaches another run's server, which took a port in
+// the moment between FreePorts and the bind, is refused for its cluster name
+// instead of merging the two clusters.
+func clusterOf(t *testing.T, slot int) (string, int, []string) {
 	t.Helper()
 	if slot < firstSlot || slot >= firstSlot+slots {
 		t.Fatalf("cluster slot %d, want %d to %d", slot, firstSlot, firstSlot+slots-1)
@@ -49,7 +52,7 @@ func clusterOf(t *testing.T, slot int) (int, []string) {
 	for _, p := range ports {
 		routes = append(routes, "nats://127.0.0.1:"+strconv.Itoa(p))
 	}
-	return ports[slot-firstSlot], routes
+	return "bus-" + strconv.Itoa(ports[0]), ports[slot-firstSlot], routes
 }
 
 // startServer starts one bus server through bustest: embedded, or the binary
@@ -59,8 +62,7 @@ func startServer(t *testing.T, name, dir string, clusterPort int) bustest.Server
 	t.Helper()
 	o := bustest.Options{Name: name, StoreDir: dir}
 	if clusterPort != 0 {
-		o.ClusterName = "bus"
-		o.ClusterPort, o.Routes = clusterOf(t, clusterPort)
+		o.ClusterName, o.ClusterPort, o.Routes = clusterOf(t, clusterPort)
 	}
 	return bustest.Start(t, o)
 }

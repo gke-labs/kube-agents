@@ -215,6 +215,12 @@ func Start(t testing.TB, o Options) Server {
 	go s.Start()
 	if !s.ReadyForConnections(ready) {
 		s.Shutdown()
+		if o.ClusterPort != 0 {
+			// The route port came from FreePorts: another listener can take it
+			// in the moment before the bind, and the server then never listens
+			// for routes.
+			t.Fatalf("%s not ready (its route port %d may have been taken since it was picked)", o.Name, o.ClusterPort)
+		}
 		t.Fatalf("%s not ready", o.Name)
 	}
 	e := Embedded{s}
@@ -465,28 +471,32 @@ func (p *Process) get(path string, into any) error {
 }
 
 // Shutdown sends the process group SIGINT, the server's graceful shutdown,
-// waits up to stopGrace for the server to exit, and then kills the group, so
-// nothing the server started outlives it (a shell's background job ignores
-// SIGINT, for one). After a graceful exit with nothing else in the group,
-// the group id is free again, and the kill could only reach another process
-// if that id were reused in the moment between; nats-server starts no
-// children, so the kill matters only for a server killed after stopGrace.
+// and waits for the server to exit. Only a server still running after
+// stopGrace gets its group killed: its group id is still this test's then,
+// since the server hasn't been reaped. A server that exited is never sent a
+// kill, because once it is reaped the kernel can give its id to an unrelated
+// process group on a shared host. nats-server starts no children, so nothing
+// of a gracefully stopped server is left in the group.
 func (p *Process) Shutdown() {
 	p.stopOnce.Do(func() {
 		pgid := -p.cmd.Process.Pid
 		select {
 		case <-p.exited:
+			return
 		default:
-			_ = syscall.Kill(pgid, syscall.SIGINT)
-			select {
-			case <-p.exited:
-			case <-time.After(stopGrace):
-			}
 		}
-		_ = syscall.Kill(pgid, syscall.SIGKILL)
-		<-p.exited
+		_ = signalGroup(pgid, syscall.SIGINT)
+		select {
+		case <-p.exited:
+		case <-time.After(stopGrace):
+			_ = signalGroup(pgid, syscall.SIGKILL)
+			<-p.exited
+		}
 	})
 }
+
+// signalGroup signals a process group; the package's test counts the kills.
+var signalGroup = syscall.Kill
 
 // LogTail is the end of the server's log.
 func (p *Process) LogTail() string {
