@@ -54,7 +54,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import stat
 import sys
 import time
@@ -456,25 +455,21 @@ def _open(args: argparse.Namespace) -> tuple[str, str, str, dict]:
     return root, repo, name, envelope
 
 
-# A failure's stage is a helper's own short name for a step; anything else is
-# left out of the message rather than quoted into an agent's answer.
-_STAGE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
-
-
 def _refuse_failed(audit_id: str, name: str, envelope: dict) -> None:
     """Refuse to read findings from a failed run: it stored a failure, not a
     report, so "no findings document" would understate it and zero would lie."""
     if not report_status.run_failed(envelope):
         return
-    failure = envelope.get("failure")
-    stage = failure.get("stage") if isinstance(failure, dict) else None
+    # A failure's stage is a helper's own short name for a step; anything but a
+    # plain token is left out rather than quoted into an agent's answer.
+    stage = (report_status._bounded_failure(envelope.get("failure")) or {}).get("stage")
     raise QueryError(
         f"{audit_id}/{name} is a failed run"
-        + (f" (it failed at {stage})" if isinstance(stage, str) and _STAGE_RE.fullmatch(stage) else "")
+        + (f" (it failed at {stage})" if stage else "")
         + ": it stored no report. That means unknown, not clean -- say so, and "
         "answer from last_good_run if the question allows an older run.",
         outcome=report_status.FAILED_OUTCOME,
-        last_good_run=envelope.get("last_good_run"),
+        last_good_run=report_status._token(envelope.get("last_good_run")),
     )
 
 
@@ -582,6 +577,12 @@ def cmd_streams(args: argparse.Namespace) -> dict:
     }
 
 
+def _outcome_of(latest: dict) -> str | None:
+    """The row's `outcome`: one of the two values a writer stores, else null."""
+    value = latest.get(report_status.OUTCOME_KEY)
+    return value if value in (report_status.FAILED_OUTCOME, report_status.OK_OUTCOME) else None
+
+
 def _stream_row(audit_id: str, stream: dict, repo: str | None, entry: dict) -> dict:
     """One row per stream and repository; a stream with no store yet (never
     run, or a first run in flight) is one row with `repo` null."""
@@ -595,7 +596,7 @@ def _stream_row(audit_id: str, stream: dict, repo: str | None, entry: dict) -> d
         # "failed" when this repository's newest run stored a failure, not a
         # report: its counts below are then null, never zero. "ok" or null
         # (every fleet-audit run) is a report.
-        "outcome": latest.get(report_status.OUTCOME_KEY),
+        "outcome": _outcome_of(latest),
         "last_good_run": latest.get("last_good_run"),
         "finished_at": latest.get("finished_at"),
         "status": latest.get("status"),
@@ -994,7 +995,7 @@ def _nearest_run(
     `field` is the canary's own (`started_at`, else `finished_at`), so like is
     compared with like: a run's start against a run's start. Returns the
     entry's name, its envelope, and the entries that couldn't be read or don't
-    carry `field` and may have been the pair: stamped within
+    carry `field` (a failed run, which stored no report, is one) and may have been the pair: stamped within
     UNREADABLE_PAIR_WINDOWS windows of `epoch`, or with a stamp that doesn't
     parse. Those are named, not skipped silently, and the comparison doesn't
     read as clean beside them. Raises QueryError when nothing readable is
@@ -1018,7 +1019,9 @@ def _nearest_run(
             if maybe_the_pair(name):
                 unreadable.append(name)
             continue
-        at = _epoch_of(envelope.get(field))
+        # A failed run stored no report, so it can't be the pair. Near enough
+        # to have been, it is named beside the answer, never compared.
+        at = None if report_status.run_failed(envelope) else _epoch_of(envelope.get(field))
         if at is None:
             if maybe_the_pair(name):
                 unreadable.append(name)

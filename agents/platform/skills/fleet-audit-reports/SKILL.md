@@ -77,10 +77,12 @@ forward.
 
 Whether a run is in flight comes from the lease `fleet-audit`'s `start` takes, not from a file in
 this directory. `streams` and `runs` report it as `liveness`: `never` (no run stored), `completed`,
-`failed` (the newest run stored a failure, not a report), `running`, `died` (started over two hours
-ago and never finished), or `error`. A `failed` run's row has `outcome: "failed"`, null counts and
-`last_good_run`; `findings`, `checks` and `diff` refuse it. That is unknown, not clean: say the run
-failed, and answer from `last_good_run` only if the question allows an older run. A stream-level
+`failed` (a repository's newest run stored a failure, not a report), `running`, `died` (started
+over two hours ago and never finished), or `error`. Each row's own `outcome` says which repository
+failed: `"failed"` there, with null counts and `last_good_run`. `findings`, `finding`, `checks`
+and `diff` refuse a failed run, and `show` returns its `failure` (stage, error class, a
+clipped `detail`). That is unknown, not clean: say the run failed, and answer from `last_good_run`
+only if the question allows an older run. A stream-level
 problem (a sibling repository's unreadable store, a bad lease note) comes back under `error` with
 exit 2 even when the listing is complete; report it, do not drop it.
 
@@ -213,13 +215,14 @@ last run" and "is anything stuck" come back in one call. Coverage questions read
   `latest_missing`. When the close landed but the run failed before storing itself, the newest ring
   entry is an `OPENED` or `UPDATED` run whose issue is now closed, and a human can close one by
   hand: either way it is not the open ledger. Check the issue's state, or say
-  the findings are as of that run.
+  the findings are as of that run. A helper script that fails stores a failure instead
+  (`outcome: "failed"`), which is a run but not a report.
   **No stored run means unknown, not clean** — say the store has no record, and read the ledger
   issue if the install has a forge.
 
 ## Red lines
 
-- **Never report an absent, unreadable, `never` or `died` stream as a clean fleet.** "I could not
+- **Never report an absent, unreadable, `never`, `died` or `failed` stream as a clean fleet.** "I could not
   look" and "nothing is wrong" are different answers; pass `error`, `liveness` and any
   `stream_error` through to the user.
 - **Never read `document` or `ledger_body` whole** to answer a question a subcommand answers.

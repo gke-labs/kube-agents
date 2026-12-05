@@ -158,9 +158,44 @@ OUTCOME_KEY = "outcome"
 FAILED_OUTCOME = "failed"
 
 
+OK_OUTCOME = "ok"
+# A helper writes the failure's short names and run ids itself; the projection
+# carries one only when it is a plain token, and the free-text `detail` clipped
+# to one line, so helper-written text reaches an agent's answer bounded.
+FAILURE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+FAILURE_DETAIL_MAX = 300
+
+
 def run_failed(envelope: object) -> bool:
     """Whether a stored run, or its projection, is a failure rather than a report."""
     return isinstance(envelope, dict) and envelope.get(OUTCOME_KEY) == FAILED_OUTCOME
+
+
+def _token(value: object) -> str | None:
+    return value if isinstance(value, str) and FAILURE_TOKEN_RE.fullmatch(value) else None
+
+
+def _bounded_failure(value: object) -> dict | None:
+    """A failed run's `failure`, as the projection carries it: plain tokens, an
+    integer count, and `detail` on one line and clipped; anything else null."""
+    if not isinstance(value, dict):
+        return None
+    detail = value.get("detail")
+    if isinstance(detail, str):
+        detail = " ".join(detail.split())
+        if len(detail) > FAILURE_DETAIL_MAX:
+            detail = detail[: FAILURE_DETAIL_MAX - 1].rstrip() + "…"
+    else:
+        detail = None
+    runs = value.get("runs")
+    return {
+        "stage": _token(value.get("stage")),
+        "error_class": _token(value.get("error_class")),
+        "fingerprint": _token(value.get("fingerprint")),
+        "first_seen_run": _token(value.get("first_seen_run")),
+        "runs": runs if isinstance(runs, int) and not isinstance(runs, bool) else None,
+        "detail": detail,
+    }
 
 
 def stream_is_shadow(stream: dict) -> bool:
@@ -679,21 +714,40 @@ def project_stream(
         error = error or "; ".join(unreadable)
     if strays:
         error = error or f"{', '.join(strays)}: not lower-case, so no reader opens it"
-    any_latest = None
     for repo in ids:
         entry = _project_repo(root, audit_id, repo)
         repos[repo] = entry
         error = error or (f"{repo}: {entry['error']}" if entry["error"] else None)
-        # One repository's failed run fails the stream: a good run in
-        # another must not make it read `completed`.
-        if any_latest is None or (run_failed(entry["latest"]) and not run_failed(any_latest)):
-            any_latest = entry["latest"] or any_latest
     return {
         "started": _project_started(started, now_epoch),
         "repos": repos,
-        "liveness": liveness(started, any_latest, now_epoch, error=error),
+        "liveness": liveness(started, _stream_latest(repos), now_epoch, error=error),
         "error": error,
     }
+
+
+def _stream_latest(repos: dict[str, dict]) -> dict | None:
+    """The run that decides the stream's liveness: a repository's failed run
+    when it is no older than every good one, else any stored run.
+
+    A good run in one repository must not make a failure in another read
+    `completed`. But nothing prunes a repository the stream stopped publishing
+    to, so a failure there that a later good run has superseded doesn't fail
+    the stream forever. A failure whose time doesn't parse is never superseded:
+    unknown is never clean. Each repository's row keeps its own `outcome`.
+    """
+    stored = [entry["latest"] for entry in repos.values() if entry["latest"] is not None]
+    good = [_record_epoch(latest.get("finished_at")) for latest in stored if not run_failed(latest)]
+    newest_good = max((at for at in good if at is not None), default=None)
+    for latest in stored:
+        if run_failed(latest):
+            at = _record_epoch(latest.get("finished_at"))
+            if at is None or newest_good is None or at >= newest_good:
+                return latest
+    for latest in stored:
+        if not run_failed(latest):
+            return latest
+    return stored[0] if stored else None
 
 
 def _project_repo(root: str, audit_id: str, repo: str) -> dict:
@@ -976,6 +1030,8 @@ def _project_latest(envelope: dict | None) -> dict | None:
         return None
     if run_failed(envelope):
         envelope = {key: value for key, value in envelope.items() if key not in _COUNTED}
+        envelope["failure"] = _bounded_failure(envelope.get("failure"))
+        envelope["last_good_run"] = _token(envelope.get("last_good_run"))
     row: dict = {key: envelope.get(key) for key in LATEST_KEYS}
     row.update(
         {

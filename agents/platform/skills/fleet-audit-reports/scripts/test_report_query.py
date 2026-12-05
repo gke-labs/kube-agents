@@ -314,6 +314,22 @@ class TestFailedRuns(StoreTestCase):
         self.assertNotIn("ignore", error)
         self.assertIn("is a failed run:", error)
 
+    def test_a_row_names_only_the_two_outcomes_a_writer_stores(self):
+        for stored, shown in (("ok", "ok"), ("failed", "failed"), ("FAILED", None), ({"x": 1}, None)):
+            with self.subTest(stored=stored):
+                self.setUp()
+                self.write_run(AUDIT, "20260826T063100.000000Z", [finding("a")], outcome=stored)
+                self.assertEqual(self.ok("streams")["streams"][0]["outcome"], shown)
+
+    def test_compare_never_pairs_with_a_failed_run(self):
+        """A failed run nearest in time is named beside the answer, not compared."""
+        self.write_run(AUDIT, "20260826T060000.000000Z", [finding("a")], started_at=finished_at_for("20260826T060000.000000Z"))
+        self.write_failed(stamp="20260826T063000.000000Z", started_at=finished_at_for("20260826T063000.000000Z"))
+        epoch = datetime.fromisoformat(finished_at_for("20260826T063000.000000Z")).timestamp()
+        name, _, unreadable = report_query._nearest_run(self.root, AUDIT, REPO, "started_at", epoch, 3600)
+        self.assertEqual(name, "20260826T060000.000000Z.json")
+        self.assertEqual(unreadable, ["20260826T063000.000000Z.json"])
+
     def test_show_carries_the_failure_without_counts(self):
         self.write_failed()
         envelope = self.ok("show", AUDIT)["envelope"]
