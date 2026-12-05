@@ -277,6 +277,16 @@ through a program and are admitted under a rule of their own, so they mint nothi
 admits them) or the console (its users share one author). The task's grant binds the same values, from the one place the gateway works
 them out, so the verifier's comparison holds. Unarmed, the block has no `runClaims` key.
 
+`authority.childScript` (#8282) names the one profile script a script child's `read` grant runs: a
+string, the name of an entry in the child profile's `spec.scripts`. It is read as strictly as
+`trigger` (`capability.ChildScriptFromAuthority`): a key twice, a case-folded match, a null or an
+empty or malformed name is refused at admission, never read as none. It is a claim: the verifier
+permits `profile.run` only when it equals the grant's `childScript`, both ways. The
+credential-proxy credential's readers accept it as `child_script`, at the `read` tier only and
+never beside a trigger or `interactive`. Nothing writes the block key, the grant field or the
+claim yet, and the dispatcher doesn't forward it; a delegation's child, a fresh root, never
+inherits one.
+
 **The rule.** A consumer MAY treat `authority.grants` as decision-grade, subject to all
 four of:
 
