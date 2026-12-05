@@ -4076,8 +4076,8 @@ def report_credential_permits(method: str, path: str) -> bool:
 
 # The operator renders it on every install, reserved against spec.deployment.env
 # (audit_report_store.go): the AgentProfiles whose tasks read every stream,
-# comma-separated. With it set, any other profile's scheduled task reads and
-# writes its own schedule's stream alone. Empty or unset: no profile task
+# comma-separated. With it set, any other profile's builtin-scheduled task
+# reads and writes its own schedule's stream alone. Empty or unset: no profile task
 # reads or writes.
 REPORT_PROFILES_ENV = "CREDENTIAL_PROXY_REPORT_PROFILES"
 # Where the store listener is, and the projected token the broker presents to
@@ -18896,8 +18896,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
     report_store: ReportStoreRelay | None = None
     # REPORT_PROFILES_ENV, set by serve(): the profiles whose tasks read every
-    # stream; with it set, any other profile's scheduled task reaches its own
-    # schedule's stream alone. Empty: no profile task reads or writes it.
+    # stream; with it set, any other profile's builtin-scheduled task reaches
+    # its own schedule's stream alone. Empty: no profile task reads or writes it.
     report_profiles: frozenset[str] = frozenset()
     # Set per request once the caller is identified; read by the policy layer.
     principal: Principal | None = None
