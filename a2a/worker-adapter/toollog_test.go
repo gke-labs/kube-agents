@@ -362,6 +362,19 @@ func TestAResultWithNoStartOnRecordEndsWithNoDuration(t *testing.T) {
 	}
 }
 
+// A core-agent result with no start line on record ends with the tool's
+// name, which the core-agent driver puts on the result event, and with no
+// duration: a result whose id was never started, and a result with no id.
+func TestACoreAgentResultWithNoStartOnRecordEndsWithTheToolsName(t *testing.T) {
+	h := newCoreAgentToolLogHarness(t)
+	h.feed(coreAgentAnswer("call-unknown", "bash", `{"error":"exit status 1"}`, true))
+	h.feed(coreAgentAnswer("", "list_skills", `{"skills":[]}`, false))
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "call-unknown", "tool": "bash", "status": "error"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "", "tool": "list_skills", "status": "ok"},
+	)
+}
+
 // The call id and the tool's name are the harness's text: each is cut. A cut
 // id joins no result to a call, so two long ids that share their first bytes
 // are not taken for one call.

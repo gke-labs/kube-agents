@@ -204,7 +204,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, relayed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -426,6 +426,15 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 # reads both headers back; change them together.
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
+# What the gateway's relay and chunker add to a session child's posts
+# (a2a/gateway relay.go, text.go): the mark ahead of a question posted to the
+# room, the fence that closes a chunk cut inside a fenced block (the next
+# chunk reopens it with a bare fence), and a pipe table's delimiter row, which
+# with its header row heads the next chunk of a table cut across posts.
+_ASK_MARK = "❓ "
+_CHUNK_FENCE = "```"
+_CHUNK_FENCE_CLOSE = "\n```"
+_TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
 
 # Appended to the opening turn's message id for the stop a stopped ask sends
 # (stop_hook), so the door's dedupe never answers it with the opening task.
@@ -447,11 +456,11 @@ _NO_DELEGATION_WAIT = 0.0
 class _InjectFollowUp:
     """A second message on a conversation this run opened: the opening turn's
     conversation and identity triple, and the suffix its message id takes.
-    ``reply_to``, when set, is the task whose relayed report the message
+    ``reply_to``, when set, is the root of the kept report the message
     answers, sent as the POST's ``replyTo`` (:data:`inject.REPLY_TO_FIELD`).
 
     ``opening`` marks the conversation's first turn sent this way (a
-    relayed-report opening): it is handled as any opening -- a budget below
+    planted-report reply): it is handled as any opening -- a budget below
     the gateway's floor refused, the queue's full backstop, its turn timing
     written -- and skips only the directive reads and the delegation wait."""
 
@@ -1549,6 +1558,159 @@ def _append_delivered(
     ] + [_QUESTION_SECTION.format(tid=tid, text=text) for tid, text in questions.items()]
     result.output = _fold_sections(result.output, all_sections)
     _append_final(result, all_sections)
+
+
+def _session_child_sections(fold: inject.Fold) -> list[str]:
+    """The delegated-task sections of a session-routed turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold)[0]
+
+
+def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
+    """The delegated-task sections of a session-routed turn, from its children (#8119),
+    and the posts each was read from.
+
+    On the session front door a turn delegates through the gateway's child
+    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
+    door's chain read lists each child with what it returned
+    (``inject.Fold.children``), and this builds the same sections from it, so
+    a check that reads them grades a session the way it grades the platform
+    door.
+
+    Only what the room was shown. A card's result is posted in the thread on
+    the platform door, so its section is text the person read. On the session
+    route a completed child's answer is posted to the room too, and a single
+    child's question; a fan-out child's question goes back to the session
+    alone, and a stopped child's result is muted. So a child's text is folded
+    only when the relay posted it: its answer as posts of its own, its question
+    as a post reading "❓ " and the ask (:func:`_posted_run`). Text the
+    session's own answer quotes, or that only appears inside a longer post,
+    is not the relay's and is not folded; otherwise a check about what the
+    person reads could pass on text nobody was shown as the child's. One
+    section per child, its question when it asked one, as for a card.
+
+    The second value is the positions, in ``fold.shown_posts``, of each
+    folded child's posts, which the caller takes out of the turn's text
+    (:func:`_lift_posts`) before the sections go after it: the posts sit
+    among the session's own, so leaving them would put the child's words
+    ahead of the first header, where the checks read the session's
+    acknowledgement, and quote them twice. By position, not by searching the
+    text, so a session post that happens to contain a child's text is never
+    the one cut.
+
+    A child's text the door cut to its bound ends in "…" and never matches,
+    so that child is left out (a known gap: its answer was over any check's
+    length anyway).
+    """
+    if fold.route != inject.ROUTE_SESSION or not fold.children:
+        return [], set()
+    posts = fold.shown_posts
+    sections: list[str] = []
+    lifted: set[int] = set()
+    for child in fold.children:
+        if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
+            sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
+            lifted.update(run)
+        elif (
+            child.state == inject.STATE_COMPLETED
+            and child.result
+            and (run := _posted_run(posts, child.result, lifted))
+        ):
+            sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
+            lifted.update(run)
+    return sections, lifted
+
+
+def _posted_run(posts: list[str], text: str, taken: set[int] = frozenset()) -> range:
+    """The positions of the run of consecutive whole posts that is ``text``,
+    empty when there is none. A post another child's run already took
+    (``taken``) is not matched again.
+
+    The gateway chunks a long post. Where a cut falls inside a fenced block
+    it closes the fence and reopens it in the next chunk, and where it falls
+    inside a pipe table the next chunk repeats the table's header and
+    delimiter rows; both are undone at each post boundary
+    (:func:`_rejoin_chunk`), and the plain join is tried too. Runs of
+    whitespace compare as one, so a chunk cut on a line break still matches;
+    a post that only contains ``text`` does not.
+    """
+    want = _one_space(text)
+    if not want:
+        return range(0)
+    for start in range(len(posts)):
+        raw = rejoined = ""
+        for end in range(start, len(posts)):
+            if end in taken:
+                break
+            post = posts[end]
+            rejoined = _likeliest(want, _rejoin_chunk(rejoined, post)) if raw else post
+            raw += post
+            plain, undone = _one_space(raw), _one_space(rejoined)
+            if want in (plain, undone):
+                return range(start, end + 1)
+            # A post cut inside a fence ends on the close the chunker added,
+            # which the next post's reopening takes back out.
+            pending = _one_space(rejoined.removesuffix(_CHUNK_FENCE_CLOSE))
+            if not any(want.startswith(got) for got in (plain, undone, pending)):
+                break
+    return range(0)
+
+
+def _likeliest(want: str, readings: list[str]) -> str:
+    """The first of ``readings`` that is still ``want`` or a start of it
+    (a trailing chunk-fence close aside), else the first."""
+    for reading in readings:
+        got = _one_space(reading.removesuffix(_CHUNK_FENCE_CLOSE))
+        if want.startswith(got) or _one_space(reading) == want:
+            return reading
+    return readings[0]
+
+
+def _rejoin_chunk(head: str, post: str) -> list[str]:
+    """``head`` followed by ``post`` with what the chunker added at the cut
+    between them taken back out: a fence it closed and reopened, or a table
+    head it carried into ``post``. Most likely reading first.
+
+    A fence reopened after a cut that left no line break (a hard cut, mid
+    word) is the fence and a line break the chunker added; after a cut on a
+    line break it is the fence alone, and the break is the text's. A post
+    can't say which, so both readings are offered (:func:`_posted_run` keeps
+    the one that still matches)."""
+    if head.endswith(_CHUNK_FENCE_CLOSE) and post.startswith(_CHUNK_FENCE):
+        kept = head[: -len(_CHUNK_FENCE_CLOSE)]
+        readings = [kept + post[len(_CHUNK_FENCE) :]]
+        if post.startswith(_CHUNK_FENCE + "\n"):
+            readings.append(kept + post[len(_CHUNK_FENCE) + 1 :])
+        return readings
+    lines = post.split("\n", 2)
+    if len(lines) >= 2 and "|" in lines[0] and _TABLE_DELIMITER_ROW.match(lines[1]):
+        table_head = lines[0] + "\n" + lines[1]
+        if table_head in head:
+            return [head + post[len(table_head) :]]
+    return [head + post]
+
+
+def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:
+    """``text``, which is ``posts`` joined, without the posts at ``lifted``:
+    the posts left keep their order, each stretch between two lifted runs
+    joined as the door joins posts, and the stretches kept apart by a blank
+    line. ``text`` that is not that join (a door that adopted the stream's
+    result instead) is returned as it is."""
+    if not lifted or text != "".join(posts):
+        return text
+    stretches, current = [], ""
+    for i, post in enumerate(posts):
+        if i in lifted:
+            stretches.append(current)
+            current = ""
+        else:
+            current += post
+    stretches.append(current)
+    return "\n\n".join(part.strip() for part in stretches if part.strip())
+
+
+def _one_space(text: str) -> str:
+    """``text`` with each run of whitespace made one space, and trimmed."""
+    return " ".join(text.split())
 
 
 def _shell_quote(value: str) -> str:
@@ -3198,27 +3360,8 @@ _KNOWN_DIRECTIVES = (
     slack.HOME_POST_DIRECTIVE,
     session_cap.DIRECTIVE,
     burst_reads.DIRECTIVE,
-    relayed_report.DIRECTIVE,
     planted_report.DIRECTIVE,
 )
-
-
-def _relay_transport(
-    harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str
-) -> relayed_report.RelayTransport | None:
-    """The transport a relayed-report case runs on (:mod:`relayed_report`,
-    #6870), chosen off ``AGENT_TRANSPORT``, or ``None`` for a lane none
-    serves.
-
-    The inject door is the one today: with the gateway's inject notify route
-    armed (``chat.notify.inject``, an eval install only), a card filed from
-    an inject turn reports back into its conversation as a transcript entry
-    the door marks ``report``, and the gateway keeps it for the next human
-    turn there (:class:`_InjectRelayTransport`).
-    """
-    if os.environ.get("AGENT_TRANSPORT", TRANSPORT_API) == TRANSPORT_INJECT:
-        return _InjectRelayTransport(harness, run_id, case_id, repetition)
-    return None
 
 
 def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
@@ -3228,11 +3371,11 @@ def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
     nothing to respawn; otherwise the loopback port this process forwards.
 
     Raises:
-        relayed_report.RelayUnavailable: ``AGENT_INJECT_TOKEN`` is unset.
+        planted_report.PlantUnavailable: ``AGENT_INJECT_TOKEN`` is unset.
     """
     token = os.environ.get("AGENT_INJECT_TOKEN", "").strip()
     if not token:
-        raise relayed_report.RelayUnavailable("AGENT_INJECT_TOKEN is unset and the inject door authenticates every read")
+        raise planted_report.PlantUnavailable("AGENT_INJECT_TOKEN is unset and the inject door authenticates every read")
     base_url = os.environ.get("AGENT_INJECT_URL")
     if base_url:
         return base_url, token, lambda **_: None
@@ -3307,10 +3450,7 @@ class _InjectPlantTransport:
         self.context_id = ""
 
     def plant_report(self, conversation: str, text: str) -> str:
-        try:
-            base_url, token, respawn = _inject_door_access()
-        except relayed_report.RelayUnavailable as exc:
-            raise planted_report.PlantUnavailable(str(exc)) from exc
+        base_url, token, respawn = _inject_door_access()
         # The plant is the run's first request to the door, ahead of the
         # reply that would open the tunnel in _execute_inject, so it opens the
         # port-forward itself (a no-op when AGENT_INJECT_URL names one).
@@ -3343,7 +3483,7 @@ class _InjectPlantTransport:
         if not task_id:
             if result.errors:
                 # Refused before anything was sent: the run's own error,
-                # graded as it stands, as the relayed opening is.
+                # graded as it stands.
                 return planted_report.PlantedTurn(
                     result=result,
                     conversation=conversation,
@@ -3359,242 +3499,6 @@ class _InjectPlantTransport:
             task_id=task_id,
             answer=answer,
         )
-
-def _opening_filed_no_card(result: AgentResult) -> bool:
-    """Whether the harness can tell the relayed-report opening ``result`` filed no card.
-
-    Only when the chain delegated to nobody (the probe's ``childAddressees``
-    read as ``[]``, not absent) and one read of the session store
-    (:func:`board.read_session_cards`) knows the turn's session and holds no
-    card for it. Anything it cannot tell -- no contextId, a door that does not
-    carry the addressees, a delegated chain, a read that failed, a session the
-    store does not know -- is ``False``, and the report wait decides.
-    """
-    if result.metadata.get("child_addressees") != []:
-        return False
-    session_id = board.api_session_id(str(result.metadata.get("context_id") or ""))
-    if not session_id:
-        return False
-    seen = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
-    return seen is not None and seen.session_found and not seen.card_ids
-
-
-class _InjectRelayTransport:
-    """:class:`relayed_report.RelayTransport` on the inject door (#6870).
-
-    Every turn is an ordinary inject turn on the one conversation the run's
-    key names, sent and followed to its answer by
-    :meth:`KubeAgentsHarness._execute_inject` as a further message (no
-    directive read, no delegation wait, no status turn: any other human turn
-    on the conversation would come between the report and the first reply).
-    The opening carries the run's own message id; each reply its suffix
-    (:data:`relayed_report.REPLY_SUFFIX` and its number), sent again under a
-    fresh id when the door absorbs it as a steer
-    (:meth:`KubeAgentsHarness._send_reply_turn`).
-
-    The opening is gated as :meth:`KubeAgentsHarness._reply_after_idle`
-    gates its opening: one an executor ended other than ``completed`` (a
-    failed or canceled terminal, a task still working at its budget) is
-    graded as it stands (:attr:`relayed_report.RelayTurn.ended`), and so is
-    a completed one the harness can tell filed no card
-    (:func:`_opening_filed_no_card`), since no report can follow; a
-    completed opening the harness read only off the stream or at its budget
-    is infrastructure, since the replies could not be sent on its record.
-
-    The report is the first transcript entry that is a post the door marks
-    ``report`` and ``kept`` with ``replyTo`` naming the opening turn's task:
-    what the gateway's inject notify route appends
-    (``InjectAdapter.PostNotifyFrame``) for a card filed from that turn, and
-    the root the gateway keeps the report by
-    (:meth:`inject_transport.InjectTask.await_relayed_report`). An inject
-    conversation is not thread-keyed, so the gateway attaches a kept report
-    only to a turn that names its root: both replies carry ``replyTo`` set
-    to the opening's task (:data:`inject_transport.REPLY_TO_FIELD`).
-
-    A turn's session is the session pod the door's read names for the
-    turn's task (``session_pod``, #7653); a warm-pool pod carries no
-    session-key annotation, so the read is how it's named. On a door older
-    than the field it is the live pod carrying the conversation's session key
-    (:func:`_session_pod_of`). A door with no pod or task to name, a read that
-    fails, or no live pod, is infrastructure naming which: the case is about
-    one session's history, and a turn whose pod is unknown cannot show it. A
-    door that reports the platform as its front door is
-    :class:`relayed_report.RelayNotServed`, set aside rather than graded.
-    """
-
-    name = TRANSPORT_INJECT
-
-    def __init__(
-        self,
-        harness: KubeAgentsHarness,
-        run_id: str,
-        case_id: str,
-        repetition: str,
-        *,
-        retry_seconds: float = _PUSHED_REPLY_RETRY_SECONDS,
-    ) -> None:
-        self._harness = harness
-        self._identity = (run_id, case_id, repetition)
-        self._retry_seconds = retry_seconds
-        self._opening: AgentResult | None = None
-        # The door's spelling of the conversation (it prefixes the key) and
-        # the opening turn's task, once the opening has run.
-        self._conversation = ""
-        self._root = ""
-        self._replies = 0
-        # The conversation's contextId, off the first turn that reported
-        # one: the board session the run's cards are cleaned up from.
-        self.context_id = ""
-
-    @staticmethod
-    def _turn(result: AgentResult, conversation: str, session: str = "") -> relayed_report.RelayTurn:
-        return relayed_report.RelayTurn(
-            result=result,
-            conversation=str(result.metadata.get("conversation") or conversation),
-            task_id=str(result.metadata.get("task_id") or ""),
-            session=session,
-        )
-
-    def _note_context(self, result: AgentResult) -> None:
-        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
-
-    @staticmethod
-    def _session_pod(result: AgentResult, conversation: str, label: str) -> str:
-        """The session pod that ran the turn ``result`` is.
-
-        The door's read names it (``session_pod``, #7653), and a warm-pool pod
-        is found that way although it carries no session-key annotation. On a
-        door older than the field the pod is the one annotated with
-        ``conversation``'s key, as before.
-        """
-        if "session_pod" in result.metadata:
-            pod = result.metadata["session_pod"]
-            if pod is None:
-                raise relayed_report.RelayUnavailable(
-                    f"the door had no task to name a session pod for after the {label} on {conversation}"
-                )
-            if not pod:
-                raise relayed_report.RelayUnavailable(
-                    f"the door reports the {label} on {conversation} ran on no session pod "
-                    f"(route {result.metadata.get('route') or 'unknown'})"
-                )
-            return str(pod)
-        pod = _session_pod_of(conversation)
-        if pod is None:
-            raise relayed_report.RelayUnavailable(
-                f"the session pods could not be read after the {label} on {conversation}, so which pod ran it is unknown"
-            )
-        if not pod:
-            raise relayed_report.RelayUnavailable(
-                f"no live session pod carried {conversation}'s session key after the {label}, so which pod ran it is unknown"
-            )
-        return pod
-
-    def open_turn(self, conversation: str, text: str) -> relayed_report.RelayTurn:
-        run_id, case_id, repetition = self._identity
-        result = self._harness._execute_inject(
-            text,
-            follow_up=_InjectFollowUp(
-                conversation=conversation,
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                suffix="",
-                opening=True,
-            ),
-        )
-        self._note_context(result)
-        if result.metadata.get("infra_failure") is not None:
-            raise relayed_report.RelayUnavailable(str(result.metadata["infra_failure"]))
-        if result.metadata.get("outcome") == inject.OUTCOME_NOT_ACCEPTED:
-            raise relayed_report.RelayUnavailable("; ".join(result.errors) or "the door refused the opening turn")
-        turn = self._turn(result, conversation)
-        if not turn.task_id:
-            if result.errors:
-                # Refused before anything was sent (a budget below the
-                # gateway's floor, a non-numeric setting): the run's own
-                # error, graded as it stands, as the plain inject opening
-                # reports it.
-                turn.ended = "the opening turn errored before the door started a task"
-                return turn
-            raise relayed_report.RelayUnavailable(f"the door started no task for the opening turn on {turn.conversation}")
-        terminal = str(result.metadata.get("terminal_state") or "")
-        outcome = str(result.metadata.get("outcome") or "")
-        if terminal != inject.STATE_COMPLETED:
-            turn.ended = f"the opening turn ended {terminal or outcome or 'without a terminal'}"
-            return turn
-        if outcome != inject.OUTCOME_TERMINAL:
-            raise relayed_report.RelayUnavailable(
-                f"the opening turn on {turn.conversation} completed but its exchange ended {outcome}, "
-                "so the replies could not be sent on its record"
-            )
-        if _opening_filed_no_card(result):
-            turn.ended = "the opening turn completed and filed no card, so no report could be relayed"
-            return turn
-        if result.metadata.get("route") == inject.ROUTE_PLATFORM:
-            # The door says this install's front door is the platform: no
-            # session pod runs its turns, so the case cannot run here. Only on
-            # that reported fact; a session-route turn on no pod, or a door
-            # that doesn't say, falls through to _session_pod and stays
-            # infrastructure.
-            raise relayed_report.RelayNotServed(
-                f"the door reports this install's front door is the platform, so no session pod ran the "
-                f"opening turn on {turn.conversation} and the replies have none to land on",
-                result,
-            )
-        turn.session = self._session_pod(result, turn.conversation, "opening turn")
-        self._opening, self._conversation, self._root = result, turn.conversation, turn.task_id
-        return turn
-
-    def wait_for_report_post(self, conversation: str, timeout: float) -> relayed_report.ReportPost | None:
-        if not self._root:
-            raise relayed_report.RelayUnavailable("no opening turn ran on the conversation to wait under")
-        base_url, token, respawn = _inject_door_access()
-        reader = inject.InjectTask(base_url=base_url, conversation=self._conversation, prompt="", token=token)
-        deadline = time.monotonic() + timeout
-        try:
-            report = _transport_retrying(
-                lambda: reader.await_relayed_report(self._root, deadline),
-                what=f"report wait on {self._conversation}",
-                respawn=respawn,
-            )
-        except inject.InjectUnavailable as exc:
-            raise relayed_report.RelayUnavailable(str(exc)) from exc
-        if report is None:
-            return None
-        return relayed_report.ReportPost(
-            conversation=self._conversation,
-            text=str(report["text"]),
-            position=str(report["seq"]),
-            evidence=(
-                f"inject transcript entry {report['seq']}: a post marked {inject.ENTRY_REPORT_FIELD} with "
-                f"{inject.ENTRY_REPLY_TO_FIELD} {self._root}, the opening turn's task"
-            ),
-        )
-
-    def reply(self, conversation: str, text: str) -> relayed_report.RelayTurn:
-        if self._opening is None:
-            raise relayed_report.RelayUnavailable("no opening turn ran on the conversation to reply on")
-        self._replies += 1
-        opened = inject.Exchange(inject.Fold(self._root), inject.OUTCOME_TERMINAL, self._conversation, self._root)
-        result, failure = self._harness._send_reply_turn(
-            self._opening,
-            opened,
-            text,
-            relayed_report.DIRECTIVE,
-            f"{relayed_report.REPLY_SUFFIX}{self._replies}",
-            self._retry_seconds,
-            reply_to=self._root,
-        )
-        if failure is not None:
-            raise relayed_report.RelayUnavailable(
-                str(failure.metadata.get("infra_failure") or "; ".join(failure.errors) or "the reply failed")
-            )
-        assert result is not None
-        self._note_context(result)
-        turn = self._turn(result, conversation)
-        turn.session = self._session_pod(result, turn.conversation, f"reply {self._replies}")
-        return turn
 
 
 def _unknown_directive(prompt: str) -> str:
@@ -3631,7 +3535,7 @@ def _with_context(result: AgentResult, context_id: str) -> AgentResult:
     """``result`` with the conversation's session record (``context_id``) in
     its metadata when one is known and it carries none. An infrastructure
     result is built fresh, so without this a caller that cleans up after the
-    turn by its session (the relayed-report run's card cleanup) would lose a
+    turn by its session (the planted-report run's card cleanup) would lose a
     session the door had already reported.
     """
     if context_id and not result.metadata.get("context_id"):
@@ -4300,7 +4204,7 @@ def _slack_report(posts: list[dict[str, Any]]) -> str:
     ack, cards = slack.split_thread(posts)
     sections = [
         (_QUESTION_SECTION if slack.has_buttons(p) else _RESULT_SECTION).format(
-            tid=slack.post_id(p), text=p.get("text", "")
+            tid=slack.post_id(p), text=slack.card_post_text(p)
         )
         for p in cards
     ]
@@ -4613,8 +4517,6 @@ class KubeAgentsHarness(AgentHarness):
                 "commit's bench/, hack/ci-eval-pr.sh pin_grader), so the harness change has to land "
                 "on main before the case can be graded"
             )
-        if relayed_report.is_reply_under_relayed_report(prompt):
-            return self._execute_relayed_report(prompt)
         if planted_report.is_reply_under_planted_report(prompt):
             return self._execute_planted_report(prompt)
         if stop_hook.is_card_wait(prompt):
@@ -4699,40 +4601,9 @@ class KubeAgentsHarness(AgentHarness):
         finally:
             # The reply skips the delegation wait that cleans up after a card,
             # so, whatever the outcome, archive the cards this conversation's
-            # session filed, as the relayed directive does.
-            self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
-
-    def _execute_relayed_report(self, prompt: str) -> AgentResult:
-        """A relayed-report case (:mod:`relayed_report`, #6870): open the
-        conversation, wait for the report the notify route posts into it,
-        then reply twice, on whatever :func:`_relay_transport` returns. On a
-        lane no transport serves the run is infrastructure, before anything
-        is sent."""
-        try:
-            relayed = relayed_report.parse(prompt)
-        except ValueError as exc:
-            return AgentResult.errored(str(exc))
-        assert relayed is not None
-        run_id, case_id, repetition = _inject_identity()
-        transport = _relay_transport(self, run_id, case_id, repetition)
-        if transport is None:
-            return _infra_failure(
-                f"{relayed_report.DIRECTIVE}: no relay transport serves "
-                f"AGENT_TRANSPORT={os.environ.get('AGENT_TRANSPORT', TRANSPORT_API)!r}; it runs on {TRANSPORT_INJECT!r}"
-            )
-        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
-        try:
-            return relayed_report.run(transport, relayed, inject.conversation_key(run_id, case_id, repetition))
-        except relayed_report.RelayInfrastructure as exc:
-            return _infra_failure(str(exc))
-        finally:
-            # The opening files the card the report comes from, and its turn
-            # skips the delegation wait that cleans up after a card. So,
-            # whatever the run's outcome: archive this conversation's cards
-            # still running and purge their state, so the pod the next unit
-            # shares holds nothing of this one. Only this conversation's
-            # session: the case can run in the eval's parallel first phase,
-            # where a sibling unit's session is filing cards on the same board.
+            # session filed. Only this conversation's session: the case can run
+            # in the eval's parallel first phase, where a sibling unit's session
+            # is filing cards on the same board.
             self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
 
     def _clean_session_cards(self, context_id: str) -> None:
@@ -4750,14 +4621,14 @@ class KubeAgentsHarness(AgentHarness):
         session_id = board.api_session_id(context_id) if context_id else ""
         if not session_id:
             _log.warning(
-                "relayed report: no board session for contextId %r; this run's cards were not archived or purged",
+                "planted report: no board session for contextId %r; this run's cards were not archived or purged",
                 context_id,
             )
             return
         got = board.read_session_cards(_agent_shell, session_id, _EXEC_TIMEOUT)
         if got is None or not got.session_found:
             _log.warning(
-                "relayed report: the cards of session %s could not be read; none archived or purged", session_id
+                "planted report: the cards of session %s could not be read; none archived or purged", session_id
             )
             return
         cards = list(got.card_ids)
@@ -5939,8 +5810,6 @@ class KubeAgentsHarness(AgentHarness):
         directive: str,
         suffix_base: str,
         retry_seconds: float,
-        *,
-        reply_to: str = "",
     ) -> tuple[AgentResult | None, AgentResult | None]:
         """Send a two-turn replay's reply on the opening turn's conversation.
 
@@ -5953,8 +5822,6 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_PUSHED_REPLY_ATTEMPTS` times in all, ``retry_seconds`` apart;
         a reply still refused after that is infrastructure, as is any other
         refusal and a reply whose exchange was lost in transport.
-        ``reply_to`` goes on every attempt as the POST's ``replyTo``
-        (:attr:`_InjectFollowUp.reply_to`).
         """
         for attempt in range(1, _PUSHED_REPLY_ATTEMPTS + 1):
             suffix = suffix_base if attempt == 1 else f"{suffix_base}-{attempt}"
@@ -5966,7 +5833,6 @@ class KubeAgentsHarness(AgentHarness):
                     case_id=str(opening.metadata.get("case_id") or ""),
                     repetition=str(opening.metadata.get("repetition") or ""),
                     suffix=suffix,
-                    reply_to=reply_to,
                 ),
             )
             absorbed = (
@@ -6227,7 +6093,7 @@ class KubeAgentsHarness(AgentHarness):
 
         The door reports the conversation's contextId on the reads the turn
         polls, and a caller that cleans up after the turn by its session
-        (the relayed-report run's card cleanup) needs it whatever way the
+        (the planted-report run's card cleanup) needs it whatever way the
         turn ended: graded, infrastructure, or lost mid-wait. A result that
         doesn't carry one gets the last contextId any read of the turn
         reported (``InjectTask.last_context_id``), in this one place rather
@@ -6251,8 +6117,8 @@ class KubeAgentsHarness(AgentHarness):
         and identity, so nothing is minted anew, plus the message-id suffix
         the door tells the two apart by. Such a turn parses no directive,
         writes no turn timing and waits on no delegation; it returns once
-        its own task has ended. One marked ``opening`` (a relayed-report
-        opening) is the conversation's first turn, so it keeps the opening's
+        its own task has ended. One marked ``opening`` (a planted-report
+        reply) is the conversation's first turn, so it keeps the opening's
         budget refusal, queue backstop and turn timing; it still parses no
         directive and waits on no delegation.
 
@@ -6687,7 +6553,7 @@ class KubeAgentsHarness(AgentHarness):
 
         infrastructure = _inject_infrastructure(task, exchange, timeout, timed_out, stop_pending)
         if infrastructure is not None:
-            # The relayed-report run cleans up by the conversation's session,
+            # The planted-report run cleans up by the conversation's session,
             # which a fresh infrastructure result would otherwise drop.
             return _with_context(
                 infrastructure, (exchange.probe.context_id if exchange.probe else "") or _last_context_id(task)
@@ -6781,6 +6647,18 @@ class KubeAgentsHarness(AgentHarness):
             # turn (#2619). A door too old to report the contextId, or an
             # install whose turns do not run in that session (the cli
             # executor), falls through to the wait below.
+            # A session-routed turn delegates through child tasks, which the
+            # door's chain read lists; their sections are folded from that,
+            # only where the room showed them, and there are no cards to wait
+            # on (#8119). A door older than the list reports none, and the
+            # turn falls through as before.
+            sections, lifted = _session_child_fold(exchange.fold)
+            if sections:
+                posts = exchange.fold.shown_posts
+                result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
+                final = str(result.metadata.get("final_message") or "")
+                result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
+                return result
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
             if session_id:
