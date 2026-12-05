@@ -210,8 +210,8 @@ func TestACreateHangingPastTheCallersDeadlineEndsAtTheDeadline(t *testing.T) {
 }
 
 // Every attempt asks for R1 unless the caller set a count: what the server
-// makes of a config with none anyway, stated so it doesn't depend on the
-// server. It doesn't keep a create off an offline peer before nats-server
+// makes of a non-durable consumer on a limits stream with none anyway, stated
+// so it doesn't depend on the server. It doesn't keep a create off an offline peer before nats-server
 // 2.14.8 (#7104); the bounded retries above are what protect it.
 func TestEveryAttemptAsksForOneReplicaUnlessTheCallerSetACount(t *testing.T) {
 	p := &placedCreator{plan: []string{"hang", "hang", "ok"}}
@@ -259,7 +259,7 @@ func TestASlotErrorEndsTheCreate(t *testing.T) {
 
 // With one of three servers down, every create through the helper answers
 // at once on the embedded server. (That server is 2.14.8 or newer, which
-// places ephemerals only on live peers, so this pins the helper end to end;
+// prefers live, caught-up peers, so this pins the helper end to end;
 // on the older server an install runs, a create can still land on the
 // offline peer, and the helper's bounded retries are what recover it.)
 func TestEphemeralCreatesAnswerWithAServerDown(t *testing.T) {
