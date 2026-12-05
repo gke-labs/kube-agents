@@ -246,7 +246,7 @@ ensure compilation succeeds.
 **A2A module code.** If you modify `a2a/`, run `make gosec` from the repository root (it scans every
 module; the CI step scans `a2a/` alone, with the same binary built from `k8s-operator/go.mod`'s
 pin), then `go vet ./...` and `go test -race -timeout 20m ./...` inside that directory — what the
-`A2A Module Tests` CI job runs for this module (the gateway package alone takes close to go test's
+`A2A Module Tests` CI job runs for this module (the dispatch package alone takes close to go test's
 default 10 minutes under `-race`). The conformance suite starts an embedded
 JetStream server, so no cluster or credentials are needed. The CI job additionally installs the
 envtest binaries and the `nats` CLI; without them the auth callout's API-server and CLI cases skip
@@ -277,6 +277,33 @@ example fluent-bit tags in `INSTALL.md`, the commented example in
 `scripts/mirror_images.sh` are prose. So: bump the pin in
 `images.json`, run `make images-check` and `make docs-generate`, then grep the tree for the old
 version before opening the pull request.
+
+**Refresh cadence.** The owners of the area "Container images and runtime assets" in
+[`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
+of `images.json`, and they do the refresh, with the steps above. The cadence is 30 days as a first
+value, and the owners change it to the number that fits their work. A refresh looks at each such
+pin: it moves a pin that has a newer release upstream, moves a pin by digest whose tag has a new
+digest, and leaves a pin that is current.
+[`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
+its job summary the age of each pin, a newer patch release or release line where the registry has
+one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
+than the cadence, with something newer upstream. The report changes no pin and opens no pull
+request. It does not read the release date of a tag, so it also shows a release that is only some
+days old.
+
+The same run can keep one tracking issue current with the pins that are due, so that the owners do
+not have to open the run. The issue has the label `images:pin-refresh`. The run opens the issue when
+a pin is due, with the primary owner of the area as its assignee. While the issue is open, each run
+replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
+pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
+say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
+and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
+that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
+run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
+refuses a ref that is not `main`.
+[`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
+the issue.
 
 **CodeQL alerts.** CodeQL runs here through
 [`codeql.yml`](../.github/workflows/codeql.yml): on every pull request that touches Python, Go,
@@ -328,6 +355,14 @@ above. The before run has to reproduce the alert at `main`'s line, and the SARIF
 names the source the flagged line was reached from; the after run reports none. Quote both under
 **Testing**. The pack `--download` resolves can differ from the one the hosted analysis ran, so the
 code-scanning tab on the merged head is still the final check.
+
+**Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
+images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+report, and it stops no merge and no release: its job is not a required check, and the release
+workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
+fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
+request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
+release that ships it. The header of the workflow says what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under

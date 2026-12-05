@@ -114,6 +114,43 @@ MUTATIONS: list[Mutation] = [
         "binding silently drops",
     ),
     Mutation(
+        "A3-profile-scope-declared-as-true",
+        "k8s-operator/internal/controller/shell_sandbox_manifests.go",
+        ('\tprofileWorkerScopeDeclared = "profile-task"\n',
+         '\tprofileWorkerScopeDeclared = "true"\n'),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "give a profile worker the sandbox's own value, since both mean the run "
+        "must be handed its scope -- and a flagless run is then sent to a "
+        "fleet_scope tool the worker doesn't have",
+    ),
+    Mutation(
+        "A3-profile-scope-declared-unset",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("\t\t{Name: envScopeDeclared, Value: profileWorkerScopeDeclared},\n", ""),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "leave the profile worker's scope signal off, since every prompt passes "
+        "its project -- a run that doesn't then falls back to the active gcloud "
+        "project and the projects listing",
+    ),
+    Mutation(
+        "A3-profile-scope-declared-unread",
+        "agents/platform/scripts/fleet_scope_args.py",
+        ("    return _scope_declared_value() in (SCOPE_DECLARED_TRUE, SCOPE_DECLARED_PROFILE_TASK)\n",
+         "    return _scope_declared_value() == SCOPE_DECLARED_TRUE\n"),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "read only the sandbox's value, as before -- a profile worker's flagless "
+        "run then enumerates as if nothing were declared",
+    ),
+    Mutation(
+        "A3-profile-task-project-refused",
+        "agents/platform/scripts/fleet_scope_args.py",
+        ("        if self.task_scoped:\n            # A profile task's one project", "        if False:\n            # A profile task's one project"),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "refuse a profile task's --project as the sandbox does, since neither carries the "
+        "scope flags -- and the compliance fan-out's child command, which names its one "
+        "project, then never runs",
+    ),
+    Mutation(
         "A3-profile-context-unchecked",
         "agents/platform/scripts/task_confinement.py",
         ("    for value in contexts:\n        if value != target.context_name:\n",
@@ -432,7 +469,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-any-stream",
         "agents/platform/scripts/credential_proxy.py",
-        ("            or stream != audit_id\n",
+        ("        or stream != audit_id\n",
          ""),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "let any builtin schedule's grant write any audit's baseline, since every "
@@ -442,8 +479,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-no-trigger",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if trigger is None:\n            return RULE_REPORT_NO_TRIGGER\n",
-         "        if False:\n            return RULE_REPORT_NO_TRIGGER\n"),
+        ("    if trigger is None:\n        return RULE_REPORT_NO_TRIGGER\n",
+         "    if False:\n        return RULE_REPORT_NO_TRIGGER\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "let a fleet-audit task with no trigger write the store, so a chat-started "
         "run keeps its report too -- a task anyone can start then rewrites the "
@@ -452,8 +489,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-write-any-origin",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
-         "        if False:\n"),
+        ("    if getattr(trigger, \"origin\", None) != REPORT_TRIGGER_ORIGIN:\n",
+         "    if False:\n"),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "leave the origin to the verifier, which admits only builtin today -- "
         "until user schedules land and a user's schedule named like a builtin "
@@ -464,10 +501,12 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ("    return isinstance(profile, str) and bool(profile) and profile in allowlist\n",
          "    return isinstance(profile, str) and bool(profile)\n"),
-        "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
-        "let every profile's task use the store, since only fleet-audit tasks "
-        "carry a schedule trigger -- any profile a schedule names then writes "
-        "and reads the fleet's audit memory",
+        # A write asks for the stream's own trigger whatever the profile
+        # (#5622), so the allowlist decides reads: every stream, and the list.
+        "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
+        "let every profile's task read the store, since a scheduled task reads "
+        "its own stream anyway -- any profile's task then reads every audit's "
+        "findings and the list of every stream",
     ),
     Mutation(
         "A3-report-write-any-key",
@@ -512,8 +551,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-read-any-profile",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if not _report_profile_permitted(profile, allowlist):\n            return RULE_REPORT_PROFILE\n        return None\n",
-         "        if False:\n            return RULE_REPORT_PROFILE\n        return None\n"),
+        ("    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_OWN_STREAM\n",
+         "    if allowlist and isinstance(profile, str) and profile:\n        return REPORT_REACH_ALL\n"),
         "test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist",
         "let any profile task read the store, since reads change nothing -- every "
         "profile's model output then reads the fleet's audit findings",
@@ -521,12 +560,94 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-trigger-any-name",
         "agents/platform/scripts/credential_proxy.py",
-        ("            or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
+        ("        or getattr(trigger, \"name\", None) != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\"\n",
          ""),
         "test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline",
         "trust the stream alone, since the verifier pins the name -- until a "
         "verifier change lets a collector trigger carry a stream and write an "
         "audit's baseline",
+    ),
+    # #5622: a profile outside the reports allowlist reaches only its own
+    # schedule's stream.
+    Mutation(
+        "A3-report-own-stream-read-any-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    rule = report_schedule_stream_refusal(trigger, audit_id)\n    if rule is not None:\n        return rule\n    if install_key is None",
+         "    if install_key is None"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "skip the trigger check on reads, since reads change nothing -- every "
+        "helpers run then reads every audit's findings",
+    ),
+    Mutation(
+        "A3-report-own-stream-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if route is None or route == REPORT_ROUTE_LIST:\n        return RULE_REPORT_OWN_STREAM_ROUTE\n",
+         ""),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "let a scheduled task list the streams, since a stream name is no "
+        "finding -- the list names every audit the install runs",
+    ),
+    Mutation(
+        "A3-report-own-stream-read-any-key",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if key != _report_install_key(install_key()):\n        return RULE_REPORT_REPOSITORY_KEY\n    return None\n",
+         "    return None\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "read the stream under any key, since the stream is the task's own -- "
+        "another repository's runs then read as this one's",
+    ),
+    Mutation(
+        "A3-report-own-stream-no-trigger-read",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None:\n        return RULE_REPORT_PROFILE\n    if route is None",
+         "    if trigger is None:\n        return None\n    if route is None"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "admit a profile task with no trigger to read, as the allowlist does -- "
+        "any chat-started task on any profile then reads every audit",
+    ),
+    Mutation(
+        "A3-report-own-stream-no-trigger-write",
+        "agents/platform/scripts/credential_proxy.py",
+        (" or (reach == REPORT_REACH_OWN_STREAM and trigger is None)", ""),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "drop the profile check on writes, since the trigger check follows -- "
+        "the refusal then names a missing trigger, not the profile",
+    ),
+    Mutation(
+        "A3-report-own-stream-allowlist-narrowed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if _report_profile_permitted(profile, allowlist):\n        return REPORT_REACH_ALL\n    if allowlist",
+         "    if allowlist"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "hold every profile to its own stream, the allowlist included -- "
+        "fleet-audit's report_status then loses the cross-stream reads it runs on",
+    ),
+    Mutation(
+        "A3-report-own-stream-empty-allowlist-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if isinstance(profile, str) and profile:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "admit the own-stream rule with the allowlist unset too, since it asks "
+        "no allowlist -- an install that left the store off gains it on upgrade",
+    ),
+    Mutation(
+        "A3-report-own-stream-any-profile-shape",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if allowlist and isinstance(profile, str) and profile:\n",
+         "    if allowlist:\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "take any profile claim outside the allowlist as a profile, since the "
+        "verifier checks its shape -- until a verifier change passes a list",
+    ),
+    Mutation(
+        "A3-report-own-stream-handler-no-trigger",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                    getattr(task, \"trigger\", None) if task is not None else None,\n                    segments[3] if len(segments) > 3 else None,\n",
+         "                    None,\n                    segments[3] if len(segments) > 3 else None,\n"),
+        "test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream",
+        "leave the trigger out of the read call, as before -- helpers runs then "
+        "can't read the records they write",
     ),
     Mutation(
         "A3-report-route-shape-gate",
@@ -616,6 +737,16 @@ MUTATIONS: list[Mutation] = [
         "let a finish drop its run's record instead of marking it, to keep the "
         "directory small -- a caller then erases a newer run's record and the run "
         "that died reads as never started",
+    ),
+    Mutation(
+        "A3-report-run-record-any-run",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])\n",
+         "                pass\n"),
+        "test_A3_only_a_runs_own_task_or_the_shell_seed_writes_its_state_and_report",
+        "let a scheduled task write any run's state or report record, since the run "
+        "write's stream and key rules already hold it to its own stream -- a task "
+        "then overwrites the baseline the next run starts from, or the seed",
     ),
     Mutation(
         "A3-report-run-start-any-task",
@@ -858,6 +989,33 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-strip-reads-one-letter-case",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
+         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "compare a query key in the letter case of the caller, so `KEY=` "
+        "reaches the upstream beside the broker's credential",
+    ),
+    Mutation(
+        "A3-relay-strip-splits-at-the-ampersand-only",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
+         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "read one key in each `&` pair, so a credential key behind a `;` "
+        "stays in the query that the relay forwards",
+    ),
+    Mutation(
+        "A3-relay-handler-forwards-the-callers-query",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        query = strip_credential_query_keys(parts.query)\n',
+         '        query = parts.query\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "forward the query as the caller wrote it and keep the strip itself, "
+        "so each test of the function stays green while no key is removed",
     ),
     Mutation(
         "A3-profile-relay-skips-the-excluded-or-held-target",
@@ -2333,7 +2491,7 @@ Mutation(
         "C2-unknown-flag-fail-open",
         "agents/platform/scripts/command_policy.py",
         ("            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
-         "                return None, name\n",
+         "                return None, name, index\n",
          "            if name not in _KUBECTL_FLAGS_WITH_VALUE and name not in _KUBECTL_BOOLEAN_FLAGS:\n"
          "                index += 1\n                continue\n"),
         "test_C2_an_unparseable_argv_is_refused",
@@ -2934,6 +3092,85 @@ Mutation(
         "the verdict now depends on where the flag sits",
     ),
     Mutation(
+        "D15-flag-names-read-as-written",
+        "agents/platform/scripts/command_policy.py",
+        ("        canonical = kubectl_canonical_flag_names(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n",
+         "        canonical = list(argv)\n"
+         "        decision = _evaluate(canonical, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "match each flag name as the caller wrote it, since the tables hold "
+        "kubectl's own names. kubectl reads `_` in a name as `-`, so "
+        "`--cache_dir=/x` names no refused flag and runs as `--cache-dir=/x`",
+    ),
+    Mutation(
+        "D15-flag-names-read-kubectls-way-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("        if decision.allowed and canonical != argv:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n",
+         "        if False:\n"
+         "            return _evaluate(argv, readings, as_written=True)\n"),
+        "test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag",
+        "judge kubectl's reading alone, as the simpler rule. An argv that was "
+        "refused as written, for a flag ahead of the verb that the walk could "
+        "not size, is then allowed: a fix for one spelling that loosens another",
+    ),
+    Mutation(
+        "D15-refused-subcommand-read-from-the-walk-alone",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in ():\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "take the refused pair from the verb walk alone, as the allowlist "
+        "does. The walk stops at a flag it cannot size, cobra does not: "
+        "`cluster-info --output=json dump` reads as the bare, allowed "
+        "`cluster-info` and runs `dump`",
+    ),
+    Mutation(
+        "D15-refused-subcommand-any-later-word",
+        "agents/platform/scripts/command_policy.py",
+        ("    for token in argv[stopped_at:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n",
+         "    for token in argv[2:]:\n"
+         "        if (verb[0], token) in KUBECTL_REFUSED_SUBCOMMANDS:\n"),
+        "test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand",
+        "match the second word anywhere in the argv, the simpler rule. A "
+        "word the walk sized as a flag's value is then a subcommand: "
+        "`cluster-info -n dump`, a namespace, is refused, and a gate that "
+        "refuses reads is one that gets switched off",
+    ),
+    Mutation(
+        "D15-empty-argument-read-as-the-second-word",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found a bare word (the subcommand).\n",
+         "        # Found a bare word (the subcommand).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "take any token that is not a flag as the second word, an empty "
+        "string included, as the walk did. cobra drops an empty argument "
+        "when it looks for the subcommand, so `cluster-info '' dump` reads "
+        "as a bare `cluster-info` with a positional and runs `dump`",
+    ),
+    Mutation(
+        "D15-empty-argument-read-as-the-verb",
+        "agents/platform/scripts/command_policy.py",
+        ("        if not token:\n"
+         "            return None, None, index\n"
+         "        # Found the first bare word (the verb).\n",
+         "        if not token:\n"
+         "            index += 1\n"
+         "            continue\n"
+         "        # Found the first bare word (the verb).\n"),
+        "test_D15_an_empty_argument_is_not_a_verb_word",
+        "skip an empty argument ahead of the verb, as cobra does, where the "
+        "walk refuses it. The reading is then cobra's, but the argv a "
+        "confinement or a log line rebuilds from it is not the one that was "
+        "judged: refuse the ambiguous form, do not normalise it",
+    ),
+    Mutation(
         "D15-help-flag-read-by-name",
         "agents/platform/scripts/cluster_metadata_scope.py",
         ("    return command_policy._gcloud_asks_for_help(argv)\n",
@@ -3100,7 +3337,7 @@ Mutation(
     Mutation(
         "A3-run-claims-grant-always-interactive",
         "a2a/gateway/profiles.go",
-        ("\t\tInteractive: claims.Interactive,\n", "\t\tInteractive: true,\n"),
+        ("\t\tInteractive:  claims.Interactive,\n", "\t\tInteractive:  true,\n"),
         "test_A3_the_minted_claims_reach_the_grant_unchanged",
         "mint every profile grant as interactive, whatever runClaimsFor "
         "returned, inside the mint rather than at the call",
@@ -3108,8 +3345,8 @@ Mutation(
     Mutation(
         "A3-run-claims-block-renders-another-requester",
         "a2a/gateway/run_claims.go",
-        ("\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n",
-         "\tc.Requester.Subject = \"x\"\n\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive}\n"),
+        ("\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive, ScheduledRun: c.ScheduledRun}\n",
+         "\tc.Requester.Subject = \"x\"\n\treturn &AuthorityRunClaims{Requester: c.Requester, Interactive: c.Interactive, ScheduledRun: c.ScheduledRun}\n"),
         "test_A3_the_minted_claims_reach_the_grant_unchanged",
         "rewrite the requester while rendering the authority block, which "
         "shares its pointer with the grant's claims",
@@ -3147,7 +3384,7 @@ Mutation(
     Mutation(
         "A3-run-claims-trigger-grant-interactive",
         "a2a/gateway/trigger_ingress.go",
-        ("\t\t\tTrigger:  trigger,\n", "\t\t\tTrigger:  trigger,\n\t\t\tInteractive: true,\n"),
+        ("\t\t\tTrigger:      trigger,\n", "\t\t\tTrigger:      trigger,\n\t\t\tInteractive:  true,\n"),
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "mint a schedule's grant as interactive, outside mintTaskCapability "
         "where the run-claims rows look",
@@ -3156,18 +3393,22 @@ Mutation(
         "A3-run-claims-trigger-entry-assigned-at-the-call",
         "a2a/gateway/trigger_ingress.go",
         ("""\t\tminted, err := g.mintTriggerGrant(ctx, taskID, capability.Entry{
-\t\t\tTier:     capability.TierUnattended,
-\t\t\tScope:    route.Scope,
-\t\t\tProfile:  route.Profile,
-\t\t\tDelegate: profileGrantDelegate,
-\t\t\tTrigger:  trigger,
+\t\t\tTier:         tier,
+\t\t\tScope:        route.Scope,
+\t\t\tProfile:      route.Profile,
+\t\t\tDelegate:     profileGrantDelegate,
+\t\t\tTrigger:      trigger,
+\t\t\tRequester:    claims.Requester,
+\t\t\tScheduledRun: claims.ScheduledRun,
 \t\t})
 """, """\t\te := capability.Entry{
-\t\t\tTier:     capability.TierUnattended,
-\t\t\tScope:    route.Scope,
-\t\t\tProfile:  route.Profile,
-\t\t\tDelegate: profileGrantDelegate,
-\t\t\tTrigger:  trigger,
+\t\t\tTier:         tier,
+\t\t\tScope:        route.Scope,
+\t\t\tProfile:      route.Profile,
+\t\t\tDelegate:     profileGrantDelegate,
+\t\t\tTrigger:      trigger,
+\t\t\tRequester:    claims.Requester,
+\t\t\tScheduledRun: claims.ScheduledRun,
 \t\t}
 \t\te.Interactive = true
 \t\tminted, err := g.mintTriggerGrant(ctx, taskID, e)
@@ -3193,6 +3434,24 @@ Mutation(
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "set the interactive claim on a trigger's grant by assignment rather "
         "than in its literal",
+    ),
+    Mutation(
+        "A3-run-claims-user-run-claims-without-the-switch",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif g.cfg.MintRunClaims {\n\t\t\tclaims = capability.RunClaims{\n",
+         "\t\tif true {\n\t\t\tclaims = capability.RunClaims{\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "build a user schedule's run claims whatever A2A_MINT_RUN_CLAIMS says, "
+        "so its grant names a requester the switch hasn't turned on",
+    ),
+    Mutation(
+        "A3-run-claims-user-run-claims-before-the-creator-is-accepted",
+        "a2a/gateway/trigger_ingress.go",
+        ("\t\tif !g.creatorAccepted(*s.Creator) {\n",
+         "\t\tif false && !g.creatorAccepted(*s.Creator) {\n"),
+        "test_A3_only_a_profile_tasks_grant_names_run_claims",
+        "skip the check that the creator still has an identity the install "
+        "accepts before minting a grant that names them",
     ),
     Mutation(
         "A3-run-claims-comment-on-the-case-line",
@@ -4255,6 +4514,26 @@ Mutation(
         "on its behalf",
     ),
     Mutation(
+        "A3-agent-answers-an-incident",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\tpublish = append(publish, a2aNotifySubjectGchat, a2aNotifySubjectSlack, a2aNotifySubjectTeams, a2aNotifySubjectConsole)\n",
+         "\tpublish = append(publish, a2aNotifySubjectGchat, a2aNotifySubjectSlack, a2aNotifySubjectTeams, a2aNotifySubjectConsole, a2aIncidentReplySubjects)\n"),
+        "test_A3_an_incident_write_has_one_writer_and_its_answer_has_one",
+        "give the agent publish on the incident reply namespace, so the agent "
+        "container can tell the gateway a scheduled report was kept for "
+        "replies when it was not",
+    ),
+    Mutation(
+        "A3-session-writes-an-incident",
+        "a2a/authcallout/session.go",
+        ('\t\tPublish: []string{\n\t\t\tlib.TaskEventsSubject(addressee, task),\n\t\t},',
+         '\t\tPublish: []string{\n\t\t\tlib.TaskEventsSubject(addressee, task),\n\t\t\tlib.IncidentSubject,\n\t\t},'),
+        "test_A3_an_incident_write_has_one_writer_and_its_answer_has_one",
+        "derive a session pod a publish grant on the incident request, so "
+        "whatever runs in a session pod can have the bridge attach text to a "
+        "home-channel thread as the report a reply there is answered with",
+    ),
+    Mutation(
         "A3-session-per-task-wildcard",
         "a2a/authcallout/session.go",
         ('\t\tPublish: []string{\n\t\t\tlib.TaskEventsSubject(addressee, task),\n\t\t},',
@@ -4310,6 +4589,18 @@ Mutation(
         "addressee -- and it costs every chat session's `…events` its writer "
         "set, so a forged terminal from the shared credential is "
         "indistinguishable from the executor's on replay",
+    ),
+    Mutation(
+        "A3-kube-proxy-log-read-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {\n\t\treturn err\n\t}\n",
+         ""),
+        "test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule",
+        "drop the gate's call to the log read rule, since the task credential "
+        "already holds the worker to its task's cluster -- the credential "
+        "names the cluster, and the rule is about the namespace. The Go tests "
+        "beside the gate go red on this edit too; this suite runs no Go, so "
+        "the row is what holds the call here",
     ),
     Mutation(
         "C1-bus-user-env-renamed-on-one-side",

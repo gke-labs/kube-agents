@@ -382,8 +382,8 @@ What the operator renders per profile, as built (amended 10/6):
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
   (`mcp_policy.PROFILE_SERVER_TOOLS`); the version-control routes under the permit rule
-  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist
-  and the builtin-schedule write rule (#5619,
+  below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist,
+  the own-stream rule (#5622) and the builtin-schedule write rule (#5619,
   [`scheduling-on-profiles.md`](scheduling-on-profiles.md) §1 item 4).
   What the exec route, the MCP relay, the audit-report reads and the forge-text
   version-control reads return to this role, and to the session role, has every credential
@@ -485,7 +485,11 @@ What the operator renders per profile, as built (amended 10/6):
     the argv rebuilt from that parse (the command words, then each flag as one
     `--name=value` token, then positionals), and its executor reads the parse for the
     kubeconfig, isolation and `get-credentials`, never parsing the argv again. The shim honours no
-    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. Profile calls hold at most
+    `KUBECONFIG` or `CLOUDSDK_*` override for a task, and says so. The one exception is on a worker
+    routed through kube-proxy, whose stock `kubectl` reads `KUBECONFIG`: there a `get-credentials`
+    files its loopback kubeconfig where `KUBECONFIG` names it, if that path is directly in the
+    kubeconfig directory and isn't a symlink. The file names the cluster the broker chose and
+    carries no credential (#7965). Profile calls hold at most
     `CREDENTIAL_PROXY_PROFILE_SLOTS` (default 4) of the broker's command slots, clamped to the
     background share: profile work is background, which holds at most the admitted count less two,
     so on a pod that admits three or more, interactive work keeps two admissions ([`credential-broker-exec-tier.md`](credential-broker-exec-tier.md) §4.2).

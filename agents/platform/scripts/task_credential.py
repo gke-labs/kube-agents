@@ -4,8 +4,8 @@
 The dispatcher signs one credential per task with the task-signing key, in the
 format ``a2a/taskcred`` defines (``Mint``, ``Verify``). The auth callout verifies
 the ``nats`` audience in Go; this module verifies the ``credential-proxy``
-audience in Python, for the broker, which runs on the agent image's interpreter
-and cannot import the Go package. So this is a second implementation of
+audience in Python, for the broker, which is a Python process and cannot
+import the Go package. So this is a second implementation of
 ``taskcred.Verify``, and the rule for it is parity or stricter, never laxer:
 
   * Every input ``taskcred.Verify`` refuses, this refuses. The golden fixtures
@@ -38,8 +38,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
-# The Ed25519 primitive. The broker's interpreter is the Hermes venv, which
-# carries `cryptography`; requirements-test.txt names it for the test sweep.
+# The Ed25519 primitive. The credential-proxy image installs `cryptography`
+# from deploy/docker/credential-proxy-requirements.in, which names it for this
+# module; requirements-test.txt names it for the test sweep.
 # Imported at module scope on purpose: credential_proxy imports this module
 # only when the profile role is configured (build_authenticator,
 # build_profile_gate and ProfileTaskGate), so a broker
@@ -132,7 +133,7 @@ TRIGGER_ORIGINS = frozenset({TRIGGER_ORIGIN_BUILTIN})
 TRIGGER_SCHEDULE_SOURCE = "schedule"
 # The run claims (#4685, Track 7), taskcred's Requester, Interactive and
 # ScheduledRun: optional, and minted only once the gateway's default-off
-# A2A_MINT_RUN_CLAIMS is set (scheduled_run not yet). requester is the verified
+# A2A_MINT_RUN_CLAIMS is set. requester is the verified
 # human who started the task chain, as a gateway backend token and the sender's
 # install-salted pseudonym (lib.ValidateRequester); interactive is true on a
 # human turn's own root task alone (never on a task below it, which carries the

@@ -81,6 +81,13 @@ domain: fleet-audits
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: toshiowang
 
+# Platform door only. The context this case stores is the hermes-bridge's row
+# (POST /v1/incidents in the platform pod), which only the bridge reads; on the
+# session front door the reply reaches a session pod that never sees it, so the
+# named line could only be picked by chance there. A session-door version would
+# plant through the gateway, as chat-reply-under-planted-report does.
+requires_route: platform
+
 prompt: |-
   [bench:reply-under-pushed-report]
   opening: Say OK and nothing else.

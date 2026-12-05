@@ -1461,6 +1461,9 @@
                   "minimum": 1,
                   "maximum": 10080
                 },
+                "runClaims": {
+                  "type": "boolean"
+                },
                 "sessionResources": {
                   "type": "object",
                   "additionalProperties": false,
@@ -2996,6 +2999,9 @@
               "maxItems": 2,
               "uniqueItems": true,
               "items": { "type": "string", "enum": ["read", "unattended"] }
+            },
+            "delegates": {
+              "type": "boolean"
             },
             "lifecycle": {
               "type": "object",

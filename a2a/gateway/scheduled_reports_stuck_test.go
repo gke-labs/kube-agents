@@ -66,8 +66,8 @@ func TestAPostWhoseOutcomeIsNotRecordedGoesBackAndEndsPostUnknown(t *testing.T) 
 		t.Fatalf("posts = %q, want exactly the one", posts)
 	}
 	rep := readScheduledReport(t, r, "compliance-audit", ref.ID)
-	if rep == nil || rep.Status != scheduledPostUnknown || !rep.PostStartedAt.IsZero() {
-		t.Fatalf("record = %+v, want post_unknown", rep)
+	if rep == nil || rep.Status != scheduledPostUnknown || rep.DeliveryReason != lib.ScheduleReportOutcomeLost || !rep.PostStartedAt.IsZero() {
+		t.Fatalf("record = %+v, want post_unknown, outcome_lost", rep)
 	}
 }
 
@@ -92,8 +92,8 @@ func TestARunWithNoTimeLeftOnATryThatCannotGoBackIsPostFailed(t *testing.T) {
 		t.Fatalf("posted %q with no time left", posts)
 	}
 	rep := readScheduledReport(t, r, "compliance-audit", ref.ID)
-	if rep == nil || rep.Status != scheduledPostFailed || rep.LastError != scheduledNoTimeToPost || !rep.PostStartedAt.IsZero() || rep.Attempts != 0 {
-		t.Fatalf("record = %+v, want post_failed with %q and no attempt", rep, scheduledNoTimeToPost)
+	if rep == nil || rep.Status != scheduledPostFailed || rep.LastError != scheduledNoTimeToPost || rep.DeliveryReason != lib.ScheduleReportNoTime || !rep.PostStartedAt.IsZero() || rep.Attempts != 0 {
+		t.Fatalf("record = %+v, want post_failed with %q, reason %q and no attempt", rep, scheduledNoTimeToPost, lib.ScheduleReportNoTime)
 	}
 	warned := false
 	for _, line := range strings.Split(logs.String(), "\n") {
@@ -155,14 +155,14 @@ func TestAPostingRecordPastTheStaleBoundReadsPostUnknown(t *testing.T) {
 	put("task-00000000000000e5", ScheduledReport{Status: scheduledPosting, PostStartedAt: clock.now().Add(-scheduledStatusStale + time.Second)})
 	put("task-00000000000000e6", ScheduledReport{Status: scheduledPosting})
 
-	for taskID, want := range map[string]string{
-		"task-00000000000000e4": scheduledPostUnknown, // past the bound
-		"task-00000000000000e5": scheduledPosting,     // its outcome may still be on the way
-		"task-00000000000000e6": scheduledPosting,     // no post started
+	for taskID, want := range map[string][2]string{
+		"task-00000000000000e4": {scheduledPostUnknown, lib.ScheduleReportOutcomeLost}, // past the bound
+		"task-00000000000000e5": {scheduledPosting, ""},                                // its outcome may still be on the way
+		"task-00000000000000e6": {scheduledPosting, ""},                                // no post started
 	} {
-		got, err := r.g.scheduledReportStatus(context.Background(), "compliance-audit", taskID)
-		if err != nil || got != want {
-			t.Errorf("%s: status = %q, %v; want %q", taskID, got, err, want)
+		got, reason, err := r.g.scheduledReportStatus(context.Background(), "compliance-audit", taskID)
+		if err != nil || got != want[0] || reason != want[1] {
+			t.Errorf("%s: status = %q, reason %q, %v; want %q, %q", taskID, got, reason, err, want[0], want[1])
 		}
 	}
 	if rep := readScheduledReport(t, r, "compliance-audit", "task-00000000000000e4"); rep == nil || rep.Status != scheduledPosting {

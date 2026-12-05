@@ -1,8 +1,6 @@
 package coreagent_test
 
 import (
-	"encoding/json"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -11,14 +9,15 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona/claudecode"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/coreagent"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/render"
 )
 
 const (
+	// fleetAuditPersonaDir is the fleet-audit persona (fleet_audit_persona_test.go).
 	fleetAuditPersonaDir = "../../../../agents/fleet-audit/persona"
-	clusterPersonaDir    = "../../../../agents/cluster/persona"
+	// clusterPersonaDir is the cluster agent's persona, the example #3656 ships.
+	clusterPersonaDir = "../../../../agents/cluster/persona"
 )
 
 func load(t *testing.T, dir string) *persona.Persona {
@@ -80,8 +79,8 @@ var relay = persona.Relay{
 }
 
 // The cluster persona's MCP server runs as the worker's relay to the broker,
-// the same command, target and environment the Claude Code path gives it,
-// with the include list as its explicit tool allowlist.
+// with the server's address substituted into the relay's args, the relay's
+// environment, and the include list as its explicit tool allowlist.
 func TestAnMCPServerRunsAsTheBrokerRelay(t *testing.T) {
 	p := load(t, clusterPersonaDir)
 	out, err := coreagent.Adapter{}.Render(p, persona.Target{Relay: relay})
@@ -100,26 +99,6 @@ func TestAnMCPServerRunsAsTheBrokerRelay(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("server = %+v\nwant %+v", got, want)
-	}
-	// The same entry the Claude Code adapter puts in --mcp-config.
-	claude, err := claudecode.Adapter{}.Render(p, persona.Target{Relay: relay})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := claude.Args[slices.Index(claude.Args, claudecode.MCPConfigFlag)+1]
-	var parsed struct {
-		MCPServers map[string]struct {
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal([]byte(cfg), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	c := parsed.MCPServers["developer_knowledge"]
-	if c.Command != got.Command || !slices.Equal(c.Args, got.Args) || !maps.Equal(c.Env, got.Env) {
-		t.Errorf("core-agent's server %+v differs from Claude Code's %+v", got, c)
 	}
 }
 

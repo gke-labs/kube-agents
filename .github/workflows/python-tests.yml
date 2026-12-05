@@ -371,7 +371,7 @@ jobs:
       # requirements-test.txt, so the patterns must not depend on which of the
       # two an upstream release uses.
       #
-      # The same six paths are omitted in .coveragerc, so the diff number and
+      # The same five paths are omitted in .coveragerc, so the diff number and
       # the repository total in the comment are computed over one file set --
       # otherwise a PR adding uncovered lines under an excluded path reads
       # 100% on the diff while dragging down a total the floor is blind to.
@@ -392,7 +392,6 @@ jobs:
               "*deploy/docker/patches/verify_*.py" \
               "*deploy/docker/patches/kanban*.py" \
               "*deploy/docker/patches/cron*.py" \
-              "*deploy/docker/patches/channel_directory_threads*.py" \
               "*deploy/docker/patches/slack_code_emphasis*.py" \
               "*examples/*"
 
@@ -447,7 +446,9 @@ jobs:
   # on; `.agent-python-version` is the Python inside the image built from
   # deploy/docker/Dockerfile, which inherits it from the upstream Hermes base,
   # and it is where agents/platform/scripts, deploy/shared and the agent plugins
-  # actually execute. Until the two agree, a suite that passes on one and not
+  # actually execute -- in the agent pod. The credential broker runs the same
+  # scripts in the credential-proxy image, on the python base's interpreter and
+  # its own pinned packages, which neither sweep here uses. Until the two agree, a suite that passes on one and not
   # the other is a bug this job exists to show. It is plain `make test-python`,
   # no coverage: the number comes from the job above, and measuring it twice
   # would say nothing new. Not a required check, so a red here does not hold a
@@ -527,11 +528,13 @@ jobs:
   # unittest discovery `make test-python` uses -- it sat outside every glob and
   # had never once run in CI. Installing bench/ resolves devops-bench from the
   # git SHA pinned in bench/pyproject.toml. The required join above needs this
-  # job, so a red here holds the merge.
+  # job, so a red here holds the merge. Its runs on main took 12-15 minutes in
+  # December 2026, so 15 minutes cancelled it on busy runners (#8111); 25 leaves
+  # room until the bench tests are sharded or made faster.
   bench-tests:
     name: Run Bench Harness Tests
     runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code

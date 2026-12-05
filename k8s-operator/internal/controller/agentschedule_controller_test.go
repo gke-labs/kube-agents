@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -651,6 +652,46 @@ func TestAgentScheduleARateLimitedSlotIsCountedNotRetried(t *testing.T) {
 	s := f.get(t)
 	if s.Status.SkipCounts.RateLimited != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
 		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+}
+
+// A creator the install no longer accepts (#5624) is counted on its own and
+// shown on the Submitted condition, and the slot is dropped, not retried; no
+// other counter moves.
+func TestAgentScheduleACreatorUnauthorizedSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the schedule's creator no longer has an identity this install accepts", ErrScheduleCreatorUnauthorized)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.CreatorUnauthorized != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	if c := s.Status.SkipCounts; c.RateLimited != 0 || c.GatewayUnavailable != 0 || c.MissedWindow != 0 {
+		t.Errorf("another counter moved: %+v", c)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "creator") {
+		t.Errorf("Submitted = %+v, want False naming the creator", cond)
+	}
+}
+
+// A user run refused because the gateway mints no run claims is counted on
+// its own, and the Submitted condition says user schedules need run claims
+// on, so a creator whose schedule never fires can see why. The slot is
+// dropped, not retried.
+func TestAgentScheduleARunClaimsOffSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the gateway mints no run claims", ErrScheduleRunClaimsOff)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.RunClaimsOff != 1 || s.Status.SkipCounts.CreatorUnauthorized != 0 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "user schedules need run claims on") {
+		t.Errorf("Submitted = %+v, want False saying user schedules need run claims on", cond)
 	}
 }
 
@@ -1589,6 +1630,76 @@ func TestAnAdmittedUserScheduleIsNotTierCheckedAndStillFiresNothing(t *testing.T
 	}
 	if len(f.gw.sends) != 0 {
 		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// A run-now on a user schedule that isn't admitted (here deferred) doesn't
+// run: the token is marked handled, so it can't fire later once the schedule
+// is admitted, and a Warning names why. A built-in schedule that isn't
+// accepted keeps its token for when it is.
+func TestAUserSchedulesRunNowIsIgnoredWithAWarningWhileNotAdmitted(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	s := f.get(t)
+	if s.Status.LastHandledRunNow != "tok-1" || s.Status.PendingSlot != nil || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	select {
+	case e := <-rec.Events:
+		if !strings.Contains(e, "Warning") || !strings.Contains(e, agentScheduleEventRunNowIgnored) ||
+			!strings.Contains(e, "tok-1") || !strings.Contains(e, agentScheduleReasonUserDeferred) {
+			t.Fatalf("event = %q, want a RunNowIgnored Warning naming the token and why", e)
+		}
+	default:
+		t.Fatal("no Warning for the ignored run-now")
+	}
+	// Once handled it isn't warned about again.
+	f.at(t, hourAt(0, 50))
+	select {
+	case e := <-rec.Events:
+		t.Fatalf("a second Warning for a handled token: %q", e)
+	default:
+	}
+}
+
+// A user schedule accept() stops on before it reads the origin (here a bad
+// cron) consumes its run-now too: the token can't wait out the fault and fire
+// at its creator's tier once the cron is fixed.
+func TestAUserScheduleStoppedEarlyStillConsumesItsRunNow(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Spec.Schedule = "not a cron"
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	if len(rec.Events) != 1 {
+		t.Fatalf("events = %d, want the RunNowIgnored Warning", len(rec.Events))
+	}
+}
+
+func TestANotAcceptedBuiltInSchedulesRunNowIsLeftForLater(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "not a cron"
+		s.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "tok-1"}
+	})
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "" {
+		t.Fatalf("a not-accepted built-in schedule's token was handled: %+v", s.Status)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("events = %d, want none", len(rec.Events))
 	}
 }
 
