@@ -77,7 +77,10 @@ forward.
 
 Whether a run is in flight comes from the lease `fleet-audit`'s `start` takes, not from a file in
 this directory. `streams` and `runs` report it as `liveness`: `never` (no run stored), `completed`,
-`running`, `died` (started over two hours ago and never finished), or `error`. A stream-level
+`failed` (the newest run stored a failure, not a report), `running`, `died` (started over two hours
+ago and never finished), or `error`. A `failed` run's row has `outcome: "failed"`, null counts and
+`last_good_run`; `findings`, `checks` and `diff` refuse it. That is unknown, not clean: say the run
+failed, and answer from `last_good_run` only if the question allows an older run. A stream-level
 problem (a sibling repository's unreadable store, a bad lease note) comes back under `error` with
 exit 2 even when the listing is complete; report it, do not drop it.
 

@@ -437,7 +437,10 @@ Whether a run is in flight comes from the lease `start` takes — the in-flight 
 `/opt/data/scratch/inflight_<audit-id>.json` — not from a file in the store. `report_status.py`
 reads it with the lease's own TTL (`INFLIGHT_TTL_SECONDS`, copied into `report_status.py` as
 `INFLIGHT_TTL_S` and pinned equal by a test) and reports each stream, across all its repositories,
-as `never` (no lease and no stored run), `completed`, `running`, `died` (a lease older than the TTL
+as `never` (no lease and no stored run), `completed`, `failed` (a stored run whose top-level
+`outcome` is `failed`: a helper that stored a failure instead of a report, whose counts project as
+null; an envelope with no `outcome`, as every fleet-audit run writes, is a report), `running`, `died`
+(a lease older than the TTL
 that never finished), or `error` (a store file that would not parse, a scratch directory or note
 that could not be read, or a repository directory spelled in a case no reader opens). The lease is
 read first, so an unreadable store file does not hide a run that holds, or died on, the stream; the

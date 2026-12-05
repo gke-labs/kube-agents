@@ -147,6 +147,21 @@ LATEST_KEYS = (
 # whole stream is.
 SHADOW_KEY = "shadow"
 
+# A run that stored a failure instead of a report (#5622): a helper script on
+# a profile task writes `{"outcome": "failed", "failure": {...},
+# "last_good_run": ...}` as its `latest` and ring entry when it could not do
+# its job. It is a stored run, so the stream is not `never`, and it is not a
+# report, so it is never `completed` and its counts are unknown, not zero. A
+# good run writes `"outcome": "ok"`, and an envelope with no `outcome` (every
+# fleet-audit writer) is a good run, as it was before the key existed.
+OUTCOME_KEY = "outcome"
+FAILED_OUTCOME = "failed"
+
+
+def run_failed(envelope: object) -> bool:
+    """Whether a stored run, or its projection, is a failure rather than a report."""
+    return isinstance(envelope, dict) and envelope.get(OUTCOME_KEY) == FAILED_OUTCOME
+
 
 def stream_is_shadow(stream: dict) -> bool:
     """Whether a projected stream is a shadow run's: its newest envelope in any repository says so.
@@ -168,6 +183,9 @@ def stream_is_shadow(stream: dict) -> bool:
 _NEVER_PROJECTED = frozenset(
     {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids"}
 )
+# The keys `_project_latest` counts from. A failed run's are dropped before it
+# counts, so its counts read null.
+_COUNTED = frozenset({"document", "new_ids", "resolved_ids", "current_ids"})
 
 
 def reports_root(root: str | None = None) -> str:
@@ -539,7 +557,7 @@ def liveness(
     ttl: float = INFLIGHT_TTL_S,
     error: str | None = None,
 ) -> str:
-    """Which of five states this stream is in.
+    """Which of six states this stream is in.
 
     `running` and `died` are the lease's own rule, not a second opinion: a note
     younger than the TTL holds the stream (the next `start` is refused), an
@@ -550,13 +568,17 @@ def liveness(
     The lease is read before `error`: it is the stream's, so one repository's
     unreadable file must not hide a run holding, or dead on, every repository.
     The error still rides beside it in the projection's `error` key.
+
+    A stored run whose `outcome` is `failed` (`run_failed`) is `failed`: the
+    stream ran, so it is not `never`, and what it stored is a failure, not a
+    report, so it is never `completed`.
     """
     if started is not None:
         return "running" if now_epoch - started < ttl else "died"
     if error:
         return "error"
     if latest is not None:
-        return "completed"
+        return FAILED_OUTCOME if run_failed(latest) else "completed"
     return "never"
 
 
@@ -662,7 +684,10 @@ def project_stream(
         entry = _project_repo(root, audit_id, repo)
         repos[repo] = entry
         error = error or (f"{repo}: {entry['error']}" if entry["error"] else None)
-        any_latest = any_latest or entry["latest"]
+        # One repository's failed run fails the stream: a good run in
+        # another must not make it read `completed`.
+        if any_latest is None or (run_failed(entry["latest"]) and not run_failed(any_latest)):
+            any_latest = entry["latest"] or any_latest
     return {
         "started": _project_started(started, now_epoch),
         "repos": repos,
@@ -944,10 +969,13 @@ def _project_latest(envelope: dict | None) -> dict | None:
     """The last run's envelope minus the heavy keys, plus counts derived from it.
 
     Every count is guarded into null rather than a number, because a malformed
-    envelope must read as "unknown" and not as "zero findings".
+    envelope must read as "unknown" and not as "zero findings". A failed run
+    (`run_failed`) counts nothing, whatever else it carries: it is not a report.
     """
     if envelope is None:
         return None
+    if run_failed(envelope):
+        envelope = {key: value for key, value in envelope.items() if key not in _COUNTED}
     row: dict = {key: envelope.get(key) for key in LATEST_KEYS}
     row.update(
         {

@@ -54,6 +54,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -455,7 +456,30 @@ def _open(args: argparse.Namespace) -> tuple[str, str, str, dict]:
     return root, repo, name, envelope
 
 
+# A failure's stage is a helper's own short name for a step; anything else is
+# left out of the message rather than quoted into an agent's answer.
+_STAGE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")
+
+
+def _refuse_failed(audit_id: str, name: str, envelope: dict) -> None:
+    """Refuse to read findings from a failed run: it stored a failure, not a
+    report, so "no findings document" would understate it and zero would lie."""
+    if not report_status.run_failed(envelope):
+        return
+    failure = envelope.get("failure")
+    stage = failure.get("stage") if isinstance(failure, dict) else None
+    raise QueryError(
+        f"{audit_id}/{name} is a failed run"
+        + (f" (it failed at {stage})" if isinstance(stage, str) and _STAGE_RE.fullmatch(stage) else "")
+        + ": it stored no report. That means unknown, not clean -- say so, and "
+        "answer from last_good_run if the question allows an older run.",
+        outcome=report_status.FAILED_OUTCOME,
+        last_good_run=envelope.get("last_good_run"),
+    )
+
+
 def _findings_of(audit_id: str, name: str, envelope: dict) -> list[dict]:
+    _refuse_failed(audit_id, name, envelope)
     document = envelope.get("document")
     if not isinstance(document, dict):
         raise QueryError(f"{audit_id}/{name} carries no findings document")
@@ -468,6 +492,7 @@ def _findings_of(audit_id: str, name: str, envelope: dict) -> list[dict]:
 
 
 def _scope_clusters(audit_id: str, name: str, envelope: dict) -> list[dict]:
+    _refuse_failed(audit_id, name, envelope)
     document = envelope.get("document")
     if not isinstance(document, dict):
         raise QueryError(f"{audit_id}/{name} carries no findings document")
@@ -567,6 +592,11 @@ def _stream_row(audit_id: str, stream: dict, repo: str | None, entry: dict) -> d
         "audit_id": audit_id,
         "repo": repo,
         "liveness": stream.get("liveness"),
+        # "failed" when this repository's newest run stored a failure, not a
+        # report: its counts below are then null, never zero. "ok" or null
+        # (every fleet-audit run) is a report.
+        "outcome": latest.get(report_status.OUTCOME_KEY),
+        "last_good_run": latest.get("last_good_run"),
         "finished_at": latest.get("finished_at"),
         "status": latest.get("status"),
         "findings": latest.get("findings"),
