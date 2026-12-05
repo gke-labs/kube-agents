@@ -349,8 +349,17 @@ func TestSubscribeDurable_ABindOnAReplacedConnectionIsRetried(t *testing.T) {
 // never closes the connection: each attempt fails on jetstream's own API
 // timeout while nats.go reconnects. Those attempts do not count against the
 // window either, because the connection is not connected.
+//
+// The window is longer than one attempt can last (the 5s API timeout plus
+// the bind backoff), and the outage longer than the window plus one attempt.
+// The reconnect is the library's jittered backoff, up to 5s after the server
+// returns, so it can land just before an attempt that began during the
+// outage times out: that attempt then fails while connected, and counts
+// against the window. A window shorter than one attempt made that a flake
+// (#8150). An outage that counted would still end the wait at the second
+// attempt's timeout (about 10s), inside the 12s outage.
 func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *testing.T) {
-	shortenStreamWait(t, 50*time.Millisecond, time.Hour, time.Hour)
+	shortenStreamWait(t, 8*time.Second, time.Hour, time.Hour)
 	fixBindBackoff(50 * time.Millisecond)
 	dir := t.TempDir()
 	s1 := runJetStreamServer(t, -1, dir, nil)
@@ -358,8 +367,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.ReconnectWait(50*time.Millisecond)))
+	c, err := Connect(ctx, clientURL(s1), WithName("relay"), WithLogger(slog.New(capture)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -383,9 +391,10 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
-	// Past one jetstream API timeout (5s), so at least one attempt fails on
-	// it while the connection reconnects.
-	time.Sleep(7 * time.Second)
+	// Past two jetstream API timeouts (5s each) and the window, so attempts
+	// fail on it while the connection reconnects, and the wait would have
+	// ended had they counted.
+	time.Sleep(12 * time.Second)
 	select {
 	case err := <-bound:
 		t.Fatalf("the wait returned during the outage: %v", err)
