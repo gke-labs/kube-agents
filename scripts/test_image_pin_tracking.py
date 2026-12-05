@@ -313,6 +313,16 @@ class ActionTest(TrackingCase):
         # The area of the script is a row of the real table, with one login.
         self.assertRegex(tracking.area_owner(REPO_ROOT) or "", tracking.LOGIN_RE)
 
+    def test_an_area_with_no_owner_yet_gives_no_assignee(self):
+        # docs/ownership.md writes `unowned` in the Primary cell of such an area, and the word has the form of a login.
+        table = self.root / "docs" / "ownership.md"
+        table.write_text(OWNERSHIP.replace("octo-owner", "unowned"), encoding="utf-8")
+        self.assertIsNone(tracking.area_owner(self.root))
+        code, out, _ = self.run_tracking(self.data(self.alpha))
+        self.assertEqual(code, 0)
+        self.assertIn("open     the tracking issue (1 due, 0 not checked, assignee none)", out)
+        self.assertEqual(self.github.issues[0]["assignees"], [])
+
 
 class GuardTest(TrackingCase):
     def test_a_dry_run_prints_the_action_and_the_text_and_sends_only_reads(self):

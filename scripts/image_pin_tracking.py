@@ -88,6 +88,8 @@ OWNERSHIP_FILE = ("docs", "ownership.md")
 OWNERSHIP_AREA = "Container images and runtime assets"
 OWNERSHIP_AREA_CELL = 1
 OWNERSHIP_PRIMARY_CELL = 3
+# What docs/ownership.md writes in the Primary cell of an area that has no owner yet. It has the form of a login.
+OWNERSHIP_NO_OWNER = "unowned"
 TABLE_CELL_SEPARATOR = "|"
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 
@@ -413,7 +415,7 @@ def render_body(repo, max_age_days, due, not_checked, now):
 
 
 def area_owner(root):
-    """The primary owner of the image area in docs/ownership.md. None if the row has no one login."""
+    """The primary owner of the image area in docs/ownership.md. None if the row has no one login or no owner yet."""
     table = root.joinpath(*OWNERSHIP_FILE)
     if not table.is_file():
         return None
@@ -421,7 +423,7 @@ def area_owner(root):
         cells = [cell.strip() for cell in line.split(TABLE_CELL_SEPARATOR)]
         if len(cells) > OWNERSHIP_PRIMARY_CELL and cells[OWNERSHIP_AREA_CELL] == OWNERSHIP_AREA:
             primary = cells[OWNERSHIP_PRIMARY_CELL]
-            return primary if LOGIN_RE.fullmatch(primary) else None
+            return primary if primary != OWNERSHIP_NO_OWNER and LOGIN_RE.fullmatch(primary) else None
     return None
 
 
