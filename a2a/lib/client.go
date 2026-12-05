@@ -319,9 +319,10 @@ func WithAgreementPolicy(p AgreementPolicy) ClientOption {
 	return func(o *clientOptions) { o.agreement = p }
 }
 
-// WithNATSOptions appends raw nats.go options. Connection callbacks and the
-// reconnect delay are owned by the library and cannot be overridden: an
-// option that sets nats.go's ReconnectWait or ReconnectJitter is refused at
+// WithNATSOptions appends raw nats.go options. Connection callbacks are owned
+// by the library and cannot be overridden. The reconnect delay is the
+// library's too (NR-6): an option that sets nats.go's ReconnectWait or
+// ReconnectJitter, which that delay would silently override, is refused at
 // Connect (refuseReconnectTiming).
 func WithNATSOptions(opts ...nats.Option) ClientOption {
 	return func(o *clientOptions) { o.natsOpts = append(o.natsOpts, opts...) }

@@ -242,7 +242,8 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	capture := &logCapture{}
 	ctx := testCtx(t)
-	// MaxReconnects(1) with a short wait forces the terminal path quickly.
+	// MaxReconnects(1) forces the terminal path quickly: the library's first
+	// reconnect delay is under 200ms.
 	c, err := Connect(ctx, url, WithName("terminal"), WithLogger(slog.New(capture)),
 		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
