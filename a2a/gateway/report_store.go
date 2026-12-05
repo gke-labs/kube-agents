@@ -43,6 +43,10 @@ const (
 	// the install's publish key for the a2a-reports role alone. Every real
 	// key holds %2F; this one doesn't, so it can't name a repository.
 	reportStorePublishKey = "publish"
+	// reportStoreRoute and reportStoreLatest bracket the broker's read of a
+	// stream's newest report: <base>/v1/audit-reports/<audit id>/<key>/latest.
+	reportStoreRoute  = "/v1/audit-reports/"
+	reportStoreLatest = "/latest"
 	// reportStoreTimeout bounds the read, out of the post's own budget.
 	reportStoreTimeout = 3 * time.Second
 	// reportStoreBodyMax is the store listener's own envelope cap.
@@ -123,7 +127,7 @@ func (s brokerReportStore) latest(ctx context.Context, auditID string) (*reportE
 	if err != nil {
 		return nil, err
 	}
-	u := s.base + "/v1/audit-reports/" + url.PathEscape(auditID) + "/" + reportStorePublishKey + "/latest"
+	u := s.base + reportStoreRoute + url.PathEscape(auditID) + "/" + reportStorePublishKey + reportStoreLatest
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err

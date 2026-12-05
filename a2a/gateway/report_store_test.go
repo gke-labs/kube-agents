@@ -137,8 +137,10 @@ func TestAStoredReportThatIsNotTheRunsFallsBackToItsResult(t *testing.T) {
 	cases := map[string]func(id string) (*reportEnvelope, error){
 		"none stored":           func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing },
 		"the store unreachable": func(string) (*reportEnvelope, error) { return nil, errors.New("dial tcp: connection refused") },
-		"another audit's report": func(string) (*reportEnvelope, error) {
-			return storedEnvelope(t, "cost-audit", now, storedReportJSON), nil
+		// This run's stamp on another audit's body: only the audit id check
+		// refuses it.
+		"another audit's report": func(id string) (*reportEnvelope, error) {
+			return stampedEnvelope(t, reportStoreWriterSchedule+id+":"+goodRunTask, "cost-audit", now, storedReportJSON), nil
 		},
 		"an earlier run's": func(id string) (*reportEnvelope, error) {
 			return stampedEnvelope(t, reportStoreWriterSchedule+id+":task-0123456789abcdef", id, now.Add(-24*time.Hour), storedReportJSON), nil
