@@ -869,6 +869,31 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 	}
 }
 
+// A profile worker has no fleet_scope tool and mounts no scope file, so every collector command a
+// built-in prompt gives it names the projects itself (--scope-projects): a collector handed no
+// scope flags on a worker whose pod says the install declares a scope refuses to run. The drift
+// vote reads only its children's records and sweeps nothing, so it takes none.
+func TestEveryBuiltinCollectorCommandNamesItsProjects(t *testing.T) {
+	command := regexp.MustCompile("`python3 (/opt/kube-agents/scripts/fleet-audit/[a-z_]+\\.py)([^`]*)`")
+	for name, prompt := range map[string]string{"drift": fleetDriftCanaryPrompt, "retrospective": upgradeRetroCanaryPrompt} {
+		if strings.Contains(prompt, "fleet_scope") || strings.Contains(prompt, "collector_args") {
+			t.Errorf("the %s canary's prompt names the fleet_scope tool, which a profile worker doesn't have", name)
+		}
+		found := command.FindAllStringSubmatch(prompt, -1)
+		if len(found) == 0 {
+			t.Errorf("the %s canary's prompt gives no collector command", name)
+		}
+		for _, m := range found {
+			if strings.Contains(m[2], "--vote-records") {
+				continue
+			}
+			if !strings.Contains(m[2], "--scope-projects ") {
+				t.Errorf("the %s canary's command %q names no --scope-projects", name, m[0])
+			}
+		}
+	}
+}
+
 // An operator role that can't read AgentProfiles renders no built-in and fails nothing.
 func TestABuiltinIsNotRenderedWhenProfilesAreUnreadable(t *testing.T) {
 	agent := builtinTestAgent()

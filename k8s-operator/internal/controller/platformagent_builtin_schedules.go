@@ -126,12 +126,12 @@ const (
 	upgradeRetroCanarySchedule = "0 18 * * 0"
 	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
 	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
-		"First run `python3 " + upgradeRetroCollector + " --full <the fleet_scope tool's collector_args> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
+		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
 		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE.\n\n" +
 		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
 		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
 		"When every result is in, write each child's result text to its own file, then run " +
-		"`python3 " + upgradeRetroCollector + " --full <the same collector_args> --merge-reviews <project>/<location>/<cluster>=<that child's file> ... --manifest-file <path>`, one pair for each cluster you delegated, a child with no result naming an empty file. " +
+		"`python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's file> ... --manifest-file <path>`, one pair for each cluster you delegated, a child with no result naming an empty file. " +
 		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
 		"and finish with `--manifest-file` naming it."
 )
