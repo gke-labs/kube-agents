@@ -115,7 +115,7 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `nats-box` | `docker.io/natsio/nats-box` | `0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `k8s` | `docker.io/alpine/k8s` | `1.36.6` | — | The chart's pre-delete cleanup hook Job. |
+| `k8s` | `docker.io/alpine/k8s` | `1.36.7` | — | The chart's pre-delete cleanup hook Job. |
 | `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
 | `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
 | `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
@@ -253,6 +253,10 @@ The agent images do not build on that image's layers. The build copies its files
 
 The copy also leaves out python-telegram-bot, the LGPL-licensed library behind Hermes' Telegram adapter, from the Python environment and from the package cache beside it. The build removes the library from the list of packages Hermes installs on demand, so configuring Telegram on these images does not fetch it: the Telegram platform reports a missing dependency and stays off. A mirror of the Hermes image carries this package too.
 
+Before the copy, the build upgrades every Debian package in the Hermes files to one pinned day of the Debian archive (`DEBIAN_SNAPSHOT` in the Dockerfile), read from `snapshot.debian.org`. Move that date forward in the Dockerfile to take newer Debian security fixes. A build that cannot reach that host passes a mirror of it with `--build-arg DEBIAN_SNAPSHOT_URL=<root>`, where the root holds the `debian` and `debian-security` archives by day. The same step removes what Hermes installs and these images do not run: `ffmpeg`, the C and C++ compilers with their headers, the Docker CLI, and the headless Chromium with the fonts and X11 libraries it loads.
+
+Three things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler.
+
 The `ARG` has no default, so every build path has to pass it — the image-build workflows, `make docker-build-agents` and `make docker-build-credential-proxy`, and `dev_rebuild_agent.sh` all read it from `tags.env`. A build that omits it fails rather than falling back to `latest`.
 
 Bumping Hermes means editing `tags.env` and rebuilding both agent images: the pin is a build-time base, so nothing changes in a cluster until `platform-agent` and `credential-proxy` are rebuilt and rolled out.
@@ -382,7 +386,8 @@ layout does not preserve the original paths:
 make docker-build-agents \
   HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
   GOLANG_IMAGE=registry.example.com/mirror/golang \
-  ENVOY_IMAGE=registry.example.com/mirror/envoy
+  ENVOY_IMAGE=registry.example.com/mirror/envoy \
+  DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot
 ```
 
 Unset args keep their upstream defaults, so an ordinary build is unchanged. Mirror the base

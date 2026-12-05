@@ -633,6 +633,9 @@ type probeChild struct {
 	Result        string `json:"result,omitempty"`
 	Reason        string `json:"reason,omitempty"`
 	Question      string `json:"question,omitempty"`
+	// TerminalSource is whose word a final child's end is, "executor" or
+	// "supervisor" (ChildState.TerminalSource); absent until it is final.
+	TerminalSource string `json:"terminalSource,omitempty"`
 }
 
 // injectSubmission is one accepted POST, kept by its backend message id so
@@ -2302,14 +2305,15 @@ func (a *InjectAdapter) runProbe(ctx context.Context, key, taskID string, chainU
 		kids := make([]probeChild, 0, len(state.Children))
 		for _, c := range state.Children {
 			kids = append(kids, probeChild{
-				TaskID:        c.TaskID,
-				Addressee:     c.Addressee,
-				ExecutorState: string(c.State),
-				Final:         c.Final,
-				Unread:        c.Unread,
-				Result:        truncateRunes(c.Result, injectMaxEntryBytes),
-				Reason:        truncateRunes(c.Reason, injectMaxEntryBytes),
-				Question:      truncateRunes(c.Question, injectMaxEntryBytes),
+				TaskID:         c.TaskID,
+				Addressee:      c.Addressee,
+				ExecutorState:  string(c.State),
+				Final:          c.Final,
+				Unread:         c.Unread,
+				Result:         truncateRunes(c.Result, injectMaxEntryBytes),
+				Reason:         truncateRunes(c.Reason, injectMaxEntryBytes),
+				Question:       truncateRunes(c.Question, injectMaxEntryBytes),
+				TerminalSource: string(c.TerminalSource),
 			})
 		}
 		report.Children = &kids
