@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -694,6 +695,63 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(lines), lines)
         self.assertTrue(lines[0].endswith(f"resource=projects/{TARGET.project}"), lines)
+
+    def test_a_refusal_for_a_profile_caller_leaves_one_blocked_audit_record(self):
+        # The audit record of a refusal is on its warning line: the verdict
+        # `blocked` and the rule of the answer. A refused read writes no other
+        # verdict between `started` and its answer.
+        self.widen()
+        profile_line = credential_proxy.API_RELAY_PROFILE_REFUSED_LOG.split("%", 1)[0]
+        log_rule_line = credential_proxy.API_RELAY_BLOCKED_LOG.split("%", 1)[0]
+        for name, read, rule, line in (
+            (
+                "a GET for another project",
+                lambda: self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT),
+                task_confinement.RULE_TASK_TARGET,
+                profile_line,
+            ),
+            (
+                "an entry outside the profile set",
+                lambda: self.request("GET", GKE_HOST, gke_paths(TARGET.project)[api_policy.GKE_CLUSTER_LIST_RULE]),
+                credential_proxy.RULE_PROFILE_API_RELAY_ENTRY,
+                profile_line,
+            ),
+            (
+                "a Logging read for another project",
+                lambda: self.logging_read(project=OTHER_PROJECT),
+                task_confinement.RULE_TASK_TARGET,
+                profile_line,
+            ),
+            # The body step's refusal for the log rule writes the policy's refusal line.
+            (
+                "a Logging filter that can't take the clause of the log rule",
+                lambda: self.logging_read(filter_text="(severity>=ERROR"),
+                task_confinement.RULE_PROFILE_LOG_READ,
+                log_rule_line,
+            ),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    answer = read()
+                self.assert_refused(answer, rule)
+                messages = [record.getMessage() for record in logs.records]
+                refusals = [record for record in logs.records if record.getMessage().startswith(line)]
+                self.assertEqual(1, len(refusals), messages)
+                self.assertEqual(logging.WARNING, refusals[0].levelno)
+                self.assertTrue(refusals[0].getMessage().endswith(f"rule={rule}"), messages)
+                audit = getattr(refusals[0], credential_proxy.AUDIT_EXTRA_KEY, {})
+                self.assertEqual(credential_proxy.AUDIT_STATUS_BLOCKED, audit.get("status"), audit)
+                self.assertEqual(rule, audit.get("rule"), audit)
+                self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit.get("tool"), audit)
+                self.assertEqual(
+                    [credential_proxy.AUDIT_STATUS_STARTED, credential_proxy.AUDIT_STATUS_BLOCKED],
+                    [
+                        getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"]
+                        for record in logs.records
+                        if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+                    ],
+                    messages,
+                )
 
     def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
         # The exec tier serves the relay too (credential_proxy.exec_pod_serves).

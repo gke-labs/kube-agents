@@ -3457,6 +3457,12 @@ not kept. The read runs on the pull loop, so a sender's first message holds the 
 as long as the read takes. Microsoft's schema gives the member record a `tenantId`; no captured
 record of a shared channel's external member has confirmed it yet.
 
+With `backend: hermes`, the Planning Agent's adapter makes the same check on each message
+(`_sender_tenant_refused` in `agents/platform/scripts/teams_relay_patch.py`): the same read, the
+same answers kept for the same time, the same notice text. It reads no presses, so it has none
+to pass by, and it posts the notice on its event loop, as it posts its allowlist refusal, with a
+5-second timeout on the post's request. The broker admits the read from either consumer's role.
+
 `OpenDirect` opens the personal chat between the bot and
 one person through Bot Framework's Create Conversation, which the passthrough admits in one
 shape: a `POST` to `v3/conversations` that names one member, a person by their Microsoft Entra

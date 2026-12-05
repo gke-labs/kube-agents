@@ -4204,7 +4204,7 @@ def _slack_report(posts: list[dict[str, Any]]) -> str:
     ack, cards = slack.split_thread(posts)
     sections = [
         (_QUESTION_SECTION if slack.has_buttons(p) else _RESULT_SECTION).format(
-            tid=slack.post_id(p), text=p.get("text", "")
+            tid=slack.post_id(p), text=slack.card_post_text(p)
         )
         for p in cards
     ]
