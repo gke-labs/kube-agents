@@ -69,6 +69,7 @@ _FULL_INTEGRATIONS_AND_MONITORING = [
     *_BOTH_PROFILES,
     "--set", "profiles.fleetAudit.enabled=true",
     "--set", "profiles.helpers.enabled=true",
+    "--set", "profiles.helpersCluster.enabled=true",
     *_HINDSIGHT,
     "--set", "plugins.pubsubPlatform.enabled=true",
     "--set", "plugins.stockoutInvestigator.enabled=true",
