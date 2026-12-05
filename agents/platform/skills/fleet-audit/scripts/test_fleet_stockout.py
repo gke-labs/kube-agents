@@ -1739,8 +1739,7 @@ MIXED_SHARE = project_map(OUT_OF_SCOPE_CONSUMER, IN_SCOPE_CONSUMER)
 
 class SharedReservationReferenceTest(unittest.TestCase):
     """The owner-qualified reference that follows the idle count of a shared
-    reservation's excerpt, which §3.10 names in a consumer project's recommendation
-    (#7886)."""
+    reservation's excerpt, which a consumer project's node pool uses (#7886)."""
 
     OWNER = "owner-project"
 

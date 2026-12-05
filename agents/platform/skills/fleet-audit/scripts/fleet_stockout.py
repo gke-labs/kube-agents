@@ -880,8 +880,8 @@ SHARED_WITH_ORGANIZATION = (
 # by its bare name: GKE's node pool takes
 # `--reservation=projects/<owner>/reservations/<name>` and a ComputeClass's
 # `reservations.specific[]` entry takes `name` plus `project` ("To use a shared
-# reservation from a different project, this field is required"), so §3.10
-# names it in the recommendation by this reference.
+# reservation from a different project, this field is required"), so the
+# excerpt names it by this reference.
 SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (

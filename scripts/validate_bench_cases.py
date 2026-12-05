@@ -722,7 +722,7 @@ FIXTURE_NOT_READY = {
         "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
         "short-lived reservation, as the case header says"
     ),
-    # The same plant, graded on the recommendation naming the owner project (#7886).
+    # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
     "stockout-shared-reservation-owner-reference": (
         "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
         "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
