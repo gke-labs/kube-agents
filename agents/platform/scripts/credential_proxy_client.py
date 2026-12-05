@@ -809,7 +809,8 @@ def _targetless_nats(token: str) -> dict | None:
 
 
 def _repo_read_path(path: str) -> bool:
-    path = urllib.parse.urlsplit(path).path
+    # The raw path, matched whole as the broker matches it: a query string or
+    # an underscore spelling is no repository-read route there either.
     return path.startswith(VCS_ROUTE) and path[len(VCS_ROUTE):] in REPO_READ_VCS_VERBS
 
 

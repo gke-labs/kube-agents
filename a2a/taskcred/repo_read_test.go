@@ -71,8 +71,8 @@ func TestARepoReadCredentialCarryingAWritePermitIsRefused(t *testing.T) {
 	for _, p := range []Permit{PermitVCSProposalCreate, PermitVCSUnattendedWrite} {
 		c := repoReadClaims(now)
 		c.Permits = []Permit{p}
-		if _, err := Mint(kp, c); err == nil {
-			t.Errorf("Mint accepted repo_read with %s", p)
+		if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "repository-read task credential carries a permit") {
+			t.Errorf("Mint of repo_read with %s: %v, want it refused for the permit", p, err)
 		}
 		tok := repoReadMint(t, kp, now, map[string]any{"repo_read": true, "permits": []string{string(p)}})
 		if _, err := Verify(tok, []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err == nil || !strings.Contains(err.Error(), "carries a permit") {
@@ -90,8 +90,8 @@ func TestARepoReadClaimIsForTheCredentialProxyAlone(t *testing.T) {
 		t.Fatalf("Mint on a nats credential: %v", err)
 	}
 	tok := handMint(t, kp, now, func(gc *jwt.GenericClaims) { gc.Data["repo_read"] = true })
-	if _, err := Verify(tok, []string{pub}, AudienceNATS, now, testLifetime, testSkew); err == nil {
-		t.Fatal("Verify accepted repo_read on a nats credential")
+	if _, err := Verify(tok, []string{pub}, AudienceNATS, now, testLifetime, testSkew); err == nil || !strings.Contains(err.Error(), "may not carry repo_read") {
+		t.Fatalf("Verify of repo_read on a nats credential: %v, want it refused for the claim", err)
 	}
 }
 
@@ -110,8 +110,8 @@ func TestMintRefusesABadRepoRead(t *testing.T) {
 	} {
 		c := repoReadClaims(now)
 		edit(&c)
-		if _, err := Mint(kp, c); err == nil {
-			t.Errorf("%s: Mint accepted it", name)
+		if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "repository-read task credential") {
+			t.Errorf("%s: Mint err = %v, want it refused as a repository-read shape", name, err)
 		}
 	}
 }

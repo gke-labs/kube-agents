@@ -1805,6 +1805,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", "/v1/vcs/publish",
             "/v1/vcs/proposal-create", "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits",
             "/v1/vcs/capabilities", "/v1/vcs/", "/v1/vcs/clone/x", "/v1/vcsclone", "/",
+            "/v1/vcs/clone?x=1", "/v1/vcs/issue_list",
         ):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
