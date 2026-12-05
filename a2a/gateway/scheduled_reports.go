@@ -265,6 +265,25 @@ func (g *Gateway) homeReporter() (homeReporter, string) {
 	return nil, ""
 }
 
+// homeReporterFor is the route serving platform and its home channel, or
+// nil when no route serves it or it has no home channel. A thread delivery
+// names its platform, so it posts through that platform's route whatever
+// route a plain report would take first (homeReporter).
+func (g *Gateway) homeReporterFor(platform string) (homeReporter, string) {
+	g.homeReportersMu.Lock()
+	reporters := append([]homeReporter(nil), g.homeReporters...)
+	g.homeReportersMu.Unlock()
+	for _, r := range reporters {
+		if r.Backend() != platform {
+			continue
+		}
+		if home := r.homeChannel(); home != "" {
+			return r, home
+		}
+	}
+	return nil, ""
+}
+
 // terminalTry is what relayTerminal knows of the delivery that brought the
 // terminal: whether it can be handed back for a later try (only one off the
 // relay durable, whose server counts its deliveries; not one requeued in
@@ -350,7 +369,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	var reporter homeReporter
 	var home string
 	if report.Status == scheduledPosting {
-		if reporter, home = g.homeReporter(); reporter == nil {
+		if d.Mode == lib.ScheduleDeliveryThread {
+			reporter, home = g.homeReporterFor(d.Platform)
+		} else {
+			reporter, home = g.homeReporter()
+		}
+		if reporter == nil {
 			report.Status = scheduledStoredNoHome
 		}
 	}

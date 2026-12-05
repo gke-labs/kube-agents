@@ -356,3 +356,37 @@ func TestAThreadDeliveryWhosePostFailsKeepsNoIncident(t *testing.T) {
 		t.Fatal("an incident was kept for a failed post")
 	}
 }
+
+// gchatHomeReporter is a threadedReporter on Google Chat, with its own home.
+type gchatHomeReporter struct{ threadedReporter }
+
+func (g *gchatHomeReporter) Backend() string     { return lib.NotifyPlatformGchat }
+func (g *gchatHomeReporter) homeChannel() string { return "spaces/LEARNED" }
+
+// TestAThreadDeliveryTakesItsOwnPlatformsRoute: with a Google Chat route
+// ahead of Slack in the gateway's order (a learned space, say), a Slack
+// thread delivery is taken at ingress and posted through the Slack route,
+// not refused or failed for the first route's platform.
+func TestAThreadDeliveryTakesItsOwnPlatformsRoute(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerThreadSources = []string{"schedule"} })
+	gchat, slack := &gchatHomeReporter{}, &threadedReporter{}
+	tr.g.setHomeReporters(gchat, slack)
+	recordAlertThread(t, tr.g, threadedHomeID, alertThreadTS)
+	if reply := tr.submit(t, "schedule", threadSubmit(nil)); reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("reply = %+v, want a task", reply)
+	}
+	const taskID = "task-00000000000000f9"
+	rec, ref, s := threadRun(taskID, threadDelivery())
+	if tr.g.deliverScheduledReport(context.Background(), rec, ref, taskID, s, "Triage.", terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatal("handed back")
+	}
+	if got := readScheduledReport(t, tr.rig, threadDelivJob, taskID); got == nil || got.Status != scheduledPosted || got.Platform != lib.NotifyPlatformSlack {
+		t.Fatalf("record = %+v, want posted on slack", got)
+	}
+	if posts := slack.all(); len(posts) != 1 || posts[0].thread != alertThreadTS {
+		t.Fatalf("slack posts = %+v, want one in the alert's thread", posts)
+	}
+	if posts := gchat.all(); len(posts) != 0 {
+		t.Fatalf("google chat posts = %+v, want none", posts)
+	}
+}

@@ -148,12 +148,9 @@ func (g *Gateway) threadDeliveryRefusal(ctx context.Context, source string, d li
 	if !slices.Contains(g.cfg.TriggerThreadSources, source) {
 		return lib.TriggerRefusedInvalid, fmt.Sprintf("trigger source %q may not name a thread delivery", source)
 	}
-	reporter, home := g.homeReporter()
-	if reporter == nil {
-		return lib.TriggerRefusedInvalid, "a thread delivery needs a home channel, and the install has none"
-	}
-	if reporter.Backend() != d.Platform {
-		return lib.TriggerRefusedInvalid, fmt.Sprintf("thread delivery platform %q is not the home channel's %q", d.Platform, reporter.Backend())
+	_, home := g.homeReporterFor(d.Platform)
+	if home == "" {
+		return lib.TriggerRefusedInvalid, fmt.Sprintf("a thread delivery needs a home channel on %q, and the install has none there", d.Platform)
 	}
 	if d.ChatID != home {
 		return lib.TriggerRefusedInvalid, "thread delivery chat is not the home channel"

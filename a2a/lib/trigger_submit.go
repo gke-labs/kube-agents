@@ -74,7 +74,9 @@ func ParseTriggerSubmitSubject(subject string) (string, error) {
 // section 4): the AgentSchedule's spec.delivery, carried on the submission
 // and recorded on the task's session record for the relay (Track 3).
 type ScheduleDelivery struct {
-	// Mode is chat (the install's home channel) or local (kept, not posted).
+	// Mode is chat (the install's home channel), local (kept, not posted),
+	// or thread (into a home-channel thread the gateway opened, named by
+	// Platform, ChatID and ThreadID).
 	Mode string `json:"mode"`
 	// SilentWhenClean posts nothing for a run that found nothing.
 	SilentWhenClean bool `json:"silentWhenClean,omitempty"`
