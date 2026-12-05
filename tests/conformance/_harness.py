@@ -314,7 +314,6 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/agentprofile_pool.go",
         (
             "RuntimeClassName: shellSandboxRuntimeClassName(agent)",
-            "{Name: envScopeDeclared, Value: profileWorkerScopeDeclared}",
         ),
     ),
     "a2a_session_runtime_operator": Source(
