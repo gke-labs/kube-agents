@@ -431,10 +431,10 @@ _AGENT_CONTAINER = "platform-agent"
 
 # The interpreter the relay runs inside _PROXY_CONTAINER. Named here rather than
 # inherited from TunnelConfig's default, whose help text describes it as the
-# dashboard's: this is a real coupling to the image, and it holds because the
-# credential-proxy stage derives from proxy-tools -> agent-base
-# (deploy/docker/Dockerfile) and start-services.sh launches credential_proxy.py
-# with this same path.
+# dashboard's: this is a real coupling to the image. The credential-proxy image
+# was once built on the Hermes image and this was its interpreter; it is built on
+# the python base now, and its proxy-tools stage (deploy/docker/Dockerfile) keeps
+# this path as a symlink to the interpreter so a run against either image works.
 _PROXY_PYTHON = "/opt/hermes/.venv/bin/python3"
 
 # The credential-proxy / agent-api-auth sidecar's authenticated listener, and

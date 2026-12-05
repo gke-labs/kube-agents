@@ -556,6 +556,49 @@ class ListScopeClustersTest(unittest.TestCase):
         self.assertEqual(by["member-b"].at, "2026-11-09T08:00:00Z")
         self.assertNotIn("ghost-proj", by)
 
+    def test_an_explicit_only_scopes_answer_does_not_depend_on_the_document(self):
+        # #7106: the publisher now runs for a scope of explicit projects alone,
+        # or no scope block, so those installs gain a document. Their projects
+        # and statuses (the management project and the explicit projects to
+        # list live) and the excluded clusters must be the ones they get with
+        # none. The `note` may differ: a current document clears the "cannot
+        # be read" note, which nothing acts on without an unread row.
+        for name, render in (
+            ("explicit projects only", {"present": True, "projects": ["explicit-a", "explicit-b"],
+                                        "exclude": {"projects": ["explicit-b"],
+                                                    "clusters": [{"projectId": "explicit-a", "location": "l", "clusterName": "gone"}]}}),
+            ("no scope block", {"present": False}),
+        ):
+            def answer(document):
+                self._render(render)
+                if document is None:
+                    os.environ[fst.RESOLVED_SCOPE_FILE_ENV] = str(self.home / "absent-resolved-scope.json")
+                else:
+                    if isinstance(document, dict) and document.get("memberHash") == "sha256:x":
+                        import scope_publisher
+                        document = {**document, "memberHash": scope_publisher.member_hash(render)}
+                    self._resolved_file(document)
+                got = fst.list_scope_clusters(self.home, management_project="mgmt")
+                return ([(e.project, e.status, e.clusters) for e in got.projects], got.excluded_clusters)
+
+            clusters = {"mgmt": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "m1"]]},
+                        "explicit-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["l", "a1"], ["l", "gone"]]}}
+            want = answer(None)
+            with self.subTest(name):
+                self.assertNotIn(fst.UNRESOLVED_SCOPE_ROW, [project for project, _, _ in want[0]])
+                self.assertEqual(want[0][0], ("mgmt", fst.STATUS_LIST_LIVE, None))
+                if render.get("present"):
+                    self.assertEqual(want[0][1:], [("explicit-a", fst.STATUS_LIST_LIVE, None)])
+            stale = _resolved([], clusters=clusters)
+            stale["memberHash"] = "sha256:" + "0" * 64
+            for case, document in (
+                ("unparseable", "{not json"),
+                ("for another declaration", stale),
+                ("current, with a clusters map", _resolved([], clusters=clusters)),
+            ):
+                with self.subTest(f"{name}, document {case}"):
+                    self.assertEqual(answer(document), want)
+
     def test_management_falls_back_to_the_project_env(self):
         os.environ[fst.MANAGEMENT_PROJECT_ENVS[0]] = "env-mgmt"
         got = self._next(_resolved([]), management=None)

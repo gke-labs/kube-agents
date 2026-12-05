@@ -34,6 +34,9 @@ func newIncidentStore(t *testing.T, reports map[[2]string]string) *incidentStore
 	t.Helper()
 	s := &incidentStore{reports: reports}
 	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answeredNoBoard(w, r) {
+			return
+		}
 		if r.Method == http.MethodPut {
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(w, `{"status":"ok"}`)

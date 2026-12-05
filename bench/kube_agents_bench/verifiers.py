@@ -4746,14 +4746,14 @@ class WorkerAgentsVerifier(BaseVerifier):
 
 _NO_CHILD_ADDRESSEES_REASON = (
     "the run did not report whom its chain delegated to: the record came through a "
-    "transport other than the inject door, or a door older than its childAddressees "
-    "field, so this check could not be evaluated"
+    "transport that shows no chain (the api transport), or a gateway older than its "
+    "childAddressees field, so this check could not be evaluated"
 )
 
 _NO_CHILD_COUNT_REASON = (
     "the run did not report how many children its chain delegated: the record came "
-    "through a transport other than the inject door, or a door older than its "
-    "childCount field, so min_children/max_children could not be evaluated"
+    "through a transport that shows no chain (the api transport), or a gateway older "
+    "than its childCount field, so min_children/max_children could not be evaluated"
 )
 
 
@@ -4763,7 +4763,8 @@ class DelegatedToVerifier(BaseVerifier):
 
     The inject door's read route names each child task's addressee once, in
     the order delegated (``childAddressees``): an AgentProfile's name, or
-    ``platform``. The harness keeps that on the transcript
+    ``platform``. A door ask (:data:`a2a_door.DIRECTIVE`) reads the same two
+    values from the ended A2A door task's metadata. The harness keeps that on the transcript
     (``TranscriptSnapshot.child_addressees``), and the chain's child-task
     count (``childCount``, ``TranscriptSnapshot.child_count``). This reads
     those and nothing else, so a case can grade which agent a session chose,
@@ -4783,7 +4784,7 @@ class DelegatedToVerifier(BaseVerifier):
     At least one of the four is set.
 
     Fails closed: a run that could not say (the api transport, which no CI
-    lane uses, or a door older than the field) is ``status="error"``, never
+    lane uses, or a gateway older than the field) is ``status="error"``, never
     a pass or a fail. The addressees are needed on every run; the count only
     when a bound is set.
     """
@@ -4902,6 +4903,36 @@ _NO_ANSWER_CHAT_REASON = (
 )
 
 
+def _reply_chat_words(chat: dict[str, Any]) -> str:
+    """Every text a kube-agents.chat/v1 message carries, one per line, as a
+    backend renders it (a2a/lib/chatmsg/message.go): the headline, note and
+    detail; each row's text and detail; the after lines; the fold's title,
+    text and table; each choice's and link's label; and the plan's title and
+    each item's title, steps, note and result."""
+
+    def dicts(key: str, parent: dict[str, Any] = chat) -> list[dict[str, Any]]:
+        return [item for item in parent.get(key) or [] if isinstance(item, dict)]
+
+    texts: list[Any] = [chat.get(key) for key in ("headline", "note", "detail")]
+    texts += [row.get(key) for row in dicts("rows") for key in ("text", "detail")]
+    texts += list(chat.get("after") or [])
+    fold = chat.get("fold")
+    if isinstance(fold, dict):
+        texts += [fold.get("title"), fold.get("text")]
+        table = fold.get("table")
+        if isinstance(table, dict):
+            texts += list(table.get("columns") or [])
+            texts += [cell for row in table.get("rows") or [] if isinstance(row, list) for cell in row]
+    texts += [item.get("text") for item in dicts("choices") + dicts("links")]
+    plan = chat.get("plan")
+    if isinstance(plan, dict):
+        texts.append(plan.get("title"))
+        for item in dicts("items", plan):
+            texts += [item.get("title"), item.get("note"), item.get("result")]
+            texts += list(item.get("steps") or [])
+    return "\n".join(str(t) for t in texts if t)
+
+
 @VERIFIERS.register("reply_chat")
 class ReplyChatVerifier(BaseVerifier):
     """Checks the chat message the answer was laid out with (kube-agents.chat/v1).
@@ -4920,6 +4951,15 @@ class ReplyChatVerifier(BaseVerifier):
     ``max_option_words``: every option (a choice that is not a next step) is
     at most this many words: a short name for the button, not a sentence. It
     reads no option as a pass, so pair it with ``min_choices``.
+    ``any_of_patterns``: at least one regular expression matches the
+    message's words. ``forbidden_patterns``: none does. The words are every
+    text the message carries (``_reply_chat_words``), one per line,
+    normalized as ``report_contains`` normalizes its pattern surface
+    (``pattern_surface``: Markdown emphasis dropped, whitespace collapsed,
+    lowercased) and searched without regard to case. They are the answer's
+    own words alone: ``report_contains`` reads the delivered card results
+    with them, and so can't tell what the session said from what a card's
+    report said after it.
     At least one is set.
 
     An answer laid out with no chat message fails every check. Fails closed: a
@@ -4934,6 +4974,8 @@ class ReplyChatVerifier(BaseVerifier):
     next_step: bool = False
     min_choices: int | None = Field(default=None, ge=1)
     max_option_words: int | None = Field(default=None, ge=1)
+    any_of_patterns: list[str] = Field(default_factory=list)
+    forbidden_patterns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _one_check_set(self) -> "ReplyChatVerifier":
@@ -4941,11 +4983,21 @@ class ReplyChatVerifier(BaseVerifier):
             not self.headline
             and not self.next_step
             and self.min_choices is None
+            and not self.any_of_patterns
+            and not self.forbidden_patterns
             and self.max_option_words is None
         ):
             raise ValueError(
-                "reply_chat needs at least one of headline, next_step, min_choices, max_option_words"
+                "reply_chat needs at least one of headline, next_step, min_choices, "
+                "max_option_words, any_of_patterns, forbidden_patterns"
             )
+        for pattern in self.any_of_patterns + self.forbidden_patterns:
+            if not pattern.strip():
+                raise ValueError("reply_chat patterns must not be empty")
+            try:
+                re.compile(pattern)
+            except re.error as err:
+                raise ValueError(f"reply_chat pattern {pattern!r} does not compile: {err}") from err
         return self
 
     def verify(self, timeout_sec: float) -> VerificationResult:
@@ -4981,6 +5033,14 @@ class ReplyChatVerifier(BaseVerifier):
             long = [str(c.get("text") or "") for c in options if _word_count(str(c.get("text") or "")) > self.max_option_words]
             if long:
                 problems.append(f"{len(long)} option label(s) run past {self.max_option_words} words: {long[0][:_REPLY_CHAT_LABEL_ECHO]!r}")
+        # The surface report_contains searches its patterns over: Markdown
+        # emphasis dropped and whitespace collapsed, line by line.
+        words = pattern_surface(_reply_chat_words(chat))
+        if self.any_of_patterns and not any(re.search(p, words, re.IGNORECASE) for p in self.any_of_patterns):
+            problems.append("the answer's words match none of any_of_patterns")
+        banned = [p for p in self.forbidden_patterns if re.search(p, words, re.IGNORECASE)]
+        if banned:
+            problems.append(f"the answer's words match forbidden pattern(s) {banned}")
         seen = f"headline {headline[:_REPLY_CHAT_HEADLINE_ECHO]!r}, {len(options)} choice(s), {len(steps)} next step(s)"
         if problems:
             return VerificationResult(

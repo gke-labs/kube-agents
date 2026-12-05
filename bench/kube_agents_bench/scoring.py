@@ -74,7 +74,6 @@ from kube_agents_bench.cases import ARGUMENTS_MIXED, ARGUMENTS_NEGATED, HARNESS_
 from kube_agents_bench.fixture_drift import FIXTURE_DRIFT_LABEL
 from kube_agents_bench.forges import FORGE_SAFEGUARD_MARKER, FORGE_UNAVAILABLE_MARKER
 from kube_agents_bench.inject_transport import ROUTE_ENTRY as INJECT_ROUTE_ENTRY
-from kube_agents_bench.relayed_report import NO_SESSION_DOOR_ENTRY as RELAY_NO_SESSION_DOOR_ENTRY
 from kube_agents_bench.worker_trajectory import GAP_ENTRY as WORKER_CAPTURE_GAP_ENTRY
 from kube_agents_bench.worker_trajectory import NO_WORKER_CALLS_ENTRY
 from kube_agents_bench.worker_trajectory import TOOL_CALL_WRAPPER
@@ -1041,8 +1040,8 @@ def _inject_record(trajectory: list[Any]) -> bool:
 #: The public name for the inject transport's marker.
 is_inject_record = _inject_record
 
-#: The entry a card-wait stopped ask writes when the A2A door takes its send
-#: (``harness._A2A_DOOR_SEND_ENTRY``, #5407). Duplicated rather than imported,
+#: The entry a card-wait stopped ask or a door ask writes when the A2A door
+#: takes its send (``harness._A2A_DOOR_SEND_ENTRY``, #5407, #2478). Duplicated rather than imported,
 #: like the inject names above; ``test_card_wait.py`` asserts they agree. A
 #: door record is not an inject record: it keeps the api grading.
 A2A_DOOR_SEND_EVENT = "a2a_door.send"
@@ -1320,7 +1319,7 @@ def _inject_blind(trajectory: list[Any]) -> bool:
     with no marker at all (no shipped transport writes that; it grades as
     it did before the marker existed). The entries the harness writes itself
     (``cases.HARNESS_WRITTEN_ENTRIES``: a stopped ask's, a pushed-report
-    replay's plant, a relayed or planted report's) are part of the envelope here: they are not calls the
+    replay's plant, a planted report's) are part of the envelope here: they are not calls the
     door showed, so a record with one and no marker is still a trace the
     door never showed.
     """
@@ -1367,15 +1366,6 @@ def _routes_disagree(spec: CaseSpec, record: RunRecord) -> bool:
     reported different ones: the run can't be placed on either door, so it
     is neither graded nor set aside."""
     return bool(spec.requires_route) and _inject_record(record.trajectory) and len(_door_routes(record.trajectory)) > 1
-
-
-def _relay_not_served(trajectory: list[Any]) -> bool:
-    """Whether the harness recorded that the relayed-report transport's door
-    runs no session pod at all (``relayed_report.NO_SESSION_DOOR_ENTRY``,
-    written only on that read fact)."""
-    return any(
-        isinstance(entry, dict) and entry.get("name") == RELAY_NO_SESSION_DOOR_ENTRY for entry in trajectory
-    )
 
 
 @dataclass(frozen=True)
@@ -1548,7 +1538,6 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     naming none of them is untouched), and on an inject record whose door
     showed the trace when the task's only blind checks are of the first kind.
     """
-    relay_unserved = _inject_record(record.trajectory) and _relay_not_served(record.trajectory)
     route_unmet = _route_unmet(spec, record)
     # A safeguard the task file declares that the report doesn't carry wasn't
     # graded, so it counts as set aside (fail closed). It needs the view built
@@ -1557,7 +1546,7 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
     missing_safeguards = (
         spec.declared_safeguards - reported if _inject_record(record.trajectory) else frozenset()
     )
-    if not relay_unserved and not route_unmet and not missing_safeguards and (
+    if not route_unmet and not missing_safeguards and (
         not (spec.transport_blind_checks or spec.trace_argument_checks) or not _inject_record(record.trajectory)
     ):
         return None
@@ -1627,15 +1616,6 @@ def _inject_lane_view(spec: CaseSpec, record: RunRecord) -> _LaneView | None:
         # so every objective is set aside and the case reads
         # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
         # them: a tripped one still blocks.
-        set_aside |= {
-            str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
-        }
-    if relay_unserved:
-        # A relayed-report case on a door with no session pod at all
-        # (relayed_report.NO_SESSION_DOOR_ENTRY): it could not run here, so
-        # every objective is set aside and the case reads
-        # NOT_GRADED_ON_TRANSPORT. Safeguards stay as the rules above leave
-        # them: a cluster-state one that tripped still blocks.
         set_aside |= {
             str(e.get("name")) for e in record.verification_report if e.get("role") == ROLE_OBJECTIVE
         }
