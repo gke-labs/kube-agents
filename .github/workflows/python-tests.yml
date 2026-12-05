@@ -446,7 +446,9 @@ jobs:
   # on; `.agent-python-version` is the Python inside the image built from
   # deploy/docker/Dockerfile, which inherits it from the upstream Hermes base,
   # and it is where agents/platform/scripts, deploy/shared and the agent plugins
-  # actually execute. Until the two agree, a suite that passes on one and not
+  # actually execute -- in the agent pod. The credential broker runs the same
+  # scripts in the credential-proxy image, on the python base's interpreter and
+  # its own pinned packages, which neither sweep here uses. Until the two agree, a suite that passes on one and not
   # the other is a bug this job exists to show. It is plain `make test-python`,
   # no coverage: the number comes from the job above, and measuring it twice
   # would say nothing new. Not a required check, so a red here does not hold a

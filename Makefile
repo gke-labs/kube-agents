@@ -20,12 +20,12 @@ BAD_SKILLS := $(wildcard agents/*/defaults/skills/*)
 ifneq ($(filter environment%,$(origin GOLANG_VERSION)),)
 override GOLANG_VERSION :=
 endif
-BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
+BASE_IMAGE_VARS := HERMES_AGENT_IMAGE ENVOY_IMAGE GOLANG_IMAGE GOLANG_VERSION PYTHON_IMAGE DEBIAN_SNAPSHOT_URL DEBIAN_SNAPSHOT
 BASE_IMAGE_ARGS := $(foreach v,$(BASE_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 
-# The sandbox image is built from a different Dockerfile and shares none of
-# those bases, so it takes its own list. Passing the union to both would make
-# every build warn about build args the Dockerfile never declares.
+# The sandbox image is built from a different Dockerfile and shares only the
+# python base with those, so it takes its own list. Passing the union to both
+# would make every build warn about build args the Dockerfile never declares.
 SANDBOX_IMAGE_VARS := PYTHON_IMAGE
 SANDBOX_IMAGE_ARGS := $(foreach v,$(SANDBOX_IMAGE_VARS),$(if $($(v)),--build-arg $(v)=$($(v))))
 

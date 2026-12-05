@@ -16,7 +16,7 @@
       "tagPolicy": "release",
       "override": "CREDENTIAL_PROXY_IMAGE",
       "pulledBy": "The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod.",
-      "description": "Envoy, the credential runtime, and the CLIs it wraps — the only image holding real credentials."
+      "description": "Envoy, the credential runtime, and the CLIs it wraps, on the Python base with a pinned package set — the only image holding real credentials."
     },
     {
       "name": "kube-proxy",
@@ -348,8 +348,8 @@
       "repository": "docker.io/library/python",
       "tag": "3.14-slim",
       "buildArg": "PYTHON_IMAGE",
-      "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile and deploy/sandbox/Dockerfile.",
-      "description": "Runtime base for the replay proxies, and for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes."
+      "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage).",
+      "description": "Runtime base for the replay proxies, for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes — and for the credential proxy, whose runtime is Python."
     },
     {
       "name": "distroless-static",

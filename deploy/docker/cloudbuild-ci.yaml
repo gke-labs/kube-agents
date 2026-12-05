@@ -13,13 +13,13 @@
 # them all at once, so the multi-image shape lives here and the single-target
 # contract those two depend on stays untouched.
 #
-# What this buys, and why one build instead of three submits: the two agent
-# images share the whole `agent-base` chain, which is nearly all of either
-# build. As its own submit, credential-proxy lands on a fresh worker with a cold
-# daemon and rebuilds that chain from scratch before it can run any of its own
-# instructions. Built on the same worker right after platform, agent-base is
-# already in the daemon's cache and only the delta runs
-# (gke-labs/kube-agents#635).
+# What this buys, and why one build instead of three submits: when this was
+# written the two agent images shared the whole `agent-base` chain, and as its
+# own submit credential-proxy rebuilt that chain on a cold daemon
+# (gke-labs/kube-agents#635). credential-proxy is built on the python base now
+# and shares only the Dockerfile's builder stages with platform -- the Envoy
+# image and the Go build of the watcher and the drift detector -- which the same
+# worker still has in its cache.
 steps:
   # No eager cache pull: BuildKit resolves --cache-from remotely and pulls
   # only the blobs it needs; the old full pull cost 70-100s per presubmit.
@@ -101,14 +101,15 @@ steps:
           --build-arg HERMES_AGENT_IMAGE="$_DOCKER_HUB_MIRROR/nousresearch/hermes-agent" \
           --build-arg ENVOY_IMAGE="$_DOCKER_HUB_MIRROR/envoyproxy/envoy" \
           --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
+          --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" \
           --build-arg KUBE_AGENTS_VERSION="$_KUBE_AGENTS_VERSION" \
           .
 
   # No waitFor: this runs straight after platform on the same worker, which is
   # the entire point of collapsing the submits. What it inherits locally is
-  # agent-base, the ancestor the two images share -- it does not build on the
-  # platform image itself, and has not since the proxy-tools stage landed. Its
-  # buildcache ref covers the proxy-only stages the daemon state cannot.
+  # the builder stages the two images share -- it does not build on the
+  # platform image or on agent-base. Its buildcache ref covers the proxy-only
+  # stages the daemon state cannot.
   - id: credential-proxy
     name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"
@@ -132,6 +133,7 @@ steps:
           --build-arg HERMES_AGENT_IMAGE="$_DOCKER_HUB_MIRROR/nousresearch/hermes-agent" \
           --build-arg ENVOY_IMAGE="$_DOCKER_HUB_MIRROR/envoyproxy/envoy" \
           --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
+          --build-arg PYTHON_IMAGE="$_DOCKER_HUB_MIRROR/library/python" \
           .
 
   # The shell sandbox every agent pod now talks to over ssh. Like the operator

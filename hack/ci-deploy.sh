@@ -2196,10 +2196,10 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One build, not four. The two agent images share the agent-base chain, so
-  # building them as consecutive steps on one worker lets the second reuse the
-  # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
-  # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
+  # One build, not four. The platform and credential-proxy images share the
+  # Dockerfile's builder stages, so building them as consecutive steps on one
+  # worker lets the second reuse those instead of rebuilding them on a cold
+  # daemon; the sandbox and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
   # and #635.
   # Set REQUIRE_CACHE=true in the job environment to fail the build on a cache
   # miss instead of cold-building. Default false so a broken cache source cannot
