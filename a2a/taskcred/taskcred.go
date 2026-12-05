@@ -358,7 +358,8 @@ type Claims struct {
 	Expires  time.Time
 
 	// Target is for AudienceCredentialProxy only, and required there except
-	// on a report credential (ReportOnly) and a claims-only one (ClaimsOnly).
+	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly) and
+	// a repository-read one (RepoReadOnly).
 	Target *Target
 
 	// Permits is for AudienceCredentialProxy only: each a known Permit, none
@@ -394,7 +395,8 @@ type Claims struct {
 	// Permits, a Trigger, Interactive, a ScheduledRun or a ReportRun, and is
 	// never at ReportTier; a Requester may come with it. Mint writes the claim
 	// only when true, and Verify refuses it present and anything but true.
-	// Readers came first: nothing mints it yet.
+	// The dispatcher mints it for a read-tier task naming no cluster of a
+	// profile that set spec.repositoryReads.
 	RepoRead bool
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by
