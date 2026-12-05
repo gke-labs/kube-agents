@@ -24,6 +24,8 @@ on:
     branches: [main]
     paths:
       - "docs/site/**"
+      - "docs/upgrade-pending/**"
+      - "scripts/render_upgrade_pending.py"
       - ".github/workflows/docs-deploy.yml"
   workflow_dispatch:
 

@@ -230,6 +230,27 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.run_script()
         self.assertIn("- `` the `spec.mode` field moves `` → 1.0.0", self.log.read_text(encoding="utf-8"))
 
+    def test_a_shipped_fragment_is_moved_into_the_table_in_the_pushed_commit(self):
+        """The relabel stages the page, the trace entry and the fragment's deletion, and the script commits
+        all three (#8356)."""
+        fragment = self.repo.root / "docs" / "upgrade-pending" / "a-fragment.yaml"
+        fragment.parent.mkdir(parents=True)
+        fragment.write_text('change: "a fragment change"\nmeets: "what it meets"\n', encoding="utf-8")
+        added = self.repo.commit("feat: a fragment")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        changed = subprocess.run(["git", "--git-dir", str(self.origin), "show", "--name-status", "--format=",
+                                  f"refs/heads/{BRANCH}"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("D\tdocs/upgrade-pending/a-fragment.yaml", changed)
+        self.assertIn(f"M\t{PAGE}", changed)
+        self.assertIn("A\tscripts/upgrade_table_traces.txt", changed)
+        traces = subprocess.run(["git", "--git-dir", str(self.origin), "show",
+                                 f"{BRANCH}:scripts/upgrade_table_traces.txt"],
+                                check=True, capture_output=True, text=True).stdout
+        self.assertEqual(traces, f"{added} a fragment change\n")
+        self.assertIn("`a fragment change` → 1.0.0", self.log.read_text(encoding="utf-8"))
+
     def test_a_version_that_is_not_a_release_number_is_refused(self):
         result = self.run_script(version="v1.0")
         self.assertEqual(result.returncode, 1)
