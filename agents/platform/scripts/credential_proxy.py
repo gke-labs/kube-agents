@@ -3823,6 +3823,9 @@ BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     "/v1/github": BROKER_FAILURE_FORGE_REFRESH_FAILED,
     API_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     mcp_policy.MCP_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
+    # The schedule tool's route has a ROUTE_ROLES entry, so a label, of its
+    # own; it is an MCP route, and counts as the relay's do.
+    schedule_tool.SCHEDULE_ROUTE: BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_GCP_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_K8S_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     "/v1/chat/a2a": None,
@@ -18947,8 +18950,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # credential header is refused, and without one it is admitted as always.
     session_gate: SessionTurnGate | None = None
     # Whether the schedule tool is offered (schedule_tool.enabled), set by
-    # serve() from SCHEDULE_TOOL_ENV. Off: its route answers as the MCP relay
-    # answers a server it doesn't know.
+    # serve() from SCHEDULE_TOOL_ENV in this process's own environment. Off:
+    # its route answers with the MCP relay's refusal for a server it doesn't
+    # know (_handle_schedule_tool).
     schedule_tool_enabled: bool = False
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
@@ -21044,18 +21048,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _handle_schedule_tool(self) -> None:
         """`POST /v1/mcp/schedule`: the schedule tool, answered here (schedule_tool).
 
-        Off (schedule_tool_enabled false) it is the MCP relay's answer to a
-        server it doesn't know, as before the route existed. On, it answers
-        initialize, ping and tools/list, and every call of the tool or its
-        alias with schedule_tool.SCHEDULE_NOT_AVAILABLE. It reads no
+        Only the profile and session roles reach this (ROUTE_ROLES); the chat
+        role, which reached it as the relay's unknown server before, is now
+        refused by its role, CALLER_ROLE_FORBIDDEN, like any other role.
+
+        Off (schedule_tool_enabled false), the body is read under the relay's
+        bounds and answered with the relay's own refusal for a server it
+        doesn't know (mcp_relay_decision), without entering the relay: a
+        profile worker gets what it got before the route existed
+        (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
+        one), and a session caller, refused by its role before, gets
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
+        and every call of the tool or its alias with
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
         AgentSchedule and calls nothing: no Kubernetes API, no relay, no
         executor. ``principal.schedule_claims`` holds the verified requester
         and interactive when the caller's credential carried them; nothing
         here acts on them yet, and the answer is the same without them.
         """
-        if not self.schedule_tool_enabled:
-            self._handle_mcp_relay()
-            return
         request_id = str(uuid.uuid4())
         principal = self.principal
         try:
@@ -21071,7 +21081,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "MCP request is empty or exceeds the configured size limit"},
             )
             return
-        rule, reply = schedule_tool.reply(mcp_policy.parse(self.rfile.read(content_length)))
+        message = mcp_policy.parse(self.rfile.read(content_length))
+        if not self.schedule_tool_enabled:
+            # schedule_tool refuses, at import, a relayed server of this name,
+            # so the decision is a refusal and the reply its 403, as the
+            # relay's handler answers an unknown server.
+            decision, _ = mcp_relay_decision(principal, schedule_tool.SCHEDULE_SERVER, message)
+            LOGGER.warning("schedule off request_id=%s rule=%s", request_id, decision.rule_id)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": decision.rule_id,
+                    "message": decision.message,
+                },
+            )
+            return
+        rule, reply = schedule_tool.reply(message)
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,

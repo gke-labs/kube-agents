@@ -194,6 +194,17 @@ class _ScheduleRouteBase(unittest.TestCase):
         patcher = mock.patch.object(CredentialProxyHandler, "_handle_schedule_tool", spy)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Which paths entered the MCP relay's handler.
+        self.relayed = []
+        relay = CredentialProxyHandler._handle_mcp_relay
+
+        def relay_spy(handler):
+            test.relayed.append(handler.path)
+            return relay(handler)
+
+        patcher = mock.patch.object(CredentialProxyHandler, "_handle_mcp_relay", relay_spy)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -361,6 +372,7 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
                     # claims-only credential is none.
                     self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, got[1].get("rule"), got)
                     self.assertNotIn("schedule", json.dumps(got[1].get("result", {})))
+        self.assertNotIn(ROUTE, self.relayed, "the schedule route entered the relay")
         self.assert_no_call_left_the_broker()
 
     def test_an_older_worker_sends_no_credential_and_gets_the_same_contract(self):
@@ -394,6 +406,11 @@ class ProfileScheduleRouteTest(_ScheduleRouteBase):
         self.assertEqual(403, status, body)
         self.assertEqual(schedule_tool.RULE_METHOD, body.get("rule"))
         self.assert_no_call_left_the_broker()
+
+    def test_a_fault_on_the_route_counts_as_an_mcp_relay_fault(self):
+        self.assertEqual(credential_proxy.BROKER_FAILURE_API_RELAY_FAILED, credential_proxy._route_failure_kind(ROUTE))
+        self.assertEqual(credential_proxy._route_failure_kind(mcp_policy.MCP_RELAY_PREFIX + "x"),
+                         credential_proxy._route_failure_kind(ROUTE))
 
     def test_the_route_admits_the_profile_and_session_roles_alone(self):
         self.assertEqual(
@@ -465,6 +482,21 @@ class SessionScheduleRouteTest(_ScheduleRouteBase):
         self.assertEqual(1, len(admitted))
         self.assertIsNone(admitted[0].schedule_claims)
         self.assertEqual(self.principal, admitted[0])
+
+    def test_off_a_session_caller_never_enters_the_relay(self):
+        CredentialProxyHandler.schedule_tool_enabled = False
+        for token in (None, session_fixtures.SESSION["token"]):
+            with self.subTest(token=token is not None):
+                status, body = self.call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=token)
+                self.assertEqual(403, status, body)
+                self.assertEqual(mcp_policy.RULE_SERVER, body.get("rule"), body)
+        self.assertEqual([], self.relayed)
+        # The rest of the relay stays closed to the role, as before.
+        status, body = self.call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                                 path=mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge")
+        self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (status, body.get("code")))
+        self.assertEqual([], self.relayed)
+        self.assert_no_call_left_the_broker()
 
     def test_the_session_gate_carries_nothing_unless_asked(self):
         gate = CredentialProxyHandler.session_gate

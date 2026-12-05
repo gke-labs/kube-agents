@@ -15,10 +15,14 @@ shared with the exec tier, so it can't hold AgentSchedule RBAC itself). That
 change keeps SCHEDULE_NOT_AVAILABLE for anything it doesn't serve, and may only
 replace it, verb by verb, with an answer it serves.
 
-The broker offers the tool only while SCHEDULE_TOOL_ENV is "true", read the
-way the gateway reads it (gateway.EnvMintRunClaims): the requester and
-interactive claims the writes will rest on exist only while it mints them.
-With it off, the route answers as the relay answers a server it doesn't know.
+The broker offers the tool only while SCHEDULE_TOOL_ENV is "true" in the
+broker's own environment, read the way the gateway reads its copy
+(gateway.EnvMintRunClaims): the requester and interactive claims the writes
+will rest on exist only while the gateway mints them. The operator renders
+that variable on the gateway alone; no install renders it on the
+credential-proxy yet, so the tool is dark everywhere. The change that serves
+reads and writes renders it on the broker too. With it off, the route
+answers with the relay's refusal for a server it doesn't know.
 
 Standard library only, like `mcp_policy`, whose reply shapes this reuses.
 """
@@ -38,6 +42,11 @@ from command_policy import Decision
 # a2a/worker-adapter/mcprelay.go relayCredentials).
 SCHEDULE_SERVER = "schedule"
 SCHEDULE_ROUTE = credential_proxy_client.SCHEDULE_ROUTE
+# The broker answers this route itself, and with the tool off it answers the
+# relay's unknown-server refusal; a relayed server of the same name would make
+# both wrong, so it stops the broker at import.
+if mcp_policy.server(SCHEDULE_SERVER) is not None:
+    raise RuntimeError(f"mcp_policy.MCP_SERVERS names {SCHEDULE_SERVER!r}, the schedule tool's server")
 
 # What arms the tool: the gateway's run-claims switch, "true" and nothing else.
 SCHEDULE_TOOL_ENV = "A2A_MINT_RUN_CLAIMS"
