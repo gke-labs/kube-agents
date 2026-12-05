@@ -133,7 +133,7 @@
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/tools-leeway",
       "tagPolicy": "release",
-      "pulledBy": "No AgentProfile the chart renders mounts it yet. A profile that names it in spec.tools mounts it at /opt/tools/leeway with its bin/ on PATH, or copies it there with a staging init container where image volumes are not supported.",
+      "pulledBy": "The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: its spec.tools entry, mounted at /opt/tools/leeway with its bin/ on PATH, or copied there by a staging init container where image volumes are not supported.",
       "description": "The leeway CLI (go-steer/leeway, Apache-2.0) as a tools image (a2a/Dockerfile.tools-leeway): the release binary under /files/bin, its checksums verified against the release's sigstore bundle and its SHA256 pinned at build time, on Debian for the staging copy."
     },
     {

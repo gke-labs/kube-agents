@@ -55,7 +55,8 @@ kube-agents/
 │   │                                              (persona/: image persona-helpers;
 │   │                                              tools/leeway/: image tools-leeway)
 │   ├── helpers-cluster/                           Helper-script runner persona for one
-│   │                                              target cluster, no tools
+│   │                                              target cluster; its profile mounts
+│   │                                              tools-leeway
 │   │                                              (persona/: image persona-helpers-cluster)
 │   ├── platform/                                  Platform Agent profile
 │   │   ├── AGENTS.md, SOUL.md, CAPABILITIES.md    persona and workspace docs
