@@ -83,6 +83,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",
 	},
 	{
+		Type:    runClaimsCondition,
+		Written: "While spec.harness.tuning.runClaims is true",
+		Meaning: "Whether the operator renders `A2A_MINT_RUN_CLAIMS` on the A2A gateway, which then mints run claims and session turn credentials. The gateway and the credential-proxy broker must both be at a release that ends a session turn credential with its turn, or later, and tags can't be compared as versions. `True`, `Enabled`: both images are the ones the operator derives from its own image (`OPERATOR_IMAGE`, which must match the image the operator runs; a mirror prefix included), or the annotation `kubeagents.x-k8s.io/run-claims-images-verified` lists both rendered refs, comma-separated. `False`, `ImagesOverridden`, with a Warning event: `A2A_GATEWAY_IMAGE`, `CREDENTIAL_PROXY_IMAGE`, `PLATFORM_AGENT_IMAGE` or `spec.deployment.image` renders an image other than the derived one; the message names it and its ref. `False`, `VersionUnknown`, with a Warning event: `OPERATOR_IMAGE` is unset, pinned by digest alone, or differs from the image the operator runs, or the operator couldn't read its own pod. A refusal renders no env; the message gives the fixes: remove the override (or make `OPERATOR_IMAGE` match), or set the annotation to the refs it quotes. Removed when the field is off.",
+	},
+	{
 		Type:    dispatcherCeilingCondition,
 		Written: "While the profile dispatcher is switched on",
 		Meaning: "How the dispatcher's identity-map entry and its config compare with what one shard and one ConfigMap can hold. `WithinBudget` (`True`); `NearBudget` (`True`), past four fifths of either, with a Warning event; `ProfilesRefused` (`False`), with a Warning event: the newest profiles aren't bound and the dispatcher serves the rest; `OverBudget` (`False`), with a Warning event, only from draining profiles: no dispatcher until their drains run out. About 650 profiles at two tiers; the config fills first only for profiles that declare many parameters.",
