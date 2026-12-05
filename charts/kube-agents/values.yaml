@@ -2527,7 +2527,10 @@ profiles:
     # Tier is authority, so it lives here and never in the persona. The cluster
     # agent is read-only on its cluster; unattended runs it as a Job per task,
     # and so does a task that asks for a change, whose pull request the broker
-    # admits only under that task's permit.
+    # admits only under that task's permit. With profiles.fleetAudit on, add
+    # unattended here: a scheduled audit's delegate tool offers only profiles
+    # that list it, and without one the audit has nobody to hand its clusters
+    # to and stores no report (the install notes warn of this).
     allowedTiers:
       - read
     lifecycle:
