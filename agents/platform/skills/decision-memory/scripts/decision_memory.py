@@ -344,8 +344,8 @@ class Record:
         tags = [scope_tag, f"kind:{self.type}", f"status:{self.status}"]
         raw_sources = self.meta.get("sources")
         if isinstance(raw_sources, list):
-            tags += [f"source:{str(src.get('type') or '').strip()}" for src in raw_sources
-                     if isinstance(src, dict) and str(src.get("type") or "").strip()]
+            # Only a passing typed entry is tagged; free-form ones never are.
+            tags += [f"source:{_source_type(src)}" for src in raw_sources if not source_refusal(src)]
         if self.id:
             tags.append(f"id:{self.id}")
         s = self.scope
@@ -705,9 +705,12 @@ def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
 
 
-# A record's sources: the items its claim rests on, a closed set of types, each
-# ref held to its type's grammar. Mirrors a2a/memory/types.go (SourceRefusal);
-# testdata/record_sources.json holds both to the same cases.
+# A record's sources: the items its claim rests on. A typed entry names a type
+# from the closed set and a ref that type's grammar parses; it is the only form
+# a project record's sources are read in. Any other entry OKF v0.2 allows (a
+# string, or a mapping without a closed-set type) is free-form: kept, never
+# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
+# SourcesRefusal); testdata/record_sources.json holds both to the same cases.
 SOURCE_TYPES = ("pr", "issue", "incident")
 SOURCE_REFUSAL_NONE = "no-source"
 SOURCE_REFUSAL_UNKNOWN_TYPE = "unknown-source-type"
@@ -720,12 +723,17 @@ _SOURCE_INCIDENT_REF = re.compile(
 ROLE_PROJECT = "project"
 
 
+def _source_type(src: Any) -> str:
+    """An entry's type as Go reads it: a string ``type`` key, stripped, else ""."""
+    stype = src.get("type") if isinstance(src, dict) else None
+    return stype.strip() if isinstance(stype, str) else ""
+
+
 def source_refusal(src: Any) -> str:
-    """Why one source can't be checked, or "" when it parses."""
-    if not isinstance(src, dict):
-        return SOURCE_REFUSAL_UNKNOWN_TYPE
-    stype = str(src.get("type") or "").strip()
-    ref = str(src.get("ref") or "").strip()
+    """Why one source can't be checked as a typed entry, or "" when it parses."""
+    stype = _source_type(src)
+    ref = src.get("ref") if isinstance(src, dict) else None
+    ref = ref.strip() if isinstance(ref, str) else ""
     if stype in ("pr", "issue"):
         return "" if _SOURCE_FORGE_REF.fullmatch(ref) else SOURCE_REFUSAL_BAD_REF
     if stype == "incident":
@@ -734,17 +742,23 @@ def source_refusal(src: Any) -> str:
 
 
 def sources_refusal(sources: Any) -> str:
-    """Why a record's sources can't stand, or "": none at all, or the first
-    that fails. Every source must pass."""
-    if sources is None or sources == []:
-        return SOURCE_REFUSAL_NONE
-    if not isinstance(sources, list):
-        return SOURCE_REFUSAL_UNKNOWN_TYPE
-    for src in sources:
+    """Why a project record's sources can't stand, or "". Every typed entry
+    must parse and at least one must be there; free-form entries are skipped.
+    With no typed entry, a mapping naming another type is unknown-source-type
+    and anything else is no-source. A shared record's sources are never refused."""
+    typed = other_type = False
+    for src in sources if isinstance(sources, list) else []:
+        stype = _source_type(src)
+        if stype not in SOURCE_TYPES:
+            other_type = other_type or bool(stype)
+            continue
         why = source_refusal(src)
         if why:
             return why
-    return ""
+        typed = True
+    if typed:
+        return ""
+    return SOURCE_REFUSAL_UNKNOWN_TYPE if other_type else SOURCE_REFUSAL_NONE
 
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
@@ -801,9 +815,9 @@ def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
         errs.append("an active lesson needs evidence.pull_request — it is learned from a merged fix")
     if rec.status == "superseded" and not rec.meta.get("superseded_by"):
         errs.append("a superseded record must name superseded_by")
-    is_project = require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT
-    # An empty list on a non-project record is no sources, as in Go.
-    if is_project or rec.meta.get("sources") not in (None, []):
+    # Only a project record's sources are checked, as in Go: a shared record's
+    # free-form or failing entries are kept and never tagged.
+    if require_sources or str(rec.meta.get("role") or "").strip().lower() == ROLE_PROJECT:
         why = sources_refusal(rec.meta.get("sources"))
         if why:
             errs.append(f"sources: {why}")

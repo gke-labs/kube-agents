@@ -61,6 +61,8 @@ evidence:
   commit: 1a2b3c4
   merged_by: alice
   finding_id: oom-kill.prod-eu.payments.checkout
+sources: # typed: pr | issue (owner/repo#N), incident (project/location/cluster/namespace@id)
+  - { type: pr, ref: acme/gitops#31 }
 supersedes: []
 ---
 ## What happened
@@ -70,6 +72,8 @@ supersedes: []
 ```
 
 Escape literal dots inside YAML keys with a backslash: `spec.hard.requests\.memory`.
+
+Other OKF `sources` entries (strings, or mappings of another type) are kept and never checked. A project record (`role: project`) needs at least one typed source, and every typed one must parse; `validate --project` holds every record to that.
 
 ## Commands
 
