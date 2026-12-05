@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,14 +13,12 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-const testRoutes = "nats://127.0.0.1:16251,nats://127.0.0.1:16252,nats://127.0.0.1:16253"
-
-func startServer(t *testing.T, name, dir string, clusterPort int) *server.Server {
+func startServer(t *testing.T, name, dir string, routes ...string) *server.Server {
 	t.Helper()
 	o := &server.Options{ServerName: name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: dir, NoSigs: true, NoLog: true}
-	if clusterPort != 0 {
-		o.Cluster = server.ClusterOpts{Name: "bus", Host: "127.0.0.1", Port: clusterPort}
-		o.Routes = server.RoutesFromStr(testRoutes)
+	if len(routes) > 0 {
+		o.Cluster = server.ClusterOpts{Name: "bus", Host: "127.0.0.1", Port: -1}
+		o.Routes = server.RoutesFromStr(strings.Join(routes, ","))
 	}
 	s, err := server.NewServer(o)
 	if err != nil {
@@ -30,6 +29,29 @@ func startServer(t *testing.T, name, dir string, clusterPort int) *server.Server
 		t.Fatalf("%s not ready", name)
 	}
 	return s
+}
+
+func startCluster(t *testing.T, base string) (*server.Server, *server.Server, *server.Server) {
+	t.Helper()
+	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), "nats://127.0.0.1:0")
+	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), fmt.Sprintf("nats://%s", s0.ClusterAddr()))
+	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), fmt.Sprintf("nats://%s", s0.ClusterAddr()), fmt.Sprintf("nats://%s", s1.ClusterAddr()))
+	waitMetaCluster(t, s0, s1, s2)
+	return s0, s1, s2
+}
+
+func waitMetaCluster(t *testing.T, ss ...*server.Server) {
+	t.Helper()
+	expires := time.Now().Add(10 * time.Second)
+	for time.Now().Before(expires) {
+		for _, s := range ss {
+			if s.JetStreamIsLeader() && len(s.JetStreamClusterPeers()) == len(ss) {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d meta peers", len(ss))
 }
 
 func shutdown(ss ...*server.Server) {
@@ -121,9 +143,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	d0 := filepath.Join(base, "0")
-	s0 := startServer(t, "a2a-nats-0", d0, 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	seedBus(t, s0.ClientURL(), 3)
 	streams := []string{"TASKS", "KV_cap"}
 	before := streamConfigs(t, s0.ClientURL(), streams...)
@@ -153,7 +173,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 	}
 
 	shutdown(s2, s1, s0)
-	alone := startServer(t, "a2a-nats-0", d0, 0)
+	alone := startServer(t, "a2a-nats-0", d0)
 	defer shutdown(alone)
 	nc, err = nats.Connect(alone.ClientURL())
 	if err != nil {
@@ -187,9 +207,7 @@ func TestThreeToOneKeepsTheBus(t *testing.T) {
 func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	defer shutdown(s2, s1, s0)
 	seedBus(t, s0.ClientURL(), 3)
 	nc, err := nats.Connect(s1.ClientURL())
@@ -214,4 +232,15 @@ func TestAFailedThreeToOneRunIsUndone(t *testing.T) {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// TestConcurrentClustersDoNotCollidePorts verifies that two clusters can start
+// simultaneously on dynamic cluster ports without port collision.
+func TestConcurrentClustersDoNotCollidePorts(t *testing.T) {
+	baseA := t.TempDir()
+	baseB := t.TempDir()
+	sA0, sA1, sA2 := startCluster(t, baseA)
+	defer shutdown(sA2, sA1, sA0)
+	sB0, sB1, sB2 := startCluster(t, baseB)
+	defer shutdown(sB2, sB1, sB0)
 }

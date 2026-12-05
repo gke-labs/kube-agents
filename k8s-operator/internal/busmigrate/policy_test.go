@@ -390,7 +390,7 @@ func TestAppendMissingSubjectsOnARealServer(t *testing.T) {
 		return s == skewSubject
 	})
 
-	srv := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	srv := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(srv)
 	nc, err := nats.Connect(srv.ClientURL())
 	if err != nil {
@@ -474,7 +474,7 @@ func TestAppendMissingSubjectsOnARealServer(t *testing.T) {
 	// missing subject, while rollback restores the snapshot's own subject list.
 	// Each restore targets a fresh embedded server so js.DeleteStream's
 	// asynchronous filestore removal never races stream recreation.
-	forwardSrv := startServer(t, "a2a-nats-forward", t.TempDir(), 0)
+	forwardSrv := startServer(t, "a2a-nats-forward", t.TempDir())
 	defer shutdown(forwardSrv)
 	forwardNC, err := nats.Connect(forwardSrv.ClientURL())
 	if err != nil {
@@ -496,7 +496,7 @@ func TestAppendMissingSubjectsOnARealServer(t *testing.T) {
 		t.Errorf("forward-restored subjects = %v, want %v", restoredInfo.Config.Subjects, wantSubjects)
 	}
 
-	rollbackSrv := startServer(t, "a2a-nats-rollback", t.TempDir(), 0)
+	rollbackSrv := startServer(t, "a2a-nats-rollback", t.TempDir())
 	defer shutdown(rollbackSrv)
 	rollbackNC, err := nats.Connect(rollbackSrv.ClientURL())
 	if err != nil {
