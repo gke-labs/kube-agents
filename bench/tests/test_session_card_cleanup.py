@@ -94,6 +94,11 @@ class _StubDoorHandler(BaseHTTPRequestHandler):
                 if not key.startswith("inject:"):
                     key = "inject:" + key
                 self.server.kept[key] = ROOT
+                # As the gateway's plant does (inject_plant.go, PostNotifyFrame): the
+                # report lands in the transcript as a post marked report, under its
+                # root, ahead of the reply, so a fold that took it for the answer shows.
+                self.server._append(key, inject.ENTRY_POST, messageId="plant-1", text=str(request.get("text") or ""),
+                                    **{inject.ENTRY_REPORT_FIELD: True, inject.ENTRY_REPLY_TO_FIELD: ROOT, "kept": True})
                 self._respond(200, {"conversation": key, "root": ROOT})
                 return
             body = self.server.submit(request)

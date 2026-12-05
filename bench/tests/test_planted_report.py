@@ -461,6 +461,22 @@ def test_the_retired_relayed_report_directive_names_its_retirement_and_reaches_n
     assert got.output == ""
 
 
+def test_a_refused_reply_is_unavailable_not_graded(monkeypatch):
+    """The door refused the reply's submission (not the agent's doing): infrastructure."""
+    refused = AgentResult(output="", trajectory=[], tokens={}, errors=["the door refused the submission"],
+                          metadata={"outcome": inject.OUTCOME_NOT_ACCEPTED})
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_execute_inject", lambda self, text, follow_up=None: refused)
+    t = harness._InjectPlantTransport(harness.KubeAgentsHarness(), "run-1", "case-1", "1")
+    with pytest.raises(planted_report.PlantUnavailable, match="refused the submission"):
+        t.reply("inject:c", "what was in the report?", "task-plant-1")
+
+
+def test_the_retired_directive_with_fields_glued_on_still_names_its_retirement():
+    got = harness.KubeAgentsHarness()._execute("[bench:reply-under-relayed-report]opening: Check node pools.")
+    assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "retired (#8000)" in got.errors[0]
+
+
 def test_an_unknown_directive_keeps_the_newer_than_the_grader_reason():
     got = harness.KubeAgentsHarness()._execute("[bench:reply-under-some-future-thing]\nask: x")
     assert got.errors and got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)

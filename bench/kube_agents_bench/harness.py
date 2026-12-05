@@ -4353,10 +4353,12 @@ class KubeAgentsHarness(AgentHarness):
         if replay is not None:
             return self._execute_card_wake(replay, workspace_path)
         unknown = _unknown_directive(prompt)
-        if unknown in _RETIRED_DIRECTIVES:
-            # Infrastructure, never sent to the agent, as any unknown directive.
+        retired = next((d for d in _RETIRED_DIRECTIVES if unknown.startswith(d)), "") if unknown else ""
+        if retired:
+            # Infrastructure, never sent to the agent, as any unknown directive. Matched
+            # as a prefix, so fields glued onto the directive's line still name it.
             return _infra_failure(
-                f"the prompt opens with {unknown!r}, a bench directive {_RETIRED_DIRECTIVES[unknown]}"
+                f"the prompt opens with {retired!r}, a bench directive {_RETIRED_DIRECTIVES[retired]}"
             )
         if unknown:
             # Sent on, the directive would reach the agent as part of an
