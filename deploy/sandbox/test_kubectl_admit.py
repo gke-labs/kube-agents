@@ -469,9 +469,16 @@ class AdmitTest(AdmitFixture):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.SLOT_DIR, slots, 10000)
         seen = []
+        clock = [100.0]
+
+        def advance_sleep(_s):
+            seen.append(os.listdir(admit.WAIT_DIR))
+            clock[0] += admit.ADMIT_WAIT_SECONDS + 1.0
+
         with mock.patch.object(admit, "alive", side_effect=lambda pid: pid != 99999), \
-                mock.patch.object(admit.time, "sleep", side_effect=lambda _s: seen.append(os.listdir(admit.WAIT_DIR))), \
-                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 0.05):
+                mock.patch.object(admit.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(admit.time, "sleep", side_effect=advance_sleep), \
+                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 1.0):
             self.assertEqual(self.admit("logs", "x"), admit.REFUSED_BUSY)
         self.assertIn([str(os.getpid())], seen)
         self.assertEqual(os.listdir(admit.WAIT_DIR), [])
@@ -501,9 +508,16 @@ class OnBusyRunTest(AdmitFixture):
         slots = admit.max_slots(guard.high_watermark(2 * GIB))
         self.fill(admit.SLOT_DIR, slots, 10000)
         waited = []
+        clock = [100.0]
+
+        def advance_sleep(s):
+            waited.append(s)
+            clock[0] += admit.ADMIT_WAIT_SECONDS + 1.0
+
         with mock.patch.object(admit, "alive", side_effect=lambda pid: pid != 99999), \
-                mock.patch.object(admit.time, "sleep", side_effect=waited.append), \
-                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 0.05):
+                mock.patch.object(admit.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(admit.time, "sleep", side_effect=advance_sleep), \
+                mock.patch.object(admit, "ADMIT_WAIT_SECONDS", 1.0):
             for argv in [("logs", "x"), ("get", "nodes", "-o", "json")]:
                 with self.subTest(argv=argv), self.assertRaisesRegex(SystemExit, "pass_through"):
                     self.admit(*argv)
