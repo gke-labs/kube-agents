@@ -191,10 +191,69 @@ var (
 	reSourceIncidentRef = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
 )
 
-// RecordSource is one item a record's claim rests on.
+// RecordSource is one item a record's claim rests on. A typed entry names a
+// type from the closed set and a ref its grammar parses; it is the only form
+// a project record's sources are read in. Any other entry OKF v0.2 allows (a
+// string, or a mapping without a closed-set type) is free-form: kept and
+// written back as it came, never checked and never tagged.
 type RecordSource struct {
 	Type string `json:"type" yaml:"type"`
 	Ref  string `json:"ref" yaml:"ref"`
+	// raw is the entry as written when it isn't exactly {type, ref} strings.
+	raw string
+}
+
+// UnmarshalJSON reads a typed entry or keeps a free-form one as written.
+// sigs.k8s.io/yaml goes through JSON, so frontmatter reads here too.
+func (s *RecordSource) UnmarshalJSON(b []byte) error {
+	*s = RecordSource{}
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || b[0] != '{' {
+		s.raw = string(b)
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	exact := len(m) == 2
+	for _, k := range []string{"type", "ref"} {
+		v, ok := m[k]
+		var str string
+		if !ok || json.Unmarshal(v, &str) != nil {
+			exact = false
+			continue
+		}
+		if k == "type" {
+			s.Type = str
+		} else {
+			s.Ref = str
+		}
+	}
+	if !exact {
+		s.raw = string(b)
+	}
+	return nil
+}
+
+// MarshalJSON writes a free-form entry back as it came.
+func (s RecordSource) MarshalJSON() ([]byte, error) {
+	if s.raw != "" {
+		return []byte(s.raw), nil
+	}
+	return json.Marshal(struct {
+		Type string `json:"type"`
+		Ref  string `json:"ref"`
+	}{s.Type, s.Ref})
+}
+
+// sourceIsTyped is true when an entry names a type from the closed set.
+func sourceIsTyped(src RecordSource) bool {
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue, SourceTypeIncident:
+		return true
+	}
+	return false
 }
 
 // SourceRefusal is why one source can't be checked, or "" when it parses: a
@@ -216,18 +275,32 @@ func SourceRefusal(src RecordSource) string {
 	return ""
 }
 
-// SourcesRefusal is why a record's sources can't stand, or "": no source at
-// all, or the first source that fails. Every source must pass.
+// SourcesRefusal is why a project record's sources can't stand, or "". Every
+// typed entry must parse and at least one must be there; free-form entries
+// are skipped. With no typed entry, a mapping naming another type is
+// unknown-source-type and anything else is no-source. A shared record's
+// sources are never refused.
 func SourcesRefusal(sources []RecordSource) string {
-	if len(sources) == 0 {
-		return SourceRefusalNone
-	}
+	typed, otherType := false, false
 	for _, src := range sources {
+		if !sourceIsTyped(src) {
+			if strings.TrimSpace(src.Type) != "" {
+				otherType = true
+			}
+			continue
+		}
 		if why := SourceRefusal(src); why != "" {
 			return why
 		}
+		typed = true
 	}
-	return ""
+	switch {
+	case typed:
+		return ""
+	case otherType:
+		return SourceRefusalUnknownType
+	}
+	return SourceRefusalNone
 }
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
@@ -341,8 +414,9 @@ type RecordMeta struct {
 	Evidence     RecordEvidence `json:"evidence,omitempty" yaml:"evidence,omitempty"`
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
-	// Sources are the items the record's claim rests on. Required on a
-	// project record; checked wherever present.
+	// Sources are the items the record's claim rests on. A project record
+	// needs a typed one (SourcesRefusal); on a shared record they're never
+	// refused, and only passing typed entries are tagged.
 	Sources []RecordSource `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
 
@@ -547,8 +621,8 @@ func (r Record) Tags() []string {
 		seen[SharedTag] = struct{}{}
 	}
 	for _, src := range r.Meta.Sources {
-		if t := strings.TrimSpace(src.Type); t != "" {
-			seen[sourceTagPrefix+t] = struct{}{}
+		if SourceRefusal(src) == "" {
+			seen[sourceTagPrefix+strings.TrimSpace(src.Type)] = struct{}{}
 		}
 	}
 	if r.Meta.ID != "" {
@@ -1005,7 +1079,7 @@ func ValidateRecord(r Record) []string {
 	if r.Meta.Status == StatusSuperseded && r.Meta.SupersededBy == "" {
 		errs = append(errs, "a superseded record requires superseded_by")
 	}
-	if r.IsProject() || len(r.Meta.Sources) > 0 {
+	if r.IsProject() {
 		if why := SourcesRefusal(r.Meta.Sources); why != "" {
 			errs = append(errs, "sources: "+why)
 		}

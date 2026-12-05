@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -78,42 +79,82 @@ func TestSourcesAgreeWithTheSharedFixture(t *testing.T) {
 	}
 }
 
-func TestEverySourceMustPassAndNoneIsNoSource(t *testing.T) {
-	if got := SourcesRefusal(nil); got != SourceRefusalNone {
-		t.Errorf("no sources: %q, want %q", got, SourceRefusalNone)
+// The record cases decision_memory.py is held to as well: each sources list
+// is read from frontmatter as written, validated, tagged, and written back
+// unchanged, free-form entries included.
+func TestRecordSourcesAgreeWithTheSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile("testdata/record_sources.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := SourcesRefusal([]RecordSource{}); got != SourceRefusalNone {
-		t.Errorf("an empty list: %q, want %q", got, SourceRefusalNone)
+	var fixture struct {
+		Records []struct {
+			Name, Role, Want string
+			Sources          json.RawMessage
+			Tags             []string
+		} `json:"records"`
 	}
-	if got := SourcesRefusal([]RecordSource{goodPR, {Type: "pr", Ref: "nope"}}); got != SourceRefusalBadRef {
-		t.Errorf("two sources, one failing: %q, want %q", got, SourceRefusalBadRef)
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
 	}
-	if got := SourcesRefusal([]RecordSource{goodPR, {Type: "issue", Ref: "acme/gitops#3"}}); got != "" {
-		t.Errorf("two good sources refused: %q", got)
+	if len(fixture.Records) < 15 {
+		t.Fatalf("fixture has %d record cases", len(fixture.Records))
 	}
-}
-
-func TestAProjectRecordNeedsSourcesAndAnyRecordsSourcesAreChecked(t *testing.T) {
-	hasErr := func(errs []string, want string) bool {
-		return slices.ContainsFunc(errs, func(e string) bool { return e == "sources: "+want })
-	}
-	if errs := ValidateRecord(projectRecord("LES-2026-101")); !hasErr(errs, SourceRefusalNone) {
-		t.Errorf("a project record with no sources validated: %v", errs)
-	}
-	if errs := ValidateRecord(projectRecord("LES-2026-102", goodPR, RecordSource{Type: "record", Ref: "x"})); !hasErr(errs, SourceRefusalUnknownType) {
-		t.Errorf("a project record with one unknown source validated: %v", errs)
-	}
-	if errs := ValidateRecord(projectRecord("LES-2026-103", goodPR)); len(errs) != 0 {
-		t.Errorf("a sourced project record refused: %v", errs)
-	}
-	shared := projectRecord("LES-2026-104")
-	shared.Meta.Role = RoleManaged
-	if errs := ValidateRecord(shared); len(errs) != 0 {
-		t.Errorf("a shared record with no sources refused: %v", errs)
-	}
-	shared.Meta.Sources = []RecordSource{{Type: "pr", Ref: "not a ref"}}
-	if errs := ValidateRecord(shared); !hasErr(errs, SourceRefusalBadRef) {
-		t.Errorf("a shared record's bad source validated: %v", errs)
+	for _, c := range fixture.Records {
+		t.Run(c.Name, func(t *testing.T) {
+			role := RoleProject
+			if c.Role != "project" {
+				role = RoleManaged
+			}
+			fm := "id: LES-2026-150\ntype: lesson\nstatus: proposed\ntitle: Checkout crash loop\ndate: \"2026-12-01\"\nrepo: " + testProjectRepo + "\nrole: " + role + "\nscope:\n  paths: [apps/checkout/**]\n"
+			if c.Sources != nil {
+				fm += "sources: " + string(c.Sources) + "\n"
+			}
+			rec, err := ParseRecord("---\n"+fm+"---\n\n## Summary\nx\n", "knowledge/lessons/LES-2026-150.md")
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			got := ""
+			for _, e := range ValidateRecord(rec) {
+				if after, ok := strings.CutPrefix(e, "sources: "); ok {
+					got = after
+				}
+			}
+			if got != c.Want {
+				t.Errorf("sources refusal %q, want %q", got, c.Want)
+			}
+			var tags []string
+			for _, tag := range rec.Tags() {
+				if after, ok := strings.CutPrefix(tag, sourceTagPrefix); ok {
+					tags = append(tags, after)
+				}
+			}
+			slices.Sort(tags)
+			if !slices.Equal(tags, c.Tags) && len(tags)+len(c.Tags) > 0 {
+				t.Errorf("source tags %v, want %v", tags, c.Tags)
+			}
+			text, err := RenderRecord(rec.Meta, rec.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			again, err := ParseRecord(text, rec.Path)
+			if err != nil {
+				t.Fatalf("re-parse: %v", err)
+			}
+			if !slices.Equal(again.Meta.Sources, rec.Meta.Sources) {
+				t.Errorf("written back as %+v, read as %+v", again.Meta.Sources, rec.Meta.Sources)
+			}
+			// An empty list is dropped on write (omitempty), as before.
+			if c.Sources != nil && string(c.Sources) != "[]" {
+				var want, back any
+				_ = json.Unmarshal(c.Sources, &want)
+				b, _ := json.Marshal(again.Meta.Sources)
+				_ = json.Unmarshal(b, &back)
+				if !reflect.DeepEqual(want, back) {
+					t.Errorf("written back as %s, want %s", b, c.Sources)
+				}
+			}
+		})
 	}
 }
 
@@ -542,23 +583,38 @@ func TestAPersistsOutcomeKeepsTheRecordsOwnSources(t *testing.T) {
 	t.Fatal("LES-2026-210 missing")
 }
 
-func TestAnOutcomeWithABadSourceWritesNothing(t *testing.T) {
+// An event's sources are never refused: every record an outcome writes is
+// shared, so an entry that isn't a passing typed one is kept as written and
+// never tagged.
+func TestAnOutcomesFreeFormSourcesAreKeptAndNeverTagged(t *testing.T) {
 	repoDir := t.TempDir()
 	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range [][]RecordSource{{{Type: "ticket", Ref: "X-1"}}, {goodPR, {Type: SourceTypePR, Ref: "acme/gitops"}}} {
-		_, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
-			Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
-			Repo: "acme/infra", PRNumber: 312, Title: "x", Rule: "y", Sources: bad,
-		}, "")
-		if err == nil || !strings.Contains(err.Error(), "outcome sources") {
-			t.Errorf("sources %+v: err = %v, want the sources refusal", bad, err)
-		}
+	var sources []RecordSource
+	if err := json.Unmarshal([]byte(`["https://example.com/postmortem", {"type": "url", "ref": "https://example.com/x"}, {"type": "pr", "ref": "acme/gitops"}, {"type": "pr", "ref": "acme/gitops#9"}]`), &sources); err != nil {
+		t.Fatal(err)
 	}
-	if recs, _ := LoadRecords(repoDir); len(recs) != 0 {
-		t.Fatalf("a refused event wrote %d records", len(recs))
+	if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+		Schema: OutcomeSchema, Kind: OutcomeProposed, RecordType: RecordTypeLesson,
+		Repo: "acme/infra", PRNumber: 312, Title: "x", Rule: "y", Sources: sources,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	recs, _ := LoadRecords(repoDir)
+	if len(recs) != 1 {
+		t.Fatalf("wrote %d records, want 1", len(recs))
+	}
+	if !slices.Equal(recs[0].Meta.Sources, sources) {
+		t.Errorf("sources came back %+v, want %+v", recs[0].Meta.Sources, sources)
+	}
+	if errs := ValidateRecord(recs[0]); slices.ContainsFunc(errs, func(e string) bool { return strings.HasPrefix(e, "sources:") }) {
+		t.Errorf("a shared record's sources were refused: %v", errs)
+	}
+	tags := recs[0].Tags()
+	if !slices.Contains(tags, "source:pr") || slices.Contains(tags, "source:url") {
+		t.Errorf("tags %v: want source:pr from the passing entry and no source:url", tags)
 	}
 }
 
