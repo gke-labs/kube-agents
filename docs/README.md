@@ -113,7 +113,8 @@ hand-written documents (a region may be spliced into several pages), and the
 line-number pins inside the governance cron prompts. `scripts/generate_docs.py`
 (run via `make docs-generate`) rewrites everything between the markers;
 `scripts/generate_sop_geography.py` (run first by the same target) rewrites the
-pins' digits and nothing else. Everything outside the markers and the pins is
+pins' digits and nothing else; a prompt that holds placeholders for its pins
+gets its numbers in the image build. Everything outside the markers and the pins is
 hand-written. Never edit inside the markers — edit the source and regenerate.
 
 <!-- prettier-ignore -->
@@ -135,7 +136,7 @@ hand-written. Never edit inside the markers — edit the source and regenerate.
 | `tests/data/footprint_profiles.json` (whole file) | none | The same profiles' `kube-agents.quotaRequirements` totals, which the installer's footprint summary test reads |
 | `hack/replay-proxy/README.md` | `<!-- BEGIN GENERATED: replay-baseline-metrics -->` | `METRICS` and `CASE_METRICS` in `hack/replay-proxy/baseline_report.py` |
 | `README.md` | `<!-- BEGIN GENERATED: capabilities -->` | The enabled entries of `agents/platform/cron/jobs.json` that carry the `fleet-audit` skill, with the SOP each prompt names, and the skill directories under `agents/platform/skills/`, `agents/cluster/skills/` and `agents/tse/skills/` |
-| `agents/platform/cron/jobs.json` — the SOP length and checks-section line range each governance prompt cites | none: `scripts/generate_sop_geography.py` rewrites the digits in place (`make docs-generate` runs it first) | The `agents/platform/governance/*_sop.md` each prompt names |
+| `agents/platform/cron/jobs.json` — the SOP length and checks-section line range each governance prompt cites | none: `scripts/generate_sop_geography.py` rewrites the digits in place (`make docs-generate` runs it first); for a prompt that holds placeholders, `deploy/docker/Dockerfile` runs it with `--fill` on the image's copy | The `agents/platform/governance/*_sop.md` each prompt names |
 
 CI enforcement: `make docs-check` runs the same checks as
 `.github/workflows/docs-check.yml` —
