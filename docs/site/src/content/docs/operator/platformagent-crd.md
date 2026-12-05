@@ -88,6 +88,8 @@ A one-server bus starts its server with a `stale-cluster-meta` init step. A serv
 4. **The conversion.** The bus renders three servers. On a cluster that provisions nodes on demand, such as Autopilot, that includes the nodes for servers 1 and 2. The conversion has 15 minutes of its own (`status.busMigration.phaseDeadline`) to get all three Ready, so a cluster that cannot schedule servers 1 and 2 turns the run back then, not at the run's two-hour deadline.
 5. **The restore.** The operator's restore pod restores each stream, with its consumers, and raises it to three replicas. Before it restores a stream, it checks the snapshot against the operator's digests and against the operator's policy for that stream: its subjects, limits and retention. The stream comes back with the limits the install renders now. A snapshot that does not fit them is refused, which turns the run back: more bytes than the rendered `max_bytes`, or an oldest message older than the rendered `max_age`. After, it checks the restored stream against the same policy and deletes one that fails.
 
+   A restore attempt that fails partway is retried, after a wait of 7 seconds for the server to clean up the failed attempt, whose cleanup would otherwise remove the retried stream. Before the step ends, it checks that every restored stream is still on the bus; a stream that vanished fails the step, with the snapshot kept.
+
    The one exception to the rendered limits is `max_consumers`. It is raised to the rendered value when the snapshot's is lower, and never lowered. A wider stream, or one with no limit, keeps its own, because its consumers must still fit.
 
 6. **The settle.** Once every stream is raised, the restore pod waits, up to 5 minutes for all of them together, until each stream's replicas are current and each restored durable consumer answers from its leader. A stream that doesn't settle in that time turns the run back, like any failed restore.
@@ -1061,7 +1063,9 @@ Abstracts the pod/deployment configuration. The controller synthesises a `Deploy
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
   scheduled. Pod-scoped, so it covers the agent, both injected sidecars, anything in
   `initContainers`/`sidecars`, and the OCI image volumes `AgentPlugin`s mount.
-- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`).
+- `browserArgs` — extra command-line args for the agent's browser (e.g. `--no-sandbox`). The agent
+  image ships no browser and every profile disables the `browser` toolset, so the field takes
+  effect only on an image you build with a browser in it.
 - `availability.replicas` — the gateway's replica count, default 1. The operator runs the gateway
   as a single replica: a value above 1 renders exactly what 1 renders (one replica, `Recreate`, no
   leader election, ReadWriteOnce default claims), and the `ReplicasLimited` condition
@@ -2239,7 +2243,7 @@ Two installs reach `A2AProvisionFailed` from opposite ends:
 
 The script's refusal quotes both numbers, the rule it read the count by, and whether it capped it. Where a sidecar's entry took the bridge's default because the render could not read it as a count (a `valueFrom`, or a reference to one), the condition's message says the count is what the render read rather than what the CR declares, and states that rule. The script also prints a `NOTE:` on every run, refused or not, when an entry took the default or a sidecar carries `envFrom` with no `BRIDGE_CONCURRENCY` in `env`, a key the render does not read, since the budget may then be short for the real count.
 
-A stream edit does not clear it: `max_consumers` is the one limit nats-server will not change on a stream that exists, answering an update that carries a different one with `stream configuration update can not change MaxConsumers`, and the rendered bus is pinned to `nats:2.10`. The message names the ways out that do work, and splits them by how they finish:
+A stream edit does not clear it: `max_consumers` is the one limit nats-server will not change on a stream that exists, answering an update that carries a different one with `stream configuration update can not change MaxConsumers`, and the rendered bus is pinned to `nats:2.11`. The message names the ways out that do work, and splits them by how they finish:
 
 | Way out                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | How it finishes                                                                                                                         | What it costs                                   |
 | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |

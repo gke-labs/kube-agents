@@ -1216,7 +1216,12 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("a trigger that binds no stream", write(grant=trigger(stream=""))),
             ("no trigger", write(grant=None)),
             ("a user origin", write(grant=trigger(origin="user"))),
-            ("a profile outside the allowlist", write(profile="auditor")),
+            # Outside the allowlist, a profile writes only with its own
+            # stream's trigger (#5622, the next test): never without one, or
+            # with another stream's.
+            ("a profile outside the allowlist with no trigger", write(profile="auditor", grant=None)),
+            ("a profile outside the allowlist with another stream's trigger",
+             write(profile="auditor", grant=trigger("obtainability-audit"))),
             ("no task credential", write(profile=None)),
             ("the wrong repository key", write(request_key="acme%2Fterraform")),
             ("no_forge beside a GitOps repository", write(request_key="no_forge%2Flocal")),
@@ -1629,6 +1634,147 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ):
             with self.subTest(name):
                 self.assertIsNotNone(rule)
+
+    def test_A3_a_scheduled_profile_task_outside_the_allowlist_reaches_only_its_own_stream(self) -> None:
+        # #5622: a profile not on the reports allowlist (helpers), holding its
+        # built-in schedule's trigger `schedule/<stream>`, reads and writes
+        # that one stream on the install's key, and nothing else: not another
+        # stream, not the list of every stream, not without the trigger. An
+        # allowlisted profile reads as it did.
+        cp = h.credential_proxy
+        stream, key, other_key = "sa-role-watch", "acme%2Fgitops", "acme%2Fterraform"
+        allowlist = frozenset({"fleet-audit", "platform"})
+        profile = cp.CALLER_ROLE_PROFILE
+        asked: list = []
+
+        def install_key() -> str:
+            asked.append(1)
+            return key
+
+        def trigger(name: str = f"schedule/{stream}", origin: str = "builtin", bound: str = stream) -> object:
+            return types.SimpleNamespace(name=name, origin=origin, stream=bound)
+
+        def read(route: str = cp.REPORT_ROUTE_LATEST, audit: str = stream, request_key: object = key,
+                 grant: object = "match", caller: object = "helpers") -> str | None:
+            return cp.report_read_permitted(
+                profile, caller, allowlist, route, request_key,
+                trigger() if grant == "match" else grant, audit, install_key,
+            )
+
+        def write(audit: str = stream, request_key: str = key, grant: object = "match",
+                  caller: object = "helpers") -> str | None:
+            return cp.report_write_permitted(
+                profile, caller, trigger() if grant == "match" else grant, audit, request_key, key, allowlist,
+            )
+
+        # Its own stream: every per-stream read, and the writes.
+        for route in (cp.REPORT_ROUTE_LATEST, cp.REPORT_ROUTE_RUNS, cp.REPORT_ROUTE_RUN, cp.REPORT_ROUTE_RUN_START,
+                      cp.REPORT_ROUTE_DECLARED, cp.REPORT_ROUTE_STATE, cp.REPORT_ROUTE_REPORT):
+            with self.subTest(own_read=route):
+                self.assertIsNone(read(route))
+        self.assertIsNone(write())
+        # Nothing else.
+        for name, got, rule in (
+            ("another stream's read", read(audit="compliance-audit"), cp.RULE_REPORT_TRIGGER_STREAM),
+            ("another stream's write", write(audit="compliance-audit"), cp.RULE_REPORT_TRIGGER_STREAM),
+            ("the list of every stream", read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None),
+             cp.RULE_REPORT_OWN_STREAM_ROUTE),
+            ("an unknown route", read(None), cp.RULE_REPORT_OWN_STREAM_ROUTE),
+            ("no trigger, read", read(grant=None), cp.RULE_REPORT_PROFILE),
+            ("no trigger, write", write(grant=None), cp.RULE_REPORT_PROFILE),
+            ("a user schedule's trigger, read", read(grant=trigger(origin="user")), cp.RULE_REPORT_TRIGGER_ORIGIN),
+            ("a user schedule's trigger, write", write(grant=trigger(origin="user")), cp.RULE_REPORT_TRIGGER_ORIGIN),
+            ("a trigger named for another source", read(grant=trigger(name="stall-watch")),
+             cp.RULE_REPORT_TRIGGER_STREAM),
+            ("another repository key, read", read(request_key=other_key), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no_forge beside a GitOps repository", read(request_key="no_forge%2Flocal"), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no key", read(request_key=None), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("another repository key, write", write(request_key=other_key), cp.RULE_REPORT_REPOSITORY_KEY),
+            ("no task credential", read(caller=None), cp.RULE_REPORT_NO_TASK),
+        ):
+            with self.subTest(name):
+                self.assertEqual(rule, got)
+        # A refused route or trigger costs no read of the install's key.
+        asked.clear()
+        read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None)
+        read(audit="compliance-audit")
+        self.assertEqual([], asked)
+        # The install's key unreadable: the caller answers it, nothing is read.
+        def unreadable() -> str:
+            raise cp.ReportStoreUnavailable("unreadable")
+        with self.assertRaises(cp.ReportStoreUnavailable):
+            cp.report_read_permitted(profile, "helpers", allowlist, cp.REPORT_ROUTE_LATEST, key, trigger(), stream,
+                                     unreadable)
+        # An install with no repository: no_forge is its one key.
+        self.assertIsNone(cp.report_read_permitted(
+            profile, "helpers", allowlist, cp.REPORT_ROUTE_LATEST, "no_forge%2Flocal", trigger(), stream, lambda: None))
+        # The allowlist unset or empty still switches profile tasks off the
+        # store, own stream included: an install that left it unset gains
+        # nothing on upgrade. A profile claim that isn't a name reaches nothing.
+        for name, got in (
+            ("read, allowlist empty", cp.report_read_permitted(
+                profile, "helpers", frozenset(), cp.REPORT_ROUTE_LATEST, key, trigger(), stream, install_key)),
+            ("write, allowlist empty", cp.report_write_permitted(
+                profile, "helpers", trigger(), stream, key, key, frozenset())),
+            ("read, profile not a name", read(caller=["helpers"])),
+            ("read, empty profile", read(caller="")),
+            ("write, profile not a name", write(caller=["helpers"])),
+        ):
+            with self.subTest(switched_off=name):
+                self.assertEqual(cp.RULE_REPORT_PROFILE, got)
+        # An allowlisted profile is unchanged: every stream, the list, any key,
+        # with or without a trigger.
+        for name, got in (
+            ("the list", read(cp.REPORT_ROUTE_LIST, audit=None, request_key=None, caller="fleet-audit")),
+            ("another stream", read(audit="compliance-audit", caller="fleet-audit")),
+            ("another key", read(request_key=other_key, caller="fleet-audit")),
+            ("no trigger", read(grant=None, caller="fleet-audit")),
+        ):
+            with self.subTest(allowlisted=name):
+                self.assertIsNone(got)
+        self.assertEqual(cp.RULE_REPORT_NO_TRIGGER, write(grant=None, caller="fleet-audit"))
+
+        # Through the handler: the helpers task's own-stream read and write
+        # reach the store; the list and another stream don't.
+        relayed: list = []
+
+        class Store:
+            def relay(self, method, path, body, writer=None):
+                relayed.append((method, path))
+                return 200, b"{}", None
+
+        task = types.SimpleNamespace(profile="helpers", trigger=trigger(), task="task-0a1b", report_only=True)
+
+        def handle(method: str, path: str) -> list:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.command, handler.path = method, path
+            handler.principal = types.SimpleNamespace(role=profile, task=task, describe=lambda: "helpers")
+            handler.report_store = Store()
+            handler.report_profiles = allowlist
+            handler.headers = email.message.Message()
+            replies: list = []
+            handler._json = lambda status, body: replies.append(int(status))
+            handler._refuse_audit_report = lambda status, body: replies.append((int(status), body.get("rule")))
+            handler._write_audit_report_answer = lambda status, payload, writer=None: replies.append(int(status))
+            handler._log_audit_report = lambda status, outcome: None
+            handler._handle_audit_reports()
+            return replies
+
+        own = f"/v1/audit-reports/{stream}/{key}"
+        with mock.patch.object(cp, "report_install_store_keys", return_value=(key, frozenset({key}))):
+            self.assertEqual([200], handle("GET", f"{own}/latest"))
+            self.assertEqual([200], handle("GET", f"{own}/runs/state-task-0a1b"))
+            for method, path, rule in (
+                ("GET", "/v1/audit-reports", cp.RULE_REPORT_OWN_STREAM_ROUTE),
+                ("GET", f"/v1/audit-reports/compliance-audit/{key}/latest", cp.RULE_REPORT_TRIGGER_STREAM),
+                ("GET", f"/v1/audit-reports/{stream}/{other_key}/latest", cp.RULE_REPORT_REPOSITORY_KEY),
+                ("PUT", f"/v1/audit-reports/compliance-audit/{key}/latest", cp.RULE_REPORT_TRIGGER_STREAM),
+            ):
+                with self.subTest(handler=(method, path)):
+                    self.assertEqual([(403, rule)], handle(method, path))
+            self.assertEqual([("GET", f"{own}/latest"), ("GET", f"{own}/runs/state-task-0a1b")], relayed)
+        with mock.patch.object(cp, "report_install_store_keys", side_effect=cp.ReportStoreUnavailable("unreadable")):
+            self.assertEqual([(503, None)], handle("GET", f"{own}/latest"))
 
     def test_A3_the_a2a_report_reader_reads_one_publish_key_report_as_the_gateway(self) -> None:
         # The A2A gateway's report reader (#5618) holds the a2a-reports role.

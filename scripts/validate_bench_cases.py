@@ -466,13 +466,6 @@ FIXTURE_NOT_READY = {
         "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed-partial across
-    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed-partial": (
-        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
-        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
     # the DENY's destination range taken from the world-open VM's address (#7678).
     "networking-health-check-shadowed-destination": (
@@ -730,6 +723,13 @@ FIXTURE_NOT_READY = {
         "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
         "short-lived reservation, as the case header says"
     ),
+    # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
+    "stockout-shared-reservation-owner-reference": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "
@@ -905,7 +905,15 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
-    "reply_chat": ("headline", "next_step", "min_choices", "max_option_words"),
+    "reply_chat": (
+        "headline",
+        "next_step",
+        "min_choices",
+        "max_option_words",
+        "any_of_patterns",
+        "forbidden_patterns",
+        "headline_sentence",
+    ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks

@@ -469,11 +469,31 @@ class RefusalTest(RoutesTestCase):
         self.assert_refused(self.request("PUT", f"{STREAM}/latest", token="t"), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
 
     def test_a_profile_outside_the_allowlist(self):
-        for allowlist in (frozenset(), frozenset({"fleet-audit", "platform"})):
-            CredentialProxyHandler.report_profiles = allowlist
-            for method, path in READS + WRITES:
-                with self.subTest(allowlist=sorted(allowlist), method=method, path=path):
-                    self.assert_refused(self.request(method, path, token=REPORT["token"]), credential_proxy.RULE_REPORT_PROFILE)
+        # The allowlist unset or empty: no profile task reaches the store, its
+        # own schedule's stream included.
+        CredentialProxyHandler.report_profiles = frozenset()
+        for method, path in READS + WRITES:
+            with self.subTest(allowlist=[], method=method, path=path):
+                self.assert_refused(self.request(method, path, token=REPORT["token"]), credential_proxy.RULE_REPORT_PROFILE)
+        # The allowlist set: a profile outside it holding its schedule's
+        # trigger reaches that stream alone (#5622), never the list of streams
+        # or another stream.
+        CredentialProxyHandler.report_profiles = frozenset({"fleet-audit", "platform"})
+        self.assert_refused(
+            self.request("GET", "/v1/audit-reports", token=REPORT["token"]), credential_proxy.RULE_REPORT_OWN_STREAM_ROUTE
+        )
+        other = f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}"
+        for method, path in (("GET", f"{other}/latest"), ("PUT", f"{other}/latest"), ("DELETE", f"{other}/latest")):
+            with self.subTest(other_stream=(method, path)):
+                self.assert_refused(self.request(method, path, token=REPORT["token"]), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+        self.assert_refused(
+            self.request("GET", f"/v1/audit-reports/{AUDIT}/acme%2Fterraform/latest", token=REPORT["token"]),
+            credential_proxy.RULE_REPORT_REPOSITORY_KEY,
+        )
+        for method, path in READS[1:] + WRITES:
+            with self.subTest(own_stream=(method, path)):
+                self.assert_relayed(method, path, self.request(method, path, token=REPORT["token"]), BODY)
+                self.store.seen.clear()
 
     def test_a_missing_task_credential(self):
         for method, path in READS + WRITES:
@@ -1083,6 +1103,11 @@ class WriteDecisionTest(unittest.TestCase):
         self.assertIsNone(self.write(profile="platform"))
         self.assertIsNone(self.write(key="no_forge%2Flocal", gitops_key=None))
 
+    def test_a_profile_outside_the_allowlist_writes_its_own_schedules_stream(self):
+        # #5622: with the allowlist set, its own stream on the install's key.
+        self.assertIsNone(self.write(profile="auditor"))
+        self.assertEqual(credential_proxy.RULE_REPORT_REPOSITORY_KEY, self.write(profile="auditor", key="acme%2Fterraform"))
+
     def test_each_refusal(self):
         cases = {
             "another schedule": (self.write(trigger=self.trigger(OTHER_AUDIT)), credential_proxy.RULE_REPORT_TRIGGER_STREAM),
@@ -1091,7 +1116,9 @@ class WriteDecisionTest(unittest.TestCase):
             "no stream": (self.write(trigger=task_credential.TaskTrigger("schedule/x", "builtin", "")),
                           credential_proxy.RULE_REPORT_TRIGGER_STREAM),
             "name not the schedule": (self.write(trigger=self.trigger(name="stall-watch")), credential_proxy.RULE_REPORT_TRIGGER_STREAM),
-            "profile outside": (self.write(profile="auditor"), credential_proxy.RULE_REPORT_PROFILE),
+            "profile outside, no trigger": (self.write(profile="auditor", trigger=None), credential_proxy.RULE_REPORT_PROFILE),
+            "profile outside, another stream's trigger": (
+                self.write(profile="auditor", trigger=self.trigger(OTHER_AUDIT)), credential_proxy.RULE_REPORT_TRIGGER_STREAM),
             "empty allowlist": (self.write(allowlist=frozenset()), credential_proxy.RULE_REPORT_PROFILE),
             "no task": (self.write(profile=None), credential_proxy.RULE_REPORT_NO_TASK),
             "profile not a str": (self.write(profile=["fleet-audit"]), credential_proxy.RULE_REPORT_PROFILE),
