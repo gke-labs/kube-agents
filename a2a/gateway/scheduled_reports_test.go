@@ -16,11 +16,13 @@ import (
 const scheduleConversation = "trigger:schedule/kubeagents-system/compliance-audit"
 
 // fakeHomeReporter is a chat.notify route as the scheduled delivery sees it:
-// a home channel ("" for none) and a post that fails while fail says so.
+// a home channel ("" for none) and a post that fails while fail says so,
+// with err when it is set.
 type fakeHomeReporter struct {
 	mu    sync.Mutex
 	home  string
 	fail  func(call int) bool
+	err   error
 	posts []string
 }
 
@@ -35,6 +37,9 @@ func (f *fakeHomeReporter) postHomeReport(_ context.Context, home, thread, text 
 	defer f.mu.Unlock()
 	f.posts = append(f.posts, text)
 	if f.fail != nil && f.fail(len(f.posts)) {
+		if f.err != nil {
+			return homePost{}, f.err
+		}
 		return homePost{}, errors.New("slack answered 503")
 	}
 	return homePost{Platform: lib.NotifyPlatformSlack, ChatID: home, ThreadID: "1763100000.000100", MessageID: "1763100000.000100"}, nil
@@ -352,9 +357,9 @@ func TestScheduledReportStatusReadsTheRunsRecord(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
 	ctx := context.Background()
-	got, err := r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef")
-	if err != nil || got != "" {
-		t.Fatalf("status with no record = %q, %v; want empty", got, err)
+	got, why, err := r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef")
+	if err != nil || got != "" || why != "" {
+		t.Fatalf("status with no record = %q (%q), %v; want empty", got, why, err)
 	}
 	kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
 	if err != nil {
@@ -364,8 +369,8 @@ func TestScheduledReportStatusReadsTheRunsRecord(t *testing.T) {
 		ScheduledReport{JobKey: "compliance-audit", TaskID: "task-0123456789abcdef", Status: scheduledStoredNoHome}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if got, err = r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef"); err != nil || got != scheduledStoredNoHome {
-		t.Fatalf("status = %q, %v; want %s", got, err, scheduledStoredNoHome)
+	if got, why, err = r.g.scheduledReportStatus(ctx, "compliance-audit", "task-0123456789abcdef"); err != nil || got != scheduledStoredNoHome || why != "" {
+		t.Fatalf("status = %q (%q), %v; want %s and no reason", got, why, err, scheduledStoredNoHome)
 	}
 }
 
