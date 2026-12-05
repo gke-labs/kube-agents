@@ -140,6 +140,24 @@ class FleetScopeArgsTest(unittest.TestCase):
             with mock.patch.object(fsa, "SCOPE_DECLARED_FILE", path), mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: "true"}):
                 scope.set(None, None)
                 self.assertFalse(scope.declared, "the file says no scope; a variable cannot invent one either")
+            # The file's "true" holds against a session that sets the variable
+            # to "profile-task": the sandbox's refusal stands, not the task's.
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("true\n")
+            with mock.patch.object(fsa, "SCOPE_DECLARED_FILE", path), \
+                    mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: fsa.SCOPE_DECLARED_PROFILE_TASK}):
+                scope.set(None, None)
+                self.assertFalse(scope.task_scoped, "the file says sandbox; the variable cannot make the run a profile task")
+                self.assertEqual(fsa.DECLARED_SCOPE_ARGS_MISSING_ERROR, scope.override_error("other"))
+                self.assertEqual(fsa.EMPTY_PROJECT_OVERRIDE_ERROR, fsa.empty_project_override_error())
+
+    def test_an_empty_project_override_offers_only_the_remedy_that_works(self):
+        with mock.patch.object(fsa, "SCOPE_DECLARED_FILE", "/nonexistent/scope-declared"):
+            with mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: fsa.SCOPE_DECLARED_PROFILE_TASK}):
+                self.assertEqual(fsa.PROFILE_TASK_EMPTY_PROJECT_OVERRIDE_ERROR, fsa.empty_project_override_error())
+                self.assertNotIn("omit the flag", fsa.empty_project_override_error())
+            with mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: "true"}):
+                self.assertEqual(fsa.EMPTY_PROJECT_OVERRIDE_ERROR, fsa.empty_project_override_error())
 
     def test_a_project_number_override_is_refused_with_the_remedy_not_as_outside(self):
         scope = fsa.DeclaredScope()

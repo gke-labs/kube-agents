@@ -122,6 +122,9 @@ DECLARED_SCOPE_OVERRIDE_UNREAD_ERROR = (
 )
 # A --project with no value, as `--project \"$VAR\"` with the variable unset produces.
 EMPTY_PROJECT_OVERRIDE_ERROR = "the project override was given with no value; pass a project id, or omit the flag to sweep the declared scope"
+# The same in a profile task, where omitting the flag is refused too: the
+# task names its project, so that is the one remedy.
+PROFILE_TASK_EMPTY_PROJECT_OVERRIDE_ERROR = "the project override was given with no value; pass the project id the task names"
 SCOPE_ARG_SEPARATORS = r"[,\s]+"
 # One --scope-exclude-clusters entry: project/location/cluster, each part as the
 # CRD admits it (ScopeClusterRef), so an entry can carry no separator of its own.
@@ -213,6 +216,15 @@ def _scope_declared_value() -> str:
             return handle.read().strip().lower()
     except OSError:
         return os.environ.get(SCOPE_DECLARED_ENV, "").strip().lower()
+
+
+def empty_project_override_error() -> str:
+    """The refusal for a `--project` with no value, with the remedy that
+    works where the collector runs: in a profile task a run with no flag is
+    refused as well, so only a project id is offered there."""
+    if _scope_declared_value() == SCOPE_DECLARED_PROFILE_TASK:
+        return PROFILE_TASK_EMPTY_PROJECT_OVERRIDE_ERROR
+    return EMPTY_PROJECT_OVERRIDE_ERROR
 
 
 def sandbox_declares_scope() -> bool:
