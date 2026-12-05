@@ -3669,6 +3669,92 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             "the callout derives a session a publish grant on the notify route",
         )
 
+    TURN_CREDENTIAL_ASK_PROBE = "credential.session.turn.chat-otter-0001"
+    TURN_CREDENTIAL_REPLY_PROBE = "credential.session.turnreply.chat-otter-0001.r1"
+
+    @classmethod
+    def _conf_subscribe_grants(cls) -> dict[str, list[str]]:
+        """Every static user's subscribe allow-list, out of the rendered nats.conf.
+
+        Read per user block, so a user with no subscribe block cannot borrow
+        the next user's; the allow list alone, as `_conf_publish_grants` reads
+        publish, so a deny is never reported as a grant.
+        """
+        conf = h.text("a2a_rendered_nats_conf")
+        grants = {}
+        starts = [m for m in re.finditer(r"\buser:\s*(\S+)", conf)]
+        for i, m in enumerate(starts):
+            end = starts[i + 1].start() if i + 1 < len(starts) else len(conf)
+            block = re.search(r"subscribe\s*\{\s*allow\s*=\s*\[([^\]]*)\]", conf[m.end():end], re.DOTALL)
+            grants[m.group(1)] = re.findall(r'"([^"]+)"', block.group(1)) if block else []
+        return grants
+
+    def test_A3_a_turn_credential_ask_has_one_writer_and_its_answer_has_one(self) -> None:
+        """A session pod's ask for its turn's credential, and the answer (#7878).
+
+        The gateway mints the credential of the turn the ask names against the
+        pod the ask's subject names, so a principal that could ask in a pod's
+        name could have a credential minted for a turn it does not run; and
+        the answer carries the credential, so a second writer on the answer
+        namespace -- a session pod included -- could hand a pod a forged one.
+        Only the session pod asks, in its own name, on the exact subject the
+        callout derives from its attested pod; only the gateway answers.
+        """
+        grants = self._rendered_publish_grants()
+        for probe, want in ((self.TURN_CREDENTIAL_ASK_PROBE, []), (self.TURN_CREDENTIAL_REPLY_PROBE, ["gateway"])):
+            writers = sorted(
+                builder for builder, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow)
+            )
+            self.assertEqual(want, writers, f"rendered principals whose publish grants reach {probe}")
+        session = h.go_function_body(h.text("a2a_session_grants"), "sessionGrants")
+        self.assertIn(
+            "g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))",
+            session,
+            "the callout no longer derives a session the ask on its own pod's exact subject",
+        )
+        # No other spelling of the ask or the answer reaches a session's
+        # publish list: no wildcard ask, and no answer at all.
+        self.assertNotRegex(
+            self._session_publish_derivation(),
+            # Identifiers, not subject text: sessionGrants spells grants from
+            # lib constants, and its comments name the subjects in prose.
+            r"SessionTurnCredentialAskWildcard|g\.Publish = append\(g\.Publish, lib\.SessionTurnCredentialReply",
+            "the callout derives a session a publish grant beyond its own ask",
+        )
+
+    def test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader(self) -> None:
+        """The answer carries a credential: no principal but its own pod reads it (#7878).
+
+        Session pods read their own answer namespace alone, spelled from the
+        attested pod, so another pod cannot subscribe to it. No static user
+        but the gateway, which reads the asks, may subscribe to anything that
+        reaches an answer or an ask: web and console hold `a2a.>`, and the
+        subjects are outside `a2a.*` so that grant never reaches them.
+        """
+        subscribe = self._conf_subscribe_grants()
+        for user in ("web", "console", "gateway"):
+            self.assertIn(user, subscribe, f"the rendered nats.conf carries no {user} user to check")
+        for user, allow in subscribe.items():
+            reached = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_REPLY_PROBE)]
+            self.assertEqual([], reached, f"{user} may subscribe to a session pod's turn-credential answer")
+            asks = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_ASK_PROBE)]
+            self.assertEqual(
+                ["credential.session.turn.*"] if user == "gateway" else [],
+                asks,
+                f"{user}'s subscribe grants on session pods' turn-credential asks",
+            )
+        session = h.go_function_body(h.text("a2a_session_grants"), "sessionGrants")
+        self.assertIn(
+            'g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")',
+            session,
+            "the callout no longer derives a session its own pod's answer namespace alone",
+        )
+        self.assertNotIn(
+            "SessionTurnCredentialReplyWildcard",
+            session,
+            "the callout derives a session every pod's turn-credential answers",
+        )
+
     BOARD_PROBE = "chat.board"
     BOARD_REPLY_PROBE = "chat.board.reply.gateway.r1"
 

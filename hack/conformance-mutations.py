@@ -4351,6 +4351,35 @@ Mutation(
         "infrastructure",
     ),
     Mutation(
+        "A3-session-reads-every-turn-credential-answer",
+        "a2a/authcallout/session.go",
+        ('\tg.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")',
+         '\tg.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyWildcard)'),
+        "test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader",
+        "derive a session every pod's turn-credential answers, the shortcut that "
+        "saves spelling the pod. Any session pod can then read another pod's "
+        "credential",
+    ),
+    Mutation(
+        "A3-session-asks-in-any-pods-name",
+        "a2a/authcallout/session.go",
+        ("\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))",
+         "\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskWildcard)"),
+        "test_A3_a_turn_credential_ask_has_one_writer_and_its_answer_has_one",
+        "derive a session the ask on every pod's subject. A pod can then have the "
+        "gateway mint a credential bound to another pod",
+    ),
+    Mutation(
+        "A3-web-reads-turn-credential-answers",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('      { stream: "credential.session.turnreply.>", accounts: [ APP ] }\n',
+         '      { stream: "credential.session.turnreply.>", accounts: [ APP, CONSOLE ] }\n'),
+        "test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader",
+        "export the answers to the console account too, the change that looks "
+        "like it lets the console show a turn's credential state. Its readers "
+        "could then be granted the credential itself",
+    ),
+    Mutation(
         "A3-bridge-writes-stop-records",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('\t\t"a2a.tasks." + a2aBridgeAddressee + ".*.events",\n\t\t"$KV.runtime-state.>",',
