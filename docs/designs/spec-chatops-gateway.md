@@ -3978,8 +3978,10 @@ with neither door armed; it renders on every install now so that it is not (deci
 10/6 on #2473). It is Ingress-only. The gateway's own dials are governed by a second policy,
 `<name>-a2a-gateway-egress` (#6553), which renders and goes with the fence: cluster DNS, the
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
-link-local and shared addresses, for Slack, Discord and the A2A door's token check. Google Chat
-reaches Google through the broker's relay.
+link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
+install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
+the gateway recalls and retains for the session route. Google Chat reaches Google through the
+broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body
