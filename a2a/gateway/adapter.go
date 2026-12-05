@@ -230,7 +230,8 @@ type Adapter interface {
 	// OpenDirect returns a DM conversation id for a backend user — the
 	// DM-switch primitive. The gateway ships the primitive; the classifier
 	// that decides to use it comes later. Until then everything posts to the
-	// room it came from.
+	// room it came from, but for one Microsoft Teams notice
+	// (noticeBotNotInChat).
 	OpenDirect(userID string) (conversation string, err error)
 
 	// React puts the reaction for a mark token on a message the conversation

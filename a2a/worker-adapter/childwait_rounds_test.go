@@ -31,7 +31,7 @@ while [ "$n" -le "$rounds" ]; do
   waitfor "$dir/asked.$n"
   echo "OK handed out round $n"
   while read -r -t 60 l; do
-    case "$l" in "That is everything"*) printf '%%s' "$l" > "$dir/close.$n"; break;; esac
+    case "$l" in "That is everything"*) printf '%%s' "$l" > "$dir/close.$n.tmp" && mv "$dir/close.$n.tmp" "$dir/close.$n"; break;; esac
   done
   n=$((n+1))
 done
@@ -48,6 +48,10 @@ func touchFile(t *testing.T, path string) {
 	}
 }
 
+// readClose waits for round n's close line. The stub writes it to a temp
+// file and renames it into place, so the file is whole once it exists: a
+// plain redirect creates it empty before the line is written, and a reader
+// that saw it in between read "".
 func readClose(t *testing.T, dir string, n int) string {
 	t.Helper()
 	path := filepath.Join(dir, fmt.Sprintf("close.%d", n))

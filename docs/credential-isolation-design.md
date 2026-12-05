@@ -513,6 +513,17 @@ normalisations, and all of them matter for predicting what a rule will match:
 A value that looks like a flag is never dropped: the free-text set is applied
 without knowing the subcommand, and a name on it is not always value-taking.
 
+The read-only policy (`command_policy.py`) reads the argument vector itself, not
+that rendering, and matches each flag by name. kubectl looks a long flag up with
+every `_` in its name read as `-`, so `--cache_dir=/x` is `--cache-dir=/x`. The
+policy therefore judges a kubectl argument vector twice: with each long flag's
+name in that spelling, and as written. A refusal of either reading refuses the
+command, so a refused flag is refused in both spellings, and an underscore
+spelling is allowed nowhere that it was refused before. Only the name before the
+first `=` is read this way; the value after the `=` and bare words are not. The command runs with
+the argument vector the caller sent. gcloud has no such alias and its flag names
+are read as written.
+
 This is an interim policy mechanism, not a general shell parser. If the policy grows
 beyond these narrowly defined commands, it should use tool-specific argument
 parsers over the structured argument vector.
@@ -980,6 +991,19 @@ Consequences:
   interactive verbs (`exec`, `attach`, `debug`, `port-forward`, `proxy`),
   `logs --follow`, anything watching with `-w`, and any command whose caller
   supplied its own `--timeout` or `--request-timeout`.
+- A proxied `kubectl describe` runs with `--show-events=true`. `kubectl` 1.36
+  prints no Events when a describe matches more than one object and the flag
+  is absent, and the preferences file that restores the default in the shell
+  and worker images cannot apply here, because the broker runs `kubectl` with
+  preferences off (`KUBECTL_KUBERC=false`). The broker adds the flag after
+  command policy has admitted the caller's own argv, directly after the
+  executable, where a `--` or a trailing name cannot change what it means. No
+  other verb gets it, a help request (`-h`, `--help`) is left as written, and
+  policy never evaluates the command the broker builds. A caller on this path
+  cannot turn Events off: only the profile role runs `kubectl` here, and its
+  flag allowlist and task confinement refuse `--show-events` in every
+  spelling. The executor would leave a caller's own `--show-events` as
+  written, but that branch is defence in depth that no route reaches today.
 - The broker reads a command's output as it streams and keeps at most
   `CREDENTIAL_PROXY_MAX_OUTPUT_BYTES` of each stream (8 MiB as the operator
   deploys it); the rest is drained and dropped, so what a command prints past

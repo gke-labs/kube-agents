@@ -205,6 +205,7 @@ currently fails.
 | A3  | `…events` has no rendered writer (the executor's is derived)                                      | 1        | `test_A3_the_events_subject_has_no_rendered_writer`                                                 | static `worker` held `a2a.tasks.*.*.events` for every addressee (gke-labs/kube-agents#1316). Closed by A5: the static half is `bridge`, whose grant names one addressee literally, and the callout half is `agent`, which holds no task-plane publish    |
 | A3  | the chat.notify subject has one writer, its reply namespace one                                   | 1        | `test_A3_a_notify_has_one_writer_and_its_answer_has_one`                                            | a second principal able to make the install's bot speak in the home channel, or anyone, the agent included, forging the gateway's answer on where a post landed                                                                                          |
 | A3  | the chat.board subject has one writer, its reply namespace one                                    | 1        | `test_A3_a_board_request_has_one_writer_and_its_answer_has_one`                                     | a second principal putting words on an admitted member's Home tab, or making the bridge read session-kv, or act on the board, for it                                                                                                                     |
+| A3  | kube-proxy's gate calls the log read rule for a profile worker's request (the wiring)             | 1        | `test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule`                          | a gate that does not call the rule, or reads the platform namespace under another name than the operator renders; this suite runs no Go, and `kube-proxy/taskgate/logrule_test.go` holds the rule's behaviour                                            |
 | A4  | the operator cannot escalate its own grants                                                       | 1        | `test_A4_the_operator_cannot_escalate_its_own_grants`                                               | a controller with RBAC CRUD and `escalate` makes every ceiling advisory                                                                                                                                                                                  |
 | A4  | the chart grants the same ceiling as the kustomize role                                           | 1        | `test_A4_the_chart_grants_the_same_ceiling_as_the_kustomize_role`                                   | a ceiling asserted on one install path only                                                                                                                                                                                                              |
 | A4  | only cluster administrators write tiers                                                           | 1        | `test_A4_only_cluster_administrators_write_tiers`                                                   | a product role, today or next (the A2A gateway's, the auth callout's, the dispatcher's), reaching `tiers` by name or wildcard, so whoever holds it sets what tasks at a tier may do                                                                      |
@@ -330,6 +331,9 @@ invariant lives; the table says which is which:
 | `::ffff:0.0.0.0/96` normalises to `0.0.0.0/0`              | Go: `TestAControlPlaneCIDRCannotBeTheWholeInternet`, `TestExtraRulesCannotReopenTheMetadataServer`. Python asserts the premise and the wiring — it cannot call the guard. |
 | the checker joins a shell string, the executor runs a list | `test_D15_quoting_does_not_change_the_denylist_verdict` (**KV**, new)                                                                                                     |
 | a refused flag must be refused in any position             | `test_D15_a_refused_flag_is_refused_wherever_it_appears`                                                                                                                  |
+| `--cache_dir` is `--cache-dir` to kubectl                  | `test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag`                                                                                                            |
+| `cluster-info --output=json dump` runs `dump`              | `test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand`                                                                                                    |
+| `cluster-info "" dump` runs `dump`                         | `test_D15_an_empty_argument_is_not_a_verb_word`                                                                                                                           |
 | `argv[0]` means the same thing to both layers              | `test_D15_the_two_layers_agree_on_the_governed_tool`                                                                                                                      |
 | a help flag means the same thing to both layers            | `test_D15_the_two_layers_agree_on_a_help_flag`                                                                                                                            |
 
@@ -340,6 +344,12 @@ no fifth; it is evidence the shape recurs. Where we can, delegate to the thing
 that enforces rather than parsing — the split broker verifying its caller with
 a TokenReview instead of comparing a secret is the model. Where we must parse,
 refuse the ambiguous form rather than normalising it.
+
+One differential is read both ways and not refused outright: kubectl reads an
+underscore in a long flag name as a hyphen, and refusing every underscore
+spelling would refuse spellings of allowed flags that kubectl accepts. The
+policy judges kubectl's reading and the argument vector as written, and a
+refusal of either refuses the command, so no reading is trusted alone.
 
 ## Mutation results
 
