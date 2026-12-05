@@ -1097,3 +1097,61 @@ func TestADelegateRequestDecodesStrictly(t *testing.T) {
 		}
 	}
 }
+
+// A request from the last validated release's worker adapter parses under the
+// strict reader: these are the bytes its DelegateRequest marshals (the struct
+// at rc 79c2eac is this one, field for field), so a worker one release behind
+// keeps delegating to this gateway mid-upgrade.
+func TestADelegateRequestFromThePreviousReleaseParses(t *testing.T) {
+	for _, raw := range []string{
+		`{"addressee":"platform","text":"look"}`,
+		`{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","location":"us-east1","project":"p1"}}`,
+		`{"tasks":[{"addressee":"auditor","text":"a","parameters":{"cluster":"c1"}},{"addressee":"platform","text":"b"}]}`,
+	} {
+		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
+			t.Errorf("%s doesn't parse: %v", raw, err)
+		}
+	}
+}
+
+// A model child's request, single or batch, marshals with the keys a gateway
+// from before strict decoding knew and no others. A field added to the shape
+// has to be omitempty and sent only where the gateway advertises it, or a new
+// worker's every request would be refused as malformed by a gateway that
+// doesn't know the key.
+func TestAModelChildRequestMarshalsOnlyTheKnownKeys(t *testing.T) {
+	keysOf := func(t *testing.T, raw []byte) map[string]json.RawMessage {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	check := func(t *testing.T, what string, m map[string]json.RawMessage, known ...string) {
+		t.Helper()
+		for k := range m {
+			if !slices.Contains(known, k) {
+				t.Errorf("%s carries %q, a key an older gateway refuses", what, k)
+			}
+		}
+	}
+	single, err := json.Marshal(DelegateRequest{Addressee: "auditor", Text: "x", Parameters: map[string]string{"cluster": "c1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, "a single request", keysOf(t, single), "addressee", "text", "parameters")
+	batch, err := json.Marshal(DelegateRequest{Tasks: []DelegateTask{{Addressee: "auditor", Text: "x", Parameters: map[string]string{"cluster": "c1"}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := keysOf(t, batch)
+	check(t, "a batch", top, "tasks")
+	var entries []map[string]json.RawMessage
+	if err := json.Unmarshal(top["tasks"], &entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		check(t, "a batch entry", e, "addressee", "text", "parameters")
+	}
+}
