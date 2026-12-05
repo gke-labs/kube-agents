@@ -86,6 +86,24 @@ it writes a third, `harness_cancel_reported`: completed only when the canceled t
 `cardStop` result whose stopped cards are exactly the cards the board shows archived (less any the
 result calls settled) and whose text opens `canceled; ` (#5528).
 
+A prompt that starts with `[bench:a2a-door caller=<name>]` sends its ask through the gateway's A2A
+door as that caller, whatever the lane's transport, and reads the task to its terminal
+([`bench/kube_agents_bench/a2a_door.py`](../../bench/kube_agents_bench/a2a_door.py), #2478). The
+eval install maps `external-agent`, and once the operator maps a second caller and the install
+lists the first on the door's delegation list (#8084), `external-agent-other` too, unlisted, so one
+case can check a listed caller's turn delegates and another that an unlisted caller's can't. The answer is the ended task's result. Whom the chain
+delegated to comes from the ended task's `childAddressees` and `childCount` metadata, which the
+gateway shows only to the task's own caller, so `delegated_to` grades a door ask as it grades an
+inject turn. A gateway that doesn't show them leaves `delegated_to` erroring, never passing. No
+terminal within `AGENT_A2A_DOOR_TIMEOUT` (else `AGENT_INJECT_TIMEOUT`), a refused send, a send that
+started no task, and the ends the inject transport calls infrastructure (one the gateway declared,
+a rejected end, an executor's own failure) are infrastructure, as are a canceled end and a
+completed end with no result. The door shows no tool calls, so a door ask's trajectory carries
+none, and the validator refuses a trace check (`tool_called`, the `worker_*` checks,
+`report_times_in_window`) on one. The validator also parses the directive with the harness's own
+parser (`bench/kube_agents_bench/door_directive.py`), so a malformed one fails before a lease. Any case that drives the door builds on that module's client,
+not a second one.
+
 A prompt that starts with `[bench:profile name=<profile> <key>=<value> ...]` sends its ask to that
 AgentProfile as a new top task, with the other fields as the task's parameters, rather than to the
 platform agent ([`bench/kube_agents_bench/profile_hook.py`](../../bench/kube_agents_bench/profile_hook.py),
@@ -112,7 +130,9 @@ into a Slack or Google Chat gateway conversation, then sends the reply as a seco
 ([`bench/kube_agents_bench/pushed_report.py`](../../bench/kube_agents_bench/pushed_report.py));
 the reply turn's answer is the deliverable, and the harness writes `harness_pushed_report_stored`
 for the plant. Cards the conversation's session filed are waited out before the checks run, as a first turn's are.
-Inject transport only, as the stop directives are.
+Inject transport only, as the stop directives are. The stored row is the hermes-bridge's, which only
+the platform front door reads, so a case using this directive declares `requires_route: platform`;
+the reply-under-a-report journey's session-door case plants through the gateway instead.
 
 A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
 lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the
@@ -139,7 +159,14 @@ idle, then sends the reply as a second message on it
 ([`bench/kube_agents_bench/idle_reply.py`](../../bench/kube_agents_bench/idle_reply.py)). The
 reply turn's answer is the deliverable. The harness writes `harness_idle_wait`, which completes
 only when the reply ran on a different session pod from the opening's, so a case can grade
-that the reply was rehydrated. Inject transport only.
+that the reply was rehydrated. Up to four `middle:` lines between them each add one more turn,
+after the same wait again and in the order written, with an hour of waiting in all; every turn
+must then land on a fresh pod for `harness_idle_wait` to complete, and each wait before a middle
+turn also writes `harness_idle_hop`, a record that grades nothing. One exception, so a case runs
+on both front doors: when the door reports the install's front door is the platform and names no
+session pod for any turn, `harness_idle_wait` completes with `route: platform`, and the case's
+own objectives decide. A `/session` opening still runs on a session pod there, so its pod checks
+apply. Inject transport only.
 A first line of `[bench:session-cap-queue]`, optionally with `max-cap=<n>` (default 2) and
 `hold=<seconds>`, with a `/session` ask under it, grades the gateway's session-cap line (#6882):
 the harness reads the install's session cap off the gateway Deployment, fills it with busy
@@ -255,7 +282,8 @@ a bare YAML boolean, and devops-bench ignores it.
 
 `requires_route` is for a case that can only run on one front door: `session` for a case whose
 mechanics need a session pod, `platform` for one the session door can't isolate (its delegation
-hands the answer back into the session before the turn being graded). On the inject lane the
+hands the answer back into the session before the turn being graded, its setup plants state only
+the platform front door reads, or it grades the platform front door's own Kanban filing). On the inject lane the
 harness records the front door the door reported for each turn whose result it builds from the
 door's reads, a session-cap case's queued turn included. A burst-read run, a session-cap refusal
 (the cap started no task) and a delegation wait's status turns record none yet, so on those the key
@@ -497,8 +525,9 @@ and none of which may match, an addressee the delegating turn's chain delegated 
 inject read route's `childAddressees`: the profile each child resolved to, or `platform`; and
 `min_children` / `max_children`, inclusive bounds on how many child tasks the chain minted, read
 from the route's `childCount`, which counts a repeated addressee each time where
-`childAddressees` names it once; an error on the api transport, so a case using it runs over the
-inject transport alone, and a bound is an error on a door older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
+`childAddressees` names it once; for a door ask, the ended A2A door task's same two values; an
+error on the api transport, so a case using it runs over the inject transport or as a door ask,
+and a bound is an error on a gateway older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
 choices; `max_option_words`, that no other choice runs past that many words; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
@@ -685,7 +714,7 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`. `reply_chat` reads only the answer's chat message as the inject door
+route's `childAddressees` and `childCount`, or for a door ask the ended A2A door task's. `reply_chat` reads only the answer's chat message as the inject door
 recorded it, never its words.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,

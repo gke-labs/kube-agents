@@ -96,11 +96,12 @@ Nothing connects an AgentPlugin to an AgentProfile worker.
   renders a `notice` artifact ("a PR it opened"); nothing produces one.
 - Telemetry. A worker pod emits no trace and no metric. Its one structured per-tool log is the
   record of row 2.
-- The second harness. The AgentProfile accepts the harness type `claude-code` only, and the
-  persona format has no Antigravity adapter. So a hook can be rendered for one harness of a
-  profile worker today. [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that
-  nothing can require one harness's feature, so a record that the platform needs cannot depend
-  on a persona hook.
+- The second harness. The harness type of an AgentProfile is `core-agent` when it is absent, the
+  operator refuses a profile whose type is `claude-code`, and the persona format has no
+  Antigravity adapter. The core-agent harness reads no configuration directory, so a hook can be
+  rendered for no harness that runs a profile worker today.
+  [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) says that nothing can require one
+  harness's feature, so a record that the platform needs cannot depend on a persona hook.
 - Skills from AgentPlugins. No persona holds the stockout investigator's skill.
   [`spec-profiles-dispatch.md`](spec-profiles-dispatch.md) plans shared skill packs that mount
   as plugins (#1726). No code does that.
@@ -314,7 +315,8 @@ that commit and was read at `ca2fe48e4`); the fields of a tool step in
 the recorded Antigravity stream; the broker's records for `/v1/exec` and the MCP relay; the
 broker's in-memory record and the claim token at `proposal-create`; that the worker image's
 client prints the token and that no worker code removes it; the profile's relay tools; the
-harness type that the AgentProfile accepts and the missing Antigravity adapter; that no profile
+harness type that the AgentProfile accepts (read again at `eedfe6622`, after the operator began
+to refuse `claude-code`) and the missing Antigravity adapter; that no profile
 controller names an AgentPlugin; that the worker's code names no trace or log shipper; that
 nothing in the bus code produces a `notice` artifact.
 

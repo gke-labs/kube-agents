@@ -91,8 +91,11 @@ OPAQUE_CLASS = "OPAQUE"
 # comment's `lastrowid` (deploy/docker/patches/kanban_comment_status.py), one
 # counter for the whole install's board, so it counts every comment earlier
 # runs left (the Nov 10 lane trial recorded 41 and replayed 43, 44, 45).
+# `build-id` is the label the bench fixtures put on what they plant (a
+# namespace, the monitoring fixture's alert policy): the Prow build id. The
+# text form (`build-id: "<n>"`) already keys through KEYED_NUMBER_TEXT_RE's `id`.
 KEYED_NUMBER_KEYS = ("pid", "PID", "run_id", "id", "comment_id", "resourceVersion", "generation",
-                     "observedGeneration")
+                     "observedGeneration", "build-id")
 # Any key ending in this is a run id too (`current_run_id`, `parent_run_id`).
 RUN_ID_SUFFIX = "_run_id"
 # Kanban card history: heartbeat entries are liveness pings on a timer, so how
@@ -194,7 +197,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -208,6 +212,31 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
+# Starts a re-padded table's header line in the key, so a table left as
+# written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
+# a character between them, so restore and the placeholder checks never see it.
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
+# Put in place of the first space of each gap before a row's cell (same
+# length, so age_columns still reads positions) while the rules run, and split
+# on after: no rule matches it, so none reads across two cells, and each row
+# splits back into its own cells whatever a rule does inside one.
+CELL_START_MARK = "\x00"
+# Whitespace other than a space: a line holding any is never part of a table
+# (a cell of `\r` alone would read as a cell, then strip away).
+NON_SPACE_WHITESPACE_RE = re.compile(r"[^\S ]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -358,6 +387,9 @@ IPV4_OCTET_MAX = 255
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
+# Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
+# `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
+POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -487,6 +519,36 @@ NAP_POOL_PREFIX = "nap-"
 NAP_POOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
     r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+# A compact UTC stamp, what `date -u +%Y%m%d%H%M%S` prints (`20261203083630`):
+# agents suffix branch names with one (vcs-spent-branch-reuse asks for "the
+# current UTC time"; automerge_switch.py's branches carry one), so it differs
+# between otherwise identical runs. Only a stamp from the hour before the
+# request, give or take STAMP_CLOCK_SKEW_SECONDS of drift between the agent's
+# clock and the proxy's, is bound (Normalizer.stamp_recent): this run made it,
+# and like an ISO timestamp in that hour (TIME_WITHIN_HOUR) it says only "the
+# past hour". Equal stamps share a placeholder, and the stamp is put back in
+# answers like any identifier. Any other stamp stays literal: a migration
+# version or an older backup names which one, and a future one may be a
+# deadline whose side matters. A word character, `.`, `:` or `+` before it
+# stops it, bar an escaped `\n`, `\r` or `\t` (the stamp on the line after
+# another command's output, in unparsed JSON). A word character, `:` or `+`
+# after it stops it, as does `.` or `-` and a digit: an ASN.1 time with a
+# fraction or an offset (`20261116200000.500+0200`) is local time, not UTC.
+# A sentence-ending `.` does not.
+STAMP_CLASS = "STAMP"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+STAMP_WINDOW_SECONDS = SECONDS_PER_HOUR
+STAMP_CLOCK_SKEW_SECONDS = 10
+STAMP_RE = re.compile(
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.:+]))"
+    r"(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d)(?![\w:+]|[.-]\d)")
+# An answer may shorten a bound stamp (`202612030836`): a run of at least this
+# many digits (the date) that starts one counts as the stamp left literal.
+STAMP_MIN_PREFIX_DIGITS = 8
+DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
+
+# A Cloud Monitoring alert policy or condition id: a decimal uint64.
+ALERT_ID_DIGITS = r"\d{15,20}"
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -508,6 +570,7 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("UID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), 0),
     # Hermes session id: 20261102_002640_791a68.
     ("SESSION", re.compile(r"\b\d{8}_\d{6}_[0-9a-f]{4,}\b"), 0),
+    (STAMP_CLASS, STAMP_RE, 1),
     # Hermes terminal-output cache file: out-<epoch>-<pid>-<4 hex>.log.
     ("TERMOUT", re.compile(r"\bout-(\d{9,11}-\d+-[0-9a-f]{4})\.log\b"), 1),
     # Scratch file suffix _<epoch>_<pid> before an extension.
@@ -515,6 +578,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
+    # Cloud Monitoring alert policy and condition ids, created afresh by
+    # bench/tf/prebuilt/monitoring-alert-policy on every run:
+    # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
+    # policy, so its policy id may already be a placeholder.
+    ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
+                             + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
     (MIG_CLASS, MIG_RE, 1),
     (POD_RANGE_CLASS, POD_RANGE_RE, 1),
@@ -523,7 +593,10 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
+    # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
+    # `\b` does not end at.
+    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})"
+                       r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"), 1),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -666,7 +739,8 @@ TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
 # Classes whose value is the tail of a longer name (`web-` + the pod's hash
 # suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
 # so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
+SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS,
+                  STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
@@ -758,6 +832,100 @@ def progress_lines_last(text: str) -> str:
     if not rest:
         return text
     return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip() or NON_SPACE_WHITESPACE_RE.search(line):
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def table_regions(raw: str) -> List[Tuple[int, int, List[int]]]:
+    """(header line, end line, column starts) of each table in `raw` to re-pad.
+
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header.
+    Every line must fit the header's column starts (row_fits).
+    """
+    if CELL_START_MARK in raw:
+        return []
+    lines = raw.split("\n")
+    regions = []
+    index = 0
+    while index < len(lines):
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        if end - index > 1 and all(row_fits(lines[k], starts) for k in range(index, end)):
+            regions.append((index, end, starts))
+        index = end
+    return regions
+
+
+def mark_cell_starts(raw: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """`raw` with CELL_START_MARK for the first space of each gap before a row's cell (row_fits found two there)."""
+    lines = raw.split("\n")
+    for index, end, starts in regions:
+        for k in range(index + 1, end):
+            line = lines[k]
+            for start in starts[1:]:
+                at = start - TABLE_MIN_GAP
+                line = line[:at] + CELL_START_MARK + line[at + 1 :]
+            lines[k] = line
+    return "\n".join(lines)
+
+
+def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """Re-pad each table of `regions` in `text` (normalized from mark_cell_starts) to its normalized cells.
+
+    Rows split at CELL_START_MARK, so each keeps exactly its raw cells; the
+    header (left unmarked for age_columns) splits on its gaps, which no rule
+    adds. A table re-padded starts with TABLE_MARKER. One whose header a rule
+    shortened a gap of is left as written, its marks spaces again.
+    """
+    lines = text.split("\n")
+    for index, end, starts in regions:
+        header = TABLE_CELL_GAP_RE.split(lines[index].strip())
+        if len(header) != len(starts):
+            for k in range(index + 1, end):
+                lines[k] = lines[k].replace(CELL_START_MARK, " ")
+            continue
+        cells = [header] + [[cell.strip(" ") for cell in lines[k].split(CELL_START_MARK)] for k in range(index + 1, end)]
+        widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+        for k, row in zip(range(index, end), cells):
+            lines[k] = " " * starts[0] + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        lines[index] = TABLE_MARKER + lines[index]
+    return "\n".join(lines)
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -798,7 +966,9 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     line_start = text.rfind("\n", 0, m.start()) + 1
     line_end = text.find("\n", m.end())
     tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
-    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
+    # A table row's cell marks stand for spaces (mark_cell_starts).
+    head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -1018,6 +1188,9 @@ class Mapping:
     # Ledger numbers only the dropped fleet-audit probe lines held
     # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
     dropped_ledger_numbers: set = field(default_factory=set)
+    # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
+    # repeat: has_identifier refuses any other stamp.
+    literal_stamps: set = field(default_factory=set)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1047,7 +1220,8 @@ class Mapping:
                        set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
                        set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
                        set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
-                       set(self.dropped_ledger_numbers))
+                       set(self.dropped_ledger_numbers),
+                       set(self.literal_stamps))
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1163,12 +1337,16 @@ class Mapping:
         counts also as any run of 7 or more hex digits that starts it, or that it
         starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
         pattern binds that.
+        A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
+        that starts it (`202612030836`).
         """
         hex_runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
+            if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
+                return True
             if token_class(token) in HEX_PREFIX_CLASSES:
                 if hex_runs is None:
                     hex_runs = HEX_RUN_RE.findall(text)
@@ -1189,9 +1367,13 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA.
+        kept commit starts it: an answer may shorten or lengthen a SHA. A stamp
+        counts unless the key left the same stamp literal (literal_stamps).
         """
-        if any(pattern.search(text) for _, pattern, _ in ID_CLASSES):
+        for cls, pattern, _ in ID_CLASSES:
+            if cls != STAMP_CLASS and pattern.search(text):
+                return True
+        if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
             return True
         if not self.dropped_hex:
             return False
@@ -1428,10 +1610,26 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
+        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field, or a stamp, kept literal."""
         if pattern is SHA_FIELD_RE and value in self.literal_shas:
             return value
+        if pattern is STAMP_RE:
+            if not self.stamp_recent(value):
+                self.mapping.literal_stamps.add(value)
+                return value
+            # The placeholder hides the stamp's day, so an answer restating it
+            # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
+            when = datetime.strptime(value, STAMP_FORMAT).date()
+            self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
         return self.mapping.placeholder(cls, value)
+
+    def stamp_recent(self, value: str) -> bool:
+        """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
+        try:
+            when = datetime.strptime(value, STAMP_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return False
+        return -STAMP_CLOCK_SKEW_SECONDS <= self.now - when < STAMP_WINDOW_SECONDS
 
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
@@ -1648,7 +1846,9 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1658,6 +1858,15 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
+        # Outside an answer only: a served answer keeps the recording's spacing
+        # with this run's values, so its columns may no longer line up.
+        regions = [] if self.in_answer else table_regions(text)
+        line_count = text.count("\n")
+        text = mark_cell_starts(text, regions) if regions else text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
@@ -1679,7 +1888,13 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        if not regions:
+            return text
+        if text.count("\n") != line_count:
+            # A rule took a line break (a date across two lines): the lines no
+            # longer match the regions.
+            return text.replace(CELL_START_MARK, " ")
+        return realign_tables(text, regions)
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""

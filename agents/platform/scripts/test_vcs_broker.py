@@ -3633,12 +3633,17 @@ class CollaborationTest(unittest.TestCase):
         self.assertIn("order=desc", asked)
 
     def test_a_diff_is_asked_for_by_media_type_and_returned_raw(self):
-        broker, recorder = self.broker({"number": 9}, "diff --git a/x b/x\n")
+        broker, recorder = self.broker({"number": 9}, "diff --git a/x b/x\n", {"number": 9})
         answer = broker.proposal_view(
             {"repository": "acme/infra", "number": 9, "diff": True}
         )
         self.assertTrue(answer["diff"].startswith("diff --git"))
         self.assertIn("Accept: application/vnd.github.v3.diff", recorder.calls[-1])
+        # gh 2.106 refuses a raw body with ESC or a C1 character unless told
+        # to print it; a diff can hold either.
+        self.assertIn("--allow-escape-sequences", recorder.calls[-1])
+        broker.proposal_view({"repository": "acme/infra", "number": 9})
+        self.assertNotIn("--allow-escape-sequences", recorder.calls[-1])
 
     def test_the_forge_s_own_reason_reaches_the_caller(self):
         failed = subprocess.CompletedProcess(

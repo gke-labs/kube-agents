@@ -1054,7 +1054,9 @@ reason.
 Nothing is estimated at run time. The table is measured ahead of time by
 [`scripts/dev/profile_kubectl_costs.py`](../../scripts/dev/profile_kubectl_costs.py), which runs
 each command alone, with the Linux `kubectl` the image pins, against a reference cluster and records
-its peak. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
+its peak. Each column records the `kubectl` it was measured with, and a test holds that equal to the
+pin; the pin runs ahead of the table only as the one pair that test names, until the table is
+measured again. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
 67 MiB on a cluster of about 80 Pods and at 14,307 MiB on one of 104,944. So the table has one
 column per sizing tier, and the install picks one with `KUBEAGENTS_KUBECTL_COST_TIER` in
 `spec.deployment.env` (`default` when unset). The charge comes from the tier, not from the cluster

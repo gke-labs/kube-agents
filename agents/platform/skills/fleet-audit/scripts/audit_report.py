@@ -530,6 +530,7 @@ AUDITS: dict[str, AuditSpec] = {
             "capacity-buffer-not-ready",
             "gpu-pool-missing-taint",
             "nap-multifamily-node-affinity",
+            "tpu-nap-limit-unset",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -554,6 +555,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "capacity-buffer-not-ready",
                     "gpu-pool-missing-taint",
                     "nap-multifamily-node-affinity",
+                    "tpu-nap-limit-unset",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
@@ -566,7 +568,7 @@ AUDITS: dict[str, AuditSpec] = {
         # finding; the join tells the arms apart by the collector's excerpt
         # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
         # validator cannot, and the SOP's step carries that distinction. The
-        # other fifteen are capacity faults no
+        # other sixteen are capacity faults no
         # declaration excuses: a quota near its limit, a ComputeClass with no
         # fallback, a Spot shape that gets preempted, an autoscaler that
         # already failed to add a node.
@@ -1527,6 +1529,7 @@ CHECK_PHRASES = {
     "capacity-buffer-not-ready": "{object} capacity buffer cannot provision warm headroom",
     "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
     "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
+    "tpu-nap-limit-unset": "{object} cannot auto-provision TPUs because cluster NAP TPU resourceLimits are unset or too low",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",
@@ -3357,7 +3360,10 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # marker keeps a `manifest` the model wrote anyway out of the sweep. The
 # stockout collector also sets `class-status` on a §3.12(b) finding, a
 # ComputeClass that GKE reports misconfigured: the fix taints or relabels a
-# node pool, which decides where every other Pod on it can schedule. The
+# node pool, which decides where every other Pod on it can schedule. It sets
+# `reserved-class` on a §3.10(b) finding, a ComputeClass rule whose named
+# reservation is missing: one fix is a new reservation, which is billed, and
+# the other fix changes the reservation rule of the class. The
 # compliance collector sets `default-deny` on every §2.6 finding: each arm's
 # fix leaves the namespace denying ingress by default, which drops every
 # connection no allow rule names until the team writes those rules. The
@@ -3377,6 +3383,7 @@ TRIAGE_REASONS = {
     "new-computeclass": "needs a new ComputeClass and a workload that selects it",
     "class-status": "changes a node pool or a ComputeClass, and the audit did not read what else runs on that pool",
     "reserved-pool": "creates a billed reservation or replaces the node pool",
+    "reserved-class": "creates a billed reservation or changes the reservation rule of the ComputeClass",
     "autopilot-bumped": "is graded `major` by the Autopilot bump, not by its saving",
     "scale-to-zero": "scales the controller to zero replicas",
     "guaranteed-qos": "resizes a `Guaranteed` pod, whose request is also its limit",

@@ -34,6 +34,25 @@ routes Service on 6222, authenticated to each other by mutual TLS under the bus 
 a hostname topology spread keep one drain to one server, and a lame-duck `preStop` moves
 clients off a stopping server rather than dropping them.
 
+**Amended 12/03 (#8031):** the operator doesn't move the bus to an older NATS server than it has
+run. A newer server can change the stream store, and an older one isn't promised to read it.
+Before the operator applies a bus StatefulSet whose server image is newer than any it has
+rendered, it records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version`
+annotation on the PlatformAgent; with no record, the version the StatefulSet runs counts as one.
+It never applies an older image than the record, nor one whose tag doesn't start with a full
+server version. It keeps the image the StatefulSet already runs when that is the operator's own
+image repository at or above the record, and otherwise doesn't apply the StatefulSet; either way
+it sets `A2ABusImageHeld`, with a Warning event. An unreadable annotation is treated the same,
+and doesn't stop the rest of the A2A reconcile. The record holds only a version, never an image:
+the annotation is anyone's to write who can edit the PlatformAgent, so it can hold the bus but
+not choose what runs in it.
+
+This makes an operator rollback to this release or a later one safe once the bus has moved: the
+older operator leaves the newer server running. A rollback to an earlier release doesn't read
+the record. The guard sees the bus only through its record and its StatefulSet: a store left on
+a retained volume after both are deleted isn't protected. A later operator that steps the bus
+through several versions keeps the same record. Removing the annotation clears the guard.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -142,14 +161,18 @@ has been provisioned. It doesn't repair a server that drops out of a running bus
 upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
 ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
 check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
-minutes on a provisioned bus of more than one server that is settled (no roll, conversion or
-provisioning Job running), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. The read
+minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
+bus migration under way), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
+meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
+where only `A2ABusMetaGroup` said so before). The read
 goes to each server's monitor port, which the bus fence admits by the operator's own identity, so it
 runs with or without the metrics exporter; without that identity the condition is removed.
 
 A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
 `False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
-again. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+again for a server not yet named; a server already named keeps its time across a restart, from the
+`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A poll that can't read a server pauses it, a server not running (usually one being restarted)
 restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
 its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
 leader, since when, and the `kubectl delete pod` that usually brings it back. With no leader agreed
