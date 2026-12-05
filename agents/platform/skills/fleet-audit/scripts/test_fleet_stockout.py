@@ -1797,15 +1797,10 @@ class SharedReservationReferenceTest(unittest.TestCase):
             f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
         )
 
-    def test_the_procedure_names_a_reservation_another_project_owns_with_its_owner(self):
-        """§3.10's remediation carries the reference the excerpt gives, and
-        both GKE spellings of it."""
+    def test_the_procedure_says_the_excerpt_carries_the_owner_qualified_reference(self):
+        """§3.10(c) tells the worker what the excerpt's reference is."""
         sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
         section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
-        remediation = next(line for line in section.splitlines() if line.startswith("- **Remediation:**"))
-        self.assertIn("`projects/<owner>/reservations/<name>`", remediation)
-        self.assertIn("`--reservation-affinity=specific --reservation=projects/<owner>/reservations/<name>`", remediation)
-        self.assertIn("`name: <name>` with `project: <owner>`", remediation)
         shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
         self.assertIn("`projects/<owner>/reservations/<name>`", shared)
 
