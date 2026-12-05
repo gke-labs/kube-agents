@@ -1081,7 +1081,6 @@
 # the plant, reads no cluster; needs the inject door. Green on the platform
 # front door (the hermes-bridge frames the attached report); red on the
 # session front door until #7774 (the session worker frames it).
-./tasks/chat-reply-under-planted-report/task.yaml
 
 # A reply typed under a pushed report is answered with the report (#4059):
 # the harness stores the report for the conversation as the kanban notifier
