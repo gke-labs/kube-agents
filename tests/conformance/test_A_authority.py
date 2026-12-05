@@ -700,6 +700,137 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
                     "outside the one path the run-claims rows pin",
                 )
 
+    def test_A3_a_hop_carries_the_child_script_unchanged(self) -> None:
+        """The child-script claim (#8282) names the one profile script a
+        script child's read grant may run. A hop is the same chain, so it
+        carries the claim exactly: Narrows refuses a child that adds, drops or
+        changes it. profile.run requires the request's script to equal the
+        grant's both ways, with no downgrade, and PermitsProfile, the
+        scriptless caller, asks for none. No gateway capability.Entry literal
+        names the claim yet: a delegation's child is a fresh root, which no
+        Narrows compares with its parent's, so a mint added later is a new
+        door this row has to list."""
+        narrows = self._code(h.text("a2a_capability_narrows"), "Narrows")
+        self.assertIn(
+            'if child.ChildScript != parent.ChildScript { return refuse("child changes, adds or drops the parent\'s child script") }',
+            narrows,
+            "Narrows no longer refuses a hop whose child script differs from its parent's in any "
+            "way, so a hop can add, drop or change the one script its grant runs",
+        )
+        permit = h.text("a2a_capability_profile_permit")
+        self.assertIn(
+            "{ return PermitsProfileScript(e, profile, tier, r, trigger, \"\", claims) }",
+            self._code(permit, "PermitsProfile"),
+            "PermitsProfile no longer asks for no child script, so a scriptless caller can pass a "
+            "grant that binds one",
+        )
+        script = self._code(permit, "PermitsProfileScript")
+        self.assertIn(
+            'switch { case childScript == "" && e.ChildScript != "": return false, refuse('
+            '"the request names no child script and the grant binds one") '
+            'case childScript != "" && e.ChildScript == "": return false, refuse('
+            '"the request names a child script and the grant binds none") '
+            'case childScript != e.ChildScript: return false, refuse('
+            '"the request\'s child script is not the grant\'s") }',
+            script,
+            "PermitsProfileScript no longer requires the request's child script to equal the "
+            "grant's both ways, so a run can name another script, or none against a grant for one",
+        )
+        gateway = h.path_of("a2a_run_claims").parent
+        naming = []
+        for path in sorted(gateway.glob("*.go")):
+            if path.name.endswith("_test.go"):
+                continue
+            text = path.read_text(encoding="utf-8")
+            # The field by name (strings blanked), or the wire key in a
+            # string: a struct tag, a map key or a reader call.
+            if re.search(r"\bChildScript", self._without_comments(text, blank_strings=True)) or re.search(
+                r"childScript|child_script", self._without_comments(text), re.IGNORECASE
+            ):
+                naming.append(path.name)
+        self.assertEqual(
+            naming, [],
+            "the gateway names the child-script claim, so a grant the child-script rows don't read "
+            "can carry it; a delegation's child root must never inherit its parent's",
+        )
+
+    def test_A3_a_read_script_run_needs_the_child_script_claim(self) -> None:
+        """A script runs at the read tier only for a script child (#8282):
+        the one script its verified authority block names, which the
+        verifier compared with the grant's. A trigger's script keeps the
+        unattended Job-mode refusal, which a read task never passes, and the
+        child script is read from the authority block alone and reaches a
+        credential only through credentialChildScript, on the verifier's
+        flag. So a read script run without the claim is refused."""
+        admit = self._code(h.text("a2a_dispatch_admission"), "admit")
+        self.assertIn(
+            "if !d.cfg.unattendedFor(prof, tier) || d.jobs == nil || !prof.HasJobTemplate(tier) { "
+            "return admitted{}, &refusal{ReasonScriptNotAllowed,",
+            admit,
+            "a trigger's script no longer needs an unattended tier in Job mode, so a read task can "
+            "run a script without the child-script claim",
+        )
+        self.assertIn(
+            "childScript, err := capability.ChildScriptFromAuthority(env.Authority)", admit,
+            "the dispatcher no longer reads the child script from the verified authority block",
+        )
+        self.assertEqual(
+            len(re.findall(r"(?<![.\w])childScript(?:\s*,\s*\w+)*\s*(?::=|=(?!=))", admit)), 1,
+            "the dispatcher sets the child script somewhere other than from the authority block, "
+            "so a script can come from the request alone",
+        )
+        self.assertRegex(
+            admit,
+            r"if childScript != \"\" \{ sc, ok := prof\.Script\(childScript\) switch \{ "
+            r"(case [^:]+: return admitted\{\}, &refusal\{[^}]*\}, nil )*"
+            r"\} script = &sc \}",
+            "the child script's checks no longer all refuse before it becomes the task's script",
+        )
+        for case in (
+            "case hk.kind != lib.SubmitKindChild:",
+            "case trigger != nil:",
+            "case !ok:",
+            "case tier != string(capability.TierRead):",
+            "case cluster == nil:",
+            "case !d.jobRunner(prof, tier):",
+        ):
+            with self.subTest(case=case):
+                self.assertIn(case, admit, f"a child script is no longer refused unless {case}")
+        source = h.text("a2a_dispatch_admission")
+        self.assertEqual(
+            self._code(source, "credentialChildScript"),
+            "func credentialChildScript(script string, answer capability.Response) string { "
+            'if !answer.ChildScriptChecked { return "" } return script }',
+            "credentialChildScript no longer copies the child script only on the verifier's flag",
+        )
+        self.assertEqual(
+            re.findall(r"\.childScript\s*=[^=][^\n]*", self._without_comments(source)),
+            [".childScript = credentialChildScript(childScript, answer)"],
+            "the admitted child script is set somewhere other than through credentialChildScript",
+        )
+        self.assertIn(
+            'adm.childScript = credentialChildScript(childScript, answer) if adm.childScript == "" { '
+            "return admitted{}, &refusal{ReasonVerifierRefused,",
+            self._code(source, "withChildScript"),
+            "a script child whose claim the verifier didn't compare is no longer refused",
+        )
+        self.assertEqual(
+            len(re.findall(r"return d\.withChildScript\(adm, childScript, (?:p\.answer|answer)\)", admit)), 2,
+            "a permitted admission, fresh or from the cache, no longer finishes through "
+            "withChildScript, so one path can hand on a child script the verifier didn't compare",
+        )
+        dispatcher = self._without_comments(h.text("a2a_dispatch_dispatcher"))
+        self.assertEqual(
+            [
+                line.strip() for line in dispatcher.splitlines()
+                if re.match(r"\s*[\w.,\s]*\.(?:ChildScript|childScript)\b[\w.,\s]*=(?!=)", line)
+            ],
+            ["h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript",
+             "proxy.ChildScript = h.childScript"],
+            "the dispatcher sets a task's child script, or a credential's, from something other "
+            "than the admitted one",
+        )
+
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")
         self.assertEqual(

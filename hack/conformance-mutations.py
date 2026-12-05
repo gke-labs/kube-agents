@@ -3329,6 +3329,79 @@ Mutation(
         "passes on a resolver that defaults",
     ),
     Mutation(
+        "A3-child-script-hop-may-drop",
+        "a2a/capability/entry.go",
+        ("\tif child.ChildScript != parent.ChildScript {\n",
+         "\tif child.ChildScript != \"\" && child.ChildScript != parent.ChildScript {\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "let a hop drop its parent's child script, reading an empty claim as "
+        "a narrower one. A grant for one script's run would then pass a hop "
+        "that runs any",
+    ),
+    Mutation(
+        "A3-child-script-request-may-omit",
+        "a2a/capability/verb.go",
+        ("\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, refuse(\"the request names no child script and the grant binds one\")\n",
+         "\tcase childScript == \"\" && e.ChildScript != \"\":\n\t\treturn false, nil\n"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "permit a request naming no child script against a grant binding "
+        "one, unchecked, as the run claims' downgrade does",
+    ),
+    Mutation(
+        "A3-child-script-gateway-copies-parent",
+        "a2a/gateway/profiles.go",
+        ("\t\tScheduledRun: claims.ScheduledRun,\n\t})",
+         "\t\tScheduledRun: claims.ScheduledRun,\n\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
+        "test_A3_a_hop_carries_the_child_script_unchanged",
+        "mint a profile task's child script from the delegate request's "
+        "parameters, which the parent's model writes",
+    ),
+    Mutation(
+        "A3-read-script-runs-without-the-claim",
+        "a2a/dispatch/admission.go",
+        ("\t\tif !d.cfg.unattendedFor(prof, tier) || d.jobs == nil || !prof.HasJobTemplate(tier) {\n",
+         "\t\tif d.jobs == nil || !prof.HasJobTemplate(tier) {\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a trigger's script run at the read tier in Job mode, so a read "
+        "task runs a script with no child-script claim the verifier compared",
+    ),
+    Mutation(
+        "A3-child-script-copied-unchecked",
+        "a2a/dispatch/admission.go",
+        ("\tif !answer.ChildScriptChecked {\n\t\treturn \"\"\n\t}\n\treturn script\n",
+         "\treturn script\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "copy the child script into the credential whatever the verifier's "
+        "answer, so a verifier from before the claim passes it unchecked",
+    ),
+    Mutation(
+        "A3-child-script-taken-from-params",
+        "a2a/dispatch/admission.go",
+        ("\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n",
+         "\tif childScript == \"\" {\n\t\tchildScript = params[\"script\"]\n\t}\n\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "take the child script from the request's parameters when the "
+        "authority block names none",
+    ),
+    Mutation(
+        "A3-child-script-cache-skips-the-flag",
+        "a2a/dispatch/admission.go",
+        ("\t\treturn d.withChildScript(adm, childScript, p.answer)\n",
+         "\t\tadm.childScript = childScript\n\t\treturn adm, nil, nil\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a cached permit hand on the child script without the "
+        "verifier's flag, so a retry runs a script the verifier never compared",
+    ),
+    Mutation(
+        "A3-child-script-minted-from-the-confirm",
+        "a2a/dispatch/dispatcher.go",
+        ("\t\t\t\tproxy.ChildScript = h.childScript\n",
+         "\t\t\t\tproxy.ChildScript = h.childScript\n\t\t\t\tif h.script != nil {\n\t\t\t\t\tproxy.ChildScript = h.script.Name\n\t\t\t\t}\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "put the confirm's script on the credential in place of the admitted "
+        "child script, so the credential no longer checks the confirm",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",

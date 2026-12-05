@@ -443,6 +443,17 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/profiles.go",
         ("func (g *Gateway) mintTaskCapability(",),
     ),
+    # The capability chain's own rules for the child-script claim (#8282): a
+    # hop carries it unchanged, and profile.run requires the request's to
+    # equal the grant's both ways.
+    "a2a_capability_narrows": Source(
+        "a2a/capability/entry.go",
+        ("func Narrows(parent, child Entry) error {", "child.ChildScript != parent.ChildScript"),
+    ),
+    "a2a_capability_profile_permit": Source(
+        "a2a/capability/verb.go",
+        ("func PermitsProfile(", "func PermitsProfileScript("),
+    ),
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
@@ -456,7 +467,14 @@ SOURCES: dict[str, Source] = {
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
-        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
