@@ -2547,8 +2547,9 @@ profiles:
   # The fleet-audit profile (#5623, #5620): the parent of the install's
   # fleet-wide scheduled audits and of onboarding's first inventory
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
-  # checks run as a delegated `cluster` task. Off until the onboarding PR runs
-  # a schedule on it.
+  # checks run as a delegated `cluster` task, so the cluster profile must list
+  # `unattended` for a scheduled run's children. Off by default; while on, the
+  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2572,6 +2573,11 @@ profiles:
     # only says it can't and stops.
     allowedTiers:
       - unattended
+    # The profile's tasks delegate each cluster's checks to the cluster
+    # profile (spec.delegates, #6789): its worker offers them the delegate
+    # tool. A child is still held to the gateway's delegation checks (tier,
+    # scope, chain), whatever this says.
+    delegates: true
     lifecycle:
       activeDeadlineSeconds: 3600
       ttlSecondsAfterFinished: 600
