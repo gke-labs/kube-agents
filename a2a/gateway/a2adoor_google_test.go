@@ -645,15 +645,21 @@ func recordedAttr(h *recordingHandler, key, value string) bool {
 // Google-verified caller may not delegate; a list of its own is what would
 // let one.
 func TestA2AGoogleCallersDelegateOnlyUnderAListOfTheirOwn(t *testing.T) {
-	g := &Gateway{targetAllowed: targetAllowed{}}
-	if !g.doorUnlisted("platform", a2aGoogleBackend) {
-		t.Error("a Google-verified door caller with no list may delegate; the door's rule says nobody")
+	ps := NewPseudonymizer([]byte("salt"))
+	listed := requesterSubject(ps, a2aGoogleBackend, a2aGoogleCaller("dev@example.com"))
+	g := &Gateway{}
+	if rule := g.doorRefusal(a2aGoogleBackend, listed, ruleDelegationAllowedUsers); rule != ruleDelegationDoorUnlisted {
+		t.Errorf("a Google-verified door caller with no list: rule %q, want %q", rule, ruleDelegationDoorUnlisted)
 	}
-	g.targetAllowed = targetAllowed{"platform": {a2aGoogleBackend: {"x": true}}}
-	if g.doorUnlisted("platform", a2aGoogleBackend) {
-		t.Error("a list for the class did not lift the door's rule")
+	g.doorDelegators = buildDoorDelegators(&Config{DoorDelegateAllowedUsers: map[string][]string{a2aGoogleBackend: {"dev@example.com"}}}, ps)
+	if rule := g.doorRefusal(a2aGoogleBackend, listed, ruleDelegationAllowedUsers); rule != "" {
+		t.Errorf("the listed email was refused under %q", rule)
 	}
-	if (&Gateway{targetAllowed: targetAllowed{}}).doorUnlisted("platform", slackBackend) {
-		t.Error("a chat backend fell under the door's rule")
+	// A list for one class lifts nothing for another.
+	if rule := g.doorRefusal(a2aBackend, listed, ruleDelegationAllowedUsers); rule != ruleDelegationDoorUnlisted {
+		t.Errorf("the Google list lifted the eval class's rule: %q", rule)
+	}
+	if rule := (&Gateway{}).doorRefusal(slackBackend, "", ruleDelegationAllowedUsers); rule != "" {
+		t.Errorf("a chat backend fell under the door's rule: %q", rule)
 	}
 }
