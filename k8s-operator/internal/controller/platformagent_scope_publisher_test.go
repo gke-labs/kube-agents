@@ -22,14 +22,17 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -405,9 +408,9 @@ func TestTheScopeResolvedCondition(t *testing.T) {
 // The broker's side follows two gates. It always reads the
 // declaration (the mount and CREDENTIAL_PROXY_SCOPE_FILE), which is where
 // it reads spec.scope.exclude.clusters from. While the
-// operator says the gateway pod admission policy is rendered and the scope
-// declares something to resolve, its fence admits the publisher pods; when
-// the account is also this PlatformAgent's, it confers the scope role: the
+// operator says the gateway pod admission policy is rendered, its fence
+// admits the publisher pods, whatever the scope declares (#7106); when the
+// account is also this PlatformAgent's, it confers the scope role: the
 // audience and the publisher's username on both lists.
 func TestTheBrokerConfersTheScopeRoleOnlyBehindTheGatewayPodPolicy(t *testing.T) {
 	type want struct{ file, role, peer bool }
@@ -423,14 +426,19 @@ func TestTheBrokerConfersTheScopeRoleOnlyBehindTheGatewayPodPolicy(t *testing.T)
 		{"policy 1", "1", allBrokerCallersOwned, want{file: true}},
 		{"policy true", "true", allBrokerCallersOwned, want{file: true, role: true, peer: true}},
 		{"policy true, account not ours", "true", brokerCallerOwnership{mcp: true}, want{file: true, peer: true}},
-		{"policy true, nothing to resolve", "true", allBrokerCallersOwned, want{file: true}},
+		{"policy true, explicit projects only", "true", allBrokerCallersOwned, want{file: true, role: true, peer: true}},
+		{"policy true, no scope block", "true", allBrokerCallersOwned, want{file: true, role: true, peer: true}},
+		{"policy unset, explicit projects only", "", allBrokerCallersOwned, want{file: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(a2aGatewayPodPolicyEnvVar, tc.policy)
 			agent := scopePublisherAgent()
-			if strings.HasSuffix(tc.name, "nothing to resolve") {
+			switch {
+			case strings.HasSuffix(tc.name, "explicit projects only"):
 				agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
+			case strings.HasSuffix(tc.name, "no scope block"):
+				agent.Spec.Scope = nil
 			}
 			deployment := buildCredentialProxyDeploymentForPlugins(agent, "hash", nil, tc.owned, credentialProxyProfileConfig{}, false)
 			c := deployment.Spec.Template.Spec.Containers[0]
@@ -499,7 +507,9 @@ func TestTheBrokerLearnsTheManagementProjectOnlyWithTheScopeRole(t *testing.T) {
 		{"role conferred, empty harness project", "true", true, nil, &agentv1alpha1.HarnessSpec{}, ""},
 		{"no gateway pod policy", "", true, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
 		{"account not ours", "true", false, nil, &agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
-		{"nothing to resolve", "true", true, &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}},
+		{"explicit projects only", "true", true, &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}},
+			&agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, "kagents-dev"},
+		{"explicit projects only, no gateway pod policy", "", true, &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}},
 			&agentv1alpha1.HarnessSpec{ProjectID: "kagents-dev"}, ""},
 	}
 	for _, tc := range cases {
@@ -631,12 +641,154 @@ func TestTheGatewayReadsTheResolvedScopeUnderNextOnly(t *testing.T) {
 	}
 }
 
+// scopePublisherReconciler is a reconciler over objs whose first object is the
+// PlatformAgent, with a broker Deployment that has rolled out a template
+// conferring the scope role on its publisher, so a Job may start.
 func scopePublisherReconciler(t *testing.T, objs ...client.Object) (*PlatformAgentReconciler, client.Client) {
+	t.Helper()
+	if agent, ok := objs[0].(*agentv1alpha1.PlatformAgent); ok {
+		objs = append(objs, scopeBrokerDeployment(agent, true, true))
+	}
+	return scopePublisherReconcilerWithout(t, objs...)
+}
+
+// scopeBrokerDeployment is the broker Deployment, rolled out or mid-roll, its
+// template naming the publisher among the scope callers or not.
+func scopeBrokerDeployment(agent *agentv1alpha1.PlatformAgent, rolled, callers bool) *appsv1.Deployment {
+	env := []corev1.EnvVar{{Name: credentialProxyScopeFileEnvVar, Value: "/etc/kube-agents/scope/scope.json"}}
+	if callers {
+		env = append(env, corev1.EnvVar{Name: credentialProxyScopeCallersEnvVar, Value: "system:serviceaccount:x:y," + scopePublisherBrokerCaller(agent)})
+	}
+	dep := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: credentialProxyName(agent), Namespace: agent.Namespace, Generation: 2},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "credential-proxy", Env: env}}}},
+		},
+		Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1},
+	}
+	if !rolled {
+		dep.Status.Replicas, dep.Status.UpdatedReplicas = 2, 1
+	}
+	return dep
+}
+
+// scopePublisherReconcilerWithout is scopePublisherReconciler with objs as
+// given: no broker Deployment unless objs carry one.
+func scopePublisherReconcilerWithout(t *testing.T, objs ...client.Object) (*PlatformAgentReconciler, client.Client) {
 	t.Helper()
 	scheme := setupScheme()
 	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
 		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
 	return &PlatformAgentReconciler{Client: cl, Scheme: scheme}, cl
+}
+
+// The first Job waits for the broker to serve the scope role to the
+// publisher: absent, mid-roll, or on a template whose callers don't name it,
+// no Job starts and the reconcile looks again shortly; rolled out, one starts.
+func TestTheFirstPublisherJobWaitsForTheBrokerToConferTheRole(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+	t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+	for _, tc := range []struct {
+		name   string
+		broker func(*agentv1alpha1.PlatformAgent) client.Object
+		jobs   int
+		reason string
+		says   string
+	}{
+		{"no broker Deployment", nil, 0, "ScopeBrokerNotReady", "not found"},
+		{"broker mid-roll", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, false, true) }, 0, "ScopeBrokerNotReady", "1 of 1 replicas updated, 1 available, 2 in all"},
+		{"broker template without the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, false) }, 0, "ScopeBrokerNotReady", "does not name the publisher"},
+		{"broker rolled out with the publisher", func(a *agentv1alpha1.PlatformAgent) client.Object { return scopeBrokerDeployment(a, true, true) }, 1, "Missing", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := scopePublisherAgent()
+			agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
+			objs := []client.Object{agent}
+			if tc.broker != nil {
+				objs = append(objs, tc.broker(agent))
+			}
+			r, cl := scopePublisherReconcilerWithout(t, objs...)
+			outcome, err := r.reconcileScopePublisher(ctx, agent, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if jobs := scopePublisherJobs(t, cl, agent); len(jobs) != tc.jobs {
+				t.Errorf("Jobs = %d, want %d", len(jobs), tc.jobs)
+			}
+			if tc.jobs == 0 && outcome.requeue != scopePublisherBrokerWait {
+				t.Errorf("requeue %v, want %v while the broker isn't ready", outcome.requeue, scopePublisherBrokerWait)
+			}
+			if outcome.condition == nil || outcome.condition.Status != metav1.ConditionFalse || outcome.condition.Reason != tc.reason ||
+				!strings.Contains(outcome.condition.Message, tc.says) {
+				t.Errorf("condition %+v, want False/%s saying %q", outcome.condition, tc.reason, tc.says)
+			}
+		})
+	}
+}
+
+// A current document keeps its reading while the broker rolls; a stale one,
+// one for an earlier membership, or none at all reads ScopeBrokerNotReady; a
+// document that's there but unreadable keeps its Missing reading; a ready
+// broker (or a running Job) changes nothing.
+func TestScopeBrokerWaitConditionOnlyReplacesAnAbsentDocument(t *testing.T) {
+	agent := scopePublisherAgent()
+	for _, tc := range []struct {
+		reason      string
+		ready       bool
+		hasDocument bool
+		want        string
+	}{
+		{"Resolved", false, true, "Resolved"},
+		{"Error", false, true, "Error"},
+		{"TooLarge", false, true, "TooLarge"},
+		{"HashMismatch", false, true, "ScopeBrokerNotReady"},
+		{"Stale", false, true, "ScopeBrokerNotReady"},
+		{"Missing", false, false, "ScopeBrokerNotReady"},
+		{"Missing", false, true, "Missing"},
+		{"Missing", true, false, "Missing"},
+		{"Stale", true, true, "Stale"},
+	} {
+		in := metav1.Condition{Type: scopeResolvedConditionType, Status: metav1.ConditionFalse, Reason: tc.reason}
+		got := scopeBrokerWaitCondition(agent, in, tc.ready, tc.hasDocument, "1 of 2 replicas updated")
+		if got.Reason != tc.want {
+			t.Errorf("%s, broker ready %v, document %v: reason %s, want %s", tc.reason, tc.ready, tc.hasDocument, got.Reason, tc.want)
+		}
+		if got.Reason == "ScopeBrokerNotReady" && (got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "1 of 2 replicas updated")) {
+			t.Errorf("%s: %+v, want False naming the replica counts", tc.reason, got)
+		}
+	}
+}
+
+// A due Job waits for the broker only while there's no current document: a
+// broker rollout (a stuck surge pod included) holds no Job once the role is
+// served, which a current document shows.
+func TestScopeBrokerHoldsAJobOnlyWithoutACurrentDocument(t *testing.T) {
+	for _, tc := range []struct {
+		ready, current, holds bool
+	}{
+		{false, false, true},
+		{false, true, false},
+		{true, false, false},
+		{true, true, false},
+	} {
+		if got := scopeBrokerHoldsJob(tc.ready, tc.current); got != tc.holds {
+			t.Errorf("broker ready %v, document current %v: holds %v, want %v", tc.ready, tc.current, got, tc.holds)
+		}
+	}
+}
+
+// The caller match tolerates spaces around the list's entries.
+func TestScopeBrokerServesPublisherTrimsTheCallerList(t *testing.T) {
+	agent := scopePublisherAgent()
+	dep := scopeBrokerDeployment(agent, true, false)
+	dep.Spec.Template.Spec.Containers[0].Env = append(dep.Spec.Template.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: credentialProxyScopeCallersEnvVar, Value: "system:serviceaccount:x:y, " + scopePublisherBrokerCaller(agent)})
+	r, _ := scopePublisherReconcilerWithout(t, agent, dep)
+	if ready, why := r.scopeBrokerServesPublisher(context.Background(), agent); !ready {
+		t.Errorf("not serving: %s", why)
+	}
 }
 
 func scopePublisherJobs(t *testing.T, cl client.Client, agent *agentv1alpha1.PlatformAgent) []batchv1.Job {
@@ -737,8 +889,43 @@ func TestReconcileScopePublisher(t *testing.T) {
 		}
 	})
 
-	t.Run("a scope with nothing to resolve renders the ConfigMap, no grant, no Job and no condition", func(t *testing.T) {
-		t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+	// #7106: a scope of explicit projects alone, or no scope block, runs the
+	// publisher too, for the document's clusters map.
+	for _, tc := range []struct {
+		name  string
+		scope *agentv1alpha1.ScopeSpec
+	}{
+		{"explicit projects only", &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}},
+		{"no scope block", nil},
+	} {
+		t.Run(tc.name+": the publisher's identity, a Job and the condition render", func(t *testing.T) {
+			t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+			agent := scopePublisherAgent()
+			agent.Spec.Scope = tc.scope
+			r, cl := scopePublisherReconciler(t, agent)
+			outcome, err := r.reconcileScopePublisher(ctx, agent, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}, &networkingv1.NetworkPolicy{}} {
+				if err := cl.Get(ctx, types.NamespacedName{Name: scopePublisherName(agent), Namespace: agent.Namespace}, obj); err != nil {
+					t.Errorf("%T not rendered: %v", obj, err)
+				}
+			}
+			if jobs := scopePublisherJobs(t, cl, agent); len(jobs) != 1 {
+				t.Errorf("Jobs = %d, want 1", len(jobs))
+			}
+			if outcome.condition == nil || outcome.condition.Reason != "Missing" {
+				t.Errorf("condition %+v, want False/Missing before the first document", outcome.condition)
+			}
+		})
+	}
+
+	// No regression for an install that worked without a document: where no
+	// publisher can run, a scope with nothing to resolve gets no grant, no Job
+	// and no condition, as before #7106.
+	t.Run("explicit projects only without the gateway pod policy: no grant, no Job and no condition", func(t *testing.T) {
+		t.Setenv(a2aGatewayPodPolicyEnvVar, "")
 		agent := scopePublisherAgent()
 		agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
 		r, cl := scopePublisherReconciler(t, agent)
@@ -752,6 +939,72 @@ func TestReconcileScopePublisher(t *testing.T) {
 		}
 		if outcome.condition != nil || outcome.requeue != 0 {
 			t.Errorf("outcome %+v, want no condition and no requeue", outcome)
+		}
+	})
+
+	t.Run("explicit projects only with a foreign account on the name: no Job and no condition", func(t *testing.T) {
+		t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+		agent := scopePublisherAgent()
+		agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
+		foreign := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: scopePublisherName(agent), Namespace: agent.Namespace}}
+		r, cl := scopePublisherReconciler(t, agent, foreign)
+		outcome, err := r.reconcileScopePublisher(ctx, agent, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoIdentity(t, cl, agent)
+		if jobs := scopePublisherJobs(t, cl, agent); len(jobs) != 0 {
+			t.Errorf("Jobs = %d, want none", len(jobs))
+		}
+		if outcome.condition != nil {
+			t.Errorf("condition %+v, want none", outcome.condition)
+		}
+	})
+
+	// The way back: once a publisher may no longer run for an explicit-only
+	// scope (the path an operator before #7106 takes for every such scope),
+	// the identity it rendered goes and the condition is cleared.
+	t.Run("explicit projects only, then no publisher may run: the identity goes and the condition clears", func(t *testing.T) {
+		t.Setenv(a2aGatewayPodPolicyEnvVar, "true")
+		agent := scopePublisherAgent()
+		agent.Spec.Scope = &agentv1alpha1.ScopeSpec{Projects: []string{"team-a"}}
+		r, cl := scopePublisherReconciler(t, agent)
+		outcome, err := r.reconcileScopePublisher(ctx, agent, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setScopeResolvedCondition(agent, outcome.condition, metav1.NewTime(now))
+		if meta.FindStatusCondition(agent.Status.Conditions, scopeResolvedConditionType) == nil {
+			t.Fatal("no ScopeResolved condition after the first pass")
+		}
+		// The publisher's write, as it merge-patches the one key.
+		cm := &corev1.ConfigMap{}
+		if err := cl.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+			t.Fatal(err)
+		}
+		cm.Data = map[string]string{scopeResolvedDataKey: `{"v":1}`}
+		if err := cl.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(a2aGatewayPodPolicyEnvVar, "")
+		outcome, err = r.reconcileScopePublisher(ctx, agent, now.Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		setScopeResolvedCondition(agent, outcome.condition, metav1.NewTime(now.Add(time.Minute)))
+		assertNoIdentity(t, cl, agent)
+		if err := cl.Get(ctx, types.NamespacedName{Name: scopePublisherName(agent), Namespace: agent.Namespace}, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+			t.Errorf("the publisher's ServiceAccount survived (err=%v)", err)
+		}
+		if c := meta.FindStatusCondition(agent.Status.Conditions, scopeResolvedConditionType); c != nil {
+			t.Errorf("ScopeResolved %+v survived, want it cleared", c)
+		}
+		// No frozen document for the gateway's cluster page to read.
+		if err := cl.Get(ctx, types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}, cm); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cm.Data[scopeResolvedDataKey]; ok {
+			t.Errorf("the resolved scope survived: %v", cm.Data)
 		}
 	})
 
@@ -852,15 +1105,28 @@ func TestTheScopePublisherComesWithTheStack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.scopeCondition == nil || state.scopeCondition.Reason != "Missing" || state.scopeRequeue <= 0 {
+	if state.scopeCondition == nil || state.scopeCondition.Reason != "ScopeBrokerNotReady" || state.scopeRequeue <= 0 {
 		t.Errorf("state carries condition %+v, requeue %s", state.scopeCondition, state.scopeRequeue)
 	}
 	key := types.NamespacedName{Name: scopeResolvedConfigMapName(agent), Namespace: agent.Namespace}
 	if err := cl.Get(ctx, key, &corev1.ConfigMap{}); err != nil {
 		t.Fatalf("the resolved-scope ConfigMap was not rendered: %v", err)
 	}
+	// With no broker serving the scope role yet, no Job starts; once one
+	// does, the next pass starts it.
+	if n := len(scopePublisherJobs(t, cl, agent)); n != 0 {
+		t.Fatalf("%d publisher Jobs before the broker rolled out, want none", n)
+	}
+	// reconcileA2A doesn't render the broker; stand one in, rolled out on a
+	// template that names the publisher, as the broker pass leaves it.
+	if err := cl.Create(ctx, scopeBrokerDeployment(agent, true, true)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err != nil {
+		t.Fatal(err)
+	}
 	if len(scopePublisherJobs(t, cl, agent)) != 1 {
-		t.Fatal("no publisher Job after the first render")
+		t.Fatal("no publisher Job once the broker rolled out")
 	}
 }
 
@@ -917,5 +1183,54 @@ func TestKubeProxyReadsTheScopeDeclaration(t *testing.T) {
 	c := buildKubeProxyDeployment(agent, "", true, "tls-hash").Spec.Template.Spec.Containers[0]
 	if host, found := brokerEnvValue(c.Env, "KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID"); found {
 		t.Errorf("a harness naming no cluster rendered KUBE_PROXY_EXCLUDE_HOST_CLUSTER_ID = %q", host)
+	}
+}
+
+// clearResolvedScope takes the publisher's key out of the owned ConfigMap and
+// leaves any other key, and leaves a ConfigMap this PlatformAgent doesn't
+// control alone. (TestReconcileScopePublisher can't see this: the fake
+// client's apply drops the data a real server would keep.)
+func TestClearResolvedScopeRemovesOnlyThePublishersKey(t *testing.T) {
+	ctx := context.Background()
+	agent := scopePublisherAgent()
+	for _, tc := range []struct {
+		name    string
+		owned   bool
+		wantKey bool
+	}{
+		{"owned", true, false},
+		{"not ours", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := buildResolvedScopeConfigMap(agent)
+			cm.Data = map[string]string{scopeResolvedDataKey: `{"v":1}`, "other": "kept"}
+			r, cl := scopePublisherReconciler(t, agent)
+			if tc.owned {
+				if err := ctrl.SetControllerReference(agent, cm, r.Scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := cl.Create(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.clearResolvedScope(ctx, agent); err != nil {
+				t.Fatal(err)
+			}
+			got := &corev1.ConfigMap{}
+			if err := cl.Get(ctx, types.NamespacedName{Name: cm.Name, Namespace: cm.Namespace}, got); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := got.Data[scopeResolvedDataKey]; ok != tc.wantKey {
+				t.Errorf("publisher's key present = %v, want %v", ok, tc.wantKey)
+			}
+			if got.Data["other"] != "kept" {
+				t.Errorf("another key went: %v", got.Data)
+			}
+		})
+	}
+	// No ConfigMap is no error.
+	r, _ := scopePublisherReconciler(t, agent)
+	if err := r.clearResolvedScope(ctx, agent); err != nil {
+		t.Errorf("no ConfigMap: %v", err)
 	}
 }

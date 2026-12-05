@@ -1054,7 +1054,9 @@ reason.
 Nothing is estimated at run time. The table is measured ahead of time by
 [`scripts/dev/profile_kubectl_costs.py`](../../scripts/dev/profile_kubectl_costs.py), which runs
 each command alone, with the Linux `kubectl` the image pins, against a reference cluster and records
-its peak. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
+its peak. Each column records the `kubectl` it was measured with, and a test holds that equal to the
+pin; the pin runs ahead of the table only as the one pair that test names, until the table is
+measured again. One read costs very different amounts on different fleets: `get pods -A -o json` peaks at
 67 MiB on a cluster of about 80 Pods and at 14,307 MiB on one of 104,944. So the table has one
 column per sizing tier, and the install picks one with `KUBEAGENTS_KUBECTL_COST_TIER` in
 `spec.deployment.env` (`default` when unset). The charge comes from the tier, not from the cluster
@@ -1952,7 +1954,7 @@ explicit allowlist: `sandbox_exec.py`, `forge.py`, `pr_triggers.py`,
 `github_token_refresh.py`, `gitops_workspace.py`, `gke_endpoint.py`, `cluster_preflight.sh`,
 `stall_report.py`, `audit_cluster.sh`, the four Cluster Agent domain collectors (`audit_storage.py`, `audit_networking.py`,
 `audit_certificates.py`, `kcc_fleet_audit.py`) and `inventory_findings.py` — the entry points an agent is told to run,
-plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`). `inventory_findings.py extract` and `select`
+plus the transitive closure of what they import, and the shared modules the skill-tree collectors import from `/opt/defaults/scripts` (`credential_proxy_client.py`, `fleet_scope_args.py`, `collector_run.py`, `broker_admission.py`, and `declared_intent_search.py`, which fleet-audit's `audit_report.py` imports when it loads). `inventory_findings.py extract` and `select`
 work there, and `select` chooses the report's items from the scores file alone. `register` calls
 the Session KV server on the agent pod's loopback and exits 13 from the sandbox, and the
 prioritization SOP answers that exit by going on to `select` and writing the report.
