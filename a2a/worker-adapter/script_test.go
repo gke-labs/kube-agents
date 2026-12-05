@@ -221,6 +221,37 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
+// A script child's credential names its script through the child-script
+// claim (#8282), not a trigger: the confirm's script runs only when that
+// claim names it, and a read credential naming no script runs nothing.
+func TestAScriptChildRunsOnlyTheScriptItsCredentialsClaimNames(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	mint := func(script string) string {
+		t.Helper()
+		c := taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "read", Pod: pwPod,
+			PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+			Expires: time.Now().Add(10 * time.Minute), ChildScript: script,
+			Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}}
+		tok, err := taskcred.Mint(kp, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	if err := verifyScriptCredential(mint("drift-record"), []string{pub}, now, "t1", pwPod, "drift-record"); err != nil {
+		t.Fatalf("a script child's credential naming its script: %v", err)
+	}
+	for name, tc := range map[string]struct{ token, script string }{
+		"another script":          {mint("drift-record"), "retro-review"},
+		"a read credential, none": {mint(""), "drift-record"},
+	} {
+		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script); err == nil {
+			t.Errorf("%s: verified; want a refusal", name)
+		}
+	}
+}
+
 // A script's environment is the worker's rendered hand-off and the task's
 // parameters as KA_PARAM_<NAME>, nothing else: a parameter named for a
 // loader or search path lands under the prefix, and the worker's other

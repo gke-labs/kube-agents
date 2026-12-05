@@ -243,13 +243,20 @@ func verifyScriptCredential(token string, keys []string, now time.Time, task, po
 	if err != nil {
 		return fmt.Errorf("the task credential doesn't verify: %w", err)
 	}
+	// The credential names its script one way: a built-in schedule's run
+	// through its trigger, a script child through its child-script claim
+	// (#8282). taskcred refuses a credential carrying both.
+	named := c.ChildScript
+	if c.Trigger != nil {
+		named = c.Trigger.Script
+	}
 	switch {
 	case c.Task != task || c.Pod != pod:
 		return fmt.Errorf("the task credential is for task %s on pod %s, not %s on %s", c.Task, c.Pod, task, pod)
-	case c.Trigger == nil || c.Trigger.Script == "":
+	case named == "":
 		return errors.New("the task credential names no script")
-	case c.Trigger.Script != script:
-		return fmt.Errorf("the confirm names script %q, the task credential %q", script, c.Trigger.Script)
+	case named != script:
+		return fmt.Errorf("the confirm names script %q, the task credential %q", script, named)
 	}
 	return nil
 }

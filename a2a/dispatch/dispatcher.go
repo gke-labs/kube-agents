@@ -132,6 +132,10 @@ type holding struct {
 	// (#4685, Track 7), none when it didn't or the submission named none:
 	// its credential-proxy token carries them, beside the trigger.
 	claims runClaims
+	// childScript is the child script (#8282) the verifier compared with the
+	// grant's, "" for none: only a cluster task's credential-proxy token
+	// carries it.
+	childScript string
 	// script is the helper script the task runs, resolved at admission from
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
@@ -886,7 +890,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	d.offeringWaiting(hk)
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
-	h.trigger, h.claims = adm.trigger, adm.claims
+	h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript
 	h.script = adm.script
 
 	// Job mode needs the profile's Job template; without it (the chart
@@ -896,7 +900,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// A permit-carrying task runs only in its own one-pod Job, at any tier
 	// and of any kind (#5646): admission refused one with no Job runner for
 	// its tier (change-needs-job), and the mint gives a pool pod no permit.
-	if (h.unattended || carriesPermit(h.changeRequested, h.cluster)) && d.jobRunner(prof, h.tier) {
+	// So does a script child (#8282): admission refused one with no Job
+	// runner for its tier.
+	if (h.unattended || carriesPermit(h.changeRequested, h.cluster) || h.childScript != "") && d.jobRunner(prof, h.tier) {
 		h.onJob = true
 		var ended bool
 		rec, key, ended, err = d.runJob(ctx, log, del, snap, prof, h)
@@ -1404,6 +1410,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
 			}
 		}
+		proxy.ChildScript = h.childScript
 		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
