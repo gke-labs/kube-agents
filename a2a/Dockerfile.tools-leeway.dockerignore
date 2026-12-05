@@ -1,0 +1,4 @@
+# Only the third-party licence notices are copied: the image fetches and
+# verifies leeway itself.
+*
+!third_party

@@ -268,6 +268,51 @@ func TestWarmPoolsFollowTheProfilesInteractiveTiers(t *testing.T) {
 	}
 }
 
+// A scriptsOnly profile gets no warm pool at its read tier (#5622): its only
+// tasks are script runs, which run in a Job each, so a pool would sit idle.
+// The quota stops counting one, and setting the field on a live profile
+// sweeps the pool it had.
+func TestAScriptsOnlyProfileGetsNoWarmPool(t *testing.T) {
+	withDispatcher(t)
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+	})
+	pns := profileNamespaceName(agent)
+	r, c := poolTestReconciler(t, agent)
+	ctx := context.Background()
+	reconcile := func(profiles ...agentv1alpha1.AgentProfile) {
+		t.Helper()
+		if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
+			t.Fatalf("reconcile: %v / %v", err, profileErr)
+		}
+	}
+	pool := func() error {
+		return c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("helpers-cluster", "read")}, &appsv1.Deployment{})
+	}
+
+	// The same profile without the field has its pool, so the absence below
+	// is the field's doing.
+	reconcile(profile)
+	if err := pool(); err != nil {
+		t.Fatalf("a read-only profile that takes model turns has no warm pool: %v", err)
+	}
+	scriptsOnly := profile.DeepCopy()
+	scriptsOnly.Spec.ScriptsOnly = true
+	reconcile(*scriptsOnly)
+	if err := pool(); !apierrors.IsNotFound(err) {
+		t.Errorf("a scriptsOnly profile kept a warm pool at read: %v", err)
+	}
+	if n := profileInteractiveTiers(scriptsOnly); n != 0 {
+		t.Errorf("a scriptsOnly profile counts %d warm pools, want 0", n)
+	}
+	withPool := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{profile}).Spec.Hard[corev1.ResourcePods]
+	without := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{*scriptsOnly}).Spec.Hard[corev1.ResourcePods]
+	if without.Value() >= withPool.Value() {
+		t.Errorf("the quota counts a scriptsOnly profile's pool: pods %d, the same profile with a pool %d", without.Value(), withPool.Value())
+	}
+}
+
 func initMounts(spec corev1.PodSpec) []corev1.VolumeMount {
 	var out []corev1.VolumeMount
 	for _, c := range spec.InitContainers {

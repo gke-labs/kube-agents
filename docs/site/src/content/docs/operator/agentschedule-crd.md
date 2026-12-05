@@ -34,6 +34,9 @@ spec:
 - User schedules don't fire yet: an admitted one reads `Accepted=False` (`UserSchedulesDeferred`) until a later change lets the operator submit them.
 - The name is a dot-free DNS-1123 label of at most 63 characters, because each run's trigger is `schedule/<name>`. A schedule with any other name reads `Accepted=False` (`InvalidName`).
 - Each run either asks `prompt`, or runs `script` with no model turn; a schedule sets exactly one of them. `script` names one of the profile's [`spec.scripts`](/kube-agents/operator/agentprofile-crd/), by name, never a path. Only a built-in schedule may name a script: any other schedule that does reads `Accepted=False` (`InvalidSchedule`) and never fires. A script the profile's `spec.scripts` doesn't list reads `Accepted=False` (`ProfileScriptUnknown`), and the schedule is accepted once the profile lists it, with no edit to the schedule. A script schedule takes no `skills` or `maxTurns`; the API server refuses one that sets either.
+
+  A prompt schedule on a profile that sets [`scriptsOnly`](/kube-agents/operator/agentprofile-crd/) reads `Accepted=False` (`ProfileScriptsOnly`) and never fires. A user schedule always asks a prompt, so it can't run on such a profile.
+
 - `schedule` is a standard 5-field cron expression, read in UTC, as a Kubernetes `CronJob` reads it. It takes no time zone prefix.
 - `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list `unattended` in `allowedTiers`; a user schedule's profile only has to exist. A schedule whose profile is missing, or a built-in whose profile doesn't allow `unattended`, reads `Accepted=False` and never fires.
 - `concurrencyPolicy` is `Forbid`, the only value: a slot that comes due while the last run is still going is skipped and counted in `status.skipCounts.alreadyRunning`.

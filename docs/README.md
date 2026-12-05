@@ -51,6 +51,13 @@ kube-agents/
 │   ├── contributor/                               Contributor-agent protocol (claim/PR/review loop)
 │   ├── fleet-audit/                               Scheduled fleet-audit specialist persona
 │   │                                              (persona/: image persona-fleet-audit)
+│   ├── helpers/                                   Helper-script runner persona
+│   │                                              (persona/: image persona-helpers;
+│   │                                              tools/leeway/: image tools-leeway)
+│   ├── helpers-cluster/                           Helper-script runner persona for one
+│   │                                              target cluster; its profile mounts
+│   │                                              tools-leeway
+│   │                                              (persona/: image persona-helpers-cluster)
 │   ├── platform/                                  Platform Agent profile
 │   │   ├── AGENTS.md, SOUL.md, CAPABILITIES.md    persona and workspace docs
 │   │   ├── docs/                                  runtime references (glossary,

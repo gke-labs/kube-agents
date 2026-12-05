@@ -1,0 +1,75 @@
+# tools-leeway: the leeway CLI (go-steer/leeway) as a tools image for the
+# helper scripts (#5622), so leeway-watch's script finds `leeway` on PATH
+# where a profile's spec.tools names this image. It is never in the worker
+# image.
+#
+# The operator mounts an image's /files at /opt/tools/<name> and puts its
+# bin/ on PATH (k8s-operator/internal/profilepod). Where the cluster can't
+# mount image volumes, a staging init container copies /files with the image's
+# own /bin/sh and cp, which is why the runtime base is the inventory's Debian
+# pin (the persona images' base) and not distroless: it adds no base of its own.
+#
+# The binary is the release's, pinned by SHA256 per architecture, and the
+# release's SHA256SUMS is verified against its sigstore bundle first: signed by
+# the release workflow of go-steer/leeway at this version's tag, checked
+# offline against cosign's embedded trust root. cosign itself is pinned by
+# SHA256 and stays in the fetch stage. A version bump moves every pin below and
+# deploy/sandbox/Dockerfile's, which ships the same binary.
+#
+# The release's LICENSE (Apache-2.0) ships beside it, at
+# /files/share/licenses/leeway/LICENSE, outside bin/ so it never lands on PATH.
+# The licence texts and NOTICE files of the Go modules built into the binary,
+# and Go's own LICENSE and PATENTS, ship under third_party/ there. They come
+# from the context's third_party/ (see its README for how they're made).
+#
+# Build with the tool's directory as the context (only third_party/ is copied):
+#   docker build -f a2a/Dockerfile.tools-leeway -t <registry>/tools-leeway:<tag> agents/helpers/tools/leeway
+ARG DEBIAN_IMAGE=docker.io/library/debian
+ARG DEBIAN_VERSION=trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+
+FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION} AS fetch
+ARG TARGETARCH
+ARG LEEWAY_VERSION=0.1.9
+ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
+ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
+ARG LEEWAY_SIGNER=https://github.com/go-steer/leeway/.github/workflows/release-images.yml@refs/tags/v0.1.9
+ARG COSIGN_VERSION=2.6.5
+ARG COSIGN_SHA256_AMD64=c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644
+ARG COSIGN_SHA256_ARM64=426193b4c5da4d4d643e822f48fe0cc8a476ca1782a272704831f5a0cef716d7
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /fetch
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) leeway_sha="${LEEWAY_SHA256_AMD64}"; cosign_sha="${COSIGN_SHA256_AMD64}" ;; \
+      arm64) leeway_sha="${LEEWAY_SHA256_ARM64}"; cosign_sha="${COSIGN_SHA256_ARM64}" ;; \
+      *) echo "no leeway or cosign checksum pinned for ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    fetch() { curl -sSLf --retry 8 --retry-all-errors -o "$1" "$2"; }; \
+    fetch cosign "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-${TARGETARCH}"; \
+    echo "${cosign_sha}  cosign" | sha256sum -c -; \
+    chmod 0755 cosign; \
+    release="https://github.com/go-steer/leeway/releases/download/v${LEEWAY_VERSION}"; \
+    sums="leeway_v${LEEWAY_VERSION}_SHA256SUMS"; \
+    tarball="leeway_v${LEEWAY_VERSION}_linux_${TARGETARCH}.tar.gz"; \
+    fetch "${sums}" "${release}/${sums}"; \
+    fetch "${sums}.sigstore.json" "${release}/${sums}.sigstore.json"; \
+    fetch "${tarball}" "${release}/${tarball}"; \
+    ./cosign verify-blob --offline --bundle "${sums}.sigstore.json" \
+      --certificate-identity "${LEEWAY_SIGNER}" \
+      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+      "${sums}"; \
+    grep -E "^[0-9a-f]{64}  ${tarball}\$" "${sums}" | sha256sum -c -; \
+    echo "${leeway_sha}  ${tarball}" | sha256sum -c -; \
+    mkdir -p /files/bin /files/share/licenses/leeway; \
+    tar -xzf "${tarball}" --no-same-owner -C /files/bin leeway; \
+    tar -xzf "${tarball}" --no-same-owner -C /files/share/licenses/leeway LICENSE; \
+    chmod 0555 /files/bin/leeway; \
+    chmod 0444 /files/share/licenses/leeway/LICENSE; \
+    /files/bin/leeway version
+COPY third_party/ /files/share/licenses/leeway/third_party/
+RUN chmod -R a=rX /files/share/licenses/leeway/third_party
+
+FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}
+COPY --from=fetch /files/ /files/

@@ -399,6 +399,51 @@ jobs:
             ghcr.io/${{ env.IMAGE_REPOSITORY }}/persona-fleet-audit:${{ github.sha }}
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-fleet-audit:${{ github.sha }}
 
+      # The helpers profile's persona (#5622): a manifest that grants no tools,
+      # since the profile runs allowlisted scripts with no model turn.
+      - name: Build and Push Helpers Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-helpers
+        with:
+          context: agents/helpers/persona
+          file: a2a/Dockerfile.persona-helpers
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/persona-helpers:latest', env.IMAGE_REPOSITORY) || '' }}
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}/persona-helpers:${{ github.sha }}
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers:${{ github.sha }}
+
+      # The helpers-cluster profile's persona (#5622): the same, with the
+      # cluster target as its parameters.
+      - name: Build and Push Helpers Cluster Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-helpers-cluster
+        with:
+          context: agents/helpers-cluster/persona
+          file: a2a/Dockerfile.persona-helpers-cluster
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/persona-helpers-cluster:latest', env.IMAGE_REPOSITORY) || '' }}
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}/persona-helpers-cluster:${{ github.sha }}
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
+      # The helper scripts' leeway tools image (#5622): the leeway release
+      # binary, its checksums verified against the release's sigstore bundle
+      # in the build. No chart profile mounts it yet.
+      - name: Build and Push Leeway Tools Image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-tools-leeway
+        with:
+          context: agents/helpers/tools/leeway
+          file: a2a/Dockerfile.tools-leeway
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/tools-leeway:latest', env.IMAGE_REPOSITORY) || '' }}
+            ghcr.io/${{ env.IMAGE_REPOSITORY }}/tools-leeway:${{ github.sha }}
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/tools-leeway:${{ github.sha }}
+
       - name: Build and Push A2A Auth Callout
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-a2a-authcallout
@@ -510,6 +555,9 @@ jobs:
           PERSONA_CLUSTER_DIGEST: ${{ steps.build-persona-cluster.outputs.digest }}
           PERSONA_TSE_DIGEST: ${{ steps.build-persona-tse.outputs.digest }}
           PERSONA_FLEET_AUDIT_DIGEST: ${{ steps.build-persona-fleet-audit.outputs.digest }}
+          PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
+          PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
+          TOOLS_LEEWAY_DIGEST: ${{ steps.build-tools-leeway.outputs.digest }}
           A2A_AUTHCALLOUT_DIGEST: ${{ steps.build-a2a-authcallout.outputs.digest }}
           A2A_CONSOLE_DIGEST: ${{ steps.build-a2a-console.outputs.digest }}
           A2A_TEAMS_INBOUND_DIGEST: ${{ steps.build-a2a-teams-inbound.outputs.digest }}
@@ -531,6 +579,9 @@ jobs:
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/persona-cluster@$PERSONA_CLUSTER_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/persona-tse@$PERSONA_TSE_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
+          cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/persona-helpers@$PERSONA_HELPERS_DIGEST"
+          cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
+          cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/tools-leeway@$TOOLS_LEEWAY_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/a2a-console@$A2A_CONSOLE_DIGEST"
           cosign sign --yes "ghcr.io/$IMAGE_REPOSITORY/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"

@@ -230,6 +230,9 @@ check_base_image distroless-static hack/ghes-proxy/Dockerfile DISTROLESS_IMAGE D
 # The shadow-mode replay proxy, an eval fixture (hack/replay-proxy/README.md):
 # built by hand or by an eval lane, never by an install.
 check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
+# The helper scripts' leeway tools image (#5622): both its stages are the
+# Debian pin the persona images use, through one ARG pair.
+check_base_image debian a2a/Dockerfile.tools-leeway DEBIAN_IMAGE DEBIAN_VERSION
 
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This
@@ -287,6 +290,8 @@ check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile file
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -728,6 +733,10 @@ check_toggle profiles.cluster --set profiles.cluster.enabled=true
 check_toggle profiles.tse --set profiles.tse.enabled=true
 # The fleet-audit AgentProfile (#5623) adds its persona image the same way.
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
+# The helpers AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpers --set profiles.helpers.enabled=true
+# The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.

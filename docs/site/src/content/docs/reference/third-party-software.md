@@ -9,17 +9,19 @@ The kube-agents container images are built on third-party base images: Debian an
 
 ## Where each image lists its packages
 
-| Images                                                                                                                                                 | Base                                                                      | Package list in the image | License of each package              |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
-| `a2a-worker`, `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `pubsub-platform`, `gke-stockout-investigator` | Debian (directly, or through `node` or `python` slim images)              | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `platform-agent`, `credential-proxy`, `hermes-bridge`                                                                                                  | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `a2a-gateway`, `a2a-dispatcher`, `a2a-console`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `k8s-operator`, `kube-proxy`    | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
+| Images                                                                                                                                                                                                               | Base                                                                      | Package list in the image | License of each package              |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
+| `a2a-worker`, `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `persona-helpers`, `persona-helpers-cluster`, `tools-leeway`, `pubsub-platform`, `gke-stockout-investigator` | Debian (directly, or through `node` or `python` slim images)              | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `platform-agent`, `credential-proxy`, `hermes-bridge`                                                                                                                                                                | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `a2a-gateway`, `a2a-dispatcher`, `a2a-console`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `k8s-operator`, `kube-proxy`                                                                  | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
 
 Each image names its Debian release in `/usr/lib/os-release`.
 
 The rows for `platform-agent`, `credential-proxy` and `hermes-bridge` describe images built on the Hermes agent base image.
 
 `credential-proxy` also has packages from outside Debian: `google-cloud-cli`, `google-cloud-cli-gke-gcloud-auth-plugin` and `kubectl` from the Google Cloud package repository (packages.cloud.google.com), and `gh` from its project's releases. They appear in its package list with their own maintainers.
+
+`tools-leeway` also carries the `leeway` binary from go-steer/leeway's releases, which isn't a Debian package. Its license (Apache-2.0) is at `/files/share/licenses/leeway/LICENSE`, and its source is at the release's tag in the go-steer/leeway repository. The licenses and NOTICE files of the Go modules built into it, and Go's own, are under `/files/share/licenses/leeway/third_party/`.
 
 ## Where the source code is
 
