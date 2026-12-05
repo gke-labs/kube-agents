@@ -6414,9 +6414,10 @@ class InFlight:
     Counted per request in CredentialProxyHandler.parse_request, from the
     request line's arrival to the answer (handle_one_request's finally), so
     a kept-open connection idle between requests is not in flight. An open
-    route or a long poll (_refused_while_draining) leaves the count as soon as
-    its path is known, so the drain does not wait out a pull that would answer
-    nothing.
+    route, a long poll, or a request refused in standby or while draining
+    (_refused_while_draining) leaves the count as soon as its path or refusal
+    is known, so the drain does not wait out a pull that would answer nothing
+    or a refused request's worker thread.
     """
 
     def __init__(self) -> None:
@@ -22542,8 +22543,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # handle_one_request's entry: a kept-open connection waits there for
         # its next request line for up to KEEPALIVE_IDLE_SECONDS, longer than
         # the drain, and counted from there it would hold every stop for a
-        # request that never came. _refused_while_draining lets a long poll or
-        # a watch out of the count once its path is known.
+        # request that never came. _refused_while_draining lets an open route,
+        # a long poll, a watch, or a request refused in standby or while
+        # draining out of the count before its response is sent.
         self._counted_in_flight = True
         self.in_flight.enter()
         # Where this request's body starts in the stream, and how long it
