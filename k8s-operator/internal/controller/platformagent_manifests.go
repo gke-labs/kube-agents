@@ -3148,7 +3148,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Two halves. The name half takes the reserved volume name. The source
 	// half takes any user volume that would deliver the same credential under
 	// another name -- a serviceAccountToken projection for the bus audience,
-	// or any of the Secrets the bus renders credentials into -- and every
+	// or a Secret with the name of one that the operator writes for its own
+	// workloads (the bus credentials, the inference gateway's caller keys) --
+	// and every
 	// mount naming it, because a mount
 	// with no volume is a Deployment the API server refuses. Neither half is a
 	// boundary against a hostile sidecar: KSA tokens are pod-scoped and the
@@ -3163,8 +3165,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
 	sidecars = stripContainerMountsNamed(sidecars, droppedSources)
-	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes, agent.Name)
-	extraVolumes = a2aStripBusCredentialSources(extraVolumes, agent.Name)
+	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes)
+	extraVolumes = a2aStripBusCredentialSources(extraVolumes)
 
 	// Last, after every strip: the executor environment the pod cannot
 	// resolve for itself. Ordering is not incidental -- the strips above
@@ -3479,9 +3481,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
 		// forge Secret into the platform-agent container even when called
 		// directly in unit tests.
-		var forgeSecrets []string
+		var brokerSecrets []string
 		if agent.Spec.Integration != nil {
-			forgeSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()
+			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
@@ -3490,7 +3492,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
 				continue
 			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				continue
 			}
 			kept = append(kept, e)
@@ -4442,6 +4444,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if forges := vcsForgesJSON(agent); forges != "" {
 		data[vcsForgesKey] = forges
 	}
+	if servers := externalMCPServersJSON(agent); servers != "" {
+		data[externalMCPServersKey] = servers
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5046,6 +5051,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	envVars = append(envVars, buildExternalMCPServersEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,
