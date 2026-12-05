@@ -1791,6 +1791,35 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(0, sent["exit_code"])
         self.assertIsNone(sent["request"].get_header("X-kube-agents-task-credential"))
 
+    def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
+        # No target, repo_read: the broker admits it on the seven read verbs
+        # alone, so on any other call the task goes without it.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(
+                    {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/" + verb)
+                )
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", "/v1/vcs/publish",
+            "/v1/vcs/proposal-create", "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits",
+            "/v1/vcs/capabilities", "/v1/vcs/", "/v1/vcs/clone/x", "/v1/vcsclone", "/",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # repo_read anything but true is no repository-read credential, so it
+        # goes where a report credential goes.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": "true"})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_the_repo_read_verbs_are_the_brokers(self):
+        import credential_proxy
+
+        self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
+        self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
+
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
         self.token_path.write_text(token, encoding="utf-8")

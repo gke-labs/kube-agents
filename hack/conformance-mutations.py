@@ -411,6 +411,43 @@ MUTATIONS: list[Mutation] = [
         "no target to confine it",
     ),
     Mutation(
+        "A3-repo-read-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if task is not None and getattr(task, \"repo_read_only\", False) and not repo_read_credential_permits(self.command, self.path):\n",
+         "        if False:\n"),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "let a repository-read credential reach every route, since the "
+        "planner profile only ever reads -- until its model output calls "
+        "/v1/exec with no target to confine it, or a write verb",
+    ),
+    Mutation(
+        "A3-repo-read-allowlist-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "branch-view",\n})\n\n# Every (method, path) a repository-read',
+         '    "branch-view",\n    "proposal-create",\n})\n\n# Every (method, path) a repository-read'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "add proposal-create to the read verbs so a planner can draft its "
+        "proposal, on a credential the dispatcher mints with no confirm",
+    ),
+    Mutation(
+        "A3-repo-read-allowlist-takes-a-read-beyond-the-seven",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "branch-view",\n})\n\n# Every (method, path) a repository-read',
+         '    "branch-view",\n    "proposal-commits",\n})\n\n# Every (method, path) a repository-read'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "add one more harmless-looking read verb to the allowlist without "
+        "the decision that fixed the list at seven",
+    ),
+    Mutation(
+        "A3-profile-mcp-repo-read-as-a-task",
+        "agents/platform/scripts/credential_proxy.py",
+        (' or getattr(principal.task, "repo_read_only", False):\n        return (\n',
+         ':\n        return (\n'),
+        "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
+        "read a repository-read credential as a task on the MCP relay, "
+        "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
         "A3-claims-only-admitted-as-a-task",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.claims_only:\n            return principal\n",
@@ -770,7 +807,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-mcp-without-task",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if principal.task is None or getattr(principal.task, \"report_only\", False):\n        return (\n",
+        ("    if principal.task is None or getattr(principal.task, \"report_only\", False) or getattr(principal.task, \"repo_read_only\", False):\n        return (\n",
          "    if False:\n        return (\n"),
         "test_A3_a_profile_worker_reaches_no_cluster_through_mcp",
         "let a warm profile pod between tasks read through the MCP relay "

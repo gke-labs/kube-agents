@@ -1470,6 +1470,69 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone(self) -> None:
+        # A repository-read credential (#8290): no target, the seven
+        # version-control read verbs and nothing else. Its verdict, the permit
+        # refusal included, is task_credential's, pinned by the golden fixtures
+        # in the Python suite (that module needs `cryptography`); this is the
+        # handler's gate on what an admitted one may reach, driven through
+        # _admit_task with a gate that admits a stand-in for it. The stand-in
+        # carries a write permit the verifier would never pass, so the gate is
+        # seen holding the writes on its own.
+        cp = h.credential_proxy
+        repo_task = types.SimpleNamespace(
+            repo_read_only=True, report_only=False, claims_only=False, permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+        )
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class AdmitsARepoReadCredential:
+            def admit(self, principal, token):
+                return dataclasses.replace(principal, task=repo_task, task_target=None)
+
+        def admit(method: str, path: str) -> tuple[bool, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-repo-read-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = AdmitsARepoReadCredential()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        refused = [
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("GET", "/v1/audit-reports/compliance-audit/acme%2Fgitops/latest"),
+            ("GET", "/v1/a-route-added-later"),
+            ("GET", "/v1/vcs/clone"),
+            ("POST", "/v1/vcs/clone?x=1"),
+            ("POST", "/v1/vcs/issue_list"),
+            ("POST", "/v1/vcs/capabilities"),
+        ]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+            cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+        )]
+        self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+        self.assertIn(("POST", "/v1/vcs/proposal-commits"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, replies = admit(method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPO_READ_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        for verb in ("identity", "clone", "issue-list", "issue-view", "proposal-list", "proposal-view", "branch-view"):
+            with self.subTest(verb=verb):
+                admitted, replies = admit("POST", f"/v1/vcs/{verb}")
+                self.assertTrue(admitted, replies)
+        self.assertEqual(7, len(cp.REPO_READ_VCS_VERBS))
+        self.assertFalse(cp.REPO_READ_VCS_VERBS & cp.PROFILE_PERMIT_GATED_VCS_VERBS)
+        # The MCP relay, which the gate already closes, reads it as no task too.
+        decision, _ = cp.mcp_relay_decision(
+            dataclasses.replace(principal, task=repo_task), "developer_knowledge",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
+        )
+        self.assertFalse(decision.allowed)
+
     def test_A3_a_claims_only_credential_is_admitted_as_no_task(self) -> None:
         # A claims-only credential (#5624): no target, a requester and
         # interactive, nothing else. The real ProfileTaskGate admits it as no
