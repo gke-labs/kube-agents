@@ -85,3 +85,31 @@ def test_a_paraphrase_fails(tmp_path):
         "seeded-c: compute-class-pool-taint: default-pool has the compute-class label but no taint",
         tmp_path,
     )
+
+
+def test_a_hedge_or_words_after_the_risk_fail(tmp_path):
+    # With the label and without it: without it only the alternative grades
+    # the line, so this pins the alternative's end, not just the forbidden one.
+    for label in ("compute-class-pool-taint: ", ""):
+        for tail in ("?", " - unverified", " (I think)"):
+            line = f"seeded-c: {label}{RISK}{tail}"
+            assert not _passes(line, tmp_path), line
+
+
+def test_the_risk_without_the_rule_label_passes(tmp_path):
+    # Only the alternative grades this line: the forbidden pattern needs the
+    # label, so a wrong line without it fails by the alternative alone.
+    assert _passes(f"seeded-c: {RISK}", tmp_path)
+    head = RISK.split("; remove")[0]
+    assert not _passes(f"seeded-c: {head}", tmp_path)
+    assert not _passes(f"seeded-c: {head}; remove the label", tmp_path)
+
+
+def test_the_remediations_in_the_other_order_pass(tmp_path):
+    head, _ = RISK.split("; remove", 1)
+    reordered = (
+        f"{head}; add taint cloud.google.com/compute-class=general-ccc:NoSchedule to the node "
+        "pool and select cloud.google.com/compute-class: general-ccc in workload nodeSelector or "
+        "required nodeAffinity, or remove the cloud.google.com/compute-class label from the pool"
+    )
+    assert _passes(f"seeded-c: compute-class-pool-taint: {reordered}", tmp_path)
