@@ -859,6 +859,18 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 	}
 }
 
+// A merge that refuses a review leaves that cluster not reviewed: the prompt says to run it once
+// and never to edit a review file. A live run's parent, told nothing, rewrote a refused review by
+// hand and ran the merge again, which a sealed record refuses anyway and the write-once state
+// record refuses as a second save.
+func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
+	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again"} {
+		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
+			t.Errorf("the retrospective canary's prompt doesn't say %q", part)
+		}
+	}
+}
+
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {

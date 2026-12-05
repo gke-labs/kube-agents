@@ -132,6 +132,7 @@ const (
 		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
 		"When every result is in, write each child's result text to its own file, then run " +
 		"`python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's file> ... --manifest-file <path>`, one pair for each cluster you delegated, a child with no result naming an empty file. " +
+		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
 		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
 		"and finish with `--manifest-file` naming it."
 )
