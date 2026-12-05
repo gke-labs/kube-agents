@@ -1808,8 +1808,8 @@ at. It has no `read` tier until its persona can do an on-demand run, since a
 enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary` built-in on it daily and the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
-weekly, shadow runs that keep their reports in the report store and post
-nothing. Its children go to the `cluster` profile,
+weekly, shadow runs that keep their reports in the report store (and the
+retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
 
 `profiles.custom` is a list of profiles of your own, rendered when

@@ -7609,13 +7609,16 @@ STATE_SLICE_PREFIX = "UPGRADE_RETROSPECTIVE_SLICE "
 # would not fit is refused whole by its child, and the cluster is a gap.
 CLUSTER_REVIEW_MAX_BYTES = 60 * 1024
 # The most a record's reads may decompress to: the parent's own state record
-# cap (report_status.STATE_MAX_BYTES, held equal by a test), well past what a
+# cap (report_status.STATE_MAX_BYTES, held at or under it by a test), well past what a
 # cluster's reads come to. Past it the record is refused, never truncated.
 REVIEW_CALLS_DECODED_MAX_BYTES = 1 << 20
 # The deepest a record's decoded reads may nest. A cluster's listing and
 # review nest a dozen levels; past this the digest's re-encoding, and every
 # later read of the replay, could overflow the interpreter's recursion.
 REVIEW_CALLS_MAX_DEPTH = 64
+# Every cluster's reason when the merge over records that each passed still
+# raised: none of them is used, so none can stand in for another's.
+MERGE_FAILED_TEXT = "the merge could not use the children's reviews ({error}); no review was used"
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
@@ -7831,7 +7834,16 @@ def seal_review(body: dict) -> str:
 
 
 def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | None, str]:
-    """A child's result's record for `target`, or why it is refused."""
+    """A child's result's record for `target`, or why it is refused. Nothing a
+    result carries raises out of here: a shape the checks below didn't
+    foresee refuses the record, never the merge."""
+    try:
+        return _parse_review(text, target, expected_slice)
+    except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
+        return None, f"the review could not be read ({type(exc).__name__})"
+
+
+def _parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | None, str]:
     lines = [line.strip()[len(CLUSTER_REVIEW_PREFIX):] for line in text.splitlines() if line.strip().startswith(CLUSTER_REVIEW_PREFIX)]
     if not lines:
         return None, "the child's result carried no review"
@@ -7841,7 +7853,7 @@ def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | No
         return None, "the review is over the size cap"
     try:
         body = json.loads(lines[0])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "the review is not JSON (cut short on the way?)"
     if not isinstance(body, dict) or set(body) != REVIEW_KEYS | {"digest"}:
         return None, "the review's keys are not a cluster review's"
@@ -7880,6 +7892,12 @@ def _review_shape_problem(calls: object, target: str) -> str:
     project, location, name = target.split(CLUSTER_KEY_SEPARATOR)
     if not isinstance(calls, dict) or set(calls) - set(REVIEW_CALLS):
         return "the review's reads are not a cluster review's"
+    # Each replayed read is [answer, error]: exactly two, the error text or
+    # null. The merge unpacks them as that and nothing else.
+    for part in ("enumerate", "operations", "server_config"):
+        pair = calls.get(part)
+        if pair is not None and not (isinstance(pair, list) and len(pair) == 2 and (pair[1] is None or isinstance(pair[1], str))):
+            return f"the review's {part} read is not an answer and an error"
     found, _ = (calls.get("enumerate") or [[], None])
     if not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict):
         return "the review's listing is not its one cluster"
@@ -7887,7 +7905,7 @@ def _review_shape_problem(calls: object, target: str) -> str:
     if (c.get("project"), c.get("location"), c.get("name")) != (project, location, name):
         return "the review's listing entry is not its cluster"
     ops = (calls.get("operations") or [[], None])[0]
-    if not isinstance(ops, list) or not all(isinstance(op, dict) and _op_targets(op, location, name) for op in ops):
+    if not isinstance(ops, list) or not all(isinstance(op, dict) and all(isinstance(op.get(f, ""), str) for f in ("name", "targetLink", "selfLink")) and _op_targets(op, location, name) for op in ops):
         return "the review's operations name another cluster"
     gate = calls.get("reread_gate")
     if gate is not None and not (isinstance(gate, dict) and set(gate) == {"gate", "session"} and isinstance(gate["gate"], dict) and isinstance(gate["session"], bool)):
@@ -7930,13 +7948,18 @@ class _ChildReviewMissing(Exception):
     pass
 
 
-def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict) -> tuple[Reads, dict[str, str]]:
+def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "") -> tuple[Reads, dict[str, str]]:
     """The reads answered from the children's records, and each refused
-    cluster with its reason."""
+    cluster with its reason. With `refuse_all`, every record is refused for
+    that reason: the merge's safety net."""
     good: dict[str, dict] = {}
     refused: dict[str, str] = {}
     seen: set[str] = set()
     for target, text in results:
+        if refuse_all and target not in seen:
+            seen.add(target)
+            refused[target] = refuse_all
+            continue
         if target in seen:
             refused[target] = "the parent holds two results for this cluster"
             continue
@@ -7946,7 +7969,10 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
         if body is None:
             refused[target] = reason
             continue
-        reason = _review_reaches_beyond(body["calls"], target, {g.get("id") for g in own["guards"]["guards"]})
+        try:
+            reason = _review_reaches_beyond(body["calls"], target, {g.get("id") for g in own["guards"]["guards"]})
+        except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
+            reason = f"the review's guards could not be read ({type(exc).__name__})"
         if reason:
             refused[target] = reason
         else:
@@ -8057,13 +8083,22 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     answered from the children's records. It reads no cluster and runs no
     command; what it writes is what a run that read would."""
     refused_out: dict[str, str] = {}
+    refuse_all = ""
 
     def reads_for(ledger: dict, guards: dict) -> Reads:
-        reads, refused = _replay_reads(results, ledger, guards, run_flags(args))
+        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all)
         refused_out.update(refused)
         return reads
 
-    result = collect_fleet(args, run=_no_parent_reads, now=now, discovery=discovery, reads_for=reads_for)
+    try:
+        result = collect_fleet(args, run=_no_parent_reads, now=now, discovery=discovery, reads_for=reads_for)
+    except Exception as exc:  # noqa: BLE001 - the safety net below
+        # Records that each passed their checks still broke the merge. Run
+        # again with every record refused: each cluster is held, its state
+        # kept and named as not reviewed, and the manifest still prints.
+        refuse_all = MERGE_FAILED_TEXT.format(error=type(exc).__name__)
+        refused_out.clear()
+        result = collect_fleet(args, run=_no_parent_reads, now=now, discovery=discovery, reads_for=reads_for)
     result["refused_reviews"] = dict(sorted(refused_out.items()))
     return result
 

@@ -958,6 +958,21 @@ volume retires, seeds the live stream's `state-seed` and `report-seed` from the 
 the lock. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
 
+On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
+the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
+state. The parent prints each cluster's slice of the state (`--slices`). Each `cluster` child
+reviews its cluster over its slice and prints one sealed record (`--cluster-review`). The parent
+then runs over the whole state with every read answered from the records (`--merge-reviews`),
+reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to
+at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; and its
+`checks_revision` must be this collector's. A record that is missing, refused or from another
+revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
+cluster also leaves its project's listing and operations read incomplete, so nothing in that
+project is pruned and its operation guards are held that week. The records reach the parent
+through its model's copy of each child's result, which a long record doesn't survive; #8359 hands
+each result over as a file. The canary is not yet compared with the Hermes `upgrade-retrospective`
+job.
+
 ### 3.7 What the run may not do
 
 Read only. The collector runs `gcloud … list|describe` and `kubectl get`; the SOP's only writes are

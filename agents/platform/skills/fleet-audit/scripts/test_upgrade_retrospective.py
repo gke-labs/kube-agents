@@ -7728,6 +7728,71 @@ class ClusterReviewMergeTest(unittest.TestCase):
             merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
             self.assert_held(merged, SEEDED, reason)
 
+    def test_a_resealed_record_of_the_wrong_shape_is_held_never_a_crash(self):
+        # A child that recomputes the digest can send any shape. Each one
+        # below broke the merge for every cluster before it was checked: now
+        # it holds its own cluster and its peer merges.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+
+        def setter(part, value):
+            def mutate(calls):
+                calls[part] = value
+            return mutate
+
+        def op_field(calls):
+            calls["operations"] = [[{"name": "op-1", "targetLink": 5}], None]
+
+        shapes = {
+            "enumerate not a pair": setter("enumerate", 5),
+            "enumerate one element": setter("enumerate", [[{"project": PROJECT}]]),
+            "operations an object": setter("operations", {"a": 1}),
+            "operations three elements": setter("operations", [[], None, 1]),
+            "operation link a number": op_field,
+            "enumerate error a number": setter("enumerate", [[], 5]),
+            "server config a number": setter("server_config", 5),
+        }
+        for name, mutate in shapes.items():
+            with self.subTest(shape=name):
+                merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+                self.assertIn(SEEDED, merged["refused_reviews"])
+                self.assertNotIn(GEMMA, merged["refused_reviews"])
+
+    def test_records_that_still_break_the_merge_hold_every_cluster_and_the_manifest_prints(self):
+        # Records that pass every check but still raise inside the run (a
+        # shape no check foresaw): the safety net runs it again with every
+        # record refused. The first run is made to raise here.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real, calls = ur.collect_fleet, []
+
+        def first_raises(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("project")
+            return real(*a, **k)
+
+        with mock.patch.object(ur, "collect_fleet", side_effect=first_raises):
+            merged = self.merged_with(good, now=later)
+        self.assertEqual(len(calls), 2)
+        for cluster in (SEEDED, GEMMA):
+            self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
+        self.assertIn("report", merged)
+
+    def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
+        # Under the line cap, and deep enough that json.loads raises
+        # RecursionError on the interpreters the worker image may carry.
+        deep = ur.CLUSTER_REVIEW_PREFIX + "[" * 30000 + "]" * 30000
+        parsed, reason = ur.parse_review(deep, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertTrue(reason)
+        with mock.patch.object(ur.json, "loads", side_effect=RecursionError):
+            parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + "{}", SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("not JSON", reason)
+
     def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
         guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
         peer_op = {"project": PROJECT, "name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
