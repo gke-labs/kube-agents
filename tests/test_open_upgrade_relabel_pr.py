@@ -244,9 +244,9 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
                                   f"refs/heads/{BRANCH}"], check=True, capture_output=True, text=True).stdout
         self.assertIn("D\tdocs/upgrade-pending/a-fragment.yaml", changed)
         self.assertIn(f"M\t{PAGE}", changed)
-        self.assertIn("A\tscripts/upgrade_table_traces.txt", changed)
+        self.assertIn("A\tdocs/upgrade-table-traces.txt", changed)
         traces = subprocess.run(["git", "--git-dir", str(self.origin), "show",
-                                 f"{BRANCH}:scripts/upgrade_table_traces.txt"],
+                                 f"{BRANCH}:docs/upgrade-table-traces.txt"],
                                 check=True, capture_output=True, text=True).stdout
         self.assertEqual(traces, f"{added} a fragment change\n")
         self.assertIn("`a fragment change` → 1.0.0", self.log.read_text(encoding="utf-8"))

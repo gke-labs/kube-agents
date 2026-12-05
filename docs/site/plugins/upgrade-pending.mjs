@@ -31,9 +31,13 @@ const REPO = fileURLToPath(new URL('../../../', import.meta.url));
 const FRAGMENT_DIR = fileURLToPath(
   new URL('../../upgrade-pending/', import.meta.url),
 );
-const FRAGMENT_SUFFIX = '.yaml';
+const FRAGMENT_README = 'README.md';
 const RENDERER = fileURLToPath(
   new URL('../../../scripts/render_upgrade_pending.py', import.meta.url),
+);
+// The renderer imports its parsing, sorting and row format from here.
+const RENDERER_LIBRARY = fileURLToPath(
+  new URL('../../../scripts/check_upgrade_table_releases.py', import.meta.url),
 );
 const PAGE_SUFFIX = '/install/upgrade.md';
 const TABLE_HEADING = 'Breaking changes in recent releases';
@@ -41,10 +45,13 @@ const TABLE_HEADING = 'Breaking changes in recent releases';
 const TABLE_HEADER_LINES = 2;
 const NAME = 'kube-agents-upgrade-pending';
 
+// Any entry but the README counts, as in the renderer, so a misnamed
+// fragment (`my-change.yml`) runs the renderer, which fails the build on it,
+// rather than being left out of the page in silence.
 function hasFragments() {
   return (
     existsSync(FRAGMENT_DIR) &&
-    readdirSync(FRAGMENT_DIR).some((name) => name.endsWith(FRAGMENT_SUFFIX))
+    readdirSync(FRAGMENT_DIR).some((name) => name !== FRAGMENT_README)
   );
 }
 
@@ -116,6 +123,7 @@ export default function upgradePending() {
         plugins.push(upgradePendingPlugin);
         // So `astro dev` restarts when a fragment or the renderer changes.
         addWatchFile(RENDERER);
+        addWatchFile(RENDERER_LIBRARY);
         if (existsSync(FRAGMENT_DIR) && statSync(FRAGMENT_DIR).isDirectory()) {
           addWatchFile(FRAGMENT_DIR);
           for (const name of readdirSync(FRAGMENT_DIR)) {

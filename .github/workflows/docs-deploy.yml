@@ -26,6 +26,7 @@ on:
       - "docs/site/**"
       - "docs/upgrade-pending/**"
       - "scripts/render_upgrade_pending.py"
+      - "scripts/check_upgrade_table_releases.py"
       - ".github/workflows/docs-deploy.yml"
   workflow_dispatch:
 

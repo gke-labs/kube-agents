@@ -113,11 +113,15 @@ def shipped_commit(fragment: check.Fragment, release: str, by_commit: bool) -> s
     if by_commit:
         return check.fragment_commit(fragment)
     tag = f"refs/tags/{release}"
+    key = check.text_key(fragment.change)
     held = next((path for path, text in check.fragment_files(tag).items()
-                 if (parsed := check.parse_fragment(path, text)[0]) and check.text_key(parsed.change) == check.text_key(fragment.change)), None)
+                 if (parsed := check.parse_fragment(path, text)[0]) and check.text_key(parsed.change) == key), None)
     if held is not None:
         return check.adding_commit(held, tag)
-    return check.row_commit(check.change_key(fragment.change), tag)
+    # The release's row is found by text_key, and traced by its own text: the history holds that text,
+    # spacing and all, not the fragment's collapsed one.
+    row = next((row for row in check.rows(check.page_at(tag)) if check.text_key(row.change) == key), None)
+    return check.row_commit(row.change, tag) if row is not None else None
 
 
 def moves(found: list[check.Fragment], tags: set[str],

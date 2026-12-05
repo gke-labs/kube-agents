@@ -7,6 +7,7 @@ site's renderer, on the small git repository the check's tests build.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -17,11 +18,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_upgrade_table_releases as check  # noqa: E402
+import merge_gate  # noqa: E402
 import render_upgrade_pending as render  # noqa: E402
 from test_check_upgrade_table_releases import FRESH_TAG_AGE, PAGE, TRACES, Repo, row  # noqa: E402
 from test_relabel_upgrade_table_pending import page, relabel  # noqa: E402
 
 FRAGMENTS = "docs/upgrade-pending"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+# hack/ci-revalidate.sh's own definition, read as test_smoke_skip_paths reads its sources.
+INERT_PATHS_LINE = "readonly REVALIDATION_INERT_PATHS="
 # A run of the check's tests' own pull-request base: origin/main at the commit given.
 BASE_REF = "refs/remotes/origin/main"
 
@@ -242,6 +247,67 @@ class FragmentCheckTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn(f'{FRAGMENTS}/b.yaml: the change text "change d" is also {FRAGMENTS}/a.yaml\'s', err)
 
+    def test_a_new_fragment_that_duplicates_an_untouched_one_fails_a_pull_request(self):
+        """The collision is charged to both fragments, so a change that adds either one fails, whichever
+        sorts first."""
+        self.add_fragment("z", "change d")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        write_fragment(self.repo, "a", "change d")
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertIn(f'{FRAGMENTS}/z.yaml: the change text "change d" is also {FRAGMENTS}/a.yaml\'s', err)
+        self.assertNotIn("warning:", err)
+
+    def move_into_table(self, slug: str, change: str, release: str) -> None:
+        """What the relabel does to one fragment: a released row, a trace entry, the file gone."""
+        commit = self.repo.git("log", "-1", "--format=%H", "--", f"{FRAGMENTS}/{slug}.yaml").strip()
+        (self.repo.root / FRAGMENTS / f"{slug}.yaml").unlink()
+        self.repo.rows.insert(0, row(release, change))
+        self.repo.write_page()
+        traces = self.repo.root / TRACES
+        existing = traces.read_text(encoding="utf-8") if traces.exists() else ""
+        traces.parent.mkdir(parents=True, exist_ok=True)
+        traces.write_text(existing + f"{commit} {change}\n", encoding="utf-8")
+
+    def test_a_fragment_moved_into_the_table_does_not_excuse_removing_another_shipped_fragment(self):
+        write_fragment(self.repo, "change-a", "change a")
+        write_fragment(self.repo, "change-b", "change b")
+        self.repo.commit("feat: a and b")
+        self.repo.tag("1.0.0")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        self.move_into_table("change-a", "change a", "1.0.0")
+        self.assertEqual(self.repo.check()[0], 0)  # the move alone passes (b, untouched, only warns)
+        (self.repo.root / FRAGMENTS / "change-b.yaml").unlink()
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertIn('this change removes the fragment "change b", which 1.0.0 already contains', err)
+
+    def test_a_fragment_moved_into_the_table_does_not_excuse_removing_a_shipped_pending_row(self):
+        self.repo.commit("feat: p", row=row("pending", "change p"))
+        self.add_fragment("change-a", "change a")
+        self.repo.tag("1.0.0")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        self.move_into_table("change-a", "change a", "1.0.0")
+        drop_row(self.repo, "change p")
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertIn('this change removes the pending row "change p", which 1.0.0 already contains', err)
+
+    def test_one_recorded_reword_excuses_one_removal_across_rows_and_fragments(self):
+        shipped = self.repo.commit("feat: p", row=row("pending", "change p"))
+        self.add_fragment("change-f", "change f")
+        self.repo.tag("1.0.0")
+        self.repo.git("update-ref", BASE_REF, "HEAD")
+        drop_row(self.repo, "change p")
+        (self.repo.root / FRAGMENTS / "change-f.yaml").unlink()
+        self.repo.rows.insert(0, row("1.0.0", "change r, reworded"))
+        self.repo.write_page()
+        self.repo.trace(f"{shipped} change r, reworded")
+        code, err = self.repo.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(err.count("this change removes the"), 1, err)
+        self.assertIn('removes the fragment "change f"', err)
+
     def test_malformed_fragments_are_reported(self):
         long = " ".join(["word"] * (check.CELL_WORD_LIMIT + 1))
         cases = {
@@ -377,6 +443,41 @@ class FragmentRelabelTest(unittest.TestCase):
         self.assertIn(f"{picked} change p\n", (self.repo.root / TRACES).read_text(encoding="utf-8"))
         self.repo.commit("docs: relabel", code=False)
         self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
+
+    def test_a_cherry_picked_row_with_double_spaces_is_traced_by_its_own_text(self):
+        """The release holds the change as a table row spaced differently from the fragment: found by
+        text_key, traced by the row's own text."""
+        base = self.repo.commit("feat: before the branch point")
+        write_fragment(self.repo, "change-d", "change d")
+        self.repo.commit("feat: d")
+        self.repo.git("checkout", "-q", "-b", "release", base)
+        picked = self.repo.commit("feat: d, cherry-picked", row=row("pending", "change  d"))
+        self.repo.tag("1.0.0")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.rows = [r for r in self.repo.rows if "change  d" not in r]
+        code, out, err = relabel(self.repo)
+        self.assertEqual((code, out, err), (0, "1.0.0\tchange d\n", ""))
+        self.assertIn(f"{picked} change d\n", (self.repo.root / TRACES).read_text(encoding="utf-8"))
+        self.repo.commit("docs: relabel", code=False)
+        self.assertEqual(self.repo.check(GITHUB_EVENT_NAME="push"), (0, ""))
+
+    def test_every_path_the_relabel_changes_skips_the_smoke_and_revalidation(self):
+        """A relabel pull request must merge inside the 48-hour window, so nothing it writes may need the
+        smoke test: the merge gate's skip list and the revalidation's inert paths cover all of it."""
+        self.repo.commit("feat: p", row=row("pending", "change p"))
+        write_fragment(self.repo, "change-f", "change f")
+        self.repo.commit("feat: f")
+        self.repo.tag("1.0.0")
+        self.assertEqual(relabel(self.repo)[0], 0)
+        changed = self.repo.git("diff", "--cached", "--name-only").split()
+        self.assertEqual(sorted(changed), sorted([PAGE, TRACES, f"{FRAGMENTS}/change-f.yaml"]))
+        script = (REPO_ROOT / "hack" / "ci-revalidate.sh").read_text(encoding="utf-8")
+        line = next(line for line in script.splitlines() if line.startswith(INERT_PATHS_LINE))
+        inert = re.compile(line[len(INERT_PATHS_LINE):].strip("'"))
+        for path in changed:
+            with self.subTest(path=path):
+                self.assertTrue(merge_gate.SMOKE_SKIP_RE.search(path), path)
+                self.assertTrue(inert.search(path), path)
 
     def test_the_relabels_move_passes_the_removal_rule_on_its_pull_request(self):
         write_fragment(self.repo, "change-f", "change f")
