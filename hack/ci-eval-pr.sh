@@ -5112,9 +5112,10 @@ unit_cost_hint() {
     # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
-    # A full stockout audit over a hand-planted shared reservation, parked
+    # Full stockout audits over a hand-planted shared reservation, parked
     # (#1865) and unmeasured: the audit band.
     stockout-shared-reservation-consumers) echo 900 ;;
+    stockout-shared-reservation-owner-reference) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5394,6 +5395,7 @@ unit_delegation_timeout() {
     networking-orphaned-cluster-firewall-rule) echo 3000 ;;
     networking-service-owned-firewall-rules) echo 3000 ;;
     stockout-shared-reservation-consumers) echo 3000 ;;
+    stockout-shared-reservation-owner-reference) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
