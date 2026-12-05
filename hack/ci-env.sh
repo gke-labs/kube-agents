@@ -104,6 +104,14 @@ readonly CREDENTIAL_PROXY_SCRAPE_TIMEOUT_STATUS=124
 # a listener that is not up prints its error into the artifact, which then
 # says why it holds no series.
 readonly CREDENTIAL_PROXY_METRICS_SCRAPE='import os, sys, urllib.request; port = os.environ["CREDENTIAL_PROXY_METRICS_PORT"]; sys.stdout.write(urllib.request.urlopen("http://127.0.0.1:%s/metrics" % port, timeout=10).read().decode())'
+# The per-repetition rate-limit extract's (extract_rep_forge_rate_limits below
+# says what each is for).
+readonly CREDENTIAL_PROXY_RATE_LIMIT_FILE="credential-proxy-rate-limits.json"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MARKER="API rate limit exceeded for installation"
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
+readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
+readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
+readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
 
 # ─── LiteLLM log capture ─────────────────────────────────────────────────────
 # collect_litellm_log keeps the inference gateway's log as an artifact of
@@ -650,12 +658,6 @@ collect_credential_proxy_evidence() {
 # when the caller sets it). No file, an unparsable one, or `collected: false`
 # means no corroboration. The file is replaced atomically (os.replace swaps a
 # link at its name rather than writing through it). Never fails the caller.
-readonly CREDENTIAL_PROXY_RATE_LIMIT_FILE="credential-proxy-rate-limits.json"
-readonly CREDENTIAL_PROXY_RATE_LIMIT_MARKER="API rate limit exceeded for installation"
-readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
-readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
-readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
-readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
 extract_rep_forge_rate_limits() {
   local run_dir="$1" start_ms="$2" end_ms="$3"
   [ -n "${run_dir}" ] && [ -d "${run_dir}" ] || return 0

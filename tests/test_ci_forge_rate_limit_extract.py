@@ -43,11 +43,11 @@ _FAKE_KUBECTL = textwrap.dedent("""\
 """)
 
 
-def _refusal(stamp, repo="kube-agents-evals-43-infra", secret="installation-detail", action="credential refresh",
+def _refusal(stamp, repo="kube-agents-evals-43-infra", detail="installation-detail", action="credential refresh",
              logger="credential-proxy", severity="WARNING"):
     message = (f"github {action} exited 1: [x] [SRE-AUTH] Requesting scoped installation token from Minty "
                f"for organization gke-agentic (repositories: ['{repo}'], scope: platform-agent-scope)...\n"
-               f"[x] FATAL: {secret}: error validating token: HTTP 403: {_MARKER}")
+               f"[x] FATAL: {detail}: error validating token: HTTP 403: {_MARKER}")
     return json.dumps({"severity": severity, "timestamp": stamp, "logger": logger, "message": message})
 
 
@@ -169,7 +169,7 @@ class ExtractTest(unittest.TestCase):
     def test_no_message_text_or_other_lines_reach_the_file(self):
         other = json.dumps({"severity": "INFO", "timestamp": "2026-12-04T20:37:10.000Z", "logger": "credential-proxy",
                             "message": "admitted gh api call for token-holder"})
-        self._run([other, _refusal("2026-12-04T20:37:20.000Z", secret="SENTINEL-DETAIL"), "not json " + _MARKER])
+        self._run([other, _refusal("2026-12-04T20:37:20.000Z", detail="SENTINEL-DETAIL"), "not json " + _MARKER])
         text = self.out.read_text()
         for leaked in ("SENTINEL-DETAIL", "token-holder", "Minty", "gke-agentic", "SRE-AUTH", _MARKER):
             self.assertNotIn(leaked, text)
