@@ -563,7 +563,6 @@ class ListingScopeTest(unittest.TestCase):
         clause = 'NOT name~"^gk[e3]-(scratch-)"'
         for argv in (
             ["gcloud", "compute", "instances", "list"],
-            ["gcloud", "compute", "disks", "list", "--project", PROJECT, "--format=json"],
             ["gcloud", "compute", "instance-groups", "managed", "list", "--zones=us-central1-a"],
             ["gcloud", "beta", "compute", "instances", "list"],
         ):
@@ -576,6 +575,16 @@ class ListingScopeTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertRegex(name, node)
         self.assertNotRegex(self.OTHER_NODE, node)
+
+    def test_a_disk_listing_drops_boot_disks_and_disks_attached_to_an_excluded_clusters_nodes(self):
+        out = self.listing(["gcloud", "compute", "disks", "list", "--project", PROJECT, "--format=json"], self.exclusions(EXCLUDED))
+        self.assertEqual(
+            out[-1], '--filter=NOT name~"^gk[e3]-(scratch-)" AND NOT users~"/instances/gk[e3]-(scratch-)"',
+        )
+        users = out[-1].split('"')[3]
+        url = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/"
+        self.assertRegex(url + self.NODE, users)
+        self.assertNotRegex(url + self.OTHER_NODE, users)
 
     def test_a_snapshot_listing_drops_snapshots_of_an_excluded_clusters_node_disks(self):
         exclusions = self.exclusions(EXCLUDED)

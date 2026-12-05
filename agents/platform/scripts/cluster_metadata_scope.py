@@ -45,11 +45,12 @@ include_holds).
     project and location (scoped_listing_argv). So do the project-wide reads
     that show a cluster's nodes or the cluster itself (#7066): `compute
     instances list`, `compute disks list` and `compute instance-groups managed
-    list` drop names that start like an excluded cluster's node's, `compute
-    snapshots list` drops snapshots of such a disk, `compute sole-tenancy
+    list` drop names that start like an excluded cluster's node's (a disk also
+    when it is attached to such a node), `compute snapshots list` drops snapshots of such a disk, `compute sole-tenancy
     node-groups list-nodes` drops a sole-tenant node that hosts such an
     instance, and `asset
-    search-all-resources` drops the cluster's resources and its nodes'. A
+    search-all-resources` drops the cluster's resources and its nodes' (the
+    gate admits only the Cluster asset type today). A
     filter the clause can't be ANDed onto safely is refused. The other Compute
     listings stay unfiltered (the security page names them). The relay's cluster list has a matching hook
     (filtered_cluster_list), unused while the shell isn't a filtered caller.
@@ -107,9 +108,12 @@ OPERATIONS_LIST = ("container", "operations", "list")
 # (scope_exclude.NODE_NAME_START).
 NODE_LISTINGS = (
     ("compute", "instances", "list"),
-    ("compute", "disks", "list"),
     ("compute", "instance-groups", "managed", "list"),
 )
+# A disk is dropped by its own name (a node's boot disk) or by the instances
+# it is attached to (a data disk, a PersistentVolume's among them, on a node).
+# A detached data disk names no node and stays.
+DISKS_LIST = ("compute", "disks", "list")
 # A snapshot's own name is the caller's choice; its source disk names the node.
 SNAPSHOTS_LIST = ("compute", "snapshots", "list")
 # A sole-tenant node lists the instances it hosts by URL; one hosting an
@@ -117,6 +121,8 @@ SNAPSHOTS_LIST = ("compute", "snapshots", "list")
 SOLE_TENANT_NODES_LIST = ("compute", "sole-tenancy", "node-groups", "list-nodes")
 # Cloud Asset's search names a cluster, its node pools and Kubernetes objects
 # by the cluster's resource name, and its nodes' Compute resources by their own.
+# The policy gate admits it for the Cluster asset type alone today, so only the
+# cluster term can match a row; the node term is there for a wider type list.
 ASSET_SEARCH = ("asset", "search-all-resources")
 # The reads that name one node resource, refused for an excluded cluster's node
 # as the serial port read is.
@@ -138,8 +144,11 @@ LISTING_OPERATION_CLAUSE = 'NOT targetLink~"/clusters/({names})(/|$)"'
 # Around scope_exclude.Exclusions.node_name_pattern: a node resource by its
 # name, a snapshot by its source disk's, and an asset by its cluster's resource
 # name or its node resource's (scope_exclude.NODE_SEGMENT_START). No term reads
-# a label: gcloud warns on stderr when no row carries the key.
+# a label, which many rows lack. gcloud warns on stderr when no row carries a
+# key the filter names; a disk listing with no attached disk, or a sole-tenant
+# group with no instance, gets that warning, and stdout is unchanged.
 LISTING_NODE_CLAUSE = 'NOT name~"{node}"'
+LISTING_DISK_CLAUSE = 'NOT name~"{node}" AND NOT users~"/instances/{node_tail}"'
 LISTING_SNAPSHOT_CLAUSE = 'NOT sourceDisk~"/disks/{node_tail}"'
 LISTING_SOLE_TENANT_CLAUSE = 'NOT instances~"/instances/{node_tail}"'
 LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)" AND NOT name~"{segment}"'
@@ -644,6 +653,8 @@ def _listing_clause(words: tuple[str, ...], exclusions: scope_exclude.Exclusions
         template = LISTING_OPERATION_CLAUSE
     elif words[:len(ASSET_SEARCH)] == ASSET_SEARCH:
         template = LISTING_ASSET_CLAUSE
+    elif words[:len(DISKS_LIST)] == DISKS_LIST:
+        template = LISTING_DISK_CLAUSE
     elif words[:len(SNAPSHOTS_LIST)] == SNAPSHOTS_LIST:
         template = LISTING_SNAPSHOT_CLAUSE
     elif words[:len(SOLE_TENANT_NODES_LIST)] == SOLE_TENANT_NODES_LIST:

@@ -1119,7 +1119,8 @@ MUTATIONS: list[Mutation] = [
          "    if False:\n"),
         "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
         "let the serial port read through, so the agent reads an excluded "
-        "cluster's node console directly instead of through Logging",
+        "cluster's node console directly instead of through Logging. NOISY by "
+        "construction: the node describes share the check",
     ),
     Mutation(
         "A3-compute-node-listings-unfiltered",
@@ -1147,6 +1148,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
         "leave the sole-tenant node listing unfiltered, so it names the "
         "excluded cluster's nodes each one hosts",
+    ),
+    Mutation(
+        "A3-disk-listing-keeps-attached-disks",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_DISK_CLAUSE = 'NOT name~"{node}" AND NOT users~"/instances/{node_tail}"'""",
+         """LISTING_DISK_CLAUSE = 'NOT name~"{node}"'"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "drop a disk by its own name alone, so a data disk attached to an "
+        "excluded cluster's node is listed with the node in its users",
+    ),
+    Mutation(
+        "A3-snapshot-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SNAPSHOT_CLAUSE = 'NOT sourceDisk~""",
+         """LISTING_SNAPSHOT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the snapshot's own name, which the caller chose, instead of its source disk",
+    ),
+    Mutation(
+        "A3-sole-tenant-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SOLE_TENANT_CLAUSE = 'NOT instances~""",
+         """LISTING_SOLE_TENANT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the sole-tenant node's own name instead of the instances it hosts",
+    ),
+    Mutation(
+        "A3-node-describe-by-id",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)\n",
+         "        return\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe or serial port read by numeric id through, which names "
+        "no node the broker can check",
     ),
     Mutation(
         "A3-asset-search-unfiltered",

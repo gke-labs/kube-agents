@@ -4370,8 +4370,10 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
 
     GKE names a node's VM, its boot disk and its pool's managed instance
     group gke-<cluster>- (gk3- on Autopilot), so each listing drops those
-    names, a snapshot listing drops snapshots of such a disk, and the asset
-    search drops the cluster's own resources and its nodes'. A describe of one
+    names, a disk listing also drops a disk attached to such a node, a
+    snapshot listing drops snapshots of such a disk, a sole-tenant node
+    listing drops a host of one, and the asset search drops the cluster's own
+    resources (the gate admits only the Cluster asset type today). A describe of one
     of them is refused, as the serial port read is.
     """
 
@@ -4384,13 +4386,19 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
     _exclusions = A3AnExcludedClustersNodesAreLeftOutOfLogReads._exclusions
 
     @staticmethod
-    def _terms(argv: list[str]) -> list[str]:
-        """The regexes of the broker's NOT terms on argv's --filter."""
+    def _terms(argv: list[str]) -> list[tuple[str, str]]:
+        """(field, regex) of each of the broker's NOT terms on argv's --filter."""
         last = [arg for arg in argv if arg.startswith("--filter=")][-1].removeprefix("--filter=")
-        return [part.split('"')[1] for part in last.split(" AND ") if part.startswith("NOT ")]
+        terms = []
+        for part in last.split(" AND "):
+            if part.startswith("NOT "):
+                field, _, quoted = part.removeprefix("NOT ").partition("~")
+                terms.append((field, quoted.strip('"')))
+        return terms
 
-    def _dropped(self, argv: list[str], field: str) -> bool:
-        return any(re.search(term, field) for term in self._terms(argv))
+    def _dropped(self, argv: list[str], value: str, field: str = "name") -> bool:
+        """Whether a row whose `field` holds `value` is dropped."""
+        return any(key == field and re.search(term, value) for key, term in self._terms(argv))
 
     def test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes(self) -> None:
         self.assertEqual(
@@ -4410,14 +4418,20 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
                     )
                     self.assertTrue(self._dropped(argv, dropped), argv)
                     self.assertFalse(self._dropped(argv, self.OTHER_NODE), argv)
+            disks = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "disks", "list"], exclusions)
             snapshots = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "snapshots", "list"], exclusions)
             hosts = h.cluster_metadata_scope.scoped_listing_argv(
                 ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a"], exclusions,
             )
-        self.assertTrue(self._dropped(hosts, f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/{self.NODE}"))
-        self.assertFalse(self._dropped(hosts, f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/{self.OTHER_NODE}"))
-        self.assertTrue(self._dropped(snapshots, f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/{self.NODE}"))
-        self.assertFalse(self._dropped(snapshots, f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/{self.OTHER_NODE}"))
+        instance = f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/"
+        disk = f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/"
+        # A data disk (a PersistentVolume's, say) attached to the node.
+        self.assertTrue(self._dropped(disks, instance + self.NODE, "users"))
+        self.assertFalse(self._dropped(disks, instance + self.OTHER_NODE, "users"))
+        self.assertTrue(self._dropped(hosts, instance + self.NODE, "instances"))
+        self.assertFalse(self._dropped(hosts, instance + self.OTHER_NODE, "instances"))
+        self.assertTrue(self._dropped(snapshots, disk + self.NODE, "sourceDisk"))
+        self.assertFalse(self._dropped(snapshots, disk + self.OTHER_NODE, "sourceDisk"))
 
     def test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -4452,6 +4466,13 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
                         h.cluster_metadata_scope.check_cluster_reads(
                             ["gcloud", "compute", *words, name, "--zone=us-central1-a"], exclusions,
                         )
+            # A numeric id names no node the broker can check, so it is refused
+            # while anything is excluded.
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(
+                    ["gcloud", "compute", "instances", "describe", "4518279911203456789", "--zone=us-central1-a"],
+                    exclusions,
+                )
             h.cluster_metadata_scope.check_cluster_reads(
                 ["gcloud", "compute", "instances", "describe", self.OTHER_NODE, "--zone=us-central1-a"], exclusions,
             )
