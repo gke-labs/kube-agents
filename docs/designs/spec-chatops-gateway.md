@@ -556,9 +556,10 @@ reached the session's current incarnation, requesters and steerers of every turn
 sixteen and cleared with the requester copy at `A2A_ASK_TTL` - a cleared or overflowed set refuses
 rather than admits. That third check is load-bearing: one incarnation serves every turn while
 its pod is live (Session lifecycle, "Stream") and keeps what each turn told it, and an incarnation
-started cold reads the transcript primer (below, "Rehydrate"), which carries every earlier turn
-the stream still holds. So when the pod is started, the requesters and steer authors of every turn
-the primer replays join the set, and each later turn the live pod takes adds its own. The set
+started cold reads the transcript primer (below, "Rehydrate"), which carries the earlier turns
+the stream still holds, up to its cap. So when the pod is started, the requesters and steer authors of every turn
+the primer replays join the set, and the set's age is that of the oldest turn it replays (the opening
+turn, once turns are dropped to fit), and each later turn the live pod takes adds its own. The set
 grows for the pod's life; one that overflows or reaches `A2A_ASK_TTL` refuses delegation until
 the next cold start, which fails closed. A turn whose requester is no longer on
 record (cleared at `A2A_ASK_TTL`, with its text) is left out of the primer whole, so the pod never
@@ -1195,8 +1196,8 @@ the new pod as its first input. The primer carries both sides of each earlier tu
 the user asked (the copy session-state keeps until `AskTTL`) and each result, labelled by
 who answered, and how a turn that didn't finish ended (failed, stopped or rejected, with the
 executor's reason), each fenced so a user's text can't pass for an earlier answer. A turn past
-`A2A_ASK_TTL` is left out. It keeps the
-newest turns that fit 8 KiB and says when earlier ones were dropped. The pod gets it as a
+`A2A_ASK_TTL` is left out. When the turns don't all fit 8 KiB, it keeps the opening turn and the
+newest turns that fit beside it, and marks where turns in between were dropped. The pod gets it as a
 downward-API file from its own annotation, and the worker puts it ahead of the new message,
 framed as history rather than instructions. The annotation is readable by anyone who can get
 pods in the install namespace, and the copy of the user's text on it isn't cleared at
