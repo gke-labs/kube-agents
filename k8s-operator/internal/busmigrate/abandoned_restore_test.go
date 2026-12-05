@@ -15,7 +15,7 @@ import (
 // passed, that every stream it restored is still there, and fails loudly on
 // one that vanished instead of releasing the bus without it.
 func TestARestoredStreamThatVanishedFailsTheRun(t *testing.T) {
-	srv := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	srv := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(srv)
 	nc, err := nats.Connect(srv.ClientURL())
 	if err != nil {
@@ -72,7 +72,7 @@ func recordRestoredChecks(t *testing.T) *[]restoredCheck {
 func TestACleanRestoreChecksItsStreamsWithoutWaiting(t *testing.T) {
 	meta, data := snapshotTasks(t)
 	dir, run := stageTasks(t, meta, data, policyOf(meta.Config))
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {

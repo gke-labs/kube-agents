@@ -3,7 +3,6 @@ package busmigrate
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +24,7 @@ func threeServerBusAtR1(t *testing.T) (*nats.Conn, func()) {
 func threeServerBusAtR1With(t *testing.T) (*nats.Conn, func(), func()) {
 	t.Helper()
 	base := t.TempDir()
-	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
-	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
-	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
+	s0, s1, s2 := startCluster(t, base)
 	seedBus(t, s0.ClientURL(), 1)
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
@@ -80,7 +77,7 @@ func TestARaisedStreamSettlesWithItsDurable(t *testing.T) {
 // The restore's final answer counts the consumers it brought back.
 func TestTheRestoreCountsTheConsumersItBroughtBack(t *testing.T) {
 	meta, data := snapshotTasks(t)
-	dst := startServer(t, "a2a-nats-0", t.TempDir(), 0)
+	dst := startServer(t, "a2a-nats-0", t.TempDir())
 	defer shutdown(dst)
 	nc, err := nats.Connect(dst.ClientURL())
 	if err != nil {
