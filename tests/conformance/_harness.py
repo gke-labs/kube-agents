@@ -391,6 +391,13 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The rendered nats.conf's cross-account wiring: the exports and imports
+    # that carry each subject between TRUSTED, APP and CONSOLE (#7878's
+    # turn-credential pair among them).
+    "a2a_nats_conf_accounts": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{ stream: "a2a.cap.reply.>", accounts: [ APP ] }',),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),

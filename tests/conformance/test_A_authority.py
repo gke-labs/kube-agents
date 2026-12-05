@@ -3754,6 +3754,13 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             session,
             "the callout derives a session every pod's turn-credential answers",
         )
+        # The render the conf is generated from: the answers leave TRUSTED for
+        # APP alone and the asks leave APP for TRUSTED alone, so no CONSOLE
+        # principal, whatever it is granted later, can be handed either.
+        render = h.text("a2a_nats_conf_accounts")
+        for subject, accounts in (("credential.session.turnreply.>", "APP"), ("credential.session.turn.*", "TRUSTED")):
+            exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
+            self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
 
     BOARD_PROBE = "chat.board"
     BOARD_REPLY_PROBE = "chat.board.reply.gateway.r1"
