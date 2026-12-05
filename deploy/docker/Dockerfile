@@ -145,9 +145,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: two packages for their
-# licences, GSAP and python-telegram-bot (below), the Playwright Chromium and
-# root's npm cache, and it reads a tree that hermes-cleaned has upgraded and
-# stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
+# licences, GSAP and python-telegram-bot (below), the Playwright Chromium,
+# root's npm and uv caches and the node_modules trees only Hermes' build used
+# (the hermes-cleaned comment says which), and it reads a tree that
+# hermes-cleaned has upgraded and stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
 # (/opt/hermes/node_modules/gsap), which is under Webflow's "no charge" licence
 # rather than an open-source one. Hermes' built dashboard does not contain it
 # and nothing imports it at run time, but an `rm` in a later layer of a shipped
@@ -165,7 +166,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 # gateway and the tools reach the package in two places, that adapter and the
 # send path, each behind an ImportError guard; `hermes doctor` probes for it
 # behind a guard of its own, and one script under evals/ imports it unguarded
-# and is not run here. So the copy leaves all three out.
+# and is not run here. So the copy leaves all three out. The copy now leaves
+# out the whole of /root/.cache as well, which takes the two cache places with
+# it; their own exclusions stay as a second guard, for a build that keeps the
+# cache again.
 FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 
 # The copy is made with tar from a read-only mount of the upstream tree into
@@ -173,13 +177,16 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # --exclude` would do it in one line, but Cloud Build's Docker (20.10) rejects
 # the flag. And a RUN changes its own root: the delete moves node_modules'
 # time, and BuildKit's resolv.conf and hosts mounts move /etc's, to the time of
-# the build. The copied layer, about a gigabyte, would then differ on every
-# uncached build, so each release would push it again and each node pull it
+# the build. The copied layer, the largest in the image, would then differ on
+# every uncached build, so each release would push it again and each node pull it
 # again. Under /out every entry Hermes' build wrote keeps the time that build
 # gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
 # time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
-# names instead. The layer then changes only when the Hermes pin, that day or
-# the cleaning step does.
+# names instead. The layer then changes only when the Hermes pin, that day,
+# the cleaning step, the uv or npm pin, or python-security-overrides.txt does.
+# The Python upgrade does not read the day's newest release of anything: the
+# build fails if the install moves a package that has no line in that file.
+# npm's own self-update is the one input that is pinned by version only.
 #
 # The exclusion names the package, not the one path it sits at today: npm
 # decides where a workspace's dependency lands, so a Hermes bump can move it
@@ -265,15 +272,31 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # Last, three bumps for fixes that Hermes' pins do not have yet. uv and npm
 # are tools the image keeps (the build below uses both, and a configured MCP
 # server may start through uvx or npx), so each moves to a pinned release: uv
-# from its release archive, checked against the digest below, and npm to the
-# newest 11.x, which Hermes' package.json allows. Each pin is a floor: a
-# Hermes that already ships that release or a newer one keeps its own. The
+# from its release archive, checked against the digest below, and npm to a
+# pinned 11.x release, which Hermes' package.json allows. Each pin is a floor:
+# a Hermes that already ships that release or a newer one keeps its own. The
 # Python packages are the ones in python-security-overrides.txt; that file
-# says how it is read and which of them Hermes pins. An override is only ever
-# an upgrade: a line Hermes has reached or passed fails the build, so a Hermes
-# bump cannot be moved back to an older package by a line nobody dropped. The
-# imports after the install are Hermes' own entry modules, so a bump that
-# breaks one fails here.
+# says how it is read and which of them Hermes pins, and
+# patches/apply_python_overrides.py holds the rules, each with its tests. A
+# line names a package Hermes' venv holds and is only ever an upgrade: a name
+# the venv does not hold fails the build, and so does a line Hermes has
+# reached or passed, so a Hermes bump cannot be moved back to an older package
+# by a line nobody dropped. Versions are compared as Python versions, not as
+# text. The install may move the file's packages and no other; a dependency it
+# would pull forward needs a line of its own. No line at all installs nothing.
+#
+# Hermes also compares what is installed with exact pins in its own source:
+# tools/lazy_deps.py decides from them whether a feature such as
+# platform.slack or provider.vertex is installed, and two Google helpers hold
+# the same kind of list. Lazy installs are off in these images, so a raised
+# package would make ensure() raise FeatureUnavailable, and the Google Chat
+# sign-in helper stop, for a package that is there. The step rewrites those
+# pins to the file's versions, so each gate still asks for one exact version,
+# and fails on a pin of a raised package anywhere else in Hermes' Python. The
+# imports after it are every module the raised packages install, read from
+# their metadata, and Hermes' own entry modules, so a bump that breaks one
+# fails here. agent-base runs the last checks on the finished environment,
+# after its own install.
 #
 # The copy then leaves out what only Hermes' build used: uv's cache under
 # /root/.cache, and the node_modules trees. The dashboard (web_dist) and the
@@ -295,8 +318,11 @@ ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/python-overrides/apply_python_overrides.py \
+    --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/python-overrides/patchlib.py \
     set -eu; \
-    at_least() { test "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2"; }; \
+    overrides() { /opt/hermes/.venv/bin/python3 -B /tmp/python-overrides/apply_python_overrides.py "$@"; }; \
+    at_least() { overrides at-least "$1" "$2"; }; \
     echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
     export DEBIAN_FRONTEND=noninteractive; \
     apt_config=/tmp/apt-snapshot.conf; \
@@ -350,25 +376,16 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     fi; \
     at_least "$(npm --version)" "${NPM_VERSION}"; \
     npm cache clean --force; \
-    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
-    grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
-      echo "${spec}" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*==[0-9][0-9a-z.]*$' \
-        || { echo "not a name==version line as uv pip freeze prints it: ${spec}" >&2; exit 1; }; \
-      shipped="$(sed -n "s/^${spec%%==*}==//p" /tmp/python-installed.txt)"; \
-      if [ -z "${shipped}" ]; then continue; fi; \
-      if at_least "${shipped}" "${spec##*==}"; then \
-        echo "Hermes ships ${spec%%==*} ${shipped}, which the override ${spec} does not raise: drop the line" >&2; exit 1; \
-      fi; \
-      echo "${spec}"; \
-    done > /tmp/python-present.txt; \
-    test -s /tmp/python-present.txt; \
-    /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt -r /tmp/python-present.txt; \
-    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt; \
-    while read -r spec; do \
-      grep -Fxq "${spec}" /tmp/python-installed.txt || { echo "not at its override: ${spec}" >&2; exit 1; }; \
-    done < /tmp/python-present.txt; \
-    ( cd /opt/hermes && /opt/hermes/.venv/bin/python3 -c "import run_agent, model_tools, gateway.run, hermes_cli.main, tools.mcp_tool; import PIL.Image, aiohttp, jwt, mcp, httpx2, tornado.web, urllib3, anyio, certifi, multidict" ); \
-    rm -f /tmp/python-installed.txt /tmp/python-present.txt; \
+    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-before.txt; \
+    overrides plan /tmp/python-security-overrides.txt /tmp/python-before.txt > /tmp/python-present.txt; \
+    if [ -s /tmp/python-present.txt ]; then \
+      /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt -r /tmp/python-present.txt; \
+    fi; \
+    /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-after.txt; \
+    overrides closed /tmp/python-security-overrides.txt /tmp/python-before.txt /tmp/python-after.txt; \
+    overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
+    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
+    rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
 
 FROM hermes-upstream AS hermes-pruned
@@ -493,7 +510,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (spec.proxy) the broker's Chat API calls never reach the proxy. Measured in
 # this image: no CONNECT at the proxy without it, one with it. The check at
 # the end fails the build if httplib2 loses its proxy support again.
+#
+# The install takes python-security-overrides.txt as an override, so an exact
+# pin in a Hermes extra does not move a raised package back. `gates` then reads
+# the finished environment (patches/apply_python_overrides.py): every line of
+# the file is installed at its version; `uv pip check` reports only
+# hermes-agent's own pins on the file's packages and the one conflict the image
+# had before; no package in Hermes' lazy-install table is installed at a
+# version the table refuses, which is what would make Hermes report an
+# installed feature as missing; and the Google Chat sign-in helper finds its
+# packages.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/python-overrides/apply_python_overrides.py \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
     --override /tmp/python-security-overrides.txt \
     ddgs \
@@ -508,11 +536,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
-    grep -vE '^[[:space:]]*(#|$)' /tmp/python-security-overrides.txt | while read -r spec; do \
-      grep -Fxq "${spec}" /tmp/python-installed.txt \
-        || { echo "not installed at its override (a misspelt name, or a package the image no longer has): ${spec}" >&2; exit 1; }; \
-    done && \
-    rm -f /tmp/python-installed.txt && \
+    { /usr/local/bin/uv pip check --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-check.txt 2>&1 || true; } && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/python-overrides/apply_python_overrides.py gates \
+      /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt && \
+    rm -f /tmp/python-installed.txt /tmp/python-check.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'"
