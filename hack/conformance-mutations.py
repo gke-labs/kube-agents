@@ -114,6 +114,34 @@ MUTATIONS: list[Mutation] = [
         "binding silently drops",
     ),
     Mutation(
+        "A3-profile-scope-declared-as-true",
+        "k8s-operator/internal/controller/shell_sandbox_manifests.go",
+        ('\tprofileWorkerScopeDeclared = "profile-task"\n',
+         '\tprofileWorkerScopeDeclared = "true"\n'),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "give a profile worker the sandbox's own value, since both mean the run "
+        "must be handed its scope -- and a flagless run is then sent to a "
+        "fleet_scope tool the worker doesn't have",
+    ),
+    Mutation(
+        "A3-profile-scope-declared-unset",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("\t\t{Name: envScopeDeclared, Value: profileWorkerScopeDeclared},\n", ""),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "leave the profile worker's scope signal off, since every prompt passes "
+        "its project -- a run that doesn't then falls back to the active gcloud "
+        "project and the projects listing",
+    ),
+    Mutation(
+        "A3-profile-scope-declared-unread",
+        "agents/platform/scripts/fleet_scope_args.py",
+        ("    return _scope_declared_value() in (SCOPE_DECLARED_TRUE, SCOPE_DECLARED_PROFILE_TASK)\n",
+         "    return _scope_declared_value() == SCOPE_DECLARED_TRUE\n"),
+        "test_A3_a_profile_workers_collector_run_without_scope_flags_refuses_and_sweeps_nothing",
+        "read only the sandbox's value, as before -- a profile worker's flagless "
+        "run then enumerates as if nothing were declared",
+    ),
+    Mutation(
         "A3-profile-context-unchecked",
         "agents/platform/scripts/task_confinement.py",
         ("    for value in contexts:\n        if value != target.context_name:\n",

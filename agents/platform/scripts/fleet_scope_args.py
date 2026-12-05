@@ -73,10 +73,19 @@ SCOPE_DECLARED_ENV = "KUBEAGENTS_SCOPE_DECLARED"
 # agent pod, where the variable (if any) decides.
 SCOPE_DECLARED_FILE = "/run/kube-agents-sandbox/scope-declared"
 SCOPE_DECLARED_TRUE = "true"
+# The value the operator sets on an AgentProfile worker pod (agentprofile_pool.go): a profile task
+# takes its project from the task, has no fleet_scope tool and mounts no scope file, so a collector
+# run there without scope flags refuses, as on a scoped sandbox, with the profile-task remedy. A
+# worker image from before this value reads it as unset, which is how it ran before.
+SCOPE_DECLARED_PROFILE_TASK = "profile-task"
 # A --project that is a project number the collector could not resolve to an id.
 PROJECT_NUMBER_UNRESOLVED_ERROR = (
     "the project override names project number {number}, which this collector could not resolve to a project id; on an "
     "install with a declared scope pass the id the fleet_scope tool lists"
+)
+PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR = (
+    "this is a profile task, which reads only the project its task names: pass --scope-projects <that project> "
+    "(or --project-id <that project>) as the task's request says; nothing was swept or listed"
 )
 DECLARED_SCOPE_ARGS_MISSING_ERROR = (
     "this install declares a scope but the collector got no collector_args: call the platform_control "
@@ -194,14 +203,29 @@ def unread_note(unread: list[tuple[str, str]]) -> str | None:
     return "; ".join(sentences)
 
 
-def sandbox_declares_scope() -> bool:
-    """Whether the operator says this install declares a scope: the root-owned
-    file the sandbox entrypoint writes, else the environment variable."""
+def _scope_declared_value() -> str:
+    """The operator's answer, lowercased: the root-owned file the sandbox
+    entrypoint writes, else the environment variable; "" when neither is set."""
     try:
         with open(SCOPE_DECLARED_FILE, encoding="utf-8") as handle:
-            return handle.read().strip().lower() == SCOPE_DECLARED_TRUE
+            return handle.read().strip().lower()
     except OSError:
-        return os.environ.get(SCOPE_DECLARED_ENV, "").strip().lower() == SCOPE_DECLARED_TRUE
+        return os.environ.get(SCOPE_DECLARED_ENV, "").strip().lower()
+
+
+def sandbox_declares_scope() -> bool:
+    """Whether the operator says a run here must be handed its scope: a
+    sandbox on an install that declares one, or a profile task's worker."""
+    return _scope_declared_value() in (SCOPE_DECLARED_TRUE, SCOPE_DECLARED_PROFILE_TASK)
+
+
+def args_missing_error() -> str:
+    """What a run handed no scope flags reports where the operator says it
+    must be handed one: the profile-task remedy on a profile worker, the
+    fleet_scope tool's elsewhere."""
+    if _scope_declared_value() == SCOPE_DECLARED_PROFILE_TASK:
+        return PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR
+    return DECLARED_SCOPE_ARGS_MISSING_ERROR
 
 
 class DeclaredScope:
@@ -286,7 +310,7 @@ class DeclaredScope:
         if not self.declared:
             return None
         if self.args_missing:
-            return DECLARED_SCOPE_ARGS_MISSING_ERROR
+            return args_missing_error()
         if project.isdigit():
             # The tool emits ids; a collector with no resolver cannot tell which
             # id a number names, and must not guess it is outside the scope.
@@ -312,7 +336,7 @@ class DeclaredScope:
         were not passed on an install that declares a scope, or they named no
         readable project."""
         if self.args_missing:
-            return DECLARED_SCOPE_ARGS_MISSING_ERROR
+            return args_missing_error()
         note = self.note()
         return DECLARED_SCOPE_EMPTY_ERROR.format(gap=f" ({note})" if note else "")
 

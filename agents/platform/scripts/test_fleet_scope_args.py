@@ -83,6 +83,27 @@ class FleetScopeArgsTest(unittest.TestCase):
             scope.set(None, None)
             self.assertEqual((scope.declared, scope.projects), (False, None))
 
+    def test_a_profile_task_without_the_flags_refuses_with_the_profile_task_remedy(self):
+        # The operator sets "profile-task" on an AgentProfile worker pod: the
+        # task's project is the scope, and there is no fleet_scope tool to call,
+        # so the refusal names the flags the task's request passes instead.
+        scope = fsa.DeclaredScope()
+        with mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: fsa.SCOPE_DECLARED_PROFILE_TASK}):
+            scope.set(None, None)
+            self.assertEqual((scope.declared, scope.args_missing, scope.projects), (True, True, []))
+            self.assertEqual(fsa.PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR, scope.empty_error())
+            self.assertEqual(fsa.PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR, scope.override_error("proj-a"))
+            self.assertNotIn("fleet_scope", scope.empty_error())
+            # The flags the request passes run as given.
+            scope.set("proj-a", None)
+            self.assertEqual((scope.declared, scope.args_missing, scope.projects), (True, False, ["proj-a"]))
+            self.assertIsNone(scope.override_error("proj-a"))
+            self.assertIsNotNone(scope.override_error("proj-b"), "a project outside the one the task names is refused")
+        # The sandbox's "true" keeps its own remedy.
+        with mock.patch.dict(os.environ, {fsa.SCOPE_DECLARED_ENV: "true"}):
+            scope.set(None, None)
+            self.assertEqual(fsa.DECLARED_SCOPE_ARGS_MISSING_ERROR, scope.empty_error())
+
     def test_the_sweep_counts_as_declared_only_with_the_flags_and_no_override(self):
         scope = fsa.DeclaredScope()
         scope.set("ops-mgmt,payments-prod", None)
