@@ -972,6 +972,12 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   repository registered only in the ConfigMap is not pinned. The
   [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)
   describes what the broker does with it.
+- **External MCP servers** — `platformAgent.integration.mcpServers` lists the
+  external MCP servers that are on (`name`, `site`, and `credentialsRef` with
+  `name` and `key`). The operator mounts the one Secret key into the credential
+  broker only. The credential broker of this chart version has no code that
+  serves such a server, so an item has no effect for an agent. On a live install the render fails unless the installed
+  CRD has the field.
 
 Chat, Slack, and Teams each need a one-time manual registration that no install
 automation can perform (the Chat app on the Chat API console page pointed at

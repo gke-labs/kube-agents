@@ -2222,6 +2222,28 @@ platformAgent:
     # the PlatformAgent CRD from this chart: helm upgrade does not update
     # CRDs, so apply charts/kube-agents/crds/ first.
     repositories: []
+    # The external MCP servers that are on, behind the credential broker
+    # (PlatformAgent.spec.integration.mcpServers). An item is the switch for
+    # one server that the broker's code names; the first is `datadog`. `site`
+    # is one value from the closed list of that server: for datadog, the site
+    # domain of the organization. `credentialsRef` names the key of a Secret
+    # in the agent's namespace (the release namespace) that holds the
+    # credential the broker sends to the server; the operator mounts that one
+    # key into the credential broker's pod only. It may not name a Secret
+    # that the operator writes for its own workloads. Empty, the default,
+    # turns on none. An item has an
+    # effect only on a broker image that serves the server it names; the
+    # broker image of this chart version serves none.
+    # Needs the PlatformAgent CRD from this chart: helm upgrade does not
+    # update CRDs, so apply charts/kube-agents/crds/ first.
+    #
+    #   mcpServers:
+    #     - name: datadog
+    #       site: datadoghq.eu
+    #       credentialsRef:
+    #         name: datadog-mcp
+    #         key: token
+    mcpServers: []
     # Deprecated: use `forges` and `repositories` above. Kept so existing values files keep working.
     github:
       # Target GitHub Organization where the GitHub App is installed (optional).
