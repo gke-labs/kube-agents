@@ -7442,6 +7442,10 @@ class ClusterReviewMergeTest(unittest.TestCase):
             out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
         return out
 
+    def slice_for(self, target):
+        ledger, guards = self.state()
+        return ur.slice_digest(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+
     def both(self, fleet_factory, now):
         direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
         merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
@@ -7504,11 +7508,15 @@ class ClusterReviewMergeTest(unittest.TestCase):
 
     def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
         good = self.results(FakeFleet, NOW)
-        # One character of the encoded reads changed on the way.
+        # One character changed on the way: in a sealed field, and in the
+        # encoded reads (which no longer decode, or decode to other reads).
+        at = good[1][1].index('"checks_revision":"') + len('"checks_revision":"')
+        bad_line = good[1][1][:at] + ("0" if good[1][1][at] != "0" else "1") + good[1][1][at + 1:]
         at = good[1][1].index('"calls":"') + len('"calls":"') + 40
-        bad_line = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
+        bad_reads = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
         cases = {
             "changed": ((GEMMA, bad_line), "digest"),
+            "changed reads": ((GEMMA, bad_reads), "the review's reads"),
             "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
             "missing": ((GEMMA, "I could not reach it."), "no review"),
             "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
@@ -7571,13 +7579,38 @@ class ClusterReviewMergeTest(unittest.TestCase):
         for name, value in cases.items():
             with self.subTest(case=name), self.assertRaises(ValueError):
                 ur._decode_calls(value)
-        # Through parse_review: a record sealed around undecodable reads is
-        # refused with the reason, never merged.
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": cases["past the decompressed cap"], "error": None}
-        line = ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "digest": ur._sealed_digest(body, "digest")})
-        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        # Through parse_review: a record around a small zlib bomb (a few KB
+        # that inflate past the cap) is refused with the reason, never
+        # truncated and merged.
+        bomb = cases["past the decompressed cap"]
+        self.assertLess(len(bomb), 4096)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": bomb, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
+
+    def test_the_decode_cap_is_the_parents_own_state_cap(self):
+        import report_status  # noqa: PLC0415
+        self.assertLessEqual(ur.REVIEW_CALLS_DECODED_MAX_BYTES, report_status.STATE_MAX_BYTES)
+
+    def test_the_digest_covers_the_decoded_reads(self):
+        good = self.results(FakeFleet, NOW)
+        line = next(l for l in good[1][1].splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        calls = ur._decode_calls(sealed["calls"])
+        # The same reads compressed another way keep the seal.
+        recompressed = {**sealed, "calls": base64.b64encode(zlib.compress(ur._canonical(calls).encode(), 1)).decode()}
+        self.assertNotEqual(recompressed["calls"], sealed["calls"])
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(recompressed), GEMMA, self.slice_for(GEMMA))
+        self.assertEqual(reason, "")
+        self.assertEqual(parsed["calls"], calls)
+        # Other reads under the same digest are refused.
+        changed = copy.deepcopy(calls)
+        changed["enumerate"][0][0]["status"] = "STOPPING"
+        swapped = {**sealed, "calls": ur._encode_calls(changed)}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(swapped), GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("digest", reason)
 
     def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
         # Hex doesn't compress below half its length, so this is over the cap encoded.

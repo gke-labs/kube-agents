@@ -7608,10 +7608,10 @@ STATE_SLICE_PREFIX = "UPGRADE_RETROSPECTIVE_SLICE "
 # A child's result is cut at lib.ChildResultTextCap (64 KiB); a record that
 # would not fit is refused whole by its child, and the cluster is a gap.
 CLUSTER_REVIEW_MAX_BYTES = 60 * 1024
-# The most a record's reads may decompress to: well past what a cluster's
-# reads come to, and short of what a crafted record could make the parent
-# allocate.
-REVIEW_CALLS_DECODED_MAX_BYTES = 8 * 1024 * 1024
+# The most a record's reads may decompress to: the parent's own state record
+# cap (report_status.STATE_MAX_BYTES, held equal by a test), well past what a
+# cluster's reads come to. Past it the record is refused, never truncated.
+REVIEW_CALLS_DECODED_MAX_BYTES = 1 << 20
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
@@ -7799,16 +7799,22 @@ def _decode_calls(text: object) -> object:
         raise ValueError("the review's reads are not JSON") from exc
 
 
+def _sealed_line(body: dict) -> str:
+    """`body` (its reads decoded) as a record line: the digest over the
+    decoded record, then the reads encoded. The digest covers what the
+    parent replays, not the compressed bytes, so a recompression can't
+    change it and `parse_review` checks it after decoding."""
+    digest = _sealed_digest(body, "digest")
+    return CLUSTER_REVIEW_PREFIX + _canonical({**body, "calls": _encode_calls(body["calls"]), "digest": digest})
+
+
 def seal_review(body: dict) -> str:
-    """The record as one line, its reads encoded (`_encode_calls`), with its
-    digest; a record over the cap is replaced by one that says so, so the
-    parent names the gap."""
-    encoded = {**body, "calls": _encode_calls(body["calls"])}
-    line = CLUSTER_REVIEW_PREFIX + _canonical({**encoded, "digest": _sealed_digest(encoded, "digest")})
+    """The record as one line (`_sealed_line`); a record over the cap is
+    replaced by one that says so, so the parent names the gap."""
+    line = _sealed_line(body)
     if len(line.encode()) <= CLUSTER_REVIEW_MAX_BYTES:
         return line
-    over = {**body, "calls": _encode_calls({}), "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"}
-    return CLUSTER_REVIEW_PREFIX + _canonical({**over, "digest": _sealed_digest(over, "digest")})
+    return _sealed_line({**body, "calls": {}, "error": f"the review is {len(line.encode())} bytes, over the {CLUSTER_REVIEW_MAX_BYTES}-byte cap a child's result carries"})
 
 
 def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | None, str]:
@@ -7827,7 +7833,14 @@ def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | No
     if not isinstance(body, dict) or set(body) != REVIEW_KEYS | {"digest"}:
         return None, "the review's keys are not a cluster review's"
     if body["kind"] != CLUSTER_REVIEW_KIND or body["version"] != CLUSTER_REVIEW_VERSION:
-        return None, "the review is not a version-1 cluster review"
+        return None, f"the review is not a version-{CLUSTER_REVIEW_VERSION} cluster review"
+    # Decoded before the digest, which covers the decoded record
+    # (`_sealed_line`); the decode is bounded, so an unchecked record costs
+    # the parent at most REVIEW_CALLS_DECODED_MAX_BYTES.
+    try:
+        body = {**body, "calls": _decode_calls(body["calls"])}
+    except ValueError as exc:
+        return None, str(exc)
     if body["digest"] != _sealed_digest(body, "digest"):
         return None, "the review failed its digest check (changed or cut short on the way)"
     if body["target"] != target:
@@ -7838,10 +7851,6 @@ def parse_review(text: str, target: str, expected_slice: str) -> tuple[dict | No
         return None, str(body["error"])[:ERROR_EXCERPT_CHARS]
     if body["slice_digest"] != expected_slice:
         return None, "the review was made over another state slice than this run's"
-    try:
-        body = {**body, "calls": _decode_calls(body["calls"])}
-    except ValueError as exc:
-        return None, str(exc)
     problem = _review_shape_problem(body["calls"], target)
     if problem:
         return None, problem
