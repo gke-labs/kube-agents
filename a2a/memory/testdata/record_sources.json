@@ -19,7 +19,9 @@
     {"type": "incident", "ref": "acme-prod/us-central1/web/checkout", "want": "unparseable-ref"},
     {"type": "incident", "ref": "acme-prod/us-central1/web/checkout@has space", "want": "unparseable-ref"},
     {"type": "incident", "ref": "acme-prod/us-central1/web/checkout@INC-42/../x", "want": "unparseable-ref"},
-    {"type": "incident", "ref": "Acme-Prod/us-central1/web/checkout@INC-42", "want": "unparseable-ref"}
+    {"type": "incident", "ref": "Acme-Prod/us-central1/web/checkout@INC-42", "want": "unparseable-ref"},
+    {"type": " pr ", "ref": " acme/gitops#4 ", "want": ""},
+    {"type": "pr", "ref": "acme/gitops#4\u001c", "want": "unparseable-ref"}
   ],
   "records": [
     {"name": "project, no sources key", "role": "project", "want": "no-source", "tags": []},
@@ -42,6 +44,8 @@
     {"name": "shared, an OKF mapping with its own type", "role": "shared", "sources": [{"type": "url", "ref": "https://example.com/x"}], "want": "", "tags": []},
     {"name": "shared, a failing typed entry", "role": "shared", "sources": [{"type": "pr", "ref": "not a ref"}], "want": "", "tags": []},
     {"name": "shared, a passing and a failing typed entry", "role": "shared", "sources": [{"type": "pr", "ref": "acme/gitops#2"}, {"type": "issue", "ref": "bad"}], "want": "", "tags": ["pr"]},
-    {"name": "shared, an OKF mapping with a list value", "role": "shared", "sources": [{"uri": "clusters/prod/x.yaml", "kind": "manifest", "tags": ["a", "b"]}], "want": "", "tags": []}
+    {"name": "shared, an OKF mapping with a list value", "role": "shared", "sources": [{"uri": "clusters/prod/x.yaml", "kind": "manifest", "tags": ["a", "b"]}], "want": "", "tags": []},
+    {"name": "project, a type with spaces round it", "role": "project", "sources": [{"type": " pr ", "ref": "acme/gitops#3"}], "want": "", "tags": ["pr"]},
+    {"name": "project, a type ending in a unit separator", "role": "project", "sources": [{"type": "pr\u001f", "ref": "acme/gitops#3"}], "want": "unknown-source-type", "tags": []}
   ]
 }

@@ -583,9 +583,8 @@ func TestAPersistsOutcomeKeepsTheRecordsOwnSources(t *testing.T) {
 	t.Fatal("LES-2026-210 missing")
 }
 
-// An event's sources are never refused: every record an outcome writes is
-// shared, so an entry that isn't a passing typed one is kept as written and
-// never tagged.
+// An event's OKF sources are kept as written, and only a passing typed entry
+// is tagged.
 func TestAnOutcomesFreeFormSourcesAreKeptAndNeverTagged(t *testing.T) {
 	repoDir := t.TempDir()
 	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
@@ -593,7 +592,7 @@ func TestAnOutcomesFreeFormSourcesAreKeptAndNeverTagged(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sources []RecordSource
-	if err := json.Unmarshal([]byte(`["https://example.com/postmortem", {"type": "url", "ref": "https://example.com/x"}, {"type": "pr", "ref": "acme/gitops"}, {"type": "pr", "ref": "acme/gitops#9"}]`), &sources); err != nil {
+	if err := json.Unmarshal([]byte(`["https://example.com/postmortem", {"type": "url", "ref": "https://example.com/x"}, {"title": "Runbook", "pages": [1, 2], "url": "https://example.com/rb"}, {"type": "pr", "ref": "acme/gitops#9"}]`), &sources); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
@@ -606,8 +605,13 @@ func TestAnOutcomesFreeFormSourcesAreKeptAndNeverTagged(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("wrote %d records, want 1", len(recs))
 	}
-	if !slices.Equal(recs[0].Meta.Sources, sources) {
-		t.Errorf("sources came back %+v, want %+v", recs[0].Meta.Sources, sources)
+	var want, got any
+	wb, _ := json.Marshal(sources)
+	gb, _ := json.Marshal(recs[0].Meta.Sources)
+	_ = json.Unmarshal(wb, &want)
+	_ = json.Unmarshal(gb, &got)
+	if !reflect.DeepEqual(want, got) {
+		t.Errorf("sources came back %s, want %s", gb, wb)
 	}
 	if errs := ValidateRecord(recs[0]); slices.ContainsFunc(errs, func(e string) bool { return strings.HasPrefix(e, "sources:") }) {
 		t.Errorf("a shared record's sources were refused: %v", errs)
@@ -615,6 +619,41 @@ func TestAnOutcomesFreeFormSourcesAreKeptAndNeverTagged(t *testing.T) {
 	tags := recs[0].Tags()
 	if !slices.Contains(tags, "source:pr") || slices.Contains(tags, "source:url") {
 		t.Errorf("tags %v: want source:pr from the passing entry and no source:url", tags)
+	}
+}
+
+// An event entry OKF doesn't allow, or a failing typed entry, refuses the
+// event before anything is written, so a record's good sources are never
+// replaced by one.
+func TestAnOutcomeWithABadSourceWritesNothing(t *testing.T) {
+	repoDir := t.TempDir()
+	rec := projectRecord("LES-2026-230", goodPR)
+	rec.Meta.Role, rec.Meta.Repo = "", "acme/infra"
+	if err := SaveRecord(repoDir, &rec); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{`[""]`, `["  "]`, `[null]`, `[{}]`, `[5]`, `[{"n": 1}]`, `[{"title": ""}]`, `[{"title": "x", "url": null}]`, `[{"type": "pr", "ref": "acme/gitops"}]`, `[{"type": "ticket", "ref": ""}]`} {
+		var sources []RecordSource
+		if err := json.Unmarshal([]byte(bad), &sources); err != nil {
+			t.Fatal(err)
+		}
+		for _, kind := range []OutcomeKind{OutcomeProposed, OutcomeRefused} {
+			_, err := cur.ProcessOutcome(context.Background(), OutcomeEvent{
+				Schema: OutcomeSchema, Kind: kind, RecordID: "LES-2026-230", RecordType: RecordTypeLesson,
+				Repo: "acme/infra", PRNumber: 312, Title: "x", Rule: "y", ReviewerReason: "closed", Sources: sources,
+			}, "")
+			if err == nil || !strings.Contains(err.Error(), "outcome sources") {
+				t.Errorf("%s with sources %s: err = %v, want the sources refusal", kind, bad, err)
+			}
+		}
+	}
+	recs, _ := LoadRecords(repoDir)
+	if len(recs) != 1 || recs[0].Meta.Status != StatusProposed || !slices.Equal(recs[0].Meta.Sources, []RecordSource{goodPR}) {
+		t.Fatalf("a refused event changed the records: %+v", recs)
 	}
 }
 

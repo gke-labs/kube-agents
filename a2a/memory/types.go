@@ -175,6 +175,8 @@ const (
 	SourceRefusalNone        = "no-source"
 	SourceRefusalUnknownType = "unknown-source-type"
 	SourceRefusalBadRef      = "unparseable-ref"
+	// SourceRefusalNotOKF refuses an outcome event entry OKF v0.2 doesn't allow.
+	SourceRefusalNotOKF = "not-an-okf-source"
 )
 
 // ProjectTagPrefix tags a project record with its repository: project:<repo>.
@@ -245,6 +247,58 @@ func (s RecordSource) MarshalJSON() ([]byte, error) {
 		Type string `json:"type"`
 		Ref  string `json:"ref"`
 	}{s.Type, s.Ref})
+}
+
+// sourceIsOKFItem is true when an entry is one OKF v0.2 allows, as
+// scripts/check_okf_knowledge.py is_valid_source_item reads it: a non-empty
+// string, or a mapping whose keys are non-empty, whose values are never null
+// or an empty string, and which holds at least one non-empty string.
+func sourceIsOKFItem(src RecordSource) bool {
+	if src.raw == "" {
+		return strings.TrimSpace(src.Type) != "" && strings.TrimSpace(src.Ref) != ""
+	}
+	var v any
+	if json.Unmarshal([]byte(src.raw), &v) != nil {
+		return false
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t) != ""
+	case map[string]any:
+		hasString := false
+		for k, val := range t {
+			if strings.TrimSpace(k) == "" || val == nil {
+				return false
+			}
+			if str, ok := val.(string); ok {
+				if strings.TrimSpace(str) == "" {
+					return false
+				}
+				hasString = true
+			}
+		}
+		return hasString
+	}
+	return false
+}
+
+// OutcomeSourcesRefusal is why an outcome event's sources can't be written, or
+// "". An event is the curator's own input, not a file a team wrote, so it is
+// held tighter than a shared record: every entry must be one OKF allows (else
+// the record would fail the repository's OKF check), and every typed entry
+// must parse (else it would replace good provenance with a bad ref).
+func OutcomeSourcesRefusal(sources []RecordSource) string {
+	for _, src := range sources {
+		if !sourceIsOKFItem(src) {
+			return SourceRefusalNotOKF
+		}
+		if sourceIsTyped(src) {
+			if why := SourceRefusal(src); why != "" {
+				return why
+			}
+		}
+	}
+	return ""
 }
 
 // sourceIsTyped is true when an entry names a type from the closed set.
