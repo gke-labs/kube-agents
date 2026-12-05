@@ -876,11 +876,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (the next row, #3993), and the audit-report routes
-        # (#5619) to the report rules (the row after) inside theirs.
+        # (#5619) to the report rules (the row after) inside theirs. The
+        # schedule tool's route, matched whole under the MCP relay's prefix,
+        # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
+        # (schedule_tool, scheduling-on-profiles.md §6).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
-            sorted(["/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/", h.credential_proxy.AUDIT_REPORTS_PREFIX]),
+            sorted([
+                "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
+                h.credential_proxy.AUDIT_REPORTS_PREFIX,
+            ]),
             reached,
         )
 

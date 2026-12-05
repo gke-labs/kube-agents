@@ -767,9 +767,27 @@ def task_mode() -> bool:
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
 # /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
-# credential (#5624) names no target either, and is withheld the same way: the
-# broker treats it as no task everywhere, so withholding it changes no answer.
+# credential (#5624) names no target either, and is withheld the same way,
+# except on the schedule tool's route: the broker treats it as no task
+# everywhere, so withholding it changes no answer, and on that route alone it
+# hands the schedule tool the credential's requester and interactive claims
+# (schedule_tool, docs/designs/scheduling-on-profiles.md §6).
 AUDIT_REPORTS_ROUTE = "/v1/audit-reports"
+SCHEDULE_ROUTE = "/v1/mcp/schedule"
+
+
+def _credential_nats_claims(token: str) -> dict | None:
+    """A task credential's nats claims, read unverified; None when they can't be read."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    segment = parts[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
+    except (ValueError, RecursionError):
+        return None
+    nats = claims.get("nats") if isinstance(claims, dict) else None
+    return nats if isinstance(nats, dict) else None
 
 
 def _is_report_credential(token: str) -> bool:
@@ -781,21 +799,35 @@ def _is_report_credential(token: str) -> bool:
     sent. A token whose claims can't be read is not called a report
     credential, so it is sent as before and the broker refuses it loudly.
     """
-    parts = token.split(".")
-    if len(parts) != 3:
-        return False
-    segment = parts[1]
-    try:
-        claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
-    except (ValueError, RecursionError):
-        return False
-    nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    nats = _credential_nats_claims(token)
+    return nats is not None and "target" not in nats
+
+
+def _is_claims_only_credential(token: str) -> bool:
+    """Whether a targetless credential reads as claims-only (task_credential.TaskClaims.claims_only), unverified.
+
+    No target and no trigger, a requester, and interactive true: what the
+    dispatcher mints for a person's own turn that names no cluster. A report
+    credential carries a trigger, so it never reads as one.
+    """
+    nats = _credential_nats_claims(token)
+    return (
+        nats is not None
+        and "target" not in nats
+        and "trigger" not in nats
+        and "requester" in nats
+        and nats.get("interactive") is True
+    )
 
 
 def _audit_reports_path(path: str) -> bool:
     path = urllib.parse.urlsplit(path).path
     return path == AUDIT_REPORTS_ROUTE or path.startswith(AUDIT_REPORTS_ROUTE + "/")
+
+
+def _schedule_path(path: str) -> bool:
+    # Whole, as the broker matches it (schedule_tool.is_route): no query or segment after it.
+    return path == SCHEDULE_ROUTE
 
 
 def task_credential_headers(path: str) -> dict[str, str]:
@@ -804,6 +836,8 @@ def task_credential_headers(path: str) -> dict[str, str]:
     A report credential is sent only on the audit-report routes, the only
     ones the broker admits it on: on any other call the task goes without
     it and keeps the local-only commands a task with no credential gets.
+    A claims-only credential is sent there too, and on the schedule tool's
+    route, where the broker carries its claims to the tool; nowhere else.
     A credential that names a target is sent on every call.
 
     Read per call. A missing file is no task, not an error: the adapter
@@ -827,7 +861,8 @@ def task_credential_headers(path: str) -> dict[str, str]:
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise TokenUnavailable(f"{token_file} does not hold a task credential")
     if _is_report_credential(token) and not _audit_reports_path(path):
-        return {}
+        if not (_schedule_path(path) and _is_claims_only_credential(token)):
+            return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
