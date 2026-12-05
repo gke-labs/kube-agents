@@ -1386,7 +1386,7 @@ func verifiedGitRecordByStatus(gitByID map[string]Record, id string, wantStatus 
 		return Record{}, false
 	}
 	rec, ok := gitByID[id]
-	if !ok || rec.Meta.Status != wantStatus || len(ValidateRecord(rec)) != 0 {
+	if !ok || rec.IsProject() || rec.Meta.Status != wantStatus || len(ValidateRecord(rec)) != 0 {
 		return Record{}, false
 	}
 	return rec, true
@@ -1472,6 +1472,23 @@ func (c *Curator) ProcessOutcome(ctx context.Context, ev OutcomeEvent, correlati
 	if err != nil {
 		return OutcomeProcessResult{}, err
 	}
+	// Project records are read-only to the curator: an outcome may not target,
+	// match, or supersede one, or the rebuilt record would lose its role and
+	// land in the shared bank.
+	if id := strings.TrimSpace(ev.RecordID); id != "" {
+		for _, r := range records {
+			if r.Meta.ID == id && r.IsProject() {
+				return OutcomeProcessResult{}, fmt.Errorf("record %s is a project record; outcomes can't change it", id)
+			}
+		}
+	}
+	shared := records[:0:0]
+	for _, r := range records {
+		if !r.IsProject() {
+			shared = append(shared, r)
+		}
+	}
+	records = shared
 	byID := map[string]Record{}
 	for _, r := range records {
 		byID[r.Meta.ID] = r
@@ -2262,6 +2279,9 @@ func (c *Curator) graduateRecurrencesWithChecker(
 	cleanRepo := strings.TrimSpace(repoID)
 	var repoScoped []Record
 	for _, r := range records {
+		if r.IsProject() {
+			continue // project records never seed a shared decision
+		}
 		if cleanRepo != "" && strings.TrimSpace(r.Meta.Repo) != "" && !SameRepoSlug(cleanRepo, r.Meta.Repo) {
 			continue
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -51,6 +52,28 @@ func TestASourceParsesOnlyInItsTypesGrammar(t *testing.T) {
 	for _, c := range cases {
 		if got := SourceRefusal(c.src); got != c.want {
 			t.Errorf("SourceRefusal(%+v) = %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
+// The cases decision_memory.py's checker is held to as well, so the two can't drift.
+func TestSourcesAgreeWithTheSharedFixture(t *testing.T) {
+	raw, err := os.ReadFile("testdata/record_sources.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Cases []struct{ Type, Ref, Want string } `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if len(fixture.Cases) < 10 {
+		t.Fatalf("fixture has %d cases", len(fixture.Cases))
+	}
+	for _, c := range fixture.Cases {
+		if got := SourceRefusal(RecordSource{Type: c.Type, Ref: c.Ref}); got != c.Want {
+			t.Errorf("SourceRefusal(%q, %q) = %q, want %q", c.Type, c.Ref, got, c.Want)
 		}
 	}
 }
@@ -279,4 +302,84 @@ func TestAnOutcomeCarriesItsSourcesOntoTheProposedRecord(t *testing.T) {
 		}
 	}
 	t.Fatal("LES-2026-140 was not saved")
+}
+
+// An outcome naming a project record would rebuild it without its role and
+// put it in the shared bank; the curator refuses and leaves the file alone.
+func TestAnOutcomeCannotRewriteAProjectRecord(t *testing.T) {
+	repoDir := t.TempDir()
+	proj := projectRecord("LES-2026-150", goodPR)
+	if err := SaveRecord(repoDir, &proj); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := NewCurator(CuratorConfig{RepoDir: repoDir, RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cur.ProcessOutcome(context.Background(), OutcomeEvent{
+		Schema: OutcomeSchema, Kind: OutcomeProposed, RecordID: "LES-2026-150", RecordType: RecordTypeLesson,
+		Repo: "acme/infra", PRNumber: 298, Title: "Raise checkout memory limit", Rule: "Keep checkout memory >= 512Mi.",
+	}, "")
+	if err == nil || !strings.Contains(err.Error(), "project record") {
+		t.Fatalf("err = %v, want the project-record refusal", err)
+	}
+	recs, err := LoadRecords(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range recs {
+		if r.Meta.ID == "LES-2026-150" && !r.IsProject() {
+			t.Fatalf("project record lost its role: %+v", r.Meta)
+		}
+	}
+}
+
+func TestProjectRecordsNeverSeedARecurrence(t *testing.T) {
+	lessons := func(role string) []Record {
+		var recs []Record
+		for i, cluster := range []string{"c1", "c2", "c3"} {
+			r := projectRecord("LES-2026-16"+string(rune('0'+i)), goodPR)
+			r.Meta.Role = role
+			r.Meta.Status = StatusActive
+			r.Meta.Scope.Clusters = []string{cluster}
+			r.Meta.Scope.Checks = []string{"memory-limit"}
+			recs = append(recs, r)
+		}
+		return recs
+	}
+	graduate := func(recs []Record) []string {
+		cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: testProjectRepo, RecurrenceThreshold: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cur.graduateRecurrencesWithChecker(context.Background(), testProjectRepo, recs, 2026, "2026-12-05",
+			func(*RecordGuard, []string) bool { return true }, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := graduate(lessons("")); len(got) == 0 {
+		t.Fatal("control: the same lessons as shared records should graduate")
+	}
+	if got := graduate(lessons(RoleProject)); len(got) != 0 {
+		t.Fatalf("graduated %v from project records", got)
+	}
+}
+
+func TestAGitVerifiedProjectRecordNeverBacksAnOutcome(t *testing.T) {
+	rec := projectRecord("LES-2026-170", goodPR)
+	rec.Meta.Status = StatusActive
+	rec.Meta.Evidence.PullRequest = "acme/gitops#297"
+	if errs := ValidateRecord(rec); len(errs) != 0 {
+		t.Fatalf("fixture invalid: %v", errs)
+	}
+	shared := rec
+	shared.Meta.Role = ""
+	if _, ok := verifiedGitActiveRecord(map[string]Record{rec.Meta.ID: shared}, rec.Meta.ID); !ok {
+		t.Fatal("control: the shared twin should verify")
+	}
+	if _, ok := verifiedGitActiveRecord(map[string]Record{rec.Meta.ID: rec}, rec.Meta.ID); ok {
+		t.Fatal("a project record verified as an outcome's git record")
+	}
 }
