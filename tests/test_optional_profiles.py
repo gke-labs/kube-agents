@@ -503,6 +503,13 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.cluster.enabled" "field" "yieldToPinned"\) \}\}\n\s*yieldToPinned: true',
         )
 
+    def test_the_fleet_audit_profile_guards_delegates(self):
+        # Only true is guarded: an older CRD dropping false changes nothing.
+        self.assertRegex(
+            self.template,
+            r'\{\{- if \$fa\.delegates \}\}\n\s*\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.fleetAudit.enabled" "field" "delegates"\) \}\}\n\s*\{\{- end \}\}\n\s*delegates: \{\{ \$fa\.delegates \}\}',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)

@@ -114,10 +114,10 @@ scheduled audits and of onboarding's first inventory. Its persona is
 agents/fleet-audit/persona, published as the persona-fleet-audit image; its
 report scripts are in the worker image (/opt/kube-agents/scripts/fleet-audit). It takes no
 target: it runs fleet-wide, and each cluster's checks run as a delegated
-cluster task. Its one parameter, dry_run, marks a shadow run. Off by default: no schedule runs on it until the
-onboarding PR renders one. Delegation from a profile task will need the
-profile's opt-in (spec.delegates, #6789), set by whichever of #6789 and the
-onboarding PR lands second.
+cluster task, which its delegates opt-in (spec.delegates, #6789) allows. Its
+one parameter, dry_run, marks a shadow run. Off by default. While it is off,
+the operator renders no built-in schedule on it: the compliance-audit canary
+(#5620) renders only where this profile exists.
 */}}
 {{- define "kube-agents.fleetAuditProfileDefaults" -}}
 description: >-
@@ -137,6 +137,7 @@ harness:
   maxTurns: 120
 allowedTiers:
   - unattended
+delegates: true
 lifecycle:
   activeDeadlineSeconds: 3600
   ttlSecondsAfterFinished: 600
@@ -179,6 +180,13 @@ spec:
   identity: {}
   allowedTiers:
     {{- toYaml $fa.allowedTiers | nindent 4 }}
+  {{- /* helm upgrade doesn't apply crds/, so an AgentProfile CRD from before
+  spec.delegates would prune it silently and the canary's run could delegate
+  nothing. Only true needs the guard: dropping false changes nothing. */}}
+  {{- if $fa.delegates }}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.fleetAudit.enabled" "field" "delegates") }}
+  {{- end }}
+  delegates: {{ $fa.delegates }}
   {{- /* The persona's own parameters (agents/fleet-audit/persona/persona.yaml),
   as for the cluster profile above: dry_run marks a shadow run. */}}
   parameters:
