@@ -94,14 +94,15 @@ func (d *Dispatcher) jobRunner(prof lib.DispatchProfile, tier string) bool {
 	return d.cfg.unattendedFor(prof, tier) || prof.JobTemplatesPerTier()
 }
 
-// permitJobOffPool reports whether a task of prof's at tier runs in its own
-// Job for its permit (#5646) at a tier whose runner is otherwise a warm pool.
+// ownJobOffPool reports whether a task of prof's at tier runs in its own
+// Job, for its permit (#5646) or as a script child (#8282), at a tier whose
+// runner is otherwise a warm pool.
 // Such a task stays clear of that tier's breaker: it guards the pool, which
 // the task doesn't use, so the task neither waits on it nor counts toward it.
 // At an unattended tier the Job is the tier's runner, and the breaker
 // guards it as before.
-func (d *Dispatcher) permitJobOffPool(prof lib.DispatchProfile, tier string, changeRequested bool, cluster *taskcred.Target) bool {
-	return carriesPermit(changeRequested, cluster) && !d.cfg.unattendedFor(prof, tier) && d.jobRunner(prof, tier)
+func (d *Dispatcher) ownJobOffPool(prof lib.DispatchProfile, tier string, changeRequested bool, cluster *taskcred.Target, childScript string) bool {
+	return (carriesPermit(changeRequested, cluster) || childScript != "") && !d.cfg.unattendedFor(prof, tier) && d.jobRunner(prof, tier)
 }
 
 // carriesPermit reports whether a task's credential-proxy credential would
@@ -163,12 +164,22 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	if carriesPermit(changeRequested, cluster) && !d.jobRunner(prof, tier) {
 		return admitted{}, &refusal{ReasonChangeNeedsJob, fmt.Sprintf("this change runs in its own Job, and profile %s has no Job runner at tier %s", prof.Name, tier)}, nil
 	}
+	// The child script (#8282) is a script child's one script, which the
+	// verifier permits only when it is the grant's own. It is read from the
+	// authority block and nowhere else, and reaches the credential only when
+	// the verifier says it compared it. It is read before the breaker: a
+	// script child runs on its own Job, which the breaker doesn't guard.
+	childScript, err := capability.ChildScriptFromAuthority(env.Authority)
+	if err != nil {
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's child script is not well-formed"}, nil
+	}
 	// A child of the current half-open probe is part of the probe's own
 	// attempt, not a fresh one: holding it would hold the probe until its
 	// deadline. Every other child waits as a top task does. A permit-carrying
-	// task that runs in its own Job at a pool's tier doesn't wait on the
-	// breaker at all: the breaker guards the pool, which it doesn't use.
-	if !d.permitJobOffPool(prof, tier, changeRequested, cluster) && !d.probesChild(prof.Name, tier, hk.kind, env.CorrelationID) {
+	// task or a script child that runs in its own Job at a pool's tier
+	// doesn't wait on the breaker at all: the breaker guards the pool, which
+	// it doesn't use.
+	if !d.ownJobOffPool(prof, tier, changeRequested, cluster, childScript) && !d.probesChild(prof.Name, tier, hk.kind, env.CorrelationID) {
 		if wait, _ := d.breakers.wait(prof.Name, tier, now, func() bool { return d.probing(prof.Name, tier) },
 			func() bool { return d.olderWaiting(hk, queued) }); wait {
 			return admitted{}, nil, errHeldBack
@@ -186,14 +197,6 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	trigger, err := capability.TriggerFromAuthority(env.Authority)
 	if err != nil {
 		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's trigger is not well-formed"}, nil
-	}
-	// So is the child script (#8282): a script child's one script, which the
-	// verifier permits only when it is the grant's own. It is never taken
-	// from anywhere else, and reaches the credential only when the verifier
-	// says it compared it.
-	childScript, err := capability.ChildScriptFromAuthority(env.Authority)
-	if err != nil {
-		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's child script is not well-formed"}, nil
 	}
 	// So are the run claims (#4685, Track 7): each must equal the grant's,
 	// and only the ones the verifier says it compared reach the credential.

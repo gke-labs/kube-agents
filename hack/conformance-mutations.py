@@ -3310,6 +3310,24 @@ Mutation(
         "authority block names none",
     ),
     Mutation(
+        "A3-child-script-cache-skips-the-flag",
+        "a2a/dispatch/admission.go",
+        ("\t\treturn d.withChildScript(adm, childScript, p.answer)\n",
+         "\t\tadm.childScript = childScript\n\t\treturn adm, nil, nil\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a cached permit hand on the child script without the "
+        "verifier's flag, so a retry runs a script the verifier never compared",
+    ),
+    Mutation(
+        "A3-child-script-minted-from-the-confirm",
+        "a2a/dispatch/dispatcher.go",
+        ("\t\t\t\tproxy.ChildScript = h.childScript\n",
+         "\t\t\t\tproxy.ChildScript = h.childScript\n\t\t\t\tif h.script != nil {\n\t\t\t\t\tproxy.ChildScript = h.script.Name\n\t\t\t\t}\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "put the confirm's script on the credential in place of the admitted "
+        "child script, so the credential no longer checks the confirm",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",

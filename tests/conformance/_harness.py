@@ -465,7 +465,14 @@ SOURCES: dict[str, Source] = {
     # submission: the backstop to isTurnRoot.
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
-        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild"),
+        ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate

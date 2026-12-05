@@ -190,7 +190,7 @@ func TestAChildScriptIsTheGrantsOrRefused(t *testing.T) {
 
 // End to end: a script child's credential-proxy token carries the child
 // script, its confirm carries the profile's entry, and it runs on its own
-// Job, never a pool pod; an ordinary read child's token carries none.
+// Job, never a pool pod.
 func TestAScriptChildsProxyTokenCarriesItsScriptOnAJob(t *testing.T) {
 	b := newBus(t, "tse-0", "job-task-1")
 	b.ensure("tse", 2, 0, "read")
@@ -224,5 +224,65 @@ func TestAScriptChildsProxyTokenCarriesItsScriptOnAJob(t *testing.T) {
 	}
 	if got := confirms[0].Script; got == nil || *got != stallWatch {
 		t.Errorf("confirm script %+v; want the profile's entry", got)
+	}
+}
+
+// A script child's own Job stays clear of the read pool's breaker, as a
+// permit task's does: an open breaker doesn't hold it back, and its finish
+// leaves the breaker open, so a pool task still waits.
+func TestAScriptChildRunsPastAnOpenPoolBreakerAndLeavesItOpen(t *testing.T) {
+	b := newBus(t, "tse-0", "job-task-1")
+	b.ensure("tse", 2, 0, "read")
+	pool := b.worker("tse", "read", "tse-0", answerAccept, time.Second)
+	b.worker("tse", "read", "job-task-1", answerAccept, time.Second)
+	ti := readPermitInstall(2, "tse-0")
+	ti.update(func(c *lib.DispatchConfig) {
+		c.BreakerThreshold, c.BreakerCooldownSeconds = 1, 600
+		c.Profiles[0].Scripts = []lib.DispatchScript{stallWatch}
+	})
+	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
+	ti.pool.Set("tse", "read", "tse-0", "job-task-1")
+	ti.pool.SetUID("tse", "read", "job-task-1", "uid-1")
+	kp, _ := signingKey(t)
+	var d *Dispatcher
+	b.runKeyedWith(ti, kp, 0, &fakeVerifier{grantScript: map[string]string{"cap-ok": "stall-watch"}}, func(dd *Dispatcher) { d = dd; d.UseJobs(newFakeJobs(0)) })
+	d.breakers.expired(d.src.Config(), "tse", "read", time.Now())
+
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", "read", lib.SubmitKindChild, "task-1"),
+		childScriptEnv(t, "cap-ok", `"stall-watch"`, clusterParams)); err != nil {
+		t.Fatal(err)
+	}
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+		t.Fatalf("script child under an open pool breaker: terminal %+v, want completed", ts)
+	}
+	if got := d.Health().OpenBreakers; len(got) != 1 || got[0] != "tse/read" {
+		t.Errorf("open breakers after the script child = %v, want tse/read still open", got)
+	}
+	if pool.offerCount() != 0 {
+		t.Errorf("the pool pod was offered %d task(s) under the open breaker", pool.offerCount())
+	}
+}
+
+// The mint puts a child script only on a task that runs on a Job of its
+// own: a script child that reached a pool pod anyway (admission puts it on
+// a Job) gets a proxy token with none, so the worker runs no script for it.
+func TestNoChildScriptIsMintedForAPoolPod(t *testing.T) {
+	b := newBus(t, "tse-0")
+	ti := oneProfile("tse", 2, "tse-0")
+	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
+	kp, pub := signingKey(t)
+	d, _, _ := b.runKeyed(ti, kp, 0)
+	h := &holding{profile: "tse", tier: "read", kind: lib.SubmitKindChild, taskID: "task-1", childScript: "stall-watch",
+		cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}
+	for _, onJob := range []bool{false, true} {
+		h.onJob = onJob
+		_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy).ChildScript
+		if want := map[bool]string{false: "", true: "stall-watch"}[onJob]; got != want {
+			t.Errorf("onJob=%v: child script %q, want %q", onJob, got, want)
+		}
 	}
 }

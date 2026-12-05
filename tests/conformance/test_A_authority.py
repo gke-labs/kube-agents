@@ -814,6 +814,22 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
             self._code(source, "withChildScript"),
             "a script child whose claim the verifier didn't compare is no longer refused",
         )
+        self.assertEqual(
+            len(re.findall(r"return d\.withChildScript\(adm, childScript, (?:p\.answer|answer)\)", admit)), 2,
+            "a permitted admission, fresh or from the cache, no longer finishes through "
+            "withChildScript, so one path can hand on a child script the verifier didn't compare",
+        )
+        dispatcher = self._without_comments(h.text("a2a_dispatch_dispatcher"))
+        self.assertEqual(
+            [
+                line.strip() for line in dispatcher.splitlines()
+                if re.match(r"\s*[\w.,\s]*\.(?:ChildScript|childScript)\b[\w.,\s]*=(?!=)", line)
+            ],
+            ["h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript",
+             "proxy.ChildScript = h.childScript"],
+            "the dispatcher sets a task's child script, or a credential's, from something other "
+            "than the admitted one",
+        )
 
     def test_A3_only_a_turn_root_carries_the_interactive_claim(self) -> None:
         source = h.text("a2a_run_claims")

@@ -30,8 +30,9 @@ import (
 //
 //   - it is in Job mode (one-shot), so the pod serves this task alone;
 //   - its task credential verifies against the install's task-signing keys,
-//     names this task and this pod, and carries a trigger whose script is the
-//     confirm's (so neither the confirm nor the credential alone decides);
+//     names this task and this pod, and names the confirm's script: its
+//     trigger's, or with no trigger its child script (#8282), so neither the
+//     confirm nor the credential alone decides;
 //   - the path resolves to a regular file under the script root, owned by
 //     root and writable by no one else, neither setuid nor setgid, in
 //     directories that are the same on both the named path and the resolved
