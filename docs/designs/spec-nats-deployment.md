@@ -34,6 +34,25 @@ routes Service on 6222, authenticated to each other by mutual TLS under the bus 
 a hostname topology spread keep one drain to one server, and a lame-duck `preStop` moves
 clients off a stopping server rather than dropping them.
 
+**Amended 12/03 (#8031):** the operator doesn't move the bus to an older NATS server than it has
+run. A newer server can change the stream store, and an older one isn't promised to read it.
+Before the operator applies a bus StatefulSet whose server image is newer than any it has
+rendered, it records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version`
+annotation on the PlatformAgent; with no record, the version the StatefulSet runs counts as one.
+It never applies an older image than the record, nor one whose tag doesn't start with a full
+server version. It keeps the image the StatefulSet already runs when that is the operator's own
+image repository at or above the record, and otherwise doesn't apply the StatefulSet; either way
+it sets `A2ABusImageHeld`, with a Warning event. An unreadable annotation is treated the same,
+and doesn't stop the rest of the A2A reconcile. The record holds only a version, never an image:
+the annotation is anyone's to write who can edit the PlatformAgent, so it can hold the bus but
+not choose what runs in it.
+
+This makes an operator rollback to this release or a later one safe once the bus has moved: the
+older operator leaves the newer server running. A rollback to an earlier release doesn't read
+the record. The guard sees the bus only through its record and its StatefulSet: a store left on
+a retained volume after both are deleted isn't protected. A later operator that steps the bus
+through several versions keeps the same record. Removing the annotation clears the guard.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -69,8 +88,9 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after, raises it to
-  three replicas, and waits (up to 5 minutes for all streams) until every replica is
+  stream, checked against the operator's policy for it before and after (a failed attempt is
+  retried only after the server's cleanup of it has had time to run, and every restored stream
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
   current and every restored durable consumer answers from its leader. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
@@ -373,8 +393,9 @@ Eight KV buckets ride the same JetStream deployment:
   The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
   as routine (a finished task, a door task, an ended session, a released warm pod), so
   every delete leaves a delete marker that stays until something purges it. With
-  `discard: new` a bucket full of markers refuses every write, and the bus's nats 2.10 has
-  no marker TTL. What keeps it bounded is an hourly Job the operator creates for itself
+  `discard: new` a bucket full of markers refuses every write. The bus's nats 2.11 has a
+  marker TTL, but turning it on can't be undone on a stream, so it stays off until no
+  release that might roll back runs 2.10 (#8031). What keeps it bounded is an hourly Job the operator creates for itself
   (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
   migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
   last message, headers only, and purges each marker older than 30 minutes up to the
@@ -1378,7 +1399,8 @@ synced, which can be the old one, so it confirms only when a load time later tha
 arrives, or when it started more than the kubelet's sync window (90 seconds: the sync period
 plus the Secret cache's lag) after the write. A new pod confirms when the API server created
 it after the write, by the operator's own managedFields entry on the live Secret (another manager's later edit doesn't move it). A change to the bus's TLS Secret while a reload is pending (a renewed certificate, which the reloader also acts on) folds every server, so the move that follows re-arms the wait. A reload sent by hand can't be told apart, and is left to whoever sends it. nats-server 2.10 serves no
-config digest to compare instead. A server it can't read, or can't show holds the newest
+config digest to compare instead; 2.11 does, but a rollback can still bring 2.10 back, so the check
+stays on load times until no supported rollback reaches 2.10. A server it can't read, or can't show holds the newest
 write, hasn't loaded the config: the reload stays pending, and so does the profile hold
 below, until every server is confirmed. A pod at an ordinal past what the StatefulSet asks
 for (a scale-down under way), or under a server's name but not the StatefulSet's (a Warning

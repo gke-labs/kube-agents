@@ -769,7 +769,9 @@ type a2aBusVarz struct {
 // server_name (nats.conf sets it to $POD_NAME) isn't the pod's, an address
 // reused by another pod, say, is no answer. Times are compared as the server
 // reports them, or against the API server's clock where a2aBusServerConfirms
-// says so. nats-server 2.10 serves no config digest to compare instead.
+// says so. nats-server 2.10 serves no config digest to compare instead; 2.11
+// does, but a rollback can still bring 2.10 back, so the check stays on load
+// times until no supported rollback reaches 2.10.
 func (r *PlatformAgentReconciler) a2aBusVarz(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
 	var varz a2aBusVarz
 	switch {

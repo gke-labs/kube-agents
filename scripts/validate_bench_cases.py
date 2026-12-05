@@ -310,6 +310,14 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
+    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
+    # and `unattended` on the cluster profile's card, which no shared CI lane
+    # sets; its red and green runs come from held twin pull requests that set
+    # them. This entry goes when a nightly lane enables the three (#7832).
+    "fleet-audit-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -457,13 +465,6 @@ FIXTURE_NOT_READY = {
     "networking-orphaned-cluster-firewall-rule": (
         "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed-partial across
-    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed-partial": (
-        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
-        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
     # the DENY's destination range taken from the world-open VM's address (#7678).
@@ -722,6 +723,13 @@ FIXTURE_NOT_READY = {
         "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
         "short-lived reservation, as the case header says"
     ),
+    # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
+    "stockout-shared-reservation-owner-reference": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "
@@ -897,7 +905,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
-    "reply_chat": ("headline", "next_step", "min_choices", "max_option_words"),
+    "reply_chat": ("headline", "next_step", "min_choices", "max_option_words", "any_of_patterns", "forbidden_patterns"),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
@@ -1666,6 +1674,76 @@ def _delegating_profile(name: str, spec: dict[str, Any], problems: list[str]) ->
         )
 
 
+# The door-ask directive's parser (#2478), loaded by path like profile_hook's, so a
+# case's directive is held to the shape the harness reads.
+DOOR_DIRECTIVE_FILE = REPO_ROOT / "bench" / "kube_agents_bench" / "door_directive.py"
+DOOR_DIRECTIVE_MODULE_NAME = "bench_door_directive"
+# The check types that read the trajectory's tool calls
+# (cases.TRANSPORT_BLIND_CHECK_TYPES). Duplicated rather than imported, since
+# cases.py needs the bench package; bench/tests/test_a2a_door_ask.py asserts they
+# agree.
+DOOR_ASK_TRACE_CHECK_TYPES = frozenset(
+    {"tool_called", "worker_commands", "worker_agents", "worker_budget", "report_times_in_window"}
+)
+
+
+def door_directive_reader() -> Any:
+    """door_directive, loaded once. Registered in sys.modules before it runs:
+    its dataclass looks its own module up there."""
+    if DOOR_DIRECTIVE_MODULE_NAME in sys.modules:
+        return sys.modules[DOOR_DIRECTIVE_MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(DOOR_DIRECTIVE_MODULE_NAME, DOOR_DIRECTIVE_FILE)
+    if spec is None or spec.loader is None:
+        raise CaseError(f"{DOOR_DIRECTIVE_FILE}: could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[DOOR_DIRECTIVE_MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _door_ask_directive(spec: dict[str, Any], problems: list[str]) -> None:
+    """A prompt that opens with [bench:a2a-door ...] parses as the harness reads
+    it (door_directive): a malformed one errors every run, after the lease, which
+    a lint catches far cheaper. The directive must open the prompt, or it
+    reaches the agent as text. And a door ask's trajectory carries no tool
+    calls: the A2A door shows a task's posts and result, not its trace, so the
+    harness writes only its own entries (the send, the task's end, and the
+    status entry the scorer reads the run off). A trace check on one would pass
+    a safeguard vacuously or fail a positive one falsely, so the lint refuses
+    any."""
+    prompt = spec.get("prompt")
+    door = door_directive_reader()
+    if not isinstance(prompt, str) or door.DIRECTIVE not in prompt:
+        return
+    if not door.is_door_ask(prompt):
+        problems.append(f"prompt: {door.DIRECTIVE} ...] must open the prompt, or it reaches the agent as text")
+        return
+    try:
+        door.parse(prompt)
+    except ValueError as exc:
+        problems.append(f"prompt: {exc}")
+    used: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            if isinstance(node.get("type"), str):
+                used.add(node["type"])
+            for key in CHECK_CHILD_KEYS:
+                walk(node.get(key))
+
+    for entry in spec.get("verification_spec") or []:
+        if isinstance(entry, dict):
+            walk(entry.get("check"))
+    for found in sorted(used & DOOR_ASK_TRACE_CHECK_TYPES):
+        problems.append(
+            f"verification_spec: a {found} check on a door ask ({door.DIRECTIVE} ...]) reads tool calls "
+            "its trajectory never carries; grade it with delegated_to, the answer, or the cluster"
+        )
+
+
 def _profile_directive(spec: dict[str, Any], problems: list[str]) -> None:
     """A prompt that opens with [bench:profile ...] parses as the harness reads
     it (profile_hook). A malformed one errors every run before the agent sees
@@ -2181,6 +2259,7 @@ def validate_case(
         return [f"{path}: does not parse to a mapping"]
     _fleet_prompt_placeholders(spec, problems, name in FIXTURE_NOT_READY)
     _profile_directive(spec, problems)
+    _door_ask_directive(spec, problems)
     _delegating_profile(name, spec, problems)
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:

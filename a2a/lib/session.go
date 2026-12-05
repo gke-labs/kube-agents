@@ -208,9 +208,9 @@ func SessionConsumerName(session, role string) string {
 // two ends share this number.
 const ProfileWorkerStatusPort = 8080
 
-// The session pod's shipped Claude Code home: the persona file and the
-// skills directory cmd/session-persona writes at image build, beside the
-// state the harness keeps in the same directory.
+// The older Claude Code session home's names: its persona file and skills
+// directory. Nothing builds that home now (cmd/session-persona writes the
+// core-agent tree); these go with the dormant Claude Code code (#7795).
 const (
 	SessionHomePersonaFile = "CLAUDE.md"
 	SessionHomeSkillsDir   = "skills"

@@ -386,8 +386,8 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
-#     deploy's inputs are explicit) and the Hermes bridge sidecar image, FROM
-#     the platform-agent image of the same build; on the release-candidate
+#     deploy's inputs are explicit) and the Hermes bridge sidecar image, the
+#     bridge binary on the distroless base; on the release-candidate
 #     path it builds nothing and names the candidate's published images of
 #     the same six instead;
 #   - step 5 passes those references to the operator through the chart's
@@ -633,8 +633,8 @@ readonly BRIDGE_TEMPLATE_READ_ATTEMPTS=3
 # unset the rendered bridge carries no BRIDGE_EXECUTOR, and the bridge picks
 # api when BRIDGE_EXECUTOR is unset and the API_SERVER_KEY the operator sets on
 # it is present (bridgeExecutor in a2a/cmd/hermes-bridge/main.go).
-# A bridge without the key falls back to cli with a warning, so the start-line
-# wait below requires this executor rather than trusting the default. Under api
+# api is the one executor the bridge runs (without the key it refuses to
+# start), and the start-line wait below still requires it by name. Under api
 # a task is a turn in the pod's Hermes API server, whose profile is the chat
 # path's own (docs/designs/eval-next-transport.md, "What the lane grades").
 readonly BRIDGE_EXECUTOR_EXPECTED="api"
@@ -692,8 +692,9 @@ readonly FRONT_DOOR_SESSION_HEADROOM=2
 # inject transport ends as infrastructure.
 readonly BRIDGE_CONSUMING_LOG_MSG='"msg":"hermes bridge consuming"'
 readonly BRIDGE_CONSUMING_LOG_PROFILE='"profile":"platform"'
-# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge that
-# fell back to cli logs the same line with "executor":"cli" and fails the wait.
+# The executor field of that line, for BRIDGE_EXECUTOR_EXPECTED; a bridge
+# without its key or told another executor exits at start, logs no such line,
+# and fails the wait.
 readonly BRIDGE_CONSUMING_LOG_EXECUTOR='"executor":"api"'
 readonly MODE_NEXT_BRIDGE_LOG_ATTEMPTS=60
 # The provisioning Job depends on NATS and on the callout. The operator now
@@ -2195,10 +2196,10 @@ if [ -n "${RC_COMMIT_SHA:-}" ]; then
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
-  # One build, not four. The two agent images share the agent-base chain, so
-  # building them as consecutive steps on one worker lets the second reuse the
-  # first's layers instead of rebuilding that chain on a cold daemon; the sandbox
-  # and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
+  # One build, not four. The platform and credential-proxy images share the
+  # Dockerfile's builder stages, so building them as consecutive steps on one
+  # worker lets the second reuse those instead of rebuilding them on a cold
+  # daemon; the sandbox and operator builds run alongside them. See the header of cloudbuild-ci.yaml,
   # and #635.
   # Set REQUIRE_CACHE=true in the job environment to fail the build on a cache
   # miss instead of cold-building. Default false so a broken cache source cannot
@@ -3522,8 +3523,8 @@ for _ in $(seq 1 "${MODE_NEXT_BRIDGE_LOG_ATTEMPTS}"); do
 done
 if [ -z "${BRIDGE_CONSUMING}" ]; then
   echo "ERROR: the ${BRIDGE_SIDECAR_NAME} sidecar never logged ${BRIDGE_CONSUMING_LOG_MSG} with ${BRIDGE_CONSUMING_LOG_PROFILE} and ${BRIDGE_CONSUMING_LOG_EXECUTOR}"
-  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A consuming line with another executor means the"
-  echo "       bridge started without the agent container's API_SERVER_KEY, or the operator sets ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR}."
+  echo "       The lane runs the bridge's default executor, ${BRIDGE_EXECUTOR_EXPECTED}. A bridge that never logs the line may have refused to start:"
+  echo "       it needs the agent container's API_SERVER_KEY, and it refuses a BRIDGE_EXECUTOR other than ${BRIDGE_EXECUTOR_EXPECTED} (the operator's ${A2A_BRIDGE_EXECUTOR_OPERATOR_ENV_VAR})."
   echo "--- ${BRIDGE_SIDECAR_NAME} log ---"
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --tail="${MODE_NEXT_DIAG_LOG_LINES}" || true
   kubectl logs -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${BRIDGE_SIDECAR_NAME}" --previous --tail="${MODE_NEXT_DIAG_LOG_LINES}" 2>/dev/null || true

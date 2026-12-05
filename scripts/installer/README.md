@@ -869,5 +869,18 @@ is a hand-authored dotenv and a hand may well write `export`.
   **[print_instructions_slack.sh](print_instructions_slack.sh)**: post-install manual-step
   instructions, printed by `install.sh` after every apply that leaves the integration on,
   `--menu`'s Save & Apply included.
+- **[check_teams_endpoint.sh](check_teams_endpoint.sh)**: `check_teams_endpoint.sh <hostname>`,
+  run by hand from outside the cluster once the Microsoft Teams receiver has a public
+  address. It checks that the name resolves to a public address, that the certificate
+  chains to a root the machine trusts (a private or inspection CA in its store also passes)
+  and is more than 14 days from its end, and that the events route is answered by the
+  receiver itself. It prints a PASS, FAIL or SKIP line for each; a check that cannot run
+  because an earlier one failed prints SKIP. With a public DNS answer the other checks
+  connect to its first address, which the Certificate and Route lines name; with a proxy
+  variable set and used, the proxy picks the address. A name that resolves only to a
+  non-public address fails. It sources nothing, reads no install state and no credential,
+  and no front door runs it. The site's
+  [Teams page](../../docs/site/src/content/docs/install/teams-app.md#check-the-address)
+  describes its use.
 - **[../dev/dev_rebuild_agent.sh](../dev/dev_rebuild_agent.sh)**: fast local development utility
   that builds, pushes, and redeploys agent container images.
