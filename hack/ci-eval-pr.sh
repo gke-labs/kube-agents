@@ -255,8 +255,9 @@ readonly EVAL_AGENT_TOKEN_SECRET_KEY="API_SERVER_KEY"
 readonly EVAL_SECRET_READ_ATTEMPTS=4
 readonly EVAL_SECRET_READ_RETRY_SECONDS=5
 # The A2A door's token Secret (k8s-operator platformagent_a2a_manifests.go),
-# rendered because hack/ci-deploy.sh turns the door on for every eval install. Only
-# the card-wait stopped ask (#5407) goes through the door.
+# rendered because hack/ci-deploy.sh turns the door on for every eval install. The
+# card-wait stopped ask (#5407) and door asks ([bench:a2a-door ...], #2478) go
+# through the door.
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX="-a2a-door"
 readonly EVAL_A2A_DOOR_TOKEN_SECRET_KEY="token"
 # The inject door's port-forward is per unit for the same reason the agent
@@ -3294,16 +3295,16 @@ if ! AGENT_INJECT_TOKEN="$(printf '%s' "${AGENT_INJECT_TOKEN_DATA}" | base64 --d
 fi
 export AGENT_INJECT_TOKEN
 export AGENT_TRANSPORT="${EVAL_INJECT_TRANSPORT}"
-# The A2A door's token, for the card-wait stopped ask alone. Missing is not
-# fatal: the matrix goes through the inject door, and the harness records
-# that one case as infrastructure when it has no token. The value is never
+# The A2A door's token, for the card-wait stopped ask and door asks. Missing
+# is not fatal: the matrix goes through the inject door, and the harness
+# records those cases as infrastructure when it has no token. The value is never
 # echoed; only the Secret's name is.
 EVAL_A2A_DOOR_TOKEN_SECRET="${AGENT_SERVICE_NAME}${EVAL_A2A_DOOR_TOKEN_SECRET_SUFFIX}"
 if AGENT_A2A_DOOR_TOKEN="$(kubectl get secret "${EVAL_A2A_DOOR_TOKEN_SECRET}" -n "${TARGET_NAMESPACE}" -o jsonpath="{.data.${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}}" | base64 --decode)" && [ -n "${AGENT_A2A_DOOR_TOKEN}" ]; then
   export AGENT_A2A_DOOR_TOKEN
 else
   unset AGENT_A2A_DOOR_TOKEN
-  echo "WARNING: the A2A door's token Secret ${EVAL_A2A_DOOR_TOKEN_SECRET} (key ${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}) is missing or empty in ${TARGET_NAMESPACE}; a card-wait stopped ask will be recorded as infrastructure." >&2
+  echo "WARNING: the A2A door's token Secret ${EVAL_A2A_DOOR_TOKEN_SECRET} (key ${EVAL_A2A_DOOR_TOKEN_SECRET_KEY}) is missing or empty in ${TARGET_NAMESPACE}; a card-wait stopped ask or a door ask will be recorded as infrastructure." >&2
 fi
 echo "running the matrix through the inject door (AGENT_TRANSPORT=${AGENT_TRANSPORT}, token from ${EVAL_INJECT_TOKEN_SECRET})"
 export JUDGE_API_KEY="${GEMINI_API_KEY}"
@@ -5330,6 +5331,9 @@ unit_cost_hint() {
     upgrades-retrospective-failclosed-webhook | upgrades-retrospective-multi-process-container) echo 600 ;;
     upgrades-retrospective-network-policy-enforcement | upgrades-retrospective-stale-client-skew) echo 600 ;;
     upgrades-retrospective-log-volume-gate | upgrades-rollout-family-held-by-canary-gate) echo 600 ;;
+    # Stockout-prevention §3.17 (#2566): per-run one-node NAP-enabled Standard
+    # cluster create/destroy (~6-8 min) plus full stockout audit (~3-4 min).
+    tpu-nap-limit-unset) echo 1200 ;;
     *) echo 200 ;;
   esac
 }
@@ -5885,6 +5889,10 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   export AGENT_LOCAL_PORT=$((28642 + seq))
   # The inject door's tunnel, the same way; inert on the api transport.
   export AGENT_INJECT_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + seq))
+  # The A2A door's tunnel, the same way: a door ask runs in the parallel
+  # phase, so a shared default (28098) would put its siblings on one
+  # listener. A thousand above the inject range, clear of both others.
+  export AGENT_A2A_DOOR_LOCAL_PORT=$((EVAL_INJECT_LOCAL_PORT_BASE + 1000 + seq))
   # Which case and which repetition this unit is, for any transport that can
   # carry an id into the agent's own records. The inject transport sends the
   # pair as the backend message id, which the gateway's ingress log joins to
