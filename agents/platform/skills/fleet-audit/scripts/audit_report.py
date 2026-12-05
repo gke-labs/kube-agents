@@ -3699,17 +3699,70 @@ _URL_CREDENTIAL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]
 # OpenAI or Anthropic key, an NVIDIA NGC key. Their lengths are set well above
 # the real minimum so that a Kubernetes object named `sk-something` has to be
 # implausibly long before it is mistaken for a key.
-_TOKEN_SHAPE_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9]{16,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|ya29\.[A-Za-z0-9._\-]{20,}"
-    r"|AIza[A-Za-z0-9_\-]{30,}"
-    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
-    r"|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
-    r"|hf_[A-Za-z0-9]{20,}"
-    r"|sk-[A-Za-z0-9_\-]{32,}"
-    r"|nvapi-[A-Za-z0-9_\-]{32,})"
+_TOKEN_SHAPES = (
+    r"gh[pousr]_[A-Za-z0-9]{16,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"ya29\.[A-Za-z0-9._\-]{20,}",
+    r"AIza[A-Za-z0-9_\-]{30,}",
+    r"xox[baprs]-[A-Za-z0-9\-]{10,}",
+    r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",
+    r"hf_[A-Za-z0-9]{20,}",
+    r"sk-[A-Za-z0-9_\-]{32,}",
+    r"nvapi-[A-Za-z0-9_\-]{32,}",
 )
+_TOKEN_SHAPE_RE = re.compile("(?:" + "|".join(_TOKEN_SHAPES) + ")")
+# The JWT shape is searched apart from the rest (`_redact_token_shapes`), in
+# time linear in the text (#8324). No other shape starts with `e`, so at any
+# position at most one of the two can match, and taking the leftmost of the
+# two is what the alternation's `sub` takes.
+_JWT_SHAPE_RE = re.compile(next(shape for shape in _TOKEN_SHAPES if shape.startswith("eyJ")))
+_OTHER_TOKEN_SHAPE_RE = re.compile("(?:" + "|".join(shape for shape in _TOKEN_SHAPES if not shape.startswith("eyJ")) + ")")
+# A JWT's first segment as _JWT_SHAPE_RE reads it, up to its first `.` or
+# other character outside the segment's alphabet.
+_JWT_FIRST_SEGMENT_RE = re.compile(r"eyJ[A-Za-z0-9_\-]*")
+
+
+def _search_jwt(text: str, pos: int) -> re.Match[str] | None:
+    """`_JWT_SHAPE_RE.search(text, pos)`, in time linear in the text.
+
+    The compiled search tries every `eyJ` in turn, and each try reads the rest
+    of its run before it fails, so a long run of `eyJ-eyJ-...` with no `.` took
+    quadratic time. A start that fails skips the rest of its first segment:
+    every later `eyJ` in that segment reaches the same `.` with a shorter first
+    segment and the same segments after it, so it fails too.
+    """
+    at = text.find("eyJ", pos)
+    while at != -1:
+        match = _JWT_SHAPE_RE.match(text, at)
+        if match is not None:
+            return match
+        at = text.find("eyJ", _JWT_FIRST_SEGMENT_RE.match(text, at).end())
+    return None
+
+
+def _redact_token_shapes(text: str) -> str:
+    """`_TOKEN_SHAPE_RE.sub(REDACTED, text)`, with the JWT shape searched in linear time."""
+    pieces: list[str] = []
+    kept_from = 0
+    other = _OTHER_TOKEN_SHAPE_RE.search(text)
+    jwt = _search_jwt(text, 0)
+    while True:
+        if other is not None and other.start() < kept_from:
+            other = _OTHER_TOKEN_SHAPE_RE.search(text, kept_from)
+        if jwt is not None and jwt.start() < kept_from:
+            jwt = _search_jwt(text, kept_from)
+        found = [match for match in (other, jwt) if match is not None]
+        if not found:
+            break
+        match = min(found, key=lambda candidate: candidate.start())
+        pieces.append(text[kept_from : match.start()])
+        pieces.append(REDACTED)
+        kept_from = match.end()
+    if not pieces:
+        return text
+    pieces.append(text[kept_from:])
+    return "".join(pieces)
+
 
 # The body between a PEM header and its footer, header and footer preserved so
 # the reader can still see *what* was redacted. The leading indentation is
@@ -3910,7 +3963,7 @@ def redact_secrets(text: str | None) -> str:
     out = _SECRET_KEY_RE.sub(_blank_named_value, out)
     out = _BEARER_RE.sub(rf"\1 {REDACTED}", out)
     out = _URL_CREDENTIAL_RE.sub(rf"\1{REDACTED}\2", out)
-    return _TOKEN_SHAPE_RE.sub(REDACTED, out)
+    return _redact_token_shapes(out)
 
 
 def publishable_text(text: str | None) -> str:

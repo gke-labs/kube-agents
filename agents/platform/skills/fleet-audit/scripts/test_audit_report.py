@@ -42206,5 +42206,41 @@ class RecommenderCorroborationReportTest(unittest.TestCase):
         self.assertIn("| _…and 3 more_ |  |  |  |", body)
 
 
+
+class LinearJwtTokenShapeTest(unittest.TestCase):
+    """#8324: the token shapes are redacted in time linear in the text, as `_TOKEN_SHAPE_RE.sub` redacts them."""
+
+    LAYOUTS = (
+        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        # A shape that starts before a JWT and runs into it, and the other way.
+        "ya29.SYNTHETICaaaaaaaaaaaaeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "ya29.SYNTHETICaaaaaaaaaaaaeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q then eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwsk-SYNTHETICxNOTxAxKEYxABCDEFGHIJKLM",
+        "see xoxb-SYNTHETIC-NOT-A-TOKEN then eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q and hf_SYNTHETICnotatokenABCD",
+        "nothing to redact here",
+    )
+    # Near the credential broker's 4 MiB output cap.
+    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." * (300 * 1024), "sk-eyJ-" * (600 * 1024))
+
+    def test_redacts_what_the_alternation_redacts(self):
+        for text in self.LAYOUTS:
+            with self.subTest(text=text[:40]):
+                self.assertEqual(
+                    audit_report._TOKEN_SHAPE_RE.sub(audit_report.REDACTED, text),
+                    audit_report._redact_token_shapes(text),
+                )
+
+    def test_many_jwt_starts_are_read_in_linear_time(self):
+        for text in self.RUNS:
+            with self.subTest(text=text[:16]):
+                started = time.monotonic()
+                audit_report._redact_token_shapes(text)
+                # Well under a second on a laptop; the alternation's `sub` ran for minutes.
+                self.assertLess(time.monotonic() - started, 4.0)
+
+
 if __name__ == "__main__":
     unittest.main()

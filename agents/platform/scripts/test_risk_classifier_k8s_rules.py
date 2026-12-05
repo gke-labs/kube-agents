@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -45,6 +46,7 @@ from risk_classifier.k8s_rules import (
     evaluate_resource,
     is_cluster_scoped_kind,
 )
+from risk_classifier import k8s_rules  # noqa: E402
 from risk_classifier.parser import ParsedResource
 
 BASE_DEPLOY = """\
@@ -868,6 +870,42 @@ spec:
         r_ci_del = classify_changes([_del("clusters/dev/ci.yaml", ci)])
         self.assertEqual(r_ci_del.risk_level, RISK_CRITICAL)
         self.assertEqual(r_ci_del.disruptiveness, DISRUPT_DESTRUCTIVE)
+
+
+
+class LinearJwtRuleTests(unittest.TestCase):
+    """#8324: the JWT bearer token rule is searched in time linear in the text, with its pattern's matches."""
+
+    LAYOUTS = (
+        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "xeyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+        "eyJhbGciOiJIUzI1.notAJwtSegment.SflKxwRJSMeKKF2Q",
+        "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    )
+    # Near the credential broker's 4 MiB output cap.
+    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." * (300 * 1024), "xeyJ" * (1024 * 1024))
+
+    def rule(self):
+        return dict(k8s_rules._CREDENTIAL_VALUE_PATTERNS)["JWT bearer token"]
+
+    def test_finds_what_the_pattern_finds(self):
+        rule = self.rule()
+        for text in self.LAYOUTS:
+            with self.subTest(text=text[:40]):
+                plain, linear = rule.regex.search(text), rule.search(text)
+                self.assertEqual(plain and plain.span(), linear and linear.span())
+
+    def test_many_starts_are_read_in_linear_time(self):
+        rule = self.rule()
+        for text in self.RUNS:
+            with self.subTest(text=text[:16]):
+                started = time.monotonic()
+                rule.search(text)
+                # Well under a second on a laptop; the plain pattern ran for minutes.
+                self.assertLess(time.monotonic() - started, 4.0)
 
 
 if __name__ == "__main__":
