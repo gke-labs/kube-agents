@@ -149,14 +149,15 @@ func TestCredsKeysIncludeTheActivityKey(t *testing.T) {
 	t.Fatalf("a2aCredsKeys = %v, missing bridge-activity-key", a2aCredsKeys)
 }
 
-// The rendered bridge pinned to cli by the operator setting has no door for the
-// hook to post to, so no hook renders.
-func TestARenderedCliBridgeGetsNoHook(t *testing.T) {
-	t.Setenv(a2aBridgeExecutorOperatorEnvVar, "cli")
+// An operator still setting the retired cli executor renders the api bridge
+// (the setting is refused), so the bridge has its door and the hook renders.
+// It rendered none while the setting pinned a cli bridge, which had no door.
+func TestAnOperatorStillSettingCliGetsTheHook(t *testing.T) {
+	t.Setenv(a2aBridgeExecutorOperatorEnvVar, a2aBridgeExecutorRetiredCLI)
 	agent := &agentv1alpha1.PlatformAgent{Spec: agentv1alpha1.PlatformAgentSpec{Mode: ptr.To("next")}}
 	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
-	if a2aActivityHookWanted(agent) {
-		t.Error("a rendered bridge pinned to cli wanted the activity hook")
+	if !a2aActivityHookWanted(agent) {
+		t.Error("the operator's cli setting is refused and the bridge runs api, but the activity hook did not render")
 	}
 }
 

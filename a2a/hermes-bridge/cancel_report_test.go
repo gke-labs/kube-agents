@@ -58,7 +58,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, sessionID).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	var door atomic.Value
 	stub := newAPIStub(t, func(w http.ResponseWriter, r *http.Request, c apiCall) {
