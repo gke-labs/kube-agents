@@ -216,13 +216,13 @@ check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.teams-inbound DISTROLESS_IMAGE DISTROLESS_VERSION
-# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge) has only its
-# builder base to compare: its runtime base is the platform-agent image of the
-# same build, passed as a build arg with no default, so there is no runtime
-# pin in the Dockerfile. The image itself is a first-party inventory entry
-# (hermes-bridge), published by the release workflow beside the A2A images,
-# and the operator renders it under next (check 2 holds its compiled name).
+# The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge): the bridge binary
+# on the distroless base, like the a2a images above. The image itself is a
+# first-party inventory entry (hermes-bridge), published by the release
+# workflow beside the A2A images, and the operator renders it under next
+# (check 2 holds its compiled name).
 check_base_image golang a2a/Dockerfile.hermes-bridge GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.hermes-bridge DISTROLESS_IMAGE DISTROLESS_VERSION
 # The GHES proxy, an eval fixture (hack/ghes-proxy/README.md): built and
 # deployed by hand or by an eval lane, never by an install.
 check_base_image golang hack/ghes-proxy/Dockerfile GOLANG_IMAGE GOLANG_VERSION

@@ -70,11 +70,42 @@ type builtinSchedule struct {
 	Spec agentv1alpha1.AgentScheduleSpec
 }
 
-// builtinSchedules is the install's built-in table. No row ships yet: onboarding (#5623) and
-// the compliance-audit canary (#5620) each add theirs.
-//
-//	{Name: "compliance-audit-canary", Canary: true, Spec: ...}, // #5620, Track 4b PR 1
-func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }
+// The compliance-audit canary (#5620): the first built-in. It runs the compliance audit in
+// shadow on the fleet-audit profile, beside the Platform Agent's Hermes cron job of the same
+// audit, until a comparison of the two shows parity. As a canary it delivers locally (no chat
+// post) and carries dry_run=true. What keeps it shadow is enforcement: the parent task's
+// credential is a report-only one the broker takes on the audit-report routes alone, and
+// only for this schedule's own stream; its delegated children run at read with no permit; and
+// the gateway posts nothing to a trigger's conversation. The fleet-audit persona maps dry_run
+// to `audit_report.py start/finish --store-only`, which stores the report on that stream
+// (a persona image older than that mapping finishes `--dry-run` and stores nothing). It runs at the Hermes job's time (agents/platform/cron/jobs.json:
+// compliance-audit, "20 6 * * *") so the two runs see the same fleet.
+const (
+	complianceAuditCanaryName     = "compliance-audit" + builtinCanarySuffix
+	complianceAuditCanarySchedule = "20 6 * * *"
+	// fleetAuditProfileName is the chart's fleet-audit AgentProfile, rendered only under
+	// profiles.fleetAudit.enabled (charts/kube-agents/templates/profiles.yaml).
+	fleetAuditProfileName = "fleet-audit"
+	// complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
+	// cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
+	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
+)
+
+// builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
+func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+	return []builtinSchedule{{
+		Name:   complianceAuditCanaryName,
+		Canary: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              complianceAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                complianceAuditCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}}
+}
+
+func ptrInt64(v int64) *int64 { return &v }
 
 // The BuiltinSchedules condition's reasons.
 const (
@@ -278,7 +309,10 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 		return builtinSchedulesCondition(agent, nil, nil, nil, shipped), 0, nil
 	}
 	log := logf.FromContext(ctx)
-	rows := r.builtinScheduleRows(agent)
+	rows, err := r.installedProfileRows(ctx, agent, r.builtinScheduleRows(agent))
+	if err != nil {
+		return nil, 0, err
+	}
 	want := map[string]builtinSchedule{}
 	for _, row := range rows {
 		want[row.Name] = row
@@ -473,3 +507,43 @@ func setBuiltinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, want *meta
 
 // builtinSchedulesPendingRequeue is how soon the pass after a replaced schedule's deletion comes.
 const builtinSchedulesPendingRequeue = 5 * time.Second
+
+// installedProfileRows is rows less each row whose profile isn't installed in the agent's
+// namespace: a built-in renders only where the AgentProfile it runs on exists, so an install
+// that doesn't enable that profile (the fleet-audit profile is off by default) gets no schedule
+// at all, and one that turns the profile off has the schedule removed with it (a row that leaves
+// the table is deleted). A role that can't read AgentProfiles reads as none installed; any other
+// read error is an error, and nothing is written.
+func (r *PlatformAgentReconciler) installedProfileRows(ctx context.Context, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule) ([]builtinSchedule, error) {
+	if len(rows) == 0 || r.agentProfilesUnreadable {
+		// A role that can't read AgentProfiles: the controller skipped that watch, and a cached
+		// read would start an informer that never syncs and stall the reconcile. Nothing would
+		// run the schedule anyway, since no profile workers render either.
+		return nil, nil
+	}
+	var kept []builtinSchedule
+	present := map[string]bool{}
+	for _, row := range rows {
+		name := row.Spec.ProfileRef.Name
+		ok, seen := present[name]
+		if !seen {
+			var profile agentv1alpha1.AgentProfile
+			err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, &profile)
+			switch {
+			case err == nil:
+				ok = profile.DeletionTimestamp == nil
+			case apierrors.IsNotFound(err), apierrors.IsForbidden(err), meta.IsNoMatchError(err):
+				// Forbidden, or no AgentProfile CRD: no profile workers
+				// render either, so nothing would run the schedule.
+				ok = false
+			default:
+				return nil, fmt.Errorf("read AgentProfile %s for built-in schedule %s: %w", name, row.Name, err)
+			}
+			present[name] = ok
+		}
+		if ok {
+			kept = append(kept, row)
+		}
+	}
+	return kept, nil
+}

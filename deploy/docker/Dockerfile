@@ -49,7 +49,8 @@
 #     --build-arg HERMES_AGENT_TAG="$(sed -n 's/^HERMES_AGENT_TAG=//p' tags.env)" \
 #     --build-arg HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
 #     --build-arg ENVOY_IMAGE=registry.example.com/mirror/envoy \
-#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang .
+#     --build-arg GOLANG_IMAGE=registry.example.com/mirror/golang \
+#     --build-arg DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot .
 #
 # The defaults are the upstream references, so an ordinary build is unchanged.
 ARG HERMES_AGENT_TAG
@@ -64,6 +65,23 @@ ARG GOLANG_VERSION=1.27-alpine
 # stage declares. The value and what it is for are documented where the ENV is
 # set, at the end of the `platform` stage.
 ARG KUBE_AGENTS_VERSION=dev
+# The day of the Debian archive that hermes-cleaned upgrades the Hermes base
+# to, as snapshot.debian.org names it. A date, not "today", for two reasons: the
+# same Dockerfile gives the same packages in the base layer on every build, and
+# moving the date is the one edit that takes newer security fixes there, so a
+# cached build cannot hold an old upgrade without the file saying so. That is
+# a claim about the base layer only: the `apt-get install` steps in the later
+# stages read the live archive. Move the date forward to pick up a fix; the
+# stage's own comment says what to check when you do. The form is fixed
+# (YYYYMMDDTHHMMSSZ), and both stages that read it fail the build on any
+# other: hermes-pruned also reads it as the time it gives every file the
+# upgrade wrote.
+ARG DEBIAN_SNAPSHOT=20261204T180000Z
+# Where that day is read from: the root that holds the `debian` and
+# `debian-security` archives by day, over https with the CA bundle the Hermes
+# image ships. A build that cannot reach snapshot.debian.org passes a mirror
+# of it, as it does for the base images.
+ARG DEBIAN_SNAPSHOT_URL=https://snapshot.debian.org/archive
 FROM ${ENVOY_IMAGE}:${ENVOY_VERSION} AS envoy-bin
 
 # Every binary in the final image must match the architecture the image ships
@@ -122,8 +140,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves two packages out: GSAP and
-# python-telegram-bot (below). Hermes' dashboard workspace installs GSAP
+# files instead, because the copy leaves things out: two packages for their
+# licences, GSAP and python-telegram-bot (below), the Playwright Chromium and
+# root's npm cache, and it reads a tree that hermes-cleaned has upgraded and
+# stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
 # (/opt/hermes/node_modules/gsap), which is under Webflow's "no charge" licence
 # rather than an open-source one. Hermes' built dashboard does not contain it
 # and nothing imports it at run time, but an `rm` in a later layer of a shipped
@@ -151,8 +171,11 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # time, and BuildKit's resolv.conf and hosts mounts move /etc's, to the time of
 # the build. The copied layer, about a gigabyte, would then differ on every
 # uncached build, so each release would push it again and each node pull it
-# again. Under /out every entry keeps the time Hermes' build gave it, and the
-# layer changes only when the Hermes pin does.
+# again. Under /out every entry Hermes' build wrote keeps the time that build
+# gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
+# time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
+# names instead. The layer then changes only when the Hermes pin, that day or
+# the cleaning step does.
 #
 # The exclusion names the package, not the one path it sits at today: npm
 # decides where a workspace's dependency lands, so a Hermes bump can move it
@@ -168,18 +191,130 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # copy lands. File capabilities are the only extended
 # attribute carried; the pinned image has none, and copying every attribute
 # would also try to copy a builder's SELinux labels. The mount is on /mnt and
-# the `touch` puts /etc's time back so that this stage's own layer, which a
-# mode=max build cache stores, is the same on every build too (Docker 20.10
-# moves /etc's time once more after the step, so there it is not).
+# the last `touch` sets /etc's time to the same day so that this stage's own
+# layer, which a mode=max build cache stores, is the same on every build too
+# (Docker 20.10 moves /etc's time once more after the step, so there it is
+# not). hermes-cleaned's own layer is not: it holds the upgrade as the build
+# wrote it, and a mode=max cache stores a new copy of it per uncached build.
+#
+# hermes-cleaned comes first and is what the copy reads. The Hermes image is
+# built on a Debian point release that is months old when it is pinned (13.4
+# for v2026.9.14), so the stage upgrades every Debian package to the archive
+# of DEBIAN_SNAPSHOT. It does that here, not in agent-base, because agent-base
+# copies this tree in as its one base layer: a file an upgrade replaces in a
+# later layer stays in the layer under it, and here the old file is never in a
+# pushed image. The credential-proxy image is built on agent-base and gets the
+# same packages. The archive is the pinned snapshot only for this RUN; the
+# image keeps Hermes' own sources, so agent-base's later installs read the live
+# archive as before. Nothing is held and nothing is kept back: the two tests
+# after the upgrade fail the build if either changes. The second one simulates
+# a dist-upgrade, because `upgrade` installs no new package and so reports
+# nothing for an update it left out for needing one. The Python check is the
+# one thing an upgrade here can break without a later step seeing it at once:
+# the venv's interpreter is Debian's, and Hermes points it at its own SQLite
+# through ld.so.conf.d. When moving DEBIAN_SNAPSHOT, read the list of upgraded
+# packages in the build log. The logs and caches the upgrade writes are
+# removed so that they do not reach the copy.
+#
+# The same RUN first purges what Hermes installs and nothing here runs, from
+# dpkg's own state and before the archive is read, so the upgrade fetches
+# nothing for a package that is about to go and the two tests cover only what
+# ships. ffmpeg is
+# for voice: text-to-speech delivery, transcription of an inbound voice note,
+# and the Discord, Telegram, Signal, WhatsApp, Matrix, Feishu and QQ adapters.
+# Every profile disables the tts toolset, no install configures those
+# adapters, and each caller looks for the binary first and goes without it.
+# The compiler set (gcc, g++, make, cmake, the Python, libffi and libolm
+# headers) is there to build a wheel that has no binary for the platform.
+# Every wheel this file installs has one, and the purge is before those
+# installs, so a package that starts to need a compiler fails the build here
+# instead of at run time; at run time Hermes installs nothing, since the image
+# sets HERMES_DISABLE_LAZY_INSTALLS and the operator pins
+# security.allow_lazy_installs to false, and the model's shell is the sandbox
+# image, not this one. The purge takes their dependencies with it, the kernel
+# headers (linux-libc-dev) among them, which carry most of the image's known
+# vulnerabilities and are read only by a compiler. libolm3 stays, marked
+# manual, because the venv's python-olm loads it.
+#
+# The second purge is the browser. Hermes' image runs `playwright install
+# --with-deps chromium --only-shell`: a headless Chromium under
+# /opt/hermes/.playwright, the fonts, X11, Mesa and NSS packages it loads, and
+# the Playwright package itself in root's npx cache. Every profile disables
+# the browser toolset. The image has never held the driver either: Hermes
+# starts a browser through the agent-browser or browser-use CLI and fetches
+# that at run time. So the packages go here and the copy below leaves the
+# browser and that npx cache out. Without a Chromium on disk, Hermes'
+# check_browser_requirements is false and the browser tools are not offered
+# to the model, so a profile that enables the toolset gets no browser tools,
+# not a failing one; an install that wants a browser builds an image with one.
+# PLAYWRIGHT_BROWSERS_PATH stays set in agent-base because that stage's check
+# holds its environment to Hermes'. docker-cli goes with the same purge: it is
+# for Hermes' Docker terminal backend, the operator pins the backend to the
+# ssh sandbox, and the pod has no Docker socket. The loops fail the build if
+# a named package survives, if one of the programs is still on PATH however it
+# was installed (a later Hermes may ship one outside dpkg), or if the purge
+# takes a package the image needs, and the ldd pass fails it if a library the
+# venv, node or uv loads went with them. The last RUN of `platform` and of
+# `credential-proxy` looks for the programs and the browser directory again,
+# since a later `apt-get install` in those stages could bring one back.
+FROM hermes-upstream AS hermes-cleaned
+ARG DEBIAN_SNAPSHOT
+ARG DEBIAN_SNAPSHOT_URL
+RUN set -eu; \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' || { echo "DEBIAN_SNAPSHOT is not YYYYMMDDTHHMMSSZ: '${DEBIAN_SNAPSHOT}'" >&2; exit 1; }; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt_config=/tmp/apt-snapshot.conf; \
+    printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
+    printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
+    apt-mark manual libolm3 >/dev/null; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
+      fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
+      libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
+      libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2; \
+    export APT_CONFIG="${apt_config}"; \
+    apt-get update; \
+    apt-get upgrade -y --no-install-recommends; \
+    test -z "$(apt-mark showhold)"; \
+    simulated="$(apt-get -s dist-upgrade)"; \
+    if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
+        echo "still installed after the purge: ${package}" >&2; exit 1; \
+      fi; \
+    done; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then \
+        echo "still on PATH after the purge: ${program}" >&2; exit 1; \
+      fi; \
+    done; \
+    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+      dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
+        || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
+    done; \
+    unresolved="$(find /opt/hermes/.venv /usr/local/bin /usr/local/lib -maxdepth 8 -type f \( -name '*.so' -o -name '*.so.*' -o -name node -o -name uv -o -name uvx \) -not -path '*/node_modules/*' -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)"; \
+    test -z "${unresolved}" || { echo "a shared library is missing after the purge: ${unresolved}" >&2; exit 1; }; \
+    node --version >/dev/null; \
+    /opt/hermes/.venv/bin/python3 -c "import ssl, sqlite3, ctypes, lzma, zlib, hashlib, olm; assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version"; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
+
 FROM hermes-upstream AS hermes-pruned
-RUN --mount=type=bind,from=hermes-upstream,source=/,target=/mnt \
+ARG DEBIAN_SNAPSHOT
+RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
+    echo "${DEBIAN_SNAPSHOT}" | grep -Eq '^[0-9]{8}T[0-9]{6}Z$' && \
+    snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
+    date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
-    touch -r /mnt/etc /etc
+    test ! -e /out/opt/hermes/.playwright && \
+    test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
+    find /out -newermt "${snapshot_time}" -exec touch -h -d "${snapshot_time}" {} + && \
+    test -z "$(find /out -newermt "${snapshot_time}" -print -quit)" && \
+    touch -d "${snapshot_time}" /etc
 
 # A copy of files does not carry the image config, so agent-base re-declares
 # what Hermes' sets. This stage records what the pinned image really has, read
@@ -220,7 +355,11 @@ RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/
     test -z "$(find / -xdev \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort | diff /mnt/env - && \
-    pwd | diff /mnt/workdir -
+    pwd | diff /mnt/workdir - && \
+    test ! -e "${PLAYWRIGHT_BROWSERS_PATH}" && \
+    scratch="$(mktemp -d)" && \
+    HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "from tools import browser_tool_install as b; assert b._chromium_installed() is False, 'a Chromium is on disk'; assert b.check_browser_requirements() is False, 'Hermes would offer the browser tools'" && \
+    rm -rf "${scratch}"
 
 # Licensing: configuring Telegram does not fetch python-telegram-bot. The copy
 # above leaves the package out, but Hermes keeps an allowlist of packages it
@@ -294,28 +433,7 @@ RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'"
 
-# Google Chat: two fixes upstream has not made as of v2026.9.14. (1) cards.format_message (moved out of
-# adapter.py upstream) restores placeholders in insertion order, so a header/bold/link wrapping inline
-# code leaks its \x00GCn\x00 key; reversing the restore fixes nesting (kube-agents #277). (2) The standalone
-# REST send (_standalone_send, used by send_message from cron) posts thread.name without messageReplyOption,
-# which the Chat API ignores by default -- upstream's _create_kwargs docstring says so, SDK path only. With
-# GOOGLE_CHAT_RELAY_URL set, google_chat_relay_patch replaces that sender and sets the option itself, so this
-# edit matters only on an install that sends with its own credential.
-# Both edits are exact-count guarded (c.count(t) == 1) until they become an applier + verifier.
-RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/plugins/platforms/google_chat/cards.py'); c = p.read_text(); t = 'for key, value in placeholders.items():'; r = 'for key, value in reversed(list(placeholders.items())):'; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/plugins/platforms/google_chat/adapter.py'); c = p.read_text(); t = 'f\"https://chat.googleapis.com/v1/{chat_id}/messages\", json=_thread_body(message, thread_id),'; r = 'f\"https://chat.googleapis.com/v1/{chat_id}/messages\" + (\"?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD\" if thread_id else \"\"), json=_thread_body(message, thread_id),'; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    grep -q "reversed(list(placeholders.items()))" /opt/hermes/plugins/platforms/google_chat/cards.py && \
-    grep -qF '"?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD" if thread_id' /opt/hermes/plugins/platforms/google_chat/adapter.py
-
-# Hotfix: explicit google_chat space/thread targets in send_message. Upstream moved _parse_target_ref to
-# tools/send_message_targets.py (parser table + fallbacks); google_chat has no parser there and registers no
-# parse_target_ref_fn, so "spaces/<id>" and "spaces/<id>:spaces/<id>/threads/<id>" fall through to
-# channel-directory resolution and fail. A bare thread name "spaces/<id>/threads/<id>" (no colon) is the
-# space before "/threads/" plus the whole name as the thread, the shape the adapter's thread ids take.
-# Exact-count guarded like the step above.
-#
-# Anchor the launchctl approval pattern -- a second edit in this layer, because the agent-base -> platform
-# chain is held to the budget scripts/check_image_layers.py gates. v2026.9.14's
+# Anchor the launchctl approval pattern. v2026.9.14's
 # tools/approval_detection.py opens the "stop/restart hermes launchd service" rule with two unanchored
 # whole-input lookaheads, so re.search retries them at every position of a command that does not match,
 # once per normalised variant the detector generates for the command (one per word whose deobfuscation
@@ -331,10 +449,7 @@ RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/her
 # one edit until the base moves, and the count guard fails the build the day the base already has it. The
 # last line is upstream's regression test for the fix: the anchored rule answers a 100 KB non-matching
 # input in microseconds and the unanchored one in tens of seconds, so a 5 s bound tells the two apart.
-RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/send_message_targets.py'); c = p.read_text(); t = '    parser = _PLATFORM_PARSERS.get(platform_name)\n'; r = '    if platform_name == \"google_chat\":\n        parts = target_ref.split(\":\", 1)\n        if len(parts) == 2 and parts[0].startswith(\"spaces/\"):\n            return parts[0].strip(), parts[1].strip(), True\n        elif target_ref.startswith(\"spaces/\") and \"/threads/\" in target_ref:\n            return target_ref.split(\"/threads/\", 1)[0].strip(), target_ref.strip(), True\n        elif target_ref.startswith(\"spaces/\"):\n            return target_ref.strip(), None, True\n' + t; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
-    grep -qF 'if platform_name == "google_chat":' /opt/hermes/tools/send_message_targets.py && \
-    grep -qF 'target_ref.split("/threads/", 1)[0]' /opt/hermes/tools/send_message_targets.py && \
-    /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/approval_detection.py'); c = p.read_text(); t = r\"(r'(?=[\s\S]*\blaunchctl\"; r = r\"(r'\A(?=[\s\S]*\blaunchctl\"; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
+RUN /opt/hermes/.venv/bin/python3 -c "import pathlib; p = pathlib.Path('/opt/hermes/tools/approval_detection.py'); c = p.read_text(); t = r\"(r'(?=[\s\S]*\blaunchctl\"; r = r\"(r'\A(?=[\s\S]*\blaunchctl\"; p.write_text(c.replace(t, r)) if c.count(t) == 1 else exit(1)" && \
     grep -qF "(r'\A(?=[\s\S]*\blaunchctl" /opt/hermes/tools/approval_detection.py && \
     cd /opt/hermes && timeout 5 /opt/hermes/.venv/bin/python3 -c "from tools.approval_detection import DANGEROUS_PATTERNS_COMPILED as P; r = [rx for rx, d in P if d == 'stop/restart hermes launchd service (kills running agents)']; assert len(r) == 1 and r[0].search('x' * 100000) is None"
 
@@ -762,66 +877,6 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
     /opt/hermes/.venv/bin/python3 /tmp/kanban-notifier/verify_kanban_notifier.py && \
     rm -rf /tmp/kanban-notifier
 
-# Hotfix: stop the Slack channel-directory refresh probing thread ids as if they
-# were channels. Measured 2026-08-09: the credential proxy returned a 502 on
-# every Slack call it relayed for this, in bursts of 33, every five minutes --
-# about 9,500 failed calls a day, all channel_not_found. `_session_entry_id`
-# composes a session-derived entry's id as `<channel>:<thread>`, so 33 threads in
-# one DM became 33 directory entries; the unresolved filter matched all of them
-# (their names begin with the raw channel id) and each was passed verbatim to
-# conversations.info, which has never heard of a thread. The handler logged the
-# failure at DEBUG and continued, so no name was ever fixed and the identical 33
-# calls were reissued on the next refresh, forever.
-#
-# v2026.8.13 absorbed the first half: upstream now resolves against the channel
-# rather than the thread and probes each channel once, concurrently, applying the
-# answer to every entry on it (33 calls -> 1). Upstream's shape is kept as-is.
-# What is left to this patch is the repetition -- a channel the bot genuinely
-# cannot resolve is still re-probed on every five-minute refresh forever, which
-# is the unbounded part of the 9,500 -- so the work list comes from
-# _unresolved_by_channel (six-hour miss cache plus a per-refresh cap) and every
-# dead end records itself through _note_unresolvable. Entry ids are NOT changed
-# -- the thread suffix is what routes a reply to the right thread; only the
-# human-readable name is rewritten, by _rename_entry, and only its channel part,
-# so two threads in one DM stay distinguishable.
-#
-# The negative gate is on upstream's unfiltered work list rather than on the old
-# `conversations_info(channel=entry["id"])`, which upstream itself no longer
-# writes and so could no longer fail. Be precise about what the replacement
-# buys, because it is less than it looks: the applier's OLD_GROUPING anchor
-# already contains upstream's `unresolved_by_base.setdefault(...)` grouping
-# line and substitute() demands exactly one occurrence, so the ordinary
-# regression -- upstream reinstating the unfiltered list -- fails the applier,
-# not this grep. What is left to the grep is the case substitute() cannot see:
-# a SECOND occurrence of that work list elsewhere in channel_directory.py,
-# which the applier would leave untouched and every positive gate above would
-# still match. That is a narrow catch, and it is the honest description of one.
-#
-# A grep guard cannot catch this class of bug: the original code resolved every
-# entry, handled the error and logged it, and was wrong only in the value it
-# passed and how many times. verify_channel_directory_threads.py therefore drives
-# the real, patched `_build_slack` over the directory that produced the storm and
-# counts the Slack calls that come out. It buys two layers rather than riding an
-# existing block: this is a different subsystem from every kanban patch here, and
-# the block above just gave two layers back by consolidating its COPYs.
-# See the module docstring in deploy/docker/patches/channel_directory_threads.py.
-COPY deploy/docker/patches/channel_directory_threads.py \
-     deploy/docker/patches/apply_channel_directory_threads.py \
-     deploy/docker/patches/verify_channel_directory_threads.py \
-     deploy/docker/patches/patchlib.py \
-     /tmp/channel-directory/
-RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/channel_directory_threads.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/channel-directory/apply_channel_directory_threads.py /opt/hermes && \
-    grep -qF "conversations_info(channel=base_id)" /opt/hermes/gateway/channel_directory.py && \
-    grep -q "from gateway.channel_directory_threads import" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "unresolved_by_base: Dict[str, list] = dict(_unresolved_by_channel(channels))" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "_note_unresolvable(" /opt/hermes/gateway/channel_directory.py && \
-    grep -qF "_rename_entry(" /opt/hermes/gateway/channel_directory.py && \
-    ! grep -qF "unresolved_by_base.setdefault(" /opt/hermes/gateway/channel_directory.py && \
-    cd /opt/hermes && \
-    /opt/hermes/.venv/bin/python3 /tmp/channel-directory/verify_channel_directory_threads.py && \
-    rm -rf /tmp/channel-directory
-
 # Slack: let bold and italic survive an inline code span in Block Kit output.
 # `_inline_elements` tokenized inline code by *splitting* the run on it and
 # handing each gap to the emphasis scan separately, so a `**` that opened before
@@ -841,48 +896,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # drives the real patched render_blocks over the reported line and asserts on
 # the elements it returns.
 # See the module docstring in deploy/docker/patches/apply_slack_code_emphasis.py.
-#
-# Google Chat: say the failed-attachment notice in English, and only offer
-# /setup-files where it works. Upstream writes the four user-facing lines of
-# `_post_attachment_fallback` in Spanish, inside an otherwise English adapter,
-# so a user who asked for a report in English gets a Spanish refusal and reads
-# it as the agent having switched language mid-thread. It is not a rare path:
-# native media.upload needs a *per-user* OAuth token, so until each user has run
-# /setup-files in their own DM every attachment reaches this method, and on the
-# install where this was reported no user had. The second half of the fix is the
-# advice itself: agents/platform/scripts/google_chat_relay_patch.py stubs
-# /setup-files out where the relay patch is armed (GOOGLE_CHAT_RELAY_URL set, and
-# sitecustomize.py on PYTHONPATH), so there that instruction is a dead end. (The
-# operator set the variable on every install with Google Chat enabled. It renders
-# it no longer: the A2A gateway is Google Chat's one consumer, and the Hermes
-# google_chat platform does not run on an operator install.) The
-# notice branches on the _credential_proxy_relay_patched marker that patch leaves
-# on the class, and gives the reason instead. The direct branch is for an image
-# run outside the operator; it is kept rather than folded away because deleting
-# it hard-codes the instruction off in the one place it works.
-# Since #999 the notice is not what the user sees for all of those: the same
-# relay patch overrides this method to paste a small UTF-8 text deliverable into
-# the thread, so what still reaches the notice is a format with no text form, a
-# file over 32 KiB, undecodable bytes, or a paste the API refused.
-#
-# A grep guard cannot catch this class of bug. The two branches differ only in
-# which strings are appended, so a patch that wired the condition backwards --
-# offering /setup-files precisely where it has been stubbed out -- greps
-# identically to a correct one, and the next reader of the difference is a user
-# following an instruction into a dead end.
-# verify_google_chat_attachment_notice.py therefore builds the real notice from
-# the patched adapter on both branches and asserts on the text.
-#
-# This rides the Slack block's COPY and RUN rather than buying two layers of its
-# own, and it is a different subsystem, which the channel-directory block above
-# treats as grounds for its own pair. The difference is the budget: this stage
-# is the base for `credential-proxy`, the longest chain in the file and the one
-# the layer note at the top of this file is about, so a pair of its own is two
-# layers out of what little that chain has left. Both patches here rewrite an
-# outbound message surface, which is as close to one subject as the grouping
-# gets.
-# See the module docstring in
-# deploy/docker/patches/apply_google_chat_attachment_notice.py.
 #
 # Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves both files
 # behaving as upstream). With it on, --agent-view describes the app by its
@@ -922,7 +935,8 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # and fails the build the other way too -- if upstream drops the reaction calls,
 # the patch is widening the app's permissions for nothing.
 #
-# Rides this COPY and RUN for the same budget reason as the block above.
+# Rides this COPY and RUN too: this stage is the base for `platform`, the
+# deepest chain shipped, so a patch here does not spend a layer of its own.
 # See the module docstring in
 # deploy/docker/patches/apply_slack_reactions_scope.py.
 #
@@ -993,15 +1007,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # edit_message; the steer and auth failure replies are replaced where they
 # are built, so no exception text reaches Slack). See
 # deploy/docker/patches/slack_boilerplate.py.
-# Slack, flag or not: a message_changed that is not an edit (no `edited`, or
-# the same `edited.ts` as previous_message, since Slack keeps it once set, or
-# with no previous_message an `edited.ts` older than the event by more than a
-# minute) is dropped instead of being read as a new message. Slack sends one for a thread's
-# parent whenever a reply in the thread changes, and after a restart empties the
-# adapter's processed-ts map that change re-ran the thread's opening @mention.
-# A real edit carries a new `edited`, so an @mention edited in still gets its turn.
-# Applied first, against upstream's text. See the module docstring in
-# deploy/docker/patches/apply_slack_unedited_change.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
 # person's message, and every context block says it is conversation, not observed
@@ -1011,8 +1016,6 @@ RUN cp /tmp/channel-directory/channel_directory_threads.py /opt/hermes/gateway/c
 # thread. See deploy/docker/patches/apply_slack_thread_provenance.py.
 COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/verify_slack_code_emphasis.py \
-     deploy/docker/patches/apply_google_chat_attachment_notice.py \
-     deploy/docker/patches/verify_google_chat_attachment_notice.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
@@ -1053,20 +1056,12 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/patchlib.py \
      deploy/docker/patches/apply_slack_agent_view.py \
      deploy/docker/patches/verify_slack_agent_view.py \
-     deploy/docker/patches/apply_slack_unedited_change.py \
-     deploy/docker/patches/verify_slack_unedited_change.py \
      deploy/docker/patches/apply_slack_thread_provenance.py \
      deploy/docker/patches/verify_slack_thread_provenance.py \
      /tmp/message-surface/
-RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_change.py /opt/hermes && \
-    grep -qF "kube-agents patch: slack_unedited_change" /opt/hermes/plugins/platforms/slack/adapter.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis.py /opt/hermes && \
+RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis.py /opt/hermes && \
     grep -q "_CODE_SENTINEL_RE" /opt/hermes/plugins/platforms/slack/block_kit.py && \
     ! grep -q "inline code is opaque" /opt/hermes/plugins/platforms/slack/block_kit.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_google_chat_attachment_notice.py /opt/hermes && \
-    grep -qF "kube-agents patch: attachment-fallback notice" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
-    grep -qF "_credential_proxy_relay_patched" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
-    ! grep -qF "No he podido adjuntar" /opt/hermes/plugins/platforms/google_chat/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_api_platform_hint.py /opt/hermes && \
     grep -qF "kube-agents chat gateway" /opt/hermes/agent/prompt_builder.py && \
     ! grep -qF "assume plain text" /opt/hermes/agent/prompt_builder.py && \
@@ -1113,7 +1108,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_chan
     grep -qF "_KAGE_SUGGESTED_PROMPTS = " /opt/hermes/plugins/platforms/slack/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_agent_view.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_code_emphasis.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_google_chat_attachment_notice.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_reactions_scope.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_reactions.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_status.py && \
@@ -1124,7 +1118,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_unedited_chan
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_ux_failure.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_kanban_progress_lines.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_boilerplate.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_unedited_change.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_thread_provenance.py /opt/hermes && \
     rm -rf /tmp/message-surface
 
@@ -2951,6 +2944,10 @@ RUN set -eu; \
 # moves it has to move the mirror with it rather than leave the preflight to be
 # killed by the tool before it prints its JSON.
 RUN set -eu; \
+    for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /opt/hermes/.playwright; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
@@ -3127,7 +3124,11 @@ RUN chmod 0755 /opt/defaults
 # The package the Hermes copy leaves out has not come back through an install
 # in agent-base or proxy-tools (see the no-telegram block in agent-base). A RUN
 # of its own: one that also set a mode could not name `/`.
-RUN test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+RUN for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
+    done && \
+    test ! -e /opt/hermes/.playwright && \
+    test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"
 
 # The same set the `platform` stage lays down at /opt/defaults/scripts, with the
