@@ -259,3 +259,41 @@ def test_the_stack_runs_both_modes():
     assert f'- {plant.SEED_MODE} "${{var.audit_id}}"' in main_tf
     assert f'- {plant.TEARDOWN_MODE} "${{self.triggers.audit_id}}"' in main_tf
     assert "failed_run.py" in main_tf
+
+
+def test_teardown_will_not_unlink_through_a_swapped_link(store, tmp_path):
+    """A store directory swapped for a link after the seed removes nothing at the link's target."""
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    stream = stream_dir()
+    elsewhere = tmp_path / "elsewhere"
+    stream.rename(elsewhere)
+    stream.symlink_to(elsewhere)
+    before = files_under(elsewhere)
+    # The note's real path is outside the store now, so no note is found.
+    removed, _ = plant.teardown(audit_report, AUDIT)
+    assert removed == []
+    assert files_under(elsewhere) == before
+
+
+def test_teardown_will_not_unlink_through_a_swapped_runs_link(store, tmp_path):
+    plant.seed(audit_report, AUDIT, GITOPS, NOW)
+    runs = stream_dir() / "runs"
+    elsewhere = tmp_path / "elsewhere-runs"
+    runs.rename(elsewhere)
+    runs.symlink_to(elsewhere)
+    before = files_under(elsewhere)
+    _, skipped = plant.teardown(audit_report, AUDIT)
+    assert skipped
+    assert files_under(elsewhere) == before
+
+
+def test_open_dir_chain_refuses_a_link_in_any_component(store, tmp_path):
+    (store / "a").mkdir(parents=True)
+    (tmp_path / "real").mkdir()
+    (store / "b").symlink_to(tmp_path / "real")
+    fd = plant.open_dir_chain(store / "a")
+    assert fd is not None
+    os.close(fd)
+    assert plant.open_dir_chain(store / "b") is None
+    assert plant.open_dir_chain(tmp_path / "real") is None
+    assert plant.open_dir_chain(store) is None

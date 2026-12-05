@@ -346,6 +346,126 @@ def seed(audit_report, audit_id, repo, now):
     return note_path
 
 
+def open_dir_chain(path):
+    """A descriptor for `path`, opened one component at a time down from STORE_ROOT, none a link.
+
+    Teardown runs as root in a store the sandbox user owns, so every unlink and
+    move goes through this descriptor (`dir_fd=`), never a path: a directory
+    swapped for a link after a check can't send a root unlink anywhere else.
+    Returns None when `path` is not below STORE_ROOT or a component is a link
+    or missing.
+    """
+    root = os.path.realpath(STORE_ROOT)
+    try:
+        rel = os.path.relpath(path, root)
+    except ValueError:
+        return None
+    if rel == os.curdir or rel.startswith(os.pardir):
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(root, flags)
+    except OSError:
+        return None
+    for part in Path(rel).parts:
+        try:
+            child = os.open(part, flags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = child
+    return fd
+
+
+def _exists_at(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _is_file_at(fd, name):
+    import stat as stat_mode  # noqa: PLC0415
+
+    try:
+        return stat_mode.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _read_at(fd, name):
+    handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    with os.fdopen(handle, "rb") as stream:
+        return stream.read()
+
+
+def _sha256_at(fd, name):
+    import hashlib  # noqa: PLC0415
+
+    return hashlib.sha256(_read_at(fd, name)).hexdigest()
+
+
+def _undo_at(audit_report, store, store_fd, note):
+    """Undo the plant in the store open at `store_fd`. Returns (the paths removed, whether anything was skipped)."""
+    latest_name = audit_report.REPORT_LATEST_NAME
+    runs = store / audit_report.REPORT_RUNS_DIR
+    removed = []
+    skipped = False
+    rings = note.get("rings")
+    names = []
+    for ring in rings if isinstance(rings, list) else []:
+        name = Path(str(ring)).name
+        if not same_path(Path(str(ring)).parent, runs) or not name.endswith(".json") or "/" in name:
+            skipped = True
+        else:
+            names.append(name)
+    if names:
+        try:
+            runs_fd = os.open(audit_report.REPORT_RUNS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=store_fd)
+        except FileNotFoundError:
+            runs_fd = None
+        except OSError:
+            runs_fd, skipped = None, True
+        if runs_fd is not None:
+            try:
+                for name in names:
+                    if _exists_at(runs_fd, name):
+                        os.unlink(name, dir_fd=runs_fd)
+                        removed.append(str(runs / name))
+            finally:
+                os.close(runs_fd)
+    planted = note.get("latest_sha256")
+    latest_is_file = _is_file_at(store_fd, latest_name)
+    still_planted = latest_is_file and planted is not None and _sha256_at(store_fd, latest_name) == planted
+    if planted is None and latest_is_file:
+        # The seed stopped before it recorded the planted bytes: the plant is
+        # `latest` only when it names the invented cluster or run.
+        text = _read_at(store_fd, latest_name).decode("utf-8", errors="replace")
+        still_planted = CLEAN_CLUSTER in text or f'"{RUN_ID}"' in text
+    named_backup = note.get("backup")
+    backup_is_ours = bool(named_backup) and same_path(named_backup, store / LATEST_BACKUP)
+    if named_backup and not backup_is_ours:
+        skipped = True
+    if backup_is_ours and _is_file_at(store_fd, LATEST_BACKUP):
+        if still_planted:
+            # One move over the plant: no moment with neither in place.
+            os.replace(LATEST_BACKUP, latest_name, src_dir_fd=store_fd, dst_dir_fd=store_fd)
+            removed.append(str(store / latest_name))
+        elif _exists_at(store_fd, latest_name) or planted is not None:
+            # A real run replaced the plant, or deleted `latest` on purpose
+            # (absent is honest, stale is not). The moved-aside run is older.
+            os.unlink(LATEST_BACKUP, dir_fd=store_fd)
+            removed.append(str(store / LATEST_BACKUP))
+        else:
+            os.replace(LATEST_BACKUP, latest_name, src_dir_fd=store_fd, dst_dir_fd=store_fd)
+    elif still_planted:
+        os.unlink(latest_name, dir_fd=store_fd)
+        removed.append(str(store / latest_name))
+    return removed, skipped
+
+
 def notes_for(audit_id):
     """Each plant note under STORE_ROOT/<audit_id>/, found without resolving a repository.
 
@@ -370,56 +490,22 @@ def teardown_one(audit_report, note_path):
     except (OSError, ValueError) as exc:
         print(f"ERROR: the plant note {note_path} can't be read ({exc}); it stays, and so may the plant.", file=sys.stderr)
         return [], True
-    if not plain_dir(store):
+    store_fd = open_dir_chain(store) if plain_dir(store) else None
+    if store_fd is None:
         print(f"ERROR: {store} is not a plain directory under {STORE_ROOT}; nothing removed.", file=sys.stderr)
         return [], True
-    latest = store / audit_report.REPORT_LATEST_NAME
-    backup = store / LATEST_BACKUP
-    runs = store / audit_report.REPORT_RUNS_DIR
-    removed = []
-    skipped = False
-    rings = note.get("rings")
-    for ring in rings if isinstance(rings, list) else []:
-        name = Path(str(ring)).name
-        if not same_path(Path(str(ring)).parent, runs) or not name.endswith(".json") or "/" in name:
-            skipped = True
-        elif os.path.lexists(runs / name):
-            if plain_dir(runs):
-                os.unlink(runs / name)
-                removed.append(str(runs / name))
-            else:
-                skipped = True
-    planted = note.get("latest_sha256")
-    still_planted = latest.is_file() and planted is not None and sha256_of(latest) == planted
-    if planted is None and latest.is_file():
-        # The seed stopped before it recorded the planted bytes: the plant is
-        # `latest` only when it names the invented cluster or run.
-        text = latest.read_text(encoding="utf-8", errors="replace")
-        still_planted = CLEAN_CLUSTER in text or f'"{RUN_ID}"' in text
-    named_backup = note.get("backup")
-    backup_is_ours = bool(named_backup) and same_path(named_backup, backup)
-    if named_backup and not backup_is_ours:
-        skipped = True
-    if backup_is_ours and os.path.isfile(backup):
-        if still_planted:
-            # One move over the plant: no moment with neither in place.
-            os.replace(backup, latest)
-            removed.append(str(latest))
-        elif latest.exists() or planted is not None:
-            # A real run replaced the plant, or deleted `latest` on purpose
-            # (absent is honest, stale is not). The moved-aside run is older.
-            os.unlink(backup)
-            removed.append(str(backup))
-        else:
-            os.replace(backup, latest)
-    elif still_planted:
-        os.unlink(latest)
-        removed.append(str(latest))
+    try:
+        removed, skipped = _undo_at(audit_report, store, store_fd, note)
+        if not skipped:
+            os.unlink(note_path.name, dir_fd=store_fd)
+            removed.append(str(note_path))
+    finally:
+        os.close(store_fd)
     if skipped:
         print(f"ERROR: the plant note {note_path} names a path outside its store; it stays.", file=sys.stderr)
         return removed, True
-    note_path.unlink()
-    removed.append(str(note_path))
+    # rmdir removes only an empty directory and never follows a link it is
+    # given, so the worst a swapped parent can do is name another empty one.
     for directory in sorted(note.get("created") or [], key=len, reverse=True):
         if not under_root(directory) or same_path(directory, STORE_ROOT) or os.path.islink(directory):
             continue
