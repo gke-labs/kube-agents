@@ -32,7 +32,9 @@ Some of those rows carry a footnote that matters more than the row.
 coverage on `.python-version`, CI's Python, as three shard jobs whose results the required job
 joins (`PYTHON_TEST_SHARD`, `make coverage-merge`), and a second, non-required job runs it plain on
 `.agent-python-version`, the Python inside the platform agent image, where `agents/platform/scripts`,
-`deploy/shared` and the agent plugins execute. A suite that passes on one and not the other is the
+`deploy/shared` and the agent plugins execute. The credential broker is the exception: it runs the
+same scripts in the `credential-proxy` image, on that image's own Python and pinned packages
+(`deploy/docker/credential-proxy-requirements.txt`), and neither job runs on that interpreter. A suite that passes on one and not the other is the
 second job's whole purpose; it replaced two workflows that ran only `tests/` and the plugin suites
 on that interpreter. It is not a required check, so it holds no merge, but a red on `main` fails the
 workflow run and files a main-broken issue like any other job in it.
