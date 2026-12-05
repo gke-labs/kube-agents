@@ -1096,6 +1096,29 @@ MUTATIONS: list[Mutation] = [
         "that excludes a cluster",
     ),
     Mutation(
+        "A3-relay-body-gives-a-profile-log-read-no-exclusion-clause",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                    parsed.get(api_policy.LOGGING_FILTER, ""),\n'
+         '                    exclusions,\n',
+         '                    parsed.get(api_policy.LOGGING_FILTER, ""),\n'
+         '                    None,\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "put the namespace clause alone on a profile caller's filter and leave "
+        "the excluded clusters to the profile check, which passes the Logging "
+        "entry while the install excludes a cluster, so the task of a neighbour "
+        "cluster reads the excluded cluster's entries through the relay",
+    ),
+    Mutation(
+        "A3-relay-body-forwards-the-callers-log-filter",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)\n',
+         '                scoped_filter = caller_filter\n'),
+        "test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces",
+        "forward the Logging filter of each other role as the caller wrote it, "
+        "since its `gcloud logging read` gets the clause on the exec route, so "
+        "the shell reads an excluded cluster's entries through the relay",
+    ),
+    Mutation(
         "A3-exclusion-keeps-an-excluded-clusters-node-entries",
         "agents/platform/scripts/scope_exclude.py",
         ('    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}{LOG_CLAUSE_AND}{audit_term}"\n',
