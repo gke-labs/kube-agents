@@ -1689,6 +1689,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/sessions/sess-1/tasks", None),
         ("POST", "/v1/sessions/sess-1/cards/stop", {"context_id": "c"}),
         ("POST", "/v1/board/actions", {"action": "retry", "tasks": ["t-1"]}),
+        ("POST", "/v1/kanban/session-cards", {"session_id": "a2a-c"}),
         ("GET", "/v1/tasks", None),
         ("GET", "/v1/tasks/t-1", None),
         ("PUT", "/v1/sessions/sess-1/origin", {"origin": "chat", "platform": "slack"}),

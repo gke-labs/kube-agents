@@ -1731,6 +1731,20 @@
 # healthy on all of them, none drifted or absent.
 ./tasks/networking-health-check-shadowed/task.yaml
 
+# The networking audit's firewall-health-check-shadowed check (#2587) on the
+# two DENY shapes #7672 added, over a standing plant: the
+# health-check-shadowed-partial role, a DENY narrower than its allow's target
+# (hc-narrow-*) that reaches the world-open VM carrying both targets, and a
+# DENY covering some of an allow's probe ranges and not all (hc-partial-*).
+# deployer: noop, read-only on the project; a full audit, in the band of the
+# other fleet-audit cases. The postsubmit reconcile after #7672
+# (post-kube-agents-fleet-reconcile build 2128231248995291136,
+# 2026-12-02T20:54Z) and the daily reconcile of 2026-12-03 (build
+# 2128406494671015936) converged all 50 pool projects with none failed or
+# unreached, and the fixture-state scan of 2026-12-05T00:20Z reads the role
+# healthy on all 50 with zero project-level errors, none drifted or absent.
+./tasks/networking-health-check-shadowed-partial/task.yaml
+
 # Probe for Shared VPC host-project firewall rule correlation with exposed
 # GKE LoadBalancer Services (#2591, #2587, #7552). Structured two-line
 # declaration check; deployer: noop, read-only.

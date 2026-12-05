@@ -317,10 +317,9 @@ jobs:
       # The A2A next stack: the gateway, the callout, the verifier, the
       # AgentProfile dispatcher, the console and the Teams inbound receiver built from the a2a/ module root, the worker from the repository
       # root (it copies the broker shim from agents/platform/scripts; each
-      # Dockerfile's header says which) and the Hermes bridge sidecar, which is
-      # FROM the platform-agent image this same job pushed under this commit's
-      # tag, never a registry default (a2a/Dockerfile.hermes-bridge refuses to
-      # build without the arg). Hence its place after the platform step. The
+      # Dockerfile's header says which) and the Hermes bridge sidecar, one Go
+      # binary on the distroless base like the rest, published under this
+      # commit's tag beside the platform-agent image its tag follows. The
       # operator derives the seven it renders from its own image, else from
       # the agent image it resolves (registry and tag), so the tags here are
       # what a next install at this commit pulls.
@@ -476,8 +475,6 @@ jobs:
             ${{ github.ref == 'refs/heads/main' && format('ghcr.io/{0}/hermes-bridge:latest', env.IMAGE_REPOSITORY) || '' }}
             ghcr.io/${{ env.IMAGE_REPOSITORY }}/hermes-bridge:${{ github.sha }}
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/hermes-bridge:${{ github.sha }}
-          build-args: |
-            PLATFORM_AGENT_IMAGE=ghcr.io/${{ env.IMAGE_REPOSITORY }}/platform-agent:${{ github.sha }}
 
       - name: Build and Push Web Console
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

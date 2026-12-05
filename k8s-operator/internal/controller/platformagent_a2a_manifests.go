@@ -6538,9 +6538,11 @@ func a2aBridgeConcurrency(agent *agentv1alpha1.PlatformAgent) int {
 // posts: a sidecar whose env sets BRIDGE_CONCURRENCY (the rule
 // a2aBridgeWorkers uses), whose executor resolves to api the way the
 // bridge's bridgeExecutor resolves it, and whose BRIDGE_ACTIVITY_LISTEN
-// receives 127.0.0.1:8651. A cli bridge, declared or reached by the
-// missing-key fallback, gives each task its own hook and drops the pod-wide
-// one's deliveries; a door closed ("off") or on another port would take a
+// receives 127.0.0.1:8651. A declared sidecar that names another executor or
+// carries no key is not an api bridge: the current bridge refuses to start
+// that way, and one pinned to an image from before it did runs the cli
+// executor, which gives each task its own hook and drops the pod-wide one's
+// deliveries. A door closed ("off") or on another port would take a
 // failed POST per tool call. The activity hook (a2aActivityHook) is rendered
 // only for a sidecar this can read: a BRIDGE_EXECUTOR or
 // BRIDGE_ACTIVITY_LISTEN supplied through valueFrom, or an executor key left
@@ -6565,7 +6567,8 @@ func a2aBridgeDoorDeclared(agent *agentv1alpha1.PlatformAgent) bool {
 
 // a2aBridgeRunsAPIExecutor is bridgeExecutor read from c's env: a non-empty
 // BRIDGE_EXECUTOR decides, and unset or empty it is api exactly when
-// API_SERVER_KEY is present and not blank. A key supplied through valueFrom
+// API_SERVER_KEY is present and not blank (without it the bridge does not
+// start). A key supplied through valueFrom
 // counts as present, since a secretKeyRef to a missing key fails the pod
 // rather than starting it keyless; an executor supplied through valueFrom
 // cannot be read here and is not api.
