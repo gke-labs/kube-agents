@@ -392,5 +392,67 @@ class CredentialShapesTest(unittest.TestCase):
         self.assertEqual("x\\nya29." + "a" * 30, cs.redact("x\\nya29." + "a" * 30))
 
 
+
+# Text that takes many starts of the JWT shape, near the broker's 4 MiB output
+# cap: a run of prefixes with no `.`, prefixes each with a short first segment
+# and a `.`, prefixes glued to a letter (whose boundary fails), and a JSON
+# escape before each prefix.
+JWT_ADVERSARIAL_RUNS = (
+    "eyJ-" * (1024 * 1024),
+    "eyJAAAA." * (512 * 1024),
+    "xeyJ" * (1024 * 1024),
+    "\\neyJ-" * (640 * 1024),
+)
+# Short texts whose JWT matches, compared with the plain pattern's.
+JWT_LAYOUTS = (
+    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "x-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "xeyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+    '{"token":"\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"}',
+    "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
+    "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
+)
+
+
+class LinearJwtShapeTest(unittest.TestCase):
+    """#8322: the JWT shape is searched in time linear in the text, with the plain pattern's matches."""
+
+    def shapes(self):
+        log = dict(cs.CREDENTIAL_SHAPES)["a signed JWT"]
+        tool = next(shape for shape in cs.TOOL_OUTPUT_SHAPES if getattr(shape, "regex", None) is not None)
+        return {"log": log, "tool output": tool}
+
+    def test_matches_are_the_plain_patterns(self) -> None:
+        for form, shape in self.shapes().items():
+            for text in JWT_LAYOUTS:
+                with self.subTest(form=form, text=text[:40]):
+                    mark = lambda match: f"<{match.group(0)}>"  # noqa: E731
+                    self.assertEqual(shape.regex.subn(mark, text), shape.subn(mark, text))
+                    plain, linear = shape.regex.search(text), shape.search(text)
+                    self.assertEqual(plain and plain.span(), linear and linear.span())
+
+    def test_many_starts_are_read_in_linear_time(self) -> None:
+        for form, shape in self.shapes().items():
+            for text in JWT_ADVERSARIAL_RUNS:
+                with self.subTest(form=form, text=text[:16]):
+                    started = time.monotonic()
+                    shape.subn(cs.REDACTED, text)
+                    # Under half a second on a laptop; the bound leaves room
+                    # for a loaded runner. The plain pattern ran for minutes.
+                    self.assertLess(time.monotonic() - started, 4.0)
+
+    def test_the_redaction_passes_read_a_capped_run_in_linear_time(self) -> None:
+        text = JWT_ADVERSARIAL_RUNS[0]
+        for name, redact in (("log", cs.redact_counted), ("tool output", cs.redact_tool_output_counted)):
+            with self.subTest(form=name):
+                started = time.monotonic()
+                redact(text)
+                self.assertLess(time.monotonic() - started, 8.0)
+
+
 if __name__ == "__main__":
     unittest.main()

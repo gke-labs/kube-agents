@@ -43,10 +43,71 @@ HEADER_VALUE_REFUSE = re.compile(r"(?i)\b(?:bearer|basic)\s+(?=[A-Za-z0-9_.=+/-]
 URL_USER_GRAMMAR = r"(?:[^\s:/?#@\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\\/]))*"
 URL_PASSWORD_GRAMMAR = r"(?:[^\s/?#\[\]\"'<>{}\\|^`,;]|\\(?:u[0-9a-fA-F]{4}|[\"\\/]))+"
 
+# A JWT's first segment as the shape below reads it: `eyJ` and the segment's
+# alphabet, up to the first `.` or other character outside it.
+_JWT_FIRST_SEGMENT = re.compile(r"eyJ[A-Za-z0-9_-]*")
+_JWT_PREFIX = "eyJ"
+
+
+class _JwtShape:
+    """The JWT shape, searched in time linear in the text (#8322).
+
+    A compiled pattern's search tries every `eyJ` in turn, and each try reads
+    the rest of its run before it fails, so a long run of `eyJ-eyJ-...` with
+    no `.` took quadratic time. This answers `search`, `match`, `sub` and
+    `subn` as the compiled `regex` does, with the same matches, but a start
+    that fails past its leading boundary skips the rest of its first segment:
+    every later `eyJ` in that segment reaches the same `.` with a shorter
+    first segment and the same segments after it, so it fails too. A start
+    whose boundary doesn't hold skips nothing, since the next one's may.
+    """
+
+    def __init__(self, regex: re.Pattern[str]) -> None:
+        self.regex = regex
+        self.pattern = regex.pattern
+        lead, prefix, _ = regex.pattern.partition(_JWT_PREFIX)
+        if not prefix:
+            raise ValueError(f"a JWT shape must start with {_JWT_PREFIX!r}: {regex.pattern!r}")
+        self._lead = re.compile(lead + _JWT_PREFIX)
+
+    def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        at = text.find(_JWT_PREFIX, pos)
+        while at != -1:
+            if self._lead.match(text, at) is None:
+                at = text.find(_JWT_PREFIX, at + 1)
+                continue
+            match = self.regex.match(text, at)
+            if match is not None:
+                return match
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end())
+        return None
+
+    def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
+        return self.regex.match(text, pos)
+
+    def subn(self, replacement: Any, text: str) -> tuple[str, int]:
+        pieces: list[str] = []
+        kept_from = count = 0
+        match = self.search(text)
+        while match is not None:
+            pieces.append(text[kept_from:match.start()])
+            pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
+            count += 1
+            kept_from = match.end()
+            match = self.search(text, max(match.end(), match.start() + 1))
+        if not count:
+            return text, 0
+        pieces.append(text[kept_from:])
+        return "".join(pieces), count
+
+    def sub(self, replacement: Any, text: str) -> str:
+        return self.subn(replacement, text)[0]
+
+
 # (what the shape is, the pattern). The name is what a refusal says; it never
 # echoes the match. Patterns apply to raw text: a caller that lowercases first
 # loses the case-sensitive shapes (AKIA, the prefixed sk- tokens), so none does.
-CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
+CREDENTIAL_SHAPES: tuple[tuple[str, Any], ...] = (
     ("private key material", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     # No leading word boundary on the GitHub shapes, as in the chart's list and
     # the proxy's before it: a token glued to the text before it, as a log line
@@ -67,7 +128,7 @@ CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("an authorization header value", HEADER_VALUE_REDACT),
     # The proxy's grammar (8+ per segment) rather than the chart's (10+): the
     # looser one matches everything the stricter one does.
-    ("a signed JWT", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("a signed JWT", _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))),
     (
         "a password in a URL",
         re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
@@ -77,7 +138,7 @@ CREDENTIAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # What the gate refuses: the redactor's list with the header value in its
 # narrow form.
-REFUSAL_SHAPES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+REFUSAL_SHAPES: tuple[tuple[str, Any], ...] = tuple(
     (name, HEADER_VALUE_REFUSE if pattern is HEADER_VALUE_REDACT else pattern)
     for name, pattern in CREDENTIAL_SHAPES
 )
@@ -258,8 +319,13 @@ HEADER_VALUE_TOOL_FORM = re.compile(
 )
 
 
-def _tool_output_form(pattern: re.Pattern[str]) -> re.Pattern[str]:
-    """`pattern` with its leading boundary widened to accept a preceding JSON escape."""
+def _tool_output_form(pattern: Any) -> Any:
+    """`pattern` with its leading boundary widened to accept a preceding JSON escape.
+
+    A `_JwtShape` comes back as one, around its widened pattern.
+    """
+    if isinstance(pattern, _JwtShape):
+        return _JwtShape(_tool_output_form(pattern.regex))
     source, flags = pattern.pattern, ""
     if source.startswith(_CASE_INSENSITIVE):
         flags, source = _CASE_INSENSITIVE, source[len(_CASE_INSENSITIVE):]
