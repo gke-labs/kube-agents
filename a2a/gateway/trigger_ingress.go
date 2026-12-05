@@ -678,10 +678,10 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 		// How the run's report was delivered, from its SCHEDULED_REPORTS
 		// record (scheduled_reports.go): omitted while there is none or it
 		// can't be read, so the reconciler asks again.
-		if delivery, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
+		if delivery, why, err := g.scheduledRunStatus(ctx, rec, q.TaskID); err != nil {
 			g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
 		} else {
-			reply.Delivery = delivery
+			reply.Delivery, reply.DeliveryReason = delivery, why
 		}
 	}
 	return reply

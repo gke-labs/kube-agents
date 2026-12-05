@@ -3360,6 +3360,10 @@ const a2aConfigHashAnnotation = "kubeagents.x-k8s.io/a2a-config-hash"
 
 const a2aNATSDataClaim = "data"
 
+// a2aNATSServerContainer is the bus pod's server container, the one the
+// version guard reads and sets the image of.
+const a2aNATSServerContainer = "nats"
+
 // a2aNATSStoreDir is where the bus's claim is mounted and JetStream keeps its
 // store (nats.conf's store_dir).
 const a2aNATSStoreDir = "/data"
@@ -3583,7 +3587,7 @@ func buildA2ANATSStatefulSet(agent *agentv1alpha1.PlatformAgent, confHash string
 					TopologySpreadConstraints:     a2aNATSTopologySpread(selector, replicas),
 					InitContainers:                a2aNATSInitContainers(name, replicas),
 					Containers: a2aNATSContainers(corev1.Container{
-						Name:    "nats",
+						Name:    a2aNATSServerContainer,
 						Image:   a2aNATSImage(),
 						Command: []string{"/bin/sh", "-c", a2aNATSStartupScript},
 						// server_name in nats.conf is $POD_NAME: every server
@@ -6534,9 +6538,11 @@ func a2aBridgeConcurrency(agent *agentv1alpha1.PlatformAgent) int {
 // posts: a sidecar whose env sets BRIDGE_CONCURRENCY (the rule
 // a2aBridgeWorkers uses), whose executor resolves to api the way the
 // bridge's bridgeExecutor resolves it, and whose BRIDGE_ACTIVITY_LISTEN
-// receives 127.0.0.1:8651. A cli bridge, declared or reached by the
-// missing-key fallback, gives each task its own hook and drops the pod-wide
-// one's deliveries; a door closed ("off") or on another port would take a
+// receives 127.0.0.1:8651. A declared sidecar that names another executor or
+// carries no key is not an api bridge: the current bridge refuses to start
+// that way, and one pinned to an image from before it did runs the cli
+// executor, which gives each task its own hook and drops the pod-wide one's
+// deliveries. A door closed ("off") or on another port would take a
 // failed POST per tool call. The activity hook (a2aActivityHook) is rendered
 // only for a sidecar this can read: a BRIDGE_EXECUTOR or
 // BRIDGE_ACTIVITY_LISTEN supplied through valueFrom, or an executor key left
@@ -6561,7 +6567,8 @@ func a2aBridgeDoorDeclared(agent *agentv1alpha1.PlatformAgent) bool {
 
 // a2aBridgeRunsAPIExecutor is bridgeExecutor read from c's env: a non-empty
 // BRIDGE_EXECUTOR decides, and unset or empty it is api exactly when
-// API_SERVER_KEY is present and not blank. A key supplied through valueFrom
+// API_SERVER_KEY is present and not blank (without it the bridge does not
+// start). A key supplied through valueFrom
 // counts as present, since a secretKeyRef to a missing key fails the pod
 // rather than starting it keyless; an executor supplied through valueFrom
 // cannot be read here and is not api.
@@ -8270,6 +8277,10 @@ type a2aProvisionState struct {
 	// such a rollout, and the status writers carry it as
 	// a2aCalloutStalledConditionType so the wedged rollout is visible.
 	calloutStalled string
+	// busImageHeld is the A2ABusImageHeld message while the bus version guard
+	// renders the recorded image instead of the operator's own
+	// (guardA2ABusImage), "" otherwise.
+	busImageHeld string
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8697,7 +8708,15 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// removed or done draining reaches every bus server by a reload
 	// (planA2ABusReload) rather than a restart or a roll.
 	profileNames, _ := dispatcherGrantNames(agent, profiles, draining)
+	// The version guard: the bus never runs an older server than it has,
+	// and a newer one is recorded before the roll that starts it.
+	guard, err := r.guardA2ABusVersion(ctx, agent)
+	if err != nil {
+		return state, err
+	}
+	state.busImageHeld = guard.message
 	sts := buildA2ANATSStatefulSet(agent, a2aConfigRolloutHash(agent, creds, calloutKeys, natsTLS.ServingFingerprint))
+	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)
 	if err != nil {
 		return state, err
@@ -8728,17 +8747,21 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			r.recordEvent(agent, corev1.EventTypeWarning, a2aNATSExporterOmittedReason,
 				"the A2A bus runs without its metrics exporter: "+a2aNATSImageEnvVar+" is set and "+a2aNATSExporterImageEnvVar+" is not; set it to the mirrored prometheus-nats-exporter image")
 		}
-		if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
-			return state, err
-		}
-		if err := r.applyManaged(ctx, agent, sts); err != nil {
-			return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
-		}
 		state.busReloadRequeue = reload.requeue
-		// A pod that never became Ready on an earlier template blocks the
-		// rolling update this apply starts (replaceStuckA2ANATSPod).
-		if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
-			return state, err
+		// The version guard holds the StatefulSet when it would start an
+		// older server and none runs to keep (guardA2ABusVersion).
+		if guard.image != "" {
+			if err := ctrl.SetControllerReference(agent, sts, r.Scheme); err != nil {
+				return state, err
+			}
+			if err := r.applyManaged(ctx, agent, sts); err != nil {
+				return state, fmt.Errorf("failed to apply A2A NATS StatefulSet: %w", err)
+			}
+			// A pod that never became Ready on an earlier template blocks the
+			// rolling update this apply starts (replaceStuckA2ANATSPod).
+			if state.busPodRequeue, err = r.replaceStuckA2ANATSPod(ctx, agent, sts, time.Now()); err != nil {
+				return state, err
+			}
 		}
 	}
 	// The apply's response: the generation the provision Job's bus gate

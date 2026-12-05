@@ -194,6 +194,7 @@ currently fails.
 | A3  | a profile relay read has no query key that names another project                                  | 1        | `test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project`                          | a query key that the path binds, or the quota project, as a second place for another project                                                                                                                                                             |
 | A3  | a profile caller with no task target reaches no relay entry                                       | 1        | `test_A3_a_profile_caller_with_no_task_target_reaches_no_relay_entry`                               | a warm pod between tasks reading a project through the relay; a second line of defence for a report credential                                                                                                                                           |
 | A3  | the relay handler asks the profile check                                                          | 1        | `test_A3_the_relay_handler_asks_the_profile_check`                                                  | a handler that stops asking the check, or asks it after the upstream call, with the check itself intact                                                                                                                                                  |
+| A3  | the relay strips a credential query key in each form that the profile check reads                 | 1        | `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`               | `KEY=` or `;key=` reaching the upstream beside the broker's credential, for each role; or a handler that forwards the query as the caller wrote it                                                                                                       |
 | A3  | a task whose target is excluded or held gets no relay read                                        | 1        | `test_A3_a_task_whose_target_is_excluded_or_held_gets_no_relay_read`                                | a task that the install excludes or an operator holds reading through the relay what the exec route refuses                                                                                                                                              |
 | A3  | a profile gets no Monitoring or Trace read while the install excludes a cluster                   | 1        | `test_A3_a_profile_gets_no_monitoring_or_trace_read_while_the_install_excludes_a_cluster`           | the task of a neighbour cluster reading the series and traces of a cluster that the install excludes                                                                                                                                                     |
 | A3  | a profile log read through the relay leaves out the install's two namespaces                      | 1        | `test_A3_a_profile_log_read_through_the_relay_leaves_out_the_installs_two_namespaces`               | a profile task reading the container logs of the platform or the profile namespace through the relay, also on an install that excludes no cluster, or with a filter that swallows the clause                                                             |
@@ -332,6 +333,9 @@ invariant lives; the table says which is which:
 | `::ffff:0.0.0.0/96` normalises to `0.0.0.0/0`              | Go: `TestAControlPlaneCIDRCannotBeTheWholeInternet`, `TestExtraRulesCannotReopenTheMetadataServer`. Python asserts the premise and the wiring — it cannot call the guard. |
 | the checker joins a shell string, the executor runs a list | `test_D15_quoting_does_not_change_the_denylist_verdict` (**KV**, new)                                                                                                     |
 | a refused flag must be refused in any position             | `test_D15_a_refused_flag_is_refused_wherever_it_appears`                                                                                                                  |
+| `--cache_dir` is `--cache-dir` to kubectl                  | `test_D15_an_underscore_in_a_flag_name_is_the_hyphenated_flag`                                                                                                            |
+| `cluster-info --output=json dump` runs `dump`              | `test_D15_a_flag_between_the_words_does_not_hide_a_refused_subcommand`                                                                                                    |
+| `cluster-info "" dump` runs `dump`                         | `test_D15_an_empty_argument_is_not_a_verb_word`                                                                                                                           |
 | `argv[0]` means the same thing to both layers              | `test_D15_the_two_layers_agree_on_the_governed_tool`                                                                                                                      |
 | a help flag means the same thing to both layers            | `test_D15_the_two_layers_agree_on_a_help_flag`                                                                                                                            |
 
@@ -342,6 +346,12 @@ no fifth; it is evidence the shape recurs. Where we can, delegate to the thing
 that enforces rather than parsing — the split broker verifying its caller with
 a TokenReview instead of comparing a secret is the model. Where we must parse,
 refuse the ambiguous form rather than normalising it.
+
+One differential is read both ways and not refused outright: kubectl reads an
+underscore in a long flag name as a hyphen, and refusing every underscore
+spelling would refuse spellings of allowed flags that kubectl accepts. The
+policy judges kubectl's reading and the argument vector as written, and a
+refusal of either refuses the command, so no reading is trusted alone.
 
 ## Mutation results
 

@@ -133,8 +133,7 @@ FLAGGED_WHEN = {
 TRANSIENT_LABELS = {
     "scopePublisher": (
         "Scope publisher Job",
-        "One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder,"
-        " organization, Shared VPC host or Metrics Scope",
+        "One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on",
     ),
 }
 
@@ -336,16 +335,12 @@ def workloads_rows() -> list[str]:
             pods += 1
         rows.append(_workload_row(label, str(pods), _per_pod(entry), runs.format(claim=claim)))
     bridge = following["agentPod"]["hermesBridge"]
-    cli = following["agentPod"]["hermesBridgeCli"]
     rows.append(
         _workload_row(
             "`hermes-bridge` container",
             "in the agent pod",
             bridge,
-            "Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to"
-            f" {cpu(cli['cpuMillisRequest'])} CPU and {memory(cli['memoryBytesRequest'])} memory"
-            f" (limits {cpu(cli['cpuMillisLimit'])} and {memory(cli['memoryBytesLimit'])}),"
-            " and `A2A_BRIDGE_RESOURCES` overrides either",
+            "`A2A_BRIDGE_RESOURCES` overrides it",
         )
     )
     for pod in probe["flaggedPods"]["pods"]:

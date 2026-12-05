@@ -546,6 +546,16 @@ class TestSessionKvServerApi(unittest.TestCase):
                   "source": "a2a-schedule"},
         )
         self.assertEqual(resp.json(), {"status": "stored"})
+        # A second replacing write through the API, as the gateway's second
+        # report of the day sends it, replaces the first the API stored.
+        resp = self.client.post(
+            "/v1/incidents",
+            json={"chat_id": "C0HOME", "thread_id": "1763100000.000200", "report": "the day's second report",
+                  "replace": True, "source": "a2a-schedule"},
+        )
+        self.assertEqual(resp.json(), {"status": "stored"})
+        got = self.client.get("/v1/incidents/by-thread?chat_id=C0HOME&thread_id=1763100000.000200").json()
+        self.assertEqual(got["report"], "the day's second report")
 
     def test_a_replacing_incident_leaves_another_writers_row(self):
         # A row the relay, the notifier or a triage card stored (source ''),
@@ -1679,6 +1689,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         ("GET", "/v1/sessions/sess-1/tasks", None),
         ("POST", "/v1/sessions/sess-1/cards/stop", {"context_id": "c"}),
         ("POST", "/v1/board/actions", {"action": "retry", "tasks": ["t-1"]}),
+        ("POST", "/v1/kanban/session-cards", {"session_id": "a2a-c"}),
         ("GET", "/v1/tasks", None),
         ("GET", "/v1/tasks/t-1", None),
         ("PUT", "/v1/sessions/sess-1/origin", {"origin": "chat", "platform": "slack"}),
@@ -10551,10 +10562,10 @@ class TestTaskWorkerStepsFeed(unittest.TestCase):
         import time
 
         crafted_line = "curl " * 20000 + "mysql " * 20000
-        t0 = time.monotonic()
+        t0 = time.process_time()
         cleaned = session_kv_server._scrub_worker_step_text("tool_result", crafted_line)
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s, expected < 1s")
+        elapsed = time.process_time() - t0
+        self.assertLess(elapsed, 1.0, f"regex took {elapsed:.2f}s CPU, expected < 1s")
         self.assertEqual(cleaned, crafted_line)
 
     def test_secret_read_command_detector_covers_every_output_form(self):
