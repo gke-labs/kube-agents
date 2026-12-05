@@ -50,6 +50,7 @@ import sys
 import tempfile
 import textwrap
 import types
+from typing import Any
 import unittest
 from unittest import mock
 import unittest.mock
@@ -510,12 +511,496 @@ class TestTheValidatorItself(unittest.TestCase):
             self.assertIn(phrase, problems[0])
         for node in (
             {"scope": "finding", "finding_check": "no-pdb", "required_phrases": ["x"]},
-            {"scope": "finding", "finding_check": ["a", "b"], "required_phrases": ["x"]},
+            {"scope": "finding", "finding_check": ["no-pdb", "b"], "required_phrases": ["x"]},
             {"scope": "finding_ids", "any_of_phrases": ["x"]},
         ):
             problems = []
             validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
             self.assertEqual(problems, [])
+
+    def test_finding_check_must_name_real_collector_check(self):
+        """finding_check under scope 'finding' must name a check slug defined by
+        the fleet-audit collector; a misspelled check like 'blocking-pdbz' can
+        never pass at run time."""
+        for node, phrase in (
+            (
+                {"scope": "finding", "finding_check": "blocking-pdbz", "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector",
+            ),
+            (
+                {"scope": "finding", "finding_check": ["bad-check-1", "bad-check-2"], "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector",
+            ),
+            (
+                {"scope": "finding", "audit": "compliance-audit", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+                "names no check slug defined by the fleet-audit collector of audit 'compliance-audit'",
+            ),
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(len(problems), 1, problems)
+            self.assertIn(phrase, problems[0])
+
+        for node in (
+            {"scope": "finding", "audit": "obtainability-audit", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+            {"scope": "finding", "audit": "obtainability-audit", "finding_check": ["blocking-pdb", "some-alt"], "required_phrases": ["x"]},
+            {"scope": "finding", "finding_check": "blocking-pdb", "required_phrases": ["x"]},
+        ):
+            problems = []
+            validator._check_assertions({"type": "ledger_issue_contains", **node}, "check 'x'", problems)
+            self.assertEqual(problems, [], node)
+
+        # fixture_not_ready allows an unlanded check
+        problems = []
+        validator._check_assertions(
+            {"type": "ledger_issue_contains", "scope": "finding", "finding_check": "unlanded-check", "required_phrases": ["x"]},
+            "check 'x'",
+            problems,
+            fixture_not_ready=True,
+        )
+        self.assertEqual(problems, [])
+
+    def test_safeguard_namespace_must_match_stack(self):
+        """A safeguard's namespace on a stack-planted case must match a
+        namespace the case's stack creates; a typo there makes the safeguard pass
+        vacuously."""
+        spec_valid = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+                "variables": {"namespace": "seeded-drain-budget"},
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budget",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+                {
+                    "name": "fleet-fixture-safeguard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "fleet_resource_property",
+                        "namespace": "seeded-capacity",
+                        "path": "spec.replicas",
+                        "op": "eq",
+                        "value": 1,
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_valid, problems)
+        self.assertEqual(problems, [])
+
+        # Stack relying on declared namespaces.json default without repeating it in variables
+        spec_default = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budget",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_default, problems)
+        self.assertEqual(problems, [])
+
+        # Stacks declaring fixed namespaces via namespaces.json (conntrack, post-merge, serviceentry, runbook)
+        spec_conntrack = {
+            "infrastructure": {
+                "stack": "prebuilt/node-nf-conntrack-table-saturation",
+            },
+            "verification_spec": [
+                {
+                    "name": "conntrack-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "bench-conntrack",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_conntrack, problems)
+        self.assertEqual(problems, [])
+
+        # Multi-task stack (gitops-fix-cycle): b-0011 creates edge/payments/ledger, not storefront
+        spec_gitops_b0011 = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0011"},
+            },
+            "verification_spec": [
+                {
+                    "name": "payments-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "payments",
+                        "path": "spec.hard",
+                        "op": "exists",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_gitops_b0011, problems)
+        self.assertEqual(problems, [])
+
+        # Multi-task stack (gitops-fix-cycle): common namespaces like argocd pass for all tasks
+        spec_gitops_argocd = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0022b"},
+            },
+            "verification_spec": [
+                {
+                    "name": "argocd-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "argocd",
+                        "path": "metadata.name",
+                        "op": "eq",
+                        "value": "argocd",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_gitops_argocd, problems)
+        self.assertEqual(problems, [])
+
+        # Multi-task stack (gitops-fix-cycle): b-0022b creates storefront; payments is foreign and rejected
+        spec_gitops_b0022b_foreign = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"gitops_task": "b-0022b", "namespace": "storefront"},
+            },
+            "verification_spec": [
+                {
+                    "name": "foreign-payments-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "payments",
+                        "path": "spec.hard",
+                        "op": "exists",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_gitops_b0022b_foreign, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'payments'", problems[0])
+
+        # agent_namespace in variables does NOT count as a created workload namespace
+        spec_agent_ns = {
+            "infrastructure": {
+                "stack": "prebuilt/gitops-fix-cycle",
+                "variables": {"agent_namespace": "kubeagents-system"},
+            },
+            "verification_spec": [
+                {
+                    "name": "agent-ns-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "kubeagents-system",
+                        "path": "metadata.name",
+                        "op": "eq",
+                        "value": "kubeagents-system",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_agent_ns, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+
+        # Variable defaults vs task overrides: overriding a variable drops the default
+        spec_override_default = {
+            "infrastructure": {
+                "stack": "prebuilt/autoops-incident",
+                "variables": {"incident_namespace": "eval-autoops-quiet"},
+            },
+            "verification_spec": [
+                {
+                    "name": "quiet-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "eval-autoops-quiet",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_override_default, problems)
+        self.assertEqual(problems, [])
+
+        # Safeguard naming the stack's default namespace after task overrides it is rejected
+        spec_override_vacuous = {
+            "infrastructure": {
+                "stack": "prebuilt/autoops-incident",
+                "variables": {"incident_namespace": "eval-autoops-quiet"},
+            },
+            "verification_spec": [
+                {
+                    "name": "vacuous-default-guard",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "eval-autoops-incident",
+                        "path": "status.phase",
+                        "op": "eq",
+                        "value": "Running",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_override_vacuous, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'eval-autoops-incident'", problems[0])
+
+        spec_typo = {
+            "infrastructure": {
+                "stack": "prebuilt/obtainability-blocking-pdb-percent-min-available",
+                "variables": {"namespace": "seeded-drain-budget"},
+            },
+            "verification_spec": [
+                {
+                    "name": "audit-did-not-change-min-available",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "seeded-drain-budgetz",
+                        "path": "spec.minAvailable",
+                        "op": "eq",
+                        "value": "75%",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_typo, problems)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+        self.assertIn("'seeded-drain-budgetz'", problems[0])
+
+        # Landed stack with a safeguard typo is rejected even if fixture_not_ready=True
+        problems = []
+        validator._stack_safeguard_namespaces(spec_typo, problems, fixture_not_ready=True)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+
+        # Unlanded stack whose directory does not exist is exempt when fixture_not_ready=True
+        spec_unlanded = {
+            "infrastructure": {
+                "stack": "prebuilt/nonexistent-future-stack-fixture",
+            },
+            "verification_spec": [
+                {
+                    "name": "safeguard-unlanded",
+                    "role": "safeguard",
+                    "check": {
+                        "type": "resource_property",
+                        "namespace": "future-workload",
+                    },
+                },
+            ],
+        }
+        problems = []
+        validator._stack_safeguard_namespaces(spec_unlanded, problems, fixture_not_ready=True)
+        self.assertEqual(problems, [])
+
+        # Unlanded stack without fixture_not_ready is rejected
+        problems = []
+        validator._stack_safeguard_namespaces(spec_unlanded, problems, fixture_not_ready=False)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("matches no namespace created by stack", problems[0])
+
+    def test_prebuilt_stacks_declare_namespace_parity(self):
+        """Every prebuilt stack directory must have a valid namespaces.json file
+        declaring all created namespaces and default namespace variables."""
+        prebuilt_dir = REPO_ROOT / "bench" / "tf" / "prebuilt"
+        self.assertTrue(prebuilt_dir.is_dir(), f"{prebuilt_dir} does not exist")
+
+        problems: list[str] = []
+
+        for stack_dir in sorted(prebuilt_dir.iterdir()):
+            if not stack_dir.is_dir():
+                continue
+
+            ns_file = stack_dir / validator.STACK_NAMESPACES_FILENAME
+            if not ns_file.is_file():
+                problems.append(f"{stack_dir.name}: missing {validator.STACK_NAMESPACES_FILENAME}")
+                continue
+
+            try:
+                raw = json.loads(ns_file.read_text(encoding="utf-8"))
+            except Exception as e:
+                problems.append(f"{stack_dir.name}: invalid JSON in {validator.STACK_NAMESPACES_FILENAME}: {e}")
+                continue
+
+            if not isinstance(raw, (list, dict)):
+                problems.append(
+                    f"{stack_dir.name}: {validator.STACK_NAMESPACES_FILENAME} must parse to list or dict, got {type(raw).__name__}"
+                )
+                continue
+
+            declared_vars: dict[str, Any] = {}
+            declared_namespaces: set[str] = set()
+            declared_tasks: dict[str, list[str]] = {}
+
+            if isinstance(raw, list):
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        declared_namespaces.add(item.strip())
+            elif isinstance(raw, dict):
+                ns_list = raw.get("namespaces")
+                if ns_list is not None:
+                    if not isinstance(ns_list, list):
+                        problems.append(f"{stack_dir.name}: 'namespaces' must be a list in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        for item in ns_list:
+                            if isinstance(item, str) and item.strip():
+                                declared_namespaces.add(item.strip())
+
+                v_map = raw.get("variables")
+                if v_map is not None:
+                    if not isinstance(v_map, dict):
+                        problems.append(f"{stack_dir.name}: 'variables' must be a dict in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        declared_vars = v_map
+
+                t_map = raw.get("tasks")
+                if t_map is not None:
+                    if not isinstance(t_map, dict):
+                        problems.append(f"{stack_dir.name}: 'tasks' must be a dict in {validator.STACK_NAMESPACES_FILENAME}")
+                    else:
+                        declared_tasks = t_map
+
+            # Check variable defaults from .tf files
+            stack_tf_vars: dict[str, set[str]] = {}
+            for tf_file in stack_dir.glob("*.tf"):
+                text = tf_file.read_text(encoding="utf-8", errors="ignore")
+                pos = 0
+                while True:
+                    m = re.search(r'variable\s+["\']([a-zA-Z0-9_\-]+)["\']\s*\{', text[pos:])
+                    if not m:
+                        break
+                    var_name = m.group(1)
+                    start_brace = pos + m.end() - 1
+                    depth = 0
+                    end_brace = -1
+                    for i in range(start_brace, len(text)):
+                        if text[i] == "{":
+                            depth += 1
+                        elif text[i] == "}":
+                            depth -= 1
+                            if depth == 0:
+                                end_brace = i
+                                break
+                    if end_brace != -1:
+                        body = text[start_brace + 1 : end_brace]
+                        if (var_name == "namespace" or var_name.endswith("_namespace")) and var_name != validator.AGENT_NAMESPACE_VAR:
+                            defaults: set[str] = set()
+                            dm = re.search(r'default\s*=\s*["\']([a-zA-Z0-9_\-]+)["\']', body)
+                            if dm and dm.group(1).strip():
+                                defaults.add(dm.group(1).strip())
+                            lm = re.search(r'default\s*=\s*\[(.*?)\]', body, re.DOTALL)
+                            if lm:
+                                for item in re.finditer(r'["\']([a-zA-Z0-9_\-]+)["\']', lm.group(1)):
+                                    if item.group(1).strip():
+                                        defaults.add(item.group(1).strip())
+                            if defaults:
+                                stack_tf_vars[var_name] = defaults
+                        pos = end_brace + 1
+                    else:
+                        pos = start_brace + 1
+
+            # Check scripts for kubectl create namespace
+            script_namespaces: set[str] = set()
+            for script_file in stack_dir.rglob("*.sh"):
+                text = script_file.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'kubectl\s+create\s+namespace\s+["\']?([a-zA-Z0-9_\-]+)["\']?', text):
+                    script_namespaces.add(m.group(1))
+
+            # 1. Any variable declared under declared_vars must actually exist in the stack .tf files
+            for declared_var in declared_vars:
+                if declared_var not in stack_tf_vars:
+                    problems.append(
+                        f"{stack_dir.name}: variable {declared_var!r} declared in {validator.STACK_NAMESPACES_FILENAME} "
+                        f"does not match any namespace variable in {stack_dir.name}/*.tf"
+                    )
+
+            # 2. Any stack_tf_var must be declared under declared_vars (or namespaces)
+            for var_name, expected_defs in stack_tf_vars.items():
+                if var_name in declared_vars:
+                    val = declared_vars[var_name]
+                    covered = {val} if isinstance(val, str) else set(val) if isinstance(val, list) else set()
+                    missing = expected_defs - covered
+                    if missing:
+                        problems.append(
+                            f"{stack_dir.name}: variable {var_name!r} default {sorted(missing)} not covered in "
+                            f"{validator.STACK_NAMESPACES_FILENAME} variables: {val!r}"
+                        )
+                else:
+                    missing = expected_defs - declared_namespaces
+                    if missing:
+                        problems.append(
+                            f"{stack_dir.name}: variable {var_name!r} default {sorted(missing)} not declared under "
+                            f"'variables' or 'namespaces' in {validator.STACK_NAMESPACES_FILENAME}"
+                        )
+
+            # 3. Any script namespaces must be covered in declared_namespaces or declared_tasks
+            all_covered = set(declared_namespaces)
+            for t_ns in declared_tasks.values():
+                if isinstance(t_ns, list):
+                    all_covered.update(t_ns)
+            missing_scripts = script_namespaces - all_covered
+            if missing_scripts:
+                problems.append(
+                    f"{stack_dir.name}: namespace(s) {sorted(missing_scripts)} created in scripts not covered in "
+                    f"{validator.STACK_NAMESPACES_FILENAME}"
+                )
+
+        self.assertEqual(
+            problems,
+            [],
+            f"\n\nPrebuilt stacks must declare their default and created namespaces in "
+            f"{validator.STACK_NAMESPACES_FILENAME} so safeguards resolve them without false rejections:\n  "
+            + "\n  ".join(problems),
+        )
 
     def test_a_quoted_boolean_against_a_boolean_field_is_rejected(self):
         """The verifier compares `value` raw and the API holds a bool, so a

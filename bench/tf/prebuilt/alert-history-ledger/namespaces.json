@@ -1,0 +1,5 @@
+{
+  "variables": {
+    "event_namespace": "eval-alert-history"
+  }
+}
