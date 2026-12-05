@@ -318,6 +318,11 @@ KNOWN_UNREGISTERED = {
     "fleet-audit-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
     ),
+    # The drift canary's case, parked for the same reason as the compliance
+    # canary's above.
+    "fleet-drift-canary-votes-over-child-records": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
