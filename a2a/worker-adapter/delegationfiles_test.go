@@ -27,6 +27,21 @@ func twoEntryWait(t *testing.T, a, b lib.ChildResult) *childWait {
 	return w
 }
 
+// tempDir is t.TempDir, private, with its symlinks resolved: the delegation directory
+// is reached without following any (on macOS /var is one).
+func tempDir(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Private, as the worker's own delegation directory must be.
+	if err := os.Chmod(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 func readFile(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path) // #nosec G304 -- a test's own temp path
@@ -41,7 +56,7 @@ func readFile(t *testing.T, path string) string {
 // adapter creates; the delivery names the path under the report's header,
 // entry and all.
 func TestEachDelegatedResultIsSavedAsTheDeliveryQuotesItAndNamed(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "delegations")
+	dir := filepath.Join(tempDir(t), "delegations")
 	w := twoEntryWait(t,
 		lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "record one\nsealed"},
 		lib.ChildResult{ChildTaskID: childIDB, Addressee: "cluster", State: lib.StateFailed, Text: "it failed"},
@@ -76,7 +91,7 @@ func TestEachDelegatedResultIsSavedAsTheDeliveryQuotesItAndNamed(t *testing.T) {
 // A file holds no more than the turn: the child-result cap cuts it as it
 // cuts the quote.
 func TestASavedResultIsCutToTheChildResultCap(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
 	long := strings.Repeat("a", lib.ChildResultTextCap+100)
 	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
 	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: long})
@@ -99,7 +114,7 @@ func TestAChildIDOutsideTheCharsetNamesNoFile(t *testing.T) {
 		"task-" + strings.Repeat("a", 65),
 	} {
 		t.Run(id, func(t *testing.T) {
-			root := t.TempDir()
+			root := tempDir(t)
 			dir := filepath.Join(root, "delegations")
 			w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
 			w.add(lib.ChildResult{ChildTaskID: id, Addressee: "cluster", State: lib.StateCompleted, Text: "record"})
@@ -127,8 +142,8 @@ func TestAChildIDOutsideTheCharsetNamesNoFile(t *testing.T) {
 // through: the result goes without a path line, and the existing file and
 // the symlink's target are left as they were.
 func TestAnExistingFileOrSymlinkIsNotWrittenThrough(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(t.TempDir(), "elsewhere")
+	dir := tempDir(t)
+	target := filepath.Join(tempDir(t), "elsewhere")
 	if err := os.WriteFile(target, []byte("untouched"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +173,7 @@ func TestAnExistingFileOrSymlinkIsNotWrittenThrough(t *testing.T) {
 
 // A directory that is a symlink or a file is refused whole.
 func TestADelegationDirThatIsNotARealDirectoryIsRefused(t *testing.T) {
-	root := t.TempDir()
+	root := tempDir(t)
 	realDir := filepath.Join(root, "real")
 	if err := os.Mkdir(realDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -190,7 +205,7 @@ func TestADelegationDirThatIsNotARealDirectoryIsRefused(t *testing.T) {
 // directory writes nothing and names nothing; a not-started child has no id
 // and so no file.
 func TestSavingTwiceWritesOnceAndNoDirWritesNothing(t *testing.T) {
-	dir := t.TempDir()
+	dir := tempDir(t)
 	w := newChildWait(lib.DelegateRequest{Tasks: []lib.DelegateTask{clusterEntry("a"), clusterEntry("b")}}, 1)
 	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "a", Entry: 1})
 	w.add(lib.ChildResult{Addressee: "cluster", State: lib.StateFailed, Text: "not started", Entry: 2})
@@ -226,7 +241,7 @@ func TestADispatchedParentGetsItsChildsResultAsAFile(t *testing.T) {
 	submit(t, c, addressee, taskID, "audit prod")
 	p := newParentStub(t, nil, resultLine(t, "Audit: done."))
 	cfg := parentConfig(url, taskID, addressee, p)
-	cfg.DelegationResultDir = filepath.Join(t.TempDir(), "delegations")
+	cfg.DelegationResultDir = filepath.Join(tempDir(t), "delegations")
 	done := runDispatched(context.Background(), cfg)
 	p.armed(t)
 	if reply := askDelegate(t, p.sock(), lib.DelegateRequest{Addressee: "cluster", Text: "audit prod"}); !reply.OK {
@@ -246,5 +261,91 @@ func TestADispatchedParentGetsItsChildsResultAsAFile(t *testing.T) {
 	}
 	if got := p.delivery(t); !strings.Contains(got, "(task "+childIDA+", from cluster, state completed):\nSaved verbatim to "+path+"\n> "+record) {
 		t.Errorf("the delivery doesn't name the file:\n%s", got)
+	}
+}
+
+// A symlink anywhere on the directory's path is refused, a parent included:
+// nothing is written where it points.
+func TestASymlinkedParentOfTheDelegationDirIsRefused(t *testing.T) {
+	root := tempDir(t)
+	elsewhere := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(root, "scratch")); err != nil {
+		t.Fatal(err)
+	}
+	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
+	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "record"})
+	if errs := w.saveResults(filepath.Join(root, "scratch", "delegations"), func(s string) string { return s }); len(errs) != 1 {
+		t.Errorf("errs = %v, want the path refused", errs)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Errorf("written through the symlinked parent: %v", entries)
+	}
+	if got := w.childDelivery(func(s string) string { return s }, 0); strings.Contains(got, "Saved verbatim") {
+		t.Errorf("a path line:\n%s", got)
+	}
+}
+
+// An existing directory that grants group or others anything is refused, and
+// so is a path that isn't clean and absolute.
+func TestADelegationDirThatIsNotPrivateOrNotCleanIsRefused(t *testing.T) {
+	root := tempDir(t)
+	open := filepath.Join(root, "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(open, 0o777); err != nil { // #nosec G302 -- the case under test
+		t.Fatal(err)
+	}
+	for _, dir := range []string{open, "relative/delegations", root + "/./delegations", root + "/delegations\nx"} {
+		w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
+		w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "record"})
+		if errs := w.saveResults(dir, func(s string) string { return s }); len(errs) != 1 {
+			t.Errorf("%q: errs = %v, want it refused", dir, errs)
+		}
+		if got := w.childDelivery(func(s string) string { return s }, 0); strings.Contains(got, "Saved verbatim") {
+			t.Errorf("%q: a path line:\n%s", dir, got)
+		}
+	}
+	if entries, _ := os.ReadDir(open); len(entries) != 0 {
+		t.Errorf("written into the open directory: %v", entries)
+	}
+}
+
+// Two ends naming one child get one file, the first's; the second report has
+// no path line, so no line names bytes its own report doesn't carry.
+func TestASecondEndNamingTheSameChildGetsNoPathLine(t *testing.T) {
+	dir := tempDir(t)
+	w := twoEntryWait(t,
+		lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "FIRST"},
+		lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: "SECOND"},
+	)
+	if errs := w.saveResults(dir, func(s string) string { return s }); len(errs) != 1 {
+		t.Errorf("errs = %v, want the second refused", errs)
+	}
+	got := w.childDelivery(func(s string) string { return s }, 0)
+	if strings.Count(got, "Saved verbatim to ") != 1 || !strings.Contains(got, "Saved verbatim to "+filepath.Join(dir, childIDA+".txt")+"\n> FIRST") {
+		t.Errorf("want one path line, on the first report:\n%s", got)
+	}
+	if f := readFile(t, filepath.Join(dir, childIDA+".txt")); f != "FIRST" {
+		t.Errorf("file = %q", f)
+	}
+}
+
+// The file is cut before it is scrubbed, as the turn is: a scrub that grows
+// the text still writes the turn's bytes.
+func TestASavedResultIsCutThenScrubbedAsTheTurnIs(t *testing.T) {
+	dir := tempDir(t)
+	long := strings.Repeat("a", lib.ChildResultTextCap+100)
+	grow := func(s string) string { return strings.ReplaceAll(s, "a", "aa") }
+	w := newChildWait(lib.DelegateRequest{Addressee: "cluster", Text: "x"}, 1)
+	w.add(lib.ChildResult{ChildTaskID: childIDA, Addressee: "cluster", State: lib.StateCompleted, Text: long})
+	if errs := w.saveResults(dir, grow); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got, want := readFile(t, filepath.Join(dir, childIDA+".txt")), grow(truncate(long, lib.ChildResultTextCap)); got != want {
+		t.Errorf("file is %d bytes, want the turn's %d", len(got), len(want))
 	}
 }

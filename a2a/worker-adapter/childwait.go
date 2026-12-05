@@ -144,9 +144,9 @@ type childWait struct {
 	// mode). The result of the turn that reads it is the deliverable, and
 	// nothing more is taken into the wait.
 	delivered bool
-	// files maps each child task id saveResults has handled to its file's
-	// path, or "" when none could be written (#8359).
-	files map[string]string
+	// files maps each end saveResults has handled to its file's path, or
+	// "" when none could be written (#8359).
+	files map[fileKey]string
 }
 
 // roundEntry keys a batch entry's end: the same entry in two rounds is two
@@ -247,7 +247,7 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 	for i, c := range got {
 		fmt.Fprintf(&b, childReportHeader, i+1, len(got), w.provenance(c))
 		b.WriteString("\n")
-		if path := w.files[c.ChildTaskID]; path != "" && c.ChildTaskID != "" {
+		if path := w.fileOf(c); path != "" {
 			fmt.Fprintf(&b, childReportFile, path)
 			b.WriteString("\n")
 		}
