@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -388,5 +389,38 @@ func TestAThreadDeliveryTakesItsOwnPlatformsRoute(t *testing.T) {
 	}
 	if posts := gchat.all(); len(posts) != 0 {
 		t.Fatalf("google chat posts = %+v, want none", posts)
+	}
+}
+
+// TestAnEventThreadDeliveryPostsIntoItsThread: an event trigger's run (its
+// own conversation, trigger:<source>/<kind>/<token>) that named a thread
+// delivery posts its result into the alert's thread when it ends, like a
+// schedule's, rather than being dropped as unpostable.
+func TestAnEventThreadDeliveryPostsIntoItsThread(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) {
+		c.TriggerEventKinds = []string{"event-watcher/k8s-event"}
+		c.TriggerThreadSources = []string{"event-watcher"}
+	})
+	home := &threadedReporter{}
+	tr.g.setHomeReporters(home)
+	recordAlertThread(t, tr.g, threadedHomeID, alertThreadTS)
+	s := goodEventSubmit("k8s-event", "k8s-evt-thread")
+	s.Delivery = threadDelivery()
+	reply := tr.submit(t, "event-watcher", s)
+	if reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("reply = %+v, want a task", reply)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	var origin lib.Envelope
+	if err := json.Unmarshal(tr.submissions()[0].Data, &origin); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, tr.execFor(t, &origin, s.Profile), "Triage: the pod is out of memory.")
+	got := waitForScheduledReport(t, tr.rig, threadDelivJob, reply.TaskID, "the run's record", func(r *ScheduledReport) bool { return r.Status == scheduledPosted })
+	if got.ThreadID != alertThreadTS {
+		t.Fatalf("record = %+v, want posted in %s", got, alertThreadTS)
+	}
+	if posts := home.all(); len(posts) != 1 || posts[0].thread != alertThreadTS {
+		t.Fatalf("posts = %+v, want one reply in the alert's thread", posts)
 	}
 }

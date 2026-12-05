@@ -187,6 +187,25 @@ func isScheduleConversation(key string) bool {
 	return strings.HasPrefix(key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/")
 }
 
+// deliversRunReport reports whether a top-level run's terminal goes through
+// the scheduled delivery (deliverScheduledReport): every run of a schedule
+// trigger, and an event trigger's run that named a thread delivery, whose
+// conversation is its own (trigger:<source>/<kind>/<token>) and posts
+// nothing by the ordinary paths (unpostableTrigger).
+func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
+	if isScheduleConversation(rec.Key) {
+		return true
+	}
+	if !strings.HasPrefix(rec.Key, triggerConversationPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+}
+
 // scheduledReportFrom is the seam a run's report comes from: today the
 // task's result text (or, for a run that did not complete, the notice the
 // conversation would have read), clean when it is exactly [SILENT]. The
